@@ -102,9 +102,8 @@ TEST(add_onednn_optimization_attributes, sum_post_op_for_residual_connection) {
 
 }
 
-
-// F13: a single-user input_layout used to be accepted as a sum destination. The input buffer is replaced by set_data
-// without notifying the writer, so the exact predicate now rejects any input_layout owner (binary add instead).
+// Sum must not write into an external or user-visible buffer: a single-user input_layout used to be accepted as a sum destination. The input buffer is replaced
+// by set_data without notifying the writer, so the exact predicate now rejects any input_layout owner (binary add instead).
 TEST(add_onednn_optimization_attributes, fc_sum_u8_single_user_input_uses_binary) {
     auto& engine = get_test_engine();
 
@@ -142,7 +141,7 @@ TEST(add_onednn_optimization_attributes, fc_sum_u8_single_user_input_uses_binary
     ASSERT_EQ(fused.size(), 1);
 
     // master's dep_is_network_input_or_state already rejects a sum into an input_layout in every query mode, so there is
-    // no pre-F13 'sum' answer to assert here.
+    // no earlier 'sum' answer to assert here.
 
     auto fusing_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(fc_node, fused[0]);
     ASSERT_EQ(fusing_type, add_fusing_type::binary_per_tensor);

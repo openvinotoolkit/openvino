@@ -99,7 +99,7 @@ private:
         const dnnl::post_ops post_ops = _attrs->get_post_ops();
         const auto len = static_cast<size_t>(post_ops.len());
         // The compiled chain must have exactly the structure the node-side list describes; otherwise an index into that list
-        // would address a different compiled slot (F17 C1).
+        // would address a different compiled slot (the impl cache key does not cover the oneDNN post-op structure).
         if (expected.size() != len || onednn_idx >= len) {
             return false;
         }

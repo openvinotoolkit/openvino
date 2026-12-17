@@ -35,7 +35,7 @@ void rebind_onednn_reuse_optimized_dst_if_needed(primitive_inst& inst) {
         if (!user_output || engine.is_the_same_buffer(*user_output, *output)) {
             continue;
         }
-        // F17: a mul user may only alias dst onto this buffer while its actual impl is compiled with binary_mul_inplace
+        // A mul user may only alias dst onto this buffer while its actual impl is compiled with binary_mul_inplace
         if (!user_inst->reused_eltw_alias_allowed(reused_eltwmem_idx)) {
             continue;
         }

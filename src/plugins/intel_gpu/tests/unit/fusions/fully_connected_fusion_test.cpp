@@ -1291,8 +1291,8 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_eltwise_prod_mul_mul_inplace, ::te
     fully_connected_test_params{ CASE_FC_FP16_3, 4, 6 },
 }));
 
-// F17: the dependency of the prod is a private, single-reader activation, so the binary_mul_inplace alias stays legal here (the tests
-// above feed the prod with an input_layout directly, which F17 turns into a plain binary_mul).
+// The dependency of the prod is a private, single-reader activation, so the binary_mul_inplace alias stays legal here (the tests
+// above feed the prod with an input_layout directly, which the binary_mul_inplace rules turn into a plain binary_mul).
 class fc_fp16_eltwise_prod_mul_inplace_private_dep : public FullyConnectedFusingTestOneDNN {};
 TEST_P(fc_fp16_eltwise_prod_mul_inplace_private_dep, matches_unfused_reference) {
     auto p = GetParam();

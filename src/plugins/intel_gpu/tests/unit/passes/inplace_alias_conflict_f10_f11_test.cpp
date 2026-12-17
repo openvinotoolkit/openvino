@@ -3,18 +3,19 @@
 //
 
 // Regression tests for
-//   F10: a oneDNN sum whose dependency is an in-place concat while a concat predecessor has another reader;
-//   F11: a oneDNN sum whose writer also reads the sum dependency's buffer through a view.
+//   sum must not overwrite in-place concat slots that have other readers: a oneDNN sum whose dependency is an in-place concat while a concat predecessor has
+//   another reader; the sum writer must not read its destination through a view: a oneDNN sum whose writer also reads the sum dependency's buffer through a
+//   view.
 // Every test asserts the CORRECT behavior and the 4-way consistency chain
 //   frozen_sum(W) == (get_add_fusing_type(W, desc) == sum) == (get_reused_eltwmem_idx(W) != -1)
 //                 == is_the_same_buffer(W.out, dep.out)
 //
-// NOTE: until F5 lands, the frozen value (add_onednn_optimization_attributes) and the live value can still
-// diverge for reasons unrelated to F10/F11 (users count, padding, identity test after reorder removal).
-// The F10 structural clause is the Pre-0 placeholder for the Phase 1a WAR rule; any relaxation of it
-// must be applied to the structural predicate S at the freeze, because F5 cannot upgrade later.
+// NOTE: until the frozen post-ops are re-validated, the frozen value (add_onednn_optimization_attributes) and the live value can still
+// diverge for reasons unrelated to these two rules (users count, padding, identity test after reorder removal).
+// The concat-slot clause is a placeholder for a later write-after-read analysis; any relaxation of it
+// must be applied to the shared sum predicate (get_add_fusing_type) at the freeze, because the later re-validation cannot upgrade.
 //
-// F11b (self read through an in-place crop view of the sum dependency) is N/A: such a topology cannot
+// A self read through an in-place crop view of the sum dependency is N/A: such a topology cannot
 // be built. prepare_buffer_fusing.cpp (is_optimizable_padding_for_crop) rejects an onednn user of an in-place
 // crop, and the fsv16 crop rules reject the channel-offset/size cases; so the view is never a settled
 // crop view in front of a oneDNN writer. The helper still handles it structurally.
@@ -196,7 +197,7 @@ void check_chain(network& net, const primitive_id& w_id, const primitive_id& dep
     }
 }
 
-// Common F10 skeleton. mode 0: late reader (R = prod(P, Z)); mode 1: control (no R); mode 2: conservative (R = abs(P) feeds W).
+// Common skeleton of the concat-slot rule. mode 0: late reader (R = prod(P, Z)); mode 1: control (no R); mode 2: conservative (R = abs(P) feeds W).
 struct f10_graph {
     topology t;
     ov::intel_gpu::ImplForcingMap forced;
@@ -320,9 +321,9 @@ TEST(inplace_alias_conflict_f10_f11, F10_control_single_user_slots) {
     run_f10(1, /*expect_sum=*/true);
 }
 
-// R always runs before W, so the sum is in fact safe; Pre-0 rejects it conservatively.
+// R always runs before W, so the sum is in fact safe; the current rule rejects it conservatively.
 TEST(inplace_alias_conflict_f10_f11, F10_conservative_reader_before_writer) {
-    // conservative Pre-0 rejection; Phase 1 war_safe may relax
+    // conservative rejection; a later write-after-read analysis may relax it
     run_f10(2, /*expect_sum=*/false);
 }
 

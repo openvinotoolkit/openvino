@@ -117,7 +117,7 @@ struct program_helpers {
         }
     }
 
-    // ---- buffer-ownership resolution (F10/F11; reused by F6/F4) ----------------------------------------------
+    // ---- buffer-ownership resolution (used by the sum and binary_mul_inplace rules) ----------------------------------------------
     // A node whose output is a view of its input 0 (can_be_optimized / runtime_skippable), or a slot of an in-place
     // concat, does not own its buffer. settled_only follows only flags already set on the node;
     // include_post_freeze_candidates additionally follows nodes that become views AFTER the oneDNN attribute freeze
@@ -153,18 +153,18 @@ struct onednn_eltwise_fusing_helpers {
 
     static void for_eltwise(const program_node& conv_node, eltwise_mode mode,
                             std::function<void(const program_node&, const fused_primitive_desc&)> func);
-    // exact: the authoritative predicate S (the freeze, basic_memory_dependencies, get_reused_eltwmem_idx).
-    // guard_superset: the predicate without the exact-only clauses (F10, F11, F6/F13), a superset of exact, used by the
-    // early consistency guards that run before the freeze (reorder_inputs, layout_optimizer, prepare_buffer_fusing,
-    // remove_redundant_reorders). They must answer "may be sum", so they must not use the narrower exact result.
+    // exact: the shared sum predicate (the freeze, basic_memory_dependencies, get_reused_eltwmem_idx).
+    // guard_superset: the predicate without the exact-only clauses (in-place concat slots with other readers, reads through a view, writes into an external or
+    // user-visible buffer), a superset of exact, used by the early consistency guards that run before the freeze (reorder_inputs, layout_optimizer,
+    // prepare_buffer_fusing, remove_redundant_reorders). They must answer "may be sum", so they must not use the narrower exact result.
     enum class add_fusing_query { exact, guard_superset };
     static add_fusing_type get_add_fusing_type(const program_node& node, const fused_primitive_desc& desc,
                                                add_fusing_query q = add_fusing_query::exact);
     // Index of the dependency whose buffer dst may alias, or -1. For a static node the fused op's frozen oneDNN post-op type must agree
-    // (M8), so the result is "frozen AND live". Binding points must additionally ask primitive_inst::reused_eltw_alias_allowed().
+    // (frozen post-op type check), so the result is "frozen AND live". Binding points must additionally ask primitive_inst::reused_eltw_alias_allowed().
     static int32_t get_reused_eltwmem_idx(const program_node& node);
-    // F17: the alias eligibility of binary_mul_inplace (dst bound to the post-op src1). Rules M0-M7 are structural queries on the graph;
-    // the frozen/impl side (M8 in get_reused_eltwmem_idx, primitive_inst::reused_eltw_alias_allowed) only ever downgrades.
+    // The alias eligibility of binary_mul_inplace (dst bound to the post-op src1). The rules are structural queries on the graph;
+    // the frozen/impl side (the frozen post-op type check in get_reused_eltwmem_idx, primitive_inst::reused_eltw_alias_allowed) only ever downgrades.
     static bool can_use_mul_inplace(const program_node& node, const fused_primitive_desc& desc);
 };
 

@@ -282,7 +282,7 @@ program_helpers::buffer_owner program_helpers::resolve_buffer_owner(const progra
 }
 
 namespace {
-// F10 helper (allocation-free, recursive over concat cascades): true if any predecessor slot of the in-place concat
+// Helper for the in-place concat slot rule (allocation-free, recursive over concat cascades): true if any predecessor slot of the in-place concat
 // `holder` has a reader other than the holder (or is a network output), or is itself a concat holding such slots.
 bool concat_slots_have_other_readers(const program_node& holder) {
     for (const auto& d : holder.get_dependencies()) {
@@ -349,8 +349,8 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         return add_fusing_type::not_supported;
     }
 
-    // dep_node's buffer owner, resolved at most once and only when a clause needs it; the F11, F10 and F6 clauses below
-    // share it. Exact queries can run per inference (static can_be_optimized resample users re-bind their sum dst via
+    // dep_node's buffer owner, resolved at most once and only when a clause needs it; the view-read, concat-slot and
+    // visible-buffer clauses below share it. Exact queries can run per inference (static can_be_optimized resample users re-bind their sum dst via
     // rebind_onednn_reuse_optimized_dst_if_needed -> get_reused_eltwmem_idx), so the walk is allocation-free:
     // the sum-into-visible-buffer check reads the path_has_output summary.
     std::optional<program_helpers::buffer_owner> dep_owner_cache;
@@ -372,7 +372,8 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
             if (&in == &dep_node) {
                 return true;
             }
-            // F11: p_node must not read dep_node's buffer through a view on its own inputs either. Views that only
+            // The sum writer must not read dep_node's buffer through a view on its own inputs either (it must not read its
+            // destination through a view). Views that only
             // appear after the freeze (static no-op resample/strided_slice, reorders) are included, so the freeze
             // and the post-freeze callers resolve identically.
             if (q == add_fusing_query::exact) {
@@ -385,13 +386,14 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         return false;
     };
 
-    // F10: the dst would overwrite in-place concat slots that have readers other than the concat. Conservative placeholder
-    // for a proper write-after-read rule: it does not compare execution order, because the readers that matter are the later
-    // readers of the holder and of its slots (not only the slot readers it inspects), and processing order is the device order
-    // only for static in-order networks. Replacing it needs the exec-order based war_safe analysis planned for a follow-up PR;
-    // any relaxation must be applied to this predicate at the freeze, because F5 can only downgrade later.
-    // NOTE: until F5, the frozen value and this live value can still diverge for reasons outside F10/F11
-    // (users count, padding, the identity test after reorder removal).
+    // Sum must not overwrite in-place concat slots that have other readers: the dst would overwrite slots that have readers other than
+    // the concat. Conservative placeholder for a proper write-after-read rule: it does not compare execution order, because the
+    // readers that matter are the later readers of the holder and of its slots (not only the slot readers it inspects), and
+    // processing order is the device order only for static in-order networks. Replacing it needs an exec-order based
+    // write-after-read analysis planned for a follow-up PR; any relaxation must be applied to this predicate at the freeze, because
+    // the later re-validation can only downgrade.
+    // NOTE: until the frozen post-ops are re-validated, the frozen value and this live value can still diverge for reasons outside
+    // the concat-slot and view-read rules (users count, padding, the identity test after reorder removal).
     auto overwrites_shared_concat_slot = [&]() {
         if (q != add_fusing_query::exact) {
             return false;
@@ -400,9 +402,9 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         return owner->is_type<concatenation>() && owner->can_be_optimized() && concat_slots_have_other_readers(*owner);
     };
 
-    // F6/F13: the dst of the sum is dep_node's buffer, so it must be neither an externally owned buffer (input_layout is
-    // replaced by set_data without notifying the writer; data, mutable_data and variable buffers are not ours to
-    // overwrite) nor a buffer that is or becomes user-visible. Exact only: guard_superset stays a superset of exact.
+    // Sum must not write into an external or user-visible buffer: the dst of the sum is dep_node's buffer, so it must be neither an externally owned buffer
+    // (input_layout is replaced by set_data without notifying the writer; data, mutable_data and variable buffers are not ours to overwrite) nor a buffer that
+    // is or becomes user-visible. Exact only: guard_superset stays a superset of exact.
     auto writes_external_or_visible_buffer = [&]() {
         if (q != add_fusing_query::exact) {
             return false;
@@ -422,7 +424,7 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
     };
 
     // The sum destination is bound to output port 0 of the dependency (primitive_inst constructor, rebind_reused_eltw_output), so a
-    // dependency read from another port of a multi-output producer would be accumulated into the wrong buffer. Same rule as M6 of
+    // dependency read from another port of a multi-output producer would be accumulated into the wrong buffer. Same rule as the output port 0 rule of
     // binary_mul_inplace. Unlike the other clauses it is a plain rejection: the node still falls through to a binary post-op.
     const bool dep_on_output_port0 = p_node.get_dependency_with_port(desc.outer_dep_start_idx).second == 0;
 
@@ -444,9 +446,9 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
 }
 
 namespace {
-// F17 M3b/M3c helper (allocation-free, recursion only over the forward view chain of `cur`): true if the buffer of `cur` is, or is
-// viewed by, a network output (M3b), or is a slot of a concat that is or may become in-place (M3c). The walk advances ONLY to users
-// that are settled views of input 0 of exactly `cur` (C3): other users own their buffers and do not share dst.
+// Helper for the binary_mul_inplace visibility rules (allocation-free, recursion only over the forward view chain of `cur`): true if the buffer of `cur` is, or
+// is viewed by, a network output, or is a slot of a concat that is or may become in-place. The walk advances ONLY to users that are settled views of input 0 of
+// exactly `cur` (walk only through views of input 0 of exactly this node): other users own their buffers and do not share dst.
 bool forward_view_chain_is_visible_or_concat_slot(const program_node& cur) {
     if (program_helpers::is_or_becomes_output(cur)) {
         return true;
@@ -467,7 +469,7 @@ bool forward_view_chain_is_visible_or_concat_slot(const program_node& cur) {
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
-// F17 M8: the type recorded at the oneDNN attribute freeze for the fused op whose outer dependency is `outer_dep_idx`.
+// Frozen post-op type check: the type recorded at the oneDNN attribute freeze for the fused op whose outer dependency is `outer_dep_idx`.
 // Keyed by mem_dep, not by position (the list is reordered/pruned by post-op optimization).
 bool frozen_post_op_matches(const program_node& node, int32_t outer_dep_idx, eltwise_mode mode) {
     return std::ranges::any_of(node.get_fused_primitives_onednn(), [&](const auto& e) {
@@ -515,12 +517,14 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
         return false;
     }
 
-    // M0 (pre-F17 conditions)
+    // Rules: M0 basic, M1 dep owns its buffer, M2 external buffer, M3 visibility, M3b/M3c forward view visible or concat slot,
+    // M4 in-place concat dep, M5 single read, M6 output port 0, M7 CPU/shape_of
+    // M0: basic conditions
     if (dep_node.get_users().size() != 1 || dep_node.is_constant() || p_node.is_output()) {
         return false;
     }
 
-    // F17. The alias is only safe if dep's buffer is exclusively dep's own, read by p_node alone through this one input, and
+    // The alias is only safe if dep's buffer is exclusively dep's own, read by p_node alone through this one input, and
     // invisible outside the network. Every rule below is a pure structural query: it runs at the freeze, at get_reused_eltwmem_idx
     // callers (also per inference) and must give the same answer to all of them.
     // M6: dst is bound to output port 0 of the dependency
@@ -538,7 +542,7 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
         return false;
     }
     // M1: dep must own its buffer. settled_only on purpose: for a mul, "accepted at the freeze, rejected live" is a harmless
-    // downgrade and the reverse is stopped by M8; callers all run after the graph passes, when the flags are stable.
+    // downgrade and the reverse is stopped by the frozen post-op type check; callers all run after the graph passes, when the flags are stable.
     if (program_helpers::is_buffer_view_of_input0(dep_node, program_helpers::view_resolution::settled_only) ||
         program_helpers::in_place_concat_holder_of(dep_node) != nullptr || dep_node.is_type<lora>()) {
         return false;
@@ -562,7 +566,7 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
     if (dep_node.is_type<concatenation>() && (dep_node.can_be_optimized() || dep_node.is_runtime_skippable())) {
         return false;
     }
-    // M7: shape_of subgraphs and CPU impls (dynamic nodes that may land on CPU are a Phase 0.5 gap)
+    // M7: shape_of subgraphs and CPU impls (dynamic nodes that may land on CPU are not covered yet)
     const bool may_be_cpu = dep_node.get_selected_impl() ? dep_node.get_selected_impl()->is_cpu()
                                                           : dep_node.get_preferred_impl_type() == impl_types::cpu;
     return !dep_node.is_in_shape_of_subgraph() && !may_be_cpu;
@@ -582,7 +586,7 @@ int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node
                     continue;
                 }
 #ifdef ENABLE_ONEDNN_FOR_GPU
-                // F17 M8: only ever downgrade. A static node's attrs were frozen once; a live "eligible" answer that disagrees with the
+                // Frozen post-op type check: only ever downgrade. A static node's attrs were frozen once; a live "eligible" answer that disagrees with the
                 // frozen post-op type of THIS fused op (e.g. frozen binary_mul / binary_add) must not alias dst, because oneDNN was not
                 // told that src1 and dst coincide. Dynamic nodes rebuild their attrs from the same live predicate in update_impl; the
                 // impl actually used is checked at the binding points (primitive_inst::reused_eltw_alias_allowed).

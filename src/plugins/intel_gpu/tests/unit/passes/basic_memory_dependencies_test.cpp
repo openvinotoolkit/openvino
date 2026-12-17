@@ -206,10 +206,10 @@ TEST(basic_memory_dependencies, optimized_resample_to_onednn_sum_reuse_correctne
     ASSERT_LT(static_cast<size_t>(conv3_reused_idx), conv3_inst->dependencies().size());
     ASSERT_EQ(conv3_inst->dependencies()[conv3_reused_idx].first->id(), std::string("resample"));
 
-    // F19: the sum dst must already be bound to the (optimized-out) resample's final buffer at construction time,
+    // The sum dst must already be bound to the (optimized-out) resample's final buffer at construction time,
     // not only after the first execute().
     ASSERT_TRUE(engine.is_the_same_buffer(*resample_inst->output_memory_ptr(), *conv3_inst->output_memory_ptr()))
-        << "F19: conv3 sum dst is not bound to the resample output buffer right after network construction";
+        << "conv3 sum dst is not bound to the resample output buffer right after network construction";
 
     net.set_input_data("input", input_mem);
     auto outputs = net.execute();

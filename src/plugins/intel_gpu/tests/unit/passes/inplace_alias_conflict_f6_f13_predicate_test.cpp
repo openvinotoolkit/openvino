@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Helper-level tests of the F6/F13 production helpers. They need NO oneDNN device and never skip: is_or_becomes_output() and
-// is_external_buffer_root() are pure functions of node flags, users and node types (no fused sum is required).
+// Helper-level tests of the production helpers behind the rule that a sum must not write into an external or user-visible buffer. They need NO oneDNN device
+// and never skip: is_or_becomes_output() and is_external_buffer_root() are pure functions of node flags, users and node types (no fused sum is required).
 //
 // The predicate tests that need a fused eltwise sum (A3 before/after basic_memory_dependencies, view through a static
 // strided_slice, the DISABLED A4 case) live in inplace_alias_conflict_f6_f13_test.cpp: prepare_primitive_fusing only fuses

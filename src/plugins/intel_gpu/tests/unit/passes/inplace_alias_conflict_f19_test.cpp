@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Pre-0 F19: a static oneDNN sum writer W whose outer dependency is an optimized (view) node bound its dst at construction
-// to the view's private buffer, and was never re-pointed when the view was re-aliased to its owner in
-// network::allocate_primitives(). Fix: primitive_inst::rebind_reused_eltw_output(), sum only (binary_mul_inplace keeps its
-// private dst, see design section 9 R1).
+// Re-pointing the sum destination after optimized views are bound: a static oneDNN sum writer W whose outer dependency is an optimized (view) node bound its
+// dst at construction to the view's private buffer, and was never re-pointed when the view was re-aliased to its owner in network::allocate_primitives(). Fix:
+// primitive_inst::rebind_reused_eltw_output(), sum only (binary_mul_inplace keeps its private dst).
 //
 // Every sum test asserts, after network construction and BEFORE the first execute():
 //   same_buffer(W.out, dep.out) == 1
@@ -208,7 +207,7 @@ void run_sum_case(const f19_graph& g, const std::function<f19_graph()>& make_gra
     ASSERT_GE(w_inst->get_reused_eltw_dep_idx(), 0);
     const bool same = engine.is_the_same_buffer(*w_inst->output_memory_ptr(), *dep_inst->output_memory_ptr());
     std::cout << "[" << tag << "] same_buffer(W.out, dep.out) before execute = " << same << std::endl;
-    EXPECT_EQ(same, o.expect_same_buffer) << "I-F19-1 violated: sum dst is not bound to the dependency buffer after construction";
+    EXPECT_EQ(same, o.expect_same_buffer) << "sum dst is not bound to the dependency buffer after construction";
 
     auto res = run_net(net, engine, g);
     auto rcfg = ref_config(engine, g.custom_outputs);
@@ -298,7 +297,7 @@ TEST(inplace_alias_conflict_f19, F19_resample_view_bound_at_construction) {
     run_sum_case(g, make, "F19_resample", "conv3", "resample", o);
 }
 
-// 1b. strided_slice view of an internal producer (the F6h topology) in an independent form, plus the can_share_buffer guard
+// 1b. strided_slice view of an internal producer (the F6h test topology) in an independent form, plus the can_share_buffer guard
 // on the sum root.
 TEST(inplace_alias_conflict_f19, F19_strided_slice_view_of_internal_producer) {
     SKIP_IF_NO_IMMAD();
@@ -394,8 +393,9 @@ TEST(inplace_alias_conflict_f19, F19_two_writers_through_views_po_order) {
     expect_match(res, run_net(net_ref, engine, gref), "F19_two_writers");
 }
 
-// 5. Guard: binary_mul_inplace through a view of O, O has another reader after W. F19 must NOT bind W's dst to O. After F17 the
-// in-place mul is rejected altogether (dep V is a view, M1): the mul must be fused and get_reused_eltwmem_idx must be -1. This test never skips on "mul did not fuse": that is a failure of the topology.
+// 5. Guard: binary_mul_inplace through a view of O, O has another reader after W. Re-pointing the sum destination must NOT bind W's dst to O. With the
+// binary_mul_inplace eligibility rules the in-place mul is rejected altogether (dep V is a view, M1): the mul must be fused and get_reused_eltwmem_idx must be
+// -1. This test never skips on "mul did not fuse": that is a failure of the topology.
 TEST(inplace_alias_conflict_f19, F19_mul_inplace_into_view_guard) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
@@ -435,15 +435,16 @@ TEST(inplace_alias_conflict_f19, F19_mul_inplace_into_view_guard) {
     auto& W = prog->get_node("W");
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
     ASSERT_NE(fused_eltw(W, eltwise_mode::prod), nullptr) << "the prod is expected to be fused into W\n" << flags;
-    EXPECT_EQ(fusing::get_reused_eltwmem_idx(W), -1) << "F17: a view dependency must not be aliased by binary_mul_inplace\n" << flags;
+    EXPECT_EQ(fusing::get_reused_eltwmem_idx(W), -1) << "binary_mul_inplace eligibility rules: a view dependency must not be aliased by binary_mul_inplace\n"
+                                                     << flags;
     // Not asserted: the frozen attrs. A no-op strided_slice becomes a view only AFTER the attribute freeze, so the freeze may still carry
     // binary_mul_inplace (the harmless direction: dst stays private). The binding points reject it, which is what is checked below.
     auto w = net.get_primitive("W");
     auto o = net.get_primitive("O");
-    EXPECT_EQ(w->get_reused_eltw_dep_idx(), -1) << "F19 must only record sum writers";
+    EXPECT_EQ(w->get_reused_eltw_dep_idx(), -1) << "re-pointing the sum destination is for sum writers only";
     EXPECT_FALSE(engine.is_the_same_buffer(*w->output_memory_ptr(), *o->output_memory_ptr()))
         << "mul writer dst must not be bound to O (O has another reader after W)";
-    // C4: no node of this graph other than a sum writer may carry a recorded reused dependency
+    // No node of this graph other than a sum writer may carry a recorded reused dependency
     for (auto* n : prog->get_processing_order()) {
         if (n->is_type<data>() || n->is_type<input_layout>()) {
             continue;
@@ -495,7 +496,7 @@ TEST(inplace_alias_conflict_f19, F19_crop_view_dep) {
     const bool is_sum = fused_eltw(W, eltwise_mode::sum) != nullptr && fusing::get_reused_eltwmem_idx(W) != -1;
     auto w = net.get_primitive("W");
     if (!is_sum) {
-        std::cout << "[F19_crop_view_dep] crop dep is not sum-eligible (unreachable for F19)\n";
+        std::cout << "[crop_view_dep] crop dep is not sum-eligible (unreachable for re-pointing the sum destination)\n";
         EXPECT_EQ(w->get_reused_eltw_dep_idx(), -1);
     } else {
         EXPECT_TRUE(engine.is_the_same_buffer(*w->output_memory_ptr(), *net.get_primitive("CR")->output_memory_ptr()));
@@ -515,7 +516,7 @@ TEST(inplace_alias_conflict_f19, F19_oooq_variant) {
     run_sum_case(g, [&] { return build_base(get_test_engine()); }, "F19_oooq", "W", "V", o);
 }
 
-// 8. F19-b: a static view whose owner is a dynamic node. At construction the owner has no memory (dep_memory_ptr == nullptr),
+// 8. A static view whose owner is a dynamic node. At construction the owner has no memory (dep_memory_ptr == nullptr),
 // so the writer cannot be rebound; after the owner's runtime allocation the view is re-pointed and W's dst is stale.
 // Try to reproduce: O is a dynamic FC (dynamic batch input), V = static-shaped no-op strided_slice of it is impossible
 // (V's shape derives from O). A static view of a dynamic owner needs a shape-agnostic view whose output shape is static
@@ -548,10 +549,10 @@ TEST(inplace_alias_conflict_f19, F19b_static_view_of_dynamic_owner) {
     const auto* desc = fused_eltw(W, eltwise_mode::sum);
     const bool v_dynamic = prog->get_node("V").is_dynamic();
     const bool is_sum = desc != nullptr && fusing::get_reused_eltwmem_idx(W) != -1;
-    std::cout << "[F19b] V.is_dynamic=" << v_dynamic << " W_is_sum=" << is_sum << "\n";
+    std::cout << "[dynamic_owner_view] V.is_dynamic=" << v_dynamic << " W_is_sum=" << is_sum << "\n";
     // Not reproducible when V is dynamic (the sum is rejected for a dynamic dependency).
     EXPECT_TRUE(v_dynamic);
-    EXPECT_FALSE(is_sum) << "static sum with a dynamic-owner view: F19-b is reproducible, mark DISABLED and file separately\n" << flags;
+    EXPECT_FALSE(is_sum) << "static sum with a dynamic-owner view: the stale destination is reproducible, mark DISABLED and file separately\n" << flags;
 }
 
 // 9. The sum dependency is a view whose owner is an in-place concat holder.

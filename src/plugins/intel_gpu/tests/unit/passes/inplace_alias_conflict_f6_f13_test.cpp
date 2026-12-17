@@ -3,13 +3,14 @@
 //
 
 // Regression tests for
-//   F6:  a oneDNN sum must not write into a buffer the network does not own (constant, mutable_data, variable, a view of a
+//   sum must not write into an external or user-visible buffer: a oneDNN sum must not write into a buffer the network does not own (constant, mutable_data,
+//   variable, a view of a
 //        graph input) or into a user-visible one (the sum dependency is a network output);
-//   F13: a oneDNN sum into a graph input_layout. input_layout_inst::set_data() swaps the input's memory but the writer's
+//   a oneDNN sum into a graph input_layout. input_layout_inst::set_data() swaps the input's memory but the writer's
 //        dst stays bound to the placeholder allocated at network build (primitive_inst.cpp ~2886-2898), so the writer
 //        reads an uninitialised / stale buffer instead of the real input. Eager inputs (scalar or blocked layouts,
 //        input_layout.cpp:15-25) have the identical defect.
-// Plus a follow-up of F10/F11: a cascaded in-place concat slot.
+// Plus a cascaded in-place concat slot (the concat-slot and view-read rules).
 //
 // Every oneDNN test asserts the CORRECT behavior and the consistency chain
 //   frozen_sum(W) == (get_add_fusing_type(W, desc, exact) == sum) == (get_reused_eltwmem_idx(W) != -1)
@@ -339,7 +340,7 @@ void run_f6(dep_kind kind, bool expect_sum) {
     }
     // vacuity guard: the pre-fix predicate accepts this sum. Not applicable when the owner is a network input or variable
     // state: master's dep_is_network_input_or_state already rejects those in every query mode, so these kinds pin the
-    // behaviour (binary add, correct numbers) rather than discriminate the F6/F13 guard.
+    // behaviour (binary add, correct numbers) rather than discriminate the external or user-visible buffer guard.
     const bool owner_is_input_or_state = kind == dep_kind::input || kind == dep_kind::view_of_input ||
                                          kind == dep_kind::strided_slice_view_of_input || kind == dep_kind::read_value_dep;
     if (!owner_is_input_or_state) {
@@ -552,14 +553,14 @@ cascade_graph build_cascade(engine& eng) {
 
 }  // namespace
 
-// ---------------------------------------------------------------- F13
+// ---------------------------------------------------------------- sum into an input_layout
 
-// W sums into a single-user input_layout. This is the ARBITER of the F13 analysis (it reverses upstream ceedce643f).
+// W sums into a single-user input_layout. This is the ARBITER of the external-buffer analysis (it reverses upstream ceedce643f).
 TEST(inplace_alias_conflict_f6_f13, F13_sum_into_single_user_input) {
     run_f6(dep_kind::input, /*expect_sum=*/false);
 }
 
-// ---------------------------------------------------------------- F6
+// ---------------------------------------------------------------- sum into external or visible buffers
 
 TEST(inplace_alias_conflict_f6_f13, F6a_sum_dep_is_network_output) {
     run_f6(dep_kind::output, /*expect_sum=*/false);
@@ -589,7 +590,7 @@ TEST(inplace_alias_conflict_f6_f13, F6_control_internal_dep) {
 
 // ---------------------------------------------------------------- follow-up: cascaded concat slot
 
-// F10 through nested in-place concats: the sum dependency C2 holds C1, whose slot P has a late reader R.
+// The concat-slot rule through nested in-place concats: the sum dependency C2 holds C1, whose slot P has a late reader R.
 TEST(inplace_alias_conflict_f6_f13, F10_cascaded_concat_slot_late_reader) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
@@ -673,7 +674,7 @@ TEST(inplace_alias_conflict_f6_f13, F6_A3_control_writer_not_output_keeps_sum) {
     EXPECT_TRUE(fusing::get_add_fusing_type(*w, *desc) == add_fusing_type::sum);
 }
 
-// Follow-up of F10/F11: the writer reads the sum dependency through a static no-op strided_slice (a post-freeze view).
+// The view-read rule: the writer reads the sum dependency through a static no-op strided_slice (a post-freeze view).
 // (A view through a plain reorder cannot be built at predicate level: a surviving reorder changes dtype/format, which
 // already forbids the sum, and an identical one is removed.)
 TEST(inplace_alias_conflict_f6_f13, F11_self_read_through_static_strided_slice_view) {
@@ -691,7 +692,7 @@ TEST(inplace_alias_conflict_f6_f13, F11_self_read_through_static_strided_slice_v
         << "writer reads the sum dependency through a view (strided_slice) but sum was accepted";
 }
 
-// ---------------------------------------------------------------- Step 7 follow-ups: path nodes, md cascade
+// ---------------------------------------------------------------- path nodes, md cascade
 
 namespace {
 
@@ -784,9 +785,9 @@ TEST(inplace_alias_conflict_f6_f13, F6_control_internal_view_keeps_sum) {
     run_view_owner(view_owner_variant::control_internal, /*expect_sum=*/true, /*check_runtime=*/false);
 }
 
-// F19 (test name keeps the historical F6h): when the sum dependency is a view (no-op strided_slice) of an internal producer,
-// W's dst was bound at construction to the view's private buffer and never re-pointed. Fixed by
-// primitive_inst::rebind_reused_eltw_output() (called from network::allocate_primitives). See the F19 design doc.
+// Re-pointing the sum destination after optimized views are bound (the test name keeps its historical label): when the sum dependency is a view (no-op
+// strided_slice) of an internal producer, W's dst was bound at construction to the view's private buffer and never re-pointed. Fixed by
+// primitive_inst::rebind_reused_eltw_output() (called from network::allocate_primitives). See the destination re-pointing in network::allocate_primitives().
 TEST(inplace_alias_conflict_f6_f13, F6h_sum_into_view_of_internal_producer_runtime) {
     run_view_owner(view_owner_variant::control_internal, /*expect_sum=*/true, /*check_runtime=*/true);
 }
@@ -950,11 +951,11 @@ TEST(inplace_alias_conflict_f6_f13, sum_writer_viewed_by_output_reshape_with_use
     EXPECT_FALSE(frozen_sum(fc));
 }
 
-// A4: DISABLED. Downstream output view members of the owner's class are not checked in Pre-0: D has an output view
+// A4: DISABLED. Downstream output view members of the owner's class are not checked by the current predicate: D has an output view
 // (reshape outV) that reads D's buffer after W has written the sum into it.
-// Deferred to Phase 1a war_safe (virtual reader for output members).
+// Deferred to a later write-after-read analysis (virtual reader for output members).
 // NOTE: as written the topology does not reach a fused sum (the vacuity guard in get_misc_writer fails because D has three
-// users: outV, X and W), so it needs a redesign together with the Phase 1a war_safe work before it can be enabled.
+// users: outV, X and W), so it needs a redesign together with that analysis before it can be enabled.
 TEST(inplace_alias_conflict_f6_f13, DISABLED_A4_downstream_output_view_member_of_owner_class) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {

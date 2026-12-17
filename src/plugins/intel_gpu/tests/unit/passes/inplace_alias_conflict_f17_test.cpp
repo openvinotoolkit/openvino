@@ -2,25 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Pre-0 F17: alias eligibility of binary_mul_inplace (oneDNN FC with a fused eltwise prod; dst may be bound to the post-op src1).
+// Alias eligibility of binary_mul_inplace (oneDNN FC with a fused eltwise prod; dst may be bound to the post-op src1).
 //
 // Fix under test:
-//   * can_use_mul_inplace rules M0..M7 (dep must own its buffer, not be an external root / output / concat / view, single port-0
-//     reader, ...), M3b/M3c on the forward view chain of the writer;
-//   * M8: for a static node the frozen post-op type of the fused op must agree (frozen AND live);
+//   * can_use_mul_inplace rules (dep must own its buffer, not be an external root / output / concat / view, single port-0
+//     reader, ...), including the forward view chain of the writer;
+//   * frozen post-op type check: for a static node the frozen post-op type of the fused op must agree (frozen AND live);
 //   * primitive_inst::reused_eltw_alias_allowed: dst may only be bound while the ACTUAL impl is a oneDNN impl compiled with
 //     binary_mul_inplace for that post-op, and a stale alias is dropped on every non-binding path (explicit flag).
 //
 // Every "rejected" case asserts, in this order:
-//   1. vacuity: the pre-F17 conditions (M0) on the dependency accept the fusion, i.e. the test would not pass vacuously. Exception T5b:
-//      there W is already an output after build_program (basic_memory_dependencies promoted it), so the LIVE M0 rejects it; what T5b
+//   1. vacuity: the basic conditions of the rules on the dependency accept the fusion, i.e. the test would not pass vacuously. Exception
+//      (writer becomes an output through a mutable_data user): there W is already an output after build_program
+//      (basic_memory_dependencies promoted it), so the LIVE basic conditions reject it; what that test
 //      checks is that the FROZEN attrs (computed before that promotion) carry no binary_mul_inplace;
 //   2. the oneDNN attrs frozen for W carry no binary_mul_inplace;
 //   3. get_reused_eltwmem_idx(W) == -1 and W.out is not the dependency buffer;
 //   4. outputs equal the non-optimized reference on two rounds, and user-visible input/state buffers are untouched.
 //
-// Tests that could not be constructed with the available primitives (T9 other-port variant, T10, T12, T15 variants and the static
-// resample view of T3) are listed at the end of the file with the reason.
+// Tests that could not be constructed with the available primitives (the other-port variants, CPU/shape_of dependencies, the runtime-skippable reorder variant
+// and the static resample view) are listed at the end of the file with the reason.
 
 #include "test_utils.h"
 
@@ -231,13 +232,13 @@ void expect_match(const std::map<std::string, std::vector<float>>& got, const st
 // ----------------------------------------------------------------------------------------------------------------------------
 
 enum class dep_kind {
-    input,                  // T2a: dep is a single-user input_layout
-    view_of_input,          // T2b: dep is reshape(input)
-    view_of_o_with_reader,  // T3b: dep is a no-op strided_slice of O, O has a later reader
-    mutable_data_dep,       // T6a
-    concat_holder,          // T7: dep is an in-place concat
-    output_dep,             // T5a: dep is a network output
-    writer_md_output        // T5b: W becomes an output through a mutable_data user
+    input,                  // dep is a single-user input_layout
+    view_of_input,          // dep is reshape(input)
+    view_of_o_with_reader,  // dep is a no-op strided_slice of O, O has a later reader
+    mutable_data_dep,       // dep is a mutable_data
+    concat_holder,          // dep is an in-place concat
+    output_dep,             // dep is a network output
+    writer_md_output        // W becomes an output through a mutable_data user
 };
 
 mul_graph build_static(engine& eng, dep_kind kind, memory::ptr md_mem) {
@@ -341,7 +342,7 @@ void run_static_rejected(dep_kind kind, const std::string& tag, QueueTypes queue
     ASSERT_NE(desc, nullptr) << "W has no fused eltwise prod\n" << flags;
     auto& DEP = W.get_dependency(desc->outer_dep_start_idx);
     ASSERT_EQ(DEP.id(), g.dep_id) << flags;
-    // vacuity: M0 (the pre-F17 condition set) accepts
+    // vacuity: the basic conditions of the rules accept
     ASSERT_EQ(DEP.get_users().size(), 1u) << flags;
     ASSERT_FALSE(DEP.is_constant()) << flags;
     if (kind == dep_kind::view_of_input || kind == dep_kind::view_of_o_with_reader) {
@@ -357,7 +358,7 @@ void run_static_rejected(dep_kind kind, const std::string& tag, QueueTypes queue
         ASSERT_TRUE(W.is_output()) << "W is expected to become an output through mutable_data\n" << flags;
     }
 
-    // A no-op strided_slice only becomes a view AFTER the attribute freeze, so the freeze (settled_only M1) may still have compiled
+    // A no-op strided_slice only becomes a view AFTER the attribute freeze, so the freeze (settled_only view check) may still have compiled
     // binary_mul_inplace for it. That is the harmless direction (dst stays private, src1 is passed as an ordinary operand); the live
     // predicate and the binding points must reject it.
     if (kind != dep_kind::view_of_o_with_reader) {
@@ -365,7 +366,7 @@ void run_static_rejected(dep_kind kind, const std::string& tag, QueueTypes queue
     }
     EXPECT_EQ(fusing::get_reused_eltwmem_idx(W), -1) << flags;
     auto w = net.get_primitive("W");
-    EXPECT_EQ(w->get_reused_eltw_dep_idx(), -1) << "F19 (sum only) must not record a mul writer";
+    EXPECT_EQ(w->get_reused_eltw_dep_idx(), -1) << "re-pointing the sum destination after optimized views are bound (sum only) must not record a mul writer";
     if (kind != dep_kind::writer_md_output) {
         auto dep = net.get_primitive(g.dep_id);
         if (dep->outputs_allocated() && w->outputs_allocated()) {
@@ -406,31 +407,31 @@ void run_static_rejected(dep_kind kind, const std::string& tag, QueueTypes queue
 }
 
 TEST(inplace_alias_conflict_f17, T2a_static_dep_is_input_layout) {
-    run_static_rejected(dep_kind::input, "T2a");
+    run_static_rejected(dep_kind::input, "input_dep");
 }
 TEST(inplace_alias_conflict_f17, T2b_static_dep_is_view_of_input) {
-    run_static_rejected(dep_kind::view_of_input, "T2b");
+    run_static_rejected(dep_kind::view_of_input, "view_of_input");
 }
 TEST(inplace_alias_conflict_f17, T3b_static_dep_is_view_of_o_with_later_reader) {
-    run_static_rejected(dep_kind::view_of_o_with_reader, "T3b");
+    run_static_rejected(dep_kind::view_of_o_with_reader, "view_of_o_with_reader");
 }
 TEST(inplace_alias_conflict_f17, T5a_static_dep_is_output) {
-    run_static_rejected(dep_kind::output_dep, "T5a");
+    run_static_rejected(dep_kind::output_dep, "output_dep");
 }
 TEST(inplace_alias_conflict_f17, T5b_static_writer_becomes_output_through_mutable_data) {
-    run_static_rejected(dep_kind::writer_md_output, "T5b");
+    run_static_rejected(dep_kind::writer_md_output, "writer_md_output");
 }
 TEST(inplace_alias_conflict_f17, T6a_static_dep_is_mutable_data) {
-    run_static_rejected(dep_kind::mutable_data_dep, "T6a");
+    run_static_rejected(dep_kind::mutable_data_dep, "mutable_data_dep");
 }
 TEST(inplace_alias_conflict_f17, T7_static_dep_is_in_place_concat) {
-    run_static_rejected(dep_kind::concat_holder, "T7");
+    run_static_rejected(dep_kind::concat_holder, "concat_holder");
 }
 TEST(inplace_alias_conflict_f17, T11_ooo_queue_dep_is_input_layout) {
-    run_static_rejected(dep_kind::input, "T11", QueueTypes::out_of_order);
+    run_static_rejected(dep_kind::input, "ooo_input_dep", QueueTypes::out_of_order);
 }
 
-// T6b: dep is a read_value. Structural only (no variable set up): the freeze and the live predicate must both reject.
+// dep is a read_value. Structural only (no variable set up): the freeze and the live predicate must both reject.
 TEST(inplace_alias_conflict_f17, T6b_static_dep_is_read_value) {
     F17_SKIP_IF_NO_IMMAD();
     auto& engine = get_test_engine();
@@ -518,7 +519,7 @@ TEST_P(f17_c1, mul_inplace_still_taken_and_allowed) {
 
     auto& fc_node = net.get_program()->get_node("fc");
     const auto idx = fusing::get_reused_eltwmem_idx(fc_node);
-    ASSERT_NE(idx, -1) << "F17 must keep the in-place mul for a private, single-reader dependency";
+    ASSERT_NE(idx, -1) << "binary_mul_inplace eligibility rules must keep the in-place mul for a private, single-reader dependency";
     ASSERT_EQ(fc_node.get_dependency(idx).id(), "mul_data");
     // dynamic nodes build their attrs and impl at the first execute; the frozen list and the impl exist only for static nodes here
     if (!dynamic) {
@@ -593,7 +594,7 @@ TEST_P(f17_c2, gated_mlp_keeps_inplace) {
     }
     ASSERT_NE(writer, nullptr) << "the gating prod was not fused into an FC\n" << flags;
     const auto idx = fusing::get_reused_eltwmem_idx(*writer);
-    ASSERT_NE(idx, -1) << "F17 must keep the in-place mul of the gated MLP\n" << flags;
+    ASSERT_NE(idx, -1) << "binary_mul_inplace eligibility rules must keep the in-place mul of the gated MLP\n" << flags;
     auto w_inst = net.get_primitive(writer->id());
     if (!dynamic) {
         EXPECT_TRUE(frozen_has_mul_inplace(*writer));
@@ -626,7 +627,7 @@ INSTANTIATE_TEST_SUITE_P(smoke, f17_c2, ::testing::Bool(), [](const ::testing::T
 // Dynamic rejected cases
 // ----------------------------------------------------------------------------------------------------------------------------
 
-// T1: dynamic, dep is a single-user input_layout. Pre-fix, realloc binds dst to the user input memory and the FC writes into it.
+// Dynamic, dep is a single-user input_layout. Pre-fix, realloc binds dst to the user input memory and the FC writes into it.
 // Also covers "stale write": the same shape on the next round writes into the previous round's user memory.
 TEST(inplace_alias_conflict_f17, T1_dynamic_dep_is_input_layout) {
     F17_SKIP_IF_NO_IMMAD();
@@ -653,7 +654,7 @@ TEST(inplace_alias_conflict_f17, T1_dynamic_dep_is_input_layout) {
     }
     ASSERT_NE(fcp, nullptr) << dump_flags(*prog);
     const std::string fc_id = fcp->id();
-    std::cout << "[T1] writer=" << fc_id << " reused_idx=" << fusing::get_reused_eltwmem_idx(*fcp) << "\n" << dump_flags(*prog);
+    std::cout << "[dyn_input_dep] writer=" << fc_id << " reused_idx=" << fusing::get_reused_eltwmem_idx(*fcp) << "\n" << dump_flags(*prog);
     ASSERT_EQ(fcp->get_preferred_impl_type(), impl_types::onednn);
     EXPECT_FALSE(frozen_has_mul_inplace(*fcp));
     EXPECT_EQ(fusing::get_reused_eltwmem_idx(*fcp), -1);
@@ -681,7 +682,7 @@ TEST(inplace_alias_conflict_f17, T1_dynamic_dep_is_input_layout) {
     }
 }
 
-// T4: dynamic, dep is a view (reshape) of O and O has a later reader. A runtime-skipped / optimized view makes the dep buffer O's buffer.
+// Dynamic, dep is a view (reshape) of O and O has a later reader. A runtime-skipped / optimized view makes the dep buffer O's buffer.
 TEST(inplace_alias_conflict_f17, T4_dynamic_dep_is_view_of_o_with_later_reader) {
     F17_SKIP_IF_NO_IMMAD();
     auto& engine = get_test_engine();
@@ -736,12 +737,12 @@ TEST(inplace_alias_conflict_f17, T4_dynamic_dep_is_view_of_o_with_later_reader) 
     }
 }
 
-// T13: two dynamic FCs with identical parameters. W_b (dep = input_layout) rejects the in-place mul and runs first, W_a (dep = private
+// Two dynamic FCs with identical parameters. W_b (dep = input_layout) rejects the in-place mul and runs first, W_a (dep = private
 // activation) accepts it. If W_a's impl comes out of the static impls cache compiled for W_b, it carries a plain binary_mul and must
 // not alias dst. Invariant checked each round: alias <=> the actual impl is compiled with binary_mul_inplace; outputs are exact.
 // Observation on the dev machine: W_a ends up with a plain-mul impl and does not alias in any round, which is consistent with a static
 // impls cache hit on W_b's impl (the cache key does not cover oneDNN post-op structure). This test cannot prove the cache was hit; the
-// opposite order (W_a compiled first and aliasing, existence of an aliased round) is T13b below.
+// opposite order (W_a compiled first and aliasing, existence of an aliased round) is the test after the cascade tests below.
 TEST(inplace_alias_conflict_f17, T13_dynamic_shared_impl_cache_alias_implies_inplace_impl) {
     F17_SKIP_IF_NO_IMMAD();
     auto& engine = get_test_engine();
@@ -787,7 +788,7 @@ TEST(inplace_alias_conflict_f17, T13_dynamic_shared_impl_cache_alias_implies_inp
         auto got = run_net(net, ins, {"out"});
         trim_map(ref, batch * 32);
         trim_map(got, batch * 32);
-        expect_match(got, ref, "T13/batch" + std::to_string(batch));
+        expect_match(got, ref, "shared_params/batch" + std::to_string(batch));
         auto wa_inst = net.get_primitive("W_a");
         auto dep_inst = net.get_primitive("mul_a");
         const bool aliased = engine.is_the_same_buffer(*wa_inst->output_memory_ptr(), *dep_inst->output_memory_ptr());
@@ -795,7 +796,7 @@ TEST(inplace_alias_conflict_f17, T13_dynamic_shared_impl_cache_alias_implies_inp
         // ground truth, independent of reused_eltw_alias_allowed: W_a carries exactly one post-op (the prod), a binary at slot 0
         ASSERT_NE(wa_inst->get_impl(), nullptr);
         const bool impl_inplace = wa_inst->get_impl()->is_binary_mul_inplace_post_op({post_op_kind::binary}, 0);
-        std::cout << "[T13] batch=" << batch << " aliased=" << aliased << " allowed=" << allowed << " impl_compiled_inplace=" << impl_inplace
+        std::cout << "[shared_params] batch=" << batch << " aliased=" << aliased << " allowed=" << allowed << " impl_compiled_inplace=" << impl_inplace
                   << std::endl;
         EXPECT_EQ(wa_inst->get_fused_primitives_onednn().size(), 1u) << "the {binary},0 ground-truth call assumes W_a has exactly one post-op";
         if (aliased) {
@@ -810,10 +811,10 @@ TEST(inplace_alias_conflict_f17, T13_dynamic_shared_impl_cache_alias_implies_inp
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------
-// C1 / C2 unit tests and M8
+// Impl cache key and stale alias unit tests, and the frozen post-op type check
 // ----------------------------------------------------------------------------------------------------------------------------
 
-// C1: reused_eltw_alias_allowed is fail-safe on a structural mismatch between the node-side post-op list and the compiled attrs.
+// reused_eltw_alias_allowed is fail-safe on a structural mismatch between the node-side post-op list and the compiled attrs.
 TEST(inplace_alias_conflict_f17, C1_structural_mismatch_is_not_allowed) {
     F17_SKIP_IF_NO_IMMAD();
     auto& engine = get_test_engine();
@@ -857,7 +858,7 @@ TEST(inplace_alias_conflict_f17, C1_structural_mismatch_is_not_allowed) {
     EXPECT_TRUE(fc->reused_eltw_alias_allowed(idx));
 }
 
-// C2: when the alias becomes illegal in a later round (here: the live predicate turns false because the dependency is now an output),
+// When the alias becomes illegal in a later round (here: the live predicate turns false because the dependency is now an output),
 // dst must be handed a private buffer instead of keeping the stale alias.
 TEST(inplace_alias_conflict_f17, C2_dynamic_stale_alias_is_dropped) {
     F17_SKIP_IF_NO_IMMAD();
@@ -900,7 +901,7 @@ TEST(inplace_alias_conflict_f17, C2_dynamic_stale_alias_is_dropped) {
     };
     run_round(16, true, false);
     run_round(16, true, false);
-    // flip the live predicate (M3: dep becomes a network output); the frozen attrs and the impl are unchanged
+    // flip the live predicate (dep becomes a network output); the frozen attrs and the impl are unchanged
     const std::string dep_id = fc_node.get_dependency(idx).id();
     prog->get_node(dep_id).set_output(true);
     ASSERT_EQ(fusing::get_reused_eltwmem_idx(fc_node), -1);
@@ -910,7 +911,7 @@ TEST(inplace_alias_conflict_f17, C2_dynamic_stale_alias_is_dropped) {
     run_round(16, false, true);
 }
 
-// T8 / M8: frozen binary_mul, live "in place". FC fused [prod(A), prod(B)]: the freeze gives A the in-place slot and B a plain
+// Frozen post-op type check: frozen binary_mul, live "in place". FC fused [prod(A), prod(B)]: the freeze gives A the in-place slot and B a plain
 // binary_mul. If A is rejected live afterwards, B passes the live predicate but must not be aliased (oneDNN was never told).
 TEST(inplace_alias_conflict_f17, T8_frozen_binary_mul_live_inplace_is_not_aliased) {
     F17_SKIP_IF_NO_IMMAD();
@@ -978,10 +979,10 @@ TEST(inplace_alias_conflict_f17, T8_frozen_binary_mul_live_inplace_is_not_aliase
     mul_graph gref;
     make_graph(gref);
     network net_ref(engine, gref.t, ref_config(engine, {}));
-    expect_match(got, run_net(net_ref, ins, gref.outs), "T8");
+    expect_match(got, run_net(net_ref, ins, gref.outs), "frozen_mul_live_inplace");
 }
 
-// T14: cascades. [sum(S) rejected by F6, mul(M) accepted] and [mul(M) accepted, sum(S) rejected]: the in-place slot is the mul and the
+// Cascades. [sum(S) rejected by the external/visible-buffer rule, mul(M) accepted] and [mul(M) accepted, sum(S) rejected]: the in-place slot is the mul and the
 // returned index must belong to it. [sum accepted, mul accepted]: the sum takes the slot, the mul is a plain binary_mul (not aliased).
 enum class cascade { sum_rejected_then_mul, mul_then_sum_rejected, sum_then_mul_both_ok };
 
@@ -1001,7 +1002,7 @@ void run_cascade(cascade kind, const std::string& tag) {
             g.inputs.push_back({"is", sh});
             t.add(activation("S", input_info("is"), activation_func::abs));
         } else {
-            t.add(input_layout("S", layout{sh, data_types::f16, format::bfyx}));  // external: F6 rejects the sum
+            t.add(input_layout("S", layout{sh, data_types::f16, format::bfyx}));  // external: the external/visible-buffer rule rejects the sum
             g.inputs.push_back({"S", sh});
         }
         t.add(data("wW", make_weights(engine, 16, 16, 0)));
@@ -1037,7 +1038,8 @@ void run_cascade(cascade kind, const std::string& tag) {
     EXPECT_TRUE(same_buf(engine, *w, *net.get_primitive(expected_dep)));
     const std::string other = expected_dep == "S" ? "M" : "S";
     EXPECT_FALSE(same_buf(engine, *w, *net.get_primitive(other)));
-    // C4: F19 (sum only) must never record a prod writer; here it may record the sum case only
+    // Re-pointing the sum destination after optimized views are bound is for sum writers only: it must never record a prod writer; here it may record the sum
+    // case only
     if (kind != cascade::sum_then_mul_both_ok) {
         EXPECT_EQ(w->get_reused_eltw_dep_idx(), -1);
     }
@@ -1055,16 +1057,16 @@ void run_cascade(cascade kind, const std::string& tag) {
 }
 
 TEST(inplace_alias_conflict_f17, T14a_cascade_sum_rejected_then_mul) {
-    run_cascade(cascade::sum_rejected_then_mul, "T14a");
+    run_cascade(cascade::sum_rejected_then_mul, "sum_rejected_then_mul");
 }
 TEST(inplace_alias_conflict_f17, T14b_cascade_mul_then_sum_rejected) {
-    run_cascade(cascade::mul_then_sum_rejected, "T14b");
+    run_cascade(cascade::mul_then_sum_rejected, "mul_then_sum_rejected");
 }
 TEST(inplace_alias_conflict_f17, T14c_cascade_sum_then_mul_mul_stays_plain) {
-    run_cascade(cascade::sum_then_mul_both_ok, "T14c");
+    run_cascade(cascade::sum_then_mul_both_ok, "sum_then_mul_both_ok");
 }
 
-// T13b: the same shared-parameter pair in the opposite order. W_b consumes W_a's result, so W_a (dep = private activation) runs and is
+// The same shared-parameter pair in the opposite order. W_b consumes W_a's result, so W_a (dep = private activation) runs and is
 // compiled first; W_b (dep = input_layout) rejects the alias afterwards. Existence check: W_a MUST alias in every round and its impl must
 // be compiled in place; W_b must not alias (an in-place impl taken from the cache is the harmless direction for W_b).
 TEST(inplace_alias_conflict_f17, T13b_dynamic_first_writer_aliases_second_rejects) {
@@ -1108,7 +1110,7 @@ TEST(inplace_alias_conflict_f17, T13b_dynamic_first_writer_aliases_second_reject
         auto got = run_net(net, ins, {"out"});
         trim_map(ref, batch * 64);
         trim_map(got, batch * 64);
-        expect_match(got, ref, "T13b/batch" + std::to_string(batch));
+        expect_match(got, ref, "shared_params_reversed/batch" + std::to_string(batch));
         auto wa_inst = net.get_primitive("W_a");
         EXPECT_EQ(wa_inst->get_fused_primitives_onednn().size(), 1u);
         ASSERT_NE(wa_inst->get_impl(), nullptr);
@@ -1118,7 +1120,7 @@ TEST(inplace_alias_conflict_f17, T13b_dynamic_first_writer_aliases_second_reject
     }
 }
 
-// Pool block -> alias transition (Step 6 Medium-1): the first round runs with the alias rejected (dep flagged as output while the
+// Pool block -> alias transition: the first round runs with the alias rejected (dep flagged as output while the
 // network is built, so W's dst is a pool/private block), then the dep stops being an output and the next shape binds the alias. The
 // downstream dynamic users (softmax, sum) read W every round; outputs must stay correct and the executor must see the new dst.
 TEST(inplace_alias_conflict_f17, T17_dynamic_alias_established_after_first_round) {
@@ -1165,20 +1167,20 @@ TEST(inplace_alias_conflict_f17, T17_dynamic_alias_established_after_first_round
 }
 
 // Not constructed (reasons):
-//  * M3c (W is a slot of an in-place concat): tried a static graph (W onednn FC, batch 1, feature-axis concat with an activation sibling,
+//  * W is a slot of an in-place concat): tried a static graph (W onednn FC, batch 1, feature-axis concat with an activation sibling,
 //    oneDNN 64-byte offset satisfied); prepare_buffer_fusing still refuses to make the concat in-place (a fully_connected output does not
-//    pass the predecessor padding/availability checks), so the vacuity guard "concat is in place" fails. M3c is therefore a defensive rule
+//    pass the predecessor padding/availability checks), so the vacuity guard "concat is in place" fails. This rule is therefore a defensive rule
 //    for runtime-skippable/dynamic concats and has no test.
-//  * T3 (static resample view): resample needs a 4D/5D tensor while an FC writer produces 2D/3D, so no resample-viewed dependency can
-//    feed the prod of an FC. The same view-chain predicate is exercised through the strided_slice view (T3b) and reshape view (T2b).
-//    Source-level coverage of the resample rebind guard is the P6 change in resample.cpp (reused_eltw_alias_allowed on the user).
-//  * T9 (writer reads the dependency through another input or output port, M5/C6): with the dependency as the FC's own input the
+//  * static resample view: resample needs a 4D/5D tensor while an FC writer produces 2D/3D, so no resample-viewed dependency can
+//    feed the prod of an FC. The same view-chain predicate is exercised through the strided_slice view (strided_slice dependency tests) and reshape view
+//    (view-of-input test). Source-level coverage of the resample rebind guard is the P6 change in resample.cpp (reused_eltw_alias_allowed on the user).
+//  * writer reads the dependency through another input or output port: with the dependency as the FC's own input the
 //    prod is not fused at all (prepare_primitive_fusing refuses an eltwise whose other operand is the FC's ancestor), and the
 //    other-OUTPUT-PORT variant needs a multi-output producer with an f16 [32,16] port 1, which no unit-graph primitive provides.
-//  * T10 (dependency is port > 0 of a multi-output node): same reason (no f16 [32,16] port-1 producer available in a unit graph).
-//  * T12 (dependency is a CPU impl or in a shape_of subgraph): no CPU impl exists for f16 tensors that can feed an FC prod, and a
+//  * dependency is port > 0 of a multi-output node): same reason (no f16 [32,16] port-1 producer available in a unit graph).
+//  * dependency is a CPU impl or in a shape_of subgraph): no CPU impl exists for f16 tensors that can feed an FC prod, and a
 //    shape_of subgraph yields i32 shape data, which cannot be the prod operand of an FC output.
-//  * T15 (dynamic W whose forward view chain reaches an output through a runtime-skippable reorder): the output of a skippable
+//  * dynamic W whose forward view chain reaches an output through a runtime-skippable reorder): the output of a skippable
 //    reorder cannot be made reproducibly skippable from a unit topology (the flag is set per round by shape).
 
 }  // namespace

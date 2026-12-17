@@ -313,7 +313,7 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
         // Replacing the primary output means any borrowed remote permute view is no longer active.
         if (idx == 0) {
             _remote_permute_output_alias.reset();
-            // F17: an externally bound output is not the reused-dependency alias unless the caller says so afterwards
+            // An externally bound output is not the reused-dependency alias unless the caller says so afterwards
             _output_aliases_reused_eltw = false;
         }
     }
@@ -338,7 +338,7 @@ void primitive_inst::rebind_reused_eltw_output() {
     const auto dep_port = _node->get_dependency_with_port(_reused_eltw_dep_idx);
     const auto dep_inst = _network.get_primitive(dep_port.first->id());
     if (dep_port.second != 0) {
-        GPU_DEBUG_TRACE_DETAIL << id() << ": F19 reused eltw dep " << dep_port.first->id() << " has output port " << dep_port.second
+        GPU_DEBUG_TRACE_DETAIL << id() << ": reused eltw dep " << dep_port.first->id() << " has output port " << dep_port.second
                                << "; keep the constructor binding (unreachable: the sum predicate rejects a dependency on output port != 0)" << std::endl;
         return;
     }
@@ -356,11 +356,10 @@ void primitive_inst::rebind_reused_eltw_output() {
     }
     const auto& out_layout = _impl_params->get_output_layout(0);
 #ifndef NDEBUG
-    OPENVINO_ASSERT(dep_mem->size() >= out_layout.bytes_count(),
-                    "F19: dependency buffer of ", dep_inst->id(), " is smaller than the output of ", id());
+    OPENVINO_ASSERT(dep_mem->size() >= out_layout.bytes_count(), "dependency buffer of ", dep_inst->id(), " is smaller than the output of ", id());
 #endif
     auto new_mem = eng.reinterpret_buffer(*dep_mem, out_layout);
-    GPU_DEBUG_TRACE_DETAIL << id() << ": F19 rebind sum dst to output of " << dep_inst->id() << std::endl;
+    GPU_DEBUG_TRACE_DETAIL << id() << ": rebind sum dst to output of " << dep_inst->id() << std::endl;
     set_output_memory(new_mem, false, 0);
     _output_aliases_reused_eltw = true;
 }
@@ -387,8 +386,8 @@ bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
         return false;
     }
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    // The impl may be a clone from a cache whose key does not cover the oneDNN post-op structure (F17 C1), so the answer is taken from
-    // the compiled attrs of the actual impl and verified against this node's own post-op list.
+    // The impl may be a clone from a cache whose key does not cover the oneDNN post-op structure, so the answer is taken from the compiled
+    // attrs of the actual impl and verified against this node's own post-op list.
     if (!_impl || !_impl->is_onednn()) {
         return false;
     }
@@ -1587,7 +1586,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
 
     // binary_mul_inplace lets this FC's dst share the fused eltwise dep buffer (the post-op src1).
     // A static node binds that alias when its output is allocated; a dynamic node has to bind it here.
-    // F17: the alias is only legal while the ACTUAL impl is a oneDNN impl compiled with binary_mul_inplace for that post-op (an impl
+    // The alias is only legal while the ACTUAL impl is a oneDNN impl compiled with binary_mul_inplace for that post-op (an impl
     // cloned from the static impls cache may have been compiled for a node that rejected the in-place mul).
     int32_t reused_eltwmem_idx = -1;
     if (actual_layouts.size() == 1 && _impl && _impl->is_onednn()) {
@@ -1622,7 +1621,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
         // dst aliased the dependency buffer in an earlier round but must not now (impl changed, alias rejected, dependency too small):
         // drop the stale alias so the allocation below hands out a private buffer. Tracked by an explicit flag because the dependency
         // may have been re-allocated, which makes a buffer comparison unreliable.
-        GPU_DEBUG_TRACE_DETAIL << id() << ": F17 drop stale alias of the reused eltwise dependency" << std::endl;
+        GPU_DEBUG_TRACE_DETAIL << id() << ": drop stale alias of the reused eltwise dependency" << std::endl;
         clear_output_memory();
     }
 
@@ -3203,7 +3202,7 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             }
         }
 
-        // F17: a prod needs the actual impl to be compiled with binary_mul_inplace (no impl yet means not allowed). Checked before the
+        // A prod needs the actual impl to be compiled with binary_mul_inplace (no impl yet means not allowed). Checked before the
         // input_layout pre-allocation below, which must not happen for a rejected alias.
         const int32_t reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(node);
         const bool alias_ok = reused_eltwmem_idx != -1 && reused_eltw_alias_allowed(reused_eltwmem_idx);
@@ -3219,9 +3218,9 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             }
             auto& eltw_mem = eltw_inst->output_memory();
             auto new_mem = eltw_mem.get_engine()->reinterpret_buffer(eltw_mem, node.get_output_layout());
-            // F19: only a oneDNN sum writes into the dep buffer; remember it so allocate_primitives() can rebind dst once the
-            // dep (possibly an optimized view) has been re-pointed to its final owner. A binary_mul_inplace dst aliases its dependency as well,
-            // but the mul rules reject view dependencies, so that binding is already final and needs no rebind.
+            // Only a oneDNN sum writes into the dep buffer; remember it so allocate_primitives() can re-point dst once the dep
+            // (possibly an optimized view) has been re-pointed to its final owner. A binary_mul_inplace dst aliases its dependency
+            // as well, but the mul rules reject view dependencies, so that binding is already final and needs no rebind.
             if (!node.is_dynamic()) {
                 for (const auto& fused_op : node.get_fused_primitives()) {
                     if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() &&
