@@ -3,6 +3,7 @@
 //
 
 #include <memory>
+#include <tuple>
 
 #include "convolution_inst.h"
 #include "data_inst.h"
@@ -18,6 +19,7 @@
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "layout_optimizer.h"
+#include "openvino/core/type/bfloat16.hpp"
 #include "pass_manager.h"
 #include "permute_inst.h"
 #include "primitive_inst.h"
@@ -454,6 +456,53 @@ TEST(test_select_preferred_formats, onednn_dyn_conv_fp16_preferred_format) {
             << "ic=" << tc.ic << ", oc=" << tc.oc << ", kernel=" << conv_impl->get_kernel_name();
     }
 }
+
+class onednn_dyn_conv3d_bf16_preferred_format : public TestWithParam<std::tuple<int64_t, format::type>> {};
+
+TEST_P(onednn_dyn_conv3d_bf16_preferred_format, selects_input_format) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "BF16 oneDNN convolution requires immad support";
+    }
+
+    const auto [channels, expected_format] = GetParam();
+    constexpr int64_t batch = 480;
+    constexpr int64_t output_channels = 1024;
+    const layout weights_layout{ov::PartialShape{output_channels, channels, 2, 16, 16}, data_types::bf16, format::bfzyx};
+    auto weights = engine.allocate_memory(weights_layout);
+    set_values(weights, std::vector<ov::bfloat16>(weights->count(), ov::bfloat16(1.0F / 512)));
+
+    topology topo;
+    topo.add(input_layout("input", layout{ov::PartialShape{-1, channels, 2, 16, 16}, data_types::bf16, format::bfzyx}));
+    topo.add(data("weights", weights));
+    topo.add(convolution("conv", input_info("input"), "weights", "", 1, {2, 16, 16}, {1, 1, 1}, {0, 0, 0}, {0, 0, 0}, false));
+    topo.add(reorder("out", input_info("conv"), format::bfzyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topo, config);
+    const auto& conv_node = net.get_primitive("conv")->get_node();
+    ASSERT_TRUE(conv_node.is_dynamic());
+    ASSERT_EQ(conv_node.get_preferred_impl_type(), impl_types::onednn);
+    ASSERT_EQ(conv_node.get_input_layout(0).format, expected_format);
+
+    if (expected_format == format::bfzyx) {
+        auto input = engine.allocate_memory({ov::PartialShape{batch, channels, 2, 16, 16}, data_types::bf16, format::bfzyx});
+        set_values(input, std::vector<ov::bfloat16>(input->count(), ov::bfloat16(1.0F)));
+        net.set_input_data("input", input);
+        ASSERT_EQ(net.execute().count("out"), 1U);
+
+        const auto* impl = net.get_primitive("conv")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        EXPECT_TRUE(impl->is_onednn());
+        EXPECT_EQ(impl->get_kernel_name().find("ref"), std::string::npos) << impl->get_kernel_name();
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(test_select_preferred_formats,
+                         onednn_dyn_conv3d_bf16_preferred_format,
+                         Values(std::make_tuple(3, format::bfzyx), std::make_tuple(8, format::bfzyx), std::make_tuple(9, format::b_fs_zyx_fsv16)));
 
 TEST(test_select_preferred_formats, onednn_dyn_conv_16ch_reduce_mean_uses_onednn) {
     auto& engine = get_test_engine();
