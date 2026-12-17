@@ -599,6 +599,8 @@ jobs:
         include:
           - npu-platform: '3720'
             runner-label: 'mtl'
+          - npu-platform: '4000'
+            runner-label: 'lnl'
           - npu-platform: '5010'
             runner-label: 'ptl'
           - npu-platform: '5020'

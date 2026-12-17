@@ -23,7 +23,7 @@ on:
         required: false
         default: '{}'
       npu-platforms:
-        description: 'JSON list of NPU platforms, each runs on its own runner. The default is for the compile mode; in infer mode the runner must have that NPU, e.g. ["3720","5010","5020"]'
+        description: 'JSON list of NPU platforms, each runs on its own runner. The default is for the compile mode; in infer mode the runner must have that NPU, e.g. ["3720","4000","5010","5020"]'
         type: string
         required: false
         default: '["3720","4000","5010","5020","6010"]'
