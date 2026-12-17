@@ -44,51 +44,57 @@ OtdPerfCounters* get_perf_counters() {
     return &counters;
 }
 
+namespace {
+
+size_t checked_file_offset(ParallelWeightReader& reader, const SlicedTensor& tensor, size_t index) {
+    const auto file_size = reader.file_size();
+    OPENVINO_ASSERT(tensor.file_offset <= file_size && tensor.slice_size != 0 && index < (file_size - tensor.file_offset) / tensor.slice_size,
+                    "Read range out of OTD weight file for expert ",
+                    index);
+    return tensor.file_offset + index * tensor.slice_size;
+}
+
+}  // namespace
+
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot) {
     auto* perf = get_perf_counters();
     // Sources and slots outlive the device copies
     const bool blocking = exec_stream.get_queue_type() != cldnn::QueueTypes::in_order;
-    std::vector<uint8_t> payload;
+    cldnn::memory::ptr staging;
 
     for (const auto& tensor : tensors) {
         if (tensor.source) {
             tensor.slots->copy_from(exec_stream, *tensor.source, index * tensor.slice_size, slot * tensor.slice_size, tensor.slice_size, blocking);
             continue;
         }
-        const size_t weight_file_size = weight_reader.file_size();
-        const size_t src_offset = tensor.file_offset + (index * tensor.slice_size);
-        OPENVINO_ASSERT(src_offset <= weight_file_size && tensor.slice_size <= weight_file_size - src_offset,
-                        "Read range out of file: src_offset=",
-                        src_offset,
-                        ", slice_size=",
-                        tensor.slice_size,
-                        ", file_size=",
-                        weight_file_size,
-                        ", index=",
-                        index);
+        const auto src_offset = checked_file_offset(weight_reader, tensor, index);
         const auto dst_offset = slot * tensor.slice_size;
+        auto& engine = *tensor.slots->get_engine();
+        std::chrono::nanoseconds read_time{};
+        std::chrono::nanoseconds copy_time{};
         if (tensor.slots->get_allocation_type() == cldnn::allocation_type::usm_host &&
-            tensor.slots->get_engine()->get_device_info().dev_type == cldnn::device_type::integrated_gpu) {
+            engine.get_device_info().dev_type == cldnn::device_type::integrated_gpu) {
             const auto start = std::chrono::steady_clock::now();
             weight_reader.read(static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset, tensor.slice_size, src_offset);
-            if (perf) {
-                const auto elapsed = std::chrono::steady_clock::now() - start;
-                perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
-                                           std::memory_order_relaxed);
-                perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
+            read_time = std::chrono::steady_clock::now() - start;
+        } else {
+            if (!staging || staging->get_engine() != &engine || staging->size() < tensor.slice_size) {
+                const auto type = engine.supports_allocation(cldnn::allocation_type::usm_host) ? cldnn::allocation_type::usm_host
+                                                                                               : engine.get_lockable_preferred_memory_allocation_type();
+                const cldnn::layout layout{ov::Shape{1, 1, 1, tensor.slice_size}, cldnn::data_types::u8, cldnn::format::bfyx};
+                staging = engine.allocate_memory(layout, type, false);
             }
-            continue;
+            cldnn::mem_lock<char, cldnn::mem_lock_type::write> payload(staging, exec_stream);
+            const auto start = std::chrono::steady_clock::now();
+            weight_reader.read(payload.data(), tensor.slice_size, src_offset);
+            const auto read_done = std::chrono::steady_clock::now();
+            tensor.slots->copy_from(exec_stream, payload.data(), 0, dst_offset, tensor.slice_size, true);
+            read_time = read_done - start;
+            copy_time = std::chrono::steady_clock::now() - read_done;
         }
-        payload.resize(tensor.slice_size);
-        const auto t0 = std::chrono::steady_clock::now();
-        weight_reader.read(reinterpret_cast<char*>(payload.data()), tensor.slice_size, src_offset);
-        const auto t1 = std::chrono::steady_clock::now();
-        tensor.slots->copy_from(exec_stream, payload.data(), 0, dst_offset, tensor.slice_size, true);
         if (perf) {
-            const auto t2 = std::chrono::steady_clock::now();
-            perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), std::memory_order_relaxed);
-            perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()),
-                                        std::memory_order_relaxed);
+            perf->disk_io_ns.fetch_add(static_cast<uint64_t>(read_time.count()), std::memory_order_relaxed);
+            perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(copy_time.count()), std::memory_order_relaxed);
             perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
         }
     }
