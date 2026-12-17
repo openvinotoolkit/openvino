@@ -50,10 +50,8 @@ Before implementing a JIT emitter, check if oneDNN already supports the op as a 
 ## File Structure
 
 All files follow **`snake_case`** for filenames, **`CamelCase`** for class names.
-Sources are listed explicitly in `src/plugins/intel_cpu/sources.cmake`: add new
-files to `CPU_PLUGIN_SRCS`, or to the list for the configuration they are built
-for, such as `CPU_PLUGIN_X64_SRCS` or `CPU_PLUGIN_ARM_SRCS`. See
-[nodes/README.md](../../../../src/plugins/intel_cpu/src/nodes/README.md).
+Add the new files to the plugin sources list, as described in
+[nodes/README.md](../../../../src/plugins/intel_cpu/src/nodes/README.md#node-header-and-source-skeleton).
 
 ### Files to Create
 

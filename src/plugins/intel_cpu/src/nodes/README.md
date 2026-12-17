@@ -78,8 +78,9 @@ The `Node` constructor takes a shape-inference factory:
   to the op's generic `validate_and_infer_types()`-based path when no specialized
   implementation is registered. Use it whenever the core/generic shape inference is
   sufficient. The fallback (`ShapeInferFallback`) clones the op with the current
-  input shapes and calls `validate_and_infer_types()` on every inference, so
-  prefer registering a static implementation for ops on hot dynamic paths.
+  input shapes and calls `validate_and_infer_types()` each time shape inference runs,
+  that is, when the input shapes changed (the default `needShapeInfer()`). For ops whose
+  shapes change often, prefer registering a static implementation.
 - **`InternalDynShapeInferFactory`** — for ops whose output shapes cannot be
   computed ahead of execution. Its inference returns `ShapeInferStatus::skip` and
   all ports are marked data-dependent (`FULL_PORT_MASK`), so `Node::updateShapes()`
