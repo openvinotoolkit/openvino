@@ -52,9 +52,7 @@
 // to access and change C pooling primitive desc internal padding field
 
 #if defined(OPENVINO_ARCH_X86_64)
-#    include <cpu/x64/cpu_isa_traits.hpp>
-
-#    include "openvino/runtime/system_conf.hpp"
+#    include "utils/precision_support.h"
 #endif
 
 #if defined(OV_CPU_WITH_ACL)
@@ -637,10 +635,10 @@ bool Pooling::canFuse(const NodePtr& node) const {
         return false;
     }
 #if defined(OPENVINO_ARCH_X86_64)
-    // On x64 without AVX2, oneDNN falls back to ref_pooling, which applies a fused FakeQuantize twice for average
-    // pooling. Keep FakeQuantize as a separate node below AVX2.
-    if (getAlgorithm() == Algorithm::PoolingAvg &&
-        (!ov::with_cpu_x86_avx2() || !dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2))) {
+    // Workaround: on x64 without AVX2, oneDNN falls back to ref_pooling, whose ker_avg applies quantization
+    // post-ops once and ref_post_ops applies them a second time (thirdparty/onednn/src/cpu/ref_pooling.cpp).
+    // Remove this guard once oneDNN's ref_pooling no longer double-applies quantization post-ops.
+    if (getAlgorithm() == Algorithm::PoolingAvg && !hasAvx2Support()) {
         return false;
     }
 #endif
