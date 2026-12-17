@@ -18,6 +18,7 @@
 #include "openvino/op/is_inf.hpp"
 #include "openvino/op/less_eq.hpp"
 #include "openvino/op/logical_and.hpp"
+#include "openvino/op/logical_not.hpp"
 #include "openvino/op/logical_or.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
@@ -80,6 +81,21 @@ ov::Output<ov::Node> convert_boolean_mask(const ov::Output<ov::Node>& mask,
 ov::Output<ov::Node> get_sequence_length(const ov::Output<ov::Node>& input) {
     auto zero = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
     return std::make_shared<v0::Squeeze>(get_dimensions(std::make_shared<v3::ShapeOf>(input), {2}), zero);
+}
+
+ov::Output<ov::Node> build_fully_masked_rows(const ov::Output<ov::Node>& attn_mask) {
+    ov::Output<ov::Node> masked;
+    if (attn_mask.get_element_type() == ov::element::boolean) {
+        masked = std::make_shared<v1::LogicalNot>(attn_mask);
+    } else {
+        masked = std::make_shared<v10::IsInf>(attn_mask, v10::IsInf::Attributes{true, false});
+    }
+    const auto rank = attn_mask.get_partial_shape().rank();
+    if (rank.is_static() && rank.get_length() == 0) {
+        return masked;
+    }
+    auto last_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    return std::make_shared<v1::ReduceLogicalAnd>(masked, last_axis, true);
 }
 
 // Build an additive band mask: query i attends key j iff offset - left <= j - i <= offset + right, a negative
@@ -226,15 +242,11 @@ ov::OutputVector build_manual_attention(const ov::Output<ov::Node>& Q,
         // Zero rows without an attendable key, as the ONNX reference does: all softmax inputs or all additive
         // bias values are -inf. A NaN from overflowing scores of visible keys is kept.
         auto last_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
-        const auto all_neg_inf = [&last_axis](const ov::Output<ov::Node>& x) -> ov::Output<ov::Node> {
-            auto is_neg_inf = std::make_shared<v10::IsInf>(x, v10::IsInf::Attributes{true, false});
-            return std::make_shared<v1::ReduceLogicalAnd>(is_neg_inf, last_axis, true);
-        };
-        auto no_key = all_neg_inf(softmax_in);
-        const auto mask_rank = attn_mask.get_partial_shape().rank();
-        if (mask_rank.is_dynamic() || mask_rank.get_length() > 0) {
-            no_key = std::make_shared<v1::LogicalOr>(no_key, all_neg_inf(attn_mask));
-        }
+        auto all_inputs_neg_inf = std::make_shared<v1::ReduceLogicalAnd>(
+            std::make_shared<v10::IsInf>(softmax_in, v10::IsInf::Attributes{true, false}),
+            last_axis,
+            true);
+        auto no_key = std::make_shared<v1::LogicalOr>(all_inputs_neg_inf, build_fully_masked_rows(attn_mask));
         auto zero_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {0.0f});
         auto zero = std::make_shared<v1::ConvertLike>(zero_f32, softmax_out);
         softmax_out = std::make_shared<v1::Select>(no_key, zero, softmax_out);

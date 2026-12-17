@@ -57,6 +57,14 @@ enum class CausalKind {
 /// \brief Returns the sequence length (dimension 2) of a 4D attention tensor as an i64 scalar.
 ov::Output<ov::Node> get_sequence_length(const ov::Output<ov::Node>& input);
 
+/// \brief Flags query rows whose attention mask lets them attend no key.
+///
+/// \param attn_mask Additive (-inf for masked keys) or boolean (false for masked keys) mask of any rank,
+///                  broadcastable to (B, heads, seq_q, seq_kv).
+/// \return A boolean tensor with the last mask axis reduced to 1 (a scalar for a scalar mask), which
+///         broadcasts against (B, heads, seq_q, X).
+ov::Output<ov::Node> build_fully_masked_rows(const ov::Output<ov::Node>& attn_mask);
+
 /// \brief Build an additive band (sliding-window) mask.
 ///
 /// Query i attends key j iff offset - left <= j - i <= offset + right, i.e. key j lies within [p - left, p + right]
