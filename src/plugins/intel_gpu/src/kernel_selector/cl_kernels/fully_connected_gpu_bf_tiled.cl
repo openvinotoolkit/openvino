@@ -1087,7 +1087,7 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
         uint weights_offset = out_f * INPUT_ELEMENTS_COUNT;
     #endif
 
-    ACCUMULATOR_VEC_TYPE    acc[TILE_B] = { };
+    FC_ACC_VEC_TYPE         acc[TILE_B] = { };
 
     // Dynamic Quantize
     MAKE_VECTOR_TYPE(DQ_TYPE, INPUT_LOAD_SIZE)      tiled_input_0[HALF_TILE_B] = { };   // Load 4 linear inputs for packing
@@ -1401,14 +1401,13 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                             // Keep zero-point correction in fp32. Storing this value in int truncates
                             // the activation_sum term and diverges from the per-token path below.
                             float modified_calc_buff = ((float)((int *)(&acc_tmp[fi]))[bi]) - ((float)(wei_zp[fi]) * activation_sum[bi]);
-                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)(modified_calc_buff * (float)ds * (float)de_quantize_scale[bi]);
+                            ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE(modified_calc_buff * (float)ds * (float)de_quantize_scale[bi]);
                         #elif COMPRESSED_WEIGHTS_INT8
-                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)((float)((int *)(&acc_tmp[fi]))[bi] * (float)ds * (float)de_quantize_scale[bi]);
+                            ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE((float)((int *)(&acc_tmp[fi]))[bi] * (float)ds * (float)de_quantize_scale[bi]);
                         #else
-                            // Compose DQ and decompression scales before applying them to the accumulator.
-                            // This reduces fp16 intermediate overflow risk on the f16 scale path, but it is not
-                            // a mathematical overflow guard: very large accumulators or final f16 values can still overflow.
-                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += convert_half(((int *)(&acc_tmp[fi]))[bi]) * (de_quantize_scale[bi] * ds);
+                            // Accumulate in promoted FC_ACC_TYPE (fp32 for fp16 inputs) to match the default path
+                            // and avoid fp16 intermediate overflow across quantization groups.
+                            ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE((float)((int *)(&acc_tmp[fi]))[bi] * (float)de_quantize_scale[bi] * (float)ds);
                         #endif
                         acc_tmp[fi][bi] = 0;
                     }
@@ -1439,14 +1438,13 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                             // Keep zero-point correction in fp32. Storing this value in int truncates
                             // the activation_sum term and diverges from the per-token path below.
                             float modified_calc_buff = ((float)((int *)(&acc_tmp[fi]))[bi]) - ((float)(wei_zp[fi]) * activation_sum[bi]);
-                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)(modified_calc_buff * (float)ds * (float)de_quantize_scale[bi]);
+                            ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE(modified_calc_buff * (float)ds * (float)de_quantize_scale[bi]);
                         #elif COMPRESSED_WEIGHTS_INT8
-                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)((float)((int *)(&acc_tmp[fi]))[bi] * (float)ds * (float)de_quantize_scale[bi]);
+                            ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE((float)((int *)(&acc_tmp[fi]))[bi] * (float)ds * (float)de_quantize_scale[bi]);
                         #else
-                            // Compose DQ and decompression scales before applying them to the accumulator.
-                            // This reduces fp16 intermediate overflow risk on the f16 scale path, but it is not
-                            // a mathematical overflow guard: very large accumulators or final f16 values can still overflow.
-                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += convert_half(((int *)(&acc_tmp[fi]))[bi]) * (de_quantize_scale[bi] * ds);
+                            // Accumulate in promoted FC_ACC_TYPE (fp32 for fp16 inputs) to match the default path
+                            // and avoid fp16 intermediate overflow across quantization groups.
+                            ((FC_ACC_TYPE*)(&acc[bi]))[fi] += TO_FC_ACC_TYPE((float)((int *)(&acc_tmp[fi]))[bi] * (float)de_quantize_scale[bi] * (float)ds);
                         #endif
                         acc_tmp[fi][bi] = 0;
                     }
@@ -1461,16 +1459,13 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                 ACCUMULATOR_TYPE ds = d_scales[fi % DECOMPRESSION_SCALE_LENGTH];
                 #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
                     float modified_calc_buff = ((float)((int *)(&acc_tmp[fi]))[bi]) - ((float)(wei_zp[fi]) * activation_sum[bi]);
-                    // Keep zero-point corrected scaling in fp32 before the final f16 conversion to avoid
-                    // fp16 intermediate overflow. The final f16 value can still overflow if the true result
-                    // is outside the fp16 range.
-                    ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] = (convert_half)(modified_calc_buff * (float)de_quantize_scale[bi] * (float)ds);
+                    // Keep zero-point corrected scaling in fp32 through accumulation before final output conversion.
+                    ((FC_ACC_TYPE*)(&acc[bi]))[fi] = TO_FC_ACC_TYPE(modified_calc_buff * (float)de_quantize_scale[bi] * (float)ds);
                 #elif COMPRESSED_WEIGHTS_INT8
-                    ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] = (convert_half)((float)((int *)(&acc_tmp[fi]))[bi] * (float)de_quantize_scale[bi] * (float)ds);
+                    ((FC_ACC_TYPE*)(&acc[bi]))[fi] = TO_FC_ACC_TYPE((float)((int *)(&acc_tmp[fi]))[bi] * (float)de_quantize_scale[bi] * (float)ds);
                 #else
-                    // Compose DQ and decompression scales first to reduce fp16 intermediate overflow risk.
-                    // This is still not a mathematical overflow guard if the accumulator or final f16 value is too large.
-                    ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] = convert_half(((int *)(&acc_tmp[fi]))[bi]) * (de_quantize_scale[bi] * ds);
+                    // Keep scaled dot product in promoted FC_ACC_TYPE (fp32 for fp16 inputs) before final conversion.
+                    ((FC_ACC_TYPE*)(&acc[bi]))[fi] = TO_FC_ACC_TYPE((float)((int *)(&acc_tmp[fi]))[bi] * (float)de_quantize_scale[bi] * (float)ds);
                 #endif
             }
         }
@@ -1482,8 +1477,8 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
         #ifdef SWIGLU_LENGTH
         #if SWIGLU_SPLIT_TO_GLU_IDX == 0
         if (oi == 0) {
+            acc[bi] /= (FC_ACC_VAL_ONE + native_exp(-(FC_ACC_VAL_ONE * acc[bi])));
             activated[bi] = TO_ACTIVATION_VEC_TYPE(acc[bi]);
-            activated[bi] /= (ACCUMULATOR_VAL_ONE + native_exp(-(ACCUMULATOR_VAL_ONE * activated[bi])));
         } else {
             activated[bi] *= TO_ACTIVATION_VEC_TYPE(acc[bi]);
         }
@@ -1492,7 +1487,7 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
             // swish
             activated[bi] = TO_ACTIVATION_VEC_TYPE(acc[bi]);
         } else {
-            acc[bi] /= (ACCUMULATOR_VAL_ONE + native_exp(-(ACCUMULATOR_VAL_ONE * acc[bi])));
+            acc[bi] /= (FC_ACC_VAL_ONE + native_exp(-(FC_ACC_VAL_ONE * acc[bi])));
             activated[bi] *= TO_ACTIVATION_VEC_TYPE(acc[bi]);
         }
         #endif

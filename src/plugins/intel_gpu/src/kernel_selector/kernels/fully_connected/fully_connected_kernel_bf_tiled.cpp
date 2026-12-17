@@ -192,8 +192,10 @@ bool should_dynamic_quantize(const fully_connected_params& params) {
     auto input_b = threads.first;
     auto input_f = threads.second;
 
+    constexpr size_t slm_batch_alignment = 64;  // Matches VerifyTuneParams() required_batch_alignment for SLM.
     const size_t slm_min_batch = get_min_slm_size(params);
-    if ((scale_group_size % simd == 0) && (input_f % dynamic_quantization_group_size == 0) && (params.is_shape_agnostic || input_b >= slm_min_batch) &&
+    if ((scale_group_size % simd == 0) && (input_f % dynamic_quantization_group_size == 0) &&
+        (params.is_shape_agnostic || (input_b >= slm_min_batch && IsAligned(input_b, slm_batch_alignment))) &&
         params.inputs[0].GetDType() == Datatype::F16 && is_weight_dyn_quantizable(params)) {
         GPU_DEBUG_TAGGED(TRACE, "dynquan") << params.layerID << " applied: scale_group_size " << scale_group_size << ", group_size "
                                                   << dynamic_quantization_group_size << ", Type(I:" << kernel_selector::toString(params.inputs[0].GetDType())
@@ -876,7 +878,7 @@ JitConstants FullyConnected_bf_tiled::GetJitConstants(const fully_connected_para
     }
 
     // Validated perf gain, Dynamic quantize force enable SCALE_POST_OP for char type multiplication
-    if (should_dynamic_quantize(params)) {
+    if (should_dynamic_quantize(params) && (params.is_shape_agnostic || dispatchData.use_slm)) {
         jit.AddConstant(MakeJitConstant("DYNAMIC_QUANTIZE", 1));
         jit.AddConstant(MakeJitConstant("DQ_DECOMPRESSION_SCALE_POST_OP", 1));
         jit.AddConstant(MakeJitConstant("QUANTIZE_GROUP_SIZE", quantize_grp_size));
@@ -1177,7 +1179,7 @@ KernelsData FullyConnected_bf_tiled::GetTunedKernelsDataByIndex(const Params& pa
     }
 
     KernelsData kernels_data;
-    if (should_dynamic_quantize(fc_params)) {
+    if (should_dynamic_quantize(fc_params) && (params.is_shape_agnostic || tparams.kernel_type == KernelType::SLM)) {
         // Use seperate kernels for dynamic quantizing : quantizing_kernel + fc_kernel
         // 1st kernel : Dynamic quantizing by dynamic_quantize_grp_size
         // 2nd kernel : fully connected kernel with KernelType::DEFAULT. Quantized inputs and scale values could be used.
@@ -1308,18 +1310,22 @@ std::pair<KernelsData, FullyConnected_bf_tiled::DispatchIndices> FullyConnected_
     {
         auto& quan_kernel = kd.kernels[0];
         DispatchData dyn_quan_dispatch = dispatchData;
-        auto input_size = std::max(fc_params.inputs[0].PhysicalSize(), get_input_bf_size(fc_params).second);
+        const auto input_bf = get_input_bf_size(fc_params);
+        const size_t logical_input_size = input_bf.first * input_bf.second;
+        auto scratch_size = std::max(fc_params.inputs[0].PhysicalSize(), input_bf.second);
         if (!params.is_shape_agnostic) {
-            input_size = std::max(input_size, Align(get_input_bf_size(fc_params).first, lws_batches) * get_input_bf_size(fc_params).second);
+            scratch_size = std::max(scratch_size, Align(input_bf.first, lws_batches) * input_bf.second);
         }
 
-        const size_t quan_gws = std::max((input_size / quantize_grp_size), (size_t)1);
+        // Dispatch only over logical input groups so quantize_input never reads past the source tensor,
+        // while keeping internal scratch buffers padded to the aligned batch size.
+        const size_t quan_gws = std::max((logical_input_size / quantize_grp_size), static_cast<size_t>(1));
         dyn_quan_dispatch.gws = {quan_gws, 1, 1};
         dyn_quan_dispatch.lws = {(quan_gws % simd == 0) ? simd : 1, 1, 1};
 
         quan_kernel.params.workGroups.global = dyn_quan_dispatch.gws;
         quan_kernel.params.workGroups.local = dyn_quan_dispatch.lws;
-        quan_kernel.skip_execution = false;
+        quan_kernel.skip_execution = !params.is_shape_agnostic && !dispatchData.use_slm;
 
         auto quan_entry_point = GetEntryPoint(kernelName, fc_params.layerID, params, kernel_number);
         auto quan_cldnn_jit = GetJitConstants(new_params, dyn_quan_dispatch);
@@ -1345,9 +1351,9 @@ std::pair<KernelsData, FullyConnected_bf_tiled::DispatchIndices> FullyConnected_
         quan_kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
         quan_kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
         // char type quantized input
-        kd.internalBuffers.push_back(input_size);
+        kd.internalBuffers.push_back(scratch_size);
         // half type of de_quan_scale and activation sum for each quantized group
-        kd.internalBuffers.push_back((input_size / quantize_grp_size) * 2 * 2);
+        kd.internalBuffers.push_back((scratch_size / quantize_grp_size) * 2 * 2);
         kernel_number++;
     }
     kd.internalBufferDataType = Datatype::F16;
