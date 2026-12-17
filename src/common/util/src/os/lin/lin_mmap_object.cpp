@@ -153,15 +153,19 @@ class MapHolder final : public MappedMemory {
     void begin_bulk_read() noexcept {
         std::lock_guard<std::mutex> lock(m_bulk_read_mutex);
         if (m_bulk_reads++ == 0) {
+#ifdef POSIX_FADV_SEQUENTIAL
             // Doubles the readahead window, so that readahead keeps up with the PMD-sized folios of the prefetch.
             std::ignore = posix_fadvise(m_handle.get(), 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
         }
     }
 
     void end_bulk_read() noexcept {
         std::lock_guard<std::mutex> lock(m_bulk_read_mutex);
         if (--m_bulk_reads == 0) {
+#ifdef POSIX_FADV_NORMAL
             std::ignore = posix_fadvise(m_handle.get(), 0, 0, POSIX_FADV_NORMAL);
+#endif
         }
     }
 
@@ -177,24 +181,26 @@ class MapHolder final : public MappedMemory {
               m_address(address),
               m_length(length) {
             m_owner.begin_bulk_read();
-            set_huge_page_advice(MADV_HUGEPAGE);
+            set_huge_page_advice(true);
         }
         BulkReadScope(const BulkReadScope&) = delete;
         BulkReadScope& operator=(const BulkReadScope&) = delete;
+        BulkReadScope(BulkReadScope&&) = delete;
+        BulkReadScope& operator=(BulkReadScope&&) = delete;
         ~BulkReadScope() {
             // No advice restores the default; MADV_NOHUGEPAGE also keeps khugepaged off the range. Region only on
             // purpose: the VMA split stops a later fault from mapping a whole large folio over evicted neighbours.
-            set_huge_page_advice(MADV_NOHUGEPAGE);
+            set_huge_page_advice(false);
             m_owner.end_bulk_read();
         }
 
     private:
-        void set_huge_page_advice([[maybe_unused]] int advice) const noexcept {
+        void set_huge_page_advice([[maybe_unused]] bool enable) const noexcept {
 #if defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
             // Only for 2 MiB PMDs (4 KiB pages): e.g. arm64 with 64 KiB pages has 512 MiB PMDs, and kernels before
             // 6.10 read up to two of them per page fault.
             if (util::get_system_page_size() == 4096) {
-                std::ignore = madvise(m_address, m_length, advice);
+                std::ignore = madvise(m_address, m_length, enable ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
             }
 #endif
         }
