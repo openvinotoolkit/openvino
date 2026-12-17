@@ -23,7 +23,8 @@ std::string getCompilationPlatform(const ov::SoPtr<IEngineBackend>& engineBacken
 /**
  * @brief Gets the device by its ID.
  */
-std::shared_ptr<IDevice> getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& deviceId);
+std::shared_ptr<IEngineDevice> getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend,
+                                             const std::string& deviceId);
 std::string getFullDeviceName(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 std::string getDeviceArchitecture(const ov::SoPtr<IEngineBackend>& engineBackend,
                                   const std::string& specifiedDeviceName);
