@@ -179,6 +179,8 @@ const std::vector<std::regex>& disabled_test_patterns() {
             std::regex(R"(.*smoke_Check/ConstantResultSubgraphTest.Inference/SubgraphType=SINGLE_COMPONENT_IS=\[1,3,10,10\]_IT=i16_Device=GPU.*)"),
             // Issue: 126388
             std::regex(R"(.*smoke_outputTensorShapesForDynamicInput.*)"),
+            // Temporary excluded until IGC is updated to >= 2.40.13
+            std::regex(R"(.*mlir_GroupedMatMul_Compressed_2d3d/GroupedMatMulCompressedMlirTest\.Inference/.*Sub=full.*GrpSz=64.*)"),
 #endif
         };
         if (!isGPU1Present()) {
@@ -205,7 +207,7 @@ const std::vector<std::regex>& disabled_test_patterns() {
             // smoke_LSTMCellCommon/LSTMCellTest.Inference/decomposition1_batch=5_hid  [8, 56]
             // smoke_Decomposition_3D/Mvn6LayerTest.Inference/IS=([])_TS={(1.37.9)}_M  [2, 46]
             // smoke_static_conv_n_dynamic_concat/ConvStaticConcatDynamicGPUTestDynam  [2, 0]
-            // LSTMSequenceCM/LSTMSequenceGPUTest.Inference/mode=PURE_SEQ_seq_lengths  [2, 0]
+            // cm_LSTMSequence/LSTMSequenceGPUTest.Inference/mode=PURE_SEQ_seq_lengths  [2, 0]
             // LSTMSequenceCommonZeroClip/LSTMSequenceGPUTest.Inference/mode=CONVERT_  [1, 323]
             // LSTMSequenceCommonZeroClip/LSTMSequenceGPUTest.Inference/mode=PURE_SEQ  [1, 323]
             // Inference_without_convert/BF16WeightsDecompression.Inference_without_c  [1, 1]

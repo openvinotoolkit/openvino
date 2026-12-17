@@ -110,7 +110,9 @@ struct moe_3gemm_fused_compressed : public primitive_base<moe_3gemm_fused_compre
     //                   11: w2_zp - expert zp for final projection for compressed experts,
     //                      shape [num_experts, hidden_size, group_num, 1]
     //
-    //                   Options for shared experts (if config.num_shared_expert > 0, always starting at index 12):
+    //                   Options for shared experts (if config.num_shared_expert > 0, always starting at index 12). The
+    //                   shared expert may be compressed otherwise than the routed experts: weight types, zero points and
+    //                   group size (one for its three projections) of its own; config.group_size is the routed one.
     //                   12: shared_gate_weight - shared expert weights for first projection,
     //                      shape [1, inter_size, group_num, group_size]
     //                   13: shared_gate_scale - shared expert scale for first projection,
