@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-18-12-56-204-50106851724",
+  "timestamp": "2026-12-17T18:12:56Z",
+  "run_id": "50106851724",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50106851724",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "9a12bafc56ae295d0f9299e78a10ff5839e701a3",
+  "pr_number": "41139",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41139",
+  "author": "xuchen-intel",
+  "category": "Code Issue",
+  "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid paged-attention input accepted instead of rejected",
+  "signature": "SparsePA CPU invalid-input test: infer() accepted invalid paged input, expected exception not raised (invalid input was accepted)|Code Issue",
+  "signature_hash": "649975162c29f361",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 smoke_SparsePA_CPU_InvalidInputs cases (Hint=dynamic; Invalid=BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) do not throw; sparse_pa.cpp:785 reports 'the invalid input was accepted' (exit code 255)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate job; fails because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nthe invalid input was accepted\n[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/Prc=f32_Hint=dynamic_..._Invalid=BlockIdOutOfRange",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nthe invalid input was accepted\n[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/Prc=f32_Hint=dynamic_..._Invalid=NegativeBlockId",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nthe invalid input was accepted\n[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/Prc=f32_Hint=dynamic_..._Invalid=SubsequenceBeginsShort",
+    "INFO:test_parallel_runner:passed test counter is: 164738\nINFO:test_parallel_runner:skipped test counter is: 16203\nINFO:test_parallel_runner:failed test counter is: 3\nINFO:test_parallel_runner:disabled test counter is: 16",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "Not caused by the triggering commit. 9a12bafc (squash of PR #41139) changes only src/plugins/intel_cpu/tests/functional/custom/subgraph_tests/src/x64/matmul_weights_decompression.cpp and the oneDNN submodule pointer (verified with the GitHub commit API); no SparsePA, page-table or test file is touched. The failing cases are negative tests in the intel_cpu functional suite that expect infer() to throw for invalid paged-attention page tables. Only the three page-table variants fail (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort); the three cache-shape variants (ValueCachePageSize, ValueCacheHeadSize, KvHeadCount) throw as expected. The page-table variants are rejected only by check_paged_page_table() (src/plugins/intel_cpu/src/nodes/kernels/sparse_attn/paged_page_table_check.hpp:27), called from SparsePA::execute() (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345). The helper has unit tests (paged_page_table_check_test.cpp) that cover these rejections, but they were not run in this investigation. Unverified hypotheses: (a) on the Hint=dynamic path the exception from execute() is dropped (CPUStreamsExecutor::Defer catches (...) at src/inference/src/dev/threading/cpu_streams_executor.cpp:504); the test works around this with 2 threads, which did not help in this run; (b) the validation is not reached for these tensors. Not reproduced locally. The same signature has recurred 7 times since 2026-12-03 on different commits, so it is a pre-existing defect, not a regression from this commit.",
+  "reproduction_steps": "Build the OpenVINO CPU functional tests on Linux x86_64 (see docs/dev/build.md), then run: ./install/tests/ov_cpu_func_tests --gtest_filter='smoke_SparsePA_CPU_InvalidInputs/*'. Failing cases: Hint=dynamic with Invalid=BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort. Add a temporary log in SparsePA::execute() before check_paged_page_table() to see whether the call is reached for these inputs.",
+  "recommended_actions": [
+    "Run the smoke_SparsePA_CPU_InvalidInputs/* cases locally with Hint=dynamic and confirm whether check_paged_page_table() throws for the three page-table variants.",
+    "If the check is reached and throws, find out why the exception does not reach infer(): check whether the Hint=dynamic path runs the node through CPUStreamsExecutor::execute()/Defer(), whose catch(...) drops exceptions.",
+    "If the check is not reached, find out which tensor or execution path skips SparsePA::execute() for these inputs.",
+    "Assign the fix to the owner of the SparsePA CPU node (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp). Do not disable the test without owner sign-off."
+  ],
+  "prevention_strategies": "Keep exception-based negative tests tied to the execution path they exercise. A validation helper with its own unit tests (paged_page_table_check_test.cpp) can still be unreachable from infer(), so add a functional test per invalid input that fails when the check is not wired into execute(). Check that the executor path used by the Hint=dynamic configuration propagates exceptions.",
+  "historical_context": "Signature 649975162c29f361 (smoke_SparsePA_CPU_InvalidInputs: invalid paged-attention input accepted) has 7 prior occurrences between 2026-12-03 and 2026-12-17 (Windows CPU functional tests 2026-12-17 00:58 UTC, run 49930507953, PR #40974, commit ce64d0ea, which also did not touch intel_cpu). No prior fix is recorded. This occurrence is on Linux and on commit 9a12bafc (PR #41139)."
+}
