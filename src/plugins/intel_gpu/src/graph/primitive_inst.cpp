@@ -2912,6 +2912,8 @@ void primitive_inst::execute() {
                 stream.wait_for_events(_impl_params->dep_events);
             }
             OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            // The raw copy reads the source from byte 0, so a padded (in-place cropped) state cannot be copied.
+            OPENVINO_ASSERT(dep_memory_ptr(3)->size() == _outputs[1]->size(), "[GPU] ", id(), ": a padded past_state is not supported for an empty sequence");
             _outputs[1]->copy_from(stream, *dep_memory_ptr(3), true);
         }
         set_out_event(get_network().get_stream().aggregate_events(_impl_params->dep_events));
