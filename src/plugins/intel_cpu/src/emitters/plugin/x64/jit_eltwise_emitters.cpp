@@ -2288,33 +2288,34 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     // x = x - fx * ln2
     h->uni_vfnmadd231ps(vmm_aux0, vmm_aux1, table_val("ln2f"));
 
-    // We do not count 2^n here, because n can reach 128 and 2^128 is not
-    // representable by fp32, so to get around this problem, instead of computing
-    // 2^n * exp(r) will be counted 2*2^(n-1)*exp(r), because 2^127
-    // and 2 are numbers representable in fp32.
+    // compute polynomial y = exp(r) into vmm_aux1, freeing vmm_aux0 afterwards
+    h->uni_vmovups(vmm_aux1, table_val("pol5"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("pol4"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("pol3"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("pol2"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("pol1"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("one"));
 
-    // compute 2^(n-1)
-    h->uni_vsubps(vmm_dst, vmm_dst, table_val("one"));
-    h->uni_vcvtps2dq(vmm_aux1, vmm_dst);
-    h->uni_vpaddd(vmm_aux1, vmm_aux1, table_val("exponent_bias"));
+    // Split 2^n = 2^n1 * 2^n2 (n1 = round(n / 2), n2 = n - n1) so both factors stay in normal fp32 range
+    // for all n in [-126, 128], avoiding both 2^128 overflow and 2^-127 premature underflow.
+    h->uni_vmulps(vmm_aux0, vmm_dst, table_val("half"));
+    h->uni_vcvtps2dq(vmm_aux0, vmm_aux0);       // n1
+    h->uni_vcvtps2dq(vmm_dst, vmm_dst);         // n
+    h->uni_vpsubd(vmm_dst, vmm_dst, vmm_aux0);  // n2 = n - n1
+
     const int n_mantissa_bits = 23;
-    h->uni_vpslld(vmm_aux1, vmm_aux1, n_mantissa_bits);
+    h->uni_vpaddd(vmm_aux0, vmm_aux0, table_val("exponent_bias"));
+    h->uni_vpslld(vmm_aux0, vmm_aux0, n_mantissa_bits);  // 2^n1
+    h->uni_vpaddd(vmm_dst, vmm_dst, table_val("exponent_bias"));
+    h->uni_vpslld(vmm_dst, vmm_dst, n_mantissa_bits);  // 2^n2
 
-    // use vmm_dst as tmp vmm_zero when applying mask
-    h->uni_vpxor(vmm_dst, vmm_dst, vmm_dst);
-    // set zeroes at those points which were < log(FLT_MIN)
-    blend_with_mask(vmm_aux1, vmm_dst);
-
-    // compute polynomial
-    h->uni_vmovups(vmm_dst, table_val("pol5"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol4"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol3"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol2"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol1"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("one"));
-    // y = y * 2^n
+    // y = (y * 2^n2) * 2^n1
     h->uni_vmulps(vmm_dst, vmm_dst, vmm_aux1);
-    h->uni_vmulps(vmm_dst, vmm_dst, table_val("two"));
+    h->uni_vmulps(vmm_dst, vmm_dst, vmm_aux0);
+
+    // set zeroes at those points which were < log(FLT_MIN)
+    h->uni_vpxor(vmm_aux0, vmm_aux0, vmm_aux0);
+    blend_with_mask(vmm_dst, vmm_aux0);
 }
 
 void jit_exp_emitter::register_table_entries() {
@@ -2325,7 +2326,6 @@ void jit_exp_emitter::register_table_entries() {
     push_arg_entry_of("pol5", 0x3c07cfce, true);  // p5 = 0.00828929059f
 
     push_arg_entry_of("one", CONST_1_F, true);
-    push_arg_entry_of("two", 0x40000000, true);
     push_arg_entry_of("half", 0x3f000000, true);
     push_arg_entry_of("ln2f", 0x3f317218, true);
     push_arg_entry_of("log2ef", 0x3fb8aa3b, true);

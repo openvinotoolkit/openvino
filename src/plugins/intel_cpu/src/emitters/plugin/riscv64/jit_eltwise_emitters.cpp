@@ -767,54 +767,54 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     load_table_val("ln2f", fp1);
     h->vfnmsac_vf(aux0, fp1, aux1);
 
-    // We do not count 2^n here, because n can reach 128 and 2^128 is not
-    // representable by fp32, so to get around this problem, instead of computing
-    // 2^n * exp(r) will be counted 2*2^(n-1)*exp(r), because 2^127
-    // and 2 are numbers representable in fp32.
+    // compute polynomial y = exp(r) into aux1, freeing aux0 afterwards
+    FReg pol = fp1;
+    load_table_val("pol5", pol);
+    h->vfmv_v_f(aux1, pol);
 
-    // compute 2^(n-1)
-    load_table_val("one", fp1);
-    h->vfsub_vf(dst, dst, fp1);
-    h->vfcvt_x_f_v(aux1, dst);
+    load_table_val("pol4", pol);
+    h->vfmv_v_f(aux2, pol);
+    h->vfmadd_vv(aux1, aux0, aux2);
+
+    load_table_val("pol3", pol);
+    h->vfmv_v_f(aux2, pol);
+    h->vfmadd_vv(aux1, aux0, aux2);
+
+    load_table_val("pol2", pol);
+    h->vfmv_v_f(aux2, pol);
+    h->vfmadd_vv(aux1, aux0, aux2);
+
+    load_table_val("pol1", pol);
+    h->vfmv_v_f(aux2, pol);
+    h->vfmadd_vv(aux1, aux0, aux2);
+
+    load_table_val("one", pol);
+    h->vfmv_v_f(aux2, pol);
+    h->vfmadd_vv(aux1, aux0, aux2);
+
+    // Split 2^n = 2^n1 * 2^n2 (n1 = round(n / 2), n2 = n - n1) so both factors stay in normal fp32 range
+    // for all n in [-126, 128], avoiding both 2^128 overflow and 2^-127 premature underflow.
+    load_table_val("half", fp1);
+    h->vfmul_vf(aux0, dst, fp1);
+    h->vfcvt_x_f_v(aux0, aux0);  // n1
+    h->vfcvt_x_f_v(dst, dst);    // n
+    h->vsub_vv(dst, dst, aux0);  // n2 = n - n1
+
     load_table_val("exponent_bias", tmp);
-    h->vadd_vx(aux1, aux1, tmp);
     const int n_mantissa_bits = 23;
-    h->vsll_vi(aux1, aux1, n_mantissa_bits);
+    h->vadd_vx(aux0, aux0, tmp);
+    h->vsll_vi(aux0, aux0, n_mantissa_bits);  // 2^n1
+    h->vadd_vx(dst, dst, tmp);
+    h->vsll_vi(dst, dst, n_mantissa_bits);  // 2^n2
 
     // set zeroes at those points which were < log(FLT_MIN)
     // Note: Xbyak doesn't support vmv_v_i with mask to set zero where masked
     h->vmv1r_v(mask_vreg(), zero_mask);  // pop mask
-    h->vand_vx(aux1, aux1, zero, VM::masked);
+    h->vand_vx(dst, dst, zero, VM::masked);
 
-    // compute polynomial
-    FReg pol = fp1;
-    load_table_val("pol5", pol);
-    h->vfmv_v_f(dst, pol);
-
-    load_table_val("pol4", pol);
-    h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
-
-    load_table_val("pol3", pol);
-    h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
-
-    load_table_val("pol2", pol);
-    h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
-
-    load_table_val("pol1", pol);
-    h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
-
-    load_table_val("one", pol);
-    h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
-
-    // y = y * 2^n
+    // y = (y * 2^n2) * 2^n1
     h->vfmul_vv(dst, dst, aux1);
-    load_table_val("two", fp1);
-    h->vfmul_vf(dst, dst, fp1);
+    h->vfmul_vv(dst, dst, aux0);
 }
 
 std::set<std::vector<element::Type>> jit_exp_emitter::get_supported_precisions(
@@ -830,7 +830,6 @@ void jit_exp_emitter::register_table_entries() {
     push_arg_entry_of("pol5", 0x3c07cfce);  // p5 = 0.00828929059f
 
     push_arg_entry_of("one", CONST_1_F);
-    push_arg_entry_of("two", 0x40000000);
     push_arg_entry_of("half", 0x3f000000);
     push_arg_entry_of("ln2f", 0x3f317218);
     push_arg_entry_of("log2ef", 0x3fb8aa3b);
