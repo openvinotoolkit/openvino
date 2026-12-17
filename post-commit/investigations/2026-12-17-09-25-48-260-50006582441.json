@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-09-25-48-260-50006582441",
+  "timestamp": "2026-12-17T09:25:48Z",
+  "run_id": "50006582441",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50006582441",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "6393c9d9e7c10e141bd5eb56aa4fc84fb4475b91",
+  "pr_number": null,
+  "pr_url": null,
+  "author": null,
+  "category": "External Service",
+  "title": "Model download from Hugging Face Hub fails with HTTP 429 rate limit (tests fail with LocalEntryNotFoundError)",
+  "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
+  "signature_hash": "4dd69b5f0be10a15",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "RoPE Test step: 7 failed, 30 passed, 1 skipped in test_transformations_precommit; each failure is HF Hub HTTP 429 followed by LocalEntryNotFoundError while loading the model."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregator job exits 1 because the PyTorch Models tests job failed. Downstream symptom only, not a root cause."
+    }
+  ],
+  "key_errors": [
+    "E   huggingface_hub.errors.HfHubHTTPError: 429 Client Error: Too Many Requests for url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/katuni4ka/tiny-random-aquila2/revision/main",
+    "E   huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "FAILED install/tests/model_hub_tests/transformation_tests/test_transformations.py::test_transformations_precommit[CPU-fxmarty/tiny-dummy-qwen2-...] - huggingface_hub.errors.LocalEntryNotFoundError",
+    "======= 7 failed, 30 passed, 1 skipped, 198 warnings in 61.87s (0:01:01) =======",
+    "Error while downloading from http://hf-proxy.hf-proxy.svc.cluster.local/optimum-intel-internal-testing/tiny-mixtral/resolve/0730aaad339a58be41babccd40c742d932835650/model.safetensors: HTTPConnectionPool(host='hf-proxy.hf-proxy.svc.cluster.local', port=80): Read timed out (earlier warning in the same job, retried)"
+  ],
+  "root_cause": "The RoPE Test step runs test_transformations.py under pytest-xdist. For 7 of 38 precommit cases, huggingface_hub resolved the model revision through the in-cluster hf-proxy (GET /api/models/<repo>/revision/main). The proxy answered 429 Too Many Requests. huggingface_hub then found no local snapshot in the HF cache for those revisions and raised LocalEntryNotFoundError, which failed each test while loading its model. The other 30 tests in the same run passed, which points to a burst rate limit on the shared proxy rather than a model or OpenVINO defect. An earlier Read timed out on a model.safetensors download in the same job is further evidence of proxy pressure. The commit 6393c9d9 changes src/plugins/intel_gpu, samples, bindings and inference headers, none of which touch the model-hub harness or the download path, so it is not a plausible cause. Classification is High confidence; the exact source of the proxy quota (shared load versus per-client limit) cannot be determined from the logs.",
+  "reproduction_steps": "N/A (requires the internal hf-proxy and its rate limit; not reproducible outside CI). Locally, the same tests need network access to Hugging Face and an empty HF cache to hit the same LocalEntryNotFoundError path.",
+  "recommended_actions": [
+    "Re-run the failed PyTorch Models tests job; the 429 is intermittent (30 of 38 cases passed in the same run).",
+    "Ask CI infrastructure to check the request quota and latency of hf-proxy.hf-proxy.svc.cluster.local for the aks-linux-8-cores-32gb runner pool.",
+    "Add retry with exponential backoff around the revision lookup in the model-hub transformation test setup, or pre-cache the tiny models used by test_transformations.py so the tests run offline.",
+    "Consider lowering pytest-xdist parallelism for the transformation tests (the job already uses -n 2 and -n 4 in other steps) to reduce burst load on the proxy."
+  ],
+  "prevention_strategies": "Pre-populate the Hugging Face cache for the tiny models in the model-hub tests, or pin their revisions and run with offline mode after the cache step, so tests do not depend on live proxy revision lookups. Track the HF proxy 429 rate as a CI health signal so a rising trend is caught before it fails many jobs.",
+  "historical_context": "Pattern 4dd69b5f0be10a15 (HF Hub 429 rate limit with LocalEntryNotFoundError) had 7 prior occurrences, first seen 2026-10-12 and last seen 2026-12-16 (runs 38260834403 through 49881623685). This run is occurrence 8. Related pattern 2927ab6a0a2f360e (hf-proxy unreachable, ConnectionRefused and MaxRetryError in the same RoPE tests, runs 46943977542 and 47267156652) is a different signature (Network) and is cross-referenced, not merged."
+}
