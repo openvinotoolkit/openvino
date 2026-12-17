@@ -129,12 +129,15 @@ TEST_P(ZeroMemPoolTests, AllocationExceedingMaxMemAllocSizeThrows) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
     const uint64_t maxAllocSize = init_struct->getMaxMemAllocSize();
-    constexpr uint64_t padding = 4096;
+    constexpr uint64_t alignment = 4096;
+    constexpr uint64_t padding = alignment;
 
     // Some drivers report an effectively unbounded maxMemAllocSize (e.g. close to UINT64_MAX, meaning "no
-    // enforced single-allocation cap"). Adding the padding would then overflow size_t and wrap around to a
-    // small, perfectly valid request, which could never exercise the oversized-allocation guard.
-    if (maxAllocSize > std::numeric_limits<uint64_t>::max() - padding) {
+    // enforced single-allocation cap"). Constructing an oversized request adds `padding` here, and ZeroMem's
+    // constructor adds another `alignment - 1` while rounding up to a page boundary; guard against both
+    // additions overflowing and wrapping around to a small, perfectly valid request, which could never
+    // exercise the oversized-allocation guard.
+    if (maxAllocSize > std::numeric_limits<uint64_t>::max() - padding - alignment) {
         GTEST_SKIP() << "Driver reports an unbounded maxMemAllocSize (" << maxAllocSize
                      << "), cannot construct an oversized request without integer overflow";
     }
