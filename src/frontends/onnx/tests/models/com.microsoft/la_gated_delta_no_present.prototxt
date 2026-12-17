@@ -11,21 +11,9 @@ graph {
     output: "output"
     name: "LinearAttention_0"
     op_type: "LinearAttention"
-    attribute {
-      name: "kv_num_heads"
-      i: 2
-      type: INT
-    }
-    attribute {
-      name: "q_num_heads"
-      i: 2
-      type: INT
-    }
-    attribute {
-      name: "update_rule"
-      s: "gated_delta"
-      type: STRING
-    }
+    attribute { name: "kv_num_heads" i: 2 type: INT }
+    attribute { name: "q_num_heads" i: 2 type: INT }
+    attribute { name: "update_rule" s: "gated_delta" type: STRING }
     domain: "com.microsoft"
   }
   name: "LinearAttention_Graph"
@@ -34,17 +22,7 @@ graph {
     type {
       tensor_type {
         elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-            dim_value: 3
-          }
-          dim {
-            dim_value: 8
-          }
-        }
+        shape { dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 8 } }
       }
     }
   }
@@ -53,17 +31,7 @@ graph {
     type {
       tensor_type {
         elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-            dim_value: 3
-          }
-          dim {
-            dim_value: 8
-          }
-        }
+        shape { dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 8 } }
       }
     }
   }
@@ -72,17 +40,7 @@ graph {
     type {
       tensor_type {
         elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-            dim_value: 3
-          }
-          dim {
-            dim_value: 8
-          }
-        }
+        shape { dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 8 } }
       }
     }
   }
@@ -92,18 +50,10 @@ graph {
       tensor_type {
         elem_type: 1
         shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-            dim_value: 2
-          }
-          dim {
-            dim_value: 4
-          }
-          dim {
-            dim_value: 4
-          }
+          dim { dim_value: 1 }
+          dim { dim_value: 2 }
+          dim { dim_value: 4 }
+          dim { dim_value: 4 }
         }
       }
     }
@@ -113,17 +63,7 @@ graph {
     type {
       tensor_type {
         elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-            dim_value: 3
-          }
-          dim {
-            dim_value: 8
-          }
-        }
+        shape { dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 8 } }
       }
     }
   }
@@ -132,17 +72,7 @@ graph {
     type {
       tensor_type {
         elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-            dim_value: 3
-          }
-          dim {
-            dim_value: 2
-          }
-        }
+        shape { dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 2 } }
       }
     }
   }
@@ -151,26 +81,10 @@ graph {
     type {
       tensor_type {
         elem_type: 1
-        shape {
-          dim {
-            dim_value: 1
-          }
-          dim {
-            dim_value: 3
-          }
-          dim {
-            dim_value: 8
-          }
-        }
+        shape { dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 8 } }
       }
     }
   }
 }
-opset_import {
-  domain: ""
-  version: 17
-}
-opset_import {
-  domain: "com.microsoft"
-  version: 1
-}
+opset_import { domain: "" version: 17 }
+opset_import { domain: "com.microsoft" version: 1 }
