@@ -46,5 +46,12 @@ ov::Output<ov::Node> TRANSFORMATIONS_API rope(ov::pass::NodeRegistry& reg,
                                               const ov::Output<ov::Node>& sin,
                                               int64_t half_head_size);
 
+/// \brief Same decomposition with two equal split lengths supplied by the graph (e.g. a symbolic rotary width).
+ov::Output<ov::Node> TRANSFORMATIONS_API rope(ov::pass::NodeRegistry& reg,
+                                              const ov::Output<ov::Node>& x,
+                                              const ov::Output<ov::Node>& cos,
+                                              const ov::Output<ov::Node>& sin,
+                                              const ov::Output<ov::Node>& split_lengths);
+
 }  // namespace decomposition
 }  // namespace ov
