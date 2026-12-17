@@ -89,6 +89,11 @@ public:
         return _weight_reader;
     }
 
+    // Layer name of the MOE_OTD_LOAD_TRACE rows
+    void set_trace_name(std::string name) {
+        _trace_name = std::move(name);
+    }
+
 private:
     // The engine may re-allocate an internal buffer, and then the experts loaded into it are gone
     void reset_cache_if_slots_changed(const RoutedWeightViews& slots);
@@ -104,6 +109,7 @@ private:
     bool _bound = false;
     // Handles of the slot buffers the LRU describes, compared only to detect a re-allocation
     std::vector<const void*> _slot_handles;
+    std::string _trace_name;
 };
 
 }  // namespace ov::intel_gpu::ocl::moe

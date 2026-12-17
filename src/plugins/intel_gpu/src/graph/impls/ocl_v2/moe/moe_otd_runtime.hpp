@@ -49,6 +49,20 @@ size_t read_queue_depth();
 // Experts whose reads the per-expert loop starts while an earlier one computes, in optimized mode
 constexpr size_t read_ahead_experts = 2;
 
+// One expert acquisition of an offloaded MoE layer, written by MOE_OTD_LOAD_TRACE=<csv path>
+struct LoadTraceRow {
+    const std::string& layer;
+    const char* call;  // "batch" (try_acquire_simultaneous), "fallback" (batch over capacity) or "one" (acquire_one)
+    size_t requested;
+    size_t hits;
+    size_t misses;
+    size_t bytes;      // read from the weights file
+    uint64_t load_ns;  // whole acquisition
+    uint64_t read_ns;  // spent waiting for file reads
+};
+bool load_trace_enabled();
+void load_trace(const LoadTraceRow& row);
+
 class ParallelWeightReader {
 public:
     explicit ParallelWeightReader(const std::filesystem::path& weights_path) : _weights_path(weights_path) {}
@@ -137,7 +151,12 @@ struct SlicedTensor {
 /// Loads slice `index` of each tensor into slot `slot` of its slot buffer.
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;
 /// the device copies are not waited for on an in-order queue, where the kernels that read the slots are enqueued after them.
-void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot);
+void fill_weights_memory(cldnn::stream& exec_stream,
+                         ParallelWeightReader& weight_reader,
+                         const std::vector<SlicedTensor>& tensors,
+                         size_t index,
+                         size_t slot,
+                         uint64_t* read_ns = nullptr);
 
 /// Host staging chunks of one size, shared by the expert loaders of every layer on an engine.
 /// A free chunk is reused once its last upload completed; a new one is allocated only while all are reserved,
@@ -188,8 +207,8 @@ public:
     void prefetch(const std::vector<SlicedTensor>& tensors, size_t index);
 
     /// Loads slice `index` of each tensor into slot `slot` of its slot buffer for every {index, slot} pair.
-    /// The reads of up to max_inflight pairs overlap; the uploads follow in order.
-    void load(cldnn::stream& stream, const std::vector<SlicedTensor>& tensors, const std::vector<std::pair<size_t, size_t>>& loads);
+    /// The reads of up to max_inflight pairs overlap; the uploads follow in order. Returns the time spent waiting for reads.
+    uint64_t load(cldnn::stream& stream, const std::vector<SlicedTensor>& tensors, const std::vector<std::pair<size_t, size_t>>& loads);
 
     /// Finishes and drops the read-aheads no load() consumed, releasing their staging chunks.
     void drop_prefetched() noexcept;

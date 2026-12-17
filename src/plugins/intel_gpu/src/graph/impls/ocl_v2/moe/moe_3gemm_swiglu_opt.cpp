@@ -1323,10 +1323,12 @@ public:
         // Weight provider: select based on OTD configuration.
         auto cur_moe = node.as<moe_3gemm_fused_compressed>().get_primitive();
         if (cur_moe->_otd.lru_expert_num > 0) {
-            _weight_provider = std::make_shared<OffloadExpertWeightProvider>(cur_moe->_otd.lru_expert_num,
-                                                                             cur_moe->_config,
-                                                                             cur_moe->_otd.weight_bin_offsets,
-                                                                             cur_moe->_otd.weights_path);
+            auto provider = std::make_shared<OffloadExpertWeightProvider>(cur_moe->_otd.lru_expert_num,
+                                                                          cur_moe->_config,
+                                                                          cur_moe->_otd.weight_bin_offsets,
+                                                                          cur_moe->_otd.weights_path);
+            provider->set_trace_name(cur_moe->id);
+            _weight_provider = std::move(provider);
         } else {
             _weight_provider = std::make_shared<ResidentExpertWeightProvider>();
         }
@@ -1652,10 +1654,12 @@ public:
         auto cur_moe = impl_params->typed_desc<moe_3gemm_fused_compressed>();
         init(cur_moe);
         if (cur_moe->_otd.lru_expert_num > 0) {
-            _weight_provider = std::make_shared<OffloadExpertWeightProvider>(cur_moe->_otd.lru_expert_num,
-                                                                             cur_moe->_config,
-                                                                             cur_moe->_otd.weight_bin_offsets,
-                                                                             cur_moe->_otd.weights_path);
+            auto provider = std::make_shared<OffloadExpertWeightProvider>(cur_moe->_otd.lru_expert_num,
+                                                                          cur_moe->_config,
+                                                                          cur_moe->_otd.weight_bin_offsets,
+                                                                          cur_moe->_otd.weights_path);
+            provider->set_trace_name(cur_moe->id);
+            _weight_provider = std::move(provider);
         } else {
             _weight_provider = std::make_shared<ResidentExpertWeightProvider>();
         }

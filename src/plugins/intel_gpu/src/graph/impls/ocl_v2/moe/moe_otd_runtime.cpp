@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <mutex>
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
 
@@ -91,7 +93,35 @@ OtdPerfCounters* get_perf_counters() {
     return &counters;
 }
 
-void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot) {
+bool load_trace_enabled() {
+    static const bool enabled = [] {
+        const auto* path = std::getenv("MOE_OTD_LOAD_TRACE");
+        return path != nullptr && *path != '\0';
+    }();
+    return enabled;
+}
+
+void load_trace(const LoadTraceRow& row) {
+    static std::mutex mutex;
+    static std::ofstream output;
+    static const auto start = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!output.is_open()) {
+        output.open(std::getenv("MOE_OTD_LOAD_TRACE"), std::ios::trunc);
+        OPENVINO_ASSERT(output.is_open(), "Cannot open MOE_OTD_LOAD_TRACE file ", std::getenv("MOE_OTD_LOAD_TRACE"));
+        output << "time_us,layer,call,requested,hits,misses,bytes,load_us,read_us\n";
+    }
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+    output << now << ',' << row.layer << ',' << row.call << ',' << row.requested << ',' << row.hits << ',' << row.misses << ',' << row.bytes << ','
+           << row.load_ns / 1000 << ',' << row.read_ns / 1000 << '\n';
+}
+
+void fill_weights_memory(cldnn::stream& exec_stream,
+                         ParallelWeightReader& weight_reader,
+                         const std::vector<SlicedTensor>& tensors,
+                         size_t index,
+                         size_t slot,
+                         uint64_t* read_ns) {
     auto* perf = get_perf_counters();
     // Sources and slots outlive the device copies
     const bool blocking = exec_stream.get_queue_type() != cldnn::QueueTypes::in_order;
@@ -117,6 +147,9 @@ void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weigh
         const auto t0 = std::chrono::steady_clock::now();
         weight_reader.read(reinterpret_cast<char*>(payload.data()), tensor.slice_size, src_offset);
         const auto t1 = std::chrono::steady_clock::now();
+        if (read_ns) {
+            *read_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        }
         tensor.slots->copy_from(exec_stream, payload.data(), 0, slot * tensor.slice_size, tensor.slice_size, true);
         if (perf) {
             const auto t2 = std::chrono::steady_clock::now();
@@ -220,8 +253,9 @@ void ExpertLoader::prefetch(const std::vector<SlicedTensor>& tensors, size_t ind
     }
 }
 
-void ExpertLoader::load(cldnn::stream& stream, const std::vector<SlicedTensor>& tensors, const std::vector<std::pair<size_t, size_t>>& loads) {
+uint64_t ExpertLoader::load(cldnn::stream& stream, const std::vector<SlicedTensor>& tensors, const std::vector<std::pair<size_t, size_t>>& loads) {
     auto* perf = get_perf_counters();
+    uint64_t read_wait_ns = 0;
     const bool blocking = stream.get_queue_type() != cldnn::QueueTypes::in_order;
     const bool staged = staging_bytes(tensors) > 0;
     std::deque<Pending> inflight;
@@ -236,6 +270,7 @@ void ExpertLoader::load(cldnn::stream& stream, const std::vector<SlicedTensor>& 
             }
         }
         const auto t1 = std::chrono::steady_clock::now();
+        read_wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
         size_t chunk_offset = 0;
         cldnn::event::ptr upload;
         for (const auto& tensor : tensors) {
@@ -286,6 +321,7 @@ void ExpertLoader::load(cldnn::stream& stream, const std::vector<SlicedTensor>& 
         finish_reads(inflight);
         throw;
     }
+    return read_wait_ns;
 }
 
 std::shared_ptr<StagingPool> StagingPool::shared(cldnn::engine& engine, size_t chunk_bytes) {

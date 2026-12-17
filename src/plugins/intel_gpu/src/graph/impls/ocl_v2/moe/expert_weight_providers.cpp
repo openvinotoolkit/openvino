@@ -4,6 +4,7 @@
 
 #include "expert_weight_providers.hpp"
 
+#include <chrono>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -15,6 +16,50 @@
 #include "moe_otd_runtime.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
+
+namespace {
+
+// Writes one MOE_OTD_LOAD_TRACE row when the acquisition returns, however it returns
+class LoadTrace {
+public:
+    LoadTrace(const std::string& layer, const char* call, size_t requested)
+        : _enabled(moe_otd::load_trace_enabled()),
+          _row{layer, call, requested, 0, 0, 0, 0, 0},
+          _start(_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    LoadTrace(const LoadTrace&) = delete;
+    LoadTrace& operator=(const LoadTrace&) = delete;
+    ~LoadTrace() {
+        if (_enabled) {
+            _row.load_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - _start).count());
+            moe_otd::load_trace(_row);
+        }
+    }
+
+    void hit() {
+        _row.hits++;
+    }
+    void miss(const std::vector<moe_otd::SlicedTensor>& tensors) {
+        _row.misses++;
+        for (const auto& tensor : tensors) {
+            if (!tensor.source) {
+                _row.bytes += tensor.slice_size;
+            }
+        }
+    }
+    void fallback() {
+        _row.call = "fallback";
+    }
+    uint64_t* read_ns() {
+        return &_row.read_ns;
+    }
+
+private:
+    bool _enabled;
+    moe_otd::LoadTraceRow _row;
+    std::chrono::steady_clock::time_point _start;
+};
+
+}  // namespace
 
 bool is_per_expert(const cldnn::layout& layout, size_t num_expert) {
     return layout.is_static() && layout.count() > 1 && !layout.get_shape().empty() && layout.get_shape()[0] == num_expert;
@@ -102,6 +147,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
                                                                                      const RoutedWeightViews& inputs,
                                                                                      const RoutedWeightViews& slot_buffers,
                                                                                      cldnn::stream& stream) {
+    LoadTrace trace(_trace_name, "batch", experts.size());
     reset_cache_if_slots_changed(slot_buffers);
 
     // Deduplicate to check capacity
@@ -114,6 +160,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     if (batched) {
         // Nothing is loaded when the experts don't fit
         if (std::unordered_set<uint32_t>(experts.begin(), experts.end()).size() > _capacity) {
+            trace.fallback();
             return std::nullopt;
         }
     }
@@ -130,6 +177,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
 
         // Check if we would exceed capacity
         if (expert_to_slot.size() >= _capacity) {
+            trace.fallback();
             return std::nullopt;
         }
 
@@ -137,6 +185,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
         const auto slot = item.first;
 
         if (item.second) {
+            trace.hit();
             if (perf) {
                 perf->gpu_hits.fetch_add(1, std::memory_order_relaxed);
             }
@@ -147,10 +196,11 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
             if (tensors.empty()) {
                 tensors = sliced_tensors(inputs, slot_buffers);
             }
+            trace.miss(tensors);
             if (batched) {
                 misses.emplace_back(expert, slot);
             } else {
-                moe_otd::fill_weights_memory(stream, _weight_reader, tensors, expert, slot);
+                moe_otd::fill_weights_memory(stream, _weight_reader, tensors, expert, slot, trace.read_ns());
                 _cache->set_filled(slot);
             }
         }
@@ -160,7 +210,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     }
 
     if (!misses.empty()) {
-        _loader.load(stream, tensors, misses);
+        *trace.read_ns() += _loader.load(stream, tensors, misses);
         for (const auto& miss : misses) {
             _cache->set_filled(miss.second);
         }
@@ -169,6 +219,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
 }
 
 size_t OffloadExpertWeightProvider::acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) {
+    LoadTrace trace(_trace_name, "one", 1);
     reset_cache_if_slots_changed(slots);
     auto* perf = moe_otd::get_perf_counters();
 
@@ -176,6 +227,7 @@ size_t OffloadExpertWeightProvider::acquire_one(uint32_t expert, const RoutedWei
     const auto slot = item.first;
 
     if (item.second) {
+        trace.hit();
         if (perf) {
             perf->gpu_hits.fetch_add(1, std::memory_order_relaxed);
         }
@@ -184,10 +236,11 @@ size_t OffloadExpertWeightProvider::acquire_one(uint32_t expert, const RoutedWei
             perf->gpu_misses.fetch_add(1, std::memory_order_relaxed);
         }
         const auto tensors = sliced_tensors(inputs, slots);
+        trace.miss(tensors);
         if (moe_otd::optimized_load()) {
-            _loader.load(stream, tensors, {{expert, slot}});
+            *trace.read_ns() += _loader.load(stream, tensors, {{expert, slot}});
         } else {
-            moe_otd::fill_weights_memory(stream, _weight_reader, tensors, expert, slot);
+            moe_otd::fill_weights_memory(stream, _weight_reader, tensors, expert, slot, trace.read_ns());
         }
         _cache->set_filled(slot);
     }
