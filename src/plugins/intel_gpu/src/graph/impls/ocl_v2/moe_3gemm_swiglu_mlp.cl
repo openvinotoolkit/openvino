@@ -961,7 +961,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
             px2[j] = even;
             px2[j + FAKE_GROUP_SIZE / 2] = odd;
 #if GATE_UP_XG_SUM
-            x_group_sum += even + odd;
+            x_group_sum += (float)even + (float)odd;
 #endif
         }
 #if GATE_UP_XG_SUM
@@ -1576,7 +1576,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
             px2[j] = even;
             px2[j + FAKE_GROUP_SIZE / 2] = odd;
 #if DOWN_XG_SUM
-            x_group_sum += even + odd;
+            x_group_sum += (float)even + (float)odd;
 #endif
         }
 #if DOWN_XG_SUM

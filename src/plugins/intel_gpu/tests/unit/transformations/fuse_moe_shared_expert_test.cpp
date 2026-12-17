@@ -611,6 +611,15 @@ INSTANTIATE_TEST_SUITE_P(
                     SharedExpertCase{"RoutedU3SharedU3PerChannel", with_compression(routed_u3, all_gemms({element::u3, true, 0}))},
                     SharedExpertCase{"RoutedU3SharedU3ScalarZeroPoint", with_compression(routed_u3, all_gemms({element::u3, true, 128, element::u3, true}))},
                     SharedExpertCase{"RoutedU3SharedU4", with_compression(routed_u3, {})},
+                    // u3 gate and up next to a down of another type run on the OneDNN grouped GEMM: the routed experts as GGUF
+                    // Q3_K with Q4_K, and the shared one
+                    SharedExpertCase{"RoutedU3GateUpU4Down",
+                                     with_compression({GemmCompression{element::u3, true, 128, element::u8},
+                                                       GemmCompression{element::u3, true, 128, element::u8},
+                                                       GemmCompression{element::u4, true, 128, element::u4}},
+                                                      {})},
+                    SharedExpertCase{"RoutedU3SharedU3GateUpU8Down",
+                                     with_compression(routed_u3, {GemmCompression{element::u3}, GemmCompression{element::u3}, GemmCompression{element::u8}})},
                     // f32 scales: the fusion runs before ConvertPrecision, and the shared scales have the routed type
                     SharedExpertCase{"F32Scales",
                                      with_compression(all_gemms(GemmCompression{}.with_scale_type(element::f32)),
@@ -684,16 +693,14 @@ INSTANTIATE_TEST_SUITE_P(
                          with_compression({symmetric[0], GemmCompression{element::u4, false}, GemmCompression{element::u4, false}}, {})},
         SharedExpertCase{"SharedU3NextToU4Routed", with_compression({}, all_gemms({element::u3}))},
         SharedExpertCase{"SharedU8ScalarZeroPoint", with_compression({}, all_gemms({element::u8, true, 128, element::u8, true}))},
-        // u3 in all the GEMMs of an expert or in none: the decode path follows the gate's weight type
+        // no u3 GEMM next to a non-u3 gate: the decode path follows the gate's weight type
         SharedExpertCase{"SharedU3DownOnly",
                          with_compression(routed_u3, {GemmCompression{element::u8}, GemmCompression{element::u8}, GemmCompression{element::u3}})},
         SharedExpertCase{"RoutedPartlyU3",
                          with_compression({GemmCompression{element::u8}, GemmCompression{element::u8}, GemmCompression{element::u3, true, 128, element::u8}},
                                           all_gemms({element::u8}))},
         SharedExpertCase{"SharedScaleTypeDiffers",
-                         with_compression(all_gemms(GemmCompression{}.with_scale_type(element::f32)), all_gemms(GemmCompression{element::u8, true, 0}))},
-        SharedExpertCase{"SharedPartlyU3",
-                         with_compression(routed_u3, {GemmCompression{element::u3}, GemmCompression{element::u3}, GemmCompression{element::u8}})}),
+                         with_compression(all_gemms(GemmCompression{}.with_scale_type(element::f32)), all_gemms(GemmCompression{element::u8, true, 0}))}),
     case_name);
 
 // Another consumer of the MOE would keep it alive next to the fused node, computing the experts twice.

@@ -46,9 +46,12 @@ constexpr size_t moe_onednn_group_size_step = 32;
 // fusion, which runs before ConvertPrecision. The primitive validates the routed and the shared experts independently with
 // it, and the shared expert fusion creates only what it accepts. Each rule comes from the kernels:
 // - One scale type for the three GEMMs.
-// - u3 in all the GEMMs or in none: the decode path follows the gate's weight type, so the batched GEMV would read the u3
-//   weights of another GEMM as bytes, and the u3 GEMV takes u3 weights only.
-// - One zero point for all the weights (zp_scalar) and 8-bit zero points of u3 weights: only the u3 kernels take them.
+// - No u3 GEMM next to a non-u3 gate: the decode path follows the gate's weight type, so the batched GEMV would read the u3
+//   weights of another GEMM as bytes. A u3 gate never runs the batched GEMV, and with a down GEMM of another type neither
+//   u3 kernel takes the expert, so it runs on the OneDNN grouped GEMM, which sets up each GEMM from its own weight and zero
+//   point types.
+// - 8-bit zero points and a single zero point for all the weights (zp_scalar) in the u3 GEMMs: only the u3 kernels take them.
+//   The u3 kernels check that their GEMMs agree in zp_scalar (same_int3_layout()), the grouped GEMM takes one per GEMM.
 // - Gate and up have one weight width, signedness and zero point form: they share one GEMV, which lays out the activations
 //   once, for the gate's weight width. Down has a GEMV of its own.
 // - The batched GEMV reads 4-bit zero points packed and 8-bit ones unpacked: 4-bit weights take 4-bit or u8 zero points
@@ -60,10 +63,10 @@ inline bool is_supported_expert_compression(const std::array<MoeGemmCompression,
         return gemm.group_size == gemm.k;
     };
     const auto& gate = gemms[0];
-    const bool u3 = gate.weight == ov::element::u3;
+    const bool gate_u3 = gate.weight == ov::element::u3;
     for (size_t i = 0; i < gemms.size(); ++i) {
         const auto& gemm = gemms[i];
-        if (!ov::util::contains(get_moe_compressed_weight_types(), gemm.weight) || gemm.scale != scale_type || (gemm.weight == ov::element::u3) != u3) {
+        if (!ov::util::contains(get_moe_compressed_weight_types(), gemm.weight) || gemm.scale != scale_type || (gemm.weight == ov::element::u3 && !gate_u3)) {
             return false;
         }
         if (gemm.group_size != 0) {
@@ -79,15 +82,16 @@ inline bool is_supported_expert_compression(const std::array<MoeGemmCompression,
         }
         const bool has_zp = gemm.zp != ov::element::dynamic;
         if (i == 1 && (gemm.weight.bitwidth() != gate.weight.bitwidth() || gemm.weight.is_signed() != gate.weight.is_signed() ||
-                       has_zp != (gate.zp != ov::element::dynamic) || gemm.zp_scalar != gate.zp_scalar)) {
+                       has_zp != (gate.zp != ov::element::dynamic))) {
             return false;
         }
         if (!has_zp) {
             continue;
         }
+        const bool is_u3 = gemm.weight == ov::element::u3;
         const bool zp_width_ok =
-            u3 ? (gemm.zp.bitwidth() == 8) : (gemm.zp.bitwidth() == gemm.weight.bitwidth() || (gemm.weight.bitwidth() == 4 && gemm.zp == ov::element::u8));
-        if (!ov::util::contains(get_moe_zero_point_types(), gemm.zp) || !zp_width_ok || (gemm.zp_scalar && !u3)) {
+            is_u3 ? (gemm.zp.bitwidth() == 8) : (gemm.zp.bitwidth() == gemm.weight.bitwidth() || (gemm.weight.bitwidth() == 4 && gemm.zp == ov::element::u8));
+        if (!ov::util::contains(get_moe_zero_point_types(), gemm.zp) || !zp_width_ok || (gemm.zp_scalar && !is_u3)) {
             return false;
         }
     }
