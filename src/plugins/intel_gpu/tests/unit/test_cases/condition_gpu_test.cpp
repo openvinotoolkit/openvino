@@ -1064,12 +1064,17 @@ public:
         auto& fc_node = body->get_node("fc");
         ASSERT_EQ(fc_node.get_preferred_impl_type(), impl_types::onednn);
         const auto reused_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(fc_node);
-        // binary_mul_inplace into a condition output is rejected on purpose (M2, and M3b/M3c/M7 for this topology): a condition output
-        // may be a forwarded outer buffer whose other readers the body cannot see. The multiply therefore writes into its own buffer
-        // and nothing is forwarded through the condition; what remains to be checked is the numerical result against the pool-less
-        // reference network.
+        // The writer fc is a oneDNN impl; its in-place target is the output of the nested condition body_cond, which forwards the body
+        // parameter, i.e. the buffer of abs owned by the outer network. The body program cannot see the other readers of that outer
+        // buffer, so binary_mul_inplace into a condition output is rejected.
         ASSERT_EQ(reused_idx, -1) << "binary_mul_inplace into a condition output must not be selected";
         ASSERT_FALSE(body->can_be_optimized());
+
+        const auto& abs_node = net->get_primitive("abs")->get_node();
+        if (!is_caching_test) {
+            const auto forwarded = net->get_primitive("cond")->get_node().as<condition>().get_inputs_forwarded_to_outputs();
+            EXPECT_EQ(std::find(forwarded.begin(), forwarded.end(), &abs_node), forwarded.end());
+        }
 
         auto predicate_mem = engine.allocate_memory({ov::PartialShape{1}, data_types::u8, format::bfyx});
         const std::vector<int64_t> batches = {4, 8, 2};
@@ -1087,6 +1092,9 @@ public:
             }
             auto out_ref = net_ref.execute().at("sum").get_memory();
             auto out = net->execute().at("sum").get_memory();
+
+            const auto& abs_mem = *net->get_primitive("abs")->output_memory_ptr();
+            EXPECT_FALSE(engine.is_the_same_buffer(*net->get_primitive("cond")->output_memory_ptr(), abs_mem)) << "batch=" << b;
 
             ASSERT_EQ(out_ref->count(), out->count());
             cldnn::mem_lock<ov::float16> ref_ptr(out_ref, get_test_stream());
