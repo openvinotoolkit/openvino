@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -408,6 +409,25 @@ public:
         share_buffer = share;
     }
 
+    // Class-level pool flags (written only by class_level_memory_dependencies, read by primitive_inst::allocation_route).
+    // Both are serialized. Default: not a class root, no alias pool root.
+    static constexpr uint32_t invalid_alias_pool_root_uid = std::numeric_limits<uint32_t>::max();
+    bool is_pool_class_root() const {
+        return pool_class_root;
+    }
+    void set_pool_class_root(bool v) {
+        pool_class_root = v;
+    }
+    uint32_t get_alias_pool_root_uid() const {
+        return alias_pool_root_uid;
+    }
+    bool has_alias_pool_root() const {
+        return alias_pool_root_uid != invalid_alias_pool_root_uid;
+    }
+    void set_alias_pool_root_uid(uint32_t uid) {
+        alias_pool_root_uid = uid;
+    }
+
     // Sets padding support for all axis
     void support_padding_all(bool support);
     // Sets padding support for specified axis
@@ -525,6 +545,34 @@ public:
     std::vector<fused_primitive_desc_onednn>& get_fused_primitives_onednn() {
         return fused_prims_onednn;
     }
+
+    // The oneDNN binary post-op descriptor for the fused eltwise input `in` (shared by the freeze and by the F5 sum -> binary_add downgrade).
+    struct onednn_binary_post_op {
+        dnnl::memory::desc md;
+        dnnl::memory::format_tag tag = dnnl::memory::format_tag::undef;
+        bool flatten = false;
+        dnnl::memory::dims dims;
+        dnnl::memory::data_type dt = dnnl::memory::data_type::undef;
+    };
+    onednn_binary_post_op make_onednn_binary_post_op(layout in, const layout& out) const;
+
+    // F5: patches, in place and without re-running the attribute construction (that would fold the constant bin+eltw coefficients a
+    // second time), the frozen in-place sum whose outer dependency is `mem_dep` into a binary_add: the list entry (all fields, so that a
+    // cache import rebuilds the same md), and a new dnnl::primitive_attr whose post-op chain differs only in that slot. The impl is NOT
+    // rebuilt here. Returns false if there is no frozen sum for mem_dep. Throws if the compiled chain does not match the list.
+    bool downgrade_onednn_sum_to_binary_add(size_t mem_dep);
+
+    // F5 (B1): for a node whose selected impl is not oneDNN (OCL/CPU nodes can carry a lazily frozen list too): only relabels the frozen
+    // sum entry as binary_add. No md is built, attrs and impl are untouched, nothing can throw on an unconvertible dtype/format.
+    bool relabel_frozen_sum_as_binary_add(size_t mem_dep);
+
+    // The veto of a frozen binary_mul_inplace (the frozen list is the veto flag; nothing new is serialized). The list entry is
+    // relabelled binary_mul (all other fields are shared by both kinds) and, for the oneDNN variant, the compiled chain gets a binary_mul at
+    // the same slot in a new dnnl::primitive_attr. The impl is NOT rebuilt here. Both return false if there is no frozen binary_mul_inplace
+    // for mem_dep; the oneDNN variant throws if the compiled chain does not match the list.
+    bool downgrade_onednn_mul_inplace_to_binary_mul(size_t mem_dep);
+    // non-oneDNN impl (OCL can carry a lazily frozen list that its impl binding rejects): only relabels the entry, attrs and impl are untouched.
+    bool relabel_frozen_mul_inplace_as_binary_mul(size_t mem_dep);
 
     void init_onednn_primitive_attributes();
     void create_onednn_primitive_attributes(const std::vector<fused_primitive_desc>& cldnn_post_ops,
@@ -645,6 +693,8 @@ protected:
     uint8_t user_mark = 0;
     bool optimized = false;
     bool share_buffer = true;
+    bool pool_class_root = false;
+    uint32_t alias_pool_root_uid = std::numeric_limits<uint32_t>::max();
     bool share_internal_buffer = true;
     std::array<bool, tensor_dim_max> _support_padding_in_axis;
 

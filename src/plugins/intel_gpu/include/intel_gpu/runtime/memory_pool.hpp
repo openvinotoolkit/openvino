@@ -216,6 +216,10 @@ public:
         return _non_padded_pool.size();
     }
 
+    // Read-only accessor for tests and statistics: number of pool records (non padded + padded) of the given network that contain a user
+    // with the given unique id.
+    size_t count_records_with_user(size_t uid, uint32_t net_id) const;
+
     void dump(uint32_t id, int64_t iter, std::string dump_dir_path = "");
     size_t get_total_mem_pool_size(allocation_type type) const;
 

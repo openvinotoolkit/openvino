@@ -7,9 +7,13 @@
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "program_helpers.h"
+#include "alias_analysis.h"
+#include "class_level_memory_dependencies.h"
 #include "stateless_kv_inst.h"
 #include "intel_gpu/runtime/itt.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
 #include <algorithm>
+#include <set>
 #include <vector>
 
 using namespace cldnn;
@@ -36,10 +40,42 @@ std::vector<program_node*> get_output_aliases(program_node& output) {
 }
 }  // namespace
 
+// F5 Debug assertion D2 (zero Release cost). Temporarily define F5_DEBUG_CHECKS to 1 to exercise it in an NDEBUG build.
+#ifndef F5_DEBUG_CHECKS
+#    ifndef NDEBUG
+#        define F5_DEBUG_CHECKS 1
+#    endif
+#endif
+
+// Debug assertion of the sum owner marking (zero Release cost). Temporarily define ALIAS_OWNER_DEBUG_CHECKS to 1 to exercise it in an NDEBUG build.
+#ifndef ALIAS_OWNER_DEBUG_CHECKS
+#    ifndef NDEBUG
+#        define ALIAS_OWNER_DEBUG_CHECKS 1
+#    endif
+#endif
+
 void basic_memory_dependencies::run(program& p) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "pass::BasicMemoryDependencies");
     auto itr = p.get_processing_order().begin();
     std::vector<size_t> past_outputs;
+    size_t owner_diff_count = 0;
+    // The owner marking of sum chains only matters for the class-level pool admission of unified_pool; the legacy mode keeps the exact base marking.
+    // Intentionally gated by the memory mode, not by the program kind.
+    const bool mark_sum_owner = memory_mode_unified(p);
+    // unified_pool with the sum root pool active: only the sum WRITERS are marked here. The chain roots / owners are marked by the backfill of
+    // class_level_memory_dependencies (every one of them except the promoted sum roots), computed from the same helper. The predicate reads the
+    // in-place conflict report, the config and the queue type only: it cannot change between this pass and class_level_memory_dependencies.
+    const bool defer_root_marks = class_level::sum_root_pool_active(p);
+    std::set<const program_node*> deferred_local;  // bookkeeping for the debug check only (what the marking would already have written)
+#ifdef ALIAS_OWNER_DEBUG_CHECKS
+    // Nodes marked only by the owner resolution (and not by the legacy chain walk), with their can_share_buffer before the mark.
+    struct owner_only_mark {
+        program_node* node;
+        bool was_non_shareable;
+    };
+    std::vector<owner_only_mark> owner_only_marks;
+    std::set<const program_node*> legacy_marked;  // nodes the legacy sum walk marked (anywhere in the pass)
+#endif
     // Nodes whose buffer one of past_outputs may expose, see get_output_aliases()
     std::vector<program_node*> past_output_aliases;
     while (itr != p.get_processing_order().end()) {
@@ -84,34 +120,47 @@ void basic_memory_dependencies::run(program& p) {
         }
 
         if (node->get_preferred_impl_type() == impl_types::onednn) {
-            size_t eltw_dep = 0;
-            for (auto& fused_op : node->get_fused_primitives()) {
-                if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1) {
-                    // If it is first sum, reuse the buffer
-                    auto fusing_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(*node, fused_op);
-                    if (fusing_type != add_fusing_type::sum || eltw_dep != 0) {
-                        continue;
-                    }
-                    if (!fused_op.has_outer_dep()) {
-                        continue;
-                    }
-                    eltw_dep = fused_op.outer_dep_start_idx;
-                    auto& eltw_node = node->get_dependency(eltw_dep);
-                    node->can_share_buffer(false);
-                    // Walk up the in-place chain to mark the root buffer owner as non-shareable. An eltw_node that owns
-                    // its buffer stays in the pool: add_memory_dependency extends its restrictions through this node.
-                    auto* root = &eltw_node;
-                    while (root->can_be_optimized() && !root->get_dependencies().empty()) {
-                        root = &root->get_dependency(0);
-                    }
-                    if (root != &eltw_node) {
+            // F5: runs after the single re-freeze point, so the answer is "frozen AND live" (M8 in get_reused_eltwmem_idx) and agrees
+            // with the dst bindings of the network. Only the in-place sum is handled here; an in-place mul is bound as a restriction
+            // carry-over in pass_manager.h (add_memory_dependency chain) and is not a pool-exempt writer.
+            // The writer / root / owner resolution lives in onednn_eltwise_fusing_helpers::sum_writer_root_marks (shared with the class-level sum census).
+            if (const auto marks = onednn_eltwise_fusing_helpers::sum_writer_root_marks(*node)) {
+                auto& eltw_node = *marks->eltw_dep;
+                node->can_share_buffer(false);
+                // Walk up the in-place chain to mark the root buffer owner as non-shareable. An eltw_node that owns
+                // its buffer stays in the pool: add_memory_dependency extends its restrictions through this node.
+                auto* root = marks->legacy_root;
+                if (root != &eltw_node) {
+                    if (defer_root_marks) {
+                        deferred_local.insert(root);
+                    } else {
                         root->can_share_buffer(false);
                     }
+#ifdef ALIAS_OWNER_DEBUG_CHECKS
+                    legacy_marked.insert(root);
+#endif
+                }
 
-                    for (const auto& user : node->get_users()) {
-                        add_memory_dependency(user, &eltw_node);
-                        add_memory_dependency(user, node);
+                // Concat in the chain: the walk above steps to dep(0) of an in-place concat, i.e. to its first predecessor
+                // instead of the holder. The owner by edge direction (slot step first) is the real allocator; mark it as well. The old
+                // marking is kept so that no node becomes poolable (neutral transition; unified_pool only). When the dependency is itself the holder of an
+                // in-place concat, the owner is that dependency: it is a static can_be_optimized node, i.e. already outside the pool in the legacy mode.
+                program_node* owner = mark_sum_owner ? marks->owner : root;
+                if (owner != root) {
+                    ++owner_diff_count;
+#ifdef ALIAS_OWNER_DEBUG_CHECKS
+                    owner_only_marks.push_back({owner, !owner->can_share_buffer() || deferred_local.count(owner) != 0});
+#endif
+                    if (defer_root_marks) {
+                        deferred_local.insert(owner);
+                    } else {
+                        owner->can_share_buffer(false);
                     }
+                }
+
+                for (const auto& user : node->get_users()) {
+                    add_memory_dependency(user, &eltw_node);
+                    add_memory_dependency(user, node);
                 }
             }
         }
@@ -141,4 +190,41 @@ void basic_memory_dependencies::run(program& p) {
             }
         }
     }
+
+    if (owner_diff_count != 0) {
+        GPU_DEBUG_LOG << "[alias_analysis] sum owner differs from the legacy chain root " << owner_diff_count << " time(s)" << std::endl;
+    }
+
+#ifdef ALIAS_OWNER_DEBUG_CHECKS
+    // Judged after the main loop (mutable_data propagates the output flag inside it). A node marked only by the owner resolution
+    // must already be outside the pool, otherwise this transition would have changed an allocation.
+    for (const auto& m : owner_only_marks) {
+        const program_node& n = *m.node;
+        if (legacy_marked.count(&n)) {
+            continue;  // also marked by the legacy walk of another sum: not owner-only
+        }
+        // a static cbo node that is not runtime skippable bypasses the pool for certain
+        OPENVINO_ASSERT(m.was_non_shareable || (n.can_be_optimized() && !n.is_dynamic() && !n.is_runtime_skippable()) || n.is_output() || p.is_internal_program(),
+                        "[GPU] alias_analysis: node ", n.id(), " is newly marked non-shareable by the sum owner resolution but was poolable");
+    }
+#endif  // ALIAS_OWNER_DEBUG_CHECKS
+
+#if defined(F5_DEBUG_CHECKS) && defined(ENABLE_ONEDNN_FOR_GPU)
+    // D2: every static node still carrying a frozen sum (F5 left only consistent ones) is the pool-exempt writer this pass just
+    // marked, and get_reused_eltwmem_idx names the same dependency.
+    for (const auto& node : p.get_processing_order()) {
+        if (node->is_dynamic()) {
+            continue;
+        }
+        for (const auto& e : node->get_fused_primitives_onednn()) {
+            if (e.op_type != onednn_post_op_type::sum && e.op_type != onednn_post_op_type::optimized_sum) {
+                continue;
+            }
+            OPENVINO_ASSERT(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*node) == static_cast<int32_t>(e.mem_dep) &&
+                                !node->can_share_buffer(),
+                            "[GPU] F5 D2: node ", node->id(), " has a frozen sum on dep ", e.mem_dep,
+                            " but basic_memory_dependencies did not mark it as the in-place writer");
+        }
+    }
+#endif  // F5_DEBUG_CHECKS
 }

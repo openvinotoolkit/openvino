@@ -7,6 +7,9 @@
 set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/activation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/adaptive_pooling.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/alias_analysis.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/alias_validation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/exec_axis.cpp
     ${CMAKE_CURRENT_LIST_DIR}/arg_max_min.cpp
     ${CMAKE_CURRENT_LIST_DIR}/assign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/batch_to_space.cpp
@@ -73,6 +76,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/add_onednn_optimization_attributes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/add_required_reorders.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/basic_memory_dependencies.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/class_level_memory_dependencies.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/build_implementations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/compile_graph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/concat_input_order.cpp
@@ -84,6 +88,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_shape_of_subgraphs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_state_init_subgraphs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/oooq_memory_dependencies.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/order_runtime_concat_predecessors.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/post_input_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/post_optimize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/pre_replace_deconv.cpp
@@ -117,6 +122,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/broadcast_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/bucketize_inst.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/col2im_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/class_level_memory_dependencies.h
     ${CMAKE_CURRENT_LIST_DIR}/include/concatenation_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/condition_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/convert_color_inst.h

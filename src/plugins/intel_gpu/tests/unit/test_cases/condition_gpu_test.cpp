@@ -984,11 +984,10 @@ public:
     }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    // The bodies of "cond" run. In them, "fc" is a oneDNN fully connected whose fused multiply runs in place
-    // (binary_mul_inplace) on the output of a nested identity condition, which passes the body parameter, i.e. the
-    // buffer of "abs", through. With dynamic shapes "fc" writes into the current buffer of that multiply input, and the
-    // body output reorder is optimized out, so "cond" outputs the buffer of "abs". "scale" runs while "sum" has still to
-    // read the output of "cond", so the memory pool must not give it the buffer of "abs".
+    // The bodies of "cond" run. In them, "fc" is a oneDNN fully connected whose fused multiply reads the output of a nested identity
+    // condition, which passes the body parameter, i.e. the buffer of "abs", through. Writing the multiply result into that buffer
+    // (binary_mul_inplace) would overwrite "abs" while "scale" and "sum" still read it through the outer network, so the in-place
+    // multiply must be rejected, and the result must match the network without a memory pool.
     void test_onednn_inplace_body_keeps_input_buffer(bool is_caching_test) {
         auto& engine = get_test_engine();
         if (!engine.get_device_info().supports_immad)
@@ -1065,18 +1064,12 @@ public:
         auto& fc_node = body->get_node("fc");
         ASSERT_EQ(fc_node.get_preferred_impl_type(), impl_types::onednn);
         const auto reused_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(fc_node);
-        ASSERT_NE(reused_idx, -1) << "the multiply is expected to be fused into the oneDNN FC as binary_mul_inplace";
-        ASSERT_EQ(fc_node.get_dependency(reused_idx).id(), "body_cond");
+        // binary_mul_inplace into a condition output is rejected on purpose (M2, and M3b/M3c/M7 for this topology): a condition output
+        // may be a forwarded outer buffer whose other readers the body cannot see. The multiply therefore writes into its own buffer
+        // and nothing is forwarded through the condition; what remains to be checked is the numerical result against the pool-less
+        // reference network.
+        ASSERT_EQ(reused_idx, -1) << "binary_mul_inplace into a condition output must not be selected";
         ASSERT_FALSE(body->can_be_optimized());
-
-        const auto& abs_node = net->get_primitive("abs")->get_node();
-        const auto& scale_node = net->get_primitive("scale")->get_node();
-        if (!is_caching_test) {
-            const auto forwarded = net->get_primitive("cond")->get_node().as<condition>().get_inputs_forwarded_to_outputs();
-            EXPECT_NE(std::find(forwarded.begin(), forwarded.end(), &abs_node), forwarded.end());
-        }
-        EXPECT_TRUE(scale_node.has_memory_dependency(static_cast<uint32_t>(abs_node.get_unique_id())));
-        EXPECT_TRUE(abs_node.has_memory_dependency(static_cast<uint32_t>(scale_node.get_unique_id())));
 
         auto predicate_mem = engine.allocate_memory({ov::PartialShape{1}, data_types::u8, format::bfyx});
         const std::vector<int64_t> batches = {4, 8, 2};
@@ -1095,12 +1088,6 @@ public:
             auto out_ref = net_ref.execute().at("sum").get_memory();
             auto out = net->execute().at("sum").get_memory();
 
-            const auto& abs_mem = *net->get_primitive("abs")->output_memory_ptr();
-            // A loaded program does not keep the ov::Symbols, so binary_mul_inplace only runs without caching
-            if (!is_caching_test) {
-                ASSERT_TRUE(engine.is_the_same_buffer(*net->get_primitive("cond")->output_memory_ptr(), abs_mem)) << "batch=" << b;
-            }
-            EXPECT_FALSE(engine.is_the_same_buffer(*net->get_primitive("scale")->output_memory_ptr(), abs_mem)) << "batch=" << b;
             ASSERT_EQ(out_ref->count(), out->count());
             cldnn::mem_lock<ov::float16> ref_ptr(out_ref, get_test_stream());
             cldnn::mem_lock<ov::float16> out_ptr(out, get_test_stream());

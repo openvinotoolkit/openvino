@@ -13,6 +13,9 @@
 #include <set>
 #include <stack>
 #include <string>
+#ifndef NDEBUG
+#include <unordered_map>
+#endif
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -24,6 +27,7 @@
 #include "deconvolution_inst.h"
 #include "fully_connected_inst.h"
 #include "input_layout_inst.h"
+#include "runtime_concat_order.h"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/serialization/map_serializer.hpp"
@@ -853,7 +857,55 @@ void network::allocate_primitives() {
             }
             opt_inst->update_output_memory();
         }
+        // F19: a oneDNN sum writer whose reused dep was an optimized view bound its dst at construction time to the view's
+        // private buffer; re-point it now (PO is topological, so writer chains converge in one pass).
+        if (!node->is_dynamic()) {
+            [[maybe_unused]] const bool rebind_ok = _primitives.at(node->id())->rebind_reused_eltw_output();
+#ifndef NDEBUG
+            // F5 D5: after the rebind every static in-place sum writer shares its addend's buffer (the dst must hold the addend)
+            const auto& inst = _primitives.at(node->id());
+            if (rebind_ok && inst->output_aliases_reused_eltw() && inst->outputs_allocated() && !node->get_dependencies().empty()) {
+                const auto idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*node);
+                if (idx >= 0 && onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(*node, idx, eltwise_mode::sum)) {
+                    const auto& dep_inst = _primitives.at(node->get_dependency(static_cast<size_t>(idx)).id());
+                    if (dep_inst->outputs_allocated() && !dep_inst->get_node().can_be_optimized()) {
+                        OPENVINO_ASSERT(get_engine().is_the_same_buffer(inst->output_memory(0), dep_inst->output_memory(0)),
+                                        "[GPU] F5 D5: in-place sum dst of ", node->id(), " is not the buffer of its addend ", dep_inst->id());
+                    }
+                }
+            }
+#endif
+        }
     }
+
+#ifndef NDEBUG
+    // Read-only check: a zero-allocation member of a promoted in-place concat class
+    // must have been bound to the buffer of its class root by the holder constructor, before the internal buffers are allocated (their
+    // allocation returns early for nodes without output memory). The root instance is looked up by uid; its _outputs may also come from
+    // the attached memory of a mutable_data user (primitive_inst ctor), the comparison is on the instances' actual buffers either way.
+    {
+        std::unordered_map<uint32_t, const program_node*> node_of_uid;
+        bool has_zero_alloc = false;
+        for (const auto& node : po) {
+            node_of_uid.emplace(static_cast<uint32_t>(node->get_unique_id()), node);
+            has_zero_alloc = has_zero_alloc || (primitive_inst::allocation_route(*node, 0, node->can_be_optimized()) == primitive_inst::alloc_route::ZERO_ALLOC_MEMBER);
+        }
+        if (has_zero_alloc) {
+            for (const auto& node : po) {
+                if (primitive_inst::allocation_route(*node, 0, node->can_be_optimized()) != primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) {
+                    continue;
+                }
+                const auto root_it = node_of_uid.find(node->get_alias_pool_root_uid());
+                OPENVINO_ASSERT(root_it != node_of_uid.end(), "[GPU] class route: root uid ", node->get_alias_pool_root_uid(), " of ", node->id(), " is not a node of the program");
+                const auto& inst = _primitives.at(node->id());
+                const auto& root_inst = _primitives.at(root_it->second->id());
+                OPENVINO_ASSERT(inst->outputs_allocated() && root_inst->outputs_allocated() &&
+                                    get_engine().is_the_same_buffer(inst->output_memory(0), root_inst->output_memory(0)),
+                                "[GPU] class route: zero-allocation member ", node->id(), " is not bound to the buffer of its class root ", root_it->second->id());
+            }
+        }
+    }
+#endif
 
     // allocate intermediate buffers
     for (const auto& node : po) {
@@ -918,16 +970,11 @@ void network::build_exec_order() {
             }
         }
     } else {
-        auto is_runtime_optimized_concat = [&](const program_node* node) {
-            return (node->is_dynamic() && node->is_type<concatenation>() && node->can_be_optimized());
-        };
-        auto is_allowed_pred_for_runtime_optimized_concat = [&](const program_node* node) {
-            return (!node->is_type<data>() && (!node->is_type<mutable_data>() || !node->get_dependencies().empty()) && node->get_users().size() == 1 &&
-                    is_runtime_optimized_concat(node->get_users().front()));
-        };
+        using runtime_concat_order::is_allowed_pred;
+        using runtime_concat_order::is_runtime_optimized_concat;
         for (const auto& node : _program->get_processing_order()) {
             if (!node->is_type<data>() && (!node->is_type<mutable_data>() || !node->get_dependencies().empty())) {
-                if (is_allowed_pred_for_runtime_optimized_concat(node)) {
+                if (is_allowed_pred(node)) {
                     continue;
                 }
                 if (is_runtime_optimized_concat(node)) {
@@ -943,6 +990,16 @@ void network::build_exec_order() {
             }
         }
     }
+#ifndef NDEBUG
+    // F9 Debug assertions A1 (no duplicates) and A2 (_exec_order == filter(PO) when the PO is normalized). The check itself is
+    // runtime_concat_order::check_exec_order() so that tests can also call it in Release builds.
+    {
+        OPENVINO_ASSERT(_exec_positions.size() == _exec_order.size(), "[GPU] F9: a primitive is present twice in the exec order");
+        const auto exec_ids = get_executed_primitive_ids();
+        const auto res = runtime_concat_order::check_exec_order(_program->get_processing_order(), exec_ids);
+        OPENVINO_ASSERT(res.ok(), "[GPU] F9: ", res.message);
+    }
+#endif
 }
 
 bool network::contains_state(const std::string& variable_id) {
