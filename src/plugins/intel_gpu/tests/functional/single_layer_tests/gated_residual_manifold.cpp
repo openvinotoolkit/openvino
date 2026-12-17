@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
+#include <vector>
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -96,6 +98,34 @@ TEST_P(GatedResidualManifoldTest, CompareWithTemplate) {
     for (size_t i = 0; i < model->get_output_size(); ++i) {
         ov::test::utils::compare(ref_outputs[i], request.get_output_tensor(i), 1e-4, 1e-4);
     }
+}
+
+TEST(GatedResidualManifoldGain, DynamicOperandsCannotBroadcastToHideInvalidWidths) {
+    using namespace ov;
+    using Constant = op::v0::Constant;
+    using Parameter = op::v0::Parameter;
+    GatedResidual::Config config{GatedResidual::Mode::READ, 4, 4, 0, 1e-6F, true};
+    config.kind = GatedResidual::Kind::MANIFOLD;
+    const auto residual = std::make_shared<Parameter>(element::f32, Shape{1, 16});
+    const auto norm = std::make_shared<Parameter>(element::f32, PartialShape{-1});
+    const auto fn = std::make_shared<Parameter>(element::f32, PartialShape{24, -1});
+    const OutputVector args{residual, norm, fn, Constant::create(element::f32, {3}, {1.f}), Constant::create(element::f32, {24}, {0.f})};
+    const auto read = std::make_shared<GatedResidual>(args, config);
+    const auto model = std::make_shared<Model>(read->outputs(), ParameterVector{residual, norm, fn});
+    Core core;
+    auto compiled = core.compile_model(model, "GPU", hint::inference_precision(element::f32));
+    const auto run = [&](size_t gain_width, size_t fn_width) {
+        auto request = compiled.create_infer_request();
+        for (const auto& [port, shape] : std::vector<std::pair<size_t, Shape>>{{0, {1, 16}}, {1, {gain_width}}, {2, {24, fn_width}}}) {
+            Tensor data(element::f32, shape);
+            std::fill_n(data.data<float>(), data.get_size(), 1.f);
+            request.set_input_tensor(port, data);
+        }
+        request.infer();
+    };
+    ASSERT_NO_THROW(run(16, 16));
+    EXPECT_THROW(run(1, 16), ov::Exception);
+    EXPECT_THROW(run(16, 1), ov::Exception);
 }
 
 TEST(GatedResidualManifoldGain, HalfProductExceedsHalfRange) {
