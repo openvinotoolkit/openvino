@@ -104,10 +104,9 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 
 ## Compatibility / regression
 
-- Any change to an existing op should preserve backward compatibility unless the change explicitly requires a new op
-  version.
-- Ensure the related op specification `.rst` file reflects the applied changes. If the specification changes are not
-  part of the PR, request including them or a link to the separate PR with the specification.
+- A change to an existing op must preserve backward compatibility unless it is a proven bug fix that aligns the op with
+  its specification; any other semantic change requires a new op version. General compatibility of public op API
+  changes is reviewed according to the [Public API review skill](../../ov-public-api-review/SKILL.md).
 - Check that regression coverage is added for the exact scope being changed.
 - For op contract, shape, and type propagation changes, check that the change is covered in `type_prop` tests
   (`src/core/tests/type_prop/`).
