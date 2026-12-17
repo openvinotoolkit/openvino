@@ -150,8 +150,8 @@ struct ConvertMatMul {
             auto result = matmul->getResult(0);
             if (result.getType() != outType) {
                 SmallVector<OpFoldResult> outSizes;
-                for (int64_t i = 0, dyn = 0; i < outType.getRank(); ++i) {
-                    int64_t d = outType.getDimSize(i);
+                size_t dyn = 0;
+                for (int64_t d : outType.getShape()) {
                     outSizes.push_back(ShapedType::isDynamic(d) ? OpFoldResult(dynamic_dimensions[dyn++]) : OpFoldResult(builder.getIndexAttr(d)));
                 }
                 matmul = tensor::ExpandShapeOp::create(builder, loc, outType, result, leadingReassoc(outType.getRank()), outSizes);

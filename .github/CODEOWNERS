@@ -146,3 +146,7 @@
 /.claude/skills/code-review/references/plugins.md @openvinotoolkit/openvino-ie-maintainers
 /.claude/skills/code-review/references/bindings.md @openvinotoolkit/openvino-ie-python-api-maintainers @openvinotoolkit/openvino-c-api-maintainers @openvinotoolkit/openvino-js-api-maintainers
 /.claude/skills/code-review/references/ci.md @openvinotoolkit/openvino-ci-maintainers
+/.claude/skills/ov-gpu-kernel-design/ @openvinotoolkit/openvino-ie-gpu-maintainers
+/.claude/skills/ov-gpu-kernel-perf/ @openvinotoolkit/openvino-ie-gpu-maintainers
+/.claude/skills/ov-gpu-kernel-verification/ @openvinotoolkit/openvino-ie-gpu-maintainers
+/src/plugins/intel_gpu/docs/ocl_perf_guide/ @openvinotoolkit/openvino-ie-gpu-maintainers
