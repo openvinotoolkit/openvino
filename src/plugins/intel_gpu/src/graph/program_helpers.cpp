@@ -307,6 +307,26 @@ bool concat_slots_have_other_readers(const program_node& holder) {
     }
     return false;
 }
+
+// True if a view chain that starts at `cur` (views settled now or that may still be created after the oneDNN attribute freeze) reaches
+// a node that is or becomes a network output. Such a view shares the sum destination, so network::build_output_chain puts the writer
+// into the output chain and set_output_memory re-points the destination to the caller's buffer.
+bool sum_dst_reaches_output_through_views(const program_node& cur, const program_node& writer) {
+    for (const auto* u : cur.get_users()) {
+        if (u->get_dependencies().empty() || &u->get_dependency(0) != &cur ||
+            !program_helpers::is_buffer_view_of_input0(*u, program_helpers::view_resolution::include_post_freeze_candidates)) {
+            continue;
+        }
+        // remove_redundant_reorders keeps an output reorder whose input may fuse a sum (guard_superset), so it owns its buffer
+        if (&cur == &writer && u->is_type<reorder>() && !u->can_be_optimized() && u->is_output()) {
+            continue;
+        }
+        if (program_helpers::is_or_becomes_output(*u) || sum_dst_reaches_output_through_views(*u, writer)) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
 
 add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
@@ -394,6 +414,9 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
             return false;
         }
         if (program_helpers::is_or_becomes_output(p_node)) {
+            return true;
+        }
+        if (sum_dst_reaches_output_through_views(p_node, p_node)) {
             return true;
         }
         const auto& bo = dep_owner();

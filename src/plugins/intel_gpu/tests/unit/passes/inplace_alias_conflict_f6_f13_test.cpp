@@ -891,6 +891,65 @@ TEST(inplace_alias_conflict_f6_f13, F6i_sum_dep_is_condition_output) {
     }
 }
 
+// The sum writer fc is viewed by a network output (reshape `out`, can_be_optimized). The caller binds its own buffer to `out`
+// before each execution (network::set_output_memory), which re-points the writer destination to that buffer; a sum would then
+// accumulate into the caller's data. The exact predicate must reject the sum when a view of the writer reaches an output.
+TEST(inplace_alias_conflict_f6_f13, sum_writer_viewed_by_output_reshape_with_user_output_buffer) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN sum needs supports_immad";
+    }
+    auto build = [&]() {
+        topology t;
+        t.add(input_layout("in", layout{kShape, data_types::f16, format::bfyx}));
+        t.add(input_layout("x", layout{kShape, data_types::f16, format::bfyx}));
+        t.add(data("w", make_weights(engine, 16, 16, 0)));
+        t.add(activation("d", input_info("x"), activation_func::relu));
+        t.add(fully_connected("fc", input_info("in"), "w"));
+        t.add(eltwise("s", {input_info("fc"), input_info("d")}, eltwise_mode::sum));
+        t.add(reshape("out", input_info("s"), false, std::vector<int64_t>{32, 16, 1}, ov::PartialShape{32, 16, 1}));
+        return t;
+    };
+    ov::intel_gpu::ImplForcingMap forced;
+    forced.emplace("fc", impl_desc(impl_types::onednn));
+    auto topo = build();
+    auto prog = program::build_program(engine, topo, opt_config(engine, forced));
+    const std::string flags = dump_flags(*prog);
+    std::cout << flags;
+    auto& out = prog->get_node("out");
+    auto& fc = prog->get_node("fc");
+    // A static reshape that is a network output is never settled as can_be_optimized (reshape_node::is_in_place), it is marked
+    // runtime skippable instead and then aliases its input at run time; both make it a view of the writer.
+    ASSERT_TRUE((out.can_be_optimized() || out.is_runtime_skippable()) && out.is_output()) << flags;
+    ASSERT_EQ(fc.get_preferred_impl_type(), impl_types::onednn) << flags;
+    const auto* desc = fused_sum(fc);
+    ASSERT_NE(desc, nullptr) << "fc has no fused eltwise sum\n" << flags;
+    ASSERT_TRUE(fusing::get_add_fusing_type(fc, *desc, fusing::add_fusing_query::guard_superset) == add_fusing_type::sum)
+        << "guard_superset does not say sum: the test would pass vacuously\n"
+        << flags;
+
+    network net(prog, 0);
+    const layout out_layout{ov::PartialShape{32, 16, 1}, data_types::f16, format::bfyx};
+    for (int it = 0; it < 2; it++) {
+        auto user_mem = engine.allocate_memory(out_layout);
+        {
+            mem_lock<ov::float16, mem_lock_type::write> lock(user_mem, get_test_stream());
+            for (auto& v : lock) {
+                v = ov::float16(100.0f * (it + 1));
+            }
+        }
+        net.set_output_memory("out", user_mem);
+        auto topo_ref = build();
+        network net_ref(engine, topo_ref, ref_config(engine));
+        std::map<std::string, memory::ptr> in{{"in", make_f16(engine, kShape, 1 + it)}, {"x", make_f16(engine, kShape, 3 + it)}};
+        auto res = run_net(net, in, {"out"});
+        auto ref = run_net(net_ref, in, {"out"});
+        expect_outputs_match(res, ref, "user_output_buffer it=" + std::to_string(it));
+    }
+    EXPECT_TRUE(fusing::get_add_fusing_type(fc, *desc) != add_fusing_type::sum) << "sum accepted into a buffer viewed by a network output";
+    EXPECT_FALSE(frozen_sum(fc));
+}
+
 // A4: DISABLED. Downstream output view members of the owner's class are not checked in Pre-0: D has an output view
 // (reshape outV) that reads D's buffer after W has written the sum into it.
 // Deferred to Phase 1a war_safe (virtual reader for output members).
