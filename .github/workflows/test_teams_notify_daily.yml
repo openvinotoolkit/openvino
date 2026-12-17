@@ -15,4 +15,4 @@ jobs:
     with:
       title: 'Nightly test: Teams notification via reusable workflow'
     secrets:
-      TEAMS_WEBHOOK_URL: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
+      GHA_NIGHTLY_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
