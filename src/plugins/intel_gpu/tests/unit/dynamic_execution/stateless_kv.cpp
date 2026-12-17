@@ -9,7 +9,12 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/scatter_update.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "stateless_kv_inst.h"
@@ -37,6 +42,14 @@ struct stateless_kv_runtime_params {
 };
 
 class stateless_kv_runtime : public testing::TestWithParam<stateless_kv_runtime_params> {};
+
+TEST(stateless_kv_runtime, null_sequence_length_memory) {
+    kernel_impl_params impl_params;
+    impl_params.memory_deps.emplace(2, nullptr);
+
+    stateless_kv desc;
+    EXPECT_THROW(stateless_kv_inst::compute_runtime_state(impl_params, desc), ov::Exception);
+}
 
 static topology make_stateless_kv_topology(const layout& new_token_layout, data_types result_type = data_types::f32, bool indirect_past = false) {
     topology topology;
@@ -156,7 +169,7 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     if (has_cur_len) {
         stateless_kv_inputs.emplace_back("cur_seq_len");
     }
-    auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, 0, params.has_pos_idx);
+    auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, -1, params.has_pos_idx);
     stateless_kv_prim.num_outputs = 2;
     stateless_kv_prim.output_data_types = {data_types::f32, data_types::f32};
 
@@ -272,11 +285,18 @@ static int64_t swa_get_front_idx(int64_t seq_len, int64_t capacity, int64_t wind
 }
 
 struct stateless_kv_swa_runtime_params : stateless_kv_runtime_params {
-    stateless_kv_swa_runtime_params(int64_t new_token_len, int64_t past_seq_len, int64_t cur_seq_len, bool reuse_present_buffer, bool use_caching = false)
+    stateless_kv_swa_runtime_params(int64_t new_token_len,
+                                    int64_t past_seq_len,
+                                    int64_t cur_seq_len,
+                                    bool reuse_present_buffer,
+                                    bool use_caching = false,
+                                    bool is_swc = true)
         : stateless_kv_runtime_params{new_token_len, past_seq_len, cur_seq_len, false, false, use_caching},
-          reuse_present_buffer(reuse_present_buffer) {}
+          reuse_present_buffer(reuse_present_buffer),
+          is_swc(is_swc) {}
 
     bool reuse_present_buffer;
+    bool is_swc;
 };
 
 class stateless_kv_swa_runtime : public testing::TestWithParam<stateless_kv_swa_runtime_params> {};
@@ -303,9 +323,11 @@ TEST_P(stateless_kv_swa_runtime, swa_memory) {
     const auto past_seq_len = params.seq_len;
     const auto present_seq_len = past_seq_len + new_seq_len;
     const auto padded_seq_len = past_seq_len + new_token_size;
-    const auto past_front_idx = swa_get_front_idx(past_seq_len, past_capacity, window_size);
-    const auto present_front_idx = swa_get_front_idx(present_seq_len, past_capacity, window_size);
-    const auto padded_front_idx = swa_get_front_idx(padded_seq_len, past_capacity, window_size);
+    const auto past_front_idx = params.is_swc ? swa_get_front_idx(past_seq_len, past_capacity, window_size) : 0;
+    const auto present_front_idx = params.is_swc ? swa_get_front_idx(present_seq_len, past_capacity, window_size) : 0;
+    const auto padded_front_idx = params.is_swc ? swa_get_front_idx(padded_seq_len, past_capacity, window_size) : 0;
+    // A non-SWC cache grows the present buffer instead of rolling.
+    const auto present_capacity = params.is_swc ? past_capacity : std::max(past_capacity, padded_seq_len);
     const auto is_capacity_overflow = padded_front_idx > past_front_idx;
     const auto past_resident_len = past_seq_len - past_front_idx;
     const auto present_resident_len = present_seq_len - present_front_idx;
@@ -321,7 +343,7 @@ TEST_P(stateless_kv_swa_runtime, swa_memory) {
     if (has_cur_len) {
         stateless_kv_inputs.emplace_back("cur_seq_len");
     }
-    auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, window_size);
+    auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, window_size, false, params.is_swc);
     stateless_kv_prim.num_outputs = 2;
     stateless_kv_prim.output_data_types = {data_types::f32, data_types::f32};
 
@@ -368,10 +390,10 @@ TEST_P(stateless_kv_swa_runtime, swa_memory) {
     ASSERT_NE(sdpa, nullptr);
     ASSERT_NE(result, nullptr);
     EXPECT_TRUE(engine.is_the_same_buffer(*present, *result));
-    EXPECT_TRUE(engine.is_the_same_buffer(*present, *past));
+    EXPECT_EQ(engine.is_the_same_buffer(*present, *past), present_capacity == past_capacity);
     ASSERT_EQ(params.reuse_present_buffer, !is_capacity_overflow);
     EXPECT_EQ(engine.is_the_same_buffer(*sdpa, *present), params.reuse_present_buffer);
-    ASSERT_EQ(present->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, past_capacity, head_size}));
+    ASSERT_EQ(present->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, present_capacity, head_size}));
     ASSERT_EQ(sdpa->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, sdpa_buffer_seq_len, head_size}));
 
     const auto present_ref = make_token_values(batch, heads, head_size, present_resident_len, present_front_idx, present_resident_len);
@@ -403,12 +425,22 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                          stateless_kv_swa_runtime_params{3, 16, 2, false},   // ovrflow and token 1 rolls
                                          stateless_kv_swa_runtime_params{16, 0, 1, true},    // empty past, fills capacity without rolling
                                          stateless_kv_swa_runtime_params{16, 29, 5, false},  // overflow crosses multiple eviction boundaries, token 5 rolls
-                                         stateless_kv_swa_runtime_params{3, 15, 1, false, true}),
+                                         stateless_kv_swa_runtime_params{3, 15, 1, false, true},
+                                         stateless_kv_swa_runtime_params{1, 0, -1, true, false, false},
+                                         stateless_kv_swa_runtime_params{1, 10, -1, true, false, false},
+                                         stateless_kv_swa_runtime_params{3, 3, -1, true, false, false},
+                                         stateless_kv_swa_runtime_params{3, 13, -1, true, false, false},
+                                         stateless_kv_swa_runtime_params{3, 12, 2, true, false, false},
+                                         stateless_kv_swa_runtime_params{3, 12, 2, true, true, false},
+                                         stateless_kv_swa_runtime_params{3, 15, -1, true, false, false},   // non-SWC overflow and grows
+                                         stateless_kv_swa_runtime_params{4, 14, 2, true, false, false},    // non-SWC overflow and grows with padding
+                                         stateless_kv_swa_runtime_params{3, 15, -1, true, true, false}),
                          [](const testing::TestParamInfo<stateless_kv_swa_runtime_params>& info) {
                              const auto& params = info.param;
                              return std::string{"Past"} + std::to_string(params.seq_len) + "_NewToken" + std::to_string(params.new_token_len) +
                                     (params.cur_seq_len != -1 ? "_Cur" + std::to_string(params.cur_seq_len) : "") +
-                                    (params.reuse_present_buffer ? "_ReusePresent" : "_SeparateSDPA") + (params.use_caching ? "_cached" : "");
+                                    (params.reuse_present_buffer ? "_ReusePresent" : "_SeparateSDPA") + (params.use_caching ? "_cached" : "") +
+                                    (params.is_swc ? "" : "_NonSWC");
                          });
 
 TEST(stateless_kv_runtime, swa_runtime_state_refresh) {
@@ -420,7 +452,7 @@ TEST(stateless_kv_runtime, swa_runtime_state_refresh) {
     const auto new_token_layout = layout{ov::PartialShape{1, 2, 1, 4}, data_types::f32, format::bfyx};
     const auto seq_len_layout = layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
 
-    auto primitive = stateless_kv("stateless_kv", {input_info("past"), input_info("new_token"), input_info("past_len")}, 2, false, window_size);
+    auto primitive = stateless_kv("stateless_kv", {input_info("past"), input_info("new_token"), input_info("past_len")}, 2, false, window_size, false, true);
     primitive.num_outputs = 2;
     primitive.output_data_types = {data_types::f32, data_types::f32};
 
@@ -448,6 +480,8 @@ TEST(stateless_kv_runtime, swa_runtime_state_refresh) {
     const auto run_and_check = [&](int64_t absolute_past_len, bool expected_rolling) {
         set_values<int64_t>(past_len, {absolute_past_len});
         network.execute();
+        // Wait for kernels to complete so buffers aren't released while still in use
+        network.get_stream().finish();
 
         const auto instance = std::dynamic_pointer_cast<cldnn::stateless_kv_inst>(network.get_primitive("stateless_kv"));
         ASSERT_NE(instance, nullptr);
@@ -552,7 +586,7 @@ TEST(stateless_kv_runtime, swa_shape_changes) {
     const auto new_token_dyn_layout = layout{ov::PartialShape{-1, heads, new_token_len, head_size}, data_types::f32, format::bfyx};
     const auto seq_len_layout = layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
 
-    auto stateless_kv_prim = stateless_kv("stateless_kv", {input_info("past"), input_info("new_token"), input_info("past_len")}, 2, false, window_size);
+    auto stateless_kv_prim = stateless_kv("stateless_kv", {input_info("past"), input_info("new_token"), input_info("past_len")}, 2, false, window_size, false, true);
     stateless_kv_prim.num_outputs = 2;
     stateless_kv_prim.output_data_types = {data_types::f32, data_types::f32};
 
@@ -942,6 +976,96 @@ std::shared_ptr<ov::Model> make_stateless_kv_model(size_t new_token_len, bool wi
     return std::make_shared<ov::Model>(outputs, ov::ParameterVector{past, token, present_len});
 }
 
+// KV caches written by ScatterUpdate and read by attention, both caches also outputs, as the llama.cpp OpenVINO backend
+// builds them. With dynamic shapes StatelessKVFusion does not apply, so they run as scatter_update.
+// Inputs: q, mask, rows, update, past_k, past_v. Outputs: attention, present_k, present_v.
+std::shared_ptr<ov::Model> make_scatter_update_attention_model(int64_t heads, int64_t head_size) {
+    const auto et = ov::element::f16;
+    auto q = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, heads, -1, head_size});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, 1, -1, -1});
+    auto rows = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    const ov::PartialShape cache_shape{1, 1, -1, heads * head_size};
+    auto update = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto past_k = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto past_v = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {2});
+    auto present_k = std::make_shared<ov::op::v3::ScatterUpdate>(past_k, rows, update, axis);
+    auto present_v = std::make_shared<ov::op::v3::ScatterUpdate>(past_v, rows, update, axis);
+    const auto to_heads = [&](const ov::Output<ov::Node>& cache) {
+        auto split = std::make_shared<ov::op::v1::Reshape>(
+            cache, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {int64_t{1}, int64_t{-1}, heads, head_size}), false);
+        return std::make_shared<ov::op::v1::Transpose>(split, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3}));
+    };
+    auto attention = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, to_heads(present_k), to_heads(present_v), mask, false);
+    return std::make_shared<ov::Model>(ov::OutputVector{attention, present_k, present_v},
+                                       ov::ParameterVector{q, mask, rows, update, past_k, past_v});
+}
+
+enum class present_binding { none, live_rows, whole_cache };
+
+// Binds one inference of make_scatter_update_attention_model: a zero query and mask, so attention weighs every cached row
+// equally; rows [first, first + rows) of the caches set to value; past as a view of the first first + rows rows of the
+// caller buffers; present unbound, as the same view, or as the whole buffer (as the llama.cpp OpenVINO backend binds it).
+void bind_scatter_update_attention(ov::InferRequest& request,
+                                   ov::intel_gpu::ocl::ClContext& context,
+                                   ov::intel_gpu::ocl::USMTensor& cache_k,
+                                   ov::intel_gpu::ocl::USMTensor& cache_v,
+                                   size_t heads,
+                                   size_t head_size,
+                                   size_t first,
+                                   size_t rows,
+                                   float value,
+                                   present_binding present) {
+    const auto et = ov::element::f16;
+    const size_t length = first + rows;
+    ov::Tensor q(et, {1, heads, rows, head_size});
+    std::fill_n(q.data<ov::float16>(), q.get_size(), ov::float16(0.0f));
+    ov::Tensor mask(et, {1, 1, rows, length});
+    std::fill_n(mask.data<ov::float16>(), mask.get_size(), ov::float16(0.0f));
+    ov::Tensor row_ids(ov::element::i64, {rows});
+    std::iota(row_ids.data<int64_t>(), row_ids.data<int64_t>() + rows, static_cast<int64_t>(first));
+    ov::Tensor update(et, {1, 1, rows, heads * head_size});
+    std::fill_n(update.data<ov::float16>(), update.get_size(), ov::float16(value));
+    const ov::Shape live_shape{1, 1, length, heads * head_size};
+    request.set_input_tensor(0, q);
+    request.set_input_tensor(1, mask);
+    request.set_input_tensor(2, row_ids);
+    request.set_input_tensor(3, update);
+    request.set_input_tensor(4, context.create_tensor(et, live_shape, cache_k.get()));
+    request.set_input_tensor(5, context.create_tensor(et, live_shape, cache_v.get()));
+    if (present != present_binding::none) {
+        const auto shape = present == present_binding::live_rows ? live_shape : cache_k.get_shape();
+        request.set_output_tensor(1, context.create_tensor(et, shape, cache_k.get()));
+        request.set_output_tensor(2, context.create_tensor(et, shape, cache_v.get()));
+    }
+}
+
+float first_f16_value(const ov::Tensor& tensor) {
+    ov::Tensor host(tensor.get_element_type(), tensor.get_shape());
+    tensor.copy_to(host);
+    return static_cast<float>(host.data<const ov::float16>()[0]);
+}
+
+// Number of runtime layers of the given type, and all runtime layer types for the failure message.
+size_t count_runtime_layers(const ov::CompiledModel& compiled_model, const std::string& type, std::string& runtime_layers) {
+    size_t count = 0;
+    for (const auto& op : compiled_model.get_runtime_model()->get_ops()) {
+        const auto it = op->get_rt_info().find(ov::exec_model_info::LAYER_TYPE);
+        const auto layer_type = it != op->get_rt_info().end() ? it->second.as<std::string>() : std::string("?");
+        count += layer_type == type ? 1 : 0;
+        runtime_layers += layer_type + " ";
+    }
+    return count;
+}
+
+// The scatter_update tests below cover the unfused path: both caches stay scatter_update, no stateless_kv.
+void expect_unfused_scatter_update_caches(const ov::CompiledModel& compiled_model) {
+    std::string runtime_layers;
+    ASSERT_EQ(count_runtime_layers(compiled_model, "scatter_update", runtime_layers), 2u) << "runtime layers: " << runtime_layers;
+    runtime_layers.clear();
+    ASSERT_EQ(count_runtime_layers(compiled_model, "stateless_kv", runtime_layers), 0u) << "runtime layers: " << runtime_layers;
+}
+
 }  // namespace
 
 class stateless_kv_caller_host_output : public testing::TestWithParam<bool> {};
@@ -1058,6 +1182,131 @@ TEST(stateless_kv_runtime, infer_request_aliased_past_with_another_reader) {
             ASSERT_FLOAT_EQ(scaled_past.data<const float>()[i], original[i] * 2.0f) << "iter=" << iter << " index=" << i;
         }
     }
+}
+
+// The first inference binds the outputs. ScatterUpdate is runtime-skippable, so the output chain stops at it instead of
+// binding the caller output memory to its past input too.
+TEST(scatter_update_kv_runtime, output_bound_on_first_inference) {
+    ov::Core core;
+    if (!gpu_supports_usm(core)) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    constexpr size_t heads = 2, head_size = 16, rows = 8;
+    auto context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(make_scatter_update_attention_model(heads, head_size), context);
+    ASSERT_NO_FATAL_FAILURE(expect_unfused_scatter_update_caches(compiled_model));
+    const ov::Shape cache_shape{1, 1, 8 * rows, heads * head_size};
+    auto cache_k = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    auto cache_v = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    // The caches are reused, so every iteration writes its own value: a dropped write leaves the previous one.
+    float value = 3.0f;
+    for (const auto present : {present_binding::live_rows, present_binding::none, present_binding::live_rows}) {
+        auto request = compiled_model.create_infer_request();
+        bind_scatter_update_attention(request, context, cache_k, cache_v, heads, head_size, 0, rows, value, present);
+        OV_ASSERT_NO_THROW(request.infer());
+        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(0)), value) << "present " << static_cast<int>(present);
+        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(1)), value) << "present " << static_cast<int>(present);
+        value += 1.0f;
+    }
+}
+
+// Past is a new view of the growing live prefix of one caller usm_device buffer each, every inference, and present is the
+// whole buffer. Each inference allocates the output buffers before the bound memory replaces them; those buffers have to go
+// back to the memory pool, or device memory grows with every inference.
+TEST(scatter_update_kv_runtime, growing_caller_view_returns_output_buffer) {
+    ov::Core core;
+    if (!gpu_supports_usm(core)) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    constexpr size_t heads = 2, head_size = 16, step_rows = 8, steps = 8;
+    auto context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(make_scatter_update_attention_model(heads, head_size), context);
+    ASSERT_NO_FATAL_FAILURE(expect_unfused_scatter_update_caches(compiled_model));
+    auto request = compiled_model.create_infer_request();
+    const ov::Shape cache_shape{1, 1, step_rows * steps, heads * head_size};
+    auto cache_k = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    auto cache_v = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    const auto device_memory = [&]() {
+        return core.get_property("GPU", ov::intel_gpu::memory_statistics).at("usm_device");
+    };
+
+    uint64_t memory_after_first_round = 0;
+    for (size_t round = 0; round < 3; ++round) {
+        float sum = 0.0f;
+        for (size_t step = 1; step <= steps; ++step) {
+            const float value = static_cast<float>(round + step);
+            sum += value;
+            bind_scatter_update_attention(request,
+                                          context,
+                                          cache_k,
+                                          cache_v,
+                                          heads,
+                                          head_size,
+                                          step_rows * (step - 1),
+                                          step_rows,
+                                          value,
+                                          present_binding::whole_cache);
+            OV_ASSERT_NO_THROW(request.infer());
+            // the mean of every V row written so far: the cache carries the earlier rows over. A chunk left from the
+            // previous round moves the mean by at least 1 / steps; f16 attention on an iGPU rounds by a few ulps
+            ASSERT_NEAR(first_f16_value(request.get_output_tensor(0)), sum / step, 0.05f) << "round " << round << " step " << step;
+        }
+        if (round == 0) {
+            memory_after_first_round = device_memory();
+        }
+    }
+    EXPECT_EQ(device_memory(), memory_after_first_round);
+}
+
+// The same with the stateless_kv primitive: past is a growing view of one caller usm_device buffer, present is the whole
+// buffer, and device memory must not grow from one round to the next.
+TEST(stateless_kv_runtime, growing_caller_view_returns_output_buffer) {
+    ov::Core core;
+    if (!gpu_supports_usm(core)) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    constexpr size_t step_rows = 8, steps = 8, head_size = 16;
+    const auto et = ov::element::f16;
+    auto past = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, 1, -1, head_size});
+    auto token = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, step_rows, head_size});
+    auto present_len = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1});
+    auto kv = std::make_shared<ov::intel_gpu::op::StatelessKV>(past, token, present_len, 2, true);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{kv->output(0)}, ov::ParameterVector{past, token, present_len});
+    auto context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(model, context);
+    std::string runtime_layers;
+    ASSERT_EQ(count_runtime_layers(compiled_model, "stateless_kv", runtime_layers), 1u) << "runtime layers: " << runtime_layers;
+    auto request = compiled_model.create_infer_request();
+    const ov::Shape cache_shape{1, 1, step_rows * (steps + 1), head_size};
+    auto cache = context.create_usm_device_tensor(et, cache_shape);
+    ov::Tensor token_tensor(et, {1, 1, step_rows, head_size});
+    ov::Tensor length_tensor(ov::element::i64, {1});
+    const auto device_memory = [&]() {
+        return core.get_property("GPU", ov::intel_gpu::memory_statistics).at("usm_device");
+    };
+
+    uint64_t memory_after_first_round = 0;
+    for (size_t round = 0; round < 3; ++round) {
+        for (size_t step = 1; step <= steps; ++step) {
+            const float value = static_cast<float>(round + step);
+            const size_t length = step_rows * (step + 1);
+            std::fill_n(token_tensor.data<ov::float16>(), token_tensor.get_size(), ov::float16(value));
+            length_tensor.data<int64_t>()[0] = static_cast<int64_t>(length);
+            request.set_input_tensor(0, context.create_tensor(et, {1, 1, step_rows * step, head_size}, cache.get()));
+            request.set_input_tensor(1, token_tensor);
+            request.set_input_tensor(2, length_tensor);
+            request.set_output_tensor(0, context.create_tensor(et, cache_shape, cache.get()));
+            OV_ASSERT_NO_THROW(request.infer());
+            ov::Tensor present(et, cache_shape);
+            request.get_output_tensor(0).copy_to(present);
+            // the new rows end at present_len
+            ASSERT_FLOAT_EQ(static_cast<float>(present.data<const ov::float16>()[(length - 1) * head_size]), value) << "round " << round << " step " << step;
+        }
+        if (round == 0) {
+            memory_after_first_round = device_memory();
+        }
+    }
+    EXPECT_EQ(device_memory(), memory_after_first_round);
 }
 
 // Compressed KV caches (u8 also carries packed i4, f8e4m3) must have a stateless_kv implementation.

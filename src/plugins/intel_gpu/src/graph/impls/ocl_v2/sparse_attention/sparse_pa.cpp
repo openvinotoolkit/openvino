@@ -45,6 +45,9 @@ qsa::SparseAttentionSlots pa_slots() {
 size_t token_pitch(const layout& l) {
     const auto& shape = l.get_shape();
     OPENVINO_ASSERT(shape.size() >= 2, "[GPU][OCL] sparse_pa expects a rank-2 (or legacy-padded) token-major input, got ", l.to_short_string());
+    // The kernels step rows by the logical width: a padded view (e.g. an in-place split of a fused projection) would be read
+    // with the wrong pitch.
+    OPENVINO_ASSERT(!l.data_padding, "[GPU][OCL] sparse_pa expects an unpadded token-major input, got ", l.to_short_string());
     return shape[1];
 }
 
@@ -258,10 +261,13 @@ public:
     }
 
     static bool use_dpas_attention(const kernel_impl_params& params) {
-        return qsa::can_use_dpas_attention(*params.typed_desc<sparse_pa>(), page_size_of(params), params.get_device_info());
+        return qsa::can_use_dpas_attention(*params.typed_desc<sparse_pa>(), page_size_of(params), params.get_device_info(), params.get_program().get_config());
     }
     static bool use_gqa_dpas_attention(const kernel_impl_params& params) {
-        return qsa::can_use_gqa_dpas_attention(*params.typed_desc<sparse_pa>(), page_size_of(params), params.get_device_info());
+        return qsa::can_use_gqa_dpas_attention(*params.typed_desc<sparse_pa>(),
+                                               page_size_of(params),
+                                               params.get_device_info(),
+                                               params.get_program().get_config());
     }
 
     // Split-selected-KV is only a decode fallback for configs without the GQA systolic kernel.
@@ -279,7 +285,7 @@ public:
         std::vector<BufferDescriptor> bufs;
         // Only decode-shaped calls dispatch the split kernels, where `tokens` equals the (small) sequence count.
         const auto split_rows = is_decode_shape(params) ? tokens : size_t{1};
-        const auto partitions = qsa::decode_split_partitions(*desc, page_size_of(params), params.get_device_info());
+        const auto partitions = qsa::decode_split_partitions(*desc, page_size_of(params), params.get_device_info(), params.get_program().get_config());
         bufs.emplace_back(split_rows * desc->num_heads * partitions * desc->v_head_size, ov::element::f32);  // SPLIT_ACC
         bufs.emplace_back(split_rows * desc->num_heads * partitions * 2, ov::element::f32);                  // SPLIT_ML
         return bufs;

@@ -7,12 +7,15 @@
 #include <fstream>
 #include <list>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "concatenation_inst.h"
+#include "condition_inst.h"
 #include "convolution_inst.h"
 #include "eltwise_inst.h"
 #include "fully_connected_inst.h"
@@ -225,6 +228,7 @@ private:
     template <typename T>
     void optimize_weights(T& node, program& p);
     static void select_implementation(program& p, program_node& node);
+    static void add_weights_rotation(program& p, program_node& weights_reorder_node);
     void add_lstm_weights_reorder(primitive_id input_id,
                                   std::shared_ptr<WeightsReorderParams> reorder_params,
                                   program& p,
@@ -249,19 +253,31 @@ public:
     propagate_constants() : base_pass("propagate_constants") {}
 
 private:
-    void run(program& p) override;
-    std::list<std::tuple<primitive_id, memory::ptr, std::tuple<std::shared_ptr<weightless_cache_manager>, std::shared_ptr<layout>, std::shared_ptr<reorder>>>>
-    calculate(engine& engine, const ExecutionConfig& config, std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-              const std::map<primitive_type_id, bool>& onednn_impls);
-    static bool has_non_const_user(program_node& node);
-    void handle_constant(program& prog, program_node& node);
-    void add_constant(program& prog, program_node& node);
-    void add_deps_to_tpl(program& prog, const std::vector<std::pair<program_node*, int32_t>>& deps);
+    friend class PropagateConstantsTestHelper;
+    using cache_tuple = std::tuple<std::shared_ptr<weightless_cache_manager>, std::shared_ptr<layout>, std::shared_ptr<reorder>>;
 
-    bool has_non_trivial_constants = false;
-    std::list<typed_program_node<data>*> const_inputs;
-    std::vector<primitive_id> const_outputs;
-    std::set<std::shared_ptr<program_node>> nodes;
+    void run(program& p) override;
+    static bool has_non_const_user(program_node& node);
+    static bool is_read_at_inference(program_node& node);
+    static std::vector<std::vector<program_node*>> find_constant_subgraphs(program& p);
+    static void add_weights_rotation(program& p, program_node& node);
+    static void build_kernels(const std::vector<std::vector<program_node*>>& subgraphs, kernels_cache& cache);
+    static std::optional<size_t> allocation_size(const std::vector<program_node*>& subgraph);
+    static std::vector<std::pair<size_t, size_t>> make_batches(const std::vector<std::vector<program_node*>>& subgraphs);
+    static std::vector<std::pair<program_node*, memory::ptr>> execute_subgraphs(network& net,
+                                                                                const std::vector<program_node*>& inputs,
+                                                                                const std::vector<std::vector<program_node*>>& subgraphs,
+                                                                                size_t begin,
+                                                                                size_t end);
+    static cache_tuple get_weightless_cache_info(program_node& node);
+    static void replace_with_data(program& p,
+                                  program_node& node,
+                                  memory::ptr mem,
+                                  const cache_tuple& cache_info,
+                                  bool was_dynamic,
+                                  std::unordered_set<program_node*>& reselection_targets);
+    static void remove_node(program& p, program_node& node);
+    static void remove_unused_constants(program& p);
 };
 
 class remove_redundant_reorders : public base_pass {
@@ -373,6 +389,14 @@ public:
         if (auto idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*dep); idx != -1) {
             add_memory_dependency(node, &dep->get_dependency(idx));
             add_memory_dependency(&dep->get_dependency(idx), node);
+        }
+
+        // Condition may pass an input buffer through as its output at runtime (e.g. when the executed body is an identity)
+        if (dep->is_type<condition>()) {
+            for (auto* forwarded : dep->as<condition>().get_inputs_forwarded_to_outputs()) {
+                add_memory_dependency(node, forwarded);
+                add_memory_dependency(forwarded, node);
+            }
         }
 
         if ((!dep->can_be_optimized() || !dep->is_runtime_skippable()) &&

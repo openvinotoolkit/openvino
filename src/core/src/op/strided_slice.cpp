@@ -5,6 +5,7 @@
 #include "openvino/op/strided_slice.hpp"
 
 #include <algorithm>
+#include <utility>
 
 #include "bound_evaluate.hpp"
 #include "compare.hpp"
@@ -70,7 +71,8 @@ std::shared_ptr<Node> create_default_strides(const Output<Node>& begin, const Ou
  * @return True if all ignored other wise false.
  */
 bool all_indices_ignored(const PartialShape& shape, const std::vector<int64_t>& ignore_mask) {
-    auto ignored = shape.rank().is_static() && cmp::le(shape[0].get_interval().get_max_val(), ignore_mask.size());
+    auto ignored =
+        shape.rank().is_static() && std::cmp_less_equal(shape[0].get_interval().get_max_val(), ignore_mask.size());
     for (size_t i = 0; ignored && i < static_cast<size_t>(shape[0].get_interval().get_max_val()); ++i) {
         ignored = static_cast<bool>(ignore_mask[i]);
     }
