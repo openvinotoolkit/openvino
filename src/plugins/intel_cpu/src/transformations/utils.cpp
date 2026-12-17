@@ -38,9 +38,7 @@
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "low_precision/weightable_layer_transformation.hpp"
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
-#    if defined(OV_CPU_WITH_ACL)
-#        include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
-#    endif
+#    include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
 #    include "openvino/op/relu.hpp"
 #    include "transformations/cpu_opset/arm/pass/conv_mul_add_fq_block.hpp"
 #endif
@@ -160,7 +158,6 @@ bool is_arm64_oc1_conv(const std::shared_ptr<const ov::op::v1::Convolution>& con
                                                                  conv->get_pads_end());
 }
 
-#    if defined(OV_CPU_WITH_ACL)
 // Shared input/attribute check for ARM64 SparseI8mm 3x3 convolutions (u8 activation with optional uniform zp,
 // symmetric i8 constant weights).
 bool has_arm64_sparse_i8mm_inputs(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
@@ -224,15 +221,6 @@ bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convol
     return resolved_precision.empty() ? fq->get_output_element_type(0) == ov::element::u8
                                       : resolved_precision.precision == ov::element::Type_t::u8;
 }
-#    else
-bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convolution>& /*conv*/) {
-    return false;
-}
-
-bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convolution>& /*conv*/) {
-    return false;
-}
-#    endif
 #endif
 
 }  // namespace

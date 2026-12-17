@@ -35,9 +35,7 @@
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
-#    if defined(OV_CPU_WITH_ACL)
-#        include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
-#    endif
+#    include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
 #endif
 
 namespace ov::intel_cpu {
@@ -123,7 +121,6 @@ struct CreateOptimalConfigArm64Int8 {
     LayoutConfig layoutConfig;
 };
 
-#    if defined(OV_CPU_WITH_ACL)
 static const TypeMapping sparseI8mmConvTypeMapping{
     // {src, wei, bia, dst}              pt<src, wei, bias, dst>
     {{_u8, _i8, _f32 | _dynamic, _f32}, {bypass(), bypass(), bypass(), bypass()}},
@@ -141,7 +138,6 @@ struct CreateOptimalConfigSparseI8mm {
 
     LayoutConfig layoutConfig;
 };
-#    endif
 #endif
 
 [[maybe_unused]] static inline bool isQuantized(const ConvConfig& config) {
@@ -325,7 +321,7 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             AcceptsAnyShape<ConvAttrs>,
             CreateDefault<aarch64::Int8ConvolutionExecutor, ConvAttrs>{}
             )
-        OV_CPU_INSTANCE_ACL64(
+        OV_CPU_INSTANCE_ARM64(
             "convolution_sparse_i8mm_arm64_nspc_nspc", ExecutorType::Jit, OperationType::Convolution,
             // supports
             [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {

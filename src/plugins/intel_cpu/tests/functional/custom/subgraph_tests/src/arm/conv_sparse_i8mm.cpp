@@ -4,7 +4,7 @@
 
 #include "openvino/core/visibility.hpp"
 
-#if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_ACL)
+#if defined(OPENVINO_ARCH_ARM64)
 
 #    include <gtest/gtest.h>
 

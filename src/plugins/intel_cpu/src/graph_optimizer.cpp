@@ -30,9 +30,7 @@
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
-#    if defined(OV_CPU_WITH_ACL)
-#        include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
-#    endif
+#    include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
 #endif
 
 #include "cpu_types.h"
@@ -998,7 +996,6 @@ bool supportsArm64Int8ZeroPointFusion([[maybe_unused]] const std::shared_ptr<Con
                                                                   conv->getPaddingR())) {
         return true;
     }
-#        if defined(OV_CPU_WITH_ACL)
     return aarch64::SparseI8mmConvolutionExecutor::supportsZeroPointFusion(activationPrecision,
                                                                            subtractOutPrecision,
                                                                            weightsPrecision,
@@ -1011,9 +1008,6 @@ bool supportsArm64Int8ZeroPointFusion([[maybe_unused]] const std::shared_ptr<Con
                                                                            conv->getDilation(),
                                                                            conv->getPaddingL(),
                                                                            conv->getPaddingR());
-#        else
-    return false;
-#        endif
 #    else
     return false;
 #    endif

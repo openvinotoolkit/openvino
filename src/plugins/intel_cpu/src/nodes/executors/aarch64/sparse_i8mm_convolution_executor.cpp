@@ -4,8 +4,6 @@
 
 #include "sparse_i8mm_convolution_executor.hpp"
 
-#include <arm_compute/core/utils/quantization/AsymmHelpers.h>
-
 #include <algorithm>
 #include <any>
 #include <array>
@@ -24,7 +22,6 @@
 #include "cpu_types.h"
 #include "memory_desc/cpu_blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
-#include "nodes/executors/acl/acl_utils.hpp"
 #include "nodes/executors/convolution_config.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/memory_arguments.hpp"
@@ -112,6 +109,28 @@ struct RequantizationParams {
     uint8_t max = 255;
 };
 
+// Decompose ratio in (0, 1) into Q0.31 fixed-point multiplier and right shift for vqdmulhq_s32 + vrshlq_s32.
+bool calculateQuantizedMultiplier(float ratio, int32_t& quantMultiplier, int32_t& rightShift) {
+    if (!std::isfinite(ratio) || ratio <= 0.F || ratio >= 1.F) {
+        return false;
+    }
+    constexpr int64_t fixedPointOneQ0 = int64_t{1} << 31;
+    int shiftExp = 0;
+    const double q = std::frexp(static_cast<double>(ratio), &shiftExp);
+    int32_t shift = -shiftExp;
+    auto qFixed = static_cast<int64_t>(std::round(q * static_cast<double>(fixedPointOneQ0)));
+    if (qFixed == fixedPointOneQ0) {
+        qFixed /= 2;
+        --shift;
+    }
+    if (shift < 0 || shift > 31 || qFixed <= 0 || qFixed > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    quantMultiplier = static_cast<int32_t>(qFixed);
+    rightShift = shift;
+    return true;
+}
+
 std::optional<RequantizationParams> buildRequantization(const ConvAttrs& attrs, size_t outputChannels) {
     using FQ = FakeQuantizePostOp;
     if (attrs.postOps.empty() || attrs.postOps.size() > 2 ||
@@ -143,8 +162,7 @@ std::optional<RequantizationParams> buildRequantization(const ConvAttrs& attrs, 
     if (std::fabs(shift - roundedShift) > shiftIntTolerance || roundedShift < 0.F || roundedShift > 255.F) {
         return {};
     }
-    const auto dstQ = getDstQuantizationInfo(fq->inputScale(), fq->inputShift(), ov::element::u8);
-    const auto scale = dstQ.uniform().scale;
+    const float scale = 1.0F / inputScale;
     if (!std::isfinite(scale) || scale <= 0.F) {
         return {};
     }
@@ -159,7 +177,7 @@ std::optional<RequantizationParams> buildRequantization(const ConvAttrs& attrs, 
     RequantizationParams result;
     result.multiplier.resize(outputChannels);
     result.rightShift.resize(outputChannels);
-    result.zeroPoint = dstQ.uniform().offset;
+    result.zeroPoint = static_cast<int32_t>(roundedShift);
     const int32_t clampMin = attrs.postOps.size() == 2 ? std::max(cropMin, result.zeroPoint) : cropMin;
     result.min = static_cast<uint8_t>(std::min(clampMin, cropMax));
     result.max = static_cast<uint8_t>(cropMax);
@@ -170,11 +188,8 @@ std::optional<RequantizationParams> buildRequantization(const ConvAttrs& attrs, 
         } else if (!attrs.dqScales.empty()) {
             dq = attrs.dqScales[oc];
         }
-        const auto ratio = dq / scale;
         int32_t rightShift = 0;
-        if (!std::isfinite(ratio) || ratio <= 0.F || ratio >= 1.F ||
-            !arm_compute::quantization::calculate_quantized_multiplier(ratio, &result.multiplier[oc], &rightShift) ||
-            rightShift < 0 || rightShift > 31) {
+        if (!calculateQuantizedMultiplier(dq / scale, result.multiplier[oc], rightShift)) {
             return {};
         }
         result.rightShift[oc] = -rightShift;
