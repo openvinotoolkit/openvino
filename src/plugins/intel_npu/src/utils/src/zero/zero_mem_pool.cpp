@@ -31,13 +31,13 @@ public:
                                                         ZeroMemPoolManager::delete_pool_entry(init_structs, ptr);
                                                     });
 
+        std::lock_guard<std::mutex> lock(init_structs->getZeroMemPool().mem_pool_mutex);
         {
-            std::lock_guard<std::mutex> lock(init_structs->getZeroMemPool().mem_pool_mutex);
+            // lock the deleter_lock only for this scope
             std::lock_guard<std::mutex> deleter_lock(init_structs->getZeroMemPool().mem_pool_deleter_mutex);
             ZeroMemPoolManager::update_pool(init_structs, zero_memory);
         }
 
-        zero_memory->log_allocation(is_input);
         return zero_memory;
     }
 
@@ -50,13 +50,13 @@ public:
                                                         ZeroMemPoolManager::delete_pool_entry(init_structs, ptr);
                                                     });
 
+        std::lock_guard<std::mutex> lock(init_structs->getZeroMemPool().mem_pool_mutex);
         {
-            std::lock_guard<std::mutex> lock(init_structs->getZeroMemPool().mem_pool_mutex);
+            // lock the deleter_lock only for this scope
             std::lock_guard<std::mutex> deleter_lock(init_structs->getZeroMemPool().mem_pool_deleter_mutex);
             ZeroMemPoolManager::update_pool(init_structs, zero_memory);
         }
 
-        zero_memory->log_allocation();
         return zero_memory;
     }
 
@@ -67,22 +67,20 @@ public:
         const bool is_input,
         const AllocationInfo& info) {
         bool out_of_bounds = false;
-        std::shared_ptr<ZeroMem> imported_memory;
-        // declared before the locks: if it holds the last reference, the memory is freed (and logged) after they are
-        // released
-        std::shared_ptr<ZeroMem> out_of_bounds_memory;
         {
             std::lock_guard<std::mutex> lock(init_structs->getZeroMemPool().mem_pool_mutex);
             std::unique_lock<std::mutex> deleter_lock(init_structs->getZeroMemPool().mem_pool_deleter_mutex);
 
             auto memory_id = zeroUtils::get_l0_context_memory_allocation_id(init_structs->getContext(), data);
+            if (memory_id == 0) {
+                // try to import memory if it isn't part of the same zero context
+                return import_standard_allocation(init_structs, data, bytes, is_input, info);
+            }
+
             auto& zero_mem_pool = init_structs->getZeroMemPool().mem_pool;
             auto& notify_zero_mem_pool = init_structs->getZeroMemPool().notify_mem_pool;
 
-            if (memory_id == 0) {
-                // try to import memory if it isn't part of the same zero context
-                imported_memory = import_standard_allocation(init_structs, data, bytes, is_input, info);
-            } else if (zero_mem_pool.find(memory_id) != zero_mem_pool.end()) {
+            if (zero_mem_pool.find(memory_id) != zero_mem_pool.end()) {
                 // found one weak pointer in the pool; check it if it's valid
                 auto obj = zero_mem_pool.at(memory_id).lock();
                 if (obj) {
@@ -91,7 +89,8 @@ public:
                     if (user_addr_end <= host_addr_end) {
                         return obj;
                     }
-                    out_of_bounds_memory = std::move(obj);
+                    deleter_lock.unlock();
+                    obj.reset();
                     out_of_bounds = true;
                 } else {
                     // shared_ptr counter is 0, we can not lock memory; wait until the deleter frees the memory
@@ -105,18 +104,10 @@ public:
                     notify_zero_mem_pool.erase(memory_id);
 
                     // import again memory after make sure it is destroyed
-                    imported_memory =
-                        ZeroMemPoolManager::import_standard_allocation(init_structs, data, bytes, is_input, info);
+                    return ZeroMemPoolManager::import_standard_allocation(init_structs, data, bytes, is_input, info);
                 }
             }
         }
-
-        // log outside the pool locks
-        if (imported_memory) {
-            imported_memory->log_allocation();
-            return imported_memory;
-        }
-
         if (out_of_bounds) {
             throw ZeroMemException("Tensor memory range is out of bounds of the allocated host memory");
         }
@@ -171,9 +162,6 @@ private:
     }
 
     static void delete_pool_entry(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, ZeroMem* zero_memory) {
-        // log outside the pool locks
-        zero_memory->log_free();
-
         auto& zero_mem_pool = init_structs->getZeroMemPool().mem_pool;
         std::unique_lock<std::mutex> deleter_lock(init_structs->getZeroMemPool().mem_pool_deleter_mutex);
         zero_mem_pool.erase(zero_memory->id());
