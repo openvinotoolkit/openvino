@@ -40,7 +40,8 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 - Attributes must not be introduced for dimensions that can be derived from input shapes.
 - Output shape must not be exposed as an attribute when it can be inferred. Explicit target shape is appropriate when
   it is part of the op semantics, for example `Reshape`.
-- If output type is not derived from the input type, it must be exposed explicitly in the op API.
+- If output type is neither fixed by the op specification nor derived from the input types, it must be exposed
+  explicitly in the op API.
 - Ops returning indices, positions, or counts should support `i32` and `i64` when applicable.
 - Negative axes must be normalized against the input rank using the existing helpers
   (`openvino/core/validation_util.hpp`), and out-of-range axes must be rejected.
