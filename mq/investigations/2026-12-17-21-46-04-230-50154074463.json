@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-21-46-04-230-50154074463",
+  "timestamp": "2026-12-17T21:46:04Z",
+  "run_id": "50154074463",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50154074463",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41257",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41257",
+  "author": "v-Golubev",
+  "category": "Network",
+  "title": "PyTorch Models tests fail: pip hash mismatch on downloaded torch wheel (RoPE Test)",
+  "signature": "these packages do not match the hashes from the requirements file|Network",
+  "signature_hash": "7dbc5073b882c6d3",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "Step RoPE Test fails: pip rejects the torch 2.14.0+cpu aarch64 wheel because the re-downloaded file does not match the expected sha256"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because a required job (PyTorch Models tests) failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-17T21:22:32.9507285Z Downloading https://download-r2.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp311-cp311-manylinux_2_28_aarch64.whl (159.2 MB)",
+    "2026-12-17T21:22:55.1278486Z Successfully installed ... (same torch wheel URL, earlier step in the same job)",
+    "2026-12-17T21:28:56.7972401Z Downloading https://download-r2.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp311-cp311-manylinux_2_28_aarch64.whl (159.2 MB)",
+    "2026-12-17T21:28:57.9433383Z ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE. If you have updated the package versions, please update the hashes. Otherwise, examine the package contents carefully; someone may have tampered with them.",
+    "2026-12-17T21:28:57.9434956Z     Expected sha256 08894195f84541edcbd09072e6c53b791d4cdd09f650b05473f35718a848fd7b",
+    "2026-12-17T21:28:57.9435483Z          Got        920e45fba19e36e9b23ca4222fbb567fa38a3f85eb50dca5b4f3a220fb9d3574",
+    "2026-12-17T21:28:58.0658091Z ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The RoPE Test step installs requirements_pytorch together with transformations_actual.txt. pip downloaded torch 2.14.0+cpu (aarch64, cp311) from download-r2.pytorch.org and the sha256 of the bytes received (920e45...) did not match the expected sha256 (08894...), so pip aborted with exit code 1. The same URL downloaded and installed successfully earlier in the same job (21:22:32 to 21:22:55), so the artifact content varied between fetches. That points to a download-integrity problem (corrupted, partial or mismatched content from the CDN or proxy path), not to a code regression. The PR under test (#41257) only adds a NOLINT suppression in one C++ file (transformations_pipeline.cpp) and does not change any Python test dependency. The source of the expected hash cannot be verified from the logs. The rerunner already matches this exact string (errors_to_look_for.json, category Network, ticket 163749), and attempt 2 of the run was already queued by github-actions[bot] at 21:36:32Z.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Let the already-queued attempt 2 complete. No change to PR #41257 is needed for this failure.",
+    "If the mismatch recurs for the same wheel, compare the sha256 of torch-2.14.0+cpu-cp311-cp311-manylinux_2_28_aarch64.whl from download-r2.pytorch.org against the published digest and check the pip-proxy cache for a stale or corrupted entry.",
+    "Consider a bounded retry of the pip install in the PyTorch Models RoPE Test step when pip reports a hash mismatch, or reuse one verified wheel download across the install steps."
+  ],
+  "prevention_strategies": "Treat hash mismatches on a CDN-hosted wheel as a download-integrity (Network) failure first: check whether the same URL installed earlier in the same job and whether the PR touches Python dependencies. Keep the rerunner string for this error in errors_to_look_for.json so transient occurrences are retried automatically.",
+  "historical_context": "No pattern record existed for this signature before this run (first occurrence recorded in mq/patterns). The rerunner string 'THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE' was already approved (Network, ticket 163749). Earlier PyTorch Models failures in memory were also transient download or network issues, for example 'pip git clone of GitHub dependency aborted by GnuTLS recv error' and 'PyTorch Models tests fail to download artifacts - ListArtifacts request timeout'."
+}

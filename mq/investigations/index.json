@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 699,
+  "total": 700,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7568,6 +7568,17 @@
       "category": "Code Issue",
       "signature_hash": "62b8f009eaaaa3ed",
       "pr_number": "40605"
+    },
+    {
+      "investigation_id": "2026-12-17-21-46-04-230-50154074463",
+      "run_id": "50154074463",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50154074463",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-17T21:46:04Z",
+      "title": "PyTorch Models tests fail: pip hash mismatch on downloaded torch wheel (RoPE Test)",
+      "category": "Network",
+      "signature_hash": "7dbc5073b882c6d3",
+      "pr_number": "41257"
     }
   ]
 }

@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "these packages do not match the hashes from the requirements file|Network",
+  "signature_hash": "7dbc5073b882c6d3",
+  "title": "PyTorch Models tests fail: pip hash mismatch on downloaded torch wheel (RoPE Test)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-17T21:46:04Z",
+  "last_seen": "2026-12-17T21:46:04Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50154074463"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41257"
+  ],
+  "recent_timestamps": [
+    "2026-12-17T21:46:04Z"
+  ],
+  "rerun_search_string": "THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE"
+}
