@@ -100,7 +100,9 @@ std::map<std::string, device::ptr> sycl_device_detector::get_available_devices(v
         auto root_device = std::dynamic_pointer_cast<sycl_device>(dptr);
         OPENVINO_ASSERT(root_device != nullptr, "[GPU] Invalid device type created in sycl_device_detector");
 
-        auto sub_devices = getSubDevices(root_device->get_device());
+        // A sub-device is created in a SYCL context of its own, so it can't belong to a user context. Don't partition the
+        // device of a user context at all.
+        auto sub_devices = user_context == nullptr ? getSubDevices(root_device->get_device()) : std::vector<::sycl::device>{};
         if (!sub_devices.empty()) {
             uint32_t sub_idx = 0;
             for (auto& sub_device : sub_devices) {

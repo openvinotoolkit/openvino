@@ -329,7 +329,9 @@ private:
                             K);
             weight_group_size = (num_groups == 1) ? -1 : static_cast<int32_t>(K / num_groups);
             constexpr int32_t dnnl_decompression_group_alignment = 32;
-            OPENVINO_ASSERT(weight_group_size <= 0 || (weight_group_size % dnnl_decompression_group_alignment) == 0,
+            const bool symmetric_i8_group16 = weight_group_size == 16 && weights_layout.data_type == cldnn::data_types::i8 &&
+                                              scale_layout.data_type == cldnn::data_types::f16 && !desc->has_zp;
+            OPENVINO_ASSERT(weight_group_size <= 0 || (weight_group_size % dnnl_decompression_group_alignment) == 0 || symmetric_i8_group16,
                             "[GPU] gather_matmul: weight_group_size must be a multiple of ",
                             dnnl_decompression_group_alignment,
                             ", got ",

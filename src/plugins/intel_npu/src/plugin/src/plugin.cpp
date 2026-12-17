@@ -149,6 +149,10 @@ void register_options(const ov::SoPtr<intel_npu::IEngineBackend>& backend, intel
         if (backend->isCommandQueueExtSupported()) {
             REGISTER_OPTION(WORKLOAD_TYPE);
         }
+
+        if (backend->isCommandQueueQosExtSupported()) {
+            REGISTER_OPTION(QOS);
+        }
     }
 
     // NPUW properties are requested by OV Core during caching and
@@ -289,7 +293,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     // DEVICE_ID can be passed both as an index and as a platform name.
     // Identify the right device object to be taken into account when the target compilation platform is determined
     std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
-    std::shared_ptr<IDevice> device = utils::getDeviceById(_backend, deviceId);
+    std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
 
     // Determine the final compilation target based on NPU_PLATFORM, determined device name (if any) and the list of
     // available devices (if any)
@@ -620,7 +624,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(BlobSource& blobSource,
         runtimeConfig.has<MODEL_PTR>() ? runtimeConfig.get<MODEL_PTR>().lock() : nullptr,
         runtimeConfig);
 
-    std::shared_ptr<IDevice> device = utils::getDeviceById(_backend, runtimeConfig.get<DEVICE_ID>());
+    std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, runtimeConfig.get<DEVICE_ID>());
     OPENVINO_ASSERT(device != nullptr, "Device not found.");
 
     if (!runtimeConfig.get<LOADED_FROM_CACHE>()) {
@@ -666,7 +670,7 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     auto localProperties = properties;
 
     std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
-    std::shared_ptr<IDevice> device = utils::getDeviceById(_backend, deviceId);
+    std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);
 
     const auto compilationPlatform =
         utils::getCompilationPlatform(_backend,

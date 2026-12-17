@@ -82,6 +82,8 @@ protected:
         jit.make("VEC_BLK_SIZE", block_size);
         jit.make("BATCHES_PER_THREAD", batches_per_thread);
         jit.make("UNALIGNED_ELEMENTS", unaligned_elements);
+        // The input is a primitive tensor, which may be a view at any offset
+        jit.make("ALIGNED_BUFFERS", 0);
 
         return jit;
     }
