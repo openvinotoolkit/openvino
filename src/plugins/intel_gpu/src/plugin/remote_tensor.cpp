@@ -146,6 +146,7 @@ void validate_and_check_shapes(const std::shared_ptr<const ov::ITensor>& src, co
 TensorType RemoteTensorImpl::allocation_type_to_tensor_type(cldnn::allocation_type t) {
     switch (t) {
     case cldnn::allocation_type::cl_mem: return TensorType::BT_BUF_INTERNAL;
+    case cldnn::allocation_type::sycl_buffer: return TensorType::BT_BUF_INTERNAL;
     case cldnn::allocation_type::usm_host: return TensorType::BT_USM_HOST_INTERNAL;
     case cldnn::allocation_type::usm_device: return TensorType::BT_USM_DEVICE_INTERNAL;
     default: return TensorType::BT_EMPTY;
@@ -175,10 +176,6 @@ RemoteTensorImpl::RemoteTensorImpl(RemoteContextImpl::Ptr context,
     , m_shared_buffer_handle(shared_buffer_handle)
     , m_va_mem(va_mem)
     , m_mapped_memory(std::move(mapped_memory)) {
-#ifdef OV_GPU_WITH_SYCL_RT
-    // TODO: enable RemoteTensor for SYCL_RT once SYCL interop is wired up.
-    OPENVINO_THROW("[GPU] RemoteTensor is not supported with SYCL runtime yet");
-#endif
     if (m_mem_type == TensorType::BT_CPU_VA && m_va_mem.size < 0) {
         // Resolve the "derive from tensor shape" size (-1) before the cache key is computed, so that the cache key,
         // the imported host buffer and the reported cpu_va_size always agree. Otherwise re-wrapping the memory with
@@ -470,6 +467,14 @@ bool RemoteTensorImpl::is_shared() const noexcept {
 }
 
 bool RemoteTensorImpl::supports_caching() const {
+#ifdef OV_GPU_WITH_SYCL_RT
+    // A shared SYCL buffer handle is the address of the user's sycl::buffer object. Once that object is destroyed,
+    // another buffer can be created at the same address while the cached memory still keeps the old storage alive,
+    // so a lookup by the handle could give the new tensor the old storage.
+    if (m_mem_type == TensorType::BT_BUF_SHARED) {
+        return false;
+    }
+#endif
     return is_shared() && !m_mapped_memory;
 }
 
@@ -535,19 +540,26 @@ void RemoteTensorImpl::update_properties() {
         params = m_memory_object->get_internal_params(cldnn::runtime_types::ocl);
     } else if (ctx_type == ContextType::ZE) {
         params = m_memory_object->get_internal_params(cldnn::runtime_types::ze);
+    } else if (ctx_type == ContextType::SYCL) {
+        params = m_memory_object->get_internal_params(cldnn::runtime_types::sycl);
     } else {
         OPENVINO_THROW("[GPU] Can't update RemoteTensorImpl properties for unsupported context type (", ctx_type, ")");
     }
 
     switch (m_mem_type) {
     case TensorType::BT_BUF_INTERNAL:
-    case TensorType::BT_BUF_SHARED:
+    case TensorType::BT_BUF_SHARED: {
+        // A SYCL buffer handle is a pointer to a sycl::buffer object, not a cl_mem, so it must not be reported as OCL_BUFFER.
+        const auto buf_mem_type = m_memory_object->get_allocation_type() == cldnn::allocation_type::sycl_buffer
+                                      ? ov::intel_gpu::SharedMemType::SYCL_BUFFER
+                                      : ov::intel_gpu::SharedMemType::OCL_BUFFER;
         m_properties = {
-            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::OCL_BUFFER),
+            ov::intel_gpu::shared_mem_type(buf_mem_type),
             ov::intel_gpu::ocl_context(params.context),
             ov::intel_gpu::mem_handle(params.mem),
         };
         break;
+    }
     case TensorType::BT_BUF_SHARED_FROM_HANDLE:
         m_properties = {
             ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::BUFFER_FROM_HANDLE),
