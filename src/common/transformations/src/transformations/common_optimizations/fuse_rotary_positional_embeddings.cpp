@@ -129,11 +129,19 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
                                                   pattern::shape_matches("[" + num_heads_pattern + ", ?, 2]"));
     auto split = pattern::wrap_type_strict_index<opset1::Split>({x1, -1}, {{"num_splits", 2}});
 
-    // 3 versions of mulitply by -1 depending on transformations execution prior to this pass
-    auto opt_squeeze = pattern::optional<opset1::Squeeze>({split->output(1), -1});
+    // Multiply by -1 can be before or between Squeeze and Unsqueeze, or without them, depending on the
+    // transformations executed prior to this pass.
+    // NopElimination replaces Squeeze and Unsqueeze with Reshape if at most one output dimension is dynamic.
+    // Concat with the other Split output requires the original shape back, so the reshapes cancel out.
+    auto squeezed = pattern::shape_matches("[" + num_heads_pattern + ", ?]");
+    auto unsqueezed = pattern::shape_matches("[" + num_heads_pattern + ", ?, 1]");
+    auto opt_squeeze =
+        pattern::optional<opset1::Squeeze, opset1::Reshape>({split->output(1), pattern::any_input()}, squeezed);
     auto x1_1_neg = pattern::wrap_type<opset1::Multiply>({opt_squeeze, -1}, {{"auto_broadcast", "numpy"}});
-    auto opt_squeeze_1 = pattern::optional<opset1::Squeeze>({x1_1_neg, -1});
-    auto opt_unsqueeze = pattern::optional<opset1::Unsqueeze>({opt_squeeze_1, -1});
+    auto opt_squeeze_1 =
+        pattern::optional<opset1::Squeeze, opset1::Reshape>({x1_1_neg, pattern::any_input()}, squeezed);
+    auto opt_unsqueeze =
+        pattern::optional<opset1::Unsqueeze, opset1::Reshape>({opt_squeeze_1, pattern::any_input()}, unsqueezed);
 
     auto x2 = pattern::wrap_type<opset1::Concat>({opt_unsqueeze, split->output(0)}, {{"axis", -1}});
     auto x3 = pattern::wrap_type<opset1::Reshape>({x2, pattern::any_input()},
@@ -154,6 +162,14 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
         if (!num_heads.is_static() || !head_size.is_static()) {
             return false;
         }
+        // RoPE returns the shape of x and reads full-width cos and sin with the same offsets.
+        const auto& x_shape = pattern_map.at(x).get_partial_shape();
+        const auto& cos_shape = pattern_map.at(t_cos).get_partial_shape();
+        const auto& sin_shape = pattern_map.at(t_sin).get_partial_shape();
+        if (!root->get_output_partial_shape(0).compatible(x_shape) || !cos_shape[3].compatible(x_shape[3]) ||
+            !sin_shape[3].compatible(x_shape[3]) || !cos_shape.compatible(sin_shape)) {
+            return false;
+        }
 
         ov::op::internal::RoPE::Config config;
         config.head_cnt = static_cast<size_t>(num_heads.i());
@@ -171,14 +187,13 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
         auto old_node = root;
         auto new_node = std::make_shared<ov::op::internal::RoPE>(new_args, config);
         new_node->set_friendly_name(old_node->get_friendly_name());
-        ov::copy_runtime_info({pattern_map.at(x1).get_node_shared_ptr(),
-                               m.get_pattern_map().at(split),
-                               pattern_map.at(x2).get_node_shared_ptr(),
-                               pattern_map.at(x3).get_node_shared_ptr(),
-                               pattern_map.at(y1).get_node_shared_ptr(),
-                               pattern_map.at(y2).get_node_shared_ptr(),
-                               pattern_map.at(result).get_node_shared_ptr()},
-                              new_node);
+        NodeVector fused_nodes{m.get_pattern_map().at(split)};
+        for (const auto& node : {x1, opt_squeeze, x1_1_neg, opt_squeeze_1, opt_unsqueeze, x2, x3, y1, y2, result}) {
+            if (pattern_map.count(node)) {
+                fused_nodes.push_back(pattern_map.at(node).get_node_shared_ptr());
+            }
+        }
+        ov::copy_runtime_info(fused_nodes, new_node);
 
         ov::replace_node(old_node, new_node);
 
@@ -324,7 +339,8 @@ RoPEFusionCosSinPreprocess::RoPEFusionCosSinPreprocess() {
     auto sin_tab = prepare_cos_sin_gptneox(sin_const) | prepare_cos_sin_llama(sin_const);
 
     auto x = pattern::any_input(pattern::rank_equals(4));
-    auto rope = pattern::wrap_type<ov::op::internal::RoPE>({x, cos_tab, sin_tab});
+    // The plugins do not support gather positions in the interleaved mode.
+    auto rope = pattern::wrap_type<ov::op::internal::RoPE>({x, cos_tab, sin_tab}, {{"config.is_interleaved", false}});
 
     matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
@@ -438,7 +454,14 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
         auto slice_stop = symbols["slice_stop"];
 
         auto config = rope_node->get_config();
-        if (pattern_map.count(input_to_slice) && slice_start.is_integer() && slice_stop.is_integer()) {
+        if (config.is_interleaved) {
+            // RoPE does not support Transpose on both the input and the output in the interleaved mode.
+            if (config.output_trans0213)
+                return false;
+            // The plugins do not support slicing in the interleaved mode, so Slice stays in the graph.
+            config.input_trans0213 = true;
+            rope_node->input(0).replace_source_output(pattern_map.at(x).get_node()->input_value(0));
+        } else if (pattern_map.count(input_to_slice) && slice_start.is_integer() && slice_stop.is_integer()) {
             // Axis 3 is static (guaranteed by input_to_slice's predicate); resolve the
             // negative bounds against its real extent before storing as size_t offsets.
             const auto& sliced_input = pattern_map.at(input_to_slice);
