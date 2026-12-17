@@ -18,6 +18,7 @@
 #include "node_context.hpp"
 #include "op_table.hpp"
 #include "op_test_utils.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
@@ -353,7 +354,9 @@ TEST_P(GGUFSharedTernaryProjections, GroupsAfterIRRoundTrip) {
         auto leaf = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<GGUFConstant>(source.source)},
                                                 ov::ParameterVector{});
         ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(leaf));
-        outputs.push_back(std::make_shared<MatMul>(rotation, leaf->get_result()->input_value(0), false, true));
+        const auto weight = leaf->get_result()->input_value(0);
+        weight.get_node()->set_friendly_name(branch == 0 ? "ternary_weight" : "code_three_weight");
+        outputs.push_back(std::make_shared<MatMul>(rotation, weight, false, true));
         expected.push_back(std::accumulate(source.values.begin(), source.values.end(), 0.f) / 16);
 
         const std::vector<float> scales{(branch + 1) * 0.25f,
@@ -385,6 +388,33 @@ TEST_P(GGUFSharedTernaryProjections, GroupsAfterIRRoundTrip) {
     model = ov::Core().read_model(xml.str(), weights);
     ASSERT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 2);
     model_ref = std::make_shared<ov::Model>(ref_outputs, ov::ParameterVector{ref_input});
+
+    if (code_three) {
+        const auto lower = [](std::shared_ptr<ov::Model>& transformed) {
+            ov::pass::ConvertGGUFFileWeights().run_on_model(transformed);
+        };
+        const auto supported = ov::get_supported_nodes(model, lower, [](const auto&) { return true; });
+        EXPECT_EQ(supported.count("ternary_weight"), 1);
+        EXPECT_EQ(supported.count("code_three_weight"), 1);
+
+        std::shared_ptr<ov::Node> replacement;
+        const auto lower_and_find_zero_point = [&](std::shared_ptr<ov::Model>& transformed) {
+            lower(transformed);
+            const auto projection = transformed->get_results().front()->get_input_node_shared_ptr(0);
+            ov::traverse_nodes({projection->get_input_node_shared_ptr(1)}, [&](const auto& node) {
+                if (ov::is_type<ov::op::v1::Subtract>(node)) {
+                    replacement = node->get_input_node_shared_ptr(1);
+                }
+            });
+            ASSERT_TRUE(ov::is_type<Convert>(replacement));
+            EXPECT_EQ(replacement->get_input_shape(0), (ov::Shape{1, 4, 1}));
+        };
+        const auto restricted = ov::get_supported_nodes(model, lower_and_find_zero_point, [&](const auto& node) {
+            return node != replacement;
+        });
+        EXPECT_EQ(restricted.count("ternary_weight"), 0);
+        EXPECT_EQ(restricted.count("code_three_weight"), 1);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(GGUFWeightNormalization,

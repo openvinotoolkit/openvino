@@ -8,7 +8,9 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -31,6 +33,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/xml_util/xml_serialize_util.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
@@ -38,8 +41,20 @@ namespace ov::frontend::gguf {
 
 namespace {
 
-constexpr char hadamard_marker[] = "gguf_hadamard_block";
-constexpr char serialized_hadamard_marker[] = "user_datagguf.hadamard_block";
+constexpr char hadamard_block_user_data[] = "gguf.hadamard_block";
+
+std::optional<int64_t> get_hadamard_block(const ov::RTMap& rt_info) {
+    const auto key = ov::util::rt_info_get_user_name(hadamard_block_user_data);
+    const auto marker = rt_info.find(key);
+    if (marker == rt_info.end() || !marker->second.is<std::string>())
+        return std::nullopt;
+    const auto& value = marker->second.as<std::string>();
+    int64_t block = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), block);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+        return std::nullopt;
+    return block;
+}
 
 class ActivationGroups {
 public:
@@ -116,8 +131,7 @@ void normalize_u2_zero_points(const std::shared_ptr<ov::Model>& model) {
     const auto nodes = model->get_ordered_ops();
     if (std::none_of(nodes.begin(), nodes.end(), [](const std::shared_ptr<ov::Node>& node) {
             return node->get_rt_info().count("gguf_u2_zero_point_shape") != 0 ||
-                   node->get_rt_info().count(hadamard_marker) != 0 ||
-                   node->get_rt_info().count(serialized_hadamard_marker) != 0;
+                   get_hadamard_block(node->get_rt_info()).has_value();
         })) {
         return;
     }
@@ -188,8 +202,9 @@ void normalize_u2_zero_points(const std::shared_ptr<ov::Model>& model) {
                 if (ov::is_type<ov::op::v0::Convert>(original))
                     original = original->get_input_node_shared_ptr(0);
                 DecodedGGUFConstant::inherit(*original, *zp);
-                projection.subtract->input(1).replace_source_output(
-                    std::make_shared<ov::op::v0::Convert>(zp, projection.subtract->get_element_type()));
+                auto converted = std::make_shared<ov::op::v0::Convert>(zp, projection.subtract->get_element_type());
+                ov::copy_runtime_info(original, {zp, converted});
+                projection.subtract->input(1).replace_source_output(converted);
                 projection.subtract->get_rt_info().erase("gguf_u2_zero_point_shape");
             }
             decompose_hadamard(projection.input);
@@ -233,8 +248,7 @@ Output<Node> hadamard_butterfly(Output<Node> input, int64_t block, bool keep_fp3
 }
 
 void mark_hadamard_block(Node& rotation, int64_t block) {
-    rotation.get_rt_info()[hadamard_marker] = block;
-    rotation.get_rt_info()[serialized_hadamard_marker] = std::to_string(block);
+    ov::util::rt_info_set_user_data(rotation.get_rt_info(), hadamard_block_user_data, std::to_string(block));
 }
 
 void decompose_hadamard(Output<Node> input) {
@@ -248,17 +262,10 @@ void decompose_hadamard(Output<Node> input) {
     if (!rotation || rotation->output(0).get_target_inputs().empty())
         return;
     auto& rt_info = rotation->get_rt_info();
-    int64_t block = 0;
-    if (const auto marker = rt_info.find(hadamard_marker); marker != rt_info.end() && marker->second.is<int64_t>()) {
-        block = marker->second.as<int64_t>();
-    } else if (const auto marker = rt_info.find(serialized_hadamard_marker);
-               marker != rt_info.end() && marker->second.is<std::string>()) {
-        const auto& value = marker->second.as<std::string>();
-        const auto end = value.data() + value.size();
-        const auto parsed = std::from_chars(value.data(), end, block);
-        if (parsed.ec != std::errc{} || parsed.ptr != end)
-            return;
-    }
+    const auto marker = get_hadamard_block(rt_info);
+    if (!marker)
+        return;
+    const auto block = *marker;
     if (block < 256 || block > 4096 || (block & (block - 1)) != 0)
         return;
     input = rotation->input_value(0);
@@ -280,8 +287,7 @@ void decompose_hadamard(Output<Node> input) {
         });
     if (flatten)
         replacement = std::make_shared<ov::op::v1::Reshape>(replacement, shape, false);
-    rt_info.erase(hadamard_marker);
-    rt_info.erase(serialized_hadamard_marker);
+    rt_info.erase(ov::util::rt_info_get_user_name(hadamard_block_user_data));
     ov::copy_runtime_info(rotation, replacement.get_node_shared_ptr());
     ov::copy_output_runtime_info({rotation->output(0)}, {replacement});
     replacement.get_node_shared_ptr()->set_friendly_name(rotation->get_friendly_name());

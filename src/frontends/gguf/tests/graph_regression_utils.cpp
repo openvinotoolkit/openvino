@@ -37,6 +37,7 @@
 #include "openvino/op/util/variable.hpp"
 #include "openvino/runtime/itensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "openvino/xml_util/xml_serialize_util.hpp"
 #include "pass/materialize_weights.hpp"
 #include "quant/weights.hpp"
 
@@ -542,14 +543,8 @@ Json runtime_keys(const ov::RTMap& info, bool node = false) {
                                                 "gguf_model_contract"};
     Json result = Json::object();
     for (const auto& [name, value] : info) {
-        if (name == "user_datagguf.hadamard_block") {
-            const auto marker = info.find("gguf_hadamard_block");
-            if (marker == info.end()) {
-                result["gguf_hadamard_block"] = Json::parse(value.as<std::string>());
-            } else {
-                OPENVINO_ASSERT(value.as<std::string>() == std::to_string(marker->second.as<int64_t>()),
-                                "Inconsistent GGUF Hadamard block markers");
-            }
+        if (name == ov::util::rt_info_get_user_name("gguf.hadamard_block")) {
+            result["gguf_hadamard_block"] = Json::parse(value.as<std::string>());
             continue;
         }
         if (name.compare(0, 4, "gguf") != 0) {
