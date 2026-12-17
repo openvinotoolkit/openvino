@@ -263,38 +263,69 @@ TEST_F(CRETests, AppendingAvoidsRedundancy) {
 }
 
 /**
- * @brief Brackets should be added when subexpressions are appended, to ensure the tokens are evaluated in the right
- * order.
+ * @brief Brackets should be added when subexpressions containing binary operators are appended, to ensure the tokens
+ * are evaluated in the right order. The first subexpression is an exception, it should never have added brackets.
  */
 TEST_F(CRETests, AppendAndBrackets) {
     CRE cre;
-    cre.append_to_expression(std::vector<std::shared_ptr<CREToken>>{BATCH_SIZE_TOKEN});
-    ASSERT_EQ(cre.get_expression(), std::vector<std::shared_ptr<CREToken>>{BATCH_SIZE_TOKEN});
+    std::vector<std::shared_ptr<CREToken>> addition{BATCH_SIZE_TOKEN, CRE::AND_PTR, COMPILER_VERSION_TOKEN};
+    cre.append_to_expression(addition);
+    ASSERT_EQ(cre.get_expression(), addition);
 
-    cre.append_to_expression(std::vector<std::shared_ptr<CREToken>>{ELF_MAIN_SCHEDULE_TOKEN});
+    addition = {ELF_MAIN_SCHEDULE_TOKEN};
+    cre.append_to_expression(addition);
     std::vector<std::shared_ptr<CREToken>> reference{BATCH_SIZE_TOKEN,
                                                      CRE::AND_PTR,
-                                                     CRE::OPEN_PTR,
-                                                     ELF_MAIN_SCHEDULE_TOKEN,
-                                                     CRE::CLOSE_PTR};
+                                                     COMPILER_VERSION_TOKEN,
+                                                     CRE::AND_PTR,
+                                                     ELF_MAIN_SCHEDULE_TOKEN};
     ASSERT_EQ(cre.get_expression(), reference);
 
-    cre.append_to_expression(std::vector<std::shared_ptr<CREToken>>{ELF_MAIN_SCHEDULE_TOKEN});
+    cre.append_to_expression(addition);
     ASSERT_EQ(cre.get_expression(), reference);
 
-    cre.append_to_expression(
-        std::vector<std::shared_ptr<CREToken>>{CRE::OPEN_PTR, ELF_INIT_SCHEDULES_TOKEN, CRE::CLOSE_PTR});
-    reference = std::vector<std::shared_ptr<CREToken>>{BATCH_SIZE_TOKEN,
-                                                       CRE::AND_PTR,
-                                                       CRE::OPEN_PTR,
-                                                       ELF_MAIN_SCHEDULE_TOKEN,
-                                                       CRE::CLOSE_PTR,
-                                                       CRE::AND_PTR,
-                                                       CRE::OPEN_PTR,
-                                                       CRE::OPEN_PTR,
-                                                       ELF_INIT_SCHEDULES_TOKEN,
-                                                       CRE::CLOSE_PTR,
-                                                       CRE::CLOSE_PTR};
+    addition = {CRE::OPEN_PTR, CRE::NOT_PTR, CRE::NOT_PTR, BATCH_SIZE_TOKEN, CRE::CLOSE_PTR};
+    cre.append_to_expression(addition);
+    reference = {BATCH_SIZE_TOKEN,
+                 CRE::AND_PTR,
+                 COMPILER_VERSION_TOKEN,
+                 CRE::AND_PTR,
+                 ELF_MAIN_SCHEDULE_TOKEN,
+                 CRE::AND_PTR,
+                 CRE::OPEN_PTR,
+                 CRE::NOT_PTR,
+                 CRE::NOT_PTR,
+                 BATCH_SIZE_TOKEN,
+                 CRE::CLOSE_PTR};
+    ASSERT_EQ(cre.get_expression(), reference);
+
+    cre.append_to_expression(addition);
+    ASSERT_EQ(cre.get_expression(), reference);
+
+    addition = {COMPILER_VERSION_TOKEN, CRE::OR_PTR, BATCH_SIZE_TOKEN};
+    cre.append_to_expression(addition);
+    reference = {
+        BATCH_SIZE_TOKEN,
+        CRE::AND_PTR,
+        COMPILER_VERSION_TOKEN,
+        CRE::AND_PTR,
+        ELF_MAIN_SCHEDULE_TOKEN,
+        CRE::AND_PTR,
+        CRE::OPEN_PTR,
+        CRE::NOT_PTR,
+        CRE::NOT_PTR,
+        BATCH_SIZE_TOKEN,
+        CRE::CLOSE_PTR,
+        CRE::AND_PTR,
+        CRE::OPEN_PTR,
+        COMPILER_VERSION_TOKEN,
+        CRE::OR_PTR,
+        BATCH_SIZE_TOKEN,
+        CRE::CLOSE_PTR,
+    };
+    ASSERT_EQ(cre.get_expression(), reference);
+
+    cre.append_to_expression(addition);
     ASSERT_EQ(cre.get_expression(), reference);
 }
 

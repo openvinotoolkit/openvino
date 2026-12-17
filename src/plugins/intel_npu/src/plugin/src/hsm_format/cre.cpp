@@ -4,6 +4,7 @@
 
 #include "hsm_format/cre.hpp"
 
+#include <algorithm>
 #include <functional>
 
 #include "hsm_format/isection.hpp"
@@ -279,6 +280,19 @@ bool are_expressions_equal(const std::vector<std::shared_ptr<CREToken>>& express
     return true;
 }
 
+/**
+ * @brief Checks whether the given expression contains at least one binary operator token (AND or OR)
+ */
+bool has_binary_operator(const std::vector<std::shared_ptr<CREToken>>& expression) {
+    return std::any_of(expression.begin(), expression.end(), [](const std::shared_ptr<CREToken>& token) {
+        const auto special_token = std::dynamic_pointer_cast<CRESpecialToken>(token);
+        if (special_token == nullptr) {
+            return false;
+        }
+        return *special_token == *CRE::AND_PTR || *special_token == *CRE::OR_PTR;
+    });
+}
+
 }  // namespace
 
 namespace intel_npu {
@@ -377,16 +391,18 @@ void CRE::append_to_expression(const std::vector<std::shared_ptr<CREToken>>& sub
         return;
     }
 
-    // Add brackets to ensure the correct order of evaluation. Required only if the current subexpression is not the
-    // first one
-    std::vector<std::shared_ptr<CREToken>> enclosed_subexpression;
-    if (!m_subexpressions.empty()) {
-        enclosed_subexpression.push_back(CRE::OPEN_PTR);
+    if (m_subexpressions.empty() || !has_binary_operator(subexpression)) {
+        // Brackets are not required if the subexpression is the first one or if the subexpression has no binary
+        // operator
+        m_subexpressions.push_back(subexpression);
+        m_logger.trace("Appended a subexpression");
+        return;
     }
+
+    // Add brackets to ensure the correct order of evaluation
+    std::vector<std::shared_ptr<CREToken>> enclosed_subexpression{CRE::OPEN_PTR};
     enclosed_subexpression.insert(enclosed_subexpression.end(), subexpression.begin(), subexpression.end());
-    if (!m_subexpressions.empty()) {
-        enclosed_subexpression.push_back(CRE::CLOSE_PTR);
-    }
+    enclosed_subexpression.push_back(CRE::CLOSE_PTR);
 
     if (subexpression_already_registered(enclosed_subexpression)) {
         m_logger.trace("Subexpression already registered");
