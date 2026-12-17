@@ -41,6 +41,11 @@ bool ProfilingPool::create() {
         return false;
     }
 
+    // A driver without the profiling extension has no profiling, which the caller reports as unavailable
+    if (_init_structs->getProfilingDdiTable().version() < ZE_PROFILING_DATA_EXT_VERSION_1_0) {
+        return false;
+    }
+
     auto ret = _init_structs->getProfilingDdiTable().pfnProfilingPoolCreate(
         static_cast<ze_graph_handle_t>(_graph->get_handle()),
         _profiling_count,
