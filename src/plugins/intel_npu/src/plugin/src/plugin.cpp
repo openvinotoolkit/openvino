@@ -297,8 +297,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         auto npuwProperties = localProperties;
         npuwProperties[useNpuwKey] = true;
         return ov::npuw::ICompiledModel::create(prepare_weights(originalModel->clone(), true),
-                            shared_from_this(),
-                            npuwProperties);
+                                                shared_from_this(),
+                                                npuwProperties);
     }
 
     // DEVICE_ID can be passed both as an index and as a platform name.
@@ -470,7 +470,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
         // Determine which model to use
         auto modelToCompile = successfullyDebatched ? std::move(batchedModel)
-                                                   : (preparedModel ? std::move(preparedModel) : model->clone());
+                                                    : (preparedModel ? std::move(preparedModel) : model->clone());
         if (model.get() == originalModel.get()) {
             prepare_weights(modelToCompile);
         }
