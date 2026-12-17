@@ -20,8 +20,8 @@ enum class ParamRole {
     Io        // a buffer of the session that the host reads or writes (tokens, logits)
 };
 
-// What a column of the layer table holds.
-enum class ColumnKind { Weight, State };
+// What a per-layer entry (a column of the layer table) holds.
+enum class PerLayerKind { Weight, State };
 
 struct ConfigField {
     std::string name;
@@ -58,18 +58,18 @@ struct PagesDesc {
     std::uint64_t vBytes = 0;
 };
 
-struct ColumnDesc {
+struct PerLayerDesc {
     std::string name;
-    ColumnKind kind = ColumnKind::Weight;
+    PerLayerKind kind = PerLayerKind::Weight;
     std::uint64_t bytes = 0;
     bool paged = false;
     PagesDesc pages;
 };
 
-struct KindDesc {
+struct LayerKindDesc {
     std::string name;
     std::uint32_t id = 0;
-    std::vector<std::size_t> columns;  // indices into Manifest::columns
+    std::vector<std::size_t> perLayer;  // indices into Manifest::perLayer
 };
 
 // A weight the package provides: a global (layer < 0) or one layer's table column.
@@ -104,20 +104,20 @@ struct Manifest {
     std::uint32_t maxTokens = 0;
     std::uint32_t logitsRows = 0;
     std::uint32_t headerWords = 0;
-    std::vector<ColumnDesc> columns;
-    std::vector<KindDesc> kinds;
+    std::vector<PerLayerDesc> perLayer;
+    std::vector<LayerKindDesc> layerKinds;
     std::vector<std::size_t> layers;  // the kind of every layer
     KernelDesc decode;
     KernelDesc prefill;
     PackageDesc package;
     std::map<std::string, std::uint64_t> globals;  // name -> bytes, union of both kernels
-    std::vector<WeightDesc> weights;               // globals first, then the layers' columns in table order
+    std::vector<WeightDesc> weights;               // globals first, then the layers' per-layer weights in table order
 
     std::uint32_t nLayers() const {
         return static_cast<std::uint32_t>(layers.size());
     }
     std::uint32_t rowWords() const {
-        return headerWords + 2 * static_cast<std::uint32_t>(columns.size());
+        return headerWords + 2 * static_cast<std::uint32_t>(perLayer.size());
     }
     // The tokens one prefill launch takes
     std::uint32_t prefillTokens() const;

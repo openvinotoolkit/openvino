@@ -293,7 +293,7 @@ Manifest parseManifest(const std::string& source) {
     }
     std::set<std::string> columnNames;
     for (const auto& c : key(table, "columns", "table").array()) {
-        ColumnDesc d;
+        PerLayerDesc d;
         d.name = text(key(c, "name", "table.columns"), "table.columns.name");
         const std::string cf = "table.columns." + d.name;
         if (c.has("kind") || c.has("positions")) {
@@ -302,9 +302,9 @@ Manifest parseManifest(const std::string& source) {
         const auto kind = text(key(c, "role", cf), cf + ".role");
         d.bytes = u64(key(c, "bytes", cf), cf + ".bytes");
         if (kind == "weight") {
-            d.kind = ColumnKind::Weight;
+            d.kind = PerLayerKind::Weight;
         } else if (kind == "state") {
-            d.kind = ColumnKind::State;
+            d.kind = PerLayerKind::State;
         } else {
             bad(cf + ".role", "must be weight or state");
         }
@@ -313,7 +313,7 @@ Manifest parseManifest(const std::string& source) {
         }
         if (c.has("pages")) {
             const std::string pf = cf + ".pages";
-            if (d.kind != ColumnKind::State) {
+            if (d.kind != PerLayerKind::State) {
                 bad(pf, "only a state column has pages");
             }
             const auto& p = c.at("pages");
@@ -328,19 +328,19 @@ Manifest parseManifest(const std::string& source) {
             if (d.bytes != std::uint64_t(d.pages.maxPages) * 8) {
                 bad(pf, "the directory is max_pages x 8 bytes");
             }
-        } else if (d.kind == ColumnKind::State) {
+        } else if (d.kind == PerLayerKind::State) {
             bad(cf, "only a paged state is supported");
         }
         if (!columnNames.insert(d.name).second) {
             bad(cf, "duplicate column");
         }
-        m.columns.push_back(std::move(d));
+        m.perLayer.push_back(std::move(d));
     }
-    if (m.columns.empty()) {
+    if (m.perLayer.empty()) {
         bad("table.columns", "must not be empty");
     }
     std::size_t pagedColumns = 0;
-    for (const auto& c : m.columns) {
+    for (const auto& c : m.perLayer) {
         pagedColumns += c.paged ? 1 : 0;
     }
     if (pagedColumns > 1) {
@@ -351,14 +351,14 @@ Manifest parseManifest(const std::string& source) {
     std::set<std::uint32_t> kindIds;
     std::set<std::size_t> owned;
     for (const auto& k : key(root, "kinds", "kinds").array()) {
-        KindDesc d;
+        LayerKindDesc d;
         d.name = text(key(k, "name", "kinds"), "kinds.name");
         const std::string kf = "kinds." + d.name;
         d.id = u32(key(k, "id", kf), kf + ".id");
         if (k.has("table") || k.has("header") || k.has("file_tag")) {
             bad(kf, "a kind with its own table, header or file tag is not supported");
         }
-        if (!kindIndex.emplace(d.name, m.kinds.size()).second) {
+        if (!kindIndex.emplace(d.name, m.layerKinds.size()).second) {
             bad(kf, "duplicate kind");
         }
         if (!kindIds.insert(d.id).second) {
@@ -367,27 +367,27 @@ Manifest parseManifest(const std::string& source) {
         std::set<std::size_t> seen;
         for (const auto& c : key(k, "columns", kf).array()) {
             const auto name = text(c, kf + ".columns");
-            const auto it = std::find_if(m.columns.begin(), m.columns.end(), [&](const ColumnDesc& column) {
+            const auto it = std::find_if(m.perLayer.begin(), m.perLayer.end(), [&](const PerLayerDesc& column) {
                 return column.name == name;
             });
-            if (it == m.columns.end()) {
+            if (it == m.perLayer.end()) {
                 bad(kf + ".columns", "unknown column \"" + name + "\"");
             }
-            const auto index = static_cast<std::size_t>(it - m.columns.begin());
+            const auto index = static_cast<std::size_t>(it - m.perLayer.begin());
             if (!seen.insert(index).second) {
                 bad(kf + ".columns", "duplicate column \"" + name + "\"");
             }
-            d.columns.push_back(index);
+            d.perLayer.push_back(index);
             owned.insert(index);
         }
-        m.kinds.push_back(std::move(d));
+        m.layerKinds.push_back(std::move(d));
     }
-    if (m.kinds.empty()) {
+    if (m.layerKinds.empty()) {
         bad("kinds", "must not be empty");
     }
-    for (std::size_t c = 0; c < m.columns.size(); ++c) {
+    for (std::size_t c = 0; c < m.perLayer.size(); ++c) {
         if (owned.count(c) == 0) {
-            bad("table.columns." + m.columns[c].name, "no layer kind owns it");
+            bad("table.columns." + m.perLayer[c].name, "no layer kind owns it");
         }
     }
     for (const auto& layer : key(root, "layers", "layers").array()) {
@@ -455,9 +455,9 @@ Manifest parseManifest(const std::string& source) {
         m.weights.push_back({g.first, -1, g.second});
     }
     for (std::size_t i = 0; i < m.layers.size(); ++i) {
-        for (const auto c : m.kinds[m.layers[i]].columns) {
-            if (m.columns[c].kind == ColumnKind::Weight) {
-                m.weights.push_back({m.columns[c].name, static_cast<int>(i), m.columns[c].bytes});
+        for (const auto c : m.layerKinds[m.layers[i]].perLayer) {
+            if (m.perLayer[c].kind == PerLayerKind::Weight) {
+                m.weights.push_back({m.perLayer[c].name, static_cast<int>(i), m.perLayer[c].bytes});
             }
         }
     }

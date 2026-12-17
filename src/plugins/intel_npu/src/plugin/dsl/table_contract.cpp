@@ -25,11 +25,11 @@ std::uint32_t* buildLayerTable(Package& package,
     auto* table = static_cast<std::uint32_t*>(allocate(std::uint64_t(m.layers.size()) * words * 4));
     for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
         std::uint32_t* row = table + layer * words;
-        const auto& kind = m.kinds[m.layers[layer]];
+        const auto& kind = m.layerKinds[m.layers[layer]];
         row[0] = kind.id;
-        for (const auto column : kind.columns) {
-            const auto& c = m.columns[column];
-            const void* ptr = c.kind == ColumnKind::State ? stateAt[layer][column]
+        for (const auto column : kind.perLayer) {
+            const auto& c = m.perLayer[column];
+            const void* ptr = c.kind == PerLayerKind::State ? stateAt[layer][column]
                                                     : static_cast<const void*>(package.weight(int(layer), c.name));
             const auto address = package.device().deviceAddress(ptr);
             row[m.headerWords + 2 * column] = static_cast<std::uint32_t>(address);

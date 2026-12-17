@@ -39,13 +39,13 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
         }
 
         // The state of every layer, zero at the start: here the page directory of the KV cache.
-        std::vector<std::vector<void*>> stateAt(m.layers.size(), std::vector<void*>(m.columns.size(), nullptr));
-        const ColumnDesc* paged = nullptr;
+        std::vector<std::vector<void*>> stateAt(m.layers.size(), std::vector<void*>(m.perLayer.size(), nullptr));
+        const PerLayerDesc* paged = nullptr;
         for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
-            for (const auto column : m.kinds[m.layers[layer]].columns) {
-                if (m.columns[column].kind == ColumnKind::State) {
-                    stateAt[layer][column] = allocate(m.columns[column].bytes);
-                    paged = m.columns[column].paged ? &m.columns[column] : paged;
+            for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
+                if (m.perLayer[column].kind == PerLayerKind::State) {
+                    stateAt[layer][column] = allocate(m.perLayer[column].bytes);
+                    paged = m.perLayer[column].paged ? &m.perLayer[column] : paged;
                 }
             }
         }
@@ -60,8 +60,8 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
                 paged->pages.kBytes,
                 paged->pages.vBytes);
             for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
-                for (const auto column : m.kinds[m.layers[layer]].columns) {
-                    if (m.columns[column].paged) {
+                for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
+                    if (m.perLayer[column].paged) {
                         m_kv->addLayer(static_cast<std::uint32_t*>(stateAt[layer][column]));
                     }
                 }
