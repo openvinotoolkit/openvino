@@ -214,13 +214,12 @@ NpuInferProfiling::NpuInferProfiling(const std::shared_ptr<ZeroInitStructsHolder
     ze_host_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
                                      nullptr,
                                      ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED};
-    THROW_ON_FAIL_FOR_LEVELZERO(
-        "zeMemAllocHost",
-        zeMemAllocHost(_init_structs->getContext(),
-                       &desc,
-                       2 * _command_list_count * sizeof(uint64_t),
-                       64,
-                       &_timestamps));  // align to 64 bytes to match npu l2 cache line size
+    THROW_ON_FAIL_FOR_LEVELZERO("zeMemAllocHost",
+                                zeMemAllocHost(_init_structs->getContext(),
+                                               &desc,
+                                               2 * _command_list_count * sizeof(uint64_t),
+                                               64,
+                                               &_timestamps));  // align to 64 bytes to match npu l2 cache line size
 }
 
 uint64_t* NpuInferProfiling::start_timestamp(size_t command_list_index) const {
@@ -241,8 +240,7 @@ int64_t NpuInferProfiling::timestampDelta(uint64_t from, uint64_t to) const {
     // Timestamps wrap around after valid_bits, so interpret their difference modulo that range
     const uint64_t range = uint64_t{1} << valid_bits;
     const uint64_t delta = (to - from) & (range - 1);
-    return delta >= range / 2 ? static_cast<int64_t>(delta) - static_cast<int64_t>(range)
-                              : static_cast<int64_t>(delta);
+    return delta >= range / 2 ? static_cast<int64_t>(delta) - static_cast<int64_t>(range) : static_cast<int64_t>(delta);
 }
 
 void NpuInferProfiling::sampleNpuTimestamps() {

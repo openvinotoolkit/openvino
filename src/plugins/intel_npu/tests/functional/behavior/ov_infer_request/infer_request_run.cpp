@@ -2226,8 +2226,9 @@ void runSequentialChainWithChangingBatch(std::vector<ov::CompiledModel>& compile
             bindTensors();
         }
 
-        // Every sample gets its own value (run * 100 + sample), so a sample written to (or read from) the wrong position
-        // of the batch, or skipped, is detected. It also changes with every run, so a stale result is detected as well.
+        // Every sample gets its own value (run * 100 + sample), so a sample written to (or read from) the wrong
+        // position of the batch, or skipped, is detected. It also changes with every run, so a stale result is detected
+        // as well.
         const size_t sampleSize = tensors[0].get_size() / batch;
         auto sampleValue = [&](const size_t sample) {
             return static_cast<float>(run * 100 + sample);
@@ -2455,8 +2456,8 @@ TEST_P(DynamicBatchingTests, DynamicBatchPipelineRebuildReportsEachProfilerSumma
             position += message.size();
         }
         EXPECT_EQ(count, 4) << "Expected one " << statistic
-                    << " summary for each request's two pipeline lifetimes. Logs:\n"
-                           << logs;
+                            << " summary for each request's two pipeline lifetimes. Logs:\n"
+                            << logs;
     }
 }
 
