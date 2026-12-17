@@ -173,6 +173,11 @@ public:
         return m_role != Eagle3ModelRole::None;
     }
 
+    // Returns the role detected by initialize()
+    Eagle3ModelRole role() const {
+        return m_role;
+    }
+
     // Store eagle3 specific inputs (eagle_tree_mask, hidden_states) from the inference request
     // Must be called before prepare_inputs/prepare_inputs_for_chunk
     void store_user_inputs(const ov::IInferRequest& request, const std::vector<ov::Output<const ov::Node>>& inputs);
