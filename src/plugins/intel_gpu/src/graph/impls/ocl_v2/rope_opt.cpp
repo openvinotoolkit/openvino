@@ -52,8 +52,9 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
-// Heads of at most this many work items reduce the fused RMSNorm with sub-group shuffles and can share a workgroup;
-// larger heads take one workgroup each and reduce in local memory (see rope_opt.cl).
+// On a device with sub-groups (see use_rms_sub_group()), heads of at most this many work items reduce the fused RMSNorm
+// with sub-group shuffles and can share a workgroup; other heads take one workgroup each and reduce in local memory
+// (see rope_opt.cl).
 constexpr size_t rms_sub_group_size = 16;
 
 // The fused RMSNorm reduction relies on the non-reversed GWS layout, which is only used when VEC_SIZE > 1.
@@ -63,6 +64,13 @@ bool fused_rms_enabled(const RuntimeParams& params) {
     }
     OPENVINO_ASSERT(get_vec_size(params) > 1, "[GPU] rope: a fused RMSNorm needs the vectorized RoPE kernel");
     return true;
+}
+
+// Whether the fused RMSNorm of a head with rms_workers work items reduces with sub-group shuffles. On a device without
+// sub-groups every head takes one workgroup and reduces in local memory instead, so the JIT constants and the dispatch
+// must both decide with this function.
+bool use_rms_sub_group(const RuntimeParams& params, size_t rms_workers) {
+    return rms_workers <= rms_sub_group_size && params.get_device_info().supports_sub_groups();
 }
 
 class RopeGenerator : public KernelGenerator {
@@ -133,7 +141,7 @@ protected:
             jit.make("FUSE_RMS_NORM", true);
             jit.make("RMS_EPSILON", desc->rms_epsilon);
             jit.make("RMS_WORKERS", rms_workers);
-            if (rms_workers <= rms_sub_group_size) {
+            if (use_rms_sub_group(params, rms_workers)) {
                 jit.make("RMS_SUB_GROUP_SIZE", rms_sub_group_size);
             }
         }
@@ -231,7 +239,7 @@ protected:
                     const size_t rms_workers = cfg.rotary_ndims / (2 * vec_size);
                     size_t heads_along_2 = 1;
                     size_t heads_along_1 = 1;
-                    if (rms_workers <= rms_sub_group_size) {
+                    if (use_rms_sub_group(params, rms_workers)) {
                         const auto largest_divisor = [](size_t count, size_t limit) {
                             size_t best = 1;
                             for (size_t n = 2; n <= std::min(count, limit); ++n) {
