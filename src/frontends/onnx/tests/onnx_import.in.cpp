@@ -10185,3 +10185,65 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_swiglu_opset28_alpha) {
 
     test_case.run_with_tolerance_as_fp(2.0e-5f);
 }
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_la_ai_onnx_gated_delta) {
+    const auto model = convert_model("la_ai_onnx_gated_delta.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 3, 8}, {0.870146f,  -0.044754f, 0.301650f,  0.807623f,  -0.410485f, -0.518298f,
+                                                0.415303f,  0.946919f,  -0.077010f, 0.969885f,  0.296004f,  0.819781f,
+                                                -0.351203f, 0.888468f,  0.355203f,  -0.076767f, -0.930670f, -0.971142f,
+                                                -0.149011f, -0.801420f, 0.878431f,  -0.718829f, -0.464208f, 0.768032f});
+    test_case.add_input<float>(Shape{1, 3, 8}, {0.260945f,  0.965505f,  0.519793f,  0.190250f,  -0.482055f, -0.507492f,
+                                                0.165445f,  0.130895f,  0.179633f,  -0.067762f, -0.489747f, -0.490592f,
+                                                -0.810413f, 0.184679f,  -0.954295f, 0.408626f,  -0.877049f, -0.271163f,
+                                                -0.986570f, -0.503659f, -0.960137f, 0.457572f,  -0.418011f, 0.437874f});
+    test_case.add_input<float>(Shape{1, 3, 8}, {0.098340f,  0.360106f,  0.264710f,  -0.794307f, -0.293092f, -0.776460f,
+                                                -0.536220f, -0.261401f, 0.702827f,  -0.913915f, -0.961044f, 0.170296f,
+                                                -0.325565f, -0.621893f, 0.829850f,  0.853905f,  -0.058395f, -0.568354f,
+                                                -0.175833f, 0.717972f,  -0.205592f, 0.652587f,  0.642331f,  0.062972f});
+    test_case.add_input<float>(
+        Shape{1, 2, 4, 4},
+        {0.304285f,  -0.476587f, 0.784929f,  -0.601231f, -0.516022f, -0.582008f, 0.586466f,  0.069249f,
+         0.725343f,  0.871402f,  -0.772701f, 0.674290f,  -0.836573f, -0.883489f, 0.459229f,  0.239071f,
+         -0.111051f, -0.473765f, -0.261406f, -0.319061f, -0.473232f, 0.303207f,  -0.564330f, -0.534632f,
+         -0.321885f, -0.865861f, -0.104993f, 0.270514f,  0.382100f,  0.880452f,  0.495413f,  0.045637f});
+    test_case.add_input<float>(
+        Shape{1, 3, 8},
+        {-0.341227f, -0.967266f, -0.524161f, -0.617730f, -0.199380f, -0.810285f, -0.630582f, -0.646521f,
+         -0.405104f, -0.421358f, -0.118953f, -0.596267f, -0.381419f, -0.639685f, -0.000602f, -0.143580f,
+         -0.507234f, -0.011112f, -0.098671f, -0.808253f, -0.763111f, -0.736545f, -0.534901f, -0.407807f});
+    test_case.add_input<float>(Shape{1, 3, 2}, {0.669596f, 0.448252f, 0.990912f, 0.908699f, 0.597635f, 0.714631f});
+    test_case.add_expected_output<float>(
+        Shape{1, 3, 8},
+        {-0.003333f, -0.176804f, 0.284416f,  -0.229879f, 0.067720f,  0.038596f,  0.104319f,  0.078114f,
+         -0.320750f, 0.247565f,  0.429859f,  -0.235671f, -0.088575f, -0.055010f, -0.016503f, 0.040620f,
+         0.072486f,  0.032426f,  -0.166155f, 0.484091f,  0.033956f,  -0.238623f, 0.055427f,  0.129748f});
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 4, 4},
+        {0.194179f, -0.267769f, -0.047849f, -0.393949f, -0.131538f, 0.077552f,  0.210849f, -0.450486f,
+         0.064166f, 0.752975f,  -0.020846f, -0.257515f, -0.258925f, -0.003947f, 0.218591f, -0.156830f,
+         0.124485f, -0.464043f, -0.314531f, 0.026402f,  -0.039070f, 0.393143f,  0.073135f, -0.137847f,
+         0.137968f, 0.023216f,  -0.423209f, -0.225063f, -0.007133f, 0.291347f,  0.316734f, 0.042627f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_la_ai_onnx_states_output) {
+    // The standard operator has an optional third output with the state after every token.
+    const auto model = convert_model("la_ai_onnx_states.onnx");
+    ASSERT_EQ(model->get_output_size(), 3);
+    EXPECT_EQ(model->get_output_partial_shape(0), (ov::PartialShape{1, 3, 8}));
+    EXPECT_EQ(model->get_output_partial_shape(1), (ov::PartialShape{1, 2, 4, 4}));
+    EXPECT_EQ(model->get_output_partial_shape(2), (ov::PartialShape{1, 3, 2, 4, 4}));
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_la_ai_onnx_bad_v_num_heads_throws) {
+    // v_num_heads must be a multiple of kv_num_heads.
+    try {
+        convert_model("la_ai_onnx_bad_v_num_heads.onnx");
+        FAIL() << "ONNX Importer did not reject LinearAttention with invalid v_num_heads";
+    } catch (const std::exception& e) {
+        EXPECT_THAT(e.what(), testing::HasSubstr("v_num_heads"));
+    } catch (...) {
+        FAIL() << "Unexpected exception type thrown";
+    }
+}

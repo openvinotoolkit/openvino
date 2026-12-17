@@ -53,7 +53,17 @@ LA::UpdateRule parse_update_rule(const ov::frontend::onnx::Node& node) {
 }
 }  // namespace
 
-ov::OutputVector make_linear_attention(const ov::frontend::onnx::Node& node, int64_t q_heads, int64_t v_heads) {
+void check_common(const ov::frontend::onnx::Node& node) {
+    common::default_op_checks(node, 3, 6);
+    for (const auto* name : {"q_num_heads", "kv_num_heads"}) {
+        CHECK_VALID_NODE(node, node.has_attribute(name), "LinearAttention requires the '", name, "' attribute");
+    }
+}
+
+ov::OutputVector make_linear_attention(const ov::frontend::onnx::Node& node,
+                                       int64_t q_heads,
+                                       int64_t v_heads,
+                                       bool with_states) {
     const auto onnx_inputs = node.get_ov_inputs();
     const auto present = [&](size_t input) {
         return common::is_input_valid(onnx_inputs, input);
@@ -123,7 +133,11 @@ ov::OutputVector make_linear_attention(const ov::frontend::onnx::Node& node, int
     const auto la = std::make_shared<LA>(inputs, rule, scale);
     // [B, T, Ho, dv] -> [B, T, Ho * dv]; the state outputs already have the ONNX layouts.
     const auto output = reshape(la->output(idx(LAOut::OUTPUT)), i64_const({0, 0, -1}));
-    return {output, la->output(idx(LAOut::PRESENT_STATE)), la->output(idx(LAOut::STATES))};
+    ov::OutputVector outputs{output, la->output(idx(LAOut::PRESENT_STATE))};
+    if (with_states) {
+        outputs.push_back(la->output(idx(LAOut::STATES)));
+    }
+    return outputs;
 }
 
 }  // namespace ov::frontend::onnx::linear_attention

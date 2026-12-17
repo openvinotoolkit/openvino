@@ -99,6 +99,7 @@ OpenVINO provides support for operations of Default Opset (empty in table below)
 |                        |LeakyRelu                                               |1                       |16, 6, 1                        |                                |
 |                        |Less                                                    |1                       |13, 9, 7, 1                     |                                |
 |                        |LessOrEqual                                             |16, 12                  |16, 12                          |                                |
+|                        |LinearAttention                                         |29                      |29                              |                                |
 |                        |Log                                                     |1                       |13, 6, 1                        |                                |
 |                        |LogSoftmax                                              |13, 1                   |13, 11, 1                       |                                |
 |                        |Loop                                                    |1                       |21, 19, 16, 13, 11, 1           |                                |
