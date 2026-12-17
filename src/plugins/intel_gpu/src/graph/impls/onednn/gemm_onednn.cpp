@@ -531,15 +531,12 @@ public:
 #endif
     }
 
-    static std::unique_ptr<primitive_impl> create(const gemm_node& arg, const kernel_impl_params& impl_params) {
+    static std::unique_ptr<primitive_impl> create(const kernel_impl_params& impl_params) {
         auto& engine = impl_params.prog->get_engine();
         const auto& config = impl_params.prog->get_config();
         auto attr = impl_params.attrs_onednn;
 
-        bool gemm_with_bias = arg.get_primitive()->dependencies().size() == 3;
-        bool is_dynamic = impl_params.get_input_layout(0).is_dynamic() ||
-                          impl_params.get_input_layout(1).is_dynamic() ||
-                          (gemm_with_bias && impl_params.get_input_layout(2).is_dynamic());
+        const bool is_dynamic = impl_params.is_dynamic();
         if (!is_dynamic && (impl_params.get_input_layout(0).count() == 0 ||
                            impl_params.get_input_layout(1).count() == 0)) {
             return std::make_unique<gemm_onednn>(engine);
@@ -572,7 +569,7 @@ std::unique_ptr<primitive_impl> GemmImplementationManager::create_impl(const pro
             return nullptr;
         }
     }
-    return onednn::gemm_onednn::create(static_cast<const gemm_node&>(node), params);
+    return onednn::gemm_onednn::create(params);
 }
 
 }  // namespace onednn
