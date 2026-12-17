@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-17-54-26-564-50109992853",
+  "timestamp": "2026-12-17T17:54:26Z",
+  "run_id": "50109992853",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50109992853",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "40605",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40605",
+  "author": "clee30",
+  "category": "Code Issue",
+  "title": "GPU clang-tidy readability-function-size fails on TransformationsPipeline::apply",
+  "signature": "clang-tidy readability-function-size function exceeds recommended size complexity thresholds treated as error|Code Issue",
+  "signature_hash": "62b8f009eaaaa3ed",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build-gpu / Build",
+      "conclusion": "failure",
+      "symptom": "Clang-tidy-enabled CMake build of openvino_intel_gpu_plugin fails in src/plugin/transformations_pipeline.cpp: readability-function-size on TransformationsPipeline::apply (803 statements, threshold 800, warning treated as error); ninja stops"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because Build-gpu / Build failed"
+    }
+  ],
+  "key_errors": [
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp:1047:31: error: function 'apply' exceeds recommended size/complexity thresholds [readability-function-size,-warnings-as-errors]",
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp:1047:31: note: 803 statements (threshold 800)",
+    "1 warning treated as error",
+    "ninja: build stopped: cannot make progress due to previous errors.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Deterministic clang-tidy readability-function-size violation. TransformationsPipeline::apply() in src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp (line 1047) is counted at 803 statements against readability-function-size.StatementThreshold = 800 (src/plugins/intel_gpu/.clang-tidy). The Build-gpu job compiles the plugin with clang-tidy-18 enabled and CMAKE_COMPILE_WARNING_AS_ERROR=ON, so the diagnostic fails transformations_pipeline.cpp.o, ninja stops, and the aggregate ci/gha_overall_status_clang_tidy job fails. The same signature has already been recorded 7 times today on merge-queue PRs 40310, 40406, 40413, 41071 and 41101, so apply() is at the limit on the merge-group base and any PR adding statements to it trips the check. PR 40605 lists transformations_pipeline.cpp among its changed files, and its description registers a new boolean-mask pass in the pipeline, which is the likely source of the extra statements. The PR diff could not be read (integrity policy), so this PR attribution is unverified (Medium). Mechanism confidence is High.",
+  "reproduction_steps": "Configure with -DENABLE_CLANG_TIDY=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON using clang-tidy-18 and build target openvino_intel_gpu_plugin (Release). The error reproduces on src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp:1047.",
+  "recommended_actions": [
+    "Move the new pass registration(s) added to TransformationsPipeline::apply() into a dedicated helper method (following apply_low_precision_transformations / apply_activation_scaling_transformations) so apply() stays at or below 800 statements.",
+    "Do not raise readability-function-size.StatementThreshold in src/plugins/intel_gpu/.clang-tidy to make the check pass; it is a shared style gate.",
+    "Re-run the Build-gpu clang-tidy job on PR 40605 after the split; ci/gha_overall_status_clang_tidy should then pass.",
+    "Maintainers: split apply() on master, since it sits at the limit and blocks merge-queue PRs that touch it."
+  ],
+  "prevention_strategies": "Add new transformation passes through a helper method instead of growing TransformationsPipeline::apply(); run clang-tidy-18 with CMAKE_COMPILE_WARNING_AS_ERROR=ON on PRs that touch transformations_pipeline.cpp before they enter the merge queue.",
+  "historical_context": "The same signature was recorded 7 times earlier on 2026-12-17 (08:48Z to 16:19Z) on merge-queue PRs 40310, 40406, 40413, 41071 and 41101; run 50006585752 was recorded three times. See patterns/62b8f009eaaaa3ed.json. No recorded resolution yet."
+}

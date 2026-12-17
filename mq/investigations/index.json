@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 698,
+  "total": 699,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7557,6 +7557,17 @@
       "category": "Network",
       "signature_hash": "3e1b5f493929bf46",
       "pr_number": "40413"
+    },
+    {
+      "investigation_id": "2026-12-17-17-54-26-564-50109992853",
+      "run_id": "50109992853",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50109992853",
+      "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+      "timestamp": "2026-12-17T17:54:26Z",
+      "title": "GPU clang-tidy readability-function-size fails on TransformationsPipeline::apply",
+      "category": "Code Issue",
+      "signature_hash": "62b8f009eaaaa3ed",
+      "pr_number": "40605"
     }
   ]
 }
