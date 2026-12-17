@@ -49,8 +49,9 @@ ov::OutputVector linear_attention(const ov::frontend::onnx::Node& node) {
                                                    node.get_outputs_size() >= 3);
 }
 
-// OPSET_IN, not OPSET_SINCE: since() ends at the libonnx opset the frontend is built with, which is older than 29.
-// Newer opset imports still resolve here because the lookup falls back to the closest lower registered version.
-ONNX_OP("LinearAttention", OPSET_IN(29), ai_onnx::opset_29::linear_attention);
+// The lookup of an opset resolves every registered op to a version at or below it, so the range starts at 1: a
+// registration from 29 only would make any model with a lower opset fail. since() would stop at the libonnx opset the
+// frontend is built with (below 29); newer imports fall back to the closest lower version.
+ONNX_OP("LinearAttention", OPSET_RANGE(1, 29), ai_onnx::opset_29::linear_attention);
 }  // namespace opset_29
 }  // namespace ov::frontend::onnx::ai_onnx
