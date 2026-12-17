@@ -5,11 +5,19 @@
 #include "dsl/table_contract.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "openvino/core/except.hpp"
+#include "openvino/core/type/float16.hpp"
 
 namespace intel_npu::dsl {
+
+namespace {
+
+constexpr std::uint32_t kNotWritten = 0xFFFFFFFFu;
+
+}  // namespace
 
 void BoundKernel::set(const char* bind, std::uint32_t value) const {
     if (const auto* field = desc->configBind(bind)) {
@@ -17,6 +25,10 @@ void BoundKernel::set(const char* bind, std::uint32_t value) const {
     }
 }
 
+namespace {
+
+// The layer table: per layer a row of the kind id and the device address (low word, high word) of every per-layer
+// entry of the layer's kind (the weights are the package's, the state is the session's).
 std::uint32_t* buildLayerTable(Package& package,
                                const std::vector<std::vector<void*>>& stateAt,
                                const Allocate& allocate) {
@@ -29,8 +41,9 @@ std::uint32_t* buildLayerTable(Package& package,
         row[0] = kind.id;
         for (const auto column : kind.perLayer) {
             const auto& c = m.perLayer[column];
-            const void* ptr = c.kind == PerLayerKind::State ? stateAt[layer][column]
-                                                    : static_cast<const void*>(package.weight(int(layer), c.name));
+            const void* ptr = c.kind == PerLayerKind::State
+                                  ? stateAt[layer][column]
+                                  : static_cast<const void*>(package.weight(static_cast<int>(layer), c.name));
             const auto address = package.device().deviceAddress(ptr);
             row[m.headerWords + 2 * column] = static_cast<std::uint32_t>(address);
             row[m.headerWords + 2 * column + 1] = static_cast<std::uint32_t>(address >> 32);
@@ -39,6 +52,7 @@ std::uint32_t* buildLayerTable(Package& package,
     return table;
 }
 
+// Wires the parameters of `kernel` to the package's weights and scratch, the session's table and io buffers.
 BoundKernel bindKernel(Package& package,
                        const KernelDesc& kernel,
                        std::uint32_t* table,
@@ -76,6 +90,91 @@ BoundKernel bindKernel(Package& package,
     bound.status = static_cast<std::uint32_t*>(allocate(statusBytes));
     bound.params.push_back(bound.status);
     return bound;
+}
+
+}  // namespace
+
+TableContract::TableContract(Package& package, const std::vector<std::vector<void*>>& stateAt, const Allocate& allocate)
+    : m_package(package) {
+    const auto& m = package.manifest();
+    std::map<std::string, std::uint64_t> ioBytes;
+    for (const auto* kernel : {&m.decode, &m.prefill}) {
+        for (const auto& p : kernel->params) {
+            if (p.role == ParamRole::Io) {
+                ioBytes[p.bind] = std::max(ioBytes[p.bind], p.bytes);
+            }
+        }
+    }
+    for (const auto& io : ioBytes) {
+        m_io[io.first] = allocate(io.second);
+    }
+    auto* table = buildLayerTable(package, stateAt, allocate);
+    m_kernels.push_back(bindKernel(package, m.decode, table, m_io, allocate));
+    m_kernels.back().compiled = package.decodeKernel();
+    m_kernels.push_back(bindKernel(package, m.prefill, table, m_io, allocate));
+    m_kernels.back().compiled = package.prefillKernel();
+}
+
+std::size_t TableContract::prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits) {
+    const std::size_t index = n == 1 ? kDecode : kPrefill;
+    const BoundKernel& kernel = m_kernels[index];
+    if (const auto* ids = kernel.desc->ioBind("tokens")) {
+        OPENVINO_ASSERT(n <= ids->bytes / 4,
+                        "DSL: ",
+                        n,
+                        " tokens exceed the token buffer of the ",
+                        kernel.desc->name,
+                        " kernel");
+        std::memcpy(m_io.at("tokens"), tokens, n * sizeof(*tokens));
+    }
+    kernel.set("position", static_cast<std::uint32_t>(pos));
+    kernel.set("token", tokens[0]);
+    kernel.set("n_tokens", static_cast<std::uint32_t>(n));
+    kernel.set("want_logits", wantLogits ? 1u : 0u);
+    return index;
+}
+
+void TableContract::armStatus(std::size_t kernel) {
+    const auto& m = m_package.manifest();
+    const std::uint32_t stride = m.statusSlotBytes / 4;
+    std::uint32_t* status = m_kernels[kernel].status;
+    for (std::uint32_t w = 0; w < m.workers; ++w) {
+        status[w * stride] = kNotWritten;
+        status[w * stride + 2] = kNotWritten;
+    }
+}
+
+void TableContract::verifyStatus(std::size_t kernel) const {
+    const auto& m = m_package.manifest();
+    const std::uint32_t stride = m.statusSlotBytes / 4;
+    for (std::uint32_t w = 0; w < m.workers; ++w) {
+        const std::uint32_t* s = m_kernels[kernel].status + w * stride;
+        OPENVINO_ASSERT(s[0] == m.statusOk,
+                        "DSL: ",
+                        m_kernels[kernel].desc->name,
+                        ": SHAVE ",
+                        w,
+                        " status ",
+                        s[0],
+                        " detail ",
+                        s[1]);
+    }
+}
+
+void TableContract::readLogits(float* logits) const {
+    const std::size_t rows = m_package.manifest().logitsRows;
+    const void* src = m_io.at("logits");
+    if (m_kernels[kDecode].desc->ioBind("logits")->dtype == "f16") {
+        const auto* half = static_cast<const std::uint16_t*>(src);
+        for (std::size_t i = 0; i < rows; ++i) {
+            logits[i] = static_cast<float>(ov::float16::from_bits(half[i]));
+        }
+    } else {
+        std::memcpy(logits, src, rows * sizeof(float));
+    }
+    for (std::size_t i = 0; i < rows; ++i) {
+        OPENVINO_ASSERT(std::isfinite(logits[i]), "DSL: nonfinite logit at index ", i);
+    }
 }
 
 }  // namespace intel_npu::dsl
