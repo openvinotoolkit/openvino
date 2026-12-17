@@ -17,6 +17,7 @@
 #include <type_traits>
 
 #include "common_utils/device_queries.hpp"
+#include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
@@ -96,6 +97,7 @@
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
+#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -149,6 +151,7 @@
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
 #include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
+#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
@@ -191,8 +194,10 @@
 #include "transformations/convert_shapeof.hpp"
 #include "transformations/decompose_reduce_for_false_keepdims.hpp"
 #include "transformations/einsum_decomposition.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/normalize_l2_decomposition.hpp"
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
@@ -786,7 +791,8 @@ bool TransformationsPipeline::fuse_type_to_convert(const std::shared_ptr<ov::Nod
         // Thus an Abs, Ceil and Clamp nodes should be added before the Convert node for this scenario.
         ov::pass::NodeRegistry reg;
         const auto& in_prec = convert->get_input_element_type(0);
-        auto parent_node = convert->input_value(0).get_node_shared_ptr();
+        // Keep the producer port: input may be a non-default output (e.g. TopK indices).
+        ov::Output<ov::Node> parent_node = convert->input_value(0);
         auto item = precisions.find(in_prec);
         if (item != precisions.end()) {
             // Add convert node for unsupported precision, such as FP64 or INT64
@@ -1151,11 +1157,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Also gated on inference precision: GatherMatmul and fused MoE kernels support only f16 activations.
         const bool f16_activations_possible = infer_precision == ov::element::f16 || infer_precision == ov::element::dynamic;
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
-            const std::vector<ov::element::Type> supported_compressed_weights_types{ov::element::u4,
-                                                                                    ov::element::i4,
-                                                                                    ov::element::i8,
-                                                                                    ov::element::u8,
-                                                                                    ov::element::u3};
+            // The weight types the fused MoE primitive takes
+            const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
             // oneDNN grouped_gemm requires more than one zero point. Keep the original decompression
             // for scalar zero points. The 3Dx3D form uses batched FullyConnected, which supports them.
             auto supports_grouped_compression = [](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>& op, size_t, size_t, size_t) {
@@ -1236,6 +1239,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         type_to_fuse_map empty_fuse_map = {};
 
+        // Normalize Power(x, 0.5) to Sqrt(x) so MVNFusion and RMSFusion match decomposed norms exported with Power(0.5).
+        manager.register_pass<ov::intel_gpu::ConvertPowerHalfToSqrt>();
+
         // fuse softmax, MVN patterns, so that they will not be marked as precision sensitive in ConvertPrecision
         manager.register_pass<ov::pass::SoftmaxFusion>();
         manager.register_pass<ov::pass::MVNFusion>();
@@ -1264,13 +1270,26 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             return !is_decompression_multiply(node, device_info.supports_immad);
         });
 
-        pass_config->set_callback<ov::pass::RMSFusionMatcher>([OV_CAPTURE_CPY_AND_THIS](const_node_ptr& root) -> bool {
-            if (!root->get_input_partial_shape(0).is_static()) {
+        pass_config->set_callback<ov::pass::RMSFusionMatcher>([=, this](const_node_ptr& root) -> bool {
+            // GPU RMS supports only up to 5D (bfyx / bfzyx) layouts; reject dynamic-rank, scalar, or >5D output shapes.
+            const auto& out_shape = root->get_output_partial_shape(0);
+            if (out_shape.rank().is_dynamic() || out_shape.size() == 0 || out_shape.size() > 5) {
+                return true;
+            }
+            const auto& in0_shape = root->get_input_partial_shape(0);
+            if (!in0_shape.is_static()) {
                 return false;
             }
-            const auto& gamma_shape = root->get_input_partial_shape(0).to_shape();
-            const int32_t vec_size = 8;
-            return static_cast<int32_t>((gamma_shape.back() / vec_size)) > static_cast<int32_t>(device_info.max_work_group_size);
+            const auto& gamma_shape = in0_shape.to_shape();
+            constexpr uint64_t vec_size = 8;
+            if (gamma_shape.empty()) {
+                const auto& last_dim = out_shape[out_shape.size() - 1];
+                if (!last_dim.is_static()) {
+                    return false;
+                }
+                return static_cast<uint64_t>(last_dim.get_length()) / vec_size > device_info.max_work_group_size;
+            }
+            return static_cast<uint64_t>(gamma_shape.back()) / vec_size > device_info.max_work_group_size;
         });
         // Last-axis GPU RMS kernels use the same gamma for every normalization row.
         manager.register_pass<ov::pass::RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
@@ -1291,6 +1310,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         pass_config->set_callback<DisableFP16ComSinGenPatternForHiFiGAN>(
             [](const_node_ptr& node) -> bool { return ov::is_conversion_disabled(node, ov::element::f16); });
         manager.register_pass<DisableFP16ComSinGenPatternForHiFiGAN>();
+        // Fuses L2 norms and keeps the last-axis RMS in FP32 as MarkDivWithEps keeps the decomposed norm, except q/k
+        // norms, which run in f16. After FoldRMSTransposes (rebuilds an RMS without the mark) and the Gemma3 marker
+        // (would also mark an RMSFusion RMS feeding the residual of a fused L2 norm).
+        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
+        manager.register_pass<ov::intel_gpu::DisableFP16CompForL2NormRMS>();
         const bool keep_precision_sensitive_in_fp32_1 = true;
         const bool convert_input_output_precision = false;
         const bool store_original_precision_as_rt_attribute = true;
@@ -1304,6 +1328,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // (the intact op requires fp32 scales; it is decomposed later in CommonOptimizations).
         manager.register_pass<ov::intel_gpu::KeepGQAKVScalePrecision>();
         manager.register_pass<ov::intel_gpu::EliminateEmptySelectiveSSM>();
+
+        // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
+        // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
+        const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
+        if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
+            manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+            manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
+        }
 
         manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                           empty_fuse_map,
@@ -1979,7 +2011,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.set_per_pass_validation(false);
 
         manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
-        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
         manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(device_info.supports_immad);
