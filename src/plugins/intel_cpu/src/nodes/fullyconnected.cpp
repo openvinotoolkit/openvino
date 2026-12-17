@@ -56,8 +56,12 @@
 #    include "utils/precision_support.h"
 #endif
 #if defined(OV_CPU_WITH_KLEIDIAI)
+#    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
 #    include "openvino/core/shape.hpp"
 #    include "utils/arm_isa_support.h"
+#endif
+#if defined(OV_CPU_WITH_ACL)
+#    include "nodes/executors/common/common_utils.hpp"
 #endif
 
 using namespace dnnl;
@@ -147,7 +151,7 @@ bool FullyConnected::isSupportedOperation(const std::shared_ptr<const ov::Node>&
 bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::shared_ptr<ov::Node>& op,
                                                     [[maybe_unused]] size_t IC,
                                                     [[maybe_unused]] size_t OC,
-                                                    [[maybe_unused]] size_t G,
+                                                    [[maybe_unused]] size_t group_size,
                                                     [[maybe_unused]] const Config& config) noexcept {
 #if defined(OPENVINO_ARCH_X86_64)
     try {
@@ -175,7 +179,7 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
             }
             // Grouped scales over IC are rejected by oneDNN for fp8 weights
             // (brgemm_matmul_utils.cpp, per-K weight scales check).
-            if (G != 1) {
+            if (group_size != IC) {
                 return false;
             }
             // The fp8 dequantization scheme is scale-only.
@@ -218,7 +222,7 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
             }
         }
 
-        if (IC % G != 0 || IC / G < 4 || OC == 1) {
+        if (IC % group_size != 0 || group_size < 4 || OC == 1) {
             return false;
         }
 
@@ -245,7 +249,7 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
 
         const auto scalesShape = op->input(WEIGHT_SCALES).get_shape();
         const bool isChannelWise = shape_size(scalesShape) == OC;
-        const bool hasValidGroupGeometry = IC % G == 0 && IC / G >= 4 && OC != 1 && (IC / G) % 32 == 0;
+        const bool hasValidGroupGeometry = IC % group_size == 0 && group_size >= 4 && OC != 1 && group_size % 32 == 0;
         const bool isGroupWise = !isChannelWise && hasValidGroupGeometry;
 
         if (!isChannelWise && !isGroupWise) {
@@ -504,12 +508,33 @@ void FullyConnected::executeDynamicImpl(const dnnl::stream& strm) {
 }
 
 bool FullyConnected::canFuse(const NodePtr& node) const {
+#if defined(OV_CPU_WITH_KLEIDIAI)
+    // Compressed weights are executed only by the KleidiAI executor, which supports a single fused activation
+    // that keeps the output type. Fusing anything else would leave no executor that can run the node.
+    if (getAlgorithm() == Algorithm::FullyConnectedCompressed &&
+        (!fusedWith.empty() || node->getType() != Type::Eltwise ||
+         !MatMulKleidiAIExecutor::isSupportedActivation(node->getAlgorithm()) ||
+         node->getOriginalOutputPrecisionAtPort(0) != getOriginalOutputPrecisionAtPort(0))) {
+        return false;
+    }
+#endif
     if (node->getType() == Type::FakeQuantize) {
         auto* fq = dynamic_cast<FakeQuantize*>(node.get());
         if (!fq) {
             DEBUG_LOG("Invalid dynamic_cast FakeQuantize pointer");
             return false;
         }
+#if defined(OV_CPU_WITH_ACL)
+        // ACL int8 FullyConnected (u8/i8 activations) takes a FakeQuantize with per-tensor input scale/shift and
+        // applies it only through the destination scale and zero point, so such a FakeQuantize is fused only if its
+        // output scale/shift folds into them (see ACLLowpFullyConnectedExecutor). Other FakeQuantize post-ops
+        // (floating-point FullyConnected, per-channel input ranges) are applied by oneDNN.
+        if (any_of(getOriginalInputPrecisionAtPort(DATA), ov::element::u8, ov::element::i8) &&
+            fq->getInputScale().size() == 1 && fq->getInputShift().size() <= 1 &&
+            !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
+            return false;
+        }
+#endif
         if (fq->getBroadcastingPolicy() != FakeQuantize::BroadcastingPolicy::PerTensor) {
             const auto& dstShape = getOutputShapeAtPort(0);
             auto dataRanks = dstShape.getRank();
@@ -571,6 +596,9 @@ const std::vector<impl_desc_type>& FullyConnected::getDefaultImplPriority() {
         impl_desc_type::jit_sse42_1x1,
         impl_desc_type::jit_sse42,
         impl_desc_type::ref,
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+        impl_desc_type::ref_any,
+#endif
     };
 
     return priorities;

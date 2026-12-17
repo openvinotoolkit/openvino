@@ -314,9 +314,9 @@ inline void add_probe_input(const std::shared_ptr<ov::Model>& model,
 /// A minimal standalone graph without beam_idx/KV-cache state fails
 /// StatefulToStateless (which LLMCompiledModel always runs), so this builds on the same
 /// base topology as the other test models and appends the probe input.
-inline std::shared_ptr<ov::Model> build_per_layer_inputs_probe_model() {
+inline std::shared_ptr<ov::Model> build_per_layer_inputs_probe_model(const LLMConfig& cfg = make_test_model_config()) {
     ModelBuilder mb;
-    auto model = mb.build_llm(make_test_model_config());
+    auto model = mb.build_llm(cfg);
     add_probe_input(model, "per_layer_inputs", ov::element::f32, ov::PartialShape{1, -1, -1, -1});
     return model;
 }

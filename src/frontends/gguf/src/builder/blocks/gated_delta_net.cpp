@@ -64,15 +64,85 @@ std::string gated_delta_net(GraphEmitter& e, const DecoderConfig& cfg, int il, c
     const int64_t value_dim = head_v * H_v;
     const int64_t conv_dim = 2 * key_dim + value_dim;
 
+    // Packed projections that read the same input ([qkv | z] and [beta | alpha]) are split back
+    // into the separate weights the rest of the block reorders and merges.
+    const auto unpack = [&](const std::string& packed, const std::array<std::pair<std::string, int64_t>, 2>& parts) {
+        const auto source = packed + ".weight";
+        if (!e.has_weight(source) || e.has_weight(parts[0].first + ".weight"))
+            return;
+        OPENVINO_ASSERT(e.weight_rows(source) == parts[0].second + parts[1].second,
+                        "[GGUF] unexpected rows of packed Gated-DeltaNet weight ",
+                        packed);
+        int64_t first = 0;
+        for (const auto& [base, rows] : parts) {
+            e.derive_weight(base + ".weight",
+                            "GGML_OP_VIEW",
+                            {source},
+                            3,
+                            {{"view_slice", std::vector<int64_t>{0, first, rows}}});
+            first += rows;
+        }
+    };
+    unpack(p + "attn_qkv_gate", {{{p + "attn_qkv", conv_dim}, {p + "attn_gate", value_dim}}});
+    unpack(p + "ssm_beta_alpha", {{{p + "ssm_beta", H_v}, {p + "ssm_alpha", H_v}}});
+
     // ggml pairs V head j with K head j % H_k (tiled order); the fused OV op pairs it with
     // K head j / (H_v / H_k) (grouped order). Storing the V heads in grouped order in every
     // per-V-head weight lets the op run without a runtime Tile of q and k.
     std::string qkv_base = p + "attn_qkv", gate_base = p + "attn_gate", out_base = p + "ssm_out";
     std::string alpha_base = p + "ssm_alpha", beta_base = p + "ssm_beta";
     std::string conv_base = p + "ssm_conv1d", a_base = p + "ssm_a", dt_base = p + "ssm_dt";
-    bool gqa_grouped = false;
+    const bool qwen3next = cfg.arch == "qwen3next";
+    if (qwen3next)
+        OPENVINO_ASSERT(H_v >= H_k && H_v % H_k == 0, "[GGUF] Gated-DeltaNet requires an integral V/K head ratio");
+    if (qwen3next && !e.has_weight(qkv_base + ".weight")) {
+        const auto fused = p + "ssm_in.weight";
+        const int64_t group_value = value_dim / H_k;
+        const int64_t group_width = 2 * S + 2 * group_value;
+        OPENVINO_ASSERT(e.weight_rows(fused) == H_k * group_width, "[GGUF] invalid legacy Qwen3-Next QKVZ rows");
+        std::vector<int64_t> qkv_order, gate_order;
+        const std::array<std::pair<int64_t, int64_t>, 4> ranges{std::make_pair(0, S),
+                                                                {S, S},
+                                                                {2 * S, group_value},
+                                                                {2 * S + group_value, group_value}};
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const auto& range = ranges[i];
+            auto& order = i == ranges.size() - 1 ? gate_order : qkv_order;
+            for (int64_t h = 0; h < H_k; ++h)
+                for (int64_t row = 0; row < range.second; ++row)
+                    order.push_back(h * group_width + range.first + row);
+        }
+        e.derive_weight(qkv_base + ".weight",
+                        "GGML_OP_VIEW",
+                        {fused},
+                        105,
+                        {{"gather_axis", int64_t{0}}, {"gather_indices", qkv_order}});
+        e.derive_weight(gate_base + ".weight",
+                        "GGML_OP_VIEW",
+                        {fused},
+                        105,
+                        {{"gather_axis", int64_t{0}}, {"gather_indices", gate_order}});
+    }
+    if (qwen3next && !e.has_weight(beta_base + ".weight")) {
+        const auto fused = p + "ssm_ba.weight";
+        OPENVINO_ASSERT(e.has_weight(fused) && e.weight_rows(fused) == 2 * H_v,
+                        "[GGUF] invalid Qwen3-Next beta/alpha projection");
+        const auto per_group = H_v / H_k;
+        for (int64_t part = 0; part < 2; ++part) {
+            std::vector<int64_t> order;
+            for (int64_t h = 0; h < H_k; ++h)
+                for (int64_t row = 0; row < per_group; ++row)
+                    order.push_back(h * 2 * per_group + part * per_group + row);
+            e.derive_weight((part == 0 ? beta_base : alpha_base) + ".weight",
+                            "GGML_OP_VIEW",
+                            {fused},
+                            105,
+                            {{"gather_axis", int64_t{0}}, {"gather_indices", order}});
+        }
+    }
+    bool gqa_grouped = qwen3next;
     const bool grouped_hadamard = e.has_grouped_hadamard_gdn();
-    if ((!e.has_hadamard() || grouped_hadamard) && H_v != H_k && H_v % H_k == 0) {
+    if (!gqa_grouped && (!e.has_hadamard() || grouped_hadamard) && H_v != H_k && H_v % H_k == 0) {
         const int64_t rep = H_v / H_k;
         std::vector<int64_t> src(H_v);
         for (int64_t n = 0; n < H_v; ++n) {
@@ -241,6 +311,7 @@ std::string gated_delta_net(GraphEmitter& e, const DecoderConfig& cfg, int il, c
                          {{"gdn_state_slots", int64_t{1}},
                           {"fuse_qk_l2norm", true},
                           {"qk_l2_norm_eps", cfg.rms_eps},
+                          {"qk_l2_norm_eps_under_sqrt", cfg.ssm_l2_eps_under_sqrt},
                           {"gqa_grouped", gqa_grouped},
                           {"split_outputs", true}},
                          {new_state});
@@ -248,14 +319,14 @@ std::string gated_delta_net(GraphEmitter& e, const DecoderConfig& cfg, int il, c
     graph.recurrent_states.emplace_back(ss, new_state);
 
     // ---- gated output norm + projection ----
-    // build_norm_gated: rms_norm(attn, ssm_norm) * silu(z), normalizing the head_v axis.
+    // build_norm_gated: rms_norm(attn, ssm_norm) * silu(z) (or sigmoid(z)), normalizing the head_v axis.
     auto out = rms_norm(e, attn, p + "ssm_norm.weight", p + "gdn_norm", cfg.rms_eps);
     auto z_4d = e.add_op("GGML_OP_RESHAPE",
                          p + "z_4d",
                          {z},
                          6,
                          {{"reshape_target", std::vector<int64_t>{0, -1, H_v, head_v}}, {"special_zero", true}});
-    auto z_silu = e.add_op("GGML_UNARY_OP_SILU", p + "z_silu", {z_4d});
+    auto z_silu = e.add_op(cfg.ssm_sigmoid_gate ? "GGML_UNARY_OP_SIGMOID" : "GGML_UNARY_OP_SILU", p + "z_silu", {z_4d});
     out = e.add_op("GGML_OP_MUL", p + "gdn_gated", {out, z_silu});
     out = e.add_op("GGML_OP_RESHAPE",
                    p + "gdn_merged",

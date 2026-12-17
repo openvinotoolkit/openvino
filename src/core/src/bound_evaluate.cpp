@@ -6,7 +6,6 @@
 
 #include <stack>
 
-#include "compare.hpp"
 #include "openvino/core/bound_evaluation_util.hpp"
 #include "openvino/core/dimension.hpp"
 #include "openvino/core/rt_info.hpp"

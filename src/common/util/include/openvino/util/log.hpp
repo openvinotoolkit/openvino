@@ -15,6 +15,7 @@
 #    include <unistd.h>
 #endif
 
+#include "openvino/util/common_util.hpp"
 #include "openvino/util/env_util.hpp"
 
 namespace ov::util {
@@ -120,8 +121,16 @@ static inline bool is_terminal_output() {
 #ifdef ENABLE_DEBUG_CAPS
 
 static const bool logging_enabled = ov::util::getenv_bool("OV_MATCHER_LOGGING");
-static const std::unordered_set<std::string> matchers_to_log =
-    ov::util::split_by_delimiter(ov::util::getenv_string("OV_MATCHERS_TO_LOG"), ',');
+static const std::unordered_set<std::string> matchers_to_log = [] {
+    const auto env = ov::util::getenv_string("OV_MATCHERS_TO_LOG");
+    std::unordered_set<std::string> names;
+    for (const auto name : ov::util::split(env, ",", [](std::string_view name) {
+             return !name.empty();
+         })) {
+        names.emplace(name);
+    }
+    return names;
+}();
 
 #    define OPENVINO_LOG_MATCHING(matcher_ptr, ...)                                                               \
         do {                                                                                                      \
