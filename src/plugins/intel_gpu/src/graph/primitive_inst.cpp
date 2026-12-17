@@ -75,8 +75,7 @@ namespace cldnn {
 namespace {
 
 bool requires_imad_isv4_padding_initialization(const layout& weights_layout) {
-    return (weights_layout.format == format::os_is_yx_osv16_isv4 ||
-            weights_layout.format == format::g_os_is_yx_osv16_isv4) &&
+    return (weights_layout.format == format::os_is_yx_osv16_isv4 || weights_layout.format == format::g_os_is_yx_osv16_isv4) &&
            weights_layout.feature() % 4 != 0;
 }
 
@@ -487,8 +486,8 @@ void primitive_inst::update_shape() {
         input_shape_changed = true;
     }
 
-    if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() &&
-        !input_shape_changed && output_layouts_are_static) {
+    if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() && !input_shape_changed &&
+        output_layouts_are_static) {
         if (get_node().is_type<assign>()) {
             // A reset restores the initial layout of the variable even when the assigned shape does not change.
             get_network().get_variable(get_node().as<assign>().get_primitive()->variable_id).set_layout(_impl_params->get_output_layout());
@@ -628,14 +627,11 @@ void primitive_inst::update_shape() {
 
     if (get_node().is_type<dynamic_quantize>() && get_flag(ExecutionFlags::SHAPE_CHANGED)) {
         auto& layout = _impl_params->get_output_layout(0);
-        OPENVINO_ASSERT(one_of(layout.data_type, {data_types::f16, data_types::i8, data_types::u8, data_types::f4e2m1, data_types::f8e4m3, data_types::f8e5m2}),
+        const bool passthrough = one_of(layout.data_type, {data_types::f16, data_types::bf16});
+        OPENVINO_ASSERT(passthrough || one_of(layout.data_type, {data_types::i8, data_types::u8, data_types::f4e2m1, data_types::f8e4m3, data_types::f8e5m2}),
                         "[GPU] Unsupported data type of dynamic_quantize: ",
                         layout.data_type);
-        if (layout.data_type == data_types::f16) {
-            set_can_be_optimized(true);
-        } else {
-            set_can_be_optimized(false);
-        }
+        set_can_be_optimized(passthrough);
     }
 
     // required to zero out the number of valid boxes (third output) when NMS is not executed
@@ -771,7 +767,9 @@ void primitive_inst::realloc_intermediates() {
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::memory_allocation);
     // intermediate memory allocation is required for primitives consisting of multiple kernels in dynamic case
 
-    const bool has_non_allocated_output = std::any_of(_outputs.begin(), _outputs.end(), [](const auto& output) { return output == nullptr; });
+    const bool has_non_allocated_output = std::any_of(_outputs.begin(), _outputs.end(), [](const auto& output) {
+        return output == nullptr;
+    });
     if (_impl == nullptr || _outputs.empty() || has_non_allocated_output) {
         return;
     }
@@ -815,19 +813,17 @@ void primitive_inst::realloc_intermediates() {
     GPU_DEBUG_PROFILED_STAGE_MEMALLOC_INFO(memalloc_info);
 }
 
-
 bool primitive_inst::try_bind_remote_permute_output(const layout& actual_layout) {
     const auto& users = get_user_insts();
 
-    if (can_be_optimized() || !is_dynamic() || is_input() || is_output() || is_constant() || has_inner_networks() ||
-        get_node().is_type<mutable_data>() || dynamic_cast<memory_state::variable*>(this) ||
-        _outputs.size() != 1 || users.size() != 1) {
+    if (can_be_optimized() || !is_dynamic() || is_input() || is_output() || is_constant() || has_inner_networks() || get_node().is_type<mutable_data>() ||
+        dynamic_cast<memory_state::variable*>(this) || _outputs.size() != 1 || users.size() != 1) {
         return false;
     }
 
     auto* permute_inst = users.front();
-    if (!permute_inst->get_node().is_type<permute>() || permute_inst->is_output() ||
-        !permute_inst->get_node().is_runtime_skippable() || permute_inst->_impl_params->has_fused_primitives() ||
+    if (!permute_inst->get_node().is_type<permute>() || permute_inst->is_output() || !permute_inst->get_node().is_runtime_skippable() ||
+        permute_inst->_impl_params->has_fused_primitives() ||
         permute_inst->_impl_params->get_input_layout(0).data_type != permute_inst->_impl_params->get_output_layout().data_type ||
         permute_inst->_outputs.size() != 1 || !permute_inst->output_memory_ptr() ||
         !get_network().is_output_remote_memory(*permute_inst->output_memory_ptr())) {
@@ -846,14 +842,9 @@ bool primitive_inst::try_bind_remote_permute_output(const layout& actual_layout)
     auto remote_memory = permute_inst->output_memory_ptr();
     const bool can_bind_remote = permute_inst->can_be_optimized() && actual_layout.bytes_count() <= remote_memory->size();
     if (can_bind_remote) {
-        const bool memory_changed = !_outputs[0] ||
-            !get_network().get_engine().is_the_same_buffer(*_outputs[0], *remote_memory);
-        if (memory_changed && _outputs[0] && !_remote_permute_output_alias &&
-            get_node().get_program().get_config().get_enable_memory_pool()) {
-            get_network().get_memory_pool().release_memory(_outputs[0].get(),
-                                                           get_node().get_unique_id(),
-                                                           get_node().id(),
-                                                           get_network_id());
+        const bool memory_changed = !_outputs[0] || !get_network().get_engine().is_the_same_buffer(*_outputs[0], *remote_memory);
+        if (memory_changed && _outputs[0] && !_remote_permute_output_alias && get_node().get_program().get_config().get_enable_memory_pool()) {
+            get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), get_network_id());
         }
         _outputs[0] = get_network().get_engine().reinterpret_buffer(*remote_memory, actual_layout);
         _remote_permute_output_alias = _outputs[0];
@@ -862,8 +853,7 @@ bool primitive_inst::try_bind_remote_permute_output(const layout& actual_layout)
         if (memory_changed) {
             set_flag(ExecutionFlags::MEMORY_CHANGED);
         }
-        GPU_DEBUG_TRACE_DETAIL << id() << ": use runtime-skippable permute user's remote tensor memory "
-                               << _outputs[0]->buffer_ptr() << std::endl;
+        GPU_DEBUG_TRACE_DETAIL << id() << ": use runtime-skippable permute user's remote tensor memory " << _outputs[0]->buffer_ptr() << std::endl;
         return true;
     }
 
@@ -879,14 +869,13 @@ bool primitive_inst::try_bind_remote_permute_output(const layout& actual_layout)
 void primitive_inst::realloc_outputs_for_stateless_kv() {
     const auto& users = get_user_insts();
     const auto output_it = std::find_if(users.begin(), users.end(), [](primitive_inst* user) {
-        return user->is_output() && user->get_node().is_type<reorder>() && 
-            user->get_node().get_dependency_with_port(0).second == 0;
+        return user->is_output() && user->get_node().is_type<reorder>() && user->get_node().get_dependency_with_port(0).second == 0;
     });
     OPENVINO_ASSERT(output_it != users.end(), "[GPU] stateless_kv should directly connect to an output");
     primitive_inst& result = **output_it;
 
     const auto& past_layout = _impl_params->get_input_layout();
-    const auto& mid_layout = _impl_params->get_output_layout(0);  // output to present_kv
+    const auto& mid_layout = _impl_params->get_output_layout(0);     // output to present_kv
     const auto& target_layout = _impl_params->get_output_layout(1);  // output to sdpa
 
     if (result.is_dynamic()) {
@@ -1271,8 +1260,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     const bool reuses_input_memory =
         !get_node().is_type<concatenation>() && (get_node().is_runtime_skippable() || get_node().is_type<crop>()) && can_be_optimized() &&
         std::none_of(get_user_insts().begin(), get_user_insts().end(), [&](const primitive_inst* user) {
-            return user->get_node().is_type<fully_connected>() && user->is_dynamic() && user->_update_shape_done_by_other &&
-                   is_fused_prim_of_user(user, id());
+            return user->get_node().is_type<fully_connected>() && user->is_dynamic() && user->_update_shape_done_by_other && is_fused_prim_of_user(user, id());
         });
     std::vector<cldnn::primitive_inst*> user_insts;
     if (!reuses_input_memory) {
@@ -1329,12 +1317,12 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                 if (get_node().is_type<dynamic_quantize>()) {
                     const auto& desc = get_node().as<dynamic_quantize>().get_primitive();
                     auto dyn_quan_layouts = dynamic_quantize_inst::__calc_output_layouts<ov::PartialShape>(get_node().as<dynamic_quantize>(),
-                                                                                                            updated_layouts[dep_idx],
-                                                                                                            desc->attrs);
+                                                                                                           updated_layouts[dep_idx],
+                                                                                                           desc->attrs);
                     // Scale, zero-point and precomputed-reduction outputs are read with the fake-aligned row count.
                     for (size_t i = 1; i < dyn_quan_layouts.size() && i < updated_layouts.size(); ++i) {
-                        GPU_DEBUG_TRACE_DETAIL << "update layout of dynamic quantize output[" << i << "] "
-                                               << dyn_quan_layouts[i].to_short_string() << std::endl;
+                        GPU_DEBUG_TRACE_DETAIL << "update layout of dynamic quantize output[" << i << "] " << dyn_quan_layouts[i].to_short_string()
+                                               << std::endl;
                         updated_layouts[i] = dyn_quan_layouts[i];
                         updated_output_layouts[i] = dyn_quan_layouts[i];
                     }
@@ -1465,8 +1453,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
         if (reused_eltwmem_idx != -1) {
             const auto& eltw_inst = get_network().get_primitive(get_node().get_dependency(reused_eltwmem_idx).id());
             auto eltw_mem = eltw_inst->output_memory_ptr();
-            if (eltw_mem && eltw_mem->get_mem_tracker() &&
-                eltw_mem->get_mem_tracker()->size() >= updated_layouts[0].get_linear_size() * dt_sizes_in_B[0]) {
+            if (eltw_mem && eltw_mem->get_mem_tracker() && eltw_mem->get_mem_tracker()->size() >= updated_layouts[0].get_linear_size() * dt_sizes_in_B[0]) {
                 if (_outputs[0]) {
                     get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
                 }
@@ -1759,11 +1746,11 @@ bool primitive_inst::use_async_compilation() {
         const auto concat_output_type = node.get_output_layout().data_type;
         const auto eligible_layout = [concat_output_type](const layout& candidate_layout) {
             const auto& shape = candidate_layout.get_partial_shape();
-            const bool has_matching_int8_type = (concat_output_type == data_types::i8 || concat_output_type == data_types::u8) &&
-                                               candidate_layout.data_type == concat_output_type;
+            const bool has_matching_int8_type =
+                (concat_output_type == data_types::i8 || concat_output_type == data_types::u8) && candidate_layout.data_type == concat_output_type;
             const bool is_planar_bfyx = candidate_layout.format == format::bfyx;
-            const bool has_static_non_batch_dims = shape.rank().is_static() && shape.size() == 4 &&
-                                                   shape[1].is_static() && shape[2].is_static() && shape[3].is_static();
+            const bool has_static_non_batch_dims =
+                shape.rank().is_static() && shape.size() == 4 && shape[1].is_static() && shape[2].is_static() && shape[3].is_static();
             const bool has_no_padding = !candidate_layout.data_padding && !candidate_layout.data_padding.is_dynamic();
             return has_matching_int8_type && is_planar_bfyx && has_static_non_batch_dims && has_no_padding;
         };
@@ -2661,8 +2648,8 @@ void primitive_inst::prepare_primitive() {
     // Set this flag true to reset output memory in realloc_if_needed.
     const bool prev_execution_skipped = can_be_optimized() || (_impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0);
     const auto orig_outputs = _outputs;
-    const bool output_reallocation_requested = _output_reallocation_requested ||
-        (_remote_permute_output_alias && !get_network().is_output_remote_memory(*_remote_permute_output_alias));
+    const bool output_reallocation_requested =
+        _output_reallocation_requested || (_remote_permute_output_alias && !get_network().is_output_remote_memory(*_remote_permute_output_alias));
     _output_reallocation_requested = false;
     bool outputs_reallocated = false;
     const bool refresh_weights = is_dynamic() && has_non_constant_weights(get_node());
@@ -2792,8 +2779,7 @@ void primitive_inst::prepare_primitive() {
     OPENVINO_ASSERT(_impl != nullptr, "[GPU] Implementation is nullptr for ", primitive_id, " primitive");
 
     // Re-acquire output memory after an external binding change or a double-buffer flip.
-    if (is_dynamic() && !has_inner_networks() && !_outputs.empty() &&
-        (!_outputs[0] || (!outputs_reallocated && output_reallocation_requested))) {
+    if (is_dynamic() && !has_inner_networks() && !_outputs.empty() && (!_outputs[0] || (!outputs_reallocated && output_reallocation_requested))) {
         realloc_if_needed(prev_execution_skipped);
         set_flag(ExecutionFlags::MEMORY_CHANGED);
     }
@@ -3040,7 +3026,6 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
         }
     }
 
-
     if (allocate_memory) {
         // In case when output is mutable_data primitive, and other users dependencies are only used for
         // synchronization, The output memory of such primitive will be fused with mutable_data
@@ -3178,7 +3163,9 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
 }
 
 void primitive_inst::allocate_internal_buffers(bool reset) {
-    const bool has_non_allocated_output = std::any_of(_outputs.begin(), _outputs.end(), [](const auto& output) { return output == nullptr; });
+    const bool has_non_allocated_output = std::any_of(_outputs.begin(), _outputs.end(), [](const auto& output) {
+        return output == nullptr;
+    });
     if (_impl == nullptr || _outputs.empty() || has_non_allocated_output) {
         return;
     }
@@ -3850,7 +3837,8 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
     // Only types that were ever added to the static impls cache can hit it; the others (e.g. primitives that run a
     // shape-agnostic impl) skip the lookup, and the params copy too unless an async compilation task needs it.
     const bool lookup_static_impl = prog.has_static_impl_type(node->type());
-    const bool compile_async = use_async_compilation && ((inst.get_impl() != nullptr && inst.get_impl()->is_dynamic()) || inst.get_flag(ExecutionFlags::SHAPE_CHANGED));
+    const bool compile_async =
+        use_async_compilation && ((inst.get_impl() != nullptr && inst.get_impl()->is_dynamic()) || inst.get_flag(ExecutionFlags::SHAPE_CHANGED));
     const bool has_updated_params = lookup_static_impl || compile_async;
     // Both branches are prvalues, so nothing is copied (kernel_impl_params has no move constructor); the default one is cheap.
     auto updated_params = has_updated_params ? get_updated_params() : kernel_impl_params();

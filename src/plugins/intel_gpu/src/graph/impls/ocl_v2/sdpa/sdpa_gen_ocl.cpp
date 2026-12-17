@@ -1549,10 +1549,6 @@ void add_sink_qq_bias_jit(JitConstants& jit, const jit_inputs& in) {
         if (params.typed_desc<scaled_dot_product_attention>()->has_sink_input) {
             const auto& sink = params.input_layouts[ScaledDotProductAttentionInputIdx::SINK];
             add_sink_jit(jit, sink);
-            // SINK_DATA_T of a bf16 sink is ushort (its bits); the kernel must widen it, not convert the integer.
-            if (sink.data_type == ov::element::bf16) {
-                jit.make("SINK_IS_BF16", 1);
-            }
         }
         jit.make("HAS_QQ_BIAS", 0);
         return;

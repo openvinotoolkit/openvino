@@ -9,10 +9,14 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
+#include "transformations/convert_precision.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace testing;
 using namespace ov::intel_gpu;
@@ -118,4 +122,35 @@ TEST_F(TransformationTestsF, KeepXAttentionThresholdPrecisionMarksF16Threshold) 
     model_ref = make_ref_pa_model_with_precision_sensitive_threshold(ov::element::f16);
 
     manager.register_pass<KeepXAttentionThresholdPrecision>();
+}
+
+TEST_F(TransformationTestsF, KeepXAttentionThresholdPrecisionPreservesPagedAttentionInputsInBF16) {
+    using InputIdx = cldnn::paged_attention::PagedAttentionInputIdx;
+    constexpr auto lut_idx = InputIdx::ROTATION_TRIG_LUT;
+    constexpr auto threshold_idx = InputIdx::XATTENTION_THRESHOLD;
+    model = make_pa_model_with_threshold_et(ov::element::f16);
+    auto pa = get_pa_ext(model);
+    model->remove_parameter(ov::as_type_ptr<ov::op::v0::Parameter>(pa->get_input_node_shared_ptr(lut_idx)));
+    auto empty_lut = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{0}, {});
+    pa->input(lut_idx).replace_source_output(empty_lut);
+    pa->validate_and_infer_types();
+
+    model_ref = model->clone();
+    auto ref_pa = get_pa_ext(model_ref);
+    auto threshold = ov::as_type_ptr<ov::op::v0::Parameter>(ref_pa->get_input_node_shared_ptr(threshold_idx));
+    for (const auto& param : model_ref->get_parameters()) {
+        if (param != threshold && param->get_element_type().is_real()) {
+            param->set_element_type(ov::element::bf16);
+        }
+    }
+    ov::mark_as_precision_sensitive(ref_pa->input(threshold_idx));
+    ov::disable_conversion(threshold, ov::element::f16, ov::element::bf16);
+    ov::disable_conversion(ref_pa->get_input_node_shared_ptr(lut_idx), ov::element::f32, ov::element::bf16);
+    model_ref->validate_nodes_and_infer_types();
+
+    manager.register_pass<KeepXAttentionThresholdPrecision>(true);
+    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f16, ov::element::bf16}, {ov::element::f32, ov::element::bf16}},
+                                                      type_to_fuse_map{},
+                                                      true,
+                                                      true);
 }

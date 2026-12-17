@@ -12,47 +12,52 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
-#include <type_traits>
 
 #include "common_utils/device_queries.hpp"
 #include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
-#include "intel_gpu/runtime/itt.hpp"
-#include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/op/fully_connected.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
-#include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/op/read_value.hpp"
+#include "intel_gpu/op/sdpa.hpp"
+#include "intel_gpu/primitives/gated_residual_caps.hpp"
+#include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/itt.hpp"
 #include "low_precision/add.hpp"
 #include "low_precision/concat.hpp"
 #include "low_precision/convolution_backprop_data.hpp"
 #include "low_precision/fold_convert.hpp"
 #include "low_precision/fuse_convert.hpp"
-#include "low_precision/qdq_stripping.hpp"
 #include "low_precision/low_precision.hpp"
 #include "low_precision/multiply_to_group_convolution.hpp"
 #include "low_precision/mvn.hpp"
 #include "low_precision/network_helper.hpp"
+#include "low_precision/prelu.hpp"
+#include "low_precision/qdq_stripping.hpp"
 #include "low_precision/recurrent_cell.hpp"
 #include "low_precision/reshape.hpp"
-#include "low_precision/prelu.hpp"
 #include "low_precision/transpose.hpp"
 #include "low_precision/variadic_split.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/validation_util.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "openvino/core/shape.hpp"
+#include "openvino/op/abs.hpp"
+#include "openvino/op/ceiling.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convolution.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convolution.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/group_conv.hpp"
+#include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/histc.hpp"
@@ -61,149 +66,160 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/normalize_l2.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_sparse_attention.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_max.hpp"
-#include "openvino/op/abs.hpp"
-#include "openvino/op/ceiling.hpp"
-#include "openvino/op/clamp.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
-#include "scaled_dot_product_attention_shape_inference.hpp"
-#include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
-#include "openvino/op/paged_attention.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/paged_gated_delta_net.hpp"
-#include "openvino/op/paged_sparse_attention.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
-#include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
+#include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/pass/backward_graph_rewrite.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/sdpa_to_vlsdpa.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
+#include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/bcast_and_pad_zp_buffers.hpp"
 #include "plugin/transformations/binary_conv_to_conv.hpp"
 #include "plugin/transformations/clamp_fp16_output.hpp"
 #include "plugin/transformations/convert_convolution.hpp"
 #include "plugin/transformations/convert_fc_to_compressed.hpp"
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
-#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
-#include "plugin/transformations/fuse_moe_shared_expert.hpp"
-#include "plugin/transformations/batch_replicated_branches.hpp"
-#include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
-#include "transformations/common_optimizations/moe_op_fusion.hpp"
-#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_paged_qsa_indexer_inputs.hpp"
 #include "plugin/transformations/convert_paged_sparse_attn_inputs.hpp"
+#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
 #include "plugin/transformations/convert_sparse_attention.hpp"
 #include "plugin/transformations/convert_stridedslices_to_variadicsplit.hpp"
 #include "plugin/transformations/decompose_one_hot_non_const_values.hpp"
 #include "plugin/transformations/decompose_reduce_scalar_output.hpp"
+#include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
+#include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
+#include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
+#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
+#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
+#include "plugin/transformations/disable_fp16_comp_rms.hpp"
+#include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
 #include "plugin/transformations/dynamic_quantize_fully_connected.hpp"
 #include "plugin/transformations/dynamic_same_padding_fusion.hpp"
+#include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
 #include "plugin/transformations/fc_convert_fusion.hpp"
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
 #include "plugin/transformations/fold_activation_transpose.hpp"
-#include "plugin/transformations/fuse_avg_down.hpp"
+#include "plugin/transformations/force_fp32_selective.hpp"
 #include "plugin/transformations/fuse_atan2_decomposed.hpp"
+#include "plugin/transformations/fuse_avg_down.hpp"
 #include "plugin/transformations/fuse_grouped_depth_to_space.hpp"
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
+#include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
+#include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
 #include "plugin/transformations/increase_position_ids_precision.hpp"
+#include "plugin/transformations/increase_rms_input_precision.hpp"
 #include "plugin/transformations/indirect_kv_cache.hpp"
 #include "plugin/transformations/keep_gqa_kv_scale_precision.hpp"
 #include "plugin/transformations/keep_moe_3gemm_const_precision.hpp"
 #include "plugin/transformations/keep_xattention_threshold_precision.hpp"
-#include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/kv_cache_compression.hpp"
 #include "plugin/transformations/kv_cache_fusion.hpp"
+#include "plugin/transformations/l2_norm_to_rms.hpp"
 #include "plugin/transformations/lora_horizontal_fusion.hpp"
 #include "plugin/transformations/lora_subgraph_horizontal_fusion.hpp"
-#include "plugin/transformations/stateless_kv_fusion.hpp"
-#include "plugin/transformations/swoosh_fusion.hpp"
-#include "intel_gpu/op/fully_connected.hpp"
-#include "intel_gpu/primitives/gated_residual_caps.hpp"
-#include "transformations/common_optimizations/move_fc_reshape_to_weights.hpp"
 #include "plugin/transformations/optimize_subsequent_reshapes.hpp"
+#include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/print_model_statistics.hpp"
 #include "plugin/transformations/reduce_fc_dimensions.hpp"
 #include "plugin/transformations/remove_fq_before_dw_conv.hpp"
-#include "plugin/transformations/sink_reshape.hpp"
-#include "plugin/transformations/transpose_fusion.hpp"
-#include "plugin/transformations/sdpa_transpose_fusion.hpp"
-#include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
-#include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
-#include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
-#include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
-#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
-#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
-#include "plugin/transformations/disable_fp16_comp_rms.hpp"
+#include "plugin/transformations/sdpa_transpose_fusion.hpp"
+#include "plugin/transformations/sink_reshape.hpp"
+#include "plugin/transformations/stateless_kv_fusion.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
-#include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
-#include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
-#include "plugin/transformations/increase_rms_input_precision.hpp"
-#include "plugin/transformations/force_fp32_selective.hpp"
-#include "plugin/transformations/l2_norm_to_rms.hpp"
+#include "plugin/transformations/swoosh_fusion.hpp"
+#include "plugin/transformations/transpose_fusion.hpp"
+#include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
+#include "scaled_dot_product_attention_shape_inference.hpp"
 #include "transformations/common_optimizations/activations_scaling.hpp"
 #include "transformations/common_optimizations/broadcast_elementwise_fusion.hpp"
 #include "transformations/common_optimizations/broadcast_transition.hpp"
 #include "transformations/common_optimizations/common_optimizations.hpp"
+#include "transformations/common_optimizations/constants_reduce.hpp"
 #include "transformations/common_optimizations/convert_quantize_dequantize.hpp"
+#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
+#include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
 #include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
-#include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
 #include "transformations/common_optimizations/glu_fusion.hpp"
 #include "transformations/common_optimizations/group_normalization_fusion.hpp"
 #include "transformations/common_optimizations/lora_subgraph_fusion.hpp"
 #include "transformations/common_optimizations/lstm_cell_fusion.hpp"
+#include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/common_optimizations/move_eltwise_up_data_movement.hpp"
+#include "transformations/common_optimizations/move_fc_reshape_to_weights.hpp"
 #include "transformations/common_optimizations/multi_scale_deformable_attn_grid_sample_fusion.hpp"
 #include "transformations/common_optimizations/mvn_fusion.hpp"
-#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
-#include "transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
-#include "transformations/fold_rms_transposes.hpp"
 #include "transformations/common_optimizations/sdpa_scale_fusion.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/softmax_fusion.hpp"
-#include "transformations/common_optimizations/transpose_to_reshape.hpp"
 #include "transformations/common_optimizations/transpose_sinking.hpp"
+#include "transformations/common_optimizations/transpose_to_reshape.hpp"
 #include "transformations/common_optimizations/weights_dequantize_to_fake_quantize.hpp"
 #include "transformations/common_optimizations/wrap_interpolate_into_transposes.hpp"
-#include "transformations/common_optimizations/constants_reduce.hpp"
 #include "transformations/control_flow/unroll_tensor_iterator.hpp"
 #include "transformations/convert_pooling_to_reduce.hpp"
 #include "transformations/convert_precision.hpp"
 #include "transformations/convert_shapeof.hpp"
 #include "transformations/decompose_reduce_for_false_keepdims.hpp"
 #include "transformations/einsum_decomposition.hpp"
+#include "transformations/fold_rms_transposes.hpp"
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/init_node_info.hpp"
-#include "transformations/normalize_l2_decomposition.hpp"
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
+#include "transformations/normalize_l2_decomposition.hpp"
+#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
+#include "transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp"
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
 #    include "transformations/mlir/interface/convert.hpp"
 #endif  // OV_GPU_MLIR_BACKEND_LINKED
+#include "intel_gpu/primitives/scaled_dot_product_attention.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/equal.hpp"
+#include "openvino/op/logical_and.hpp"
+#include "openvino/op/logical_or.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/moe.hpp"
+#include "openvino/op/reverse_sequence.hpp"
+#include "openvino/op/roll.hpp"
+#include "openvino/op/select.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/shuffle_channels.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/util/log.hpp"
+#include "ov_ops/grouped_matmul_compressed.hpp"
+#include "ov_ops/moe_compressed.hpp"
 #include "transformations/op_conversions/bidirectional_sequences_decomposition.hpp"
 #include "transformations/op_conversions/convert_batch_to_space.hpp"
 #include "transformations/op_conversions/convert_broadcast3.hpp"
@@ -256,23 +272,6 @@
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
-#include "openvino/op/broadcast.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/moe.hpp"
-#include "openvino/op/reverse_sequence.hpp"
-#include "ov_ops/moe_compressed.hpp"
-#include "ov_ops/grouped_matmul_compressed.hpp"
-#include "openvino/op/roll.hpp"
-#include "openvino/op/shuffle_channels.hpp"
-#include "openvino/op/transpose.hpp"
-#include "openvino/util/log.hpp"
-
-#include "intel_gpu/primitives/scaled_dot_product_attention.hpp"
-#include "openvino/op/equal.hpp"
-#include "openvino/op/logical_and.hpp"
-#include "openvino/op/logical_or.hpp"
-#include "openvino/op/select.hpp"
-#include "openvino/op/shape_of.hpp"
 namespace {
 template <typename T>
 bool disable_reduce_decomposition(const std::shared_ptr<const ov::Node> node) {
@@ -302,11 +301,11 @@ bool is_decompression_multiply(const std::shared_ptr<const ov::Node> node, bool 
                                                           ov::opset1::ConvolutionBackpropData::get_type_info_static(),
                                                           ov::opset1::GroupConvolution::get_type_info_static()};
 
-    std::vector<ov::DiscreteTypeInfo> convolutions = { ov::op::v1::Convolution::get_type_info_static(),
-                                                       ov::opset1::Convolution::get_type_info_static(),
-                                                       ov::op::v1::ConvolutionBackpropData::get_type_info_static(),
-                                                       ov::opset1::ConvolutionBackpropData::get_type_info_static(),
-                                                       ov::opset1::GroupConvolution::get_type_info_static() };
+    std::vector<ov::DiscreteTypeInfo> convolutions = {ov::op::v1::Convolution::get_type_info_static(),
+                                                      ov::opset1::Convolution::get_type_info_static(),
+                                                      ov::op::v1::ConvolutionBackpropData::get_type_info_static(),
+                                                      ov::opset1::ConvolutionBackpropData::get_type_info_static(),
+                                                      ov::opset1::GroupConvolution::get_type_info_static()};
 
     auto all_has_types = [](const std::set<ov::Input<ov::Node>>& consumers, const std::vector<ov::DiscreteTypeInfo>& types) {
         return std::all_of(consumers.begin(), consumers.end(), [&types](const ov::Input<ov::Node>& input) {
@@ -402,8 +401,7 @@ bool is_decompression_multiply(const std::shared_ptr<const ov::Node> node, bool 
 
 bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
     auto is_sdpa = [](const ov::Node* op) {
-        return ov::is_type<ov::op::v13::ScaledDotProductAttention>(op) ||
-               ov::is_type<ov::intel_gpu::op::SDPA>(op) ||
+        return ov::is_type<ov::op::v13::ScaledDotProductAttention>(op) || ov::is_type<ov::intel_gpu::op::SDPA>(op) ||
                ov::is_type<ov::intel_gpu::op::IndirectSDPA>(op);
     };
 
@@ -461,8 +459,7 @@ bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
 }
 }  // namespace
 
-static bool should_decompose_sdpa_for_memory_size(size_t max_size,
-                                                    std::shared_ptr<const ov::op::v13::ScaledDotProductAttention> sdpa) {
+static bool should_decompose_sdpa_for_memory_size(size_t max_size, std::shared_ptr<const ov::op::v13::ScaledDotProductAttention> sdpa) {
     const auto& q = sdpa->get_input_partial_shape(0);
     const auto& k = sdpa->get_input_partial_shape(1);
     const auto& v = sdpa->get_input_partial_shape(2);
@@ -579,8 +576,7 @@ public:
                     return false;
                 }
                 if (shape[1].is_static() && shape[1].get_length() > 0 &&
-                    ((values[0] == 0 && (values[1] == 0 || values[1] == shape[1].get_length() || values[1] == -1)) ||
-                     (values[0] == -1 && values[1] == 0))) {
+                    ((values[0] == 0 && (values[1] == 0 || values[1] == shape[1].get_length() || values[1] == -1)) || (values[0] == -1 && values[1] == 0))) {
                     const auto new_target = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, shape[1].get_length()});
                     ov::copy_runtime_info(target, new_target);
                     root->input(1).replace_source_output(new_target);
@@ -664,8 +660,7 @@ public:
 
 namespace {
 
-bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
-                                          const std::unordered_set<const ov::Node*>& sincos_constants) {
+bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node, const std::unordered_set<const ov::Node*>& sincos_constants) {
     const auto targets = node->get_output_target_inputs(0);
     const ov::Node* next_node = node.get();
     if (!targets.empty()) {
@@ -677,10 +672,8 @@ bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>&
             next_node = convert_targets.begin()->get_node();
         }
     }
-    if (ov::is_type_any_of<ov::op::v0::MatMul,
-                           ov::op::internal::MOE,
-                           ov::op::internal::GatherMatmulCompressed,
-                           ov::op::internal::GroupedMatMulCompressed>(next_node)) {
+    if (ov::is_type_any_of<ov::op::v0::MatMul, ov::op::internal::MOE, ov::op::internal::GatherMatmulCompressed, ov::op::internal::GroupedMatMulCompressed>(
+            next_node)) {
         return false;
     }
     return sincos_constants.count(node.get()) == 0;
@@ -725,11 +718,7 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
 
         // Data movement ops LPT propagates the dequantization further through, so a quantized
         // layer behind them is still reachable.
-        if (is_type_any_of<ov::op::v0::Concat,
-                           ov::op::v1::Reshape,
-                           ov::op::v1::Transpose,
-                           ov::op::v0::Squeeze,
-                           ov::op::v0::Unsqueeze>(node)) {
+        if (is_type_any_of<ov::op::v0::Concat, ov::op::v1::Reshape, ov::op::v1::Transpose, ov::op::v0::Squeeze, ov::op::v0::Unsqueeze>(node)) {
             for (const auto& user : node->get_users()) {
                 queue.push_back(user);
             }
@@ -983,8 +972,7 @@ void TransformationsPipeline::apply_low_precision_transformations(const std::sha
     lptManager.run_passes(func);
 }
 
-void TransformationsPipeline::apply_activation_scaling_transformations(const std::shared_ptr<ov::Model>& func,
-                                                                       ov::element::Type infer_precision) const {
+void TransformationsPipeline::apply_activation_scaling_transformations(const std::shared_ptr<ov::Model>& func, ov::element::Type infer_precision) const {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply::activations_scaling");
     ov::pass::Manager manager("GPU:ActivationsScaling");
     manager.set_per_pass_validation(false);
@@ -1049,8 +1037,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
-    const ov::element::TypeVector supported_woq_types =
-        {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2};
+    const ov::element::TypeVector supported_woq_types = {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2};
     bool enableInt8;
     bool unroll_loop = config.get_enable_loop_unrolling();
     auto is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
@@ -1058,12 +1045,16 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     // call conversion of float types with keep_precision_sensitive_in_fp32 = true
     auto fp_precision_supported = [&](ov::element::Type e) -> bool {
         switch (e) {
-            case ov::element::f16: return device_info.supports_fp16;
-            case ov::element::f32: return true; // assume that all GPUs support f32 data type
-            case ov::element::f64: return device_info.supports_fp64;
-            case ov::element::bf16:
-                return device_info.supports_bf16;
-            default: return false;
+        case ov::element::f16:
+            return device_info.supports_fp16;
+        case ov::element::f32:
+            return true;  // assume that all GPUs support f32 data type
+        case ov::element::f64:
+            return device_info.supports_fp64;
+        case ov::element::bf16:
+            return device_info.supports_bf16;
+        default:
+            return false;
         }
         return false;
     };
@@ -1072,8 +1063,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
-    const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
-                                  check_cm_jit_support(m_context->get_engine(), config);
+    const bool cm_jit_supported =
+        (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) && check_cm_jit_support(m_context->get_engine(), config);
     {
         using namespace ov::pass::low_precision;
         const auto enableQDQStripping = LowPrecision::isFunctionQuantized(func, std::set<levels>{levels::int16});
@@ -1081,9 +1072,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             ov::pass::Manager qdq_stripping_manager("Plugin:GPU:QDQ_Stripping");
             using namespace ov::element;
             const bool need_weights_adjustment = infer_precision == ov::element::f16;
-            qdq_stripping_manager.register_pass<QDQStripping>(TypeVector{i16, u16},
-                                                              std::set<size_t>{levels::int16},
-                                                              need_weights_adjustment);
+            qdq_stripping_manager.register_pass<QDQStripping>(TypeVector{i16, u16}, std::set<size_t>{levels::int16}, need_weights_adjustment);
             qdq_stripping_manager.run_passes(func);
             is_model_quantized = LowPrecision::isFunctionQuantized(func);
         }
@@ -1099,29 +1088,28 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Note: this should be applied before TransposeFusion.
         manager.register_pass<ov::pass::SDPAToVLSDPA>();
         // Disable SDPAToVLSDPA if XMX architectures is unavaiable or IGC incompatible.
-        pass_config->set_callback<ov::pass::SDPAToVLSDPA>(
-                [&](const_node_ptr &) -> bool {
-                    auto& engine = m_context->get_engine();
-                    const auto& info = engine.get_device_info();
-                    if (!info.supports_immad) { // CM optimized for systolic-array architectures
-                        return true;
-                    }
+        pass_config->set_callback<ov::pass::SDPAToVLSDPA>([&](const_node_ptr&) -> bool {
+            auto& engine = m_context->get_engine();
+            const auto& info = engine.get_device_info();
+            if (!info.supports_immad) {  // CM optimized for systolic-array architectures
+                return true;
+            }
 
-                    if (!config.get_use_cm()) {
-                        OPENVINO_WARN("SDPAToVLSDPA optimization is disabled because CM is not enabled. "
-                                    "To enable, set environment variable OV_GPU_USE_CM=ON.");
-                        return true;
-                    }
+            if (!config.get_use_cm()) {
+                OPENVINO_WARN("SDPAToVLSDPA optimization is disabled because CM is not enabled. "
+                              "To enable, set environment variable OV_GPU_USE_CM=ON.");
+                return true;
+            }
 
-                    if (!check_cm_jit_support(engine, config)) {
-                        OPENVINO_WARN("SDPAToVLSDPA optimization for QWenVL model unavailable: IGC version incompatible with CM kernel. "
-                                    "Update IGC and ensure clangFEWrapper for CM is available (check CM_FE_DIR or LD_LIBRARY_PATH on Linux).");
-                        return true;
-                    }
+            if (!check_cm_jit_support(engine, config)) {
+                OPENVINO_WARN("SDPAToVLSDPA optimization for QWenVL model unavailable: IGC version incompatible with CM kernel. "
+                              "Update IGC and ensure clangFEWrapper for CM is available (check CM_FE_DIR or LD_LIBRARY_PATH on Linux).");
+                return true;
+            }
 
-                    // CM vlsdpa kernel only supports f16
-                    return infer_precision != ov::element::f16;
-                });
+            // CM vlsdpa kernel only supports f16
+            return infer_precision != ov::element::f16;
+        });
 
         // Temporary solution, global rt info cleanup is needed
         for (auto& node : func->get_ops()) {
@@ -1160,8 +1148,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
             // The weight types the fused MoE primitive takes
             const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
-            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
-                supported_compressed_weights_types);
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(supported_compressed_weights_types);
 
             // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
             // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.
@@ -1169,10 +1156,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             if (infer_precision == ov::element::f16) {
                 supported_activation_types.insert(supported_activation_types.end(), {ov::element::f32, ov::element::bf16});
             }
-            manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
-                                                                                 supported_activation_types);
-            manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
-                                                                                         supported_compressed_weights_types);
+            manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types, supported_activation_types);
+            manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types, supported_compressed_weights_types);
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
             if (!config.get_moe_disable_fusion()) {
@@ -1204,15 +1189,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::InitNodeInfo>();
         manager.register_pass<EinsumDecomposition>();
 
-        precisions_map fp_convert_precision_map = {
-                {ov::element::f64, ov::element::f32}
-        };
+        precisions_map fp_convert_precision_map = {{ov::element::f64, ov::element::f32}};
 
-        std::vector<ov::element::Type> fp_element_types = {
-                ov::element::f32,
-                ov::element::f16,
-                ov::element::bf16
-        };
+        std::vector<ov::element::Type> fp_element_types = {ov::element::f32, ov::element::f16, ov::element::bf16};
 
         // Add conversion from FP data types to infer precision if it's specified
         if (infer_precision != ov::element::dynamic) {
@@ -1252,17 +1231,15 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         auto sincos_constants = std::make_shared<CollectSinCosConstantsForPrecisionPreservation::ConstantSet>();
         manager.register_pass<CollectSinCosConstantsForPrecisionPreservation>(sincos_constants);
         manager.register_pass<ov::pass::KeepConstantsPrecisionAndAddConverts>();
-        pass_config->set_callback<ov::pass::KeepConstantsPrecisionAndAddConverts>(
-            [sincos_constants](const_node_ptr& node) -> bool {
-                return ov::intel_gpu::skip_constant_precision_preservation(node, *sincos_constants);
-            });
+        pass_config->set_callback<ov::pass::KeepConstantsPrecisionAndAddConverts>([sincos_constants](const_node_ptr& node) -> bool {
+            return ov::intel_gpu::skip_constant_precision_preservation(node, *sincos_constants);
+        });
 
         // Disable subtract folding only for the dGPUs to meet the requirements of oneDNN:
         // it expects to have the same data type for weights and zero points (apply it only for u8 data type, since other compression
         // types are not supported by oneDNN)
         manager.register_pass<ov::pass::KeepConstPrecision>(supported_woq_types, !device_info.supports_immad);
-        pass_config->set_callback<ov::pass::MarkDequantization,
-                ov::pass::KeepConstPrecision>([&](const std::shared_ptr<const ov::Node> node) {
+        pass_config->set_callback<ov::pass::MarkDequantization, ov::pass::KeepConstPrecision>([&](const std::shared_ptr<const ov::Node> node) {
             return !is_decompression_multiply(node, device_info.supports_immad);
         });
 
@@ -1291,8 +1268,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
         manager.register_pass<ov::intel_gpu::FoldRMSTransposes>();
         manager.register_pass<DisableFP16CompForGemma3RMSPattern>();
-        const bool fp16_activation_scaling_enabled =
-            config.get_activations_scale_factor() > 0.F && infer_precision == ov::element::f16;
+        const bool fp16_activation_scaling_enabled = config.get_activations_scale_factor() > 0.F && infer_precision == ov::element::f16;
         // Gated residuals need FP32 protection only when FP16 activation scaling is enabled.
         if (fp16_activation_scaling_enabled) {
             manager.register_pass<DisableFP16CompForQwenImageGatedResidualPattern>();
@@ -1303,8 +1279,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<DisableFP16CompCumSumSinGen>();
         // HiFiGAN matches a strict suffix of the CumSumSinGen chain — skip
         // when the same Sin was already marked above.
-        pass_config->set_callback<DisableFP16ComSinGenPatternForHiFiGAN>(
-            [](const_node_ptr& node) -> bool { return ov::is_conversion_disabled(node, ov::element::f16); });
+        pass_config->set_callback<DisableFP16ComSinGenPatternForHiFiGAN>([](const_node_ptr& node) -> bool {
+            return ov::is_conversion_disabled(node, ov::element::f16);
+        });
         manager.register_pass<DisableFP16ComSinGenPatternForHiFiGAN>();
         // Fuses L2 norms and keeps the last-axis RMS in FP32 as MarkDivWithEps keeps the decomposed norm, except q/k
         // norms, which run in f16. After FoldRMSTransposes (rebuilds an RMS without the mark) and the Gemma3 marker
@@ -1316,10 +1293,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         const bool store_original_precision_as_rt_attribute = true;
         const auto add_precision_sensitive_convert = true;
 
-        manager.register_pass<ov::pass::KeepDequantizationPrecision>(
-            ov::element::TypeVector{ov::element::i32, ov::element::u32, ov::element::u16}, add_precision_sensitive_convert);
-        // Keep xattention threshold in fp32 to avoid boundary issues caused by fp16 quantization.
-        manager.register_pass<ov::intel_gpu::KeepXAttentionThresholdPrecision>();
+        manager.register_pass<ov::pass::KeepDequantizationPrecision>(ov::element::TypeVector{ov::element::i32, ov::element::u32, ov::element::u16},
+                                                                     add_precision_sensitive_convert);
+        manager.register_pass<ov::intel_gpu::KeepXAttentionThresholdPrecision>(infer_precision == ov::element::bf16);
         // Keep GroupQueryAttention quantized-KV scales fp32 through the ConvertPrecision below
         // (the intact op requires fp32 scales; it is decomposed later in CommonOptimizations).
         manager.register_pass<ov::intel_gpu::KeepGQAKVScalePrecision>();
@@ -1365,30 +1341,29 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         {
             // Disable XAttention if GPU Xe2/Xe3 architectures is unavaiable or IGC incompatiable.
-            auto check_xattn_gpu_compatibility  = [&]() -> bool {
-                        auto& engine = m_context->get_engine();
-                        const auto& info = engine.get_device_info();
-                         if (!info.supports_immad) {  // CM optimized for systolic-array architectures
-                            return false;
-                        }
+            auto check_xattn_gpu_compatibility = [&]() -> bool {
+                auto& engine = m_context->get_engine();
+                const auto& info = engine.get_device_info();
+                if (!info.supports_immad) {  // CM optimized for systolic-array architectures
+                    return false;
+                }
 
 #ifdef GPU_DEBUG_CONFIG
-                        if (!config.get_use_cm()) {
-                            OPENVINO_WARN("XAttention optimization is disabled because CM is not enabled. "
-                                        "To enable, set environment variable OV_GPU_USE_CM=ON.");
-                            return false;
-                        }
+                if (!config.get_use_cm()) {
+                    OPENVINO_WARN("XAttention optimization is disabled because CM is not enabled. "
+                                  "To enable, set environment variable OV_GPU_USE_CM=ON.");
+                    return false;
+                }
 #endif
 
-                        if (!check_cm_jit_support(engine, config)) {
-                            OPENVINO_WARN("XAttention optimization unavailable: IGC version incompatible with CM kernel. "
-                                        "Update IGC and ensure clangFEWrapper for CM is available (check CM_FE_DIR or LD_LIBRARY_PATH on Linux).");
-                            return false;
-                        }
+                if (!check_cm_jit_support(engine, config)) {
+                    OPENVINO_WARN("XAttention optimization unavailable: IGC version incompatible with CM kernel. "
+                                  "Update IGC and ensure clangFEWrapper for CM is available (check CM_FE_DIR or LD_LIBRARY_PATH on Linux).");
+                    return false;
+                }
 
-                        return true;
-                    };
-
+                return true;
+            };
 
             // Check if XAttention is enabled by the user via GENAI.
             // This is determined by inspecting the model parameters for XAttention configurations,
@@ -1450,37 +1425,44 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             kv_cache_config.valueCacheQuantBychannel = false;
             kv_cache_config.valueCacheGroupSize = 0;
 
-            manager.register_pass<ov::pass::ConvertPagedAttnInputs>(kv_cache_config,
-                [&infer_precision](const ov::element::Type& precision,
-                const bool bychannel,
-                const size_t group_num,
-                int64_t& head_size,
-                int64_t& block_size) {
+            manager.register_pass<ov::pass::ConvertPagedAttnInputs>(
+                kv_cache_config,
+                [&func](const ov::element::Type& precision, const bool bychannel, const size_t group_num, int64_t& head_size, int64_t& block_size) {
                     OPENVINO_ASSERT(precision != ov::element::dynamic, "[GPU] kv_cache precision should be specified.");
+                    const bool int8_cache = precision == ov::element::i8 || precision == ov::element::u8;
+                    const bool int4_cache = precision == ov::element::i4 || precision == ov::element::u4;
+                    if (!int8_cache && !int4_cache) {
+                        return;
+                    }
+                    // The scale/zp type follows the K input type of PagedAttention, which may differ from the inference precision.
+                    ov::element::Type key_type = ov::element::dynamic;
+                    for (const auto& op : func->get_ops()) {
+                        if (ov::is_type<ov::op::PagedAttentionExtension>(op)) {
+                            key_type = op->get_input_element_type(1);
+                            break;
+                        }
+                    }
+                    OPENVINO_ASSERT(key_type.is_static(), "[GPU] Compressed PagedAttention requires a static K element type.");
+                    const auto scale_zp_size = static_cast<int64_t>(key_type.size()) * 2;
                     if (bychannel) {
                         // TODO: need to handle group size != block size case
-                        if (precision == ov::element::i8 || precision == ov::element::u8) {
+                        if (int8_cache) {
                             constexpr int64_t kv_sub_block_size = 16;
                             OPENVINO_ASSERT(block_size % kv_sub_block_size == 0,
                                             "[GPU] Invalid key cache block size for BY_CHANNEL quantization: ",
                                             block_size);
-                            block_size += (block_size / kv_sub_block_size) * infer_precision.size() * 2;
-                        } else if (precision == ov::element::i4 || precision == ov::element::u4) {
-                            // INT4 BY_CHANNEL: a channel's 16 u4 tokens take 8 bytes, plus its scale/zp (4 bytes in f16):
-                            // the page is [16 tokens][head_size / 2] bytes, then the per-channel pairs (paged_attention.hpp)
-                            block_size = block_size / 2 + infer_precision.size() * 2;
+                            block_size += (block_size / kv_sub_block_size) * scale_zp_size;
+                        } else {
+                            // INT4 packs two tokens per byte before the per-channel scale/zp pairs.
+                            block_size = block_size / 2 + scale_zp_size;
                         }
+                    } else if (int8_cache) {
+                        head_size += scale_zp_size * group_num;
                     } else {
-                        if (precision == ov::element::i8 || precision == ov::element::u8) {
-                            head_size += infer_precision.size() * 2 * group_num;
-                        } else if (precision == ov::element::i4 || precision == ov::element::u4) {
-                            head_size = align_to(head_size / 2, 16);
-                            // INT4 per-token quantization: always need scale + zp per token row
-                            head_size += infer_precision.size() * 2;  // fp16 scale + fp16 zp = 4 bytes
-                        }
+                        head_size = align_to(head_size / 2, 16) + scale_zp_size;
                     }
                 },
-                [&] (ov::element::Type& precision) {
+                [&](ov::element::Type& precision) {
                     // Use u8/i8 for cache even if the inference precision is i4/u4,
                     // to avoid issue that u4-type cache is called by ov::RemoteTensor in genai.
                     if (precision == ov::element::i4 || precision == ov::element::u4) {
@@ -1504,7 +1486,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // The PagedQSAIndexer caches of the same layers, in pages of the same size.
         manager.register_pass<ov::intel_gpu::ConvertPagedQSAIndexerInputs>(cldnn::paged_attention::block_size);
 
-        pass_config->set_callback<ov::pass::ScaledDotProductAttentionDecomposition>([&](const std::shared_ptr<const ov::Node> node){
+        pass_config->set_callback<ov::pass::ScaledDotProductAttentionDecomposition>([&](const std::shared_ptr<const ov::Node> node) {
             // Never decompose if mlir-path is enabled
             if (config.get_enable_mlir()) {
                 return true;
@@ -1561,9 +1543,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             const auto max_size = m_context->get_engine().get_max_memory_size();
             if (device_info.supports_immad && !is_fused_sdpa_ocl_3d_faster(device_info, config.get_enable_sdpa_micro(), sdpa) &&
                 should_decompose_sdpa_for_memory_size(max_size, sdpa)) {
-                GPU_DEBUG_TRACE << " Expect sdpa_usage with systolic-arry architectures. mem size is decomposable. Q*K size : query " << query_ps
-                                << " key " << key_ps << " dt " << sdpa->get_element_type().size() << std::endl;
-                 return false;
+                GPU_DEBUG_TRACE << " Expect sdpa_usage with systolic-arry architectures. mem size is decomposable. Q*K size : query " << query_ps << " key "
+                                << key_ps << " dt " << sdpa->get_element_type().size() << std::endl;
+                return false;
             }
 
             const auto head_size = static_cast<uint64_t>(query_ps[query_ps.size() - 1].get_length());
@@ -1579,7 +1561,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             //   This limitations is recommended to prevent performance drop in models with small head size, such as SD,
             //   until the SDPA operation is optimized for these cases
             bool valid_head_size = (head_size >= 64 && head_size <= std::min(device_info.max_work_group_size, static_cast<uint64_t>(512)));
-            if (!valid_head_size || head_size % 2 != 0) { // head_size should be an even number (until the SDPA opt kernel is fixed for odd head size)
+            if (!valid_head_size || head_size % 2 != 0) {  // head_size should be an even number (until the SDPA opt kernel is fixed for odd head size)
                 return false;
             }
 
@@ -1618,44 +1600,43 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
 
         // Disable Bidirectional LSTM decomposition if node is supported by XeTLA
-        pass_config->set_callback<ov::pass::BidirectionalLSTMSequenceDecomposition>(
-                [&](const_node_ptr &node) -> bool {
-                    const auto &lstm_seq = ov::as_type_ptr<const ov::op::v5::LSTMSequence>(node);
+        pass_config->set_callback<ov::pass::BidirectionalLSTMSequenceDecomposition>([&](const_node_ptr& node) -> bool {
+            const auto& lstm_seq = ov::as_type_ptr<const ov::op::v5::LSTMSequence>(node);
 
-                    auto &engine = m_context->get_engine();
-                    if (!cldnn::check_cm_jit_support(engine, config) || engine.get_device_info().arch != cldnn::gpu_arch::xe2 || !config.get_use_cm()) {
-                        return false;
-                    }
+            auto& engine = m_context->get_engine();
+            if (!cldnn::check_cm_jit_support(engine, config) || engine.get_device_info().arch != cldnn::gpu_arch::xe2 || !config.get_use_cm()) {
+                return false;
+            }
 
-                    // Only a finite positive clip requires decomposition; invalid values are ignored as no-clip.
-                    if (ov::op::util::classify_rnn_clip(lstm_seq->get_clip()) == ov::op::util::RNNClipMode::CLAMP) {
-                        return false;
-                    }
+            // Only a finite positive clip requires decomposition; invalid values are ignored as no-clip.
+            if (ov::op::util::classify_rnn_clip(lstm_seq->get_clip()) == ov::op::util::RNNClipMode::CLAMP) {
+                return false;
+            }
 
-                    const auto &activations = lstm_seq->get_activations();
-                    if (activations.size() != 3 || activations[0] != "sigmoid" || activations[1] != "tanh" || activations[2] != "tanh") {
-                        return false;
-                    }
+            const auto& activations = lstm_seq->get_activations();
+            if (activations.size() != 3 || activations[0] != "sigmoid" || activations[1] != "tanh" || activations[2] != "tanh") {
+                return false;
+            }
 
-                    if (lstm_seq->get_output_element_type(0) != ov::element::f16) {
-                        return false;
-                    }
+            if (lstm_seq->get_output_element_type(0) != ov::element::f16) {
+                return false;
+            }
 
-                    if (lstm_seq->is_dynamic()) {
-                        return false;
-                    }
-                    const auto &input = lstm_seq->get_input_shape(0);
-                    const auto &output = lstm_seq->get_output_shape(0);
-                    if (input.size() != 3 || output.size() != 4) {
-                        return false;
-                    }
-                    auto batch_size = input[0];
-                    auto input_size = input[2];
-                    auto num_dir = output[1];
-                    auto hidden_size = output[3];
+            if (lstm_seq->is_dynamic()) {
+                return false;
+            }
+            const auto& input = lstm_seq->get_input_shape(0);
+            const auto& output = lstm_seq->get_output_shape(0);
+            if (input.size() != 3 || output.size() != 4) {
+                return false;
+            }
+            auto batch_size = input[0];
+            auto input_size = input[2];
+            auto num_dir = output[1];
+            auto hidden_size = output[3];
 
-                    return hidden_size == 128 && batch_size == 1 && num_dir == 2 && (input_size == 64 || input_size == 256);
-                });
+            return hidden_size == 128 && batch_size == 1 && num_dir == 2 && (input_size == 64 || input_size == 256);
+        });
 
         manager.register_pass<ConvertShapeOf1To3>();
         manager.register_pass<ov::pass::ConvertNMS1ToNMS9>();
@@ -1704,12 +1685,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                    node->input_value(0).get_partial_shape().size() == node->get_output_partial_shape(0).size();
         });
 
-        pass_config->set_callback<ov::pass::ConvertBatchToSpace,
-                                  ov::pass::ConvertSpaceToBatch>(
-                [](const_node_ptr &node) -> bool {
-                    const auto& rank = node->input(0).get_partial_shape().rank().get_length();
-                    return rank <= 5;
-                });
+        pass_config->set_callback<ov::pass::ConvertBatchToSpace, ov::pass::ConvertSpaceToBatch>([](const_node_ptr& node) -> bool {
+            const auto& rank = node->input(0).get_partial_shape().rank().get_length();
+            return rank <= 5;
+        });
 
         // Convert reduce to reshape expected to be optimized out
         manager.register_pass<ov::pass::ConvertReduceToReshape>();
@@ -1722,23 +1701,20 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<ConvertAvgPoolingToReduce>();
             manager.register_pass<DecomposeReduceForFalseKeepDims>();
         } else {
-            pass_config->set_callback<ov::pass::ConvertReduceSumToPooling>(
-            [](const_node_ptr &node) -> bool {
+            pass_config->set_callback<ov::pass::ConvertReduceSumToPooling>([](const_node_ptr& node) -> bool {
                 return disable_reduce_decomposition<ov::op::v1::ReduceSum>(node);
             });
 
-            pass_config->set_callback<ov::pass::ConvertReduceMeanToPooling>(
-            [](const_node_ptr &node) -> bool {
+            pass_config->set_callback<ov::pass::ConvertReduceMeanToPooling>([](const_node_ptr& node) -> bool {
                 return disable_reduce_decomposition<ov::op::v1::ReduceMean>(node);
             });
 
-            pass_config->set_callback<ov::pass::ConvertReduceMaxToPooling>(
-            [](const_node_ptr &node) -> bool {
+            pass_config->set_callback<ov::pass::ConvertReduceMaxToPooling>([](const_node_ptr& node) -> bool {
                 return disable_reduce_decomposition<ov::op::v1::ReduceMax>(node);
             });
         }
 
-        auto isCellPrimitiveSupported = [](const_node_ptr &node) -> bool {
+        auto isCellPrimitiveSupported = [](const_node_ptr& node) -> bool {
             if (ov::as_type_ptr<const ov::op::v0::RNNCell>(node)) {
                 return false;
             }
@@ -1764,7 +1740,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // RNN Sequence is not supported in GPU plugin and is always converted to TensorIterator
         // LSTM Sequence is supported when clipping is not required and activations have default values.
         // GRU Sequence is supported when clipping is not required and activations have default values.
-        auto isSequencePrimitiveSupported = [](const_node_ptr &node) -> bool {
+        auto isSequencePrimitiveSupported = [](const_node_ptr& node) -> bool {
             const auto& data = node->input(0);
             const auto& data_pshape = data.get_partial_shape();
             auto max_seq_len = data_pshape[1];
@@ -1793,80 +1769,73 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             return false;
         };
 
-        pass_config->set_callback<ov::pass::RNNCellDecomposition,
-                                  ov::pass::GRUCellDecomposition,
-                                  ov::pass::LSTMCellDecomposition>(
-            [isCellPrimitiveSupported](const_node_ptr &node) -> bool {
+        pass_config->set_callback<ov::pass::RNNCellDecomposition, ov::pass::GRUCellDecomposition, ov::pass::LSTMCellDecomposition>(
+            [isCellPrimitiveSupported](const_node_ptr& node) -> bool {
                 return isCellPrimitiveSupported(node);
             });
 
-        pass_config->set_callback<ov::pass::LSTMCellFusion>(
-            [isCellPrimitiveSupported](const_node_ptr &node) -> bool {
-                return !isCellPrimitiveSupported(node);
-            });
+        pass_config->set_callback<ov::pass::LSTMCellFusion>([isCellPrimitiveSupported](const_node_ptr& node) -> bool {
+            return !isCellPrimitiveSupported(node);
+        });
         if (unroll_loop) {
             pass_config->set_callback<ov::pass::ConvertRNNSequenceToTensorIterator,
-                    ov::pass::ConvertGRUSequenceToTensorIterator,
-                    ov::pass::ConvertLSTMSequenceToTensorIterator>(
-                    [isSequencePrimitiveSupported](const_node_ptr &node) -> bool {
-                        return isSequencePrimitiveSupported(node);
-                    });
+                                      ov::pass::ConvertGRUSequenceToTensorIterator,
+                                      ov::pass::ConvertLSTMSequenceToTensorIterator>([isSequencePrimitiveSupported](const_node_ptr& node) -> bool {
+                return isSequencePrimitiveSupported(node);
+            });
         }
 
-        pass_config->set_callback<ov::pass::ConvertLoopToLSTMSequence,
-                                  ov::pass::FuseReverseLSTMSequence,
-                                  ov::pass::FuseLSTMSequencesToBidirectionalLSTMSequence>(
-                [isSequencePrimitiveSupported](const_node_ptr &node) -> bool {
+        pass_config
+            ->set_callback<ov::pass::ConvertLoopToLSTMSequence, ov::pass::FuseReverseLSTMSequence, ov::pass::FuseLSTMSequencesToBidirectionalLSTMSequence>(
+                [isSequencePrimitiveSupported](const_node_ptr& node) -> bool {
                     return !isSequencePrimitiveSupported(node);
                 });
 
-        pass_config->set_callback<ov::pass::MVN6Decomposition>(
-            [](const_node_ptr &node) -> bool {
-                const auto mvn = ov::as_type_ptr<const ov::op::v6::MVN>(node);
-                if (mvn != nullptr && node->get_input_size() == 2) {
-                    if (auto* axes_node = ov::as_type<ov::op::v0::Constant>(mvn->get_input_node_ptr(1))) {
-                        auto mvn_axes = axes_node->cast_vector<int64_t>();
-                        auto out_rank = mvn->get_output_partial_shape(0).size();
-                        ov::util::try_normalize_axes(mvn_axes, out_rank, *mvn);
+        pass_config->set_callback<ov::pass::MVN6Decomposition>([](const_node_ptr& node) -> bool {
+            const auto mvn = ov::as_type_ptr<const ov::op::v6::MVN>(node);
+            if (mvn != nullptr && node->get_input_size() == 2) {
+                if (auto* axes_node = ov::as_type<ov::op::v0::Constant>(mvn->get_input_node_ptr(1))) {
+                    auto mvn_axes = axes_node->cast_vector<int64_t>();
+                    auto out_rank = mvn->get_output_partial_shape(0).size();
+                    ov::util::try_normalize_axes(mvn_axes, out_rank, *mvn);
 
-                        std::sort(mvn_axes.begin(), mvn_axes.end());
+                    std::sort(mvn_axes.begin(), mvn_axes.end());
 
-                        // Supported cases:
-                        // 2 <= out_rank <= 5
-                        // axes set: [out_rank - 1, out_rank - 2, ... r] where r > 1
-                        // basically impl supports cases when tensor can be reshaped to [d1, d2]
-                        // so that d2 is set of dimensions for normalization
+                    // Supported cases:
+                    // 2 <= out_rank <= 5
+                    // axes set: [out_rank - 1, out_rank - 2, ... r] where r > 1
+                    // basically impl supports cases when tensor can be reshaped to [d1, d2]
+                    // so that d2 is set of dimensions for normalization
 
-                        // Skip unsupported ranks
-                        if (out_rank == 1 || out_rank > 5) {
+                    // Skip unsupported ranks
+                    if (out_rank == 1 || out_rank > 5) {
+                        return false;
+                    }
+
+                    // check axes set
+                    for (size_t i = 0; i < mvn_axes.size(); i++) {
+                        auto axis = mvn_axes[mvn_axes.size() - i - 1];
+                        if (axis != static_cast<int64_t>(out_rank - i - 1) || axis == 0) {
                             return false;
                         }
-
-                        // check axes set
-                        for (size_t i = 0; i < mvn_axes.size(); i++) {
-                            auto axis = mvn_axes[mvn_axes.size() - i - 1];
-                            if (axis != static_cast<int64_t>(out_rank - i - 1) || axis == 0) {
-                                  return false;
-                            }
-                        }
-                        return true;
                     }
+                    return true;
                 }
-                return false;
-            });
+            }
+            return false;
+        });
 
         // ReduceSum would causes fp16 out of range.
         // To avoid the out of range, use fp32 nodes for NormalizeL2Decomposition.
         bool use_fp32_internal_nodes = (infer_precision == ov::element::f16);
         manager.register_pass<ov::intel_gpu::NormalizeL2Decomposition>(use_fp32_internal_nodes);
-        pass_config->set_callback<ov::intel_gpu::NormalizeL2Decomposition>(
-            [](const_node_ptr &node) -> bool {
+        pass_config->set_callback<ov::intel_gpu::NormalizeL2Decomposition>([](const_node_ptr& node) -> bool {
             // Condition to filter out axes such as [0, 1, 2] which is not supported currently.
             const auto norm = ov::as_type_ptr<const ov::op::v0::NormalizeL2>(node);
             const auto inputRank = norm->get_input_partial_shape(0).size();
             auto axesNode = ov::as_type_ptr<const ov::op::v0::Constant>(norm->get_input_node_shared_ptr(1));
             const auto axes = axesNode->cast_vector<size_t>();
-            const auto isSupportedAxes = [](const std::vector<size_t> &axes, const size_t inputRank) {
+            const auto isSupportedAxes = [](const std::vector<size_t>& axes, const size_t inputRank) {
                 if (axes.size() == 1 && axes[0] == 1) {
                     return true;
                 }
@@ -1884,18 +1853,15 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             };
 
             return isSupportedAxes(axes, inputRank) || ov::shape_size(axesNode->get_shape()) == 0;
-            });
+        });
 
         pass_config->enable<ov::pass::SoftmaxDecomposition>();
-        pass_config->set_callback<ov::pass::SoftmaxDecomposition>(
-            [&](const_node_ptr &node) -> bool {
-                OPENVINO_ASSERT(node->input_value(0).get_partial_shape().rank().is_static(),
-                    node->get_friendly_name() + " has dynamic rank!");
-                return node->input_value(0).get_partial_shape().rank().get_length() <= 5;
-            });
+        pass_config->set_callback<ov::pass::SoftmaxDecomposition>([&](const_node_ptr& node) -> bool {
+            OPENVINO_ASSERT(node->input_value(0).get_partial_shape().rank().is_static(), node->get_friendly_name() + " has dynamic rank!");
+            return node->input_value(0).get_partial_shape().rank().get_length() <= 5;
+        });
 
-        pass_config->set_callback<ov::pass::ConvertNMS9ToNMSIEInternal>(
-            [&](const_node_ptr &node) -> bool {
+        pass_config->set_callback<ov::pass::ConvertNMS9ToNMSIEInternal>([&](const_node_ptr& node) -> bool {
             // Convert to NMSIEInternal when input shape is static
             // Otherwise keep NMS op
             return node->get_input_partial_shape(0).is_dynamic();
@@ -1925,20 +1891,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         pass_config->enable<ov::pass::ConvertInterpolate1ToInterpolate4>();
 
         if (enableInt8) {
-            pass_config->set_callback<ov::pass::ConvertQuantizeDequantize>([&](const_node_ptr &node) -> bool {
+            pass_config->set_callback<ov::pass::ConvertQuantizeDequantize>([&](const_node_ptr& node) -> bool {
                 return ov::pass::low_precision::NetworkHelper::areQuantizeAndDequantizeSupportedForMultiply(node, defaultPrecisions);
             });
         }
 
         manager.register_pass<ov::pass::LoraSubgraphFusion>();
-        pass_config->set_callback<ov::pass::LoraSubgraphFusion>(
-            [&](const_node_ptr& add) -> bool {
-                auto first_dep = add->get_input_node_shared_ptr(0);
-                auto second_dep = add->get_input_node_shared_ptr(1);
-                return !config.get_enable_lora_operation() ||
-                       device_info.supports_immad ||
-                       ov::is_type<ov::op::v1::Convolution>(first_dep) ||
-                       ov::is_type<ov::op::v1::Convolution>(second_dep);
+        pass_config->set_callback<ov::pass::LoraSubgraphFusion>([&](const_node_ptr& add) -> bool {
+            auto first_dep = add->get_input_node_shared_ptr(0);
+            auto second_dep = add->get_input_node_shared_ptr(1);
+            return !config.get_enable_lora_operation() || device_info.supports_immad || ov::is_type<ov::op::v1::Convolution>(first_dep) ||
+                   ov::is_type<ov::op::v1::Convolution>(second_dep);
         });
 
         if (enableInt8 && infer_precision == ov::element::f16) {
@@ -1961,15 +1924,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         manager.register_pass<ov::pass::UnrollTensorIterator>();
         auto pass_config = manager.get_pass_config();
-        pass_config->set_callback<ov::pass::UnrollTensorIterator>(
-            [unroll_loop](const std::shared_ptr<const ov::Node> &node) -> bool {
-                auto sub_graph_op = ov::as_type_ptr<const ov::op::util::SubGraphOp>(node);
-                int64_t num_iter = sub_graph_op->get_num_iterations();
-                if (!unroll_loop) {
-                    return num_iter != 1;
-                }
-                return num_iter >= 16;
-            });
+        pass_config->set_callback<ov::pass::UnrollTensorIterator>([unroll_loop](const std::shared_ptr<const ov::Node>& node) -> bool {
+            auto sub_graph_op = ov::as_type_ptr<const ov::op::util::SubGraphOp>(node);
+            int64_t num_iter = sub_graph_op->get_num_iterations();
+            if (!unroll_loop) {
+                return num_iter != 1;
+            }
+            return num_iter >= 16;
+        });
 
         manager.run_passes(func);
     }
@@ -1997,8 +1959,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         ov::intel_gpu::mlir::transformMLIR(func, config, device_info.device_id);
 #else
         OPENVINO_THROW("[GPU] Property 'GPU_ENABLE_MLIR' (or OV_GPU_ENABLE_MLIR env var) is enabled, "
-                        "but this binary was built without Graph Compiler support. "
-                        "Rebuild OpenVINO with -DENABLE_MLIR_FOR_GPU=ON to enable MLIR execution.");
+                       "but this binary was built without Graph Compiler support. "
+                       "Rebuild OpenVINO with -DENABLE_MLIR_FOR_GPU=ON to enable MLIR execution.");
 #endif  // OV_GPU_MLIR_BACKEND_LINKED
     }
 
@@ -2034,10 +1996,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
         }
         const bool int2_merge_mlp = ternocl_int2 && has_u2_weights && !disable_fc_swiglu_fusion;
-        bool fuse_mlp_swiglu = !config.get_use_onednn() &&
-                               !device_info.supports_immad &&
-                               device_info.execution_units_count >= 128 &&
-                               !disable_fc_swiglu_fusion;
+        bool fuse_mlp_swiglu = !config.get_use_onednn() && !device_info.supports_immad && device_info.execution_units_count >= 128 && !disable_fc_swiglu_fusion;
         // Not bound by the 128-EU floor: on the 64-EU integrated Xe2 the merged int2 projection is still faster.
         fuse_mlp_swiglu |= int2_merge_mlp;
         if (!disable_horizontal_fc_fusion) {
@@ -2131,7 +2090,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         manager.register_pass<ov::intel_gpu::FuseAvgDown>();
 
-        manager.register_pass<ov::pass::TransposeToReshape>(); // Should be after all transformations that can produce transposes
+        manager.register_pass<ov::pass::TransposeToReshape>();  // Should be after all transformations that can produce transposes
 
         manager.register_pass<ov::intel_gpu::OptimizeSubsequentReshapes>();
 
@@ -2150,12 +2109,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             const bool use_gs128_for_int8_per_token = m_context->get_engine().get_device_info().arch >= cldnn::gpu_arch::xe2;
 
             // Read outside the lambda: config is a member, and capturing this is unused in release builds
-            [[maybe_unused]] const int64_t dyn_quan_bisect = GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_bisect(), 0);    // 0 will be ignored from GPU_DEBUG_IF
-            [[maybe_unused]] const int64_t dyn_quan_single = GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_single(), 0);    // 0 will be ignored from GPU_DEBUG_IF
+            [[maybe_unused]] const int64_t dyn_quan_bisect =
+                GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_bisect(), 0);  // 0 will be ignored from GPU_DEBUG_IF
+            [[maybe_unused]] const int64_t dyn_quan_single =
+                GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_single(), 0);  // 0 will be ignored from GPU_DEBUG_IF
 
             pass_config->set_callback<ov::intel_gpu::DynamicQuantizeFullyConnected>([=](const_node_ptr& root) -> bool {
-                GPU_DEBUG_IF(dyn_quan_bisect != std::numeric_limits<int64_t>::max() ||
-                                dyn_quan_single >= 0) {
+                GPU_DEBUG_IF(dyn_quan_bisect != std::numeric_limits<int64_t>::max() || dyn_quan_single >= 0) {
                     static int64_t fc_count = 0;
 
                     if (++fc_count > dyn_quan_bisect) {
@@ -2170,7 +2130,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                     }
                 }
 
-                for (size_t i = 0 ; i < root->get_input_node_shared_ptr(0)->get_output_size(); ++i) {
+                for (size_t i = 0; i < root->get_input_node_shared_ptr(0)->get_output_size(); ++i) {
                     if (root->get_input_node_shared_ptr(0)->get_output_element_type(i) == ov::element::Type_t::f32) {
                         GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name() << " turned off: f32 input is not supported" << std::endl;
                         return true;
@@ -2184,7 +2144,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
                 uint64_t adj_group_size = dynamic_quantization_group_size;
                 const bool is_wei_i8u8 = cldnn::one_of(root->get_input_element_type(1), {ov::element::i8, ov::element::u8});
-                if (ov::intel_gpu::DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8u8, use_gs128_for_int8_per_token, adj_group_size, use_gs128_for_linear_attention)) {
+                if (ov::intel_gpu::DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8u8,
+                                                                                 use_gs128_for_int8_per_token,
+                                                                                 adj_group_size,
+                                                                                 use_gs128_for_linear_attention)) {
                     adj_group_size = 128;
                 }
 

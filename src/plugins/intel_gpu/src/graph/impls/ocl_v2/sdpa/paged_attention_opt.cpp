@@ -270,6 +270,38 @@ inline bool supports_gqa_multi_tokens_dpas_kernel(const kernel_impl_params& para
     return slm_size <= info.max_local_mem_size;
 }
 
+// Local memory of the sdpa_opt.cl multi-token kernel used by pa_sdpa_opt: slm_query plus the slm_qk_buf union, and the
+// per-subgroup softmax arrays. Only f16 computes in half; bf16 and f32 compute in float, which doubles both buffers.
+inline size_t get_pa_sdpa_opt_slm_size(const kernel_impl_params& params) {
+    const auto& info = params.get_device_info();
+    const auto desc = params.typed_desc<paged_attention>();
+    const size_t k_head_size = desc->k_head_size;
+    const size_t v_head_size = desc->v_head_size;
+    const size_t block_size = get_target_seq_len_block_size();
+    const size_t sg_scale_factor = get_sg_number_scale_factor(info, v_head_size, SDPAStage::MULTI_TOKENS);
+    const size_t partition_size = get_seq_len_partition_size(info, v_head_size, SDPAStage::MULTI_TOKENS);
+    const size_t subgroups_per_wg = partition_size / subgroup_size;
+    const auto compute_size = [](data_types dt) {
+        return dt == data_types::f16 ? sizeof(uint16_t) : sizeof(float);
+    };
+    const size_t query_compute_size = compute_size(params.get_input_layout(PagedAttentionInputIdx::QUERY).data_type);
+    const size_t output_compute_size = compute_size(params.get_output_layout(0).data_type);
+
+    const size_t slm_query = k_head_size * block_size * query_compute_size;
+    const size_t slm_qk = std::max(block_size * partition_size * output_compute_size, block_size * (sg_scale_factor - 1) * v_head_size * sizeof(float));
+    const size_t slm_softmax = (2 * subgroups_per_wg + 5) * block_size * sizeof(float) + subgroups_per_wg * sizeof(int);
+    return slm_query + slm_qk + slm_softmax;
+}
+
+inline bool use_compact_pa_sdpa_opt(const kernel_impl_params& params) {
+    return params.get_input_layout(PagedAttentionInputIdx::QUERY).data_type == data_types::bf16 &&
+           get_pa_sdpa_opt_slm_size(params) > params.get_device_info().max_local_mem_size;
+}
+
+inline size_t get_pa_prefill_sg_scale_factor(const kernel_impl_params& params, size_t v_head_size) {
+    return use_compact_pa_sdpa_opt(params) ? 1 : get_sg_number_scale_factor(params.get_device_info(), v_head_size, SDPAStage::MULTI_TOKENS);
+}
+
 // The small GQA MIXED step where sdpa_ocl serves MIXED on the token-major K page (Xe2+ XMX), so that three kernels can take
 // it: the GQA fallback (paged_attention_opt.cl), pa_small_q_opt.cl and sdpa_ocl (NONE here), each in its own region:
 //   - the fallback reads the KV once per new token and spreads the work over tokens x heads x 256-key partitions: while
@@ -477,7 +509,7 @@ int64_t get_aligned_seq_len(const kernel_impl_params& impl_param, const PagedAtt
 size_t get_partitioning_size(const kernel_impl_params& params, size_t head_size, PagedAttentionStage stage) {
     size_t partition_size = 0;
     if (stage == PagedAttentionStage::PREFILL) {
-        partition_size = head_size * get_sg_number_scale_factor(params.get_device_info(), head_size, SDPAStage::MULTI_TOKENS);
+        partition_size = head_size * get_pa_prefill_sg_scale_factor(params, head_size);
     } else {
         partition_size = seq_len_partition_size;
     }
@@ -619,6 +651,7 @@ public:
         if (desc->has_sink_input) {
             const auto& sink_layout = params.input_layouts[PagedAttentionInputIdx::SINKS];
             jit.make("SINK_DATA_T", to_ocl_type(sink_layout.data_type));
+            jit.make("SINK_IS_BF16", sink_layout.data_type == ov::element::bf16 ? 1 : 0);
             jit.make("HAS_SINK_INPUT", 1);
         }
         if (desc->has_scores_output()) {
@@ -1225,6 +1258,7 @@ protected:
         jit.make("KEY_CACHE_QUANT_MODE", key_cache_quant_mode);
 
         jit.add(make_type_jit_constants("ACCUMULATOR", softmax_accumulator_type));
+        jit.add(make_type_jit_constants("UNCOMPRESSED", params.get_input_layout(PagedAttentionInputIdx::KEY).data_type));
         return jit;
     }
 
@@ -1641,6 +1675,15 @@ public:
         // jit.make("TARGET_SEQ_LEN", target_seq_len);
         jit.make("IS_KV_COMPRESSED", 0);
 
+        if (use_compact_pa_sdpa_opt(params)) {
+            // Fit large BF16 heads in SLM without reducing the precision of the QK computation.
+            jit.make("PA_COMPACT_QUERY_SLM", 1);
+            jit.remove("SG_SCALE_FACTOR");
+            jit.make("SG_SCALE_FACTOR", 1);
+            jit.remove("SEQ_LEN_PARTITION_SIZE");
+            jit.make("SEQ_LEN_PARTITION_SIZE", align_to(get_partitioning_size(params, desc->v_head_size, PagedAttentionStage::PREFILL), subgroup_size));
+        }
+
         if (desc->has_token_type_ids) {
             jit.make("HAS_TOKEN_TYPE_IDS", 1);
         }
@@ -1648,6 +1691,7 @@ public:
         if (desc->has_sink_input) {
             const auto& sink_layout = params.input_layouts[PagedAttentionInputIdx::SINKS];
             jit.make("SINK_DATA_T", to_ocl_type(sink_layout.data_type));
+            jit.make("SINK_IS_BF16", sink_layout.data_type == ov::element::bf16 ? 1 : 0);
             jit.make("HAS_SINK_INPUT", 1);
         }
 
@@ -1663,7 +1707,7 @@ public:
             const size_t heads_num = desc->heads_num;
             const size_t head_size = desc->v_head_size;
 
-            const size_t sg_num_scale = get_sg_number_scale_factor(params.get_device_info(), head_size, SDPAStage::MULTI_TOKENS);
+            const size_t sg_num_scale = get_pa_prefill_sg_scale_factor(params, head_size);
 
             wgs.global = {heads_num, ceil_div(rtp->paged_attention_aligned_seq_len, get_target_seq_len_block_size()), head_size * sg_num_scale};
             wgs.local = {1, 1, head_size * sg_num_scale};
@@ -1703,7 +1747,7 @@ public:
     Stage::Ptr pa_sdpa_ocl_decode = make_stage<SDPAOclDecodeGenerator>();
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     // The DPAS PREFILL/MIXED kernel (sdpa_ocl). Its stages exist in every impl, because a loaded or cloned impl is
-    // default-constructed and only gets _order (indices into _stages) back; the params ctor adds the pair
+    // default-constructed and only gets _order (indices into _stages) back; the params ctor adds compatible stages
     // (choose_sdpa_ocl) and everything after that reads has_stage() (sdpa_ocl_staged), never the environment.
     // Indices 13/14.
     Stage::Ptr pa_sdpa_ocl = make_stage<SDPAOclGenerator>(true);
@@ -1720,7 +1764,15 @@ public:
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         if (choose_sdpa_ocl(params)) {
             add_stage(pa_sdpa_ocl, params);
-            add_stage(pa_sdpa_ocl_mixed, params);
+            // MIXED cache loads, dequantization, and scale folding into S*V operands assume half.
+            const bool f16_query = params.get_input_layout(PagedAttentionInputIdx::QUERY).data_type == data_types::f16;
+            const auto compatible_cache_type = [&params](size_t input_idx) {
+                const auto type = params.get_input_layout(input_idx).data_type;
+                return type == data_types::f16 || data_type_traits::is_i8_u8(type) || data_type_traits::is_i4_u4(type);
+            };
+            if (f16_query && compatible_cache_type(PagedAttentionInputIdx::KEY_CACHE) && compatible_cache_type(PagedAttentionInputIdx::VALUE_CACHE)) {
+                add_stage(pa_sdpa_ocl_mixed, params);
+            }
         }
 #endif
 
@@ -1736,7 +1788,16 @@ public:
         add_stage(pa_single_token, params);
         add_stage(pa_gqa_single_token, params);
         add_stage(pa_single_token_finalization, params);
-        add_stage(pa_sdpa_opt, params);
+        // pa_sdpa_opt is compiled even where sdpa_ocl serves PREFILL. With a float compute type and a large head size
+        // (e.g. bf16 head 512) its local memory exceeds the device limit and the failing build breaks the whole kernel
+        // batch, so leave it out when it would never be dispatched.
+        bool skip_pa_sdpa_opt = false;
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
+        skip_pa_sdpa_opt = sdpa_ocl_staged(PagedAttentionStage::PREFILL) && get_pa_sdpa_opt_slm_size(params) > params.get_device_info().max_local_mem_size;
+#endif
+        if (!skip_pa_sdpa_opt) {
+            add_stage(pa_sdpa_opt, params);
+        }
 
         // supported() must be decidable from the descriptor / config / environment alone, because an
         // added stage gets COMPILED regardless of whether it is ever dispatched.
@@ -1921,7 +1982,7 @@ public:
             rt_params->paged_attention_aligned_seq_len = static_cast<size_t>(get_aligned_seq_len(params, rt_params->stage));
         }
 
-        rt_params->sdpa_opt_seq_len_partition_size = get_seq_len_partition_size(params.get_device_info(), desc->v_head_size, SDPAStage::MULTI_TOKENS);
+        rt_params->sdpa_opt_seq_len_partition_size = align_to(get_partitioning_size(params, desc->v_head_size, PagedAttentionStage::PREFILL), subgroup_size);
 
         if (desc->has_score_aggregation) {
             const auto& input_mem = params.memory_deps;

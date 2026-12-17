@@ -42,7 +42,7 @@ ov::pass::ConvertPagedAttnInputs::KVCacheConfig make_kv_cache_config(const Conve
 }
 
 // A quantized cache is a u8 page [rows, row bytes] of kv_page_layout; an f16 cache keeps [page_size, head_size].
-void update_shape(const ov::element::Type precision, const bool by_channel, const size_t /*group_num*/, int64_t& head_size, int64_t& block_size) {
+void update_shape(ov::element::Type precision, ov::element::Type, bool by_channel, size_t, int64_t& head_size, int64_t& block_size) {
     const auto quant = op::paged_cache_quant(precision, by_channel);
     if (!quant.enabled()) {
         return;
