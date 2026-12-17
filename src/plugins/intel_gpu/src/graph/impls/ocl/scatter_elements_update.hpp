@@ -48,14 +48,14 @@ struct ScatterElementsUpdateImplementationManager : public ImplementationManager
             return false;
         }
 
-        // bf16 is supported only as a plain scatter copy: the reduction paths encode values as f16/f32 bit patterns.
+        const auto& in2_layout = node.get_input_layout(2);
         const auto mode = node.as<scatter_elements_update>().get_primitive()->mode;
-        const bool bf16_allowed = mode == ov::op::v12::ScatterElementsUpdate::Reduction::NONE;
+        const bool bf16_reduction = in0_layout.data_type == ov::element::bf16 && in2_layout.data_type == ov::element::bf16;
+        const bool bf16_allowed = mode == ov::op::v12::ScatterElementsUpdate::Reduction::NONE || (bf16_reduction && in1_layout.data_type == ov::element::i32);
         auto is_supported_type = [&](ov::element::Type_t type, const std::vector<ov::element::Type_t>& types) {
             return one_of(type, types) || (bf16_allowed && type == ov::element::bf16);
         };
 
-        const auto& in2_layout = node.get_input_layout(2);
         if (!is_supported_type(in0_layout.data_type, supported_in_types) || !one_of(in1_layout.data_type, supported_in_types) ||
             (in2_layout.data_type == ov::element::bf16 && !bf16_allowed)) {
             return false;

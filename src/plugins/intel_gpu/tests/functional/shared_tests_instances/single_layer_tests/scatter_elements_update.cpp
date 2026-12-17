@@ -108,4 +108,15 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(idxPrecisions[0]),
                        ::testing::Values(ov::test::utils::DEVICE_GPU)),
     ScatterElementsUpdate12LayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_BF16_ScatterEltsUpdate12,
+                         ScatterElementsUpdate12LayerTest,
+                         ::testing::Combine(::testing::Values(ov::test::axisShapeInShape{ov::test::static_shapes_to_test_representation({{2, 8}, {2, 4}}), 1}),
+                                            ::testing::Values(std::vector<int64_t>{-1, 0, -1, 0, 3, 1, 3, 1}),
+                                            ::testing::ValuesIn(reduceModes),
+                                            ::testing::Bool(),
+                                            ::testing::Values(ov::element::bf16),
+                                            ::testing::Values(ov::element::i32),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         ScatterElementsUpdate12LayerTest::getTestCaseName);
 }  // namespace

@@ -120,6 +120,9 @@ Accordingly for 3D tensor case, the update of the element corresponding to the `
 
 * For ``boolean`` type of ``data`` input, *reduction* ``sum``, ``prod`` behaves like logical ``OR``, ``AND`` accordingly, but there is no implementation for ``boolean`` data type and *reduction* ``mean``.
 
+On the Intel GPU plugin, reductions of ``bf16`` data and updates accumulate in ``f32`` before
+converting the result back to ``bf16``. The indices are processed as integers.
+
 **Example**
 
 *Example 1*
