@@ -18,7 +18,6 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
-#include "openvino/op/relu.hpp"
 #include "openvino/op/round.hpp"
 #include "openvino/opsets/opset1.hpp"
 #include "openvino/pass/matcher_pass.hpp"
@@ -33,9 +32,10 @@
  *     Shared implementation for the ARM int8 bias-reorder passes
  *     Each pass (ConvertConvolutionBias, ConvertFullyConnectedBias) is a thin ConvertGemmBias<Block> subclass
  *     They match a GEMM-like op (Convolution / MatMul) followed by
- *         GEMM -> Multiply -> Add(bias) -> FakeQuantize
+ *         GEMM -> Multiply -> Add(bias) -> [Relu] -> FakeQuantize
  *     and rewrite the tail into
- *         GEMM -> Add(Round(bias) -> Convert i32) -> Multiply -> FakeQuantize
+ *         GEMM -> Add(Round(bias) -> Convert i32) -> Multiply -> [Relu] -> FakeQuantize
+ *     Optional activation eligibility is constrained by the pattern block itself.
  */
 
 namespace ov::intel_cpu {
@@ -47,7 +47,6 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
         const auto gemm_out = block->get_anchor("gemm", pattern_map);
         const auto mul_out = block->get_anchor("multiply", pattern_map);
         const auto add_out = block->get_anchor("add", pattern_map);
-        const auto activation_out = block->get_anchor("activation", pattern_map);
         const auto fq_out = block->get_anchor("fake_quantize", pattern_map);
         if (!gemm_out || !mul_out || !add_out || !fq_out) {
             return false;
@@ -58,10 +57,6 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
         auto gemm = gemm_out->get_node_shared_ptr();
         auto add = add_out->get_node_shared_ptr();
         if (!fakeQuantize || !mul || !gemm || !add) {
-            return false;
-        }
-
-        if (activation_out && !ov::is_type<ov::op::v0::Relu>(activation_out->get_node_shared_ptr())) {
             return false;
         }
 

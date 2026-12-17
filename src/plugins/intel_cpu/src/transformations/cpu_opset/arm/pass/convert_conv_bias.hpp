@@ -36,6 +36,10 @@
  *             +------------+-------------+
  *                          |
  *                   +------v-------+
+ *                   | [Relu] (opt) |
+ *                   +------+-------+
+ *                          |
+ *                   +------v-------+
  *                   | FakeQuantize |
  *                   +------+-------+
  *                          |
@@ -74,6 +78,10 @@
  *                   +------+-------+
  *                          |
  *                   +------v-------+
+ *                   | [Relu] (opt) |
+ *                   +------+-------+
+ *                          |
+ *                   +------v-------+
  *                   | FakeQuantize |
  *                   +------+-------+
  *                          |
@@ -88,7 +96,10 @@ namespace ov::intel_cpu {
 class ConvertConvolutionBias : public ConvertGemmBias<ConvMulAddFQBlock> {
 public:
     OPENVINO_MATCHER_PASS_RTTI("ConvertConvolutionBias");
-    ConvertConvolutionBias() : ConvertGemmBias("ConvertConvolutionBias", /* require_fusable_zero_point = */ true) {}
+    ConvertConvolutionBias()
+        : ConvertGemmBias("ConvertConvolutionBias",
+                          /* require_fusable_zero_point = */ true,
+                          MulAddFQOptionalActivation::Relu) {}
 };
 
 }  // namespace ov::intel_cpu

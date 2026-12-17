@@ -1080,7 +1080,7 @@ protected:
     }
 };
 
-TEST_F(ConvAndFQSparseI8mmClampFQ, PreservesFusedClampCropBounds) {
+TEST_F(ConvAndFQSparseI8mmClampFQ, smoke_PreservesFusedClampCropBounds) {
     if (!ov::with_cpu_arm_i8mm()) {
         GTEST_SKIP() << "Arm I8MM is required";
     }

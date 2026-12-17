@@ -19,7 +19,9 @@
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/round.hpp"
+#include "openvino/op/swish.hpp"
 #include "openvino/op/util/attr_types.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
@@ -163,6 +165,54 @@ TEST_F(ConvertConvolutionBiasTest, FqOutputDoesNotMatchActivationPrecision_NotAp
 TEST_F(ConvertConvolutionBiasTest, PdpdAxis1Bias_NotApplied) {
     const auto bias = op::v0::Constant::create(element::f32, {16}, {1.5f});
     model = getModel(element::u8, element::i8, bias, op::AutoBroadcastSpec(op::AutoBroadcastType::PDPD, 1));
+}
+
+std::shared_ptr<op::v0::FakeQuantize> makeTypeRelaxedU8FakeQuantize(const Output<Node>& input) {
+    return std::make_shared<op::TypeRelaxed<op::v0::FakeQuantize>>(
+        element::TypeVector{element::f32, element::f32, element::f32, element::f32, element::f32},
+        element::TypeVector{element::u8},
+        input,
+        op::v0::Constant::create(element::f32, {}, {0.f}),
+        op::v0::Constant::create(element::f32, {}, {255.f}),
+        op::v0::Constant::create(element::f32, {}, {0.f}),
+        op::v0::Constant::create(element::f32, {}, {255.f}),
+        256);
+}
+
+TEST_F(ConvertConvolutionBiasTest, ReluBeforeFq_Applied) {
+    {
+        const auto input = std::make_shared<op::v0::Parameter>(element::u8, Shape{1, 3, 224, 224});
+        const auto conv = makeConvolution(input, element::i8);
+        const auto scaled = applyScale(conv);
+        const auto bias = op::v0::Constant::create(element::f32, channel_bias_shape, {1.5f});
+        const auto add = makeAdd(scaled, bias);
+        const auto relu = std::make_shared<op::v0::Relu>(add);
+        const auto fq = makeTypeRelaxedU8FakeQuantize(relu);
+        model = std::make_shared<Model>(OutputVector{fq}, ParameterVector{input});
+    }
+    {
+        const auto input = std::make_shared<op::v0::Parameter>(element::u8, Shape{1, 3, 224, 224});
+        const auto conv = makeConvolution(input, element::i8);
+        const auto bias = op::v0::Constant::create(element::f32, channel_bias_shape, {3.f});
+        const auto round = std::make_shared<op::v5::Round>(bias, op::v5::Round::RoundMode::HALF_TO_EVEN);
+        const auto convert = std::make_shared<op::v0::Convert>(round, element::i32);
+        const auto scaled = applyScale(makeAdd(conv, convert));
+        mark_as_dequantization_node(scaled);
+        const auto relu = std::make_shared<op::v0::Relu>(scaled);
+        const auto fq = makeTypeRelaxedU8FakeQuantize(relu);
+        model_ref = std::make_shared<Model>(OutputVector{fq}, ParameterVector{input});
+    }
+}
+
+TEST_F(ConvertConvolutionBiasTest, SwishBeforeFq_NotApplied) {
+    const auto input = std::make_shared<op::v0::Parameter>(element::u8, Shape{1, 3, 224, 224});
+    const auto conv = makeConvolution(input, element::i8);
+    const auto scaled = applyScale(conv);
+    const auto bias = op::v0::Constant::create(element::f32, channel_bias_shape, {1.5f});
+    const auto add = makeAdd(scaled, bias);
+    const auto swish = std::make_shared<op::v4::Swish>(add);
+    const auto fq = makeTypeRelaxedU8FakeQuantize(swish);
+    model = std::make_shared<Model>(OutputVector{fq}, ParameterVector{input});
 }
 
 }  // namespace

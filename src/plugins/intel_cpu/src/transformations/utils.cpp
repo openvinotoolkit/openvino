@@ -178,18 +178,23 @@ bool has_arm64_sparse_i8mm_inputs(const std::shared_ptr<const ov::op::v1::Convol
     return true;
 }
 
-// Admits SparseI8mm F32-backed Conv->Add->PRelu chains and temporarily exempts them from match_conv_stride_oc_ic_limit.
-// TODO: Remove the match_conv_stride_oc_ic_limit exemption when match_conv_stride_oc_ic_limit is removed in #40778.
+// Admits SparseI8mm F32-backed Conv->Add->PRelu chains and exempts them from match_conv_stride_oc_ic_limit.
 bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
-    return has_arm64_sparse_i8mm_inputs(conv) &&
-           aarch64::Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(conv->get_input_shape(0),
-                                                                           conv->get_input_shape(1),
-                                                                           conv->get_output_shape(0));
+    if (!has_arm64_sparse_i8mm_inputs(conv) ||
+        !aarch64::Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(conv->get_input_shape(0),
+                                                                         conv->get_input_shape(1),
+                                                                         conv->get_output_shape(0))) {
+        return false;
+    }
+    const auto add = ov::as_type_ptr<const ov::op::v1::Add>(get_consumer(conv->output(0)));
+    if (!add || !is_channel_bias_add(conv, add)) {
+        return false;
+    }
+    const auto prelu = ov::as_type_ptr<const ov::op::v0::PRelu>(get_consumer(add->output(0)));
+    return prelu != nullptr && prelu->get_input_node_ptr(0) == add.get();
 }
 
-// Temporarily exempts SparseI8mm U8-backed 3x3 convolutions with u8 FakeQuantize tails from
-// match_conv_stride_oc_ic_limit.
-// TODO: Remove when match_conv_stride_oc_ic_limit is removed in #40778.
+// Exempts SparseI8mm U8-backed 3x3 convolutions with u8 FakeQuantize tails from match_conv_stride_oc_ic_limit.
 bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
     if (!has_arm64_sparse_i8mm_inputs(conv) ||
         !aarch64::Int8ConvolutionExecutor::supportsSparseI8mmU8Geometry(conv->get_input_shape(0),
@@ -222,7 +227,7 @@ bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convol
 bool match_fq_mul_conv_bias_same_types(const std::shared_ptr<const ov::Node>& node, FQMulAddPattern pattern) {
     return match_gemm_bias_fq_same_types<ov::op::v1::Convolution>(node,
                                                                   pattern,
-                                                                  /* optional_swish_allowed = */ true,
+                                                                  /* optional_activation_allowed = */ true,
                                                                   /* optional_subtract_allowed = */ true);
 }
 
@@ -282,7 +287,7 @@ bool match_acl_int8_matmul_fq_chain(const std::shared_ptr<const ov::Node>& node)
     };
     return match_gemm_bias_fq_same_types<ov::op::v0::MatMul>(node,
                                                              FQMulAddPattern::ConvAddMul,
-                                                             /* optional_swish_allowed = */ false,
+                                                             /* optional_activation_allowed = */ false,
                                                              /* optional_subtract_allowed = */ false,
                                                              type_matches_any({ov::element::i8, ov::element::u8}),
                                                              is_per_tensor_scale);

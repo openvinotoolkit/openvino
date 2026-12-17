@@ -177,10 +177,10 @@ inline size_t packGroup4Branchless(const uint8_t* p0,
                                    uint16_t* __restrict__ dstK) {
     size_t cnt = 0;
     for (size_t k4 = 0; k4 < k4PerTap; k4 += 4) {
-        const uint32x4_t v0 = vld1q_u32(reinterpret_cast<const uint32_t*>(p0 + k4 * 4));
-        const uint32x4_t v1 = vld1q_u32(reinterpret_cast<const uint32_t*>(p1 + k4 * 4));
-        const uint32x4_t v2 = vld1q_u32(reinterpret_cast<const uint32_t*>(p2 + k4 * 4));
-        const uint32x4_t v3 = vld1q_u32(reinterpret_cast<const uint32_t*>(p3 + k4 * 4));
+        const uint32x4_t v0 = vreinterpretq_u32_u8(vld1q_u8(p0 + k4 * 4));
+        const uint32x4_t v1 = vreinterpretq_u32_u8(vld1q_u8(p1 + k4 * 4));
+        const uint32x4_t v2 = vreinterpretq_u32_u8(vld1q_u8(p2 + k4 * 4));
+        const uint32x4_t v3 = vreinterpretq_u32_u8(vld1q_u8(p3 + k4 * 4));
         const uint32x4_t orAll = vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3));
         const uint32x4_t t0 = vtrn1q_u32(v0, v1);
         const uint32x4_t t1 = vtrn2q_u32(v0, v1);
@@ -216,9 +216,8 @@ inline size_t packPixel1Branchless(const uint8_t* p0,
                                    uint32_t* __restrict__ dstA,
                                    uint16_t* __restrict__ dstK) {
     size_t cnt = 0;
-    const auto* p = reinterpret_cast<const uint32_t*>(p0);
     for (size_t k4 = 0; k4 < k4PerTap; k4 += 4) {
-        const uint32x4_t v = vld1q_u32(p + k4);
+        const uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(p0 + k4 * 4));
         const uint32_t x0 = vgetq_lane_u32(v, 0);
         dstA[cnt] = x0;
         dstK[cnt] = static_cast<uint16_t>(k4 + 0);

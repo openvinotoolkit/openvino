@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_output.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -23,16 +25,19 @@
 /*
  * Description:
  *     Shared tail of the ARM int8 requantization pattern blocks ConvMulAddFQBlock and FCMulAddFQBlock.
- *     Both blocks share the identical GEMM -> Multiply -> Add(non-i32 constant bias) -> FakeQuantize
+ *     Both blocks share the identical GEMM -> Multiply -> Add(non-i32 constant bias) -> [Relu|Swish] -> FakeQuantize
  */
 
 namespace ov::intel_cpu {
 
-inline ov::Output<ov::Node> append_mul_add_fq_tail(ov::pass::pattern::op::Block* block,
-                                                   const ov::Output<ov::Node>& gemm,
-                                                   bool require_int_fq_output,
-                                                   const ov::pass::pattern::op::Predicate& bias_predicate,
-                                                   bool optional_activation_allowed = false) {
+enum class MulAddFQOptionalActivation : std::uint8_t { None, Relu, SwishOrRelu };
+
+inline ov::Output<ov::Node> append_mul_add_fq_tail(
+    ov::pass::pattern::op::Block* block,
+    const ov::Output<ov::Node>& gemm,
+    bool require_int_fq_output,
+    const ov::pass::pattern::op::Predicate& bias_predicate,
+    MulAddFQOptionalActivation optional_activation = MulAddFQOptionalActivation::None) {
     using namespace ov::pass::pattern;
 
     auto multiply = wrap_type<ov::op::v1::Multiply>({gemm, any_input()});
@@ -40,7 +45,17 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(ov::pass::pattern::op::Block*
         return !type_matches(ov::element::i32)(output);
     });
     auto add = wrap_type<ov::op::v1::Add>({multiply, bias_const}, bias_predicate);
-    auto fq_parent = optional_activation_allowed ? optional<ov::op::v4::Swish, ov::op::v0::Relu>({add}) : add;
+    ov::Output<ov::Node> fq_parent = add;
+    switch (optional_activation) {
+    case MulAddFQOptionalActivation::None:
+        break;
+    case MulAddFQOptionalActivation::Relu:
+        fq_parent = optional<ov::op::v0::Relu>({add});
+        break;
+    case MulAddFQOptionalActivation::SwishOrRelu:
+        fq_parent = optional<ov::op::v4::Swish, ov::op::v0::Relu>({add});
+        break;
+    }
 
     ov::pass::pattern::op::Predicate predicate = require_int_fq_output
                                                      ? type_matches_any({ov::element::i8, ov::element::u8})
@@ -51,7 +66,7 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(ov::pass::pattern::op::Block*
     block->register_anchor("multiply", multiply);
     block->register_anchor("add", add);
     block->register_anchor("fake_quantize", fake_quantize);
-    if (optional_activation_allowed) {
+    if (optional_activation != MulAddFQOptionalActivation::None) {
         block->register_anchor("activation", fq_parent);
     }
 

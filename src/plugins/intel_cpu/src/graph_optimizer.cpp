@@ -999,11 +999,15 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
         // compare precision of Fakequantize output and real activation output to prevent u8->i8 case
         // current ACL has no low-precision with f32 output (ACLConvolutionExecutor::supports has isQuantizedI8DstF32
         // but no u8 equivalent). Allow up to 4 hops to cover Conv->Add->Multiply->Relu->FakeQuantize.
+        if (conv->getParentEdges().size() == 3 && conv->getOriginalInputPrecisionAtPort(2) != ov::element::i32) {
+            return false;
+        }
         NodePtr current = conv;
         for (int hop = 0; hop < 4; hop++) {
             if (current->getChildEdges().size() != 1) {
                 break;
             }
+            const auto prev = current;
             current = current->getChildEdgeAt(0)->getChild();
             if (current->getType() == Type::FakeQuantize) {
                 if (current->getOriginalOutputPrecisionAtPort(0) != dataParent->getOriginalInputPrecisionAtPort(0)) {
@@ -1013,6 +1017,19 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
                 // ACL int8 destination, so the u8 convolution would not run on ACL and the zero point would be dropped.
                 const auto* fq = dynamic_cast<const FakeQuantize*>(current.get());
                 return fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
+            }
+            if (current->getType() != Type::Eltwise) {
+                return false;
+            }
+            const auto alg = current->getAlgorithm();
+            if (alg == Algorithm::EltwiseAdd && current->getParentEdges().size() == 2) {
+                const size_t biasPort = current->getParentEdgeAt(0)->getParent() == prev ? 1 : 0;
+                if (current->getOriginalInputPrecisionAtPort(biasPort) != ov::element::i32) {
+                    return false;
+                }
+            } else if (alg != Algorithm::EltwiseMultiply &&
+                       (alg == Algorithm::EltwiseSwish || !DnnlExtensionUtils::isUnarySupportedAsPostOp(alg))) {
+                return false;
             }
         }
         return false;
