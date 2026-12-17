@@ -302,7 +302,7 @@ TEST_F(StackedWeightedSumToMatMulTest, TwoStacks) {
 // Sums with and without keep_dims share one MatMul; a keep_dims sum keeps the leading 1
 TEST_F(StackedWeightedSumToMatMulTest, KeepDims) {
     {
-        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 2, 3});
+        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, -1, 3});
         auto sum0 =
             make_reduce_sum(std::make_shared<op::v1::Multiply>(stack, make_part_weights(element::f32, 3, {1.f, 2.f})));
         auto sum1 =
@@ -312,20 +312,42 @@ TEST_F(StackedWeightedSumToMatMulTest, KeepDims) {
         model = std::make_shared<Model>(OutputVector{sum0, sum1}, ParameterVector{stack});
     }
     {
-        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 2, 3});
+        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, -1, 3});
         auto flat =
             std::make_shared<op::v1::Reshape>(stack, op::v0::Constant::create(element::i64, {2}, {2, -1}), false);
         auto w = op::v0::Constant::create(element::f32, {2, 2}, {3.f, 4.f, 1.f, 2.f});
         auto split = std::make_shared<op::v1::Split>(std::make_shared<op::v0::MatMul>(w, flat),
                                                      op::v0::Constant::create(element::i64, {}, {0}),
                                                      2);
-        auto sum1 = std::make_shared<op::v1::Reshape>(split->output(0),
-                                                      op::v0::Constant::create(element::i64, {3}, {1, 2, 3}),
-                                                      false);
-        auto sum0 = std::make_shared<op::v1::Reshape>(split->output(1),
-                                                      op::v0::Constant::create(element::i64, {2}, {2, 3}),
-                                                      false);
+        auto part_shape = std::make_shared<op::v8::Slice>(
+            std::make_shared<op::v3::ShapeOf>(stack, element::i64),
+            op::v0::Constant::create(element::i64, {1}, {1}),
+            op::v0::Constant::create(element::i64, {1}, {std::numeric_limits<int64_t>::max()}),
+            op::v0::Constant::create(element::i64, {1}, {1}),
+            op::v0::Constant::create(element::i64, {1}, {0}));
+        auto keep_dims_shape =
+            std::make_shared<op::v0::Concat>(OutputVector{op::v0::Constant::create(element::i64, {1}, {1}), part_shape},
+                                             0);
+        auto sum1 = std::make_shared<op::v1::Reshape>(split->output(0), keep_dims_shape, false);
+        auto sum0 = std::make_shared<op::v1::Reshape>(split->output(1), part_shape, false);
         model_ref = std::make_shared<Model>(OutputVector{sum0, sum1}, ParameterVector{stack});
+    }
+}
+
+// A sum of one stack is itself the stack of another sum: rewriting in reverse order rewires the second MatMul to the
+// first MatMul's output instead of keeping the old ReduceSum live
+TEST_F(StackedWeightedSumToMatMulTest, ChainedSums) {
+    {
+        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 3, -1});
+        auto sum1 = make_weighted_sum(stack, make_part_weights(element::f32, 3, {1.f, 2.f}));
+        auto sum2 = make_weighted_sum(sum1, make_part_weights(element::f32, 2, {3.f, 4.f, 5.f}));
+        model = std::make_shared<Model>(OutputVector{sum2}, ParameterVector{stack});
+    }
+    {
+        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 3, -1});
+        auto sums1 = make_matmul_sums(stack, {{1.f, 2.f}});
+        auto sums2 = make_matmul_sums(sums1[0], {{3.f, 4.f, 5.f}});
+        model_ref = std::make_shared<Model>(sums2, ParameterVector{stack});
     }
 }
 
@@ -405,4 +427,11 @@ TEST_F(StackedWeightedSumToMatMulTest, IntegerStackNotTransformed) {
     model = std::make_shared<Model>(
         OutputVector{make_weighted_sum(make_stack(parts), make_part_weights(element::i32, 3, {1.f, 2.f}))},
         parts);
+}
+
+TEST_F(StackedWeightedSumToMatMulTest, DynamicFirstDimNotTransformed) {
+    auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, 2, 5});
+    model = std::make_shared<Model>(
+        OutputVector{make_weighted_sum(stack, op::v0::Constant::create(element::f32, {}, {0.5f}))},
+        ParameterVector{stack});
 }

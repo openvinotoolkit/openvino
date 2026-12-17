@@ -57,8 +57,7 @@ bool StackedWeightedSumToMatMul::run_on_model(const std::shared_ptr<ov::Model>& 
         return ov::op::util::is_on_path<v0::Constant>(out);
     };
     // Floating-point only: an integer MatMul may accumulate and saturate differently from Multiply + ReduceSum
-    auto stack_m = any_input(type_matches_any({element::f32, element::f16, element::bf16}) && has_static_rank() &&
-                             has_static_dim(0));
+    auto stack_m = any_input(type_matches_any({element::f32, element::f16, element::bf16}) && has_static_dim(0));
     // Constant path of W_k: W is folded at compile time
     auto weights_m = any_input(has_static_shape() && Predicate(on_constant_path, "on_constant_path"));
     // One consumer: otherwise the broadcast product is still computed
@@ -102,7 +101,10 @@ bool StackedWeightedSumToMatMul::run_on_model(const std::shared_ptr<ov::Model>& 
     //   W = Concat of the rows W_k [1, n]                    -> [K, n]
     //   MatMul(W, Reshape(stack, [n, D])) -> Split(0)        -> K x [1, D]
     //   Reshape each output to the shape of its sum and replace the ReduceSum with it
-    for (const auto& [stack, sums] : stacks) {
+    // Rewrite in reverse topological order: a stack can be a sum of an earlier bucket, so rewriting the downstream
+    // bucket first ensures the earlier bucket's replace_node rewires its new Reshape / ShapeOf too.
+    for (auto it = stacks.rbegin(); it != stacks.rend(); ++it) {
+        const auto& [stack, sums] = *it;
         const auto parts = stack.get_partial_shape()[0].get_length();
         ov::pass::NodeRegistry rg;
         // Row W_k [1, n]: one value per part, or a single value broadcast to all parts.
