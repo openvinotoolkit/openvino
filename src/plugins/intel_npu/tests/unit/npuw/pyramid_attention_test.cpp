@@ -6,9 +6,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -22,10 +24,12 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/openvino.hpp"
@@ -113,7 +117,50 @@ std::shared_ptr<ov::Model> build_isolated_attention_model(const AttentionModelCo
     return model;
 }
 
-std::shared_ptr<ov::Model> build_reshaped_attention_model(size_t query_len, size_t past_len, size_t head_dim) {
+// Builds the Broadcast target shape as Concat(..., Add(past_len, query_len), ...), like the GQA expand of
+// granite-4.0-h: the shape is constant-foldable but is not a Constant node.
+template <typename T>
+std::shared_ptr<ov::Node> make_computed_broadcast_shape(const std::vector<T>& prefix,
+                                                        size_t past_len,
+                                                        size_t query_len,
+                                                        const std::vector<T>& suffix) {
+    using namespace ov;
+    const auto type = element::from<T>();
+    auto context_len = std::make_shared<op::v1::Add>(
+        op::v0::Constant::create(type, Shape{1}, std::vector<T>{static_cast<T>(past_len)}),
+        op::v0::Constant::create(type, Shape{1}, std::vector<T>{static_cast<T>(query_len)}));
+    OutputVector parts{op::v0::Constant::create(type, Shape{prefix.size()}, prefix), context_len};
+    if (!suffix.empty()) {
+        parts.push_back(op::v0::Constant::create(type, Shape{suffix.size()}, suffix));
+    }
+    return std::make_shared<op::v0::Concat>(parts, 0);
+}
+
+// Builds the GQA expand target shape from the KV Concat: Concat(ShapeOf(kv)[0:2], groups, ShapeOf(kv)[2:4]).
+std::shared_ptr<ov::Node> make_shape_of_broadcast_shape(const std::shared_ptr<ov::Node>& kv_concat, int64_t groups) {
+    using namespace ov;
+    auto shape_of = std::make_shared<op::v3::ShapeOf>(kv_concat, element::i64);
+    auto axis = op::v0::Constant::create(element::i64, Shape{}, {0});
+    auto head =
+        std::make_shared<op::v8::Gather>(shape_of, op::v0::Constant::create(element::i64, Shape{2}, {0, 1}), axis);
+    auto tail =
+        std::make_shared<op::v8::Gather>(shape_of, op::v0::Constant::create(element::i64, Shape{2}, {2, 3}), axis);
+    return std::make_shared<op::v0::Concat>(
+        OutputVector{head, op::v0::Constant::create(element::i64, Shape{1}, {groups}), tail},
+        0);
+}
+
+enum class BroadcastTarget {
+    Constant,      // Constant target shape, BIDIRECTIONAL
+    Computed,      // Concat(..., Add(past_len, query_len), ...) target shape, BIDIRECTIONAL
+    ShapeOfNumpy,  // Target shape computed from ShapeOf of the KV Concat, NUMPY
+};
+
+std::shared_ptr<ov::Model> build_reshaped_attention_model(
+    size_t query_len,
+    size_t past_len,
+    size_t head_dim,
+    BroadcastTarget broadcast_target = BroadcastTarget::Constant) {
     using namespace ov;
     const size_t context_len = query_len + past_len;
     auto query = ov::test::utils::make_param(element::f32, Shape{1, 8, query_len, head_dim}, "query.0");
@@ -129,18 +176,30 @@ std::shared_ptr<ov::Model> build_reshaped_attention_model(size_t query_len, size
     auto axis = op::v0::Constant::create(element::i64, Shape{1}, {2});
     auto key_unsqueeze = std::make_shared<op::v0::Unsqueeze>(key_concat, axis);
     auto value_unsqueeze = std::make_shared<op::v0::Unsqueeze>(value_concat, axis);
-    auto key_broadcast_shape = op::v0::Constant::create(
-        element::i64,
-        Shape{5},
-        std::vector<int64_t>{1, 2, 4, static_cast<int64_t>(context_len), static_cast<int64_t>(head_dim)});
-    auto value_broadcast_shape = op::v0::Constant::create(
-        element::i32,
-        Shape{5},
-        std::vector<int32_t>{1, 2, 4, static_cast<int32_t>(head_dim), static_cast<int32_t>(context_len)});
-    auto key_broadcast =
-        std::make_shared<op::v3::Broadcast>(key_unsqueeze, key_broadcast_shape, op::BroadcastType::BIDIRECTIONAL);
-    auto value_broadcast =
-        std::make_shared<op::v3::Broadcast>(value_unsqueeze, value_broadcast_shape, op::BroadcastType::BIDIRECTIONAL);
+    std::shared_ptr<Node> key_broadcast_shape;
+    std::shared_ptr<Node> value_broadcast_shape;
+    auto broadcast_type = op::BroadcastType::BIDIRECTIONAL;
+    if (broadcast_target == BroadcastTarget::Computed) {
+        key_broadcast_shape =
+            make_computed_broadcast_shape<int64_t>({1, 2, 4}, past_len, query_len, {static_cast<int64_t>(head_dim)});
+        value_broadcast_shape =
+            make_computed_broadcast_shape<int32_t>({1, 2, 4, static_cast<int32_t>(head_dim)}, past_len, query_len, {});
+    } else if (broadcast_target == BroadcastTarget::ShapeOfNumpy) {
+        key_broadcast_shape = make_shape_of_broadcast_shape(key_concat, 4);
+        value_broadcast_shape = make_shape_of_broadcast_shape(value_concat, 4);
+        broadcast_type = op::BroadcastType::NUMPY;
+    } else {
+        key_broadcast_shape = op::v0::Constant::create(
+            element::i64,
+            Shape{5},
+            std::vector<int64_t>{1, 2, 4, static_cast<int64_t>(context_len), static_cast<int64_t>(head_dim)});
+        value_broadcast_shape = op::v0::Constant::create(
+            element::i32,
+            Shape{5},
+            std::vector<int32_t>{1, 2, 4, static_cast<int32_t>(head_dim), static_cast<int32_t>(context_len)});
+    }
+    auto key_broadcast = std::make_shared<op::v3::Broadcast>(key_unsqueeze, key_broadcast_shape, broadcast_type);
+    auto value_broadcast = std::make_shared<op::v3::Broadcast>(value_unsqueeze, value_broadcast_shape, broadcast_type);
     auto key_shape = op::v0::Constant::create(
         element::i64,
         Shape{4},
@@ -423,6 +482,79 @@ TEST(PyramidAttentionTest, PrefillSpecializesBothKVReshapeSequenceAxes) {
         }
         EXPECT_EQ(patched_reshapes, 2u);
     }
+}
+
+TEST(PyramidAttentionTest, PrefillPatchesComputedGQABroadcastShape) {
+    constexpr size_t query_len = 64;
+    constexpr size_t past_len = 128;
+    constexpr size_t head_dim = 16;
+    constexpr size_t full_context = query_len + past_len;
+
+    auto model = build_reshaped_attention_model(query_len, past_len, head_dim, BroadcastTarget::Computed);
+    auto validation = ov::npuw::function::validate_and_setup_pyramid_attention(model);
+    ASSERT_TRUE(validation.has_value());
+    const auto& info = get_contiguous_result(*validation);
+
+    // Variant 0 has no past KV: its context shrinks from 192 to 64 tokens.
+    std::optional<ov::npuw::function::PyramidModelResult> variant;
+    ASSERT_NO_THROW(variant = ov::npuw::function::process_pyramid_model(model,
+                                                                        0,
+                                                                        query_len,
+                                                                        info.query_length,
+                                                                        info.past_kv_length,
+                                                                        info.full_context_length,
+                                                                        info.past_key_sequence_dims,
+                                                                        info.past_value_sequence_dims));
+    ASSERT_TRUE(variant.has_value());
+    EXPECT_EQ(variant->model->output(0).get_shape(), (ov::Shape{1, 8, query_len, head_dim}));
+
+    size_t patched_broadcasts = 0;
+    for (const auto& op : variant->model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v3::Broadcast>(op)) {
+            continue;
+        }
+        const auto shape_const = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
+        ASSERT_NE(shape_const, nullptr);
+        const auto shape_values = shape_const->cast_vector<int64_t>();
+        EXPECT_EQ(std::count(shape_values.begin(), shape_values.end(), static_cast<int64_t>(full_context)), 0);
+        ++patched_broadcasts;
+    }
+    EXPECT_EQ(patched_broadcasts, 2u);
+}
+
+TEST(PyramidAttentionTest, PrefillKeepsShapeOfBasedNumpyBroadcastShape) {
+    constexpr size_t query_len = 64;
+    constexpr size_t past_len = 128;
+    constexpr size_t head_dim = 16;
+
+    auto model = build_reshaped_attention_model(query_len, past_len, head_dim, BroadcastTarget::ShapeOfNumpy);
+    auto validation = ov::npuw::function::validate_and_setup_pyramid_attention(model);
+    ASSERT_TRUE(validation.has_value());
+    const auto& info = get_contiguous_result(*validation);
+
+    // A NUMPY Broadcast cannot take 1 for the context dimension: its ShapeOf-based target must be kept
+    // and recomputed by the reshape of the variant.
+    std::optional<ov::npuw::function::PyramidModelResult> variant;
+    ASSERT_NO_THROW(variant = ov::npuw::function::process_pyramid_model(model,
+                                                                        0,
+                                                                        query_len,
+                                                                        info.query_length,
+                                                                        info.past_kv_length,
+                                                                        info.full_context_length,
+                                                                        info.past_key_sequence_dims,
+                                                                        info.past_value_sequence_dims));
+    ASSERT_TRUE(variant.has_value());
+    EXPECT_EQ(variant->model->output(0).get_shape(), (ov::Shape{1, 8, query_len, head_dim}));
+
+    size_t kept_broadcasts = 0;
+    for (const auto& op : variant->model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v3::Broadcast>(op)) {
+            continue;
+        }
+        EXPECT_TRUE(ov::is_type<ov::op::v0::Concat>(op->get_input_node_shared_ptr(1)));
+        ++kept_broadcasts;
+    }
+    EXPECT_EQ(kept_broadcasts, 2u);
 }
 
 TEST(PyramidAttentionTest, BlockPrefillSpecializesBothKVReshapeSequenceAxes) {
