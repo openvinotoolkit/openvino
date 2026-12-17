@@ -290,21 +290,22 @@ constexpr uint64_t per_token = std::numeric_limits<uint64_t>::max();
 
 std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> make_u2_fc(const ov::PartialShape& input_shape = {-1, -1, 1024},
                                                                         size_t wei_group_size = 64,
-                                                                        bool with_zp = true,
+                                                                        size_t zp_group_size = 64,  // 0: no zero point
                                                                         bool transpose_b_scale = true,
                                                                         bool transpose_b = true) {
     constexpr size_t K = 1024;
     constexpr size_t N = 256;
-    const size_t groups = K / wei_group_size;
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, input_shape);
     auto weights = std::make_shared<ov::op::v0::Constant>(ov::element::u2, transpose_b ? ov::Shape{N, K} : ov::Shape{K, N});
     auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-    const auto param_shape = transpose_b_scale ? ov::Shape{N, groups} : ov::Shape{groups, N};
-    auto scale = std::make_shared<ov::op::v0::Constant>(ov::element::f16, param_shape);
-    if (!with_zp) {
+    const auto param_shape = [&](size_t group_size) {
+        return transpose_b_scale ? ov::Shape{N, K / group_size} : ov::Shape{K / group_size, N};
+    };
+    auto scale = std::make_shared<ov::op::v0::Constant>(ov::element::f16, param_shape(wei_group_size));
+    if (zp_group_size == 0) {
         return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weights, bias, scale, ov::element::dynamic, transpose_b, transpose_b_scale);
     }
-    auto zp = std::make_shared<ov::op::v0::Constant>(ov::element::u8, param_shape);
+    auto zp = std::make_shared<ov::op::v0::Constant>(ov::element::u8, param_shape(zp_group_size));
     return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input,
                                                                          weights,
                                                                          bias,
@@ -322,6 +323,15 @@ bool takes_int8(const std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompresse
                 bool asymmetric = false,
                 uint64_t threshold = 0) {
     return DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(*fc, arch, group_size, asymmetric, threshold);
+}
+
+// The FC with input idx replaced by a u8 Constant of the given shape
+std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> with_input(const std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed>& fc,
+                                                                        size_t idx,
+                                                                        const ov::Shape& shape) {
+    auto inputs = fc->input_values();
+    inputs[idx] = std::make_shared<ov::op::v0::Constant>(ov::element::u8, shape);
+    return ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(fc->clone_with_new_inputs(inputs));
 }
 }  // namespace
 
@@ -347,13 +357,20 @@ TEST(DynamicQuantizeFullyConnectedU2, Int8ActivationsRules) {
     EXPECT_TRUE(takes_int8(make_u2_fc()));
     EXPECT_FALSE(takes_int8(make_u2_fc(), cldnn::gpu_arch::xe2, 128));
     EXPECT_FALSE(takes_int8(make_u2_fc(), cldnn::gpu_arch::xe2, per_token, true));
-    // Weights: NK, zero points, scale and zp groups along K of a multiple of 32
-    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 32)));
-    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 16)));
-    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 1024)));
-    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, false)));
-    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, true, false)));
-    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, true, true, false)));
+    // Weights: NK, scales per channel or grouped, zero points absent or grouped, groups along K of a multiple of 32
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 32, 32)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 16, 16)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 16, 64)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 16)));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 0)));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 1024, 0)));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 1024, 64)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 1024)));
+    EXPECT_FALSE(takes_int8(with_input(make_u2_fc(), 4, {1, 1})));
+    EXPECT_FALSE(takes_int8(with_input(make_u2_fc({-1, -1, 1024}, 64, 0), 3, {1, 1})));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 64, false)));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 1024, 64, false)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 64, true, false)));
     // Static small batches keep f16: at most max(threshold, 192) rows
     EXPECT_FALSE(takes_int8(make_u2_fc({1, 192, 1024})));
     EXPECT_TRUE(takes_int8(make_u2_fc({1, 193, 1024})));

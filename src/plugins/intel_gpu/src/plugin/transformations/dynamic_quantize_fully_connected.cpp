@@ -190,7 +190,7 @@ bool DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(const op::Fully
                                                                  bool asymmetric,
                                                                  uint64_t threshold) {
     if (!cldnn::one_of(arch, {cldnn::gpu_arch::xe2, cldnn::gpu_arch::xe3}) || asymmetric || group_size != std::numeric_limits<uint64_t>::max() ||
-        fc.get_weights_layout() != op::FcWeightsLayout::NK || fc.get_input_size() < 5) {
+        fc.get_weights_layout() != op::FcWeightsLayout::NK) {
         return false;
     }
     const auto& weights = fc.get_input_partial_shape(1);
@@ -199,16 +199,21 @@ bool DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(const op::Fully
     }
     const auto n = weights[0].get_length();
     const auto k = weights[1].get_length();
-    // [N, G] when transposed, [G, N] otherwise
-    for (const auto& [idx, transposed] : {std::pair{3, fc.get_transpose_b_scale()}, std::pair{4, fc.get_transpose_b_zp()}}) {
+    // Groups along K of a [N, G] (transposed) or [G, N] scale or zero point, 0 for any other shape
+    const auto groups_of = [&](size_t idx, bool transposed) -> int64_t {
         const auto& param = fc.get_input_partial_shape(idx);
         if (!param.is_static() || param.size() != 2 || param[transposed ? 0 : 1].get_length() != n) {
-            return false;
+            return 0;
         }
-        const auto groups = param[transposed ? 1 : 0].get_length();
-        if (groups < 2 || k % groups != 0 || (k / groups) % 32 != 0) {
-            return false;
-        }
+        return param[transposed ? 1 : 0].get_length();
+    };
+    const auto grouped = [&](int64_t groups) {
+        return groups >= 2 && k % groups == 0 && (k / groups) % 32 == 0;
+    };
+    // Scales per channel or grouped, zero points absent or grouped
+    const auto scale_groups = groups_of(3, fc.get_transpose_b_scale());
+    if ((scale_groups != 1 && !grouped(scale_groups)) || (fc.get_input_size() > 4 && !grouped(groups_of(4, fc.get_transpose_b_zp())))) {
+        return false;
     }
     const auto& activations = fc.get_input_partial_shape(0);
     if (activations.is_static()) {
