@@ -216,3 +216,49 @@ function(ov_add_library_version library)
             RUNTIME_OUTPUT_NAME ${library}${OpenVINO_SOVERSION})
     endif()
 endfunction()
+
+#
+# ov_add_legacy_name_forwarder(<library> COMPONENT <component> [<more install(TARGETS) options>])
+#
+# With ENABLE_WIN_LIBRARY_SUFFIX, builds and installs <library>.dll next to <library><SOVERSION>.dll.
+# It has no code: every export forwards to <library><SOVERSION>.dll, so code that loads the old name
+# at runtime (LoadLibrary, DllImport, ctypes) gets the same single runtime. Nothing links to it.
+#
+function(ov_add_legacy_name_forwarder library)
+    if(NOT ENABLE_WIN_LIBRARY_SUFFIX)
+        return()
+    endif()
+
+    cmake_parse_arguments(FWD "" "COMPONENT" "" ${ARGN})
+
+    set(forwarder ${library}_legacy_name)
+    set(gen_dir "${CMAKE_CURRENT_BINARY_DIR}/${forwarder}/$<CONFIG>")
+    set(script "${OpenVINODeveloperScripts_DIR}/legacy_name/generate_forwarder.cmake")
+
+    # shortcut: reads exports with MSVC "link /dump"; lld-link has no /dump, use llvm-readobj there if needed
+    add_custom_command(OUTPUT "${gen_dir}/forwarders.def" "${gen_dir}/anchor.c"
+        COMMAND "${CMAKE_COMMAND}"
+            -D "DLL=$<TARGET_FILE:${library}>"
+            -D "LIB=$<TARGET_LINKER_FILE:${library}>"
+            -D "LINKER=${CMAKE_LINKER}"
+            -D "DEF=${gen_dir}/forwarders.def"
+            -D "ANCHOR=${gen_dir}/anchor.c"
+            -P "${script}"
+        DEPENDS ${library} "${script}"
+        COMMENT "Generating ${library} legacy name forwarders"
+        VERBATIM)
+
+    add_library(${forwarder} MODULE "${gen_dir}/anchor.c" "${gen_dir}/forwarders.def")
+    # the import library resolves the C-named forwarders and provides the anchor import
+    target_link_libraries(${forwarder} PRIVATE ${library})
+    set_target_properties(${forwarder} PROPERTIES OUTPUT_NAME ${library} PDB_NAME ${forwarder})
+    # no code, no CRT; /NOIMPLIB keeps the real ${library}.lib from being overwritten
+    target_link_options(${forwarder} PRIVATE /NOENTRY /NODEFAULTLIB /NOIMPLIB /NOEXP)
+
+    ov_add_vs_version_file(NAME ${forwarder}
+        FILEDESCRIPTION "${library} legacy name, forwards to ${library}${OpenVINO_SOVERSION}")
+    ov_add_api_validator_post_build_step(TARGET ${forwarder})
+
+    install(TARGETS ${forwarder}
+            LIBRARY DESTINATION ${OV_CPACK_RUNTIMEDIR} COMPONENT ${FWD_COMPONENT} ${FWD_UNPARSED_ARGUMENTS})
+endfunction()

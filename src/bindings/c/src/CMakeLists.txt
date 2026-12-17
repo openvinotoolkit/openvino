@@ -101,6 +101,7 @@ install(TARGETS ${TARGET_NAME} EXPORT OpenVINOTargets
         INCLUDES DESTINATION ${OV_CPACK_INCLUDEDIR})
 
 ov_install_pdb(${TARGET_NAME})
+ov_add_legacy_name_forwarder(${TARGET_NAME} COMPONENT ${OV_CPACK_COMP_CORE_C} ${OV_CPACK_COMP_CORE_C_EXCLUDE_ALL})
 
 ov_build_target_faster(${TARGET_NAME} PCH)
 

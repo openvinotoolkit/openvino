@@ -71,12 +71,16 @@ function(ov_add_vs_version_file)
 
     get_target_property(output_name ${VS_VER_NAME} RUNTIME_OUTPUT_NAME)
     if(NOT output_name)
+        get_target_property(output_name ${VS_VER_NAME} OUTPUT_NAME)
+    endif()
+    if(NOT output_name)
         set(output_name ${VS_VER_NAME})
     endif()
     set(OV_VS_VER_ORIGINALFILENAME_STR "${CMAKE_SHARED_LIBRARY_PREFIX}${output_name}${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(OV_VS_VER_INTERNALNAME_STR ${VS_VER_NAME})
 
-    set(vs_version_output "${CMAKE_CURRENT_BINARY_DIR}/vs_version.rc")
+    # one file per target: several targets can be defined in one directory
+    set(vs_version_output "${CMAKE_CURRENT_BINARY_DIR}/${VS_VER_NAME}_vs_version.rc")
     configure_file("${OpenVINODeveloperScripts_DIR}/vs_version/vs_version.rc.in" "${vs_version_output}" @ONLY)
 
     source_group("src" FILES ${vs_version_output})

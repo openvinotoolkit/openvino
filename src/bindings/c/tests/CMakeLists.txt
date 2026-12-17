@@ -11,6 +11,7 @@ set(TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_core_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_infer_request_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_layout_test.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ov_legacy_dll_name_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_model_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_partial_shape_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ov_preprocess_test.cpp
@@ -27,6 +28,15 @@ set(TEST_HEADERS
 list(APPEND TEST_DEFINES TEST_CUSTOM_OP_CONFIG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../../plugins/intel_gpu/tests/functional/custom_op/custom_op.xml")
 
 set(TEST_CHECK_SOURCES_EXCLUDE_FILES)
+set(TEST_DEPENDENCIES mock_engine)
+
+if(ENABLE_WIN_LIBRARY_SUFFIX)
+    list(APPEND TEST_DEFINES
+        OV_LEGACY_C_DLL="$<TARGET_FILE_NAME:openvino_c_legacy_name>"
+        OV_LEGACY_CORE_DLL="$<TARGET_FILE_NAME:openvino_legacy_name>"
+        OV_CORE_DLL="$<TARGET_FILE_NAME:openvino>")
+    list(APPEND TEST_DEPENDENCIES openvino_c_legacy_name openvino_legacy_name)
+endif()
 
 if(TARGET OpenCL::OpenCL)
     list(APPEND TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/ov_remote_context_test.cpp)
@@ -52,7 +62,7 @@ ov_add_test_target(
     LINK_LIBRARIES
         ${TEST_LINK_LIBRARIES}
     DEPENDENCIES
-        mock_engine
+        ${TEST_DEPENDENCIES}
     ADD_CLANG_FORMAT
     LABELS
         OV UNIT C_API
@@ -61,4 +71,4 @@ ov_add_test_target(
         ${TEST_CHECK_SOURCES_EXCLUDE_FILES}
 )
 
-ov_build_target_faster(${TARGET_NAME} PCH PCH_EXCLUDE "ov_windows_conflict_test.cpp")
+ov_build_target_faster(${TARGET_NAME} PCH PCH_EXCLUDE "ov_windows_conflict_test.cpp" "ov_legacy_dll_name_test.cpp")
