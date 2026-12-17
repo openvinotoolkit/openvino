@@ -29,7 +29,7 @@ std::uint32_t* buildLayerTable(Package& package,
         row[0] = kind.id;
         for (const auto column : kind.columns) {
             const auto& c = m.columns[column];
-            const void* ptr = c.role == Role::State ? stateAt[layer][column]
+            const void* ptr = c.kind == ColumnKind::State ? stateAt[layer][column]
                                                     : static_cast<const void*>(package.weight(int(layer), c.name));
             const auto address = package.device().deviceAddress(ptr);
             row[m.headerWords + 2 * column] = static_cast<std::uint32_t>(address);
@@ -57,20 +57,18 @@ BoundKernel bindKernel(Package& package,
     bound.params.push_back(bound.config);
     for (const auto& p : kernel.params) {
         switch (p.role) {
-        case Role::Table:
+        case ParamRole::Table:
             bound.params.push_back(table);
             break;
-        case Role::Global:
+        case ParamRole::Global:
             bound.params.push_back(package.weight(-1, p.name));
             break;
-        case Role::Scratch:
+        case ParamRole::Scratch:
             bound.params.push_back(package.scratch(p.name));
             break;
-        case Role::Io:
+        case ParamRole::Io:
             bound.params.push_back(io.at(p.bind));
             break;
-        default:
-            OPENVINO_THROW("DSL: kernel parameter ", p.name, " has a table-column role");
         }
     }
     const std::uint64_t statusBytes =

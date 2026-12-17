@@ -139,17 +139,17 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
             bad(pf + ".bytes", "must be nonzero");
         }
         if (role == "table") {
-            d.role = Role::Table;
+            d.role = ParamRole::Table;
             ++tables;
             if (d.bytes != std::uint64_t(m.layers.size()) * m.rowWords() * 4) {
                 bad(pf + ".bytes", "is not rows x row_words x 4");
             }
         } else if (role == "global") {
-            d.role = Role::Global;
+            d.role = ParamRole::Global;
         } else if (role == "scratch") {
-            d.role = Role::Scratch;
+            d.role = ParamRole::Scratch;
         } else if (role == "io") {
-            d.role = Role::Io;
+            d.role = ParamRole::Io;
             d.bind = text(key(p, "bind", pf), pf + ".bind");
             if (!ioBinds.insert(d.bind).second) {
                 bad(pf + ".bind", "bind \"" + d.bind + "\" used twice");
@@ -200,7 +200,7 @@ const ConfigField* KernelDesc::configBind(const std::string& bind) const {
 
 const ParamDesc* KernelDesc::ioBind(const std::string& bind) const {
     for (const auto& p : params) {
-        if (p.role == Role::Io && p.bind == bind) {
+        if (p.role == ParamRole::Io && p.bind == bind) {
             return &p;
         }
     }
@@ -299,12 +299,12 @@ Manifest parseManifest(const std::string& source) {
         if (c.has("kind") || c.has("positions")) {
             bad(cf, "a column of one layer kind, or a positional state, is not supported");
         }
-        const auto role = text(key(c, "role", cf), cf + ".role");
+        const auto kind = text(key(c, "role", cf), cf + ".role");
         d.bytes = u64(key(c, "bytes", cf), cf + ".bytes");
-        if (role == "weight") {
-            d.role = Role::Weight;
-        } else if (role == "state") {
-            d.role = Role::State;
+        if (kind == "weight") {
+            d.kind = ColumnKind::Weight;
+        } else if (kind == "state") {
+            d.kind = ColumnKind::State;
         } else {
             bad(cf + ".role", "must be weight or state");
         }
@@ -313,7 +313,7 @@ Manifest parseManifest(const std::string& source) {
         }
         if (c.has("pages")) {
             const std::string pf = cf + ".pages";
-            if (d.role != Role::State) {
+            if (d.kind != ColumnKind::State) {
                 bad(pf, "only a state column has pages");
             }
             const auto& p = c.at("pages");
@@ -328,7 +328,7 @@ Manifest parseManifest(const std::string& source) {
             if (d.bytes != std::uint64_t(d.pages.maxPages) * 8) {
                 bad(pf, "the directory is max_pages x 8 bytes");
             }
-        } else if (d.role == Role::State) {
+        } else if (d.kind == ColumnKind::State) {
             bad(cf, "only a paged state is supported");
         }
         if (!columnNames.insert(d.name).second) {
@@ -436,13 +436,13 @@ Manifest parseManifest(const std::string& source) {
             if (twin != other->params.end() && twin->role != p.role) {
                 bad("kernels." + k->name + "." + p.name, "has different roles in the two kernels");
             }
-            if (p.role == Role::Global) {
+            if (p.role == ParamRole::Global) {
                 const auto g = m.globals.emplace(p.name, p.bytes);
                 if (!g.second && g.first->second != p.bytes) {
                     bad("kernels." + k->name + "." + p.name, "global size differs between kernels");
                 }
             }
-            if (p.role == Role::Io) {
+            if (p.role == ParamRole::Io) {
                 const auto* same = other->ioBind(p.bind);
                 if (same != nullptr && same->bytes != p.bytes) {
                     bad("kernels." + k->name + "." + p.name, "io size differs between kernels");
@@ -456,7 +456,7 @@ Manifest parseManifest(const std::string& source) {
     }
     for (std::size_t i = 0; i < m.layers.size(); ++i) {
         for (const auto c : m.kinds[m.layers[i]].columns) {
-            if (m.columns[c].role == Role::Weight) {
+            if (m.columns[c].kind == ColumnKind::Weight) {
                 m.weights.push_back({m.columns[c].name, static_cast<int>(i), m.columns[c].bytes});
             }
         }

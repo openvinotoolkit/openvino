@@ -133,7 +133,7 @@ Package::Package(const fs::path& directory, ov::ICore* core)
     std::map<std::string, std::uint64_t> scratchBytes;
     for (const auto* kernel : {&m.decode, &m.prefill}) {
         for (const auto& p : kernel->params) {
-            if (p.role == Role::Scratch) {
+            if (p.role == ParamRole::Scratch) {
                 scratchBytes[p.name] = std::max(scratchBytes[p.name], p.bytes);
             }
         }

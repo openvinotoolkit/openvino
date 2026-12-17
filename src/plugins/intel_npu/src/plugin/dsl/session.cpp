@@ -29,7 +29,7 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
         std::map<std::string, std::uint64_t> ioBytes;
         for (const auto* kernel : {&m.decode, &m.prefill}) {
             for (const auto& p : kernel->params) {
-                if (p.role == Role::Io) {
+                if (p.role == ParamRole::Io) {
                     ioBytes[p.bind] = std::max(ioBytes[p.bind], p.bytes);
                 }
             }
@@ -43,7 +43,7 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
         const ColumnDesc* paged = nullptr;
         for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
             for (const auto column : m.kinds[m.layers[layer]].columns) {
-                if (m.columns[column].role == Role::State) {
+                if (m.columns[column].kind == ColumnKind::State) {
                     stateAt[layer][column] = allocate(m.columns[column].bytes);
                     paged = m.columns[column].paged ? &m.columns[column] : paged;
                 }

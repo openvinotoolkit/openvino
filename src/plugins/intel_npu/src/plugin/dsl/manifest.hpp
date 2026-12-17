@@ -12,7 +12,16 @@
 
 namespace intel_npu::dsl {
 
-enum class Role { Table, Global, Scratch, Io, Weight, State };
+// Where a kernel parameter gets its memory from.
+enum class ParamRole {
+    Table,    // the session's layer table: the address of every layer's weights and state
+    Global,   // a weight of the package that no layer owns
+    Scratch,  // memory the sessions share and no launch keeps
+    Io        // a buffer of the session that the host reads or writes (tokens, logits)
+};
+
+// What a column of the layer table holds.
+enum class ColumnKind { Weight, State };
 
 struct ConfigField {
     std::string name;
@@ -26,7 +35,7 @@ struct ParamDesc {
     std::string name;
     std::string bind;  // io only: tokens | logits | token_out
     std::string dtype;
-    Role role = Role::Scratch;
+    ParamRole role = ParamRole::Scratch;
     std::uint64_t bytes = 0;
 };
 
@@ -51,7 +60,7 @@ struct PagesDesc {
 
 struct ColumnDesc {
     std::string name;
-    Role role = Role::Weight;
+    ColumnKind kind = ColumnKind::Weight;
     std::uint64_t bytes = 0;
     bool paged = false;
     PagesDesc pages;
