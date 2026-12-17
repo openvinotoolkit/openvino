@@ -249,8 +249,13 @@ std::vector<layout> gemm_inst::transform_input_layouts(const std::shared_ptr<con
         auto updated_bias_pshape = bias_pshape;
         const auto bias_rank = bias_pshape.rank();
         const auto normalized_rank = std::max(output_rank, static_cast<size_t>(4));
-        if (primitive->weight_rank == 1 && bias_rank.is_static() && bias_rank.get_length() == 1) {
-            updated_bias_pshape.insert(updated_bias_pshape.end(), 1);
+        if (bias_rank.is_static() && bias_rank.get_length() > 0) {
+            if (primitive->weight_rank == 1 &&
+                (bias_rank.get_length() == 1 || updated_bias_pshape.size() < output_rank)) {
+                updated_bias_pshape.insert(updated_bias_pshape.end(), 1);
+            } else if (primitive->input_rank == 1 && updated_bias_pshape.size() < output_rank) {
+                updated_bias_pshape.insert(updated_bias_pshape.end() - 1, 1);
+            }
         }
         if (bias_rank.is_static() && updated_bias_pshape.size() < normalized_rank) {
             updated_bias_pshape.insert(updated_bias_pshape.begin(),

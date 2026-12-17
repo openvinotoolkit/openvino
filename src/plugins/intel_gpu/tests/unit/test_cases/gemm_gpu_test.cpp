@@ -2375,6 +2375,70 @@ TEST_F(gemm_gpu_tests, dynamic_gemm_1d_weights_with_1d_bias) {
                       {5.f, 20.f, 30.f}, {13.f, 6.f, 40.f});
 }
 
+TEST_F(gemm_gpu_tests, dynamic_gemm_batched_vector_with_bias) {
+    auto& engine = get_test_engine();
+    const auto run_case = [&](bool vector_weights, bool broadcast_bias) {
+        const ov::PartialShape vector_shape{4};
+        const ov::PartialShape matrix_shape = vector_weights ? ov::PartialShape{ov::Dimension(1, 2), 3, 4}
+                                                              : ov::PartialShape{ov::Dimension(1, 2), 4, 3};
+        const layout input0_dynamic{vector_weights ? matrix_shape : vector_shape, data_types::f32, format::bfyx};
+        const layout input1_dynamic{vector_weights ? vector_shape : matrix_shape, data_types::f32, format::bfyx};
+        const ov::PartialShape bias_shape = broadcast_bias ? ov::PartialShape{3}
+                                                            : ov::PartialShape{ov::Dimension(1, 2), 3};
+        const layout bias_dynamic{bias_shape, data_types::f32, format::bfyx};
+
+        topology topology(input_layout("input0", input0_dynamic),
+                          input_layout("input1", input1_dynamic),
+                          input_layout("bias", bias_dynamic),
+                          gemm("gemm",
+                               {input_info("input0"), input_info("input1"), input_info("bias")},
+                               data_types::f32,
+                               false,
+                               false,
+                               1.f,
+                               1.f,
+                               vector_weights ? 3 : 1,
+                               vector_weights ? 1 : 3));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "gemm_ref", impl_types::ocl}}}));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+        for (size_t batch : {1, 2}) {
+            const ov::Shape matrix_actual = vector_weights ? ov::Shape{batch, 3, 4} : ov::Shape{batch, 4, 3};
+            auto input0 = engine.allocate_memory(
+                layout{ov::PartialShape(vector_weights ? matrix_actual : ov::Shape{4}), data_types::f32, format::bfyx});
+            auto input1 = engine.allocate_memory(
+                layout{ov::PartialShape(vector_weights ? ov::Shape{4} : matrix_actual), data_types::f32, format::bfyx});
+            const ov::Shape bias_actual = broadcast_bias ? ov::Shape{3} : ov::Shape{batch, 3};
+            auto bias = engine.allocate_memory(layout{ov::PartialShape(bias_actual), data_types::f32, format::bfyx});
+            set_values(input0, std::vector<float>(vector_weights ? batch * 12 : 4, 1.f));
+            set_values(input1, std::vector<float>(vector_weights ? 4 : batch * 12, 1.f));
+            std::vector<float> bias_values{1.f, 2.f, 3.f, 10.f, 20.f, 30.f};
+            bias_values.resize(broadcast_bias ? 3 : batch * 3);
+            set_values(bias, bias_values);
+
+            network->set_input_data("input0", input0);
+            network->set_input_data("input1", input1);
+            network->set_input_data("bias", bias);
+            auto outputs = network->execute();
+            auto output = outputs.at("gemm").get_memory();
+            mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+            ASSERT_EQ(output_ptr.size(), batch * 3);
+            for (size_t i = 0; i < batch * 3; ++i)
+                ASSERT_FLOAT_EQ(output_ptr[i], 4.f + bias_values[broadcast_bias ? i % 3 : i])
+                    << "batch " << batch << ", element " << i;
+        }
+    };
+
+    run_case(true, false);
+    run_case(false, false);
+    run_case(true, true);
+    run_case(false, true);
+}
+
 TEST_F(gemm_gpu_tests, transpose_matmul_dynamic_2d_f16) {
     this->test_transpose_matmul_f16(2, true, false, /*BMKN*/{19, 37, 23, 29}, /*input0_order*/{1, 0}, /*input1_order*/{1, 0});
 }
