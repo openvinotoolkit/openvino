@@ -67,7 +67,7 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
 
         // MX formats define one e8m0 scale per 32 elements
         const bool is_mxfp = m_fc->get_input_element_type(3) == element::f8e8m0;
-        if (is_mxfp && adj_group_size != 0) {
+        if (is_mxfp && adj_group_size >= 32) {
             adj_group_size = 32;
         }
 

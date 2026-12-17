@@ -223,9 +223,10 @@ protected:
         }
 
         this->configuration.insert({ov::hint::dynamic_quantization_group_size(dyn_quan_group_size)});
-        if (fp4_activations) {
+        if (weights_precision == ov::element::f4e2m1) {
             // Internal options are not settable through the public API, only through the environment (prefix OV_)
-            m_fp4_activations_env = std::make_unique<ov::test::utils::ScopedEnvVar>(std::string("OV_") + ov::intel_gpu::dynamic_quantization_fp4_activations.name(), "1");
+            const auto env_name = std::string("OV_") + ov::intel_gpu::dynamic_quantization_fp4_activations.name();
+            m_fp4_activations_env = std::make_unique<ov::test::utils::ScopedEnvVar>(env_name, fp4_activations ? "1" : "0");
         }
     }
 
@@ -262,14 +263,18 @@ protected:
                 ASSERT_EQ(n->get_output_element_type(0), weights_precision);
             }
         }
-        // DynamicQuantization is registered only on devices with HW_MATMUL; (mx)fp4 weights get (mx)fp8 activations unless the fp4 option is set
-        if (weights_precision == ov::element::f4e2m1 && has_hw_matmul()) {
+        // (mx)fp4 weights get (mx)fp8 activations unless the fp4 option is set; the suites run only where fp4 weights stay compressed (Xe3P+)
+        if (weights_precision == ov::element::f4e2m1) {
             const bool fp4_activations = std::get<12>(test_param);
             const auto expected_type = fp4_activations ? ov::element::f4e2m1 : ov::element::f8e4m3;
+            const bool is_mx = std::get<3>(test_param) == ov::element::f8e8m0;
             const auto dq_nodes = ov::test::GetNodesWithTypes(runtime_model, {"DynamicQuantize"});
             ASSERT_FALSE(dq_nodes.empty());
             for (const auto& n : dq_nodes) {
                 EXPECT_EQ(n->get_output_element_type(0), expected_type);
+                if (is_mx) {
+                    EXPECT_EQ(n->get_rt_info().at("group_sizes").as<std::string>(), "1, 1, 32");
+                }
             }
         }
         const auto& shape_params = std::get<0>(test_param);
@@ -316,10 +321,6 @@ TEST_P(MatmulWeightsDecompression, Inference) {
         if (!has_hw_matmul()) {
             GTEST_SKIP() << "Non-transposed sub-byte parameter weights require XMX (HW_MATMUL capability)";
         }
-    }
-    // Without HW_MATMUL DynamicQuantize is not registered, so the (mx)fp8-activation cases repeat the fp4 ones
-    if (weights_precision == ov::element::f4e2m1 && !fp4_activations && !has_hw_matmul()) {
-        GTEST_SKIP() << "(mx)fp8 activations for (mx)fp4 weights require XMX (HW_MATMUL capability)";
     }
     run();
 }

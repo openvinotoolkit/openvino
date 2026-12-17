@@ -26,18 +26,27 @@ bool immadSupported() {
     return support_immad;
 }
 
-// Xe2 (e.g. Battlemage) and newer (e.g. Xe3 Panther Lake) have IP version >= 20, reported as "arch=vMM.x.y"
-bool is_xe2_or_newer() {
+// IP version major from "arch=vMM.x.y": 20 for Xe2 (e.g. Battlemage), 30 for Xe3 (e.g. Panther Lake), 35 for Xe3P; 0 if unknown
+int gpu_ip_version_major() {
     ov::Core ie = ov::test::utils::create_core();
     auto arch = ie.get_property(ov::test::utils::DEVICE_GPU, ov::device::architecture);
     auto pos = arch.find("arch=v");
     if (pos == std::string::npos)
-        return false;
+        return 0;
     try {
-        return std::stoi(arch.substr(pos + 6)) >= 20;
+        return std::stoi(arch.substr(pos + 6));
     } catch (...) {
-        return false;
+        return 0;
     }
+}
+
+bool is_xe2_or_newer() {
+    return gpu_ip_version_major() >= 20;
+}
+
+// fp8/fp4 weights stay compressed, and are dynamically quantized, only on Xe3P and newer
+bool is_xe3p_or_newer() {
+    return gpu_ip_version_major() >= 35;
 }
 
 // Mirrors engine::can_use_host_usm_zero_copy(): integrated Xe2+ GPU with USM support.
@@ -235,6 +244,11 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.push_back(std::regex(R"(.*smoke_MoEOffload.*)"));
             // Dynamic quantization of fp8 and mxfp8 models supported only through oneDNN (disabled for non-systolic platforms)
             patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_dyn_quan_.*fp8.*)"));
+        }
+
+        if (!is_xe3p_or_newer()) {
+            // fp4 weights are decompressed to f16 before Xe3P, so these suites don't exercise dynamic quantization
+            patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_dyn_quan_(mx)?fp4.*)"));
         }
 
         if (is_xe2_or_newer()) {
