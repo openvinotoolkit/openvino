@@ -16,6 +16,7 @@
 #include "llm_compiled_model.hpp"
 #include "llm_continuous_kvcache_strategy.hpp"
 #include "logging.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -47,7 +48,6 @@ void copy_columns_by_row_chunks_2d(ov::SoPtr<ov::ITensor> src, ov::SoPtr<ov::ITe
 
     const auto& src_strides = src->get_strides();
     const auto& dst_strides = dst->get_strides();
-    const auto elem_size = src->get_byte_size() / src->get_size();
 
     const auto H = src_shape[0];
     const auto W = src_shape[1];
@@ -55,7 +55,7 @@ void copy_columns_by_row_chunks_2d(ov::SoPtr<ov::ITensor> src, ov::SoPtr<ov::ITe
     const auto IS_H = src_strides[0];
     const auto OS_H = dst_strides[0];
 
-    const size_t chunk_byte_size = W * elem_size;
+    const size_t chunk_byte_size = ov::util::get_memory_size(src->get_element_type(), W);
 
     const auto* src_p = static_cast<uint8_t*>(src->data());
     auto* dst_p = static_cast<uint8_t*>(dst->data());
@@ -772,12 +772,28 @@ void ov::npuw::LLMInferRequest::init_past_name_lists() {
     m_kvcache_past_names.clear();
     m_lincache_past_names.clear();
     m_swa_past_names.clear();
+    m_qsa_key_block_size = 0u;
 
     // A prefill-only model has no generate request, and its past inputs are the prefill model's.
     const auto& past_request = m_npuw_llm_compiled_model->has_generate() ? m_kvcache_request : m_prefill_request;
     for (const auto& input_port : past_request->get_compiled_model()->inputs()) {
         const auto& all_names = input_port.get_names();
         for (const auto& name : all_names) {
+            if (ov::npuw::util::starts_with_past_qsa_state(name)) {
+                // QSA states are not linear-attention ones but are carried the same way:
+                // static shapes, full-tensor present -> past copy
+                m_lincache_past_names.push_back(name);
+                if (ov::npuw::util::starts_with(name, "cache_params.past.incomplete_index_key")) {
+                    const auto& shape = input_port.get_partial_shape();
+                    OPENVINO_ASSERT(shape.rank().is_static() && shape.size() == 3 && shape[1].is_static(),
+                                    "Unexpected QSA state shape ",
+                                    shape,
+                                    " of ",
+                                    name);
+                    m_qsa_key_block_size = static_cast<uint32_t>(shape[1].get_length()) + 1u;
+                }
+                break;
+            }
             if (ov::npuw::util::starts_with_past_lincache(name)) {
                 m_lincache_past_names.push_back(name);
                 break;
@@ -1205,14 +1221,14 @@ void ov::npuw::LLMInferRequest::copy_lincache(
     ov::parallel_for(m_lincache_past_names.size(), [&](size_t out_idx) {
         const auto& input_name = m_lincache_past_names[out_idx];
         OPENVINO_ASSERT(to_ports.find(input_name) != to_ports.end(),
-                        "Incosistent input/output naming for linear cache: ",
+                        "Inconsistent input/output naming for linear cache: ",
                         input_name,
                         " not found in model inputs.");
         auto to_tensor = to_request->get_tensor(to_ports.at(input_name));
 
         const auto& output_name = std::regex_replace(input_name, std::regex("past"), "present");
         OPENVINO_ASSERT(from_ports.find(output_name) != from_ports.end(),
-                        "Incosistent input/output naming for linear cache: ",
+                        "Inconsistent input/output naming for linear cache: ",
                         output_name,
                         " not found in model outputs.");
         auto from_tensor = from_request->get_tensor(from_ports.at(output_name));
@@ -1277,6 +1293,20 @@ void ov::npuw::LLMInferRequest::trim_kvcache_for_speculative_decoding(ov::SoPtr<
     if (dirty_num > 0) {
         LOG_DEBUG("Trim kv cache from " << kvcache_desc.num_stored_tokens << " length" << " to " << position_id_u32
                                         << " length");
+        // The QSA states are overwritten after every generate step and cannot be rewound. The incomplete block of the
+        // accepted prefix is only intact when no block was completed since it: the rollback stays within that block,
+        // or the prefix ends at a block boundary (no pending tokens). The block keys past the prefix are masked anyway.
+        if (m_qsa_key_block_size > 0u) {
+            const auto r = m_qsa_key_block_size;
+            OPENVINO_ASSERT(position_id_u32 % r == 0u || position_id_u32 / r == kvcache_desc.num_stored_tokens / r,
+                            "NPUW: rolling back the QSA states from ",
+                            kvcache_desc.num_stored_tokens,
+                            " to ",
+                            position_id_u32,
+                            " tokens across a key block boundary (block size ",
+                            r,
+                            ") is not supported");
+        }
     }
     kvcache_desc.num_stored_tokens -= dirty_num;
 }
@@ -1284,7 +1314,7 @@ void ov::npuw::LLMInferRequest::trim_kvcache_for_speculative_decoding(ov::SoPtr<
 void ov::npuw::LLMInferRequest::clear_chunk_prefill_kv_cache() {
     for (const auto& input_name : m_kvcache_past_names) {
         OPENVINO_ASSERT(m_prefill_in_ports.find(input_name) != m_prefill_in_ports.end(),
-                        "Incosistent input/output naming for KV cache: ",
+                        "Inconsistent input/output naming for KV cache: ",
                         input_name,
                         " not found in prefill model inputs.");
 
@@ -1365,7 +1395,6 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
     // For VLM, model accepts 3d inputs_embeds[BATCH, SEQ_LEN, EMB_SIZE]
     bool is_input_embeds = input_ids->get_shape().size() == 2 ? false : true;
 
-    const auto input_ids_elem_size = input_ids->get_element_type().size();
     auto input_ids_in_tensor = m_prefill_request->get_tensor(m_prefill_in_ports.at(m_input_ids_name));
     const uint64_t chunk_prompt_len = m_npuw_llm_compiled_model->m_prefill_chunk_size;
 
@@ -1423,7 +1452,8 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
         }
     }
     while (remaining_prompts > 0) {
-        // NB: input_ids can be either fp32(VLM) or i64(LLM)
+        // The caller provides f32 embeddings (VLM) or i64 IDs (LLM).
+        // Internal prefill embeddings use f16 when prefill F16IC is on.
         // The last chunk may not be completely filled if the actual length of the prompts is not evenly divisible by
         // the chunk size
         auto current_prompts_len = std::min(remaining_prompts, chunk_prompt_len);
@@ -1454,18 +1484,19 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
             // Caller tensors hold only the delta during a continued prefill, so they are
             // indexed relative to the absolute base the continuation started at. The
             // base is zero for an ordinary prefill, keeping this the absolute position.
-            auto current_prefill_bytes = current_prompts_len * input_ids_elem_size;
-            auto prefilled_bytes = (kvcache_desc.num_stored_tokens - m_continued_prefill_base) * input_ids_elem_size;
+            auto current_prefill_elements = current_prompts_len;
+            size_t prefilled_elements = kvcache_desc.num_stored_tokens - m_continued_prefill_base;
             if (is_input_embeds) {
-                current_prefill_bytes *= input_ids->get_shape().back();
-                prefilled_bytes *= input_ids->get_shape().back();
+                current_prefill_elements *= input_ids->get_shape().back();
+                prefilled_elements *= input_ids->get_shape().back();
             }
 
             ov::npuw::util::fill_tensor_bytes(input_ids_in_tensor, 0u);
-            std::copy_n(reinterpret_cast<uint8_t*>(input_ids->data()) + prefilled_bytes,
-                        current_prefill_bytes,
-                        reinterpret_cast<uint8_t*>(input_ids_in_tensor->data()) + input_ids_in_tensor->get_byte_size() -
-                            current_prefill_bytes);
+            ov::npuw::util::copy_tensor_elements(input_ids,
+                                                 input_ids_in_tensor,
+                                                 prefilled_elements,
+                                                 input_ids_in_tensor->get_size() - current_prefill_elements,
+                                                 current_prefill_elements);
 
             if (m_position_ids_present) {
                 // NB: Regular LLM uses 2D position_ids [BATCH, SEQ_LEN], Qwen2.5 VL/Omni, Qwen3.5 VL use 3D
@@ -1622,12 +1653,10 @@ void ov::npuw::LLMInferRequest::infer_whole_prefill(ov::SoPtr<ov::ITensor> input
     LOG_BLOCK();
 
     m_llm_profile["1/prefill:3a.prepare"].record([&]() {
-        // NB: padded_input can be either fp32(VLM) or i64(LLM)
+        // The caller provides f32 embeddings (VLM) or i64 IDs (LLM).
+        // Internal prefill embeddings use f16 when prefill F16IC is on.
         auto padded_input = m_prefill_request->get_tensor(m_prefill_in_ports.at(m_input_ids_name));
-        std::copy_n(reinterpret_cast<uint8_t*>(input_ids->data()),
-                    input_ids->get_byte_size(),
-                    reinterpret_cast<uint8_t*>(padded_input->data()) + padded_input->get_byte_size() -
-                        input_ids->get_byte_size());
+        ov::npuw::util::copy_to_right(input_ids, padded_input);
 
         auto padded_attention_mask = m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::attention_mask));
         if (m_npuw_llm_compiled_model->m_attention_mask_is_4d_float) {

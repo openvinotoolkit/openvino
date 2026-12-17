@@ -3,7 +3,9 @@
 //
 
 #include "ze_ocl_interop.hpp"
+#include "level_zero/ze_intel_gpu.h"
 
+#include <algorithm>
 #include <vector>
 #include <utility>
 
@@ -15,6 +17,17 @@ constexpr cl_uint CL_L0_CONTEXT_HANDLE = 0x42B0;
 constexpr cl_uint CL_L0_IMMEDIATE_CMD_LIST_HANDLE = 0x42B1;
 constexpr cl_uint CL_L0_MEM_OBJ_HANDLE = 0x42B3;
 constexpr cl_uint CL_L0_DEVICE_HANDLE = 0x42B4;
+constexpr cl_uint CL_L0_PLATFORM_DRIVER_HANDLE = 0x42B5;
+constexpr cl_uint CL_L0_IMAGE_HANDLE = 0x42B6;
+
+constexpr cl_mem_properties CL_L0_IMAGE_LIST_END_HANDLE = 0;
+constexpr ze_structure_type_ext_t ZE_IMAGE_ALLOC_PROPS_HANDLE = 0x00030047; // experimental ZE_INTEL_STRUCTURE_TYPE_IMAGE_ALLOCATION_DEVICE_EXP_PROPERTIES
+
+struct image_owner_properties {
+    ze_structure_type_ext_t stype = ZE_IMAGE_ALLOC_PROPS_HANDLE;
+    void* pNext = nullptr;
+    ze_device_handle_t hDevice = nullptr;
+};
 
 inline void expect_success(cl_int error, void *handle, const std::string& message) {
     if (error != CL_SUCCESS || handle == nullptr) {
@@ -22,6 +35,26 @@ inline void expect_success(cl_int error, void *handle, const std::string& messag
             " (Error code: ", std::to_string(error),
             ", returned handle=", std::to_string((uintptr_t)handle), ")");
     }
+}
+
+bool check_interop_extension(cl_device_id device) {
+    size_t size = 0;
+    if (clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, 0, nullptr, &size) != CL_SUCCESS || size == 0) {
+        return false;
+    }
+    std::vector<char> extensions(size);
+    if (clGetDeviceInfo(device, CL_DEVICE_EXTENSIONS, size, extensions.data(), nullptr) != CL_SUCCESS ||
+        extensions.back() != '\0') {
+        return false;
+    }
+    std::istringstream extension_list(extensions.data());
+    std::string extension;
+    while (extension_list >> extension) {
+        if (extension == "cl_intel_level_zero_interop") {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<cl_device_id> find_ocl_devices() {
@@ -89,13 +122,8 @@ std::vector<std::pair<ze_driver_handle_t, ze_device_handle_t>> find_ze_devices()
 } // namespace
 
 bool ze_ocl_interop::check_support(ze_device_handle_t ze_device) const {
-    try {
-        auto* ocl_dev = find_ocl_device(ze_device);
-        return (ocl_dev != nullptr);
-    }
-    catch(...) {
-        return false;
-    }
+    auto it = _device_map.find(ze_device);
+    return it != _device_map.end() && it->second != nullptr;
 };
 
 void ze_ocl_interop::init() {
@@ -107,6 +135,9 @@ void ze_ocl_interop::init() {
         _device_map[ze_device.second] = nullptr;
     }
     for (auto &ocl_device : ocl_devices) {
+        if (!check_interop_extension(ocl_device)) {
+            continue;
+        }
         ze_device_handle_t ze_dev = nullptr;
         try {
             ze_dev = get_ze_device(ocl_device);
@@ -126,14 +157,13 @@ cl_device_id ze_ocl_interop::find_ocl_device(ze_device_handle_t ze_device) const
 }
 
 ze_driver_handle_t ze_ocl_interop::find_ze_driver(cl_device_id ocl_device) {
-    auto* ze_device = get_ze_device(ocl_device);
-    auto all_devices = find_ze_devices();
-    for (auto &device : all_devices) {
-        if (device.second == ze_device) {
-            return device.first;
-        }
-    }
-    OPENVINO_THROW("[GPU] Failed to find matching ZE driver for given ZE device");
+    cl_platform_id platform = nullptr;
+    cl_int error = clGetDeviceInfo(ocl_device, CL_DEVICE_PLATFORM, sizeof(platform), &platform, nullptr);
+    expect_success(error, platform, "[GPU] Failed to get OCL platform for device");
+    ze_driver_handle_t driver = nullptr;
+    error = clGetPlatformInfo(platform, CL_L0_PLATFORM_DRIVER_HANDLE, sizeof(driver), &driver, nullptr);
+    expect_success(error, driver, "[GPU] Attempt to extract ZE driver from OCL platform failed");
+    return driver;
 }
 
 ze_context_handle_t ze_ocl_interop::get_ze_context(cl_context context) {
@@ -161,17 +191,40 @@ void* ze_ocl_interop::get_ze_usm(cl_mem ocl_mem) {
     return ze_mem;
 }
 
-ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem) {
-    cl_mem mem = ocl_mem;
-    cl_int error;
-    ze_image_handle_t ze_image;
-    error = clGetMemObjectInfo(mem, CL_L0_MEM_OBJ_HANDLE, sizeof(ze_image_handle_t), &ze_image, nullptr);
-    expect_success(error, ze_image, "[GPU] Attempt to extract ZE image from OCL buffer failed");
-    return ze_image;
+ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_t device) {
+    const auto images = ze_ocl_interop::get_ze_images(ocl_mem);
+    cl_context ocl_context = nullptr;
+    cl_int error = clGetMemObjectInfo(ocl_mem, CL_MEM_CONTEXT, sizeof(ocl_context), &ocl_context, nullptr);
+    expect_success(error, ocl_context, "[GPU] Failed to get OCL context from image");
+    const auto ze_context = ze_ocl_interop::get_ze_context(ocl_context);
+    for (const auto image : images) {
+        image_owner_properties owner{};
+        ze_image_allocation_ext_properties_t properties{ZE_STRUCTURE_TYPE_IMAGE_ALLOCATION_EXT_PROPERTIES, &owner};
+        const auto result = zeImageGetAllocPropertiesExt(ze_context, image, &properties);
+        OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && owner.hDevice != nullptr,
+                        "[GPU] Failed to query Level Zero image owner device (Error: 0x", std::hex, static_cast<uint32_t>(result), ")");
+        if (owner.hDevice == device) {
+            return image;
+        }
+    }
+    OPENVINO_THROW("[GPU] No image handle belongs to the selected ZE device");
+}
+
+std::vector<ze_image_handle_t> ze_ocl_interop::get_ze_images(cl_mem ocl_mem) {
+    size_t size = 0;
+    cl_int error = clGetImageInfo(ocl_mem, CL_L0_IMAGE_HANDLE, 0, nullptr, &size);
+    OPENVINO_ASSERT(error == CL_SUCCESS && size > 0 && size % sizeof(ze_image_handle_t) == 0,
+                    "[GPU] Failed to query ZE image handles from OCL image (Error: 0x", std::hex, static_cast<uint32_t>(error), ", size: ", size, ")");
+    std::vector<ze_image_handle_t> images(size / sizeof(ze_image_handle_t), nullptr);
+    error = clGetImageInfo(ocl_mem, CL_L0_IMAGE_HANDLE, size, images.data(), nullptr);
+    for (auto image : images) {
+        expect_success(error, image, "[GPU] Attempt to extract ZE image from OCL image failed");
+    }
+    return images;
 }
 
 ze_device_handle_t ze_ocl_interop::get_ze_device(cl_device_id device) {
-    ze_device_handle_t ze_device;
+    ze_device_handle_t ze_device = nullptr;
     cl_int error = clGetDeviceInfo(device, CL_L0_DEVICE_HANDLE, sizeof(ze_device_handle_t), &ze_device, nullptr);
     expect_success(error, ze_device, "[GPU] Attempt to extract ZE device from OCL device failed");
     return ze_device;
@@ -204,7 +257,7 @@ cl_mem ze_ocl_interop::create_cl_buffer(void* usm_ptr, const ocl_buffer_args& ar
 }
 
 cl_mem ze_ocl_interop::create_cl_image(ze_image_handle_t image, const ocl_image_args& args) {
-    cl_mem_properties properties[] = {CL_L0_MEM_OBJ_HANDLE, reinterpret_cast<cl_mem_properties>(image), 0};
+    cl_mem_properties properties[] = {CL_L0_IMAGE_HANDLE, reinterpret_cast<cl_mem_properties>(image), CL_L0_IMAGE_LIST_END_HANDLE, 0};
     cl_int error;
     cl_mem converted_mem = clCreateImageWithProperties(args.context, properties, args.flags, &args.format, &args.desc, nullptr, &error);
     expect_success(error, converted_mem, "[GPU] Attempt to create CL image from ZE image failed");

@@ -83,7 +83,7 @@ FuseQSAIndexer::FuseQSAIndexer(bool padding) {
     const auto p_indexer = wrap_type<v17::SparseAttentionIndexer>({p_query, p_prepare->output(0), p_key_length},
                                                                   {{"num_selection_heads", 1}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer =
             ov::as_type_ptr<v17::SparseAttentionIndexer>(pattern_map.at(p_indexer).get_node_shared_ptr());
@@ -263,8 +263,10 @@ ov::Output<ov::Node> qsa_indexer_rope_rows_with_head_axis(const ov::Output<ov::N
     const auto unsqueeze = wrap_type<v0::Unsqueeze>({rows, wrap_type<v0::Constant>(value_matches("1"))});
     const auto reshape = wrap_type<v1::Reshape>({rows, wrap_const()}, [](const ov::Output<ov::Node>& output) {
         const auto& shape = output.get_node()->get_input_partial_shape(0);
-        return shape.rank() == 3 && shape[1].is_static() && shape[1].get_length() > 0 && shape[2].is_static() &&
-               shape[2].get_length() > 0 &&
+        // A nonzero static batch or length and width make the remaining dimension unambiguous.
+        return shape.rank() == 3 && shape[2].is_static() && shape[2].get_length() > 0 &&
+               ((shape[0].is_static() && shape[0].get_length() > 0) ||
+                (shape[1].is_static() && shape[1].get_length() > 0)) &&
                output.get_partial_shape() == ov::PartialShape{shape[0], 1, shape[1], shape[2]};
     });
     return unsqueeze | reshape;
@@ -361,7 +363,7 @@ FuseQSAIndexerQueryRoPE<Indexer>::FuseQSAIndexerQueryRoPE() {
     const auto p_query_reshape = query_pattern.query_reshape;
     const auto p_indexer = query_pattern.indexer;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
         OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryRoPE: expected QSA indexer");
@@ -447,7 +449,7 @@ public:
         const auto p_query_reshape = query_pattern.query_reshape;
         const auto p_indexer = query_pattern.indexer;
 
-        ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+        ov::matcher_pass_callback callback = [=, this](Matcher& m) {
             const auto& pattern_map = m.get_pattern_value_map();
             const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
             OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryPartialRoPE: expected QSA indexer");
@@ -528,7 +530,7 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     pattern_inputs[In::INDEX_QUERY] = p_query_reshape;
     const auto p_indexer = wrap_type<Indexer>(pattern_inputs, {{"query_norm", false}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
         OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryNorm: expected QSA indexer");
