@@ -631,12 +631,15 @@ TEST_P(ZeroMemPoolTests, ZeroTensorLogsExplicitPurpose) {
             memory_purpose::input_output,
             AllocationName::make(name_origin::weightless_init, "inputs", ov::element::u8, shape, 0));
         auto tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, ov::element::u8, shape, true, info);
-        // the purpose must be kept when the tensor is reallocated
+        // the purpose must be kept and the name must follow the new shape when the tensor is reallocated
         tensor->set_shape(ov::Shape{8192});
         tensor = {};
     }
 
-    ASSERT_NE(logs.find("purpose=input_output name=\"weightless_init:inputs:u8[4096]#0\""), std::string::npos) << logs;
+    ASSERT_NE(logs.find("size=4096 purpose=input_output name=\"weightless_init:inputs:u8[4096]#0\""), std::string::npos)
+        << logs;
+    ASSERT_NE(logs.find("size=8192 purpose=input_output name=\"weightless_init:inputs:u8[8192]#0\""), std::string::npos)
+        << logs;
     ASSERT_EQ(logs.find("purpose=input name"), std::string::npos) << logs;
 }
 

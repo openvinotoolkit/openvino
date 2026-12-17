@@ -198,6 +198,8 @@ void ZeroTensor::set_shape(ov::Shape new_shape) {
         _mem_ref.reset();
         _ptr = nullptr;
 
+        _alloc_info.name.set_type_and_shape(_element_type, _shape);
+
         // allocate buffer and initialize objects from scratch
         const auto byte_size = ov::util::get_memory_size_safe(_element_type, _shape);
         OPENVINO_ASSERT(byte_size, "Cannot allocate memory for type: ", _element_type, " and shape: ", _shape);
