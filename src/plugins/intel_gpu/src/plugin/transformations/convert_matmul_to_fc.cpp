@@ -18,6 +18,7 @@
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/rt_info/decompression.hpp"
+#include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/utils/utils.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/subtract.hpp"
@@ -27,7 +28,7 @@
 
 namespace ov::intel_gpu {
 
-ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad) {
+ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad, bool keep_f16_weights) {
     using namespace ov::pass::pattern;
     auto static_rank_gt_1 = [](const ov::Output<ov::Node>& output) {
         const auto& r = output.get_partial_shape().rank();
@@ -121,8 +122,15 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
         // So in case of adding new operations that takes matmul inputs we need keep update fc_input_a and fc_input_b.
         bool is_convert = false;
         if (auto convert_node = ov::as_type_ptr<ov::op::v0::Convert>(fc_input_b.get_node_shared_ptr())) {
-            is_convert = true;
             fc_input_b = convert_node->input_value(0);
+            // FullyConnected reads f16 weights with f32 activations, so the f32 copy of the weights would only double their
+            // memory footprint and the memory traffic of weights-bound layers (e.g. LLM decoding).
+            const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(fc_input_b.get_node_shared_ptr());
+            const bool f16_weights = keep_f16_weights && weights && weights->get_element_type() == ov::element::f16 &&
+                                     convert_node->get_element_type() == ov::element::f32 &&
+                                     fc_input_a.get_element_type() == ov::element::f32 && ov::is_keep_const_precision(weights) &&
+                                     ov::pass::constant_folding_is_disabled(convert_node);
+            is_convert = !f16_weights;
         }
 
         auto transpose_node = ov::as_type_ptr<ov::op::v1::Transpose>(fc_input_b.get_node_shared_ptr());

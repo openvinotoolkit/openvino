@@ -1,0 +1,154 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+
+namespace {
+using ov::test::InputShape;
+
+using FCF16WeightsParams = std::tuple<InputShape,  // activations shape
+                                      ov::Shape,   // weights shape
+                                      bool>;       // transpose_b
+
+// f16 weights decompressed to f32 for a MatMul in a model inferred with f32 precision.
+class FCF16WeightsF32Inference : public testing::WithParamInterface<FCF16WeightsParams>, virtual public ov::test::SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<FCF16WeightsParams>& obj) {
+        const auto& [input_shape, weights_shape, transpose_b] = obj.param;
+        std::ostringstream result;
+        result << "IS=" << ov::test::utils::partialShape2str({input_shape.first}) << "_TS=";
+        for (const auto& shape : input_shape.second) {
+            result << ov::test::utils::vec2str(shape) << "_";
+        }
+        result << "W=" << ov::test::utils::vec2str(weights_shape) << "_transpose_b=" << transpose_b;
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        const auto& [input_shape, weights_shape, transpose_b] = GetParam();
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        configuration[ov::hint::inference_precision.name()] = ov::element::f32.get_type_name();
+        // The weights are f16, so the f32 reference only differs by the f32 accumulation order.
+        abs_threshold = 1e-3;
+        rel_threshold = 1e-3;
+
+        init_input_shapes({input_shape});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        auto weights_tensor = ov::test::utils::create_and_fill_tensor(ov::element::f16, weights_shape, ov::test::utils::InputGenerateData(-1, 2, 1000, 1));
+        auto weights = std::make_shared<ov::op::v0::Constant>(weights_tensor);
+        auto convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input, convert, false, transpose_b);
+        function = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input}, "FCF16WeightsF32Inference");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
+        inputs.clear();
+        const auto& input = function->input(0);
+        inputs.insert(
+            {input.get_node_shared_ptr(),
+             ov::test::utils::create_and_fill_tensor(ov::element::f32, target_input_static_shapes[0], ov::test::utils::InputGenerateData(-1, 2, 1000, 1))});
+    }
+
+    void check_results() {
+        const auto nodes = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"FullyConnected"});
+        ASSERT_EQ(nodes.size(), 1u);
+        const auto& info = nodes.front()->get_rt_info();
+        ASSERT_NE(info.find("weights_precision"), info.end());
+        EXPECT_EQ(info.at("weights_precision").as<std::string>(), ov::element::f16.get_type_name());
+    }
+};
+
+TEST_P(FCF16WeightsF32Inference, Inference) {
+    run();
+    check_results();
+}
+
+const std::vector<InputShape> input_shapes = {
+    {{-1, -1, 128}, {{1, 1, 128}, {1, 17, 128}, {1, 512, 128}, {1, 1, 128}}},
+    {{2, 33, 128}, {{2, 33, 128}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_FCF16WeightsF32Inference,
+                         FCF16WeightsF32Inference,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes), ::testing::Values(ov::Shape{96, 128}), ::testing::Values(true)),
+                         FCF16WeightsF32Inference::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_FCF16WeightsF32Inference_NonTransposed,
+                         FCF16WeightsF32Inference,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes), ::testing::Values(ov::Shape{128, 96}), ::testing::Values(false)),
+                         FCF16WeightsF32Inference::getTestCaseName);
+
+// Weights tied between the embedding Gather and the output MatMul, e.g. embed_tokens and lm_head of an LLM.
+class FCF16TiedWeightsF32Inference : public testing::WithParamInterface<InputShape>, virtual public ov::test::SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<InputShape>& obj) {
+        std::ostringstream result;
+        result << "IS=" << ov::test::utils::partialShape2str({obj.param.first}) << "_TS=";
+        for (const auto& shape : obj.param.second) {
+            result << ov::test::utils::vec2str(shape) << "_";
+        }
+        return result.str();
+    }
+
+protected:
+    static constexpr size_t vocab_size = 96;
+
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        configuration[ov::hint::inference_precision.name()] = ov::element::f32.get_type_name();
+        abs_threshold = 1e-3;
+        rel_threshold = 1e-3;
+
+        init_input_shapes({GetParam()});
+        auto ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, inputDynamicShapes[0]);
+        auto weights_tensor =
+            ov::test::utils::create_and_fill_tensor(ov::element::f16, ov::Shape{vocab_size, 128}, ov::test::utils::InputGenerateData(-1, 2, 1000, 1));
+        auto weights = std::make_shared<ov::op::v0::Constant>(weights_tensor);
+        auto convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+        auto embeddings = std::make_shared<ov::op::v8::Gather>(convert, ids, axis);
+        auto logits = std::make_shared<ov::op::v0::MatMul>(embeddings, convert, false, true);
+        function = std::make_shared<ov::Model>(ov::OutputVector{logits}, ov::ParameterVector{ids}, "FCF16TiedWeightsF32Inference");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
+        inputs.clear();
+        const auto& input = function->input(0);
+        inputs.insert(
+            {input.get_node_shared_ptr(),
+             ov::test::utils::create_and_fill_tensor(ov::element::i64, target_input_static_shapes[0], ov::test::utils::InputGenerateData(0, vocab_size))});
+    }
+
+    void check_results() {
+        const auto runtime_model = compiledModel.get_runtime_model();
+        const auto fc_nodes = ov::test::GetNodesWithTypes(runtime_model, {"FullyConnected"});
+        ASSERT_EQ(fc_nodes.size(), 1u);
+        const auto& info = fc_nodes.front()->get_rt_info();
+        ASSERT_NE(info.find("weights_precision"), info.end());
+        EXPECT_EQ(info.at("weights_precision").as<std::string>(), ov::element::f16.get_type_name());
+        // The Gather reads the same f16 weights instead of an f32 copy.
+        const auto gather_nodes = ov::test::GetNodesWithTypes(runtime_model, {"Gather"});
+        ASSERT_EQ(gather_nodes.size(), 1u);
+        EXPECT_EQ(gather_nodes.front()->get_rt_info().at(ov::exec_model_info::RUNTIME_PRECISION).as<std::string>(), ov::element::f16.get_type_name());
+    }
+};
+
+TEST_P(FCF16TiedWeightsF32Inference, Inference) {
+    run();
+    check_results();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_FCF16TiedWeightsF32Inference,
+                         FCF16TiedWeightsF32Inference,
+                         ::testing::Values(InputShape{{-1, -1}, {{1, 1}, {1, 17}, {2, 5}}}),
+                         FCF16TiedWeightsF32Inference::getTestCaseName);
+}  // namespace
