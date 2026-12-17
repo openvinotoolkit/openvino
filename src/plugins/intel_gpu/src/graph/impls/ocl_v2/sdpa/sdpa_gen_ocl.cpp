@@ -1920,6 +1920,8 @@ void add_plain_compressed_jit(JitConstants& jit, const jit_inputs& in) {
     // A bf16 scale (a bf16 query's) is ushort, its bits; the kernel must widen it, not convert the integer.
     if (key_cache_comp_scale.data_type == ov::element::bf16) {
         jit.make("KEY_SCALES_IS_BF16", 1);
+    } else if (key_cache_comp_scale.data_type == ov::element::f32) {
+        jit.make("KEY_SCALES_IS_F32", 1);
     }
     if (value_cache_comp_scale.data_type == ov::element::bf16) {
         jit.make("VAL_SCALES_IS_BF16", 1);

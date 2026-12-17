@@ -239,6 +239,14 @@ TEST(type_prop, group_query_attention_invalid_query_rank) {
                     HasSubstr("Rank of `query` input"));
 }
 
+TEST(type_prop, group_query_attention_rejects_incomplete_head_group) {
+    auto args = make_valid_gqa_args();
+    args[0] = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{1, 5, 4, 8});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<op::internal::GroupQueryAttention>(args, 5, 2, 1.0f, false, false),
+                    ov::NodeValidationFailure,
+                    HasSubstr("num_heads to be divisible by kv_num_heads"));
+}
+
 TEST(type_prop, group_query_attention_do_rotary_requires_cos_sin) {
     const auto args = make_valid_gqa_args();
 
@@ -288,9 +296,16 @@ TEST(type_prop, group_query_attention_rotary_dim_dynamic_cos_with_static_head_si
     args.push_back(cos_cache);
     args.push_back(sin_cache);
 
+    const auto op = std::make_shared<op::internal::GroupQueryAttention>(args, 6, 2, 1.0f, true, false);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 4, 48}));
+}
+
+TEST(type_prop, group_query_attention_rejects_mismatched_rotary_tables) {
+    auto args = make_valid_gqa_rotary_args();
+    args[8] = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{16, 1});
     OV_EXPECT_THROW(std::ignore = std::make_shared<op::internal::GroupQueryAttention>(args, 6, 2, 1.0f, true, false),
                     ov::NodeValidationFailure,
-                    HasSubstr("must be statically known"));
+                    HasSubstr("cos_cache and sin_cache"));
 }
 
 TEST(type_prop, group_query_attention_quant_type_enum_names) {

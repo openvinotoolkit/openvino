@@ -28,12 +28,13 @@ public:
         bool input_BLHxS = false;   // true implies that input is [B,L,H*S]
         bool output_BLHxS = false;  // true implies that output is [B,L,H*S]
 
-        bool fuse_causal_attn = false;     // fuse causal mask and attn mask into attn_mask
-        bool is_causal = false;            // apply causal mask internally
-        bool fuse_concat = false;          // fuse (concat->sdp) ==> sdp
-        std::vector<size_t> permute_axes;  // not empty means input has transpose. output of permutation is [B,H,L,S]
-                                           // e.g. [L,B,H,S] -> permute[1, 2, 0, 3] ->[B, H, L, S]
-        std::vector<size_t> order_HS;      // Reshape[B,L,H*S]->B,L,H,S], H,S are fixed value, when input_BLHxS is true.
+        bool fuse_causal_attn = false;      // fuse causal mask and attn mask into attn_mask
+        bool is_causal = false;             // apply causal mask internally
+        bool fuse_concat = false;           // fuse (concat->sdp) ==> sdp
+        bool has_valid_kv_lengths = false;  // last input holds per-batch valid KV row counts (stateless, !fuse_concat)
+        std::vector<size_t> permute_axes;   // not empty means input has transpose. output of permutation is [B,H,L,S]
+                                            // e.g. [L,B,H,S] -> permute[1, 2, 0, 3] ->[B, H, L, S]
+        std::vector<size_t> order_HS;  // Reshape[B,L,H*S]->B,L,H,S], H,S are fixed value, when input_BLHxS is true.
     };
 
     ScaledDotProductAttentionWithKVCache(const OutputVector& args, Config cfg);

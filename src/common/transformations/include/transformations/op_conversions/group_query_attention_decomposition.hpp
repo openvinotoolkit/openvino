@@ -29,6 +29,9 @@ protected:
         bool should_quantize_kv = false;
         bool should_dequantize_kv = false;
         bool should_broadcast_kv = true;
+        bool sdpa_has_valid_prefix_view = false;
+        ov::Output<ov::Node> valid_cache_rows;
+        bool window_ends_at_visible_key = false;
         virtual ~KVCacheMetadata() = default;
     };
     struct KVCacheOutputs {
@@ -97,6 +100,7 @@ protected:
     std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<op::v3::ShapeOf>& shape,
                                              const std::vector<int>& dims);
     std::shared_ptr<ov::Node> get_dimensions(const ov::Output<ov::Node>& output, const std::vector<int>& dims);
+    void zero_kv_tail(ov::Output<ov::Node>& key, ov::Output<ov::Node>& value, const ov::Output<ov::Node>& valid_rows);
     // Resizes a rank-4 KV cache buffer (axis 2) to ORT's max(past_rows, total_sequence_length) capacity: trims an
     // overlap in the buffer's tail, or pads headroom past it with unspecified (zero) filler rows. past_rows is an
     // i64 [1] node (e.g. from ShapeOf(past), or a zero Constant when there is no past tensor to read).
@@ -145,7 +149,8 @@ protected:
                                                           const ov::element::Type& compute_type,
                                                           bool causal,
                                                           int64_t local_window_size,
-                                                          const ov::Output<ov::Node>& external_bias);
+                                                          const ov::Output<ov::Node>& external_bias,
+                                                          bool window_ends_at_visible_key);
     // attention_bias aligned to the mask's key columns: [num_heads, S, kv_len] from key col_offset (single batch) or
     // [B or 1, N or 1, S, kv_len] (batched), zero-padded past the bias width.
     std::shared_ptr<ov::Node> align_attention_bias(const ov::Output<ov::Node>& bias,

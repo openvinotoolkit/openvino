@@ -145,7 +145,14 @@ void GroupQueryAttention::validate_and_infer_types() {
 
     const auto is_present = [&](GroupQueryAttentionInputs input) {
         const auto pos = static_cast<size_t>(input);
-        return (pos < get_input_size()) && !ov::util::is_empty_constant_tensor(input_value(pos));
+        if (pos >= get_input_size())
+            return false;
+        if (!ov::util::is_empty_constant_tensor(input_value(pos)))
+            return true;
+        // A zero-row key or value is data in shared-KV mode, even after constant folding.
+        const auto& shape = get_input_partial_shape(pos);
+        return (input == GroupQueryAttentionInputs::KEY || input == GroupQueryAttentionInputs::VALUE) &&
+               shape.rank() == 4 && shape[2] == 0;
     };
     const auto is_typed_empty_past = [&](GroupQueryAttentionInputs input) {
         const auto pos = static_cast<size_t>(input);
@@ -214,6 +221,12 @@ void GroupQueryAttention::validate_and_infer_types() {
     NODE_VALIDATION_CHECK(this,
                           m_kv_num_heads > 0,
                           "GroupQueryAttention expects kv_num_heads > 0, got: ",
+                          m_kv_num_heads);
+    NODE_VALIDATION_CHECK(this,
+                          m_num_heads % m_kv_num_heads == 0,
+                          "GroupQueryAttention expects num_heads to be divisible by kv_num_heads, got ",
+                          m_num_heads,
+                          " and ",
                           m_kv_num_heads);
 
     // Base input checks in input_check-style form: required + rank/type whitelist.
@@ -374,22 +387,17 @@ void GroupQueryAttention::validate_and_infer_types() {
         // head_size; only the leading rotary_dim channels are rotated (see
         // GroupQueryAttentionDecomposition::rotaryEmbedding). Bound-check it here so an invalid model
         // fails with a diagnostic instead of a raw shape-inference crash inside the decomposition.
-        const auto cos_shape = get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::COS_CACHE));
-        const auto& cos_last_dim = cos_shape[1];
-        if (head_size.is_static()) {
+        auto table_shape = get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::COS_CACHE));
+        NODE_VALIDATION_CHECK(this,
+                              PartialShape::merge_into(
+                                  table_shape,
+                                  get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::SIN_CACHE))),
+                              "GroupQueryAttention: cos_cache and sin_cache must have compatible shapes.");
+        if (table_shape.rank().is_static() && head_size.get_interval().has_upper_bound()) {
             NODE_VALIDATION_CHECK(this,
-                                  cos_last_dim.is_static(),
-                                  "GroupQueryAttention: cos_cache last dimension must be statically known when "
-                                  "head_size is static, got cos_cache shape ",
-                                  cos_shape);
-            const auto rotary_dim = 2 * cos_last_dim.get_length();
-            NODE_VALIDATION_CHECK(this,
-                                  rotary_dim <= head_size.get_length(),
-                                  "GroupQueryAttention: rotary_dim (2 * cos_cache.shape[-1] = ",
-                                  rotary_dim,
-                                  ") must not exceed head_size (",
-                                  head_size.get_length(),
-                                  ")");
+                                  table_shape[1].get_min_length() <= head_size.get_max_length() / 2,
+                                  "GroupQueryAttention: rotary_dim (2 * rotary cache width) must not exceed head_size ",
+                                  head_size);
         }
     }
 
@@ -493,6 +501,10 @@ void GroupQueryAttention::validate_and_infer_types() {
     // present_key/present_value keep the past KV layout: kv head size may differ from query head size
     // when the cache is quantized (e.g. 4-bit values packed two per byte).
     const auto& key_ps = get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::KEY));
+    NODE_VALIDATION_CHECK(
+        this,
+        key_ps.compatible(get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::VALUE))),
+        "GroupQueryAttention expects key and value shapes to match.");
     const auto past_key_pos = static_cast<size_t>(GroupQueryAttentionInputs::PAST_KEY);
     const auto past_k_shape = has_past_layout
                                   ? get_input_partial_shape(past_key_pos)

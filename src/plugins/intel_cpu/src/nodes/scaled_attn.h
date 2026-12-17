@@ -102,6 +102,7 @@ private:
                              MemoryPtr presentk_input,
                              MemoryPtr presentv_input,
                              MemoryPtr beam_input,
+                             MemoryPtr valid_kv_lengths_input,
                              const PlainTensor& k_scale_zp,
                              const PlainTensor& v_scale_zp,
                              const ov::intel_cpu::CacheSpec& k_spec,
