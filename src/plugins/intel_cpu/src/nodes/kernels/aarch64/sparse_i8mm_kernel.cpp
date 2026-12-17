@@ -241,6 +241,24 @@ inline size_t packPixel1Branchless(const uint8_t* p0,
     return cnt;
 }
 
+inline int32x4_t requantize4(int32x4_t acc, const int32_t* bias, int32x4_t multiplier, int32x4_t shift) {
+    if (bias != nullptr) {
+        const int32x4_t biasValues = vld1q_s32(bias);
+        const int32x4_t sum = vaddq_s32(acc, biasValues);
+        if (vminvq_u32(vceqq_s32(sum, vqaddq_s32(acc, biasValues))) == 0) {
+            const int64x2_t lowProduct = vmlal_s32(vmull_s32(vget_low_s32(acc), vget_low_s32(multiplier)),
+                                                  vget_low_s32(biasValues),
+                                                  vget_low_s32(multiplier));
+            const int64x2_t highProduct = vmlal_high_s32(vmull_high_s32(acc, multiplier), biasValues, multiplier);
+            const int64x2_t low = vrshlq_s64(vshrq_n_s64(lowProduct, 31), vmovl_s32(vget_low_s32(shift)));
+            const int64x2_t high = vrshlq_s64(vshrq_n_s64(highProduct, 31), vmovl_high_s32(shift));
+            return vqmovn_high_s64(vqmovn_s64(low), high);
+        }
+        acc = sum;
+    }
+    return vrshlq_s32(vqdmulhq_s32(acc, multiplier), shift);
+}
+
 // ACL-compatible mixed-precision per-channel requantization for 16 consecutive output channels.
 inline void requantize16(const int32_t* __restrict__ acc,
                          const int32_t* __restrict__ bias,
@@ -263,14 +281,8 @@ inline void requantize16(const int32_t* __restrict__ acc,
             r0 = vaddq_s32(r0, vld1q_s32(corr + o0));
             r1 = vaddq_s32(r1, vld1q_s32(corr + o1));
         }
-        if (bias != nullptr) {
-            r0 = vaddq_s32(r0, vld1q_s32(bias + o0));
-            r1 = vaddq_s32(r1, vld1q_s32(bias + o1));
-        }
-        r0 = vqdmulhq_s32(r0, vld1q_s32(mult + o0));
-        r1 = vqdmulhq_s32(r1, vld1q_s32(mult + o1));
-        r0 = vrshlq_s32(r0, vld1q_s32(rsh + o0));
-        r1 = vrshlq_s32(r1, vld1q_s32(rsh + o1));
+        r0 = requantize4(r0, bias != nullptr ? bias + o0 : nullptr, vld1q_s32(mult + o0), vld1q_s32(rsh + o0));
+        r1 = requantize4(r1, bias != nullptr ? bias + o1 : nullptr, vld1q_s32(mult + o1), vld1q_s32(rsh + o1));
         r0 = vqaddq_s32(r0, vzp);
         r1 = vqaddq_s32(r1, vzp);
         r0 = vminq_s32(vmaxq_s32(r0, vmin), vmax);
