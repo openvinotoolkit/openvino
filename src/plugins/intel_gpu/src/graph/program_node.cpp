@@ -1810,10 +1810,18 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                     update_onednn_post_op_list(op_type, dep_idx, fmt, false, dims, dt);
                 } else if (is_type<fully_connected>()) {
                     auto input_size = this->as<fully_connected>().get_primitive()->input_size;
+                    const auto& in_pshape = in.get_partial_shape();
 
                     dnnl::memory::dims dims;
-                    for (size_t i = 0; i < input_size; i++) {
-                        dims.push_back(in.get_dim(i));
+                    if (get_program().is_new_shape_infer() && in_pshape.is_static() && in_pshape.size() < input_size) {
+                        dims.assign(input_size - in_pshape.size(), 1);
+                        for (const auto& d : in_pshape) {
+                            dims.push_back(d.get_length());
+                        }
+                    } else {
+                        for (size_t i = 0; i < input_size; i++) {
+                            dims.push_back(in.get_dim(i));
+                        }
                     }
 
                     dnnl::memory::data_type dt = onednn::convert_data_type(in.data_type);

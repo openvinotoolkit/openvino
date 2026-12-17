@@ -454,8 +454,9 @@ protected:
                     dnnl::algorithm alg;
                     dnnl::memory::desc desc;
                     post_ops.get_params_binary(static_cast<int>(onednn_post_op_idx), alg, desc);
+                    auto offset = onednn::get_offset(instance.get_input_layout(cur_post_ops[post_op_idx].mem_dep), desc);
                     args.insert({DNNL_ARG_ATTR_MULTIPLE_POST_OP(static_cast<int>(onednn_post_op_idx)) | DNNL_ARG_SRC_1,
-                                 binary_op_mem->get_onednn_memory(desc)});
+                                 binary_op_mem->get_onednn_memory(desc, offset)});
                     break;
                 }
 

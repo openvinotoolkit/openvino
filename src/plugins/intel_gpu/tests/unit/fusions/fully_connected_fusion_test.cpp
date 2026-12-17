@@ -1593,4 +1593,153 @@ TEST_P(fc_fp16_eltwise_sum_post_op_cap, activation_chain) {
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_eltwise_sum_post_op_cap, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
     fully_connected_test_params{ CASE_FC_FP16_1, 0, 0 },
 }));
+
+TEST(fc_onednn_fused_eltwise_lower_rank_peer, dynamic_4d_with_3d_mul) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP();
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t K = 64;
+    const int64_t N = 32;
+    auto weights_mem = engine.allocate_memory({{N, K}, data_types::f16, format::bfyx});
+    set_values(weights_mem, rg.generate_random_1d<ov::float16>(N * K, -1, 1));
+
+    auto build_topology = [&]() {
+        topology topo;
+        topo.add(input_layout("input", layout{ov::PartialShape{1, 1, -1, K}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("peer", layout{ov::PartialShape{1, -1, N}, data_types::f16, format::bfyx}));
+        topo.add(data("weights", weights_mem));
+        topo.add(fully_connected("fc_prim", input_info("input"), "weights", "", data_types::f16, 4, 2));
+        topo.add(activation("gelu", input_info("fc_prim"), activation_func::gelu_tanh));
+        topo.add(eltwise("mul", {input_info("gelu"), input_info("peer")}, eltwise_mode::prod));
+        topo.add(reorder("out", input_info("mul"), format::bfyx, data_types::f32));
+        return topo;
+    };
+
+    ExecutionConfig cfg_fused = get_test_default_config(engine);
+    cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg_fused.set_property(ov::intel_gpu::optimize_data(true));
+    cfg_fused.set_property(ov::intel_gpu::use_onednn(true));
+
+    ExecutionConfig cfg_ref = cfg_fused;
+    cfg_ref.set_property(ov::intel_gpu::optimize_data(false));
+
+    network net_fused(engine, build_topology(), cfg_fused);
+    network net_ref(engine, build_topology(), cfg_ref);
+
+    for (int64_t seq : {2, 1}) {
+        auto in_mem = engine.allocate_memory({{1, 1, seq, K}, data_types::f16, format::bfyx});
+        auto peer_mem = engine.allocate_memory({{1, seq, N}, data_types::f16, format::bfyx});
+        set_values(in_mem, rg.generate_random_1d<ov::float16>(seq * K, -1, 1));
+        set_values(peer_mem, rg.generate_random_1d<ov::float16>(seq * N, -2, 2));
+
+        net_fused.set_input_data("input", in_mem);
+        net_fused.set_input_data("peer", peer_mem);
+        net_ref.set_input_data("input", in_mem);
+        net_ref.set_input_data("peer", peer_mem);
+
+        auto out_fused = net_fused.execute().at("out").get_memory();
+        auto out_ref = net_ref.execute().at("out").get_memory();
+
+        cldnn::mem_lock<float> fused_ptr(out_fused, get_test_stream());
+        cldnn::mem_lock<float> ref_ptr(out_ref, get_test_stream());
+        ASSERT_EQ(fused_ptr.size(), ref_ptr.size());
+        for (size_t i = 0; i < ref_ptr.size(); ++i) {
+            ASSERT_NEAR(ref_ptr[i], fused_ptr[i], 5e-2f) << "Mismatch at seq=" << seq << " idx=" << i;
+        }
+    }
+
+    const auto& prog_nodes = net_fused.get_program()->get_processing_order();
+    bool mul_fused_into_fc = false;
+    for (const auto* node : prog_nodes) {
+        if (node->is_type<fully_connected>()) {
+            for (const auto& fd : node->get_fused_primitives()) {
+                if (fd.desc->id == "mul") {
+                    mul_fused_into_fc = true;
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(mul_fused_into_fc);
+}
+
+TEST(fc_onednn_fused_eltwise_lower_rank_peer, dynamic_4d_with_inplace_cropped_3d_mul) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP();
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t K = 64;
+    const int64_t N = 32;
+    const int64_t num_splits = 3;
+    auto weights_mem = engine.allocate_memory({{N, K}, data_types::f16, format::bfyx});
+    set_values(weights_mem, rg.generate_random_1d<ov::float16>(N * K, -1, 1));
+    auto axis_mem = engine.allocate_memory({ov::PartialShape{}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {0});
+
+    auto build_topology = [&]() {
+        topology topo;
+        topo.add(input_layout("input", layout{ov::PartialShape{1, 1, -1, K}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("peer_all", layout{ov::PartialShape{num_splits, -1, N}, data_types::f16, format::bfyx}));
+        topo.add(activation("peer_act", input_info("peer_all"), activation_func::relu));
+        topo.add(data("axis", axis_mem));
+        topo.add(crop("peer_slice", {input_info("peer_act"), input_info("axis")},
+                      tensor(1), tensor(batch(1), feature(0), spatial(0, 0)),
+                      crop_ngraph_op_mode::split, 1, /*axis=*/0, num_splits));
+        topo.add(data("weights", weights_mem));
+        topo.add(fully_connected("fc_prim", input_info("input"), "weights", "", data_types::f16, 4, 2));
+        topo.add(activation("gelu", input_info("fc_prim"), activation_func::gelu_tanh));
+        topo.add(eltwise("mul", {input_info("gelu"), input_info("peer_slice")}, eltwise_mode::prod));
+        topo.add(reorder("out", input_info("mul"), format::bfyx, data_types::f32));
+        return topo;
+    };
+
+    ExecutionConfig cfg_fused = get_test_default_config(engine);
+    cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg_fused.set_property(ov::intel_gpu::optimize_data(true));
+    cfg_fused.set_property(ov::intel_gpu::use_onednn(true));
+
+    ExecutionConfig cfg_ref = cfg_fused;
+    cfg_ref.set_property(ov::intel_gpu::optimize_data(false));
+
+    network net_fused(engine, build_topology(), cfg_fused);
+    network net_ref(engine, build_topology(), cfg_ref);
+
+    for (int64_t seq : {2, 1}) {
+        auto in_mem = engine.allocate_memory({{1, 1, seq, K}, data_types::f16, format::bfyx});
+        auto peer_all_mem = engine.allocate_memory({{num_splits, seq, N}, data_types::f16, format::bfyx});
+        set_values(in_mem, rg.generate_random_1d<ov::float16>(seq * K, -1, 1));
+        set_values(peer_all_mem, rg.generate_random_1d<ov::float16>(num_splits * seq * N, -2, 2));
+
+        net_fused.set_input_data("input", in_mem);
+        net_fused.set_input_data("peer_all", peer_all_mem);
+        net_ref.set_input_data("input", in_mem);
+        net_ref.set_input_data("peer_all", peer_all_mem);
+
+        auto out_fused = net_fused.execute().at("out").get_memory();
+        auto out_ref = net_ref.execute().at("out").get_memory();
+
+        cldnn::mem_lock<float> fused_ptr(out_fused, get_test_stream());
+        cldnn::mem_lock<float> ref_ptr(out_ref, get_test_stream());
+        ASSERT_EQ(fused_ptr.size(), ref_ptr.size());
+        for (size_t i = 0; i < ref_ptr.size(); ++i) {
+            ASSERT_NEAR(ref_ptr[i], fused_ptr[i], 5e-2f) << "Mismatch at seq=" << seq << " idx=" << i;
+        }
+    }
+
+    ASSERT_TRUE(net_fused.get_primitive("peer_slice")->get_node().can_be_optimized());
+    const auto& prog_nodes = net_fused.get_program()->get_processing_order();
+    bool mul_fused_into_fc = false;
+    for (const auto* node : prog_nodes) {
+        if (node->is_type<fully_connected>()) {
+            for (const auto& fd : node->get_fused_primitives()) {
+                if (fd.desc->id == "mul") {
+                    mul_fused_into_fc = true;
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(mul_fused_into_fc);
+}
 #endif  // ENABLE_ONEDNN_FOR_GPU
