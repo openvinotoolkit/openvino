@@ -1075,7 +1075,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         infer_precision = fallback_precision;
     }
     // Keep the existing dispatch by default: mixed weights can trade large-M GEMM throughput for faster decode.
-    const bool keep_fc_f16_weights = infer_precision == ov::element::f32 && device_info.supports_fp16 && ExecutionConfig::is_fc_f16_weights_enabled();
+    const bool keep_fc_f16_weights = infer_precision == ov::element::f32 && device_info.supports_fp16 && config.get_keep_fc_f16_weights();
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
                                   check_cm_jit_support(m_context->get_engine(), config);
     {

@@ -37,7 +37,6 @@
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
-#include "openvino/util/env_util.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "ov_ops/rms.hpp"
 #include "transformations/utils/utils.hpp"
@@ -47,10 +46,6 @@
 #endif
 
 namespace ov::intel_gpu {
-
-bool ExecutionConfig::is_fc_f16_weights_enabled() {
-    return ov::util::getenv_bool("OV_GPU_KEEP_FC_F16_WEIGHTS");
-}
 
 namespace {
 
@@ -247,6 +242,7 @@ void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTM
         apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
     }
     apply_rt_info_property(ov::intel_gpu::hint::dynamic_quantization_group_size_max, rt_info);
+    apply_rt_info_property(ov::intel_gpu::hint::keep_fc_f16_weights, rt_info);
 
     // WEIGHTS_PATH is used for the weightless cache mechanism which is used only as defined by
     // ov::util::is_weightless_enabled. Not setting WEIGHTS_PATH will result in not

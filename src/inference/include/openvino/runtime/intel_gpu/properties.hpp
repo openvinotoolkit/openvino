@@ -173,6 +173,16 @@ static constexpr Property<uint64_t, PropertyMutability::RW> dynamic_quantization
  */
 static constexpr Property<bool> enable_large_allocations{"GPU_ENABLE_LARGE_ALLOCATIONS"};
 
+/**
+ * @brief Turning on this key keeps f16 weights of FullyConnected layers in f16 when the model is inferred
+ * with f32 precision, instead of converting them to f32. Activations and accumulation remain f32.
+ * This halves the weights memory traffic and usually reduces LLM token generation latency,
+ * but may lower the throughput of large batch or long prompt FullyConnected layers.
+ * It has no effect with f16 inference precision or on devices without f16 support.
+ * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
+ */
+static constexpr Property<bool> keep_fc_f16_weights{"GPU_KEEP_FC_F16_WEIGHTS"};
+
 }  // namespace hint
 
 /**

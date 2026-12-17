@@ -491,6 +491,11 @@ def test_properties_ro(ov_property_ro, expected_value):
             ((True, True),),
         ),
         (
+            intel_gpu_hint.keep_fc_f16_weights,
+            "GPU_KEEP_FC_F16_WEIGHTS",
+            ((True, True),),
+        ),
+        (
             intel_npu.compilation_mode_params,
             "NPU_COMPILATION_MODE_PARAMS",
             (("optimization-level=1", "optimization-level=1"),),

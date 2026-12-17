@@ -36,8 +36,6 @@ struct ExecutionConfig : public ov::PluginConfig {
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
     void apply_weightless_options();
 
-    static bool is_fc_f16_weights_enabled();
-
     // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.
     bool visit_attributes(ov::AttributeVisitor& visitor);
 
