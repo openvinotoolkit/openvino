@@ -124,6 +124,7 @@
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
 #include "plugin/transformations/fuse_paged_gdn_gates.hpp"
+#include "plugin/transformations/fuse_paged_gdn_norm.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
@@ -2152,6 +2153,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         manager.register_pass<ov::intel_gpu::ConvertConvolutionToInternal>();
         manager.register_pass<ov::intel_gpu::FusePagedGatedDeltaNetGates>();
+        manager.register_pass<ov::intel_gpu::FusePagedGatedDeltaNetNorm>();
 
         // This pass should be done after asymmetric quantization matching as it can move zp subtraction upper in the graph
         manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMovPerChannel>();

@@ -5,6 +5,7 @@
 #include "paged_gated_delta_net.hpp"
 
 #include <string_view>
+#include <vector>
 
 #include "intel_gpu/primitives/paged_gated_delta_net.hpp"
 #include "paged_gated_delta_net_jit_utils.hpp"
@@ -179,7 +180,10 @@ protected:
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         Arguments args;
 
-        for (uint32_t i = 0; i < params.input_layouts.size(); i++) {
+        // The delta rule stages take the inputs up to the gate scale; gamma and z (fused_norm) are the norm stage's
+        const uint32_t input_count = params.typed_desc<paged_gated_delta_net>()->fused_norm ? static_cast<uint32_t>(paged_gated_delta_net::NORM_GAMMA)
+                                                                                            : static_cast<uint32_t>(params.input_layouts.size());
+        for (uint32_t i = 0; i < input_count; i++) {
             args.push_back({ArgumentDescriptor::Types::INPUT, i});
         }
 
@@ -210,6 +214,59 @@ protected:
             wgs.local = {1, 1, subgroup_size};
 
             set_kernel_scalars(params, sequences, kd);
+        }};
+    }
+};
+
+// Gated RMS norm of the output, in place (fused_norm), after whichever stage computed the delta rule
+class PagedGatedDeltaNetNormGenerator : public KernelGenerator {
+public:
+    PagedGatedDeltaNetNormGenerator() : KernelGenerator("paged_gated_delta_net_norm") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = KernelGenerator::get_jit_constants(params);
+        const auto desc = params.typed_desc<paged_gated_delta_net>();
+        const auto& v_shape = params.get_input_layout(paged_gated_delta_net::VALUE).get_partial_shape();
+
+        jit.make("V_HEAD_NUM", static_cast<size_t>(v_shape[1].get_length()));
+        jit.make("V_HEAD_DIM", static_cast<size_t>(v_shape[2].get_length()));
+        jit.make("SUBGROUP_SIZE", paged_gated_delta_net_jit::get_subgroup_size(params.get_device_info().arch));
+        jit.make("NORM_EPS", desc->norm_eps);
+
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        Arguments args;
+        args.push_back({ArgumentDescriptor::Types::INPUT, static_cast<uint32_t>(paged_gated_delta_net::NORM_GAMMA)});
+        args.push_back({ArgumentDescriptor::Types::INPUT, static_cast<uint32_t>(paged_gated_delta_net::Z)});
+        args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 1});
+        return args;
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
+            assert(!params.is_dynamic());
+            auto& wgs = kd.params.workGroups;
+            const auto& v_shape = params.get_input_layout(paged_gated_delta_net::VALUE).get_partial_shape();
+            const size_t tokens = params.get_output_layout(0).get_shape()[0];
+            const size_t subgroup_size = paged_gated_delta_net_jit::get_subgroup_size(params.get_device_info().arch);
+
+            wgs.global = {subgroup_size, static_cast<size_t>(v_shape[1].get_length()), tokens};
+            wgs.local = {subgroup_size, 1, 1};
+
+            // z is a crop of the fused projection output: its token pitch and first element
+            const auto& z_layout = params.input_layouts[paged_gated_delta_net::Z];
+            kd.params.scalars.clear();
+            for (const auto v : {layout_pitch(z_layout, 0), static_cast<int32_t>(z_layout.get_linear_offset())}) {
+                scalar_desc desc;
+                desc.t = scalar_desc::Types::INT32;
+                desc.v.s32 = v;
+                kd.params.scalars.push_back(desc);
+            }
         }};
     }
 };
@@ -303,10 +360,16 @@ public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::PagedGatedDeltaNetRefImpl)
 
     Stage::Ptr paged_gated_delta_net = make_stage<PagedGatedDeltaNetRefGenerator>();
+    Stage::Ptr norm = make_stage<PagedGatedDeltaNetNormGenerator>();
 
     PagedGatedDeltaNetRefImpl() : PrimitiveImplOCL(PagedGatedDeltaNetRef::get_type_info_static()) {}
     PagedGatedDeltaNetRefImpl(const program_node& node, const RuntimeParams& params) : PagedGatedDeltaNetRefImpl() {
         add_stage(paged_gated_delta_net, params);
+        if (params.typed_desc<cldnn::paged_gated_delta_net>()->fused_norm) {
+            add_stage(norm, params);
+            // add_stage() skips a stage whose kernel data cannot be built: without its norm the output would be wrong
+            OPENVINO_ASSERT(has_stage(norm), "[GPU] paged_gated_delta_net: the norm stage of fused_norm could not be created");
+        }
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
@@ -320,6 +383,7 @@ public:
 
     Stage::Ptr paged_gated_delta_net = make_stage<PagedGatedDeltaNetOptGenerator>();
     Stage::Ptr paged_gated_delta_net_short = make_stage<PagedGatedDeltaNetShortGenerator>();
+    Stage::Ptr norm = make_stage<PagedGatedDeltaNetNormGenerator>();
 
     PagedGatedDeltaNetOptImpl() : PrimitiveImplOCL(PagedGatedDeltaNetOpt::get_type_info_static()) {}
     PagedGatedDeltaNetOptImpl(const program_node& node, const RuntimeParams& params) : PagedGatedDeltaNetOptImpl() {
@@ -329,6 +393,11 @@ public:
         if (params.is_dynamic() || uses_short_stage(params)) {
             add_stage(paged_gated_delta_net_short, params);
         }
+        if (params.typed_desc<cldnn::paged_gated_delta_net>()->fused_norm) {
+            add_stage(norm, params);
+            // add_stage() skips a stage whose kernel data cannot be built: without its norm the output would be wrong
+            OPENVINO_ASSERT(has_stage(norm), "[GPU] paged_gated_delta_net: the norm stage of fused_norm could not be created");
+        }
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
@@ -337,7 +406,11 @@ public:
 
     // Indices in the order of make_stage().
     [[nodiscard]] std::vector<size_t> get_stages_execution_order(const RuntimeParams& params) const override {
-        return {has_stage(paged_gated_delta_net_short) && uses_short_stage(params) ? size_t{1} : size_t{0}};
+        std::vector<size_t> order{has_stage(paged_gated_delta_net_short) && uses_short_stage(params) ? size_t{1} : size_t{0}};
+        if (has_stage(norm)) {
+            order.push_back(2);  // the norm of the output, after the delta rule
+        }
+        return order;
     }
 };
 

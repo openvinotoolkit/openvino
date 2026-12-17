@@ -46,6 +46,17 @@ struct PagedGatedDeltaNetBase : public ImplementationManager {
             }
         }
 
+        if (node.as<paged_gated_delta_net>().get_primitive()->fused_norm) {
+            // the norm stage puts one value head row of v_head_dims values on the lanes of a subgroup
+            const auto& value_shape = node.get_input_layout(paged_gated_delta_net::VALUE).get_partial_shape();
+            const auto& device_info = node.get_program().get_engine().get_device_info();
+            const auto subgroup_size = static_cast<int64_t>(paged_gated_delta_net_jit::get_subgroup_size(device_info.arch));
+            if (value_shape.rank().is_dynamic() || value_shape.size() < 3 || value_shape[1].is_dynamic() || value_shape[2].is_dynamic() ||
+                (value_shape[2].get_length() % subgroup_size) != 0) {
+                return false;
+            }
+        }
+
         const auto& out_layout = node.get_output_layout(0);
         if (!one_of(out_layout.format, supported_fmts) || !one_of(out_layout.data_type, supported_real_types)) {
             return false;
