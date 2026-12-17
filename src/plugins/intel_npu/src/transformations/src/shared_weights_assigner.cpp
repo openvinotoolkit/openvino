@@ -54,12 +54,23 @@ void SharedWeightsAssigner::Statistic::set_partition_statistics(const Partitione
     }
 }
 
+void SharedWeightsAssigner::Statistic::set_already_shared_statistics(
+    const AlreadySharedConstants& already_shared_constants) {
+    already_shared_constants_count = already_shared_constants.size();
+    total_already_shared_constant_bytes = 0;
+    for (const auto& already_shared : already_shared_constants) {
+        total_already_shared_constant_bytes += already_shared.constant->get_byte_size();
+    }
+}
+
 std::string SharedWeightsAssigner::Statistic::to_string() const {
     std::ostringstream oss;
     oss << "collected_constants_count=" << collected_constants_count
         << ", constant_cannot_be_shared_count=" << constant_cannot_be_shared_count
         << ", total_shared_constant_bytes=" << total_shared_constant_bytes
         << ", total_non_shared_constant_bytes_released=" << total_non_shared_constant_bytes_released
+        << ", already_shared_constants_count=" << already_shared_constants_count
+        << ", total_already_shared_constant_bytes=" << total_already_shared_constant_bytes
         << ", partitions=" << partition_constant_counts.size() << " [";
     for (size_t i = 0; i < partition_constant_counts.size(); ++i) {
         if (i != 0) {
@@ -114,11 +125,16 @@ SharedWeightsAssigner::CollectResult SharedWeightsAssigner::collect_and_partitio
 
     CollectResult result;
 
-    auto [constants_to_share, constant_cannot_be_shared_count] = collect_weights_to_share(model);
-    result.statistic.set_collection_statistics(constants_to_share.size(), constant_cannot_be_shared_count);
+    auto [constants_to_share, already_shared_constants, constant_cannot_be_shared_count] =
+        collect_weights_to_share(model);
+    result.statistic.set_collection_statistics(constants_to_share.size() + already_shared_constants.size(),
+                                               constant_cannot_be_shared_count);
 
     result.partitioned_constants = partition_constants_by_size(std::move(constants_to_share));
     result.statistic.set_partition_statistics(result.partitioned_constants, m_min_relocate_bytes);
+
+    result.already_shared_constants = std::move(already_shared_constants);
+    result.statistic.set_already_shared_statistics(result.already_shared_constants);
 
     return result;
 }
@@ -185,11 +201,6 @@ bool SharedWeightsAssigner::constant_can_be_shared(const ov::op::v0::Constant& c
     if (constant.get_byte_size() < m_min_relocate_bytes) {
         return false;
     }
-    // Without a per-source limit every constant gets its own source, so there is nothing to exceed.
-    if (m_options.single_weight_shared_source_size_max &&
-        get_constant_aligned_size(constant) > *m_options.single_weight_shared_source_size_max) {
-        return false;
-    }
 
     bool needs_conversion = false;
     for (auto it = m_options.shared_device_contexts.begin();
@@ -208,14 +219,64 @@ bool SharedWeightsAssigner::constant_can_be_shared(const ov::op::v0::Constant& c
                 constant.get_output_element_type(0) == ov::element::i16) {
                 needs_conversion = true;
             }
+        } else if (ov::DeviceIDParser(device_context).get_device_name() == "NPU") {
+            // NPUW converts bf16 weights to f16 before partitioning: a shared bf16 constant would be replaced.
+            if (constant.get_output_element_type(0) == ov::element::bf16) {
+                needs_conversion = true;
+            }
         }
     }
     return !needs_conversion;
 }
 
-std::tuple<std::vector<SharedConstant>, size_t> SharedWeightsAssigner::collect_weights_to_share(
+bool SharedWeightsAssigner::constant_fits_source_limit(const ov::op::v0::Constant& constant) const {
+    // Without a per-source limit every constant gets its own source, so there is nothing to exceed.
+    return !m_options.single_weight_shared_source_size_max ||
+           get_constant_aligned_size(constant) <= *m_options.single_weight_shared_source_size_max;
+}
+
+std::optional<AlreadySharedConstant> SharedWeightsAssigner::as_page_aligned_mapped_constant(
+    const SharedConstant& constant) const {
+    // TODO/REVIEW: the detection relies on OpenVINO core internals. The IR frontend reading with mmap gives every
+    // constant a buffer whose descriptor is derived from the mapping descriptor: its source buffer is created by
+    // MMapDescriptor::get_source_buffer() as SharedBuffer<std::shared_ptr<void>> over the whole mapping, its source ID
+    // is the ID of the mapping and its constant ID is the offset in the mapping. A dedicated core query (e.g.
+    // "is this source a file mapping") would be more robust.
+    const auto source = ov::weight_sharing::Extension::get_constant_source_buffer(*constant);
+    if (!source) {
+        return std::nullopt;
+    }
+    const bool is_mapped =
+        dynamic_cast<const ::ov::SharedBuffer<std::shared_ptr<void>>*>(source.get()) != nullptr ||
+        dynamic_cast<const ::ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>*>(source.get()) != nullptr;
+    if (!is_mapped) {
+        return std::nullopt;
+    }
+
+    const auto source_id = ov::weight_sharing::Extension::get_constant_source_id(*constant);
+    if (source_id == ov::weight_sharing::invalid_source_id) {
+        // e.g. a read-write mapping has no ID: it cannot be referenced in a context
+        return std::nullopt;
+    }
+    const auto constant_id = ov::weight_sharing::Extension::get_constant_id(*constant);
+    const auto data = static_cast<const char*>(constant->get_data_ptr());
+    const auto source_begin = source->data_as<const char>();
+    // The constant must view the mapping at its constant ID (offset).
+    if (constant_id > source->size() || constant->get_byte_size() > source->size() - constant_id ||
+        data != source_begin + constant_id) {
+        return std::nullopt;
+    }
+    // A mapping starts at a page boundary; only the constants starting at a page boundary can be shared as they are.
+    if (reinterpret_cast<std::uintptr_t>(data) % m_min_relocate_bytes != 0) {
+        return std::nullopt;
+    }
+    return AlreadySharedConstant{constant, source, source_id, constant_id};
+}
+
+std::tuple<std::vector<SharedConstant>, AlreadySharedConstants, size_t> SharedWeightsAssigner::collect_weights_to_share(
     const std::shared_ptr<ov::Model>& model) const {
     std::vector<SharedConstant> constants_to_share;
+    AlreadySharedConstants already_shared_constants;
     size_t constant_cannot_be_shared_count = 0;
     for (const auto& op : model->get_ops()) {
         auto shared_weight_candidate = std::dynamic_pointer_cast<ov::op::v0::Constant>(op);
@@ -227,9 +288,18 @@ std::tuple<std::vector<SharedConstant>, size_t> SharedWeightsAssigner::collect_w
             ++constant_cannot_be_shared_count;
             continue;
         }
+        // Not copied, so the per-source limit does not apply
+        if (auto already_shared = as_page_aligned_mapped_constant(shared_weight_candidate)) {
+            already_shared_constants.push_back(std::move(*already_shared));
+            continue;
+        }
+        if (!constant_fits_source_limit(*shared_weight_candidate)) {
+            ++constant_cannot_be_shared_count;
+            continue;
+        }
         constants_to_share.push_back(shared_weight_candidate);
     }
-    return {constants_to_share, constant_cannot_be_shared_count};
+    return {constants_to_share, already_shared_constants, constant_cannot_be_shared_count};
 }
 
 PartitionedConstants SharedWeightsAssigner::partition_constants_by_size(std::vector<SharedConstant>&& constants) const {

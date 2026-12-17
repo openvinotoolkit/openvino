@@ -602,6 +602,8 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     // Identify based on compiler version, user config and pattern
     ctx.use_host_gather_quant = should_use_quantized_host_gather(model, npuw_props);
     ctx.subgraph_patterns = &combined_subgraph_patterns.value();
+    // Const LazyTensors of the constants registered in the shared context evaluate to views over the shared sources
+    ctx.weight_sharing_ctx = m_shared_ctx_ptr;
 
     ov::npuw::Partitioning partitioning;
     m_profile["partitioning"].record([&]() {

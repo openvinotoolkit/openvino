@@ -7,6 +7,7 @@
 #include <memory>
 #include <variant>
 
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -46,7 +47,9 @@ public:
                                    ov::npuw::weights::op::Subtract128>;
 
     LazyTensor() = default;
-    LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr);
+    // weight_sharing_ctx: the context of the shared weights (see op::Const), may be empty
+    LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr,
+               const std::shared_ptr<ov::weight_sharing::Context>& weight_sharing_ctx = nullptr);
     LazyTensor(const std::vector<LazyTensor>& to_concat, const std::size_t axis);  // construct from concat
     LazyTensor(const LazyTensor& cw,
                const LazyTensor& cz,
@@ -69,6 +72,11 @@ public:
     std::size_t get_hash() const;
     std::vector<Transform> get_transformations() const;
     void detach();
+
+    // TODO/REVIEW: Returns a new context holding only the entries of the shared weight this LazyTensor is (its
+    // source and its (source_id, constant_id) meta) to be merged into the weights bank context.
+    // Only a shared op::Const answers; transformations and non-shared constants return nullptr.
+    std::shared_ptr<ov::weight_sharing::Context> get_weight_sharing_ctx() const;
 
     struct Meta {
         ov::Shape shape;
@@ -96,7 +104,12 @@ public:
     static constexpr std::uint16_t kVersion = 0u;
 
     Const() = default;
-    explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n);
+    // A Const is *shared* when its constant is registered in weight_sharing_ctx (the constant's
+    // (source_id, constant_id) is in the weight registry and its source is alive in the context).
+    // A shared Const evaluates to a view over its source (no copy) and does not keep a copy of the
+    // constant for export.
+    explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n,
+                   const std::shared_ptr<ov::weight_sharing::Context>& weight_sharing_ctx = nullptr);
     std::size_t hash() const;
     bool operator==(const Const& other) const;
     ov::Tensor eval() const;
@@ -105,7 +118,13 @@ public:
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
+    bool is_shared() const;
+    std::shared_ptr<ov::weight_sharing::Context> get_weight_sharing_ctx() const;
+
 private:
+    ov::weight_sharing::WeightBuffer lock_shared_source() const;
+    ov::Tensor shared_view() const;
+
     // Checks the deserialized weight description (type/shape/offset/byte_size) against the
     // size of the weights storage it is about to be read from. Throws if it does not fit.
     void validate_weight_range(std::size_t weights_size) const;
@@ -124,6 +143,13 @@ private:
     // then made into LazyTensor during folding. We need to keep a copy of it,
     // so during weightless deserialization we can access it.
     mutable ov::Tensor m_copied_if_not_in_model;
+
+    // Shared weight (not serialized, see the constructor). The context is kept after detach(): a shared Const
+    // can still be evaluated through it while the owner of the sources keeps them alive.
+    std::shared_ptr<ov::weight_sharing::Context> m_weight_sharing_ctx = nullptr;
+    ov::weight_sharing::DataID m_source_id = ov::weight_sharing::invalid_source_id;
+    ov::weight_sharing::DataID m_constant_id = ov::weight_sharing::invalid_constant_id;
+    bool m_has_weightless_cache_attr = false;
 };
 
 class Concat {
