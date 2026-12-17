@@ -109,6 +109,12 @@ TEST(QSAIndexerTest, RejectsDimensionsThatCannotBeRepresented) {
     EXPECT_THROW(std::ignore = std::make_shared<QSAIndexer>(make_inputs(), config), ov::NodeValidationFailure);
 }
 
+TEST(QSAIndexerTest, ExistingAggregateConfigKeepsItsFieldOrder) {
+    const QSAIndexer::Config config{4, 2, 1, 0, 16, 1e-6F, 0.5F, true, true};
+    EXPECT_EQ(config.scale, 0.5F);
+    EXPECT_FALSE(config.dsa_kpool);
+}
+
 TEST(QSAIndexerTest, DsaKpoolInputsShareTheActivationType) {
     using In = QSAIndexer::InputIdx;
     // DSA k-pool mode: [key | gate] raw rows, no RoPE, and the pool_ape and head_weights inputs.
@@ -131,6 +137,12 @@ TEST(QSAIndexerTest, DsaKpoolInputsShareTheActivationType) {
                                 std::make_shared<Parameter>(type, PartialShape{16, 4}),
                                 std::make_shared<Parameter>(type, PartialShape{2, 3, 2})};
     };
+    auto dynamic_inputs = make_dsa_inputs(ov::element::dynamic);
+    for (const auto idx : {In::POOL_APE, In::HEAD_WEIGHTS}) {
+        dynamic_inputs[idx] = std::make_shared<Parameter>(ov::element::i32, dynamic_inputs[idx].get_partial_shape());
+    }
+    EXPECT_THROW(std::ignore = std::make_shared<QSAIndexer>(dynamic_inputs, config), ov::NodeValidationFailure);
+
     const auto indexer = std::make_shared<QSAIndexer>(make_dsa_inputs(ov::element::f16), config);
     EXPECT_EQ(indexer->get_output_partial_shape(0), (PartialShape{2, 1, 3, 2}));
     EXPECT_EQ(indexer->get_output_partial_shape(QSAIndexer::OutputIdx::PAST_INCOMPLETE_RAW_K),

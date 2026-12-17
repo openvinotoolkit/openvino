@@ -4158,6 +4158,115 @@ void run_dsa_dense_test(size_t Hiq, size_t Di, size_t block_topk, const std::vec
 
 }  // namespace
 
+TEST(qsa_ops_gpu_test, dsa_paged_decode_completes_partial_block_on_remapped_page) {
+    if (!qsa_ops_available()) {
+        GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
+    }
+    auto& engine = get_test_engine();
+    constexpr size_t D = 16, W = 2 * D, H = 4, r = 4, page = 16, spp = page / r, tokens = page + r;
+    const std::vector<int32_t> pages{1, 0};
+    auto raw_cache = make_f16(engine, {2, 1, page, W}, std::vector<float>(2 * page * W, -1.f));
+    auto summaries = make_f16(engine, {2, 1, spp, D}, std::vector<float>(2 * spp * D, -1.f));
+    std::vector<float> raw(tokens * W), ape(D * r);
+    for (size_t c = 0; c < D; ++c) {
+        ape[c * r + 1] = 0.5f;
+        for (size_t p = 0; p < tokens; ++p) {
+            // Opposite slopes on the two scored channels. Every input is exactly representable in f16.
+            raw[p * W + c] = static_cast<float>(c == 1 ? tokens - p : p) / 8.f;
+            raw[p * W + D + c] = static_cast<float>((p + c) % r) / 2.f;
+        }
+    }
+    ov::op::internal::PagedQSAIndexer::Config cfg;
+    cfg.key_block_size = r;
+    cfg.block_topk = 2;
+    cfg.indexer_head_dim = D;
+    cfg.scale = 1.f;
+    cfg.query_norm = false;
+    cfg.query_rope = false;
+    cfg.dsa_kpool = true;
+
+    // Reuse the same device caches. Decode must read the last three prefill rows from physical page zero.
+    for (const size_t past : {size_t{0}, tokens - 1}) {
+        const size_t n = past ? 1 : tokens - 1;
+        const auto q = I(n);
+        std::vector<float> query(n * H * D), weights(n * H);
+        for (size_t i = 0; i < n; ++i) {
+            query[i * H * D] = query[(i * H + 1) * D + 1] = 1.f;
+            weights[i * H] = past ? 2.f : 0.25f;
+            weights[i * H + 1] = past ? 0.25f : 2.f;
+        }
+        topology topo;
+        std::vector<input_info> args;
+        std::vector<std::pair<primitive_id, memory::ptr>> bindings;
+        const auto bind_input = [&](const primitive_id& id, const memory::ptr& mem) {
+            topo.add(input_layout(id, mem->get_layout()));
+            args.emplace_back(id);
+            bindings.emplace_back(id, mem);
+        };
+        const auto empty = [&](const ov::PartialShape& shape) {
+            return engine.allocate_memory(layout{shape, data_types::f16, format::bfyx});
+        };
+        bind_input("index_query", make_f16(engine, {q, H * D}, query));
+        bind_input("raw_index_keys", make_f16(engine, {q, W}, std::vector<float>(raw.begin() + past * W, raw.begin() + (past + n) * W)));
+        bind_input("rope_cos", empty({q, 0}));
+        bind_input("rope_sin", empty({q, 0}));
+        bind_input("q_norm", make_f16(engine, {D}, std::vector<float>(D, 1.f)));
+        bind_input("k_norm", make_f16(engine, {D}, std::vector<float>(D, 1.f)));
+        bind_input("past_lens", make_i32(engine, {1}, {static_cast<int32_t>(past)}));
+        bind_input("subsequence_begins", make_i32(engine, {2}, {0, static_cast<int32_t>(n)}));
+        bind_input("block_indices", make_i32(engine, {2}, pages));
+        bind_input("block_indices_begins", make_i32(engine, {2}, {0, 2}));
+        bind_input("raw_k_cache", raw_cache);
+        bind_input("rope_cache", empty({2, spp, 0}));
+        bind_input("block_index_keys_cache", summaries);
+        bind_input("pool_ape", make_f16(engine, {D, r}, ape));
+        bind_input("head_weights", make_f16(engine, {q, H}, weights));
+        ASSERT_EQ(args.size(), PagedIn::COUNT_DSA);
+        topo.add(paged_qsa_indexer("indexer", args, cfg));
+        auto net = make_network(engine, topo, false);
+        for (const auto& [id, mem] : bindings) {
+            net->set_input_data(id, mem);
+        }
+        net->execute();
+        net->get_stream().finish();
+        const auto cached = read_f16(raw_cache);
+        const auto pooled = read_f16(summaries);
+        const auto indexer = net->get_primitive("indexer");
+        const auto sel = read_i32(indexer->output_memory_ptr(0));
+        const auto counts = read_i32(indexer->output_memory_ptr(1));
+        ASSERT_GE(cached.size(), 2 * page * W);
+        ASSERT_GE(pooled.size(), 2 * spp * D);
+        ASSERT_GE(sel.size(), n * cfg.block_topk);
+        ASSERT_GE(counts.size(), n);
+        for (size_t p = 0; p < past + n; ++p) {
+            const size_t slot = pages[p / page] * page + p % page;
+            for (size_t c = 0; c < W; ++c) {
+                ASSERT_EQ(cached[slot * W + c], raw[p * W + c]) << "token " << p << " channel " << c;
+            }
+        }
+        for (size_t b = 0; b < (past + n) / r; ++b) {
+            const auto row = raw.data() + b * r * W;
+            const auto expected = dsa_pool({row, row + W, row + 2 * W, row + 3 * W}, ape, D, r);
+            const size_t slot = pages[b / spp] * spp + b % spp;
+            for (size_t c = 0; c < D; ++c) {
+                EXPECT_NEAR(pooled[slot * D + c], expected[c], 0.003f) << "block " << b << " channel " << c;
+            }
+        }
+        // Prefill favors the decreasing channel (earliest blocks), decode the increasing one (latest blocks).
+        for (size_t i = 0; i < n; ++i) {
+            const size_t visible = (past + i + 1) / r;
+            const auto count = std::min(visible, cfg.block_topk);
+            ASSERT_EQ(counts[i], static_cast<int32_t>(count));
+            std::set<int32_t> expected;
+            for (size_t j = 0; j < count; ++j) {
+                expected.insert(static_cast<int32_t>(past ? visible - 1 - j : j));
+            }
+            const auto first = sel.begin() + i * cfg.block_topk;
+            EXPECT_EQ(std::set<int32_t>(first, first + count), expected) << "token " << past + i;
+        }
+    }
+}
+
 // A decode step that completes a block from three staged rows and the new one, next to a row that only stages.
 TEST(qsa_ops_gpu_test, dsa_dense_decode_pools_staged_and_new_rows) {
     run_dsa_dense_test(4, 16, 2, {11, 13}, 1);
