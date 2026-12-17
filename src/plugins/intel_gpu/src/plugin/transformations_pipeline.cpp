@@ -154,6 +154,8 @@
 #include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
+#include "plugin/transformations/scaled_glu_fusion.hpp"
+#include "plugin/transformations/fuse_scalar_multiply_into_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
 #include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
 #include "plugin/transformations/increase_rms_input_precision.hpp"
@@ -1038,6 +1040,8 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
 
     if (activations_scale_factor > 0.F && infer_precision == ov::element::f16) {
         manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
+        // The GPU RMS kernels accumulate in FP32, so the scale-downs kept in front of RMS norms are not needed.
+        manager.register_pass<ov::intel_gpu::FuseScalarMultiplyIntoRMS>();
     }
 
     manager.run_passes(func);
@@ -2104,6 +2108,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::ExpandBroadcastReshapeSDPAFusion>();
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 
+        // ActivationsScaling leaves a scalar Multiply in front of the gate activation, which GLUFusion does not match.
+        if (infer_precision == ov::element::f16 && config.get_activations_scale_factor() > 0.F) {
+            manager.register_pass<ov::intel_gpu::ScaledGLUFusion>();
+        }
         manager.register_pass<ov::pass::GLUFusion>();
         // SparseAttention becomes the GPU SparseSDPA op, whose caches IndirectKVCache and KVCacheCompression handle.
         manager.register_pass<ov::intel_gpu::ConvertSparseAttentionToInternal>();

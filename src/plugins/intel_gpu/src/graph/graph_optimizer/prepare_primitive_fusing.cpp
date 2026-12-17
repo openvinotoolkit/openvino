@@ -262,6 +262,10 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
         if (node->get_dependencies().size() > 1) {
             continue;
         }
+        // The FC and GatherMatmul kernels with a fused swiglu do not apply its activations scale factor.
+        if (swiglu_prim->scale_factor > 0.0F) {
+            continue;
+        }
         if (swiglu_prim->glu_type != ov::op::internal::GLU::GluType::Swish ||
             (swiglu_prim->axis != -1 && swiglu_prim->axis != static_cast<int64_t>(node->get_output_layout(false).get_partial_shape().size()) - 1)) {
             continue;

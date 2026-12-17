@@ -31,6 +31,7 @@ public:
     /// \param swiglu_beta Swiglu beta (default : 1.0f)
     /// \param up_add_val Value added to up (default : 0.0f)
     /// \param output_type Output element type
+    /// \param scale_factor Activations scale factor of the input; the result is act(s * gate) * up (default : -1.0f, off)
     SwiGluWithClamp(const ov::Output<Node>& data,
                     int64_t axis,
                     int64_t glu_stride,
@@ -40,7 +41,8 @@ public:
                     float clamp_max,
                     float swiglu_beta = 1.0F,
                     float up_add_val = 0.0F,
-                    ov::element::Type output_type = ov::element::dynamic);
+                    ov::element::Type output_type = ov::element::dynamic,
+                    float scale_factor = -1.0F);
 
     void validate_and_infer_types() override;
 
@@ -70,6 +72,9 @@ public:
     float get_up_add_val() const {
         return m_up_add_val;
     }
+    float get_scale_factor() const {
+        return m_scale_factor;
+    }
     void set_axis(int64_t axis) {
         m_axis = axis;
     }
@@ -94,6 +99,9 @@ public:
     void set_up_add_val(float val) {
         m_up_add_val = val;
     }
+    void set_scale_factor(float scale_factor) {
+        m_scale_factor = scale_factor;
+    }
 
 private:
     int64_t m_axis = 0;
@@ -105,6 +113,7 @@ private:
     float m_swiglu_beta = 1.0F;
     float m_up_add_val = 0.0F;
     ov::element::Type m_output_type;
+    float m_scale_factor = -1.0F;
 };
 
 std::vector<ov::PartialShape> shape_infer(const ov::intel_gpu::op::SwiGluWithClamp* op,

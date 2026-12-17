@@ -14,6 +14,7 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
+#include "intel_gpu/primitives/gather_matmul.hpp"
 #include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/pooling.hpp"
 #include "intel_gpu/primitives/scatter_update.hpp"
@@ -1529,6 +1530,55 @@ TEST(prepare_primitive_fusing, dont_fuse_bias_to_fc_with_fused_swiglu) {
     }
     SCOPED_TRACE("dynamic FC");
     check_bias_not_fused(ov::PartialShape{-1, 8}, 16, ov::PartialShape{1, 16}, true);
+}
+
+// A swiglu with an activations scale factor (ScaledGLUFusion) computes act(s * gate) * up. The GatherMatmul and FC
+// kernels with a fused swiglu do not apply the scale factor, so fuse_swiglu keeps such a swiglu a separate node.
+TEST(prepare_primitive_fusing, dont_fuse_scaled_swiglu_to_gather_matmul) {
+    auto& engine = get_test_engine();
+    if (engine.get_device_info().execution_units_count < 128) {
+        GTEST_SKIP() << "fuse_swiglu fuses only on GPUs with 128 or more EUs";
+    }
+
+    // GatherMatmul with f16 data and u4 weights [experts, 2N, K] -> swiglu -> [top_k, tokens, N]
+    auto swiglu_is_fused = [&](float scale_factor) {
+        const int64_t experts = 4;
+        const int64_t k = 128;
+        const int64_t n = 64;
+        auto weights = engine.allocate_memory({ov::PartialShape{experts, 2 * n, k}, data_types::u4, format::bfyx});
+        auto scales = engine.allocate_memory({ov::PartialShape{experts, 2 * n, 1}, data_types::f16, format::bfyx});
+        auto bias = engine.allocate_memory({ov::PartialShape{1}, data_types::u8, format::bfyx});
+        auto zp = engine.allocate_memory({ov::PartialShape{1}, data_types::u8, format::bfyx});
+
+        topology topology;
+        topology.add(input_layout("input", layout{ov::PartialShape{1, 4, k}, data_types::f16, format::bfyx}));
+        topology.add(input_layout("indices", layout{ov::PartialShape{4, 2}, data_types::i32, format::bfyx}));
+        topology.add(data("weights", weights));
+        topology.add(data("bias", bias));
+        topology.add(data("scales", scales));
+        topology.add(data("zp", zp));
+        const std::vector<input_info> bgm_inputs =
+            {input_info("input"), input_info("weights"), input_info("indices"), input_info("bias"), input_info("scales"), input_info("zp")};
+        topology.add(gather_matmul("bgm", bgm_inputs, false, false, 1));
+        topology.add(swiglu("swiglu", input_info("bgm"), -1, n, ov::op::internal::GLU::GluType::Swish, 0, std::numeric_limits<float>::lowest(),
+                            std::numeric_limits<float>::max(), 1.0f, 0.0f, tensor(), scale_factor));
+        topology.add(reorder("reorder", input_info("swiglu"), format::bfyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        auto prog = program::build_program(engine, topology, config, false, true);
+        program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog);
+
+        const auto& fused_prims = prog->get_node("bgm").get_fused_primitives();
+        const bool fused = std::any_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& f_desc) {
+            return f_desc.is_type<swiglu>();
+        });
+        EXPECT_NE(fused, has_node(*prog, "swiglu"));
+        return fused;
+    };
+
+    EXPECT_TRUE(swiglu_is_fused(-1.0f));
+    EXPECT_FALSE(swiglu_is_fused(4.0f));
 }
 
 TEST(prepare_primitive_fusing, dont_combine_biases_shared_with_other_users) {

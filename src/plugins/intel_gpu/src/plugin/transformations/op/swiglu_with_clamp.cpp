@@ -18,7 +18,8 @@ SwiGluWithClamp::SwiGluWithClamp(const ov::Output<Node>& data,
                                  float clamp_max,
                                  float swiglu_beta,
                                  float up_add_val,
-                                 const ov::element::Type output_type)
+                                 const ov::element::Type output_type,
+                                 float scale_factor)
     : Op({data}),
       m_axis(axis),
       m_glu_stride(glu_stride),
@@ -28,7 +29,8 @@ SwiGluWithClamp::SwiGluWithClamp(const ov::Output<Node>& data,
       m_clamp_max(clamp_max),
       m_swiglu_beta(swiglu_beta),
       m_up_add_val(up_add_val),
-      m_output_type(output_type) {
+      m_output_type(output_type),
+      m_scale_factor(scale_factor) {
     validate_and_infer_types();
 }
 
@@ -76,7 +78,8 @@ std::shared_ptr<ov::Node> SwiGluWithClamp::clone_with_new_inputs(const ov::Outpu
                                              m_clamp_max,
                                              m_swiglu_beta,
                                              m_up_add_val,
-                                             m_output_type);
+                                             m_output_type,
+                                             m_scale_factor);
 }
 
 }  // namespace ov::intel_gpu::op
