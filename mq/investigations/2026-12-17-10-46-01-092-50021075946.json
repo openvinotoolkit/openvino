@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-10-46-01-092-50021075946",
+  "timestamp": "2026-12-17T10:46:01Z",
+  "run_id": "50021075946",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50021075946",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+  "pr_number": "41193",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41193",
+  "author": "pereanub",
+  "category": "Infrastructure",
+  "title": "Windows self-hosted runner job fails with no error logged; log stream stops mid-step and a step is left in_progress",
+  "signature": "self hosted windows build runner job marked failed with no error logged in job output last log line minutes before job completion time|Infrastructure",
+  "signature_hash": "b78186403f39634d",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Job ran 61 min on aks-win-32-cores-64gb-build runner; 'Cmake build - OpenVINO' left in_progress with no conclusion when the job was finalized as failure; job log not downloadable"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_debug",
+      "conclusion": "failure",
+      "symptom": "'Check status of all jobs' exits 1 because it aggregates Build / Build, which failed"
+    }
+  ],
+  "key_errors": [
+    "Build / Build step timeline: 'CMake configure' success at 09:45:15Z; 'Cmake build - OpenVINO' status in_progress from 09:45:16Z with no conclusion; job completed 10:37:04Z with conclusion failure; job timeout is 180 min, so not a timeout",
+    "Build / Build log: '(log download failed)' in pre-analysis; get_job_logs was blocked by an integrity policy filter",
+    "ci/gha_overall_status_windows_debug log line 54: ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The Build / Build job was lost while the 'Cmake build - OpenVINO' step was running. The step never reported a conclusion, the job was finalized as failure after 61 minutes (below the 180-minute job timeout), and its log could not be downloaded. No step reports a compiler, linker, or test error, so the available evidence does not tie the failure to the PR's NPU changes. The overall-status job failed only because it aggregates Build / Build. The pattern matches signature b78186403f39634d (runner dropped mid-step, previously seen 3 times). Confidence is Medium because the job log was unreadable, so an unreported build error cannot be fully excluded.",
+  "reproduction_steps": "N/A: the failure happened on a self-hosted AKS Windows runner and is not reproducible outside CI. The build itself can be run locally with the Windows VS 2022 Debug configuration from job_build_windows.yml.",
+  "recommended_actions": [
+    "Rerun the failed jobs (remediate_transient_failure requested for PR #41193, head 80e922e29e4deea902567e7ee66fde029919ee10).",
+    "If the failure recurs on aks-win-32-cores-64gb-build runners, check the runner pool health and the runner system logs for the job lost around 2026-12-17T10:37Z.",
+    "Once the job log is readable, confirm no compile error was printed before the step stopped."
+  ],
+  "prevention_strategies": "Treat 'step left in_progress with no conclusion' as a runner-loss signal rather than a code failure. Add a log-retrieval fallback so runner-loss failures still produce an attributable record.",
+  "historical_context": "Matches pattern b78186403f39634d (Windows self-hosted runner job fails with no error logged; step left in_progress). Prior occurrences: runs 48919122657, 48914747039, 41145194349. This is occurrence 4. Related: 39e65673e42b712c (runner shutdown signal, 7 occurrences)."
+}

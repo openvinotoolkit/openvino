@@ -4,21 +4,22 @@
   "signature_hash": "b78186403f39634d",
   "title": "Windows self-hosted runner job fails with no error logged; log stream stops mid-step and a step is left in_progress",
   "category": "Infrastructure",
-  "count": 3,
+  "count": 4,
   "first_seen": "2026-10-31T01:54:47Z",
-  "last_seen": "2026-12-12T04:06:00Z",
+  "last_seen": "2026-12-17T10:46:01Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50021075946",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48919122657",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48914747039",
     "https://github.com/openvinotoolkit/openvino/actions/runs/41145194349"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41193",
     "https://github.com/openvinotoolkit/openvino/pull/41033",
     "https://github.com/openvinotoolkit/openvino/pull/38993"
   ],
   "recent_timestamps": [
-    "2026-12-12T04:06:00Z",
-    "2026-12-12T02:33:10Z"
+    "2026-12-17T10:46:01Z"
   ],
   "rerun_search_string": null
 }
