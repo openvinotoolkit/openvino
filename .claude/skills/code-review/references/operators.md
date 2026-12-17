@@ -21,6 +21,10 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 - Each input and output lists its index, name, type placeholder, shape, and whether it is required or optional.
 - Inputs whose element types may differ should use separate type placeholders in the specification.
 - Examples are IR XML snippets consistent with the described shape rules.
+- The `operation-specs.rst` toctree and the opset page
+  ([available-opsets](../../../../docs/articles_en/documentation/openvino-ir-format/operation-sets/available-opsets/))
+  are expected to be updated when the opset is finalized, not within the same PR.
+  Including internal op specifications in the toctree is not mandatory.
 - If the specification changes are not part of the implementation change PR, request including them or a link to the separate PR with the
   specification.
 
@@ -108,7 +112,7 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 - A change to an existing op must preserve backward compatibility unless it is a proven bug fix that aligns the op with
   its specification; any other semantic change requires a new op version. General compatibility of public op API
   changes is reviewed according to the [Public API review skill](../../ov-public-api-review/SKILL.md).
-- Check that regression coverage is added for the exact scope being changed.
+- Check that attributes, defaults, supported types, ranges and errors in the spec match `validate_and_infer_types()`, `shape_infer()` and the reference.
 - For op contract, shape, and type propagation changes, check that the change is covered in `type_prop` tests
   (`src/core/tests/type_prop/`).
 - For reference implementation changes, check that the change is covered in reference or Template tests
