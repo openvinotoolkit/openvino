@@ -202,6 +202,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_shared_expert.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_paged_gdn_gates.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_paged_gdn_norm.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/move_paged_causal_conv1d_activation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_rms_rope.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_rope_input_deinterleave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/group_query_attention_decomposition.cpp

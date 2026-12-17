@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "intel_gpu/primitives/paged_causal_conv1d.hpp"
+#include "ocl_v2/utils/fused_ops_jitter.hpp"
 #include "primitive_ocl_base.hpp"
 #include "utils/kernel_generator.hpp"
 
@@ -66,6 +67,12 @@ protected:
         jit.make("KERNEL_SIZE", static_cast<int>(state_shape[2].get_length()));
         jit.make("HAS_BIAS", has_bias ? 1 : 0);
 
+        if (params.has_fused_primitives()) {
+            // Only element-wise activations are fused; they need no extra inputs, so the indices are never used.
+            FusedOpsConfiguration conf = {"", {"b", "f", "y", "x"}, "fused_in", ov::element::f32, 1};
+            jit.add(make_fused_ops_jit_constants(params, {conf}));
+        }
+
         return jit;
     }
 
@@ -81,6 +88,8 @@ protected:
         for (size_t i = 0; i < scalar_arg_count; i++) {
             args.push_back({ArgumentDescriptor::Types::SCALAR, static_cast<uint32_t>(i)});
         }
+
+        add_fused_ops_arguments(args, params);
 
         return args;
     }
