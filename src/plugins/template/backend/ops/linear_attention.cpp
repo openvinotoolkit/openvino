@@ -12,6 +12,8 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/linear_attention.hpp"
 
+// Named so that unity builds do not merge it with the Evaluate of other ops.
+namespace linear_attention {
 namespace {
 
 using ov::op::v17::LinearAttention;
@@ -67,6 +69,9 @@ struct Evaluate : ov::element::NoAction<bool> {
 };
 
 }  // namespace
+}  // namespace linear_attention
+
+using ov::op::v17::LinearAttention;
 
 template <>
 bool evaluate_node<LinearAttention>(std::shared_ptr<ov::Node> node,
@@ -80,8 +85,8 @@ bool evaluate_node<LinearAttention>(std::shared_ptr<ov::Node> node,
         outputs[i].set_shape(output_shapes[i].to_shape());
     }
 
-    const auto& q = inputs[idx(LinearAttention::Inputs::QUERY)].get_shape();
-    const auto& k = inputs[idx(LinearAttention::Inputs::KEY)].get_shape();
+    const auto& q = inputs[linear_attention::idx(LinearAttention::Inputs::QUERY)].get_shape();
+    const auto& k = inputs[linear_attention::idx(LinearAttention::Inputs::KEY)].get_shape();
     const auto& present = outputs[1].get_shape();
     const auto dk = q[3];
     ov::reference::LinearAttentionArgs args{
@@ -94,15 +99,16 @@ bool evaluate_node<LinearAttention>(std::shared_ptr<ov::Node> node,
         present[3],
         op->uses_decay(),
         op->uses_beta(),
-        op->uses_decay() && inputs[idx(LinearAttention::Inputs::DECAY)].get_shape().size() == 4,
-        op->uses_beta() && inputs[idx(LinearAttention::Inputs::BETA)].get_shape()[2] == 1 && present[1] != 1,
+        op->uses_decay() && inputs[linear_attention::idx(LinearAttention::Inputs::DECAY)].get_shape().size() == 4,
+        op->uses_beta() && inputs[linear_attention::idx(LinearAttention::Inputs::BETA)].get_shape()[2] == 1 &&
+            present[1] != 1,
         op->get_scale() == 0.0f ? 1.0f / std::sqrt(static_cast<float>(dk)) : op->get_scale()};
 
     using namespace ov::element;
     return IF_TYPE_OF(v17_LinearAttention_evaluate,
                       OV_PP_ET_LIST(f32, f16, bf16),
-                      Evaluate,
-                      inputs[idx(LinearAttention::Inputs::QUERY)].get_element_type(),
+                      linear_attention::Evaluate,
+                      inputs[linear_attention::idx(LinearAttention::Inputs::QUERY)].get_element_type(),
                       *op,
                       inputs,
                       outputs,
