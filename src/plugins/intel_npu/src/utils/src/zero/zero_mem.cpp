@@ -33,7 +33,6 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
 
     _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the allocated memory");
-    log_allocation(is_input);
 }
 
 ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
@@ -108,7 +107,6 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
 
     _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the imported memory");
-    log_allocation();
 }
 
 void* ZeroMem::data() {
@@ -144,7 +142,7 @@ void ZeroMem::log_allocation(const std::optional<bool> is_input) const {
     }
 }
 
-ZeroMem::~ZeroMem() {
+void ZeroMem::log_free() const {
     _logger.info("free id=%llu size=%zu purpose=%s name=\"%s\" ptr=%p type=%s",
                  static_cast<unsigned long long>(_id),
                  _size,
@@ -152,7 +150,9 @@ ZeroMem::~ZeroMem() {
                  _name.str().c_str(),
                  _ptr,
                  _alloc_type);
+}
 
+ZeroMem::~ZeroMem() {
     auto ze_context = _init_structs->getContext();
     if (ze_context == nullptr) {
         _logger.warning("Context is null while trying to free memory with id %llu. Memory might be already freed.",
