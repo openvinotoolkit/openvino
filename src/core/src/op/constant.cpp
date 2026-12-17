@@ -421,8 +421,12 @@ const void* Constant::get_data_ptr() const {
 }
 
 void* Constant::get_data_ptr_nc() {
-    // Valid only for buffers the Constant allocated (constructors, public fill_data), not for read-only IBuffers.
-    return (m_data ? const_cast<std::byte*>(m_data->data()) : nullptr);
+    if (!m_data) {
+        return nullptr;
+    }
+    const auto buffer = dynamic_cast<ov::util::IMutableBuffer*>(m_data.get());
+    OPENVINO_ASSERT(buffer, "Constant buffer is not mutable");
+    return buffer->data();
 }
 
 struct ValuesToString : ov::element::NotSupported<void> {
