@@ -10,7 +10,7 @@
 #include "op_table.hpp"
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/multiply.hpp"
+#include "openvino/op/select.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -25,9 +25,8 @@ namespace ov::frontend::gguf::op {
 // In OV layout (ggml [ne0, ne1, ne2, ne3] -> OV [ne3, ne2, ne1, ne0]): ggml dim 0 (ne0, cols) is
 // OV axis 3 and ggml dim 1 (ne1, rows) is OV axis 2. The matrix is square so ne0 == ne1.
 //
-// tri_type and n are both known at conversion time, so we build the exact [1,1,n,n] f32 keep-mask
-// (1.0 to keep, 0.0 to zero) as a constant and multiply. This avoids a Range/Compare/Select chain
-// over a folded boolean constant.
+// tri_type and n are both known at conversion time, so the [1,1,n,n] keep-mask is a boolean constant.
+// Select rather than multiply: discarded elements must be zero even when they are not finite.
 OutputVector translate_tri(const NodeContext& context) {
     num_inputs_check(context, 1, 1);
 
@@ -39,7 +38,7 @@ OutputVector translate_tri(const NodeContext& context) {
     size_t n = shape[3];  // ne0 == ne1
     FRONT_END_GENERAL_CHECK(shape[2] == n, "translate_tri: expected a square matrix, got ", shape);
 
-    std::vector<float> mask(n * n, 0.0f);
+    std::vector<char> mask(n * n, 0);
     for (size_t row = 0; row < n; ++row) {
         for (size_t col = 0; col < n; ++col) {
             bool keep = false;
@@ -59,13 +58,13 @@ OutputVector translate_tri(const NodeContext& context) {
             default:
                 FRONT_END_GENERAL_CHECK(false, "translate_tri: invalid tri_type ", tri_type);
             }
-            mask[row * n + col] = keep ? 1.0f : 0.0f;
+            mask[row * n + col] = keep ? 1 : 0;
         }
     }
-    // Build the mask in the node's own type, or an f16 input gets promoted to f32 by the Multiply.
-    auto keep_mask = ov::op::v0::Constant::create(x.get_element_type(), ov::Shape{1, 1, n, n}, mask);
+    auto keep_mask = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{1, 1, n, n}, mask);
+    auto zero = ov::op::v0::Constant::create(x.get_element_type(), ov::Shape{}, {0});
 
-    auto res = std::make_shared<ov::op::v1::Multiply>(x, keep_mask);
+    auto res = std::make_shared<ov::op::v1::Select>(keep_mask, x, zero);
 
     return rename_outputs_with_suffix({std::move(res)}, context.get_name());
 }

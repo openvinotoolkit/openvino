@@ -1725,7 +1725,7 @@ TEST(SerializationTest, OVTypes_Tensor_weightless_bf16_to_f16) {
 
 // The weightless-import mmap path in serialize_weightless() reads `byte_size` and `offset`
 // straight from the (untrusted) stream and then does
-//     std::memcpy(t.data(), ctx.weights->get_ptr(offset), byte_size);
+//     std::memcpy(t.data(), ctx.weights->data() + offset, byte_size);
 // without checking either
 //   (a) offset + byte_size <= ctx.weights->size()   (source / mmap over-read), or
 //   (b) byte_size <= t.get_byte_size()               (destination heap over-write).
