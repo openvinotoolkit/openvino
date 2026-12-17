@@ -12,7 +12,6 @@
 #include "openvino/op/paged_qsa_indexer.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 
 namespace ov::intel_gpu {
@@ -24,7 +23,7 @@ ConvertPagedQSAIndexerInputs::ConvertPagedQSAIndexerInputs(size_t page_size) {
 
     const auto p_indexer = wrap_type<Indexer>();
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
         if (!indexer || transformation_callback(indexer)) {
             return false;

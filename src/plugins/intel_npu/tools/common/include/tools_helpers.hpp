@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#pragma once
+
 #include <algorithm>
 #include <cstdlib>
+#include <iostream>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "openvino/openvino.hpp"
@@ -76,7 +80,7 @@ std::map<std::string, std::vector<std::string>> parseInputParameters(const std::
     return return_value;
 }
 
-bool hasOtherDynamicDims(const ov::PartialShape& shape, const ov::Layout& layout) {
+inline bool hasOtherDynamicDims(const ov::PartialShape& shape, const ov::Layout& layout) {
     auto batch_idx = ov::layout::batch_idx(layout);
 
     for (size_t dim_idx = 0; dim_idx < shape.size(); dim_idx++) {
@@ -106,7 +110,7 @@ bool hasOtherDynamicDims(const ov::PartialShape& shape, const ov::Layout& layout
  *
  * @throws std::logic_error If the model's rank or shape is dynamic and not supported by NPU.
  */
-void boundDynamicShape(std::shared_ptr<ov::Model>& model, bool shapeOrBatchGiven = true) {
+inline void boundDynamicShape(std::shared_ptr<ov::Model>& model, bool shapeOrBatchGiven = true) {
     std::cout << "Checking model for dynamism..." << std::endl;
     for (auto&& item : model->get_parameters()) {
         auto shape = item->get_partial_shape();
@@ -167,12 +171,12 @@ void boundDynamicShape(std::shared_ptr<ov::Model>& model, bool shapeOrBatchGiven
  *                          the shape string contains multiple shapes for one input, or if the
  *                          model's shape is dynamic and not supported by the device.
  */
-void reshape(ov::OutputVector inputsInfo,
-             InputsInfo& infoMap,
-             std::shared_ptr<ov::Model>& model,
-             std::string& shapeString,
-             int overrideModelBatchSize,
-             std::string_view device) {
+inline void reshape(ov::OutputVector inputsInfo,
+                    InputsInfo& infoMap,
+                    std::shared_ptr<ov::Model>& model,
+                    std::string& shapeString,
+                    int overrideModelBatchSize,
+                    std::string_view device) {
     std::vector<InputsInfo> infoMaps;
 
     // shape and override_model_batch_size cannot be specificed together
@@ -244,7 +248,21 @@ void reshape(ov::OutputVector inputsInfo,
     }
 }
 
-void printInputAndOutputsInfoShort(const ov::Model& network) {
+/**
+ * @brief Builds the pre-/post-processing and then reshapes the resulting model, so that shapeString is interpreted
+ * in the user (tensor) layout rather than in the original model layout.
+ */
+inline std::shared_ptr<ov::Model> buildPreprocessingAndReshape(ov::preprocess::PrePostProcessor& ppp,
+                                                               std::string& shapeString,
+                                                               int overrideModelBatchSize,
+                                                               std::string_view device) {
+    auto model = ppp.build();
+    InputsInfo infoMap;
+    reshape(model->inputs(), infoMap, model, shapeString, overrideModelBatchSize, device);
+    return model;
+}
+
+inline void printInputAndOutputsInfoShort(const ov::Model& network) {
     std::cout << "Network inputs:" << std::endl;
     for (auto&& param : network.get_parameters()) {
         auto l = param->get_layout();
