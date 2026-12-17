@@ -35,6 +35,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/xml_util/xml_serialize_util.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
+#include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace ov::frontend::gguf {
@@ -287,8 +288,14 @@ void decompose_hadamard(Output<Node> input) {
         });
     if (flatten)
         replacement = std::make_shared<ov::op::v1::Reshape>(replacement, shape, false);
+    ov::NodeVector decomposed_nodes;
+    ov::traverse_nodes({replacement.get_node_shared_ptr()},
+                       [&](const auto& node) { decomposed_nodes.push_back(node); },
+                       {rotation->input_value(0).get_node_shared_ptr()});
+    const auto& fused_names_key = ov::FusedNames::get_type_info_static();
+    rt_info.try_emplace(fused_names_key, ov::FusedNames{rotation->get_friendly_name()});
     rt_info.erase(ov::util::rt_info_get_user_name(hadamard_block_user_data));
-    ov::copy_runtime_info(rotation, replacement.get_node_shared_ptr());
+    ov::copy_runtime_info(rotation, decomposed_nodes);
     ov::copy_output_runtime_info({rotation->output(0)}, {replacement});
     replacement.get_node_shared_ptr()->set_friendly_name(rotation->get_friendly_name());
     ov::replace_node(rotation, replacement.get_node_shared_ptr());

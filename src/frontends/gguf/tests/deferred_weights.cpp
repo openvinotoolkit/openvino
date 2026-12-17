@@ -287,8 +287,6 @@ protected:
 
     void SetUp() override {
         TransformationTestsF::SetUp();
-        if (GetParam())
-            disable_rt_info_check();
         manager.register_pass<ov::pass::ConvertGGUFFileWeights>();
         comparator.enable(FunctionsComparator::ATTRIBUTES)
             .enable(FunctionsComparator::CONST_VALUES)
@@ -322,6 +320,7 @@ TEST_P(GGUFSharedTernaryProjections, GroupsAfterIRRoundTrip) {
                 if (row & col & stride)
                     matrix[row * width + col] *= -1;
     const auto rotation = std::make_shared<MatMul>(input, Constant::create(ov::element::f32, {width, width}, matrix));
+    rotation->set_friendly_name("hadamard_rotation");
     mark_hadamard_block(*rotation, width);
     const auto ref_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, width});
     ov::Output<ov::Node> ref_rotation = ref_input;
@@ -396,6 +395,19 @@ TEST_P(GGUFSharedTernaryProjections, GroupsAfterIRRoundTrip) {
         const auto supported = ov::get_supported_nodes(model, lower, [](const auto&) { return true; });
         EXPECT_EQ(supported.count("ternary_weight"), 1);
         EXPECT_EQ(supported.count("code_three_weight"), 1);
+        EXPECT_EQ(supported.count("hadamard_rotation"), 1);
+
+        bool rejected_gather = false;
+        const auto without_gather = ov::get_supported_nodes(model, lower, [&](const auto& node) {
+            if (ov::is_type<ov::op::v8::Gather>(node) &&
+                ov::is_type<ov::op::v0::Parameter>(node->get_input_node_shared_ptr(0))) {
+                rejected_gather = true;
+                return false;
+            }
+            return true;
+        });
+        EXPECT_TRUE(rejected_gather);
+        EXPECT_EQ(without_gather.count("hadamard_rotation"), 0);
 
         std::shared_ptr<ov::Node> replacement;
         const auto lower_and_find_zero_point = [&](std::shared_ptr<ov::Model>& transformed) {
