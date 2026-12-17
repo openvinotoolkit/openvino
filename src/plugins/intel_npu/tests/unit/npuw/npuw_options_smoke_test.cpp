@@ -125,6 +125,11 @@ std::vector<Case> make_cases() {
         bool_case<::intel_npu::NPUW_ENSURE_COMPATIBILITY>("NPUW_ENSURE_COMPATIBILITY", "YES", true),
         bool_case<::intel_npu::NPUW_FUNCALL_ASYNC>("NPUW_FUNCALL_ASYNC", "YES", true),
         bool_case<::intel_npu::NPUW_UNFOLD_IREQS>("NPUW_UNFOLD_IREQS", "YES", true),
+        bool_case<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>("NPUW_WEIGHTS_BANK_NONCOHERENT", "NO", false),
+        bool_case<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>("NPUW_WEIGHTS_BANK_NONCOHERENT_yes", "YES", true),
+        Case{"NPUW_WEIGHTS_BANK_NONCOHERENT_default_on", {}, [](const ::intel_npu::Config& cfg) {
+                 EXPECT_TRUE(cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>());
+             }},
         bool_case<::intel_npu::NPUW_FALLBACK_EXEC>("NPUW_FALLBACK_EXEC", "NO", false),
         bool_case<::intel_npu::NPUW_ACC_CHECK>("NPUW_ACC_CHECK", "YES", true),
         double_case<::intel_npu::NPUW_ACC_THRESH>("NPUW_ACC_THRESH", "0.25", 0.25),
