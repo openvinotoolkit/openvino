@@ -247,8 +247,8 @@ inline int32x4_t requantize4(int32x4_t acc, const int32_t* bias, int32x4_t multi
         const int32x4_t sum = vaddq_s32(acc, biasValues);
         if (vminvq_u32(vceqq_s32(sum, vqaddq_s32(acc, biasValues))) == 0) {
             const int64x2_t lowProduct = vmlal_s32(vmull_s32(vget_low_s32(acc), vget_low_s32(multiplier)),
-                                                  vget_low_s32(biasValues),
-                                                  vget_low_s32(multiplier));
+                                                   vget_low_s32(biasValues),
+                                                   vget_low_s32(multiplier));
             const int64x2_t highProduct = vmlal_high_s32(vmull_high_s32(acc, multiplier), biasValues, multiplier);
             const int64x2_t low = vrshlq_s64(vshrq_n_s64(lowProduct, 31), vmovl_s32(vget_low_s32(shift)));
             const int64x2_t high = vrshlq_s64(vshrq_n_s64(highProduct, 31), vmovl_high_s32(shift));
