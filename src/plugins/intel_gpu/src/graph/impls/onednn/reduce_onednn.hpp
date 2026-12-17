@@ -43,25 +43,10 @@ inline bool is_reduce_blocked_axes(reduce_node const& node) {
     return false;
 }
 
-// Return true if all reduced axes have extent 1. oneDNN reduction rejects such an identity reduce, whose src and dst dims are
-// equal whatever keep_dims is.
-inline bool is_identity_reduce(const reduce& prim, const layout& input_layout) {
-    const auto& input_shape = input_layout.get_partial_shape();
-    return input_shape.rank().is_static() && std::all_of(prim.axes.begin(), prim.axes.end(), [&input_shape](int64_t axis) {
-               return input_shape[axis] == 1;
-           });
-}
-
 struct ReduceImplementationManager : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("onednn::reduce")
     ReduceImplementationManager(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::onednn, shape_type, vf) {}
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const kernel_impl_params& params) const override;
-
-    // A dynamic reduce without a shape-agnostic impl (e.g. in a blocked format) gets a static impl per runtime shape, so the
-    // identity check of validate_impl() is applied to the runtime shape here.
-    bool support_shapes(const kernel_impl_params& params) const override {
-        return !is_identity_reduce(*params.typed_desc<reduce>(), params.get_input_layout(0));
-    }
 
     bool validate_impl(const program_node& node) const override {
         assert(node.is_type<reduce>());
@@ -129,9 +114,8 @@ struct ReduceImplementationManager : public ImplementationManager {
                 return false;
         }
 
-        // A redundant reduce is not acceptable on oneDNN reduction, also when keep_dims is false and the layouts differ
-        // (e.g. a 6D reduce, which ConvertReduceToReshape leaves)
-        if (is_identity_reduce(*reduce_prim, in_layout)) {
+        // redundant reduce is not acceptable on oneDNN reduction
+        if (out_layout == in_layout) {
             return false;
         }
 
