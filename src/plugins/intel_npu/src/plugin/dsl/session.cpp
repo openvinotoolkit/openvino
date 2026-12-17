@@ -25,6 +25,7 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
                 if (m.perLayer[column].kind == PerLayerKind::State) {
                     stateAt[layer][column] = allocate(m.perLayer[column].bytes);
                     paged = m.perLayer[column].paged ? &m.perLayer[column] : paged;
+                    m_rewindable = m_rewindable && m.perLayer[column].paged;
                 }
             }
         }
@@ -94,6 +95,7 @@ void Session::seek(std::size_t pos) {
                     ": the session is at ",
                     m_position,
                     " (a seek only goes back)");
+    OPENVINO_ASSERT(canRewindTo(pos), "DSL: seek to ", pos, ": the state of this model cannot be rewound");
     m_position = pos;
 }
 

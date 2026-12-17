@@ -329,6 +329,7 @@ Manifest parseManifest(const std::string& source) {
                 bad(pf, "the directory is max_pages x 8 bytes");
             }
         } else if (d.kind == PerLayerKind::State) {
+            // Session::canRewindTo is true only for paged state
             bad(cf, "only a paged state is supported");
         }
         if (!columnNames.insert(d.name).second) {

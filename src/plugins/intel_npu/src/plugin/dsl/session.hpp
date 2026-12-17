@@ -35,9 +35,10 @@ public:
     std::size_t position() const {
         return m_position;
     }
-    // A session can go back to any position it holds: the KV pages below it stay as they are.
+    // A session can go back to a position it holds only while all its state is paged: the pages below the position
+    // stay as they are. Any other state (a recurrent one, a ring) is overwritten by the tokens that came after.
     bool canRewindTo(std::size_t pos) const {
-        return pos <= m_position;
+        return pos == m_position || (m_rewindable && pos < m_position);
     }
     void seek(std::size_t pos);
     // A new conversation: position 0, the KV pages zeroed.
@@ -61,6 +62,7 @@ private:
     std::unique_ptr<TableContract> m_contract;
     std::vector<std::unique_ptr<GraphLaunch>> m_launches;  // one per kernel of the contract
     std::size_t m_position = 0;
+    bool m_rewindable = true;  // every state of the model is paged
     bool m_failed = false;  // a launch failed after the state moved on: the session must be reset
 };
 
