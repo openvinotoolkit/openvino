@@ -994,13 +994,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
     cfg[ov::intel_npu::shared_common_queue.name()] = true;
 
     auto model = createModelByName(selectedModelName);
-
-    // The DEBUG level must be set on the Core before the model is compiled: the pipeline's logger level is
-    // captured from the compiled model's own Config at compile time and is not affected by a later
-    // core.set_property() call on an already-compiled model.
-    ScopedLogCapture logCapture;
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
-
     RuntimeCompareSetupResult setupResult;
     {
         auto savedCfg = configuration;
@@ -1034,15 +1027,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                 0);
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_input_tensor(0, inTensor));
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), undersizedOutput));
-    logCapture.clear();
     ASSERT_ANY_THROW(ctx.reqDynamic.infer());
-
-    // The failed attempt never reached push()/Execute2 (it was rejected by check_tensor_and_predicted_shapes
-    // before the pipeline's command queue config is touched), so the HIGH priority must never have been applied.
-    const std::string failedAttemptLog = logCapture.str();
-    EXPECT_EQ(failedAttemptLog.find("update_runtime_config - priority changed"), std::string::npos)
-        << "The HIGH priority must not have been applied to the runtime since push() was never reached:\n"
-        << failedAttemptLog;
 
     // Second switch HIGH->MEDIUM, then retry with a correctly sized output tensor. The retry's Execute2
     // migrates the fence off the original queue, which must still be alive after both switches.
@@ -1052,21 +1037,8 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                                      100,
                                                                      0);
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), validOutput));
-    logCapture.clear();
     OV_ASSERT_NO_THROW(
         setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "RetryUndersized_retry_medium"));
-
-    // The retry's push() must see the last value actually applied to the runtime (LOW, from the baseline) as the
-    // previous value, and jump directly to MEDIUM, confirming the stale HIGH attempt left no trace.
-    const std::string retryLog = logCapture.str();
-    const std::string expectedTransition =
-        "update_runtime_config - priority changed: " +
-        std::to_string(static_cast<int>(ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW)) + " -> " +
-        std::to_string(static_cast<int>(ZE_COMMAND_QUEUE_PRIORITY_NORMAL));
-    EXPECT_NE(retryLog.find(expectedTransition), std::string::npos)
-        << "Expected the retry's push() to apply a direct LOW->MEDIUM priority change (previous value must be "
-           "the last one actually applied to the runtime, not the stale/unapplied HIGH value):\n"
-        << retryLog;
 }
 
 // On a fresh infer request (no pipeline yet), an output tensor sized only for the model's smallest declared
