@@ -19,7 +19,8 @@ ZeroContext::ZeroContext(const std::shared_ptr<ZeroDriver>& driver)
     // Create context - share between the compiler and the backend
     ze_context_desc_t context_desc = {ZE_STRUCTURE_TYPE_CONTEXT_DESC, 0, 0};
     ze_context_handle_t ctx = nullptr;
-    THROW_ON_FAIL_FOR_LEVELZERO("zeContextCreate", zeContextCreate(_driver->getDriver(), &context_desc, &ctx));
+    const auto driver_handle = static_cast<ze_driver_handle_t>(_driver->getHandle());
+    THROW_ON_FAIL_FOR_LEVELZERO("zeContextCreate", zeContextCreate(driver_handle, &context_desc, &ctx));
     _context.store(ctx);
     _log.debug("Initialize complete");
 }
