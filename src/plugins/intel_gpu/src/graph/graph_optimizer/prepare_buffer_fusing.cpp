@@ -661,8 +661,8 @@ bool crop_in_place_optimization::match(const program_node& node,
         if (user->is_type<lora>()) {
             return false;
         }
-        // The QSA kernels address their activations as dense arrays.
-        if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>()) {
+        // The QSA kernels address their activations as dense arrays, except the padded-aware inputs of the paged ops.
+        if (reshape_node::qsa_op_needs_dense_input(*user, node)) {
             return false;
         }
 #ifdef ENABLE_MLIR_FOR_GPU

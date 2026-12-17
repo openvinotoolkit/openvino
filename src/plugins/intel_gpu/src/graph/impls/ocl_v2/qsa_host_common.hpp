@@ -67,6 +67,34 @@ inline void push_u32(KernelData& kd, size_t value) {
     kd.params.scalars.push_back(s);
 }
 
+/// Elements between two consecutive token rows of a token-major input ([tokens, width], or a rank-N view that flattens to it).
+/// The input may be an in-place view of a wider buffer (a split of a fused projection): only the innermost axis may be padded,
+/// so each row stays contiguous and the rows are `pitch` apart. The first element of the view is `get_linear_offset()`.
+/// The kernels read the rows with subgroup block reads, so a view must keep every row start 4-byte aligned.
+inline size_t token_row_pitch(const cldnn::layout& l, const char* who) {
+    const auto& shape = l.get_shape();
+    OPENVINO_ASSERT(shape.size() >= 2, "[GPU][OCL] ", who, " expects a rank-2 (or legacy-padded) token-major input, got ", l.to_short_string());
+    const auto& pad = l.data_padding;
+    const size_t last = shape.size() - 1;
+    for (size_t axis = 0; axis < last; ++axis) {
+        OPENVINO_ASSERT(pad._lower_size[axis] == 0 && pad._upper_size[axis] == 0,
+                        "[GPU][OCL] ",
+                        who,
+                        " only supports padding on the innermost axis of a token-major input, got ",
+                        l.to_short_string());
+    }
+    const size_t pitch = shape[last] + static_cast<size_t>(pad._lower_size[last]) + static_cast<size_t>(pad._upper_size[last]);
+    if (pad) {
+        const size_t elem_bytes = ov::element::Type(l.data_type).size();
+        OPENVINO_ASSERT((pitch * elem_bytes) % 4 == 0 && (l.get_linear_offset() * elem_bytes) % 4 == 0,
+                        "[GPU][OCL] ",
+                        who,
+                        " needs 4-byte aligned rows in a padded token-major view, got ",
+                        l.to_short_string());
+    }
+    return pitch;
+}
+
 /// JIT description of one paged main-KV cache (`cache` is "K" or "V"): QSA_<cache>_{MODE,BITS,SYM,GROUP,ROW_BYTES,
 /// PAGE_BYTES,PARAM_OFFSET}. An f16 cache has MODE 0.
 inline void add_cache_jit(JitConstants& jit, const std::string& cache, const ov::intel_gpu::op::KVQuant& quant, size_t page_size, size_t head_size) {

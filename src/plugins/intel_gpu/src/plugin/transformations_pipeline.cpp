@@ -115,6 +115,7 @@
 #include "plugin/transformations/dynamic_same_padding_fusion.hpp"
 #include "plugin/transformations/fc_convert_fusion.hpp"
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
+#include "plugin/transformations/flatten_variadic_split.hpp"
 #include "plugin/transformations/fold_activation_transpose.hpp"
 #include "plugin/transformations/fuse_avg_down.hpp"
 #include "plugin/transformations/fuse_atan2_decomposed.hpp"
@@ -2135,6 +2136,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 
         manager.register_pass<ov::pass::GLUFusion>();
+        // A fused projection whose piece is split again (e.g. indexer query + key) becomes one split of the fused output.
+        // After GLUFusion: it only matches a split in halves, which merging into the parent split would hide.
+        if (!disable_horizontal_fc_fusion) {
+            manager.register_pass<ov::intel_gpu::FlattenVariadicSplit>();
+        }
         // SparseAttention becomes the GPU SparseSDPA op, whose caches IndirectKVCache and KVCacheCompression handle.
         manager.register_pass<ov::intel_gpu::ConvertSparseAttentionToInternal>();
         manager.register_pass<ov::intel_gpu::IndirectKVCache>();
