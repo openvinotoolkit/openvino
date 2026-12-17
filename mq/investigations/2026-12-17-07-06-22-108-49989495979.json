@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-07-06-22-108-49989495979",
+  "timestamp": "2026-12-17T07:06:22Z",
+  "run_id": "49989495979",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49989495979",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41058",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41058",
+  "author": "goyaladitya05",
+  "category": "Network",
+  "title": "Artifact download fails with ECONNREFUSED from GitHub artifact service on self-hosted runner",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "1808e665f1f70825",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Models tests / TensorFlow Models tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Download OpenVINO artifacts (tests)' fails with ListArtifacts ECONNREFUSED, so no test artifacts are installed; 'Upload Test Results' finds no TEST*.html files and fails"
+    },
+    {
+      "name": "Samples / Samples",
+      "conclusion": "failure",
+      "symptom": "All sample tests pass (209 passed, 10 skipped); only step 'Upload Test Results' fails with FinalizeArtifact ECONNREFUSED"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate step 'Check status of all jobs' exits 1 because the two jobs above failed"
+    }
+  ],
+  "key_errors": [
+    "##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED (TensorFlow Models tests, step 'Download OpenVINO artifacts (tests)', log line 2041)",
+    "##[error]No files were found with the provided path: /__w/openvino/openvino/install/tests/TEST*.html. No artifacts will be uploaded. (TensorFlow Models tests, log line 2087)",
+    "##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED (Samples / Samples, step 'Upload Test Results', log line 14300)",
+    "================= 209 passed, 10 skipped in 244.11s (0:04:04) ================== (Samples / Samples, step 'Samples tests' conclusion success)",
+    "##[error]Process completed with exit code 1. (ci/gha_overall_status_linux_arm64, log line 54)"
+  ],
+  "root_cause": "Both failing steps are calls from self-hosted aks-linux ARM64 runners to the GitHub artifact service. The TensorFlow job's download fails at ListArtifacts (ECONNREFUSED at 06:45:45Z), and the Samples job's upload fails at FinalizeArtifact (ECONNREFUSED at 06:45:50Z). ECONNREFUSED means the TCP connection was refused before any HTTP exchange, which points to a runner-side network, egress or proxy problem rather than to the code under test. The PR's changes (activations-scaling tests and MultiplyMultiplyFusion) are not involved, and the Samples tests themselves passed. This is the same error class already recorded 15 times on unrelated PRs (9 for 1808e665f1f70825 and 6 for 0c33a04c2cbe783c), so it is an environmental flake.",
+  "reproduction_steps": "N/A - transient connectivity from self-hosted ARM64 runners to the GitHub artifact service; not reproducible outside CI.",
+  "recommended_actions": [
+    "Re-run the failed jobs. Remediation was requested via remediate_transient_failure, and no code change is needed.",
+    "If this recurs on aks-linux-*-arm64 runners, check runner egress, DNS and proxy reachability to the GitHub Actions artifact results service (ListArtifacts / FinalizeArtifact endpoints).",
+    "Compare with other jobs on the same runner pool in the same time window to see whether the outage is pool-wide."
+  ],
+  "prevention_strategies": "Monitor runner-pool network health to the artifact service. Consider retry wrappers around artifact upload and download in the ARM64 jobs. Existing rerunner entry 'Unable to make request' already matches these log lines.",
+  "historical_context": "Pattern 1808e665f1f70825 (ListArtifacts ECONNREFUSED, Network): 9 earlier occurrences, first seen 2026-07-01, last seen 2026-12-11. Pattern 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED, Network): 6 earlier occurrences, first seen 2026-07-16, last seen 2026-12-14. Both are already matched by the generic rerunner entry 'Unable to make request' in .github/scripts/workflow_rerun/errors_to_look_for.json, so no new rerun-pattern proposal is needed."
+}
