@@ -4,6 +4,24 @@ Apply to new or changed public Core ops (`src/core/include/openvino/op/`) and in
 (`src/core/dev_api/openvino/op/`, `src/common/transformations/include/ov_ops/`), including their shape inference,
 reference implementations, and tests. For general C++ checks (conversions, narrowing, overflow) follow the [C++ conventions](../../../../docs/dev/coding_style.md#c-conventions).
 
+## Specification
+
+- A new public op must have a specification `.rst` file under
+  `docs/articles_en/documentation/openvino-ir-format/operation-sets/operation-specs/`; for internal op specifications
+  the directory is `operation-specs/internal/`.
+- A change to an existing op must be reflected in its specification `.rst` file.
+- The specification follows the structure of existing ones: **Versioned name**, **Category**, **Short description**,
+  **Detailed description**, **Attributes**, **Inputs**, **Outputs**, **Types**, and **Examples**.
+- The detailed description defines the semantics precisely enough to reimplement the op (formula or pseudocode),
+  including output shape rules.
+- Each attribute lists **Description**, **Range of values**, **Type**, **Default value** (when optional), and
+  **Required**.
+- Each input and output lists its index, name, type placeholder, shape, and whether it is required or optional.
+- Inputs whose element types may differ should use separate type placeholders in the specification.
+- Examples are IR XML snippets consistent with the described shape rules.
+- If the specification changes are not part of the implementation change PR, request including them or a link to the separate PR with the
+  specification.
+
 ## Op definition / API
 
 - For a public Core op, require clear justification and a real model/framework example showing why the op is needed.
@@ -21,8 +39,7 @@ reference implementations, and tests. For general C++ checks (conversions, narro
   (`openvino/core/validation_util.hpp`), and out-of-range axes must be rejected.
 - Unrelated inputs must not be forced to share one element type (for example, via `element::Type::merge` across all
   floating-point inputs) unless the op semantics require it. Check the real execution precisions: caches or weights
-  may be `f16`/`bf16`/quantized while activations are `f32`. Only inputs that must match should be constrained, with
-  separate type placeholders in the spec.
+  may be `f16`/`bf16`/quantized while activations are `f32`. Only inputs that must match should be constrained.
 
 ## Registration and class structure
 
@@ -36,10 +53,6 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 - Every method in the related op `.cpp` file must start with a conditional compilation scope:
   `OV_OP_SCOPE(<version>_<OpName>_<method>)` for ops in `src/core`,
   `INTERNAL_OP_SCOPE(internal_<OpName>_<method>)` for `ov_ops`.
-- A new public op must have a specification `.rst` file under
-  `docs/articles_en/documentation/openvino-ir-format/operation-sets/operation-specs/`; for internal op specifications
-  the directory is `operation-specs/internal/`. If the specification changes are not part of the PR, request including
-  them or a link to the separate PR with the specification.
 
 ## Reference / Core implementation
 
