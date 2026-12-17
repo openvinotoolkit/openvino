@@ -87,6 +87,7 @@ GGUF_OP_CONVERTER(translate_unary_elu);
 GGUF_OP_CONVERTER(translate_unary_expm1);
 GGUF_OP_CONVERTER(translate_unary_hardsigmoid);
 GGUF_OP_CONVERTER(translate_unary_round);
+GGUF_OP_CONVERTER(translate_unary_softplus);
 
 // Unary element-wise math.
 GGUF_OP_CONVERTER(translate_sqr);

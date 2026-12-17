@@ -138,6 +138,10 @@ ov::Output<ov::Node> update_axis_range(const ov::Output<ov::Node>& data,
                                        const ov::Output<ov::Node>& length,
                                        int64_t axis,
                                        const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update);
+
+// expm1(x) like expm1f: exp(x) - 1 loses the digits of a small x, so |x| <= 0.5 takes the Taylor series.
+ov::Output<ov::Node> accurate_expm1(const ov::Output<ov::Node>& x);
+
 // A stateless KV cache in the [1, ctx, n_heads_kv, head_size] layout (the decoder gives caches that qualify this
 // shape, one token per row), as opposed to [1, 1, ctx, n_heads_kv * head_size]. The stateful path uses it too.
 inline bool is_kvcache_4d_shape(const ov::PartialShape& shape) {

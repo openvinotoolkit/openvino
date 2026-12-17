@@ -193,12 +193,34 @@ OutputVector translate_upscale(const NodeContext& context) {
         FRONT_END_OP_CONVERSION_CHECK(target.size() == axes.size(), "UPSCALE requires upscale_sizes {H, W}");
         sizes = ov::op::v0::Constant::create(ov::element::i64, {target.size()}, target);
     }
+    // ggml resamples ne[3] and ne[2] (OV axes 0 and 1) by nearest index, i_in = i_out * in / out, in every mode.
+    ov::Output<ov::Node> data = context.get_input(0);
+    const auto in_shape = data.get_partial_shape();
+    const auto out_shape = context.get_output_shape();
+    if (in_shape.rank().is_static() && in_shape.size() == 4 && out_shape.rank().is_static() && out_shape.size() == 4) {
+        for (size_t axis = 0; axis < 2; ++axis) {
+            if (in_shape[axis].is_dynamic() || out_shape[axis].is_dynamic() ||
+                in_shape[axis].get_length() == out_shape[axis].get_length()) {
+                continue;
+            }
+            const int64_t in_dim = in_shape[axis].get_length();
+            const int64_t out_dim = out_shape[axis].get_length();
+            std::vector<int64_t> indices(static_cast<size_t>(out_dim));
+            for (int64_t i = 0; i < out_dim; ++i) {
+                indices[static_cast<size_t>(i)] = i * in_dim / out_dim;
+            }
+            data = std::make_shared<ov::op::v8::Gather>(
+                data,
+                ov::op::v0::Constant::create(ov::element::i64, {indices.size()}, indices),
+                ov::op::v0::Constant::create(ov::element::i64, {}, {static_cast<int64_t>(axis)}));
+        }
+    }
     if ((flags & 0xff) == 1 && attrs.antialias) {
-        return rename_outputs_with_suffix({antialiased_bilinear(context.get_input(0), sizes, (flags & 0x100) != 0)},
+        return rename_outputs_with_suffix({antialiased_bilinear(data, sizes, (flags & 0x100) != 0)},
                                           context.get_name());
     }
     auto result = std::make_shared<Interpolate>(
-        context.get_input(0),
+        data,
         sizes,
         ov::op::v0::Constant::create(ov::element::f32, {axes.size()}, std::vector<float>(axes.size(), 1.f)),
         ov::op::v0::Constant::create(ov::element::i64, {axes.size()}, axes),

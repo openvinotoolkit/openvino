@@ -21,6 +21,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/concat.hpp"
@@ -29,7 +30,9 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/cos.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/exp.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/less_eq.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -39,6 +42,7 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sin.hpp"
 #include "openvino/op/slice.hpp"
@@ -903,6 +907,21 @@ ov::Output<ov::Node> update_axis_range(const ov::Output<ov::Node>& data,
     auto middle = std::make_shared<ov::op::v8::Slice>(data, begin, end, one, axis_node);
     auto tail = std::make_shared<ov::op::v8::Slice>(data, end, limit, one, axis_node);
     return std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head, update(middle), tail}, axis);
+}
+
+ov::Output<ov::Node> accurate_expm1(const ov::Output<ov::Node>& x) {
+    const auto type = x.get_element_type();
+    const auto scalar = [&](float value) {
+        return ov::op::v0::Constant::create(type, ov::Shape{}, {value});
+    };
+    ov::Output<ov::Node> p = scalar(1.0f / 40320.0f);
+    for (float k : {1.0f / 5040.0f, 1.0f / 720.0f, 1.0f / 120.0f, 1.0f / 24.0f, 1.0f / 6.0f, 0.5f, 1.0f}) {
+        p = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(p, x), scalar(k));
+    }
+    auto series = std::make_shared<ov::op::v1::Multiply>(x, p);
+    auto direct = std::make_shared<ov::op::v1::Subtract>(std::make_shared<ov::op::v0::Exp>(x), scalar(1.0f));
+    auto small = std::make_shared<ov::op::v1::LessEqual>(std::make_shared<ov::op::v0::Abs>(x), scalar(0.5f));
+    return std::make_shared<ov::op::v1::Select>(small, series, direct);
 }
 
 }  // namespace ov::frontend::gguf
