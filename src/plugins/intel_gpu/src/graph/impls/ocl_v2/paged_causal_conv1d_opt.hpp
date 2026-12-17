@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "intel_gpu/primitives/activation.hpp"
 #include "paged_causal_conv1d_inst.h"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
@@ -22,6 +23,12 @@ struct PagedCausalConv1DOpt : public ImplementationManager {
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         assert(node.is_type<paged_causal_conv1d>());
+        // Only element-wise activations can be fused into the kernels.
+        for (const auto& fused : node.get_fused_primitives()) {
+            if (!fused.is_type<activation>()) {
+                return false;
+            }
+        }
         // The opt kernel uses the state window as the tap count; dilated convolutions fall back to the ref kernel.
         if (node.as<paged_causal_conv1d>().get_primitive()->dilation != 1) {
             return false;
