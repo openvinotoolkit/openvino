@@ -571,19 +571,25 @@ int get_current_socket_id() {
     return 0;
 }
 
-int get_current_numa_node_id() {
-    CPU& cpu = cpu_info();
-    int cur_processor_id = sched_getcpu();
-
-    for (auto& row : cpu._cpu_mapping_table) {
-        if (cur_processor_id == row[CPU_MAP_PROCESSOR_ID]) {
+int get_numa_node_id(int cpu_id) {
+    // Affinity filtering can leave gaps in Linux processor IDs.
+    for (const auto& row : cpu_info()._cpu_mapping_table) {
+        if (cpu_id == row[CPU_MAP_PROCESSOR_ID]) {
             return row[CPU_MAP_NUMA_NODE_ID];
         }
     }
+    return -1;
+}
 
-    return 0;
+int get_current_numa_node_id() {
+    const int node = get_numa_node_id(sched_getcpu());
+    return node < 0 ? 0 : node;
 }
 #    else
+
+int get_numa_node_id(int cpu_id) {
+    return cpu_info()._cpu_mapping_table[cpu_id][CPU_MAP_NUMA_NODE_ID];
+}
 
 int get_current_socket_id() {
     CPU& cpu = cpu_info();
@@ -629,11 +635,6 @@ int get_num_numa_nodes() {
 
 int get_num_sockets() {
     return cpu_info()._sockets;
-}
-
-int get_numa_node_id(int cpu_id) {
-    CPU& cpu = cpu_info();
-    return cpu._cpu_mapping_table[cpu_id][CPU_MAP_NUMA_NODE_ID];
 }
 
 void reserve_available_cpus(const std::vector<std::vector<int>> streams_info_table,

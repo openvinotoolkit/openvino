@@ -114,6 +114,7 @@ int get_model_prefer_threads(int num_streams,
  * @param[in]  config intel cpu configuration
  * @param[in]  proc_type_table candidate processors available at current platform
  * @param[in]  preferred_nthreads_per_stream is initial preferred number of threads per stream
+ * @param[in]  cpu_quota CPU bandwidth limit in whole threads, or -1 if unlimited
  * @return     candidate processors have been updated based on user input hints like ov::hint::scheduling_core_type and
  * ov::hint::enable_hyper_threading
  */
@@ -122,7 +123,8 @@ std::vector<std::vector<int>> generate_stream_info(int streams,
                                                    const std::shared_ptr<ov::Model>& model,
                                                    Config& config,
                                                    std::vector<std::vector<int>>& proc_type_table,
-                                                   int preferred_nthreads_per_stream = -1);
+                                                   int preferred_nthreads_per_stream = -1,
+                                                   int cpu_quota = -1);
 
 /**
  * @brief      Get information about number of streams, threads and pinning threads on different processors

@@ -130,6 +130,117 @@ public:
 
 TEST_P(StreamGenerationTests, StreamsGeneration) {}
 
+#ifdef __linux__
+class CpuQuotaStreamTests : public ov::test::TestsCommon {
+protected:
+    CPU& cpu = cpu_info();
+    std::vector<std::vector<int>> saved_map = cpu._cpu_mapping_table;
+    std::vector<std::vector<int>> saved_types = cpu._proc_type_table;
+
+    void TearDown() override {
+        cpu._cpu_mapping_table.swap(saved_map);
+        cpu._proc_type_table.swap(saved_types);
+        ov::test::TestsCommon::TearDown();
+    }
+};
+
+TEST_F(CpuQuotaStreamTests, CorePreferencePrecedesQuotaAndPinningUsesOriginalIds) {
+    cpu._cpu_mapping_table = {{1, 0, 0, 0, MAIN_CORE_PROC, 0, NOT_USED},
+                              {3, 0, 0, 1, MAIN_CORE_PROC, 1, NOT_USED},
+                              {5, 0, 0, 2, EFFICIENT_CORE_PROC, 2, NOT_USED},
+                              {7, 0, 0, 3, EFFICIENT_CORE_PROC, 2, NOT_USED},
+                              {9, 0, 0, 4, EFFICIENT_CORE_PROC, 2, NOT_USED}};
+    cpu._proc_type_table = {{5, 2, 3, 0, 0, 0, 0}};
+    for (auto type : {hint::SchedulingCoreType::ECORE_ONLY, hint::SchedulingCoreType::PCORE_ONLY}) {
+        ov::intel_cpu::Config config;
+        config.schedulingCoreType = type;
+        config.threads = 4;
+        auto candidates = get_proc_type_table();
+        ov::intel_cpu::generate_stream_info(1, 0, nullptr, config, candidates, 0, 2);
+        EXPECT_EQ(type, config.schedulingCoreType);
+        EXPECT_EQ(2, config.streamExecutorConfig.get_threads());
+        const std::vector<std::vector<int>> expected_ids = type == hint::SchedulingCoreType::ECORE_ONLY
+                                                               ? std::vector<std::vector<int>>{{5, 7}}
+                                                               : std::vector<std::vector<int>>{{1, 3}};
+        EXPECT_EQ(expected_ids, config.streamExecutorConfig.get_stream_processor_ids());
+        EXPECT_EQ(5, get_proc_type_table()[0][ALL_PROC]);
+    }
+}
+
+TEST_F(CpuQuotaStreamTests, QuotaPrefersLocalPhysicalCoresAcrossNumaNodes) {
+    cpu._proc_type_table = {{8, 4, 0, 0, 4, -1, -1}, {4, 2, 0, 0, 2, 0, 0}, {4, 2, 0, 0, 2, 1, 1}};
+    ov::intel_cpu::Config config;
+    config.hintPerfMode = hint::PerformanceMode::THROUGHPUT;
+    config.changedHyperThreading = true;
+    config.enableHyperThreading = true;
+    config.changedCpuPinning = true;
+    config.enableCpuPinning = false;
+    auto candidates = get_proc_type_table();
+    ov::intel_cpu::generate_stream_info(0, 1, nullptr, config, candidates, 1, 3);
+    EXPECT_EQ(3, config.streamExecutorConfig.get_threads());
+    EXPECT_EQ((std::vector<std::vector<int>>{{2, MAIN_CORE_PROC, 1, 1, 1}, {1, MAIN_CORE_PROC, 1, 0, 0}}),
+              config.streamExecutorConfig.get_streams_info_table());
+}
+
+TEST_F(CpuQuotaStreamTests, ExplicitStreamsOverrideLatencyWithinTheThreadBudget) {
+    cpu._proc_type_table = {{6, 6, 0, 0, 0, 0, 0}};
+    for (int quota : {-1, 3}) {
+        ov::intel_cpu::Config config;
+        config.streams = 6;
+        config.streamsChanged = true;
+        config.changedCpuPinning = true;
+        config.enableCpuPinning = false;
+        auto candidates = get_proc_type_table();
+        ov::intel_cpu::generate_stream_info(6, 0, nullptr, config, candidates, 0, quota);
+        EXPECT_EQ(quota == -1 ? 6 : 3, config.streamExecutorConfig.get_streams());
+    }
+}
+
+TEST_F(CpuQuotaStreamTests, ThroughputDoesNotRoundUpPastQuota) {
+    cpu._proc_type_table = {{6, 6, 0, 0, 0, 0, 0}};
+    ov::intel_cpu::Config config;
+    config.hintPerfMode = hint::PerformanceMode::THROUGHPUT;
+    config.changedCpuPinning = true;
+    config.enableCpuPinning = false;
+    auto candidates = get_proc_type_table();
+    ov::intel_cpu::generate_stream_info(0, 0, nullptr, config, candidates, 2, 3);
+    EXPECT_GT(config.streamExecutorConfig.get_threads(), 0);
+    EXPECT_LE(config.streamExecutorConfig.get_threads(), 3);
+}
+
+TEST_F(CpuQuotaStreamTests, RequestLimitUsesAvailableThreadsWithoutQuota) {
+    cpu._proc_type_table = {{3, 3, 0, 0, 0, 0, 0}};
+    ov::intel_cpu::Config config;
+    config.hintPerfMode = hint::PerformanceMode::THROUGHPUT;
+    config.hintNumRequests = 1;
+    config.changedCpuPinning = true;
+    config.enableCpuPinning = false;
+    auto candidates = get_proc_type_table();
+    ov::intel_cpu::generate_stream_info(0, 0, nullptr, config, candidates, 2);
+    EXPECT_EQ(3, config.streamExecutorConfig.get_threads());
+}
+
+TEST_F(CpuQuotaStreamTests, HybridThroughputUsesOnlyCompleteECorePairs) {
+    cpu._proc_type_table = {{20, 6, 8, 0, 6, 0, 0}};
+    for (int quota : {7, 9}) {
+        ov::intel_cpu::Config config;
+        config.hintPerfMode = hint::PerformanceMode::THROUGHPUT;
+        config.changedCpuPinning = true;
+        config.enableCpuPinning = false;
+        auto candidates = get_proc_type_table();
+        ov::intel_cpu::generate_stream_info(0, 0, nullptr, config, candidates, 1, quota);
+        EXPECT_EQ(quota - 1, config.streamExecutorConfig.get_threads());
+    }
+}
+
+TEST_F(CpuQuotaStreamTests, ExhaustedQuotaThrowsNoValidCpuResources) {
+    cpu._proc_type_table = {{6, 6, 0, 0, 0, 0, 0}};
+    ov::intel_cpu::Config config;
+    auto candidates = get_proc_type_table();
+    EXPECT_THROW(ov::intel_cpu::generate_stream_info(1, 0, nullptr, config, candidates, 0, 0), ov::Exception);
+}
+#endif
+
 StreamGenerateionTestCase generation_latency_1sockets_14cores_1_pinning = {
     1,                                       // param[in]: simulated settting for streams number
     false,                                   // param[in]: simulated settting for streams number changed

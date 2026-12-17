@@ -25,6 +25,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/snippets_transformations/common/cpu_runtime_configurator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/snippets_transformations/common/enforce_precision.cpp
     ${CMAKE_CURRENT_LIST_DIR}/snippets_transformations/common/mul_add_to_fma.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/streams_info/cgroup_cpu_quota_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/cpu_pinning_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/enable_ht_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/model_prefer_threads.cpp
