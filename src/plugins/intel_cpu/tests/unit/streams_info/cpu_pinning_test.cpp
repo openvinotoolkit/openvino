@@ -52,7 +52,7 @@ CpuPinningTestCase cpu_pinning_macos_mock_set_true = {
     true,                             // param[in]: simulated settting for cpu pinning property
     true,                             // param[in]: simulated settting for user changing cpu pinning property
     {},                               // param[in]: simulated setting for current cpu_mapping_table
-    {{40, 20, 0, 0, 20, 0, 0}},      // param[in]: simulated setting for current proc_type_table
+    {{40, 20, 0, 0, 20, 0, 0}},       // param[in]: simulated setting for current proc_type_table
     {{1, MAIN_CORE_PROC, 20, 0, 0}},  // param[in]: simulated setting for current streams_info_table
     false,                            // param[expected out]: simulated setting for expected output
 };

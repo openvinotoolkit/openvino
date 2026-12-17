@@ -534,8 +534,8 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_high_tolerance_non_l
                                .ratio_compute_convs(27.0f / 78.0f)
                                .max_mem_tolerance(192.0f)
                                .build();
-    for (const auto& proc_type_table : std::vector<std::vector<std::vector<int>>>{
-             {{16, 4, 8, 4, 0, 0, 0}}, {{28, 8, 16, 4, 0, 0, 0}}}) {
+    for (const auto& proc_type_table :
+         std::vector<std::vector<std::vector<int>>>{{{16, 4, 8, 4, 0, 0, 0}}, {{28, 8, 16, 4, 0, 0, 0}}}) {
         Config config;
         configure_x86_hybrid_threads(config, proc_type_table, tolerance, false, false);
 
@@ -544,7 +544,8 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_high_tolerance_non_l
     }
 }
 
-TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_high_tolerance_non_light_conv_int8_keeps_main_and_efficient) {
+TEST_F(ModelPreferThreadsIntegrationTest,
+       direct_x86_hybrid_high_tolerance_non_light_conv_int8_keeps_main_and_efficient) {
     // crnn-tf INT8 matches the same metrics profile, but must keep the original policy.
     const auto tolerance = MemBandwidthPressureBuilder{}
                                .total_nodes(139)
@@ -554,8 +555,8 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_high_tolerance_non_l
                                .ratio_compute_convs(6.0f / 7.0f)
                                .max_mem_tolerance(10.24f)
                                .build();
-    for (const auto& proc_type_table : std::vector<std::vector<std::vector<int>>>{
-             {{16, 4, 8, 4, 0, 0, 0}}, {{28, 8, 16, 4, 0, 0, 0}}}) {
+    for (const auto& proc_type_table :
+         std::vector<std::vector<std::vector<int>>>{{{16, 4, 8, 4, 0, 0, 0}}, {{28, 8, 16, 4, 0, 0, 0}}}) {
         Config config;
         configure_x86_hybrid_threads(config, proc_type_table, tolerance, true, false);
 
@@ -711,7 +712,7 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_ht_adjustment) {
     EXPECT_GE(config.modelPreferThreadsThroughput, 1);
 }
 
-#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 TEST_F(ModelPreferThreadsIntegrationTest, isa_threshold_multiplier_preserves_baseline_mappings) {
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::sse41), ThreadPreferenceConstants::ISA_THRESHOLD_SSE41);
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2), ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
@@ -719,7 +720,8 @@ TEST_F(ModelPreferThreadsIntegrationTest, isa_threshold_multiplier_preserves_bas
                     ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_vnni),
                     ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
-    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2_vnni), ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2_vnni),
+                    ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2_vnni_2),
                     ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_amx),
@@ -729,9 +731,9 @@ TEST_F(ModelPreferThreadsIntegrationTest, isa_threshold_multiplier_preserves_bas
     EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::isa_default),
                     ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
 }
-#endif
+#    endif
 
-#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_boundaries) {
     const std::vector<std::vector<int>> proc_type_table = {{16, 16, 0, 0, 0, 0, 0}};
     const auto configure = [&](float max_mem_tolerance, float mem_threshold) {
@@ -764,7 +766,7 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_bo
     EXPECT_EQ(unknown_avx512_config.modelPreferThreadsThroughput, 1);
     EXPECT_EQ(unknown_amx_config.modelPreferThreadsThroughput, 1);
 }
-#endif
+#    endif
 
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_lp_auto_case) {
     Config config;

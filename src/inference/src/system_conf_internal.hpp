@@ -9,8 +9,8 @@
 namespace ov {
 
 struct TbbCoreKindTopology {
-	std::vector<int> presence;
-	std::vector<int> frequency_group_counts;
+    std::vector<int> presence;
+    std::vector<int> frequency_group_counts;
 };
 
 TbbCoreKindTopology get_tbb_core_kind_topology();
