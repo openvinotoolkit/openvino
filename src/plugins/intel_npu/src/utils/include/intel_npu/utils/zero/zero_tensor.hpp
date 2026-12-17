@@ -6,7 +6,6 @@
 
 #include <memory>
 #include <mutex>
-#include <string>
 
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_mem.hpp"

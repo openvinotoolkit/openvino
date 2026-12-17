@@ -96,8 +96,8 @@ void ZeroVariableState::set_state(const ov::SoPtr<ov::ITensor>& new_state) {
         // allocate a new tensor to back up the user tensor (which cannot be imported or used directly).
         if (_zero_state == nullptr || !_zero_state->can_be_reused()) {
             _logger.debug("ZeroVariableState::set_state - allocate locally L0 tensor");
-            const auto stateType = m_state->get_element_type();
-            const auto stateShape = m_state->get_shape();
+            const auto& stateType = m_state->get_element_type();
+            const auto& stateShape = m_state->get_shape();
             const AllocationInfo allocationInfo(
                 memory_purpose::input_output,
                 AllocationName::make(name_origin::variable_state, get_name(), stateType, stateShape));

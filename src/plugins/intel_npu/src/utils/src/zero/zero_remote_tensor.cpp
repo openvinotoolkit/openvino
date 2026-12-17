@@ -412,7 +412,7 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
 
         try {
             size_t aligned_size = utils::align_size_to_standard_page_size(bytes);
-            const AllocationInfo info(purpose,
+            const AllocationInfo info(tensor_purpose(_tensor_type),
                                       AllocationName::make(name_origin::remote_mmap, "", _element_type, _shape));
             _host_memory = zero_mem::import_standard_allocation_memory(_init_structs,
                                                                        std::as_const(_mmap_tensor).data(),
