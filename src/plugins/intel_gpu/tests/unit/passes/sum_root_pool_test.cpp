@@ -168,8 +168,8 @@ const auto kNeverAmbiguous = [](uint32_t) { return false; };
 
 // the mask without the program level bit (hand programs have no 1a report, so L1S-0 always fires there)
 uint32_t mask_of(const hand_chain& h, const alias_class& k, const class_level::sum_root_marks_index& marks,
-                 const std::function<bool(uint32_t)>& amb = kNeverAmbiguous, bool admit_padded = true) {
-    const uint32_t m = class_level::sum_class_reject_mask(k, *h.aa, *h.prog, marks, amb, /*include_hypothetical=*/true, admit_padded);
+                 const std::function<bool(uint32_t)>& amb = kNeverAmbiguous) {
+    const uint32_t m = class_level::sum_class_reject_mask(k, *h.aa, *h.prog, marks, amb, /*include_hypothetical=*/true);
     EXPECT_NE(m & class_level::rj_program_level, 0u) << "a hand program has no 1a report: L1S-0 must fire";
     return m & ~static_cast<uint32_t>(class_level::rj_program_level);
 }
@@ -317,10 +317,8 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_padded_root_rule_l1s
     });
     REQUIRE_FORMED(h->ok, h->why_not);
     REQUIRE_FORMED(static_cast<bool>(h->prog->get_node("R").get_output_layout(0).data_padding), "R carries no padding");
-    EXPECT_EQ(mask_of(*h, *h->k, h->marks, kNeverAmbiguous, /*admit_padded=*/true), 0u) << "admit_padded=true admits a padded root";
-    EXPECT_EQ(mask_of(*h, *h->k, h->marks, kNeverAmbiguous, /*admit_padded=*/false), class_level::rj_sum_root_padded);
-    EXPECT_FALSE(class_level::kAdmitPaddedSumRoot) << "P1-C-1: C-16b could not be constructed (the sum into a padded root never formed in the test pipeline), so the "
-                                                      "preset ruling of NB-4 was flipped to false: padded roots are rejected (rj_sum_root_padded)";
+    // a sum class whose root carries padding is rejected with exactly rj_sum_root_padded
+    EXPECT_EQ(mask_of(*h, *h->k, h->marks, kNeverAmbiguous), class_level::rj_sum_root_padded);
 }
 
 TEST(sum_root_pool_census, C0_1_to_string_names_the_new_bits) {
@@ -479,7 +477,7 @@ TEST(sum_root_pool_census, C0_5_program_level_predicate) {
         EXPECT_FALSE(class_level::sum_root_pool_active(*p, &why));
         EXPECT_EQ(why, "no_report");
     }
-    // 1a_skipped:<reason> is not reachable once the internal/body/oooq/switch checks above ran first (the report only skips for those or "disabled")
+    // conflict_resolution_skipped:<reason> is not reachable once the internal/body/oooq/mode checks above ran first (the report only skips for those or legacy_mode)
 }
 
 TEST(sum_root_pool_census, C0_7a_census_only_switch_on_is_bit_identical_without_onednn_sums) {
@@ -868,7 +866,7 @@ fc_graph chain_graph(engine& eng) {
 }
 
 // O -> V (no-op strided_slice view); W1 = FC_onednn + sum(V); W2 = FC_onednn + sum(W1); Zp = prod(O, S2) reads O after W1 wrote: 1a downgrades W1,
-// so W1 becomes the root of the {W1 -> W2} chain (origin downgraded_by_1a).
+// so W1 becomes the root of the {W1 -> W2} chain (origin downgraded_by_conflict_resolution).
 fc_graph chain_mid_graph(engine& eng) {
     fc_graph g;
     g.t.add(input_layout("in3", f16_lay()));
@@ -1011,7 +1009,7 @@ TEST(sum_root_pool_census, C0_10_census_on_a_real_single_writer_chain) {
     std::cout << "[census] chain_graph: " << census.summary() << "\n";
     for (const auto& c : census.classes) {
         std::cout << "[census]   root=" << c.root_id << " members=" << c.members << " writers=" << c.writers << " views=" << c.views
-                  << " readers=" << c.readers << " root_bytes=" << c.root_bytes << " origin=" << (c.downgraded_by_1a ? "downgraded_by_1a" : "natural")
+                  << " readers=" << c.readers << " root_bytes=" << c.root_bytes << " origin=" << (c.downgraded_by_conflict_resolution ? "downgraded_by_conflict_resolution" : "natural")
                   << " mask=" << class_level::to_string(c.mask) << "\n";
     }
     EXPECT_EQ(census.candidates, 1u) << census.summary();
@@ -1026,7 +1024,7 @@ TEST(sum_root_pool_census, C0_10_census_on_a_real_single_writer_chain) {
     EXPECT_EQ(census.classes[0].mask & class_level::rj_program_level, 0u);
 }
 
-TEST(sum_root_pool_census, C0_11_census_downgraded_root_is_counted_as_downgraded_by_1a) {
+TEST(sum_root_pool_census, C0_11_census_downgraded_root_is_counted_as_downgraded_by_conflict_resolution) {
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain_mid_graph(eng);
@@ -1044,7 +1042,7 @@ TEST(sum_root_pool_census, C0_11_census_downgraded_root_is_counted_as_downgraded
     for (const auto& c : census.classes) {
         if (c.root_id == "W1") {
             found = true;
-            EXPECT_TRUE(c.downgraded_by_1a);
+            EXPECT_TRUE(c.downgraded_by_conflict_resolution);
             EXPECT_EQ(c.writers, 1u) << "W2 is the only writer of the {W1 -> W2} class";
             EXPECT_EQ(c.mask & class_level::rj_sum_provenance, 0u) << "W2 marks (W1, W1): l == o, l is the root";
         }
@@ -1768,13 +1766,13 @@ TEST(sum_root_pool_p1c1_onednn, C_10_dit_block_ab) {
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-16 / C-16b: a sum root with padding (L1S-12, kAdmitPaddedSumRoot).
+// C-16 / C-16b: a sum root with padding (rejected with rj_sum_root_padded).
 // N1 investigation (P1-C-1 test hardening): in this pipeline a padded R can never be the dependency of a formed oneDNN sum.
 //  (a) R an OCL conv with a padded consumer: the sum into W does not fuse at all (S stays a separate eltwise, also without padding at S).
 //  (b) R an activation with a padded consumer (Cp, prepare_padding): the sum forms, but the pipeline inserts "R_padding_reorder_W", an unpadded
 //      copy of R, and that reorder is the sum dependency; the padded R is only read by the reorder and by Cp.
 // So C-16 characterises (b): the padded R is not a sum root, the sum root is the unpadded reorder, outputs equal the switch-off run. C-16b (a dirty
-// padding region of a pooled padded root) needs a formed sum into a padded root and is not constructible: GTEST_SKIP, kAdmitPaddedSumRoot stays false.
+// padding region of a pooled padded root) needs a formed sum into a padded root and is not constructible: GTEST_SKIP, a padded root stays rejected.
 namespace {
 
 topology topo_padded_root(engine& eng) {
@@ -1821,7 +1819,7 @@ TEST(sum_root_pool_p1c1_onednn, C_16_padded_r_never_becomes_a_sum_root) {
     // the sum dependency is an unpadded node (the padding-stripping reorder), not the padded R
     EXPECT_NE(dep.id(), "R");
     EXPECT_FALSE(static_cast<bool>(dep.get_output_layout(0).data_padding)) << "sum dependency " << dep.id() << " must be unpadded";
-    EXPECT_FALSE(R.is_pool_class_root() && !class_level::kAdmitPaddedSumRoot && class_level::sum_root_pool_active(*on) &&
+    EXPECT_FALSE(R.is_pool_class_root() && class_level::sum_root_pool_active(*on) &&
                  on->get_alias_analysis()->class_of(R) != nullptr && class_level::is_sum_candidate_class(*on->get_alias_analysis()->class_of(R), *on->get_alias_analysis()))
         << "a padded node must not be the root of a sum class";
     network n_on(on, 0), n_off(off, 0);
@@ -1837,7 +1835,7 @@ TEST(sum_root_pool_p1c1_onednn, C_16_padded_r_never_becomes_a_sum_root) {
 
 TEST(sum_root_pool_p1c1_onednn, C_16b_dirty_padding_of_a_pooled_padded_sum_root) {
     GTEST_SKIP() << "not constructible (N1): a padded R is never the dependency of a formed oneDNN sum in this pipeline (see the comment above C_16); "
-                    "kAdmitPaddedSumRoot stays false. Not covered";
+                    "a padded root stays rejected. Not covered";
 }
 
 // C-21: a sum class and a concat holder class (both switches on) whose lifetimes intersect: the cross-class closure (I-B1 across classes) holds, the two

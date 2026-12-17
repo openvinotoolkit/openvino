@@ -160,7 +160,7 @@ public:
     bool is_body_program() const { return _is_body_program; }
     bool can_be_optimized() const { return _can_be_optimized; }
     bool is_internal_program() const { return is_internal; }
-    // Phase 0.5a: alias classes of the compiled graph; built once in prepare_memory_dependencies (nullptr before it, and when it is skipped).
+    // Alias classes of the compiled graph; built once in prepare_memory_dependencies (nullptr before it, and when it is skipped).
     const alias_analysis* get_alias_analysis() const { return _alias_analysis.get(); }
     // Record of the last resolve_inplace_conflicts run (counters / log; nullptr before post_optimize_graph ran the pass).
     const inplace_conflict_report* get_inplace_conflict_report() const { return _inplace_conflict_report.get(); }

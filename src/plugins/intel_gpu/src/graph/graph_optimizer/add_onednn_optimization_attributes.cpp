@@ -129,7 +129,7 @@ inplace_conflict_plan downgrade_all(const std::vector<inplace_candidate>& cand, 
     return plan;
 }
 
-// The switch and the program-level gates. Returns the reason the pass is skipped for the whole program (none = run).
+// The memory mode and the program-level gates. Returns the reason the pass is skipped for the whole program (none = run).
 program_skip_reason program_level_skip_reason(const program& p, const std::vector<inplace_candidate>& cand) {
     if (!memory_mode_unified(p)) {
         return program_skip_reason::legacy_mode;   // memory_optimization_mode=legacy: the in-place sum / mul decisions stay exactly those of the frozen check

@@ -30,7 +30,7 @@
 #include "class_level_memory_dependencies.h"
 #include "intel_gpu/graph/tensor_conversion.hpp"
 
-// Debug assertion D6 of resolve_inplace_conflicts (zero Release cost); I-1a-4 lives in add_onednn_optimization_attributes.cpp under the same macro.
+// Debug assertion of the in-place conflict resolution (zero Release cost); the matching check of the rebuilt impls lives in add_onednn_optimization_attributes.cpp under the same macro.
 #ifndef INPLACE_CONFLICT_DEBUG_CHECKS
 #    ifndef NDEBUG
 #        define INPLACE_CONFLICT_DEBUG_CHECKS 1
@@ -809,15 +809,16 @@ void program::prepare_memory_dependencies() {
     apply_opt_pass<basic_memory_dependencies>();
     apply_opt_pass<skipped_branch_memory_dependencies>();
     apply_opt_pass<oooq_memory_dependencies>();
+    // Intentionally gated by the memory mode only, not by the program kind: the alias classes are also read for internal and body programs.
     // Builds the alias classes once (only for memory_optimization_mode=unified_pool; legacy neither builds nor reads them), after every
     // restriction pass and before the restrictions are published.
     if (memory_mode_unified(*this)) {
         _alias_analysis = std::make_unique<alias_analysis>(alias_analysis::build(*this));
     }
 #ifdef INPLACE_CONFLICT_DEBUG_CHECKS
-    // D6 (Debug): after refreeze_onednn_inplace_post_ops every surviving oneDNN sum writer is war-Safe on the final graph (the graph does not
+    // Debug: after refreeze_onednn_inplace_post_ops every surviving oneDNN sum writer is war-Safe on the final graph (the graph does not
     // change between the pass and this point). Covers onednn_sum and onednn_mul.
-    if (_alias_analysis && _config.get_queue_type() == QueueTypes::in_order && !is_internal_program() && !is_body_program()) {
+    if (_alias_analysis && unified_program_active(*this)) {
         const auto axis = exec_axis::build(*this);
         if (axis.valid()) {
             const auto unsafe = find_unsafe_surviving_inplace_writers(*_alias_analysis, axis);
@@ -826,12 +827,12 @@ void program::prepare_memory_dependencies() {
                 for (const auto& a : unsafe) {
                     msg += " [" + a.writer->id() + " dep " + std::to_string(a.mem_dep) + " reasons " + std::to_string(a.r.reasons) + "]";
                 }
-                OPENVINO_THROW("[GPU] 1a D6: a surviving oneDNN in-place sum / mul is not war-Safe after resolve_inplace_conflicts:", msg);
+                OPENVINO_THROW("[GPU] a surviving oneDNN in-place sum / mul is not war-Safe after resolve_inplace_conflicts:", msg);
             }
         }
     }
 #endif
-    // P1-B-S: class-level pool identity of static in-place concat holders. No-op unless memory_optimization_mode=unified_pool.
+    // Class-level pool identity of in-place concat holders and sum roots. No-op unless memory_optimization_mode=unified_pool.
     apply_opt_pass<class_level_memory_dependencies>();
     // Publish sorted restriction vectors before runtime consumers can access them.
     for (const auto& node : get_processing_order()) {
@@ -1889,7 +1890,7 @@ std::pair<int64_t, int64_t> program::get_estimated_device_mem_usage() {
         }
         #endif
 
-        // P1-B-S: route-aware. A promoted in-place concat holder is a pool allocation; zero-allocation class members allocate nothing.
+        // Route-aware. A promoted in-place concat holder is a pool allocation; zero-allocation class members allocate nothing.
         const auto route = primitive_inst::allocation_route(*node, 0, node->can_be_optimized());
         if ((node->can_be_optimized() && route != primitive_inst::alloc_route::POOL_AS_ROOT) || route == primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) {
             continue;

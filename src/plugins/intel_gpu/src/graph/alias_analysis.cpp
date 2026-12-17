@@ -194,6 +194,10 @@ bool memory_mode_unified(const program& p) {
     return p.get_config().get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool;
 }
 
+bool unified_program_active(const program& p) {
+    return memory_mode_unified(p) && p.get_config().get_queue_type() == QueueTypes::in_order && !p.is_internal_program() && !p.is_body_program();
+}
+
 bool alias_analysis::uid_is_ambiguous(uint32_t uid) const {
     for (const auto k : m_colliding_keys) {
         if (static_cast<uint32_t>(k >> 32) == uid) {
@@ -336,7 +340,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
     for (size_t i = 0; i < nodes.size(); ++i) {
         const program_node& n = *nodes[i];
 
-        // Phase 0.5b persistent registry: read_value outputs alias the variable storage, assign is a copy writer.
+        // Persistent registry: read_value outputs alias the variable storage, assign is a copy writer.
         if (n.is_type<read_value>()) {
             find_binding(variable_key(n.as<read_value>().get_primitive()->variable_id)).aliases.emplace_back(&n, uint16_t{0});
         } else if (n.is_type<assign>()) {
@@ -375,8 +379,8 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
             }
         }
 
-        // oneDNN in-place writer: output lives in the buffer of the reused eltwise input. A sum is final (F5) so it is a MUST edge
-        // for static nodes; a mul may still be vetoed by the impl binding (F17 G-impl), hence MAY.
+        // oneDNN in-place writer: output lives in the buffer of the reused eltwise input. A sum is final (frozen) so it is a MUST edge
+        // for static nodes; a mul may still be vetoed by the impl binding (impl binding), hence MAY.
         if (const int32_t reused = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(n); reused != -1) {
             bool is_sum = false;
             for (const auto& fused_op : n.get_fused_primitives()) {
@@ -394,7 +398,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
             }
         }
 
-        // stateful in-place aliases. Decision (user, 2026-11-20; errata of design 08 B.2 step 3, which only listed a cbo kv_cache):
+        // stateful in-place aliases. Not only a cbo kv_cache:
         // EVERY kv_cache gets a MAY_INPLACE edge, because primitive_inst::do_runtime_in_place_kv_cache() (primitive_inst.cpp:2045-2112,
         // called at :2741) runs for every kv_cache and does not look at can_be_optimized.
         // The runtime target is the VARIABLE memory, not "dependency 0" as such: realloc_if_needed sets _outputs[0] = variable.get_memory()
@@ -404,7 +408,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
         // stateless_kv has no variable: its in-place target is `past`, dependency 0 (primitive_inst.cpp:~871-889).
         // A cbo kv_cache already has a settled-view edge to dependency 0; the in-place edge is added only if the two tensors are not in the
         // same class yet (union-find test), so an earlier provider (e.g. an in-place concat slot) never hides the kv alias.
-        // The classes are persistent (dm_persistent, is_persistent_type()). NOTE for Phase 0.5b / 1a: in practice a kv class also contains the
+        // The classes are persistent (dm_persistent, is_persistent_type()). NOTE: in practice a kv class also contains the
         // read_value, which only has CPU implementations, so it carries fb_cpu_impl / fb_maybe_cpu and is LEGACY; STATE would only be reached
         // if that rule were lifted. war_safe must treat persistent kv classes (STATE or CPU-fallback) as an external root that only
         // registered persistent writers may write, or return Unknown.
@@ -438,19 +442,19 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
                 }
             }
         }
-        // Multi-output state aliases that are not statically resolvable (Phase 0.5b gap, conservative fallback instead of a guess):
+        // Multi-output state aliases that are not statically resolvable (not modelled yet: conservative fallback instead of a guess):
         //  * compressed kv_cache: _outputs[2] / _outputs[3] are the compression scale / zero-point STATE memories of the variable
         //    (primitive_inst.cpp:~1246/1249, ~1274/1277, ~1689-1695); which dependency (if any) is the matching read_value depends on
         //    the compression configuration (get_compression_scales_inputs_num / zp inputs num), which this analysis does not model;
         //  * stateless_kv with a second output: _outputs[1] is reinterpret_buffer(kv_present) (primitive_inst.cpp:~1088), where kv_present is
         //    _outputs[0] or a node-private buffer depending on the rolling/private-present decision taken at runtime.
-        // All ports of such a node get fb_role_conflict (class not promotable) until 0.5b models these edges.
+        // All ports of such a node get fb_role_conflict (class not promotable) until these edges are modelled.
         if ((n.is_type<kv_cache>() && n.as<kv_cache>().get_primitive()->compressed) || (n.is_type<stateless_kv>() && nports[i] > 1)) {
             for (size_t k = 0; k < nports[i]; ++k) {
                 info[tensor_of(i, static_cast<int32_t>(k))].opaque = true;
             }
         }
-        // Phase 0.5b: state ports of a kv_cache are persistent writer ports of its variable (they stay opaque / edge-less)
+        // State ports of a kv_cache are persistent writer ports of its variable (they stay opaque / edge-less)
         if (n.is_type<kv_cache>()) {
             const auto* kvp = n.as<kv_cache>().get_primitive().get();
             auto& b = find_binding(variable_key(kvp->variable_info.variable_id));
@@ -474,7 +478,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
         }
     }
 
-    // 2b. Hypothetical in-place writers (tests, Phase 1a): MUST_INPLACE edges from the writer to dependency `dep_index`.
+    // 2b. Hypothetical in-place writers (tests): MUST_INPLACE edges from the writer to dependency `dep_index`.
     if (extra != nullptr) {
         for (const auto& h : *extra) {
             auto w = h.writer != nullptr ? idx_of.find(h.writer) : idx_of.end();
@@ -488,7 +492,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
                 res.m_rejected_hypotheticals.push_back(h.writer);
                 continue;
             }
-            // N13: the writer output must have exactly the layout (padding included) of the overwritten tensor
+            // the writer output must have exactly the layout (padding included) of the overwritten tensor
             const bool layouts_ok = h.writer->is_all_valid_output_layouts() && dep.first->is_all_valid_output_layouts() &&
                                     h.writer->get_output_layouts().size() > 0 && dep.first->get_output_layouts().size() > static_cast<size_t>(std::max(0, dep.second)) &&
                                     h.writer->get_output_layouts()[0] == dep.first->get_output_layouts()[static_cast<size_t>(std::max(0, dep.second))];

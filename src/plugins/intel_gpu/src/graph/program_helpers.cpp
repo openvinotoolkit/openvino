@@ -298,7 +298,7 @@ program_helpers::buffer_owner program_helpers::resolve_buffer_owner(const progra
     size_t steps = 0;
     const program_node* cur = &n;
     // Port-aware walking (multi-output views, concat slots per port) is part of unified_pool. legacy keeps the port-agnostic walk of the base so
-    // that its sum eligibility and buffer decisions stay byte-identical.
+    // that its sum eligibility and buffer decisions stay byte-identical. Intentionally gated by the memory mode, not by the program kind.
     const bool port_aware = memory_mode_unified(n.get_program());
     int32_t cur_port = start_port;
     if (collect_path) {
@@ -695,7 +695,7 @@ std::optional<sum_writer_marks> onednn_eltwise_fusing_helpers::sum_writer_root_m
     sum_writer_marks m;
     m.reused_idx = reused_idx;
     m.eltw_dep = &node.get_dependency(static_cast<size_t>(reused_idx));
-    // Walk up the in-place chain to find the root buffer owner (legacy walk: steps to dep(0) of an in-place concat, defect B).
+    // Walk up the in-place chain to find the root buffer owner (legacy walk: steps to dep(0) of an in-place concat).
     auto* root = m.eltw_dep;
     while (root->can_be_optimized() && !root->get_dependencies().empty()) {
         root = &root->get_dependency(0);

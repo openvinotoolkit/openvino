@@ -47,10 +47,10 @@ std::vector<program_node*> get_output_aliases(program_node& output) {
 #    endif
 #endif
 
-// Phase 0.5a B4 Debug assertion (zero Release cost). Temporarily define ALIAS_B4_DEBUG_CHECKS to 1 to exercise it in an NDEBUG build.
-#ifndef ALIAS_B4_DEBUG_CHECKS
+// Debug assertion of the sum owner marking (zero Release cost). Temporarily define ALIAS_OWNER_DEBUG_CHECKS to 1 to exercise it in an NDEBUG build.
+#ifndef ALIAS_OWNER_DEBUG_CHECKS
 #    ifndef NDEBUG
-#        define ALIAS_B4_DEBUG_CHECKS 1
+#        define ALIAS_OWNER_DEBUG_CHECKS 1
 #    endif
 #endif
 
@@ -59,15 +59,16 @@ void basic_memory_dependencies::run(program& p) {
     auto itr = p.get_processing_order().begin();
     std::vector<size_t> past_outputs;
     size_t owner_diff_count = 0;
-    // The defect B owner marking only matters for the class-level pool admission of unified_pool; the legacy mode keeps the exact base marking.
+    // The owner marking of sum chains only matters for the class-level pool admission of unified_pool; the legacy mode keeps the exact base marking.
+    // Intentionally gated by the memory mode, not by the program kind.
     const bool mark_sum_owner = memory_mode_unified(p);
     // unified_pool with the sum root pool active: only the sum WRITERS are marked here. The chain roots / owners are marked by the backfill of
     // class_level_memory_dependencies (every one of them except the promoted sum roots), computed from the same helper. The predicate reads the
     // in-place conflict report, the config and the queue type only: it cannot change between this pass and class_level_memory_dependencies.
     const bool defer_root_marks = class_level::sum_root_pool_active(p);
-    std::set<const program_node*> deferred_local;  // B4 bookkeeping only (what the marking would already have written)
-#ifdef ALIAS_B4_DEBUG_CHECKS
-    // Defect B transition (Phase 0.5a): nodes marked only by the new owner resolution, with their can_share_buffer before the mark.
+    std::set<const program_node*> deferred_local;  // bookkeeping for the debug check only (what the marking would already have written)
+#ifdef ALIAS_OWNER_DEBUG_CHECKS
+    // Nodes marked only by the owner resolution (and not by the legacy chain walk), with their can_share_buffer before the mark.
     struct owner_only_mark {
         program_node* node;
         bool was_non_shareable;
@@ -135,19 +136,19 @@ void basic_memory_dependencies::run(program& p) {
                     } else {
                         root->can_share_buffer(false);
                     }
-#ifdef ALIAS_B4_DEBUG_CHECKS
+#ifdef ALIAS_OWNER_DEBUG_CHECKS
                     legacy_marked.insert(root);
 #endif
                 }
 
-                // Defect B (concat in the chain): the walk above steps to dep(0) of an in-place concat, i.e. to its first predecessor
+                // Concat in the chain: the walk above steps to dep(0) of an in-place concat, i.e. to its first predecessor
                 // instead of the holder. The owner by edge direction (slot step first) is the real allocator; mark it as well. The old
                 // marking is kept so that no node becomes poolable (neutral transition; unified_pool only). When the dependency is itself the holder of an
                 // in-place concat, the owner is that dependency: it is a static can_be_optimized node, i.e. already outside the pool in the legacy mode.
                 program_node* owner = mark_sum_owner ? marks->owner : root;
                 if (owner != root) {
                     ++owner_diff_count;
-#ifdef ALIAS_B4_DEBUG_CHECKS
+#ifdef ALIAS_OWNER_DEBUG_CHECKS
                     owner_only_marks.push_back({owner, !owner->can_share_buffer() || deferred_local.count(owner) != 0});
 #endif
                     if (defer_root_marks) {
@@ -191,22 +192,22 @@ void basic_memory_dependencies::run(program& p) {
     }
 
     if (owner_diff_count != 0) {
-        GPU_DEBUG_LOG << "[alias_analysis] defect B: sum owner differs from the legacy chain root " << owner_diff_count << " time(s)" << std::endl;
+        GPU_DEBUG_LOG << "[alias_analysis] sum owner differs from the legacy chain root " << owner_diff_count << " time(s)" << std::endl;
     }
 
-#ifdef ALIAS_B4_DEBUG_CHECKS
-    // B4: judged after the main loop (mutable_data propagates the output flag inside it). A node marked only by the owner resolution
+#ifdef ALIAS_OWNER_DEBUG_CHECKS
+    // Judged after the main loop (mutable_data propagates the output flag inside it). A node marked only by the owner resolution
     // must already be outside the pool, otherwise this transition would have changed an allocation.
     for (const auto& m : owner_only_marks) {
         const program_node& n = *m.node;
         if (legacy_marked.count(&n)) {
             continue;  // also marked by the legacy walk of another sum: not owner-only
         }
-        // design 11 section 7.3: a static cbo node that is not runtime skippable bypasses the pool for certain
+        // a static cbo node that is not runtime skippable bypasses the pool for certain
         OPENVINO_ASSERT(m.was_non_shareable || (n.can_be_optimized() && !n.is_dynamic() && !n.is_runtime_skippable()) || n.is_output() || p.is_internal_program(),
-                        "[GPU] alias_analysis B4: node ", n.id(), " is newly marked non-shareable by the defect B owner resolution but was poolable");
+                        "[GPU] alias_analysis: node ", n.id(), " is newly marked non-shareable by the sum owner resolution but was poolable");
     }
-#endif  // ALIAS_B4_DEBUG_CHECKS
+#endif  // ALIAS_OWNER_DEBUG_CHECKS
 
 #if defined(F5_DEBUG_CHECKS) && defined(ENABLE_ONEDNN_FOR_GPU)
     // D2: every static node still carrying a frozen sum (F5 left only consistent ones) is the pool-exempt writer this pass just

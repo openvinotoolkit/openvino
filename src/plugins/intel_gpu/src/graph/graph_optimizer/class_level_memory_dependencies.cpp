@@ -26,10 +26,10 @@
 
 namespace cldnn {
 
-// P1-B-S Debug assertions (zero Release cost). Temporarily define P1B_DEBUG_CHECKS to 1 to exercise them in an NDEBUG build.
-#ifndef P1B_DEBUG_CHECKS
+// Debug assertions (zero Release cost). Temporarily define CLASS_LEVEL_DEBUG_CHECKS to 1 to exercise them in an NDEBUG build.
+#ifndef CLASS_LEVEL_DEBUG_CHECKS
 #    ifndef NDEBUG
-#        define P1B_DEBUG_CHECKS 1
+#        define CLASS_LEVEL_DEBUG_CHECKS 1
 #    endif
 #endif
 
@@ -90,33 +90,31 @@ uint32_t pool_admission_reject_mask(const alias_class& k, const program& p, cons
                                     const std::unordered_set<const program_node*>* deferred_sum_marks) {
     uint32_t m = 0;
     const auto& cfg = p.get_config();
-    // L1-0
-    if (!memory_mode_unified(p) || cfg.get_queue_type() != QueueTypes::in_order || p.is_internal_program() || p.is_body_program() ||
-        !cfg.get_enable_memory_pool()) {
+    // program level: unified mode, in_order main program, memory pool enabled
+    if (!unified_program_active(p) || !cfg.get_enable_memory_pool()) {
         m |= rj_program_level;
     }
-    // L1-1 (covers CPU / shape_of / role conflicts / persistent / output / external root / non-zero root port)
+    // class placement (covers CPU / shape_of / role conflicts / persistent / output / external root / non-zero root port)
     if (k.get_placement() != placement::POOL) {
         m |= rj_placement;
     }
     const program_node* root = k.root_node;
-    // P1-B-D: a dynamic holder class is only admitted by the sub-switch (the main switch was checked by L1-0)
+    // a dynamic holder class is decided per round
     const bool dyn_root = root != nullptr && root->is_dynamic();
-    const bool dyn_ok = dyn_root;
-    // L1-2
+    // root must be an in-place concat holder on port 0
     if (root == nullptr || !root->is_type<concatenation>() || !root->can_be_optimized() || k.root.index != 0) {
         m |= rj_root_kind;
     }
-    // L1-2 (dynamic): the holder is decided per round; only a runtime skippable concat can fall back to a non-fused execution
-    if (dyn_ok && !root->is_runtime_skippable()) {
+    // dynamic holder: the holder is decided per round; only a runtime skippable concat can fall back to a non-fused execution
+    if (dyn_root && !root->is_runtime_skippable()) {
         m |= rj_root_kind;
     }
-    // L1-3: the holder must be a poolable node (defect B owner marking and outputs keep it off the pool). P1-C-1: a node whose sum mark is deferred
-    // (basic_memory_dependencies did not write it) is non-shareable exactly like with the switch off.
+    // the holder must be a poolable node (the owner marking of sum chains and outputs keep it off the pool). A node whose sum mark is deferred
+    // (basic_memory_dependencies did not write it) is non-shareable exactly like in the legacy mode.
     if (root == nullptr || !root->can_share_buffer() || (deferred_sum_marks != nullptr && deferred_sum_marks->count(root) != 0) || root->is_output()) {
         m |= rj_root_not_shareable;
     }
-    // L1-12: the same producer must not occupy two slots of the holder tree. Leaves are collected through cascaded in-place concats (their
+    // the same producer must not occupy two slots of the holder tree. Leaves are collected through cascaded in-place concats (their
     // dependencies are slots of the holder as well) and through settled views walked backwards (a producer and its own view in two slots).
     if (root != nullptr) {
         std::unordered_set<const program_node*> leaves;
@@ -147,64 +145,64 @@ uint32_t pool_admission_reject_mask(const alias_class& k, const program& p, cons
     }
     for (const auto& mem : k.members) {
         const program_node& n = *mem.node;
-        // L1-4
+        // members must be plain slots / views of the class
         bool kind_ok = (mem.kind == alias_kind::NONE && &n == root) || mem.kind == alias_kind::MUST_SUBREGION || mem.kind == alias_kind::MUST_VIEW;
-        if (dyn_ok) {
-            // P1-B-D: the envelope degrades the slot edges of a dynamic holder to MAY_SUBREGION and the views of runtime skippable readers to
-            // MAY_VIEW (output members are rejected by L1-1 through the placement)
+        if (dyn_root) {
+            // the envelope degrades the slot edges of a dynamic holder to MAY_SUBREGION and the views of runtime skippable readers to
+            // MAY_VIEW (output members are rejected through the placement)
             kind_ok = (mem.kind == alias_kind::NONE && &n == root) ||
                       (mem.kind == alias_kind::MAY_SUBREGION && program_helpers::in_place_concat_holder_of(n) == root) || mem.kind == alias_kind::MAY_VIEW;
         }
         if (!kind_ok) {
             m |= rj_member_kind;
         }
-        // L1-5
-        if (dyn_ok) {
+        // dynamic and runtime skippable members
+        if (dyn_root) {
             if (!n.is_dynamic()) {
                 m |= rj_mixed_dynamic;  // runtime skippable members are allowed in a dynamic class
             }
-            // L1-13: every byte read from the fused block must be written by a slot this round: no padding, no blocked format
+            // every byte read from the fused block must be written by a slot this round: no padding, no blocked format
             if ((&n == root || mem.kind == alias_kind::MAY_SUBREGION) && !primitive_inst::holder_layout_is_plain(n.get_output_layout(0))) {
                 m |= rj_holder_padding;
             }
         } else if (n.is_dynamic() || n.is_runtime_skippable()) {
             m |= rj_dynamic;
         }
-        // L1-6
+        // members must use the memory pool
         if (!n.may_use_mempool()) {
             m |= rj_no_mempool;
         }
-        // L1-7
+        // multi-output members and members on a port other than 0
         if (n.get_outputs_count() != 1 || mem.id.index != 0) {
             m |= rj_multi_output;
         }
-        // L1-8 (member is a writer)
+        // the member is an in-place writer
         if (onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(n) != -1) {
             m |= rj_reused_eltw;
         }
-        // L1-9
+        // uid shared by several nodes
         if (uid_is_ambiguous(mem.id.uid)) {
             m |= rj_ambiguous_uid;
         }
-        // L1-10
+        // member is an external buffer root
         if (program_helpers::is_external_buffer_root(n)) {
             m |= rj_external_root;
         }
     }
     for (const auto* r : k.readers) {
-        // L1-5: a dynamic reader may re-decide at runtime (admitted only by the P1-B-D sub-switch in a dynamic class)
-        if (dyn_ok) {
+        // a dynamic reader may re-decide at runtime (admitted only in a dynamic class)
+        if (dyn_root) {
             if (!r->is_dynamic()) {
                 m |= rj_mixed_dynamic;
             }
         } else if (r->is_dynamic()) {
             m |= rj_dynamic;
         }
-        // L1-11
+        // reader in a shape_of subgraph
         if (r->is_in_shape_of_subgraph()) {
             m |= rj_shape_of_reader;
         }
-        // L1-8: a writer whose reused dependency is a class tensor
+        // a writer whose reused dependency is a class tensor
         if (const int32_t reused = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*r); reused != -1) {
             if (member_nodes.count(r->get_dependency_with_port(static_cast<size_t>(reused)).first) != 0) {
                 m |= rj_reused_eltw;
@@ -280,8 +278,8 @@ size_t materialize_class_restrictions(restriction_store& store, const std::vecto
             }
         }
     }
-    // (5) L3-V: the view owner closure (design 18 section 3.6). A view in R(root) whose fold to its owner was skipped (direct insertion by past_outputs /
-    // lora, early return of add_memory_dependency) leaves the owner out of R(root): add it, in both directions. Single pass, no cascade (lemma V).
+    // (5) the view owner closure. A view in R(root) whose fold to its owner was skipped (direct insertion by past_outputs /
+    // lora, early return of add_memory_dependency) leaves the owner out of R(root): add it, in both directions. Single pass, no cascade.
     size_t closures = 0;
     if (view_owners != nullptr) {
         std::vector<uint32_t> owners;
@@ -338,7 +336,7 @@ std::string check_view_owner_closure(const restriction_store& after, const std::
                     continue;
                 }
                 if (!contains_sorted(after.values(c.root), o)) {
-                    err << "I-B1-V: owner uid " << o << " of view uid " << u << " is not in R(root uid " << ruid << "); ";
+                    err << "view owner closure: owner uid " << o << " of view uid " << u << " is not in R(root uid " << ruid << "); ";
                 }
                 const auto it = by_uid.find(o);
                 if (it == by_uid.end()) {
@@ -346,7 +344,7 @@ std::string check_view_owner_closure(const restriction_store& after, const std::
                 }
                 for (size_t j : it->second) {
                     if (!contains_sorted(after.values(j), ruid)) {
-                        err << "I-B1-V: owner uid " << o << " of view uid " << u << " does not carry root uid " << ruid << "; ";
+                        err << "view owner closure: owner uid " << o << " of view uid " << u << " does not carry root uid " << ruid << "; ";
                     }
                 }
             }
@@ -410,7 +408,7 @@ std::string check_class_invariants(const restriction_store& after, const std::ve
     }
     for (const auto& c : classes) {
         const uint32_t ruid = after.uid(c.root);
-        // I-B1
+        // every node related to a member is related to the root, both directions
         for (size_t m : c.members) {
             const uint32_t muid = after.uid(m);
             for (size_t x = 0; x < n; ++x) {
@@ -419,14 +417,14 @@ std::string check_class_invariants(const restriction_store& after, const std::ve
                     continue;
                 }
                 if (!contains_sorted(after.values(x), ruid)) {
-                    err << "I-B1: node uid " << after.uid(x) << " is related to member uid " << muid << " but root uid " << ruid << " is not in R(X); ";
+                    err << "class restriction: node uid " << after.uid(x) << " is related to member uid " << muid << " but root uid " << ruid << " is not in R(X); ";
                 }
                 if (!contains_sorted(after.values(c.root), after.uid(x))) {
-                    err << "I-B1: node uid " << after.uid(x) << " is related to member uid " << muid << " but is not in R(root uid " << ruid << "); ";
+                    err << "class restriction: node uid " << after.uid(x) << " is related to member uid " << muid << " but is not in R(root uid " << ruid << "); ";
                 }
             }
         }
-        // I-B1-sym
+        // symmetry of the root restriction
         for (uint32_t u : after.values(c.root)) {
             auto it = by_uid.find(u);
             if (it == by_uid.end()) {
@@ -434,17 +432,17 @@ std::string check_class_invariants(const restriction_store& after, const std::ve
             }
             for (size_t j : it->second) {
                 if (!contains_sorted(after.values(j), ruid)) {
-                    err << "I-B1-sym: uid " << u << " is in R(root uid " << ruid << ") but root uid is not in R(" << u << "); ";
+                    err << "restriction symmetry: uid " << u << " is in R(root uid " << ruid << ") but root uid is not in R(" << u << "); ";
                 }
             }
         }
         for (size_t x = 0; x < n; ++x) {
             if (contains_sorted(after.values(x), ruid) && by_uid[after.uid(x)].size() == 1 && !contains_sorted(after.values(c.root), after.uid(x))) {
-                err << "I-B1-sym: root uid " << ruid << " is in R(uid " << after.uid(x) << ") but uid " << after.uid(x) << " is not in R(root); ";
+                err << "restriction symmetry: root uid " << ruid << " is in R(uid " << after.uid(x) << ") but uid " << after.uid(x) << " is not in R(root); ";
             }
         }
     }
-    // I-B3: only the root uids may be added to a non-root node; a root only grows
+    // only the root uids may be added to a non-root node; a root only grows
     for (size_t i = 0; i < n; ++i) {
         std::vector<uint32_t> a, b;
         for (uint32_t u : after.values(i)) {
@@ -460,11 +458,11 @@ std::string check_class_invariants(const restriction_store& after, const std::ve
         if (root_idx.count(i)) {
             for (uint32_t u : r0[i]) {
                 if (!contains_sorted(after.values(i), u)) {
-                    err << "I-B3: root uid " << after.uid(i) << " lost restriction " << u << "; ";
+                    err << "class restriction growth: root uid " << after.uid(i) << " lost restriction " << u << "; ";
                 }
             }
         } else if (a != b) {
-            err << "I-B3: non-root uid " << after.uid(i) << " changed beyond root uids; ";
+            err << "class restriction growth: non-root uid " << after.uid(i) << " changed beyond root uids; ";
         }
     }
     return err.str();
@@ -504,7 +502,7 @@ bool is_zero_alloc_member(const alias_member& m) {
         return false;
     }
     const program_node& n = *m.node;
-    // M1: a type whose constructor allocates its own output after the base constructor ran (reshape: `_outputs = allocate_outputs()`).
+    // A type whose constructor allocates its own output after the base constructor ran (reshape: `_outputs = allocate_outputs()`).
     // Only reshape does this in src/graph (grep of ctor-level `_outputs =` / `allocate_outputs()`); reorder/permute pass allocate_memory through
     // the base constructor, where the zero-allocation decision applies.
     if (n.is_type<reshape>()) {
@@ -533,7 +531,7 @@ std::string check_b4_prime(const program& p) {
     auto not_class_route = [&](const program_node& n, const char* what, const program_node& w, bool sum_root_allowed) {
         const auto r = primitive_inst::allocation_route(n, 0, n.can_be_optimized());
         if (r == primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) {
-            err << "B4': " << what << " " << n.id() << " of in-place writer " << w.id() << " has a class route; ";
+            err << "in-place writer routes: " << what << " " << n.id() << " of in-place writer " << w.id() << " has a class route; ";
         } else if (r == primitive_inst::alloc_route::POOL_AS_ROOT) {
             bool ok = false;
             if (sum_root_allowed && aa != nullptr) {
@@ -542,7 +540,7 @@ std::string check_b4_prime(const program& p) {
                      n.get_alias_pool_root_uid() == static_cast<uint32_t>(n.get_unique_id());
             }
             if (!ok) {
-                err << "B4': " << what << " " << n.id() << " of in-place writer " << w.id() << " has a class route; ";
+                err << "in-place writer routes: " << what << " " << n.id() << " of in-place writer " << w.id() << " has a class route; ";
             }
         }
     };
@@ -553,7 +551,7 @@ std::string check_b4_prime(const program& p) {
         }
         const program_node& d = w->get_dependency(static_cast<size_t>(r));
         const program_node& o = *program_helpers::resolve_buffer_owner(d, program_helpers::view_resolution::settled_only).owner;
-        // P1-C-1: only a sum writer may have the promoted root of its own sum class as dependency / owner (I-C1: the writer itself never routes)
+        // only a sum writer may have the promoted root of its own sum class as dependency / owner (the writer itself never routes)
         const bool is_sum_writer = onednn_eltwise_fusing_helpers::sum_writer_root_marks(*w).has_value();
         not_class_route(*w, "writer", *w, false);
         not_class_route(d, "dependency", *w, is_sum_writer);
@@ -565,7 +563,7 @@ std::string check_b4_prime(const program& p) {
                 continue;
             }
             if (!c.root_node->can_share_buffer()) {
-                err << "B4': promoted root " << c.root_node->id() << " is not shareable; ";
+                err << "in-place writer routes: promoted root " << c.root_node->id() << " is not shareable; ";
             }
             const bool sum_class = !c.root_node->is_type<concatenation>();
             for (const auto& m : c.members) {
@@ -580,7 +578,7 @@ std::string check_b4_prime(const program& p) {
                     bad = !by_sum;
                 }
                 if (bad) {
-                    err << "B4': promoted class of " << c.root_node->id() << " has in-place member " << m.node->id() << "; ";
+                    err << "in-place writer routes: promoted class of " << c.root_node->id() << " has in-place member " << m.node->id() << "; ";
                 }
             }
         }
@@ -589,7 +587,7 @@ std::string check_b4_prime(const program& p) {
 }
 
 // =================================================================================================================================
-// P1-C-0: sum class census (read-only, design 18 sections 3.3, 3.5, 3.8)
+// Sum class census (read-only)
 // =================================================================================================================================
 namespace {
 
@@ -624,14 +622,8 @@ bool sum_root_pool_active(const program& p, std::string* why) {
     if (!cfg.get_enable_memory_pool()) {
         return fail("memory_pool_off");
     }
-    if (cfg.get_queue_type() != QueueTypes::in_order) {
-        return fail("oooq");
-    }
-    if (p.is_internal_program()) {
-        return fail("internal");
-    }
-    if (p.is_body_program()) {
-        return fail("body");
+    if (!unified_program_active(p)) {
+        return fail(cfg.get_queue_type() != QueueTypes::in_order ? "oooq" : (p.is_internal_program() ? "internal" : "body"));
     }
     const auto* report = p.get_inplace_conflict_report();
     if (report == nullptr) {
@@ -692,23 +684,23 @@ bool is_sum_candidate_class(const alias_class& k, const alias_analysis& aa, bool
 }
 
 uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, const program& p, const sum_root_marks_index& marks,
-                               const std::function<bool(uint32_t)>& uid_is_ambiguous, bool include_hypothetical, bool admit_padded_root) {
+                               const std::function<bool(uint32_t)>& uid_is_ambiguous, bool include_hypothetical) {
     uint32_t m = 0;
     const program_node* root = k.root_node;
-    // L1S-0
+    // program level: sum root pool active
     if (!sum_root_pool_active(p)) {
         m |= rj_program_level;
     }
-    // L1S-1
+    // class placement must be POOL
     if (k.get_placement() != placement::POOL) {
         m |= rj_placement;
     }
-    // L1S-2
+    // root must be a plain static computation node
     if (root == nullptr || k.root.index != 0 || root->can_be_optimized() || root->is_runtime_skippable() || root->is_dynamic() ||
         root->is_type<concatenation>() || onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*root) != -1) {
         m |= rj_root_kind;
     }
-    // L1S-3 (P1-C-1, exact): evaluated in the deferred state, where a non-shareable root is non-shareable for a non-sum reason
+    // evaluated in the deferred state, where a non-shareable root is non-shareable for a non-sum reason
     if (root == nullptr || !root->can_share_buffer() || root->is_output()) {
         m |= rj_root_not_shareable;
     }
@@ -720,7 +712,7 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
             writer_nodes.insert(mem.node);
         }
     }
-    // L1S-3p
+    // the marks written by basic_memory_dependencies must form one owner chain rooted at the class root
     for (const auto* w : writer_nodes) {
         const auto it = marks.of_writer.find(w);
         if (it == marks.of_writer.end()) {
@@ -730,7 +722,7 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
         const program_node* l = it->second.first;
         const program_node* o = it->second.second;
         if (l != o) {
-            m |= rj_sum_provenance;   // (a) defect B / port difference
+            m |= rj_sum_provenance;   // (a) the legacy chain root differs from the buffer owner (a concat in the chain or a port difference)
         }
         if (member_nodes.count(l) == 0 || !(l == root || writer_nodes.count(l) != 0)) {
             m |= rj_sum_provenance;   // (b)
@@ -749,7 +741,7 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
     }
     for (const auto& mem : k.members) {
         const program_node& n = *mem.node;
-        // L1S-4
+        // members must be sum writers or plain views
         if (&n != root) {
             const bool by_sum = writer_nodes.count(&n) != 0;
             bool kind_ok = false;
@@ -765,28 +757,28 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
                 m |= rj_member_kind;
             }
         }
-        // L1S-5
+        // dynamic and runtime skippable members
         if (n.is_dynamic() || n.is_runtime_skippable()) {
             m |= rj_dynamic;
         }
-        // L1S-6
+        // members must use the memory pool
         if (!n.may_use_mempool()) {
             m |= rj_no_mempool;
         }
-        // L1S-7
+        // multi-output members and members on a port other than 0
         if (n.get_outputs_count() != 1 || mem.id.index != 0) {
             m |= rj_multi_output;
         }
-        // L1S-9
+        // uid shared by several nodes
         if (uid_is_ambiguous(mem.id.uid)) {
             m |= rj_ambiguous_uid;
         }
-        // L1S-10
+        // member is an external buffer root
         if (program_helpers::is_external_buffer_root(n)) {
             m |= rj_external_root;
         }
     }
-    // L1S-8 (per writer)
+    // every writer must be a plain static frozen in-place sum writer
     for (const auto* w : writer_nodes) {
         const alias_edge* e = nullptr;
         for (const auto& mem : k.members) {
@@ -809,23 +801,23 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
         }
     }
     for (const auto* r : k.readers) {
-        // L1S-5
+        // dynamic and runtime skippable members
         if (r->is_dynamic() || r->is_runtime_skippable()) {
             m |= rj_dynamic;
         }
-        // L1S-11
+        // reader in a shape_of subgraph
         if (r->is_in_shape_of_subgraph()) {
             m |= rj_shape_of_reader;
         }
-        // L1S-8: a reader that is itself an in-place writer into a class tensor
+        // a reader that is itself an in-place writer into a class tensor
         if (const int32_t reused = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*r); reused != -1) {
             if (member_nodes.count(r->get_dependency_with_port(static_cast<size_t>(reused)).first) != 0) {
                 m |= rj_reused_eltw;
             }
         }
     }
-    // L1S-12
-    if (root != nullptr && !admit_padded_root && static_cast<bool>(root->get_output_layout(0).data_padding)) {
+    // a root with padding is rejected
+    if (root != nullptr && static_cast<bool>(root->get_output_layout(0).data_padding)) {
         m |= rj_sum_root_padded;
     }
     return m;
@@ -891,7 +883,7 @@ sum_census run_sum_census(const program& p, const sum_root_marks_index* precompu
             if (report != nullptr) {
                 for (const auto& e : report->entries) {
                     if (e.writer_id == k.root_node->id() && e.origin == edge_origin::onednn_sum) {
-                        info.downgraded_by_1a = true;
+                        info.downgraded_by_conflict_resolution = true;
                     }
                 }
             }
@@ -908,7 +900,7 @@ sum_census run_sum_census(const program& p, const sum_root_marks_index* precompu
                 }
             }
         }
-        c.downgraded_roots += info.downgraded_by_1a ? 1 : 0;
+        c.downgraded_roots += info.downgraded_by_conflict_resolution ? 1 : 0;
         c.mixed_concat += info.mixed_concat ? 1 : 0;
         c.padded_roots += info.root_padded ? 1 : 0;
         c.classes.push_back(std::move(info));
@@ -944,9 +936,9 @@ sum_census run_sum_census(const program& p, const sum_root_marks_index* precompu
 void class_level_memory_dependencies::run(program& p) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "pass::ClassLevelMemoryDependencies");
     const auto& cfg = p.get_config();
-    // P1-C-1 (design 18 section 3.4, 3.7): with the sum root pool active basic_memory_dependencies marked only the sum writers. The backfill below writes
+    // With the sum root pool active basic_memory_dependencies marked only the sum writers. The backfill below writes
     // can_share_buffer(false) on the chain roots / owners it deferred, for every node except the promoted sum roots, on EVERY exit of this function
-    // (early returns and exceptions included): the flags of a rejected class are then the ones of the switch off (theorem F).
+    // (early returns and exceptions included): the flags of a rejected class are then the ones of the legacy mode.
     bool sum_on = false;
     if (memory_mode_unified(p)) {
         std::string why;
@@ -961,14 +953,9 @@ void class_level_memory_dependencies::run(program& p) {
         bf.emplace();
         marks = class_level::collect_sum_root_marks(p, &bf->marked);
     }
-    bool concat_on = memory_mode_unified(p);
-    if (!concat_on) {
-        // legacy mode: nothing to do
-    } else if (cfg.get_queue_type() != QueueTypes::in_order) {
-        GPU_DEBUG_LOG << "[class_level_memory_dependencies] unified_pool ignored: out_of_order queue keeps the LEGACY path" << std::endl;
-        concat_on = false;
-    } else if (p.is_internal_program() || p.is_body_program() || !cfg.get_enable_memory_pool()) {
-        concat_on = false;
+    const bool concat_on = unified_program_active(p) && cfg.get_enable_memory_pool();
+    if (memory_mode_unified(p) && cfg.get_queue_type() != QueueTypes::in_order) {
+        GPU_DEBUG_LOG << "[class_level_memory_dependencies] unified_pool ignored: out_of_order queue keeps the legacy path" << std::endl;
     }
     if (!concat_on && !sum_on) {
         return;
@@ -1025,7 +1012,7 @@ void class_level_memory_dependencies::run(program& p) {
         for (const auto& ci : census.classes) {
             GPU_DEBUG_LOG << "[class_level_memory_dependencies] sum class of " << ci.root_id << " members=" << ci.members << " writers=" << ci.writers
                           << " views=" << ci.views << " readers=" << ci.readers << " root_bytes=" << ci.root_bytes
-                          << " root_padded=" << (ci.root_padded ? 1 : 0) << " origin=" << (ci.downgraded_by_1a ? "downgraded_by_1a" : "natural")
+                          << " root_padded=" << (ci.root_padded ? 1 : 0) << " origin=" << (ci.downgraded_by_conflict_resolution ? "downgraded_by_conflict_resolution" : "natural")
                           << " mask=" << class_level::to_string(ci.mask) << std::endl;
             if (ci.mask != 0 || ci.cls == nullptr || std::find(promoted_src.begin(), promoted_src.end(), ci.cls) != promoted_src.end()) {
                 continue;
@@ -1044,17 +1031,17 @@ void class_level_memory_dependencies::run(program& p) {
 
     if (!promoted.empty()) {
         program_restriction_store store(nodes);
-        // L3 step (5): owners of the views of R(root), memoised per uid (the settled flags do not change inside this pass)
+        // Step (5): owners of the views of R(root), memoised per uid (the settled flags do not change inside this pass)
         const class_level::view_owner_fn view_owners = class_level::make_program_view_owner_fn(nodes);
-#ifdef P1B_DEBUG_CHECKS
+#ifdef CLASS_LEVEL_DEBUG_CHECKS
         const auto r0 = class_level::snapshot_restrictions(store);
 #endif
         census.view_owner_closures = class_level::materialize_class_restrictions(store, promoted, &view_owners);
-#ifdef P1B_DEBUG_CHECKS
+#ifdef CLASS_LEVEL_DEBUG_CHECKS
         const auto err = class_level::check_class_invariants(store, r0, promoted);
-        OPENVINO_ASSERT(err.empty(), "[GPU] P1-B-S class restriction invariants violated: ", err);
+        OPENVINO_ASSERT(err.empty(), "[GPU] class restriction invariants violated: ", err);
         const auto err_v = class_level::check_view_owner_closure(store, promoted, view_owners);
-        OPENVINO_ASSERT(err_v.empty(), "[GPU] P1-C I-B1-V violated: ", err_v);
+        OPENVINO_ASSERT(err_v.empty(), "[GPU] view owner closure violated: ", err_v);
 #endif
         for (size_t i = 0; i < promoted.size(); ++i) {
             program_node& root = *nodes[promoted[i].root];
@@ -1062,7 +1049,7 @@ void class_level_memory_dependencies::run(program& p) {
             root.set_pool_class_root(true);
             root.set_alias_pool_root_uid(ruid);
             if (promoted_is_sum[i]) {
-                // C1/I-C1: no member of a sum class carries a class flag (the writers keep can_share_buffer(false) and route DIRECT; only the root
+                // no member of a sum class carries a class flag (the writers keep can_share_buffer(false) and route DIRECT; only the root
                 // routes through the pool). Nothing else is written here.
                 bf->promoted.insert(&root);
                 continue;
@@ -1074,9 +1061,9 @@ void class_level_memory_dependencies::run(program& p) {
             }
         }
         if (bf) {
-            bf->apply();   // the flags are final from here on (Debug checks and the 0.5b shadow validation see them)
+            bf->apply();   // the flags are final from here on (the Debug checks and the shadow validation see them)
         }
-        // Release-cheap I-C1/I-C2: a sum root is shareable and not a writer; a sum writer never carries a class flag
+        // a sum root is shareable and not a writer; a sum writer never carries a class flag
         for (size_t i = 0; i < promoted.size(); ++i) {
             if (!promoted_is_sum[i]) {
                 continue;
@@ -1084,55 +1071,55 @@ void class_level_memory_dependencies::run(program& p) {
             const program_node& root = *nodes[promoted[i].root];
             OPENVINO_ASSERT(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(root) == -1 && root.can_share_buffer() && !root.is_output() &&
                                 primitive_inst::allocation_route(root, 0, root.can_be_optimized()) == primitive_inst::alloc_route::POOL_AS_ROOT,
-                            "[GPU] P1-C I-C2: sum root ", root.id(), " is not a plain pool root");
+                            "[GPU] sum root ", root.id(), " is not a plain pool root");
             for (const auto& m : promoted_src[i]->members) {
                 if (m.node != &root && onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*m.node) != -1) {
                     OPENVINO_ASSERT(!m.node->can_share_buffer() && !m.node->is_pool_class_root() && !m.node->has_alias_pool_root(),
-                                    "[GPU] P1-C I-C1: sum writer ", m.node->id(), " of class ", root.id(), " carries a class flag or is shareable");
+                                    "[GPU] sum writer ", m.node->id(), " of class ", root.id(), " carries a class flag or is shareable");
                 }
             }
         }
-#ifdef P1B_DEBUG_CHECKS
+#ifdef CLASS_LEVEL_DEBUG_CHECKS
         const auto b4 = class_level::check_b4_prime(p);
-        OPENVINO_ASSERT(b4.empty(), "[GPU] P1-B-S B4' violated: ", b4);
+        OPENVINO_ASSERT(b4.empty(), "[GPU] in-place writer routes violated: ", b4);
         for (size_t i = 0; i < promoted.size(); ++i) {
             for (const auto& m : promoted_src[i]->members) {
                 const auto route = primitive_inst::allocation_route(*m.node, 0, m.node->can_be_optimized());
                 if (m.node == promoted_src[i]->root_node) {
-                    OPENVINO_ASSERT(route == primitive_inst::alloc_route::POOL_AS_ROOT, "[GPU] P1-B-S I-B2: root ", m.node->id(), " is not routed as pool root");
+                    OPENVINO_ASSERT(route == primitive_inst::alloc_route::POOL_AS_ROOT, "[GPU] static holder class: root ", m.node->id(), " is not routed as pool root");
                 } else if (promoted_is_sum[i]) {
-                    // I-C2: every non-root member of a sum class (writers, views) is DIRECT
-                    OPENVINO_ASSERT(route == primitive_inst::alloc_route::DIRECT, "[GPU] P1-C I-C2: member ", m.node->id(), " of sum class ",
+                    // every non-root member of a sum class (writers, views) is DIRECT
+                    OPENVINO_ASSERT(route == primitive_inst::alloc_route::DIRECT, "[GPU] member ", m.node->id(), " of sum class ",
                                     promoted_src[i]->root_node->id(), " is not DIRECT");
                 } else if (promoted_src[i]->root_node->is_dynamic()) {
-                    // P1-B-D I-B2 (dynamic class): slot predecessors are DIRECT (can_share_buffer(false)); MAY_VIEW members may allocate at runtime
+                    // dynamic class: slot predecessors are DIRECT (can_share_buffer(false)); MAY_VIEW members may allocate at runtime
                     // under their own uid (LEGACY_POOL, class restrictions keep their uid and gain the root uid) but never as root / zero-alloc member.
                     // This only covers the compile-time state; the runtime state is covered by the dynamic holder tests.
                     if (m.kind == alias_kind::MAY_SUBREGION) {
                         OPENVINO_ASSERT(route == primitive_inst::alloc_route::DIRECT,
-                                        "[GPU] P1-B-D I-B2: slot predecessor ", m.node->id(), " of class ", promoted_src[i]->root_node->id(), " is not DIRECT");
+                                        "[GPU] dynamic holder class: slot predecessor ", m.node->id(), " of class ", promoted_src[i]->root_node->id(), " is not DIRECT");
                     }
                     OPENVINO_ASSERT(route != primitive_inst::alloc_route::POOL_AS_ROOT && route != primitive_inst::alloc_route::ZERO_ALLOC_MEMBER,
-                                    "[GPU] P1-B-D I-B2: member ", m.node->id(), " of class ", promoted_src[i]->root_node->id(), " has a class route");
+                                    "[GPU] dynamic holder class: member ", m.node->id(), " of class ", promoted_src[i]->root_node->id(), " has a class route");
                 } else {
                     OPENVINO_ASSERT(route != primitive_inst::alloc_route::POOL_AS_ROOT && route != primitive_inst::alloc_route::LEGACY_POOL,
-                                    "[GPU] P1-B-S I-B2: member ", m.node->id(), " of class ", promoted_src[i]->root_node->id(), " may call the pool");
+                                    "[GPU] static holder class: member ", m.node->id(), " of class ", promoted_src[i]->root_node->id(), " may call the pool");
                 }
             }
         }
-        // I-C3: after the backfill every deferred node except the promoted sum roots is non-shareable
+        // after the backfill every deferred node except the promoted sum roots is non-shareable
         if (bf) {
             for (const auto* n : bf->marked) {
-                OPENVINO_ASSERT(bf->promoted.count(n) != 0 || !n->can_share_buffer(), "[GPU] P1-C I-C3: deferred node ", n->id(), " is shareable after the backfill");
+                OPENVINO_ASSERT(bf->promoted.count(n) != 0 || !n->can_share_buffer(), "[GPU] deferred node ", n->id(), " is shareable after the backfill");
             }
         }
 #endif
     }
     if (bf) {
         bf->apply();   // no class was promoted: every deferred node is written non-shareable now
-#ifdef P1B_DEBUG_CHECKS
+#ifdef CLASS_LEVEL_DEBUG_CHECKS
         for (const auto* n : bf->marked) {
-            OPENVINO_ASSERT(bf->promoted.count(n) != 0 || !n->can_share_buffer(), "[GPU] P1-C I-C3: deferred node ", n->id(), " is shareable after the backfill");
+            OPENVINO_ASSERT(bf->promoted.count(n) != 0 || !n->can_share_buffer(), "[GPU] deferred node ", n->id(), " is shareable after the backfill");
         }
 #endif
     }
