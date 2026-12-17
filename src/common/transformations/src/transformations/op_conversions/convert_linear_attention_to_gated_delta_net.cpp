@@ -7,7 +7,6 @@
 #include <cmath>
 
 #include "itt.hpp"
-#include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -16,7 +15,6 @@
 #include "openvino/op/gather.hpp"
 #include "openvino/op/linear_attention.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 
@@ -26,90 +24,94 @@ namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace v3 = ov::op::v3;
 namespace v8 = ov::op::v8;
-using LAInputs = ov::op::internal::LinearAttentionInputs;
-using LARule = ov::op::internal::LinearAttentionUpdateRule;
+using LA = ov::op::v17::LinearAttention;
 
 namespace {
+using LAIn = ov::op::v17::LinearAttention::Inputs;
+using LAOut = ov::op::v17::LinearAttention::Outputs;
+
+constexpr size_t idx(LAIn input) {
+    return static_cast<size_t>(input);
+}
+
+constexpr size_t idx(LAOut output) {
+    return static_cast<size_t>(output);
+}
+
 std::shared_ptr<v0::Constant> i64_const(const std::vector<int64_t>& values) {
     return v0::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
+}
+
+// Static dimension `axis` of an input, or -1.
+int64_t static_dim(const ov::Node* node, size_t input, size_t axis) {
+    const auto& ps = node->get_input_partial_shape(input);
+    return ps.rank().is_static() && axis < ps.size() && ps[axis].is_static() ? ps[axis].get_length() : -1;
 }
 }  // namespace
 
 ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDeltaNet() {
     MATCHER_SCOPE(ConvertLinearAttentionToGatedDeltaNet);
-    const auto hidden = [](const ov::Node* node, LAInputs idx) -> int64_t {
-        const auto& ps = node->get_input_partial_shape(static_cast<size_t>(idx));
-        return ps.rank().is_static() && ps[2].is_static() ? ps[2].get_length() : -1;
-    };
     // GatedDeltaNet scales by 1 / sqrt(dk). The query only reads the state, so any other scale is applied to the
     // f32 output (f16 keeps the decomposition, whose f32 readout is scaled before narrowing).
-    const auto scale_factor = [](const ov::op::internal::LinearAttention* node, int64_t dk) {
+    const auto scale_factor = [](const LA* node, int64_t dk) {
         const auto default_scale = 1.0f / std::sqrt(static_cast<float>(dk));
         return node->get_scale() == 0.0f ? 1.0f : node->get_scale() / default_scale;
     };
     const auto expressible = [=](const ov::Output<ov::Node>& output) {
-        const auto node = ov::as_type<const ov::op::internal::LinearAttention>(output.get_node());
-        if (!node || node->get_update_rule() != LARule::GATED_DELTA) {
+        const auto node = ov::as_type<const LA>(output.get_node());
+        if (!node || node->get_update_rule() != LA::UpdateRule::GATED_DELTA) {
+            return false;
+        }
+        // GatedDeltaNet has no per-token state output.
+        if (!node->output(idx(LAOut::STATES)).get_target_inputs().empty()) {
             return false;
         }
         // GatedDeltaNet carries the state in the query type; a wider state keeps the f32 decomposition.
-        const auto type = node->get_output_element_type(0);
-        if ((type != ov::element::f32 && type != ov::element::f16) || node->get_output_element_type(1) != type) {
+        const auto type = node->get_output_element_type(idx(LAOut::OUTPUT));
+        if ((type != ov::element::f32 && type != ov::element::f16) ||
+            node->get_output_element_type(idx(LAOut::PRESENT_STATE)) != type) {
             return false;
         }
-        const auto q_heads = node->get_q_num_heads();
-        const auto v_heads = node->get_kv_num_heads();
-        const auto q_hidden = hidden(node, LAInputs::QUERY);
         // GatedDeltaNet has one key head per query head, groups value heads over them and decays per head.
-        if (q_hidden < 0 || hidden(node, LAInputs::VALUE) < 0 || hidden(node, LAInputs::BETA) < 0 ||
-            hidden(node, LAInputs::KEY) != q_hidden || v_heads % q_heads != 0 ||
-            hidden(node, LAInputs::DECAY) != v_heads) {
+        const auto q_heads = static_dim(node, idx(LAIn::QUERY), 2);
+        const auto v_heads = static_dim(node, idx(LAIn::VALUE), 2);
+        const auto dk = static_dim(node, idx(LAIn::QUERY), 3);
+        if (q_heads <= 0 || v_heads <= 0 || dk <= 0 || static_dim(node, idx(LAIn::KEY), 2) != q_heads ||
+            v_heads % q_heads != 0 || node->get_input_partial_shape(idx(LAIn::DECAY)).size() != 3 ||
+            static_dim(node, idx(LAIn::BETA), 2) < 0) {
             return false;
         }
         // A statically empty sequence keeps the decomposition's pass-through lowering: the fused kernel is not run.
-        const auto& seq = node->get_input_partial_shape(static_cast<size_t>(LAInputs::QUERY))[1];
-        if (seq.is_static() && seq.get_length() == 0) {
+        if (static_dim(node, idx(LAIn::QUERY), 1) == 0) {
             return false;
         }
         // The factor must be a usable multiplier, and an f16 output is already narrowed before it applies, so a
         // non-default scale stays on the f32 decomposition, which scales the f32 readout.
-        const auto factor = scale_factor(node, q_hidden / q_heads);
+        const auto factor = scale_factor(node, dk);
         return std::isfinite(factor) && factor != 0.0f && (factor == 1.0f || type == ov::element::f32);
     };
-    auto pattern_node = ov::pass::pattern::wrap_type<ov::op::internal::LinearAttention>(expressible);
+    auto pattern_node = ov::pass::pattern::wrap_type<LA>(expressible);
 
     matcher_pass_callback callback = [=, this](Matcher& m) {
-        const auto node = ov::as_type_ptr<ov::op::internal::LinearAttention>(
-            m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
+        const auto node = ov::as_type_ptr<LA>(m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
         if (!node || transformation_callback(node)) {
             return false;
         }
-        const auto type = node->get_output_element_type(0);
-        const auto q_heads = node->get_q_num_heads();
-        const auto v_heads = node->get_kv_num_heads();
-        const auto dk = hidden(node.get(), LAInputs::QUERY) / q_heads;
-        const auto dv = hidden(node.get(), LAInputs::VALUE) / v_heads;
-        const auto beta_hidden = hidden(node.get(), LAInputs::BETA);
+        const auto type = node->get_output_element_type(idx(LAOut::OUTPUT));
+        const auto v_heads = static_dim(node.get(), idx(LAIn::VALUE), 2);
+        const auto dk = static_dim(node.get(), idx(LAIn::QUERY), 3);
+        const auto dv = static_dim(node.get(), idx(LAIn::VALUE), 3);
 
-        const auto input = [&](LAInputs idx) {
-            return node->input_value(static_cast<size_t>(idx));
-        };
-        const auto reshape = [&](const ov::Output<ov::Node>& x, const std::vector<int64_t>& dims) {
-            return register_new_node<v1::Reshape>(x, i64_const(dims), true)->output(0);
-        };
-
-        const auto query = reshape(input(LAInputs::QUERY), {0, 0, q_heads, dk});
-        const auto key = reshape(input(LAInputs::KEY), {0, 0, q_heads, dk});
-        const auto value = reshape(input(LAInputs::VALUE), {0, 0, v_heads, dv});
-        const auto decay = input(LAInputs::DECAY);
-        ov::Output<ov::Node> beta = input(LAInputs::BETA);
-        if (beta_hidden != v_heads) {
+        const auto query = node->input_value(idx(LAIn::QUERY));
+        const auto decay = node->input_value(idx(LAIn::DECAY));
+        ov::Output<ov::Node> beta = node->input_value(idx(LAIn::BETA));
+        if (static_dim(node.get(), idx(LAIn::BETA), 2) != v_heads) {
             beta = register_new_node<v3::Broadcast>(beta, register_new_node<v3::ShapeOf>(decay));
         }
 
         ov::Output<ov::Node> state;
-        if (node->has_past_state()) {
-            state = input(LAInputs::PAST_STATE);
+        if (node->is_present(LAIn::PAST_STATE)) {
+            state = node->input_value(idx(LAIn::PAST_STATE));
         } else {
             const auto batch =
                 register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(query), i64_const({0}), i64_const({0}));
@@ -117,16 +119,22 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
             state = register_new_node<v3::Broadcast>(v0::Constant::create(type, ov::Shape{}, {0.0f}), shape);
         }
 
-        const auto gdn = register_new_node<ov::op::internal::GatedDeltaNet>(query, key, value, state, decay, beta);
-        gdn->set_friendly_name(node->get_friendly_name() + "/GatedDeltaNet");
+        const auto gdn = register_new_node<ov::op::internal::GatedDeltaNet>(query,
+                                                                            node->input_value(idx(LAIn::KEY)),
+                                                                            node->input_value(idx(LAIn::VALUE)),
+                                                                            state,
+                                                                            decay,
+                                                                            beta);
         ov::Output<ov::Node> output = gdn->output(0);
         if (const auto factor = scale_factor(node.get(), dk); factor != 1.0f) {
+            gdn->set_friendly_name(node->get_friendly_name() + "/GatedDeltaNet");
             output = register_new_node<v1::Multiply>(output, v0::Constant::create(type, ov::Shape{}, {factor}));
         }
-        output = reshape(output, {0, 0, v_heads * dv});
         output.get_node_shared_ptr()->set_friendly_name(node->get_friendly_name());
         ov::copy_runtime_info(node, get_new_nodes());
-        ov::replace_node(node, {output, gdn->output(1)});
+        // `states` has no consumers here (checked by the pattern).
+        node->output(idx(LAOut::OUTPUT)).replace(output);
+        node->output(idx(LAOut::PRESENT_STATE)).replace(gdn->output(1));
         return true;
     };
 

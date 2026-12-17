@@ -20,13 +20,12 @@
 #include "openvino/op/linear_attention.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 
 using namespace ov;
 using ov::op::internal::GatedDeltaNet;
-using ov::op::internal::LinearAttention;
-using Rule = ov::op::internal::LinearAttentionUpdateRule;
+using ov::op::v17::LinearAttention;
+using Rule = LinearAttention::UpdateRule;
 
 namespace {
 
@@ -42,6 +41,7 @@ struct GdnCase {
     int64_t seq = -1;
     element::Type type = element::f32;
     element::Type state_type = element::f32;
+    bool states_used = false;
 };
 
 std::shared_ptr<op::v0::Constant> i64(const std::vector<int64_t>& v) {
@@ -52,14 +52,15 @@ ParameterVector make_params(const GdnCase& c) {
     const auto p = [](element::Type t, const PartialShape& s) {
         return std::make_shared<op::v0::Parameter>(t, s);
     };
-    const auto decay = c.per_dim_decay ? c.kv_heads * c.dk : c.kv_heads;
-    ParameterVector params{p(c.type, {-1, c.seq, c.q_heads * c.dk}),
-                           p(c.type, {-1, c.seq, c.k_heads * c.dk}),
-                           p(c.type, {-1, c.seq, c.kv_heads * c.dv})};
+    const auto decay =
+        c.per_dim_decay ? PartialShape{-1, c.seq, c.kv_heads, c.dk} : PartialShape{-1, c.seq, c.kv_heads};
+    ParameterVector params{p(c.type, {-1, c.seq, c.q_heads, c.dk}),
+                           p(c.type, {-1, c.seq, c.k_heads, c.dk}),
+                           p(c.type, {-1, c.seq, c.kv_heads, c.dv})};
     if (c.past)
         params.push_back(p(c.state_type, {-1, c.kv_heads, c.dk, c.dv}));
     if (c.rule == Rule::GATED || c.rule == Rule::GATED_DELTA)
-        params.push_back(p(c.type, {-1, c.seq, decay}));
+        params.push_back(p(c.type, decay));
     if (c.rule == Rule::DELTA || c.rule == Rule::GATED_DELTA)
         params.push_back(p(c.type, {-1, c.seq, c.shared_beta ? 1 : c.kv_heads}));
     return params;
@@ -73,19 +74,18 @@ std::shared_ptr<Model> make_model(const GdnCase& c) {
     args.push_back(c.past ? params[next++]->output(0) : absent);
     args.push_back(c.rule == Rule::GATED || c.rule == Rule::GATED_DELTA ? params[next++]->output(0) : absent);
     args.push_back(c.rule == Rule::DELTA || c.rule == Rule::GATED_DELTA ? params[next++]->output(0) : absent);
-    const auto la =
-        std::make_shared<LinearAttention>(args, LinearAttention::Config{c.q_heads, c.kv_heads, c.rule, c.scale});
-    return std::make_shared<Model>(la->outputs(), params);
+    const auto la = std::make_shared<LinearAttention>(args, c.rule, c.scale);
+    OutputVector outputs{la->output(0), la->output(1)};
+    if (c.states_used)
+        outputs.push_back(la->output(2));
+    return std::make_shared<Model>(outputs, params);
 }
 
 std::shared_ptr<Model> make_model_ref(const GdnCase& c) {
     const auto params = make_params(c);
-    const auto reshape = [](const Output<Node>& x, const std::vector<int64_t>& dims) {
-        return std::make_shared<op::v1::Reshape>(x, i64(dims), true);
-    };
-    const auto query = reshape(params[0], {0, 0, c.q_heads, c.dk});
-    const auto key = reshape(params[1], {0, 0, c.q_heads, c.dk});
-    const auto value = reshape(params[2], {0, 0, c.kv_heads, c.dv});
+    const auto& query = params[0];
+    const auto& key = params[1];
+    const auto& value = params[2];
     size_t next = 3;
     Output<Node> state;
     if (c.past) {
@@ -107,7 +107,6 @@ std::shared_ptr<Model> make_model_ref(const GdnCase& c) {
         output =
             std::make_shared<op::v1::Multiply>(output,
                                                op::v0::Constant::create(c.type, Shape{}, {c.scale / default_scale}));
-    output = reshape(output, {0, 0, c.kv_heads * c.dv});
     return std::make_shared<Model>(OutputVector{output, gdn->output(1)}, params);
 }
 
@@ -237,6 +236,11 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                            with("non_finite_scale_factor",
                                                 [](GdnCase& c) {
                                                     c.scale = 3.0e38f;
+                                                }),
+                                           // GatedDeltaNet has no per-token states output.
+                                           with("states_used",
+                                                [](GdnCase& c) {
+                                                    c.states_used = true;
                                                 })),
                          case_name);
 

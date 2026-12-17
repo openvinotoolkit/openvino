@@ -59,7 +59,6 @@
 #include "pyopenvino/graph/ops/loop.hpp"
 #include "pyopenvino/graph/ops/paged_attention_extension.hpp"
 #include "pyopenvino/graph/ops/internal/gqa_extension.hpp"
-#include "pyopenvino/graph/ops/internal/la_extension.hpp"
 #include "pyopenvino/graph/ops/internal/mla_extension.hpp"
 #include "pyopenvino/graph/ops/parameter.hpp"
 #include "pyopenvino/graph/ops/read_value.hpp"
@@ -248,7 +247,6 @@ PYBIND11_MODULE(_pyopenvino, m) {
     regclass_graph_op_Constant(m_op);
     regclass_graph_op_PagedAttentionExtension(m_op);
     regclass_graph_op_GroupQueryAttention(m_op);
-    regclass_graph_op_LinearAttention(m_op);
     regclass_graph_op_MultiHeadLatentAttention(m_op);
     regclass_graph_op_Parameter(m_op);
     regclass_graph_op_ReadValue(m_op);

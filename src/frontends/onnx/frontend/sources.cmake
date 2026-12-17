@@ -267,6 +267,7 @@ set(ONNX_FRONTEND_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/conv_factory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/convpool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/dft.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/utils/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/norm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/onnx_internal.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/pooling_factory.cpp
@@ -308,6 +309,7 @@ set(ONNX_FRONTEND_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/conv_factory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/convpool.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/dft.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/utils/linear_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/norm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/onnx_internal.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/pooling_factory.hpp

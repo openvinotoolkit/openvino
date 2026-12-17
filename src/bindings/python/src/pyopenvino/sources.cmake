@@ -48,7 +48,6 @@ set(PYOPENVINO_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/graph/ops/constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/ops/if.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/ops/internal/gqa_extension.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/graph/ops/internal/la_extension.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/ops/internal/mla_extension.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/ops/loop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/ops/paged_attention_extension.cpp

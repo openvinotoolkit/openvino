@@ -18,11 +18,12 @@
 #include "openvino/op/loop.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/reference/linear_attention.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 using namespace ov;
-using ov::op::internal::LinearAttention;
-using Rule = ov::op::internal::LinearAttentionUpdateRule;
+using ov::op::v17::LinearAttention;
+using Rule = LinearAttention::UpdateRule;
 
 namespace {
 
@@ -55,15 +56,16 @@ size_t beta_hidden(const LaCase& c) {
     return c.shared_beta ? 1 : c.kv_heads;
 }
 
-std::shared_ptr<Model> make_model(const LaCase& c) {
+// with_states: the model also returns the per-token states output.
+std::shared_ptr<Model> make_model(const LaCase& c, bool with_states = true) {
     const auto p = [&](const PartialShape& s) {
         return std::make_shared<op::v0::Parameter>(c.type, s);
     };
     const auto absent = Output<Node>(op::v0::Constant::create(c.type, Shape{0}, {}));
     const Dimension B = c.batch, T = c.seq;
-    ParameterVector params{p({B, T, Dimension(c.q_heads * c.dk)}),
-                           p({B, T, Dimension(c.k_heads * c.dk)}),
-                           p({B, T, Dimension(c.kv_heads * c.dv)})};
+    ParameterVector params{p({B, T, Dimension(c.q_heads), Dimension(c.dk)}),
+                           p({B, T, Dimension(c.k_heads), Dimension(c.dk)}),
+                           p({B, T, Dimension(c.kv_heads), Dimension(c.dv)})};
     OutputVector args{params[0], params[1], params[2]};
     const auto optional = [&](bool present, const PartialShape& s) {
         if (!present)
@@ -72,16 +74,19 @@ std::shared_ptr<Model> make_model(const LaCase& c) {
         args.push_back(params.back());
     };
     optional(c.past, {B, Dimension(c.kv_heads), Dimension(c.dk), Dimension(c.dv)});
-    optional(uses_decay(c.rule), {B, T, Dimension(decay_hidden(c))});
+    optional(uses_decay(c.rule),
+             c.per_dim_decay ? PartialShape{B, T, Dimension(c.kv_heads), Dimension(c.dk)}
+                             : PartialShape{B, T, Dimension(c.kv_heads)});
     optional(uses_beta(c.rule), {B, T, Dimension(beta_hidden(c))});
-    const auto la = std::make_shared<LinearAttention>(
-        args,
-        LinearAttention::Config{static_cast<int64_t>(c.q_heads), static_cast<int64_t>(c.kv_heads), c.rule, c.scale});
+    const auto la = std::make_shared<LinearAttention>(args, c.rule, c.scale);
     la->set_friendly_name("la");
-    return std::make_shared<Model>(la->outputs(), params);
+    OutputVector outputs{la->output(0), la->output(1)};
+    if (with_states)
+        outputs.push_back(la->output(2));
+    return std::make_shared<Model>(outputs, params);
 }
 
-// float64 reference of the ONNX Runtime LinearAttention CPU kernel.
+// The shared reference kernel (validated against ONNX Runtime by the Template op_reference tests).
 void reference(const LaCase& c,
                const std::vector<float>& q,
                const std::vector<float>& k,
@@ -90,60 +95,37 @@ void reference(const LaCase& c,
                const std::vector<float>& decay,
                const std::vector<float>& beta,
                std::vector<double>& out,
-               std::vector<double>& state) {
-    const size_t Hq = c.q_heads, Hkv = c.kv_heads, Hk = c.k_heads, dk = c.dk, dv = c.dv, T = c.seq;
-    const size_t out_heads = std::max(Hq, Hkv);
-    const double scale = c.scale == 0.0f ? 1.0 / std::sqrt(static_cast<double>(dk)) : c.scale;
-    out.assign(c.batch * T * out_heads * dv, 0.0);
-    state.assign(c.batch * Hkv * dk * dv, 0.0);
-    if (c.past)
-        std::copy(past.begin(), past.end(), state.begin());
-    for (size_t b = 0; b < c.batch; ++b) {
-        for (size_t h = 0; h < Hkv; ++h) {
-            double* S = &state[(b * Hkv + h) * dk * dv];
-            const size_t hk = h / (Hkv / Hk);
-            for (size_t t = 0; t < T; ++t) {
-                const float* kt = &k[((b * T + t) * Hk + hk) * dk];
-                const float* vt = &v[((b * T + t) * Hkv + h) * dv];
-                if (uses_decay(c.rule)) {
-                    for (size_t i = 0; i < dk; ++i) {
-                        const size_t g = c.per_dim_decay ? h * dk + i : h;
-                        const double e = std::exp(static_cast<double>(decay[(b * T + t) * decay_hidden(c) + g]));
-                        for (size_t j = 0; j < dv; ++j)
-                            S[i * dv + j] *= e;
-                    }
-                }
-                std::vector<double> u(vt, vt + dv);
-                if (uses_beta(c.rule)) {
-                    const double bt = beta[(b * T + t) * beta_hidden(c) + (c.shared_beta ? 0 : h)];
-                    for (size_t j = 0; j < dv; ++j) {
-                        double r = 0.0;
-                        for (size_t i = 0; i < dk; ++i)
-                            r += S[i * dv + j] * kt[i];
-                        u[j] = bt * (vt[j] - r);
-                    }
-                }
-                for (size_t i = 0; i < dk; ++i)
-                    for (size_t j = 0; j < dv; ++j)
-                        S[i * dv + j] += kt[i] * u[j];
-                const auto read = [&](size_t hq, size_t ho) {
-                    const float* qt = &q[((b * T + t) * Hq + hq) * dk];
-                    for (size_t j = 0; j < dv; ++j) {
-                        double o = 0.0;
-                        for (size_t i = 0; i < dk; ++i)
-                            o += qt[i] * S[i * dv + j];
-                        out[((b * T + t) * out_heads + ho) * dv + j] = scale * o;
-                    }
-                };
-                if (Hq >= Hkv) {
-                    for (size_t g = 0; g < Hq / Hkv; ++g)
-                        read(h * (Hq / Hkv) + g, h * (Hq / Hkv) + g);
-                } else {
-                    read(h * Hq / Hkv, h);
-                }
-            }
-        }
-    }
+               std::vector<double>& state,
+               std::vector<double>& states) {
+    const ov::reference::LinearAttentionArgs args{
+        c.batch,
+        c.seq,
+        c.q_heads,
+        c.k_heads,
+        c.kv_heads,
+        c.dk,
+        c.dv,
+        uses_decay(c.rule),
+        uses_beta(c.rule),
+        c.per_dim_decay,
+        c.shared_beta,
+        c.scale == 0.0f ? 1.0f / std::sqrt(static_cast<float>(c.dk)) : c.scale};
+    std::vector<float> o(c.batch * c.seq * std::max(c.q_heads, c.kv_heads) * c.dv);
+    std::vector<float> s(c.batch * c.kv_heads * c.dk * c.dv);
+    std::vector<float> ss(c.batch * c.seq * c.kv_heads * c.dk * c.dv);
+    ov::reference::linear_attention<float, float>(q.data(),
+                                                  k.data(),
+                                                  v.data(),
+                                                  c.past ? past.data() : nullptr,
+                                                  uses_decay(c.rule) ? decay.data() : nullptr,
+                                                  uses_beta(c.rule) ? beta.data() : nullptr,
+                                                  o.data(),
+                                                  s.data(),
+                                                  ss.data(),
+                                                  args);
+    out.assign(o.begin(), o.end());
+    state.assign(s.begin(), s.end());
+    states.assign(ss.begin(), ss.end());
 }
 
 std::vector<float> random(size_t n, float lo, float hi, std::mt19937& gen) {
@@ -220,27 +202,31 @@ TEST_P(LinearAttentionDecompositionValues, MatchesOrtReference) {
     auto decay = random(B * T * decay_hidden(c), -1.0f, 0.0f, gen);
     auto beta = random(B * T * beta_hidden(c), 0.0f, 1.0f, gen);
 
-    TensorVector inputs{make_tensor(c.type, Shape{B, T, c.q_heads * c.dk}, q),
-                        make_tensor(c.type, Shape{B, T, c.k_heads * c.dk}, k),
-                        make_tensor(c.type, Shape{B, T, c.kv_heads * c.dv}, v)};
+    TensorVector inputs{make_tensor(c.type, Shape{B, T, c.q_heads, c.dk}, q),
+                        make_tensor(c.type, Shape{B, T, c.k_heads, c.dk}, k),
+                        make_tensor(c.type, Shape{B, T, c.kv_heads, c.dv}, v)};
     if (c.past)
         inputs.push_back(make_tensor(c.type, Shape{B, c.kv_heads, c.dk, c.dv}, past));
     if (uses_decay(c.rule))
-        inputs.push_back(make_tensor(c.type, Shape{B, T, decay_hidden(c)}, decay));
+        inputs.push_back(
+            make_tensor(c.type, c.per_dim_decay ? Shape{B, T, c.kv_heads, c.dk} : Shape{B, T, c.kv_heads}, decay));
     if (uses_beta(c.rule))
         inputs.push_back(make_tensor(c.type, Shape{B, T, beta_hidden(c)}, beta));
-    TensorVector outputs(2);
+    TensorVector outputs(3);
     ASSERT_TRUE(model_ref->evaluate(outputs, inputs));
 
-    std::vector<double> ref_out, ref_state;
-    reference(c, q, k, v, past, decay, beta, ref_out, ref_state);
-    ASSERT_EQ(outputs[0].get_shape(), (Shape{B, T, std::max(c.q_heads, c.kv_heads) * c.dv}));
+    std::vector<double> ref_out, ref_state, ref_states;
+    reference(c, q, k, v, past, decay, beta, ref_out, ref_state, ref_states);
+    ASSERT_EQ(outputs[0].get_shape(), (Shape{B, T, std::max(c.q_heads, c.kv_heads), c.dv}));
     ASSERT_EQ(outputs[1].get_shape(), (Shape{B, c.kv_heads, c.dk, c.dv}));
+    ASSERT_EQ(outputs[2].get_shape(), (Shape{B, T, c.kv_heads, c.dk, c.dv}));
     const double tol = c.type == element::f32 ? 1e-5 : (c.type == element::f16 ? 1e-2 : 5e-2);
     for (size_t i = 0; i < ref_out.size(); ++i)
         ASSERT_NEAR(read(outputs[0], i), ref_out[i], tol * std::max(1.0, std::abs(ref_out[i]))) << "output " << i;
     for (size_t i = 0; i < ref_state.size(); ++i)
         ASSERT_NEAR(read(outputs[1], i), ref_state[i], tol * std::max(1.0, std::abs(ref_state[i]))) << "state " << i;
+    for (size_t i = 0; i < ref_states.size(); ++i)
+        ASSERT_NEAR(read(outputs[2], i), ref_states[i], tol * std::max(1.0, std::abs(ref_states[i]))) << "states " << i;
 }
 
 std::string case_name(const ::testing::TestParamInfo<LaCase>& info) {
@@ -277,15 +263,15 @@ TEST_F(LinearAttentionDecompositionTest, ScaleAppliesToReadoutNotQuery) {
     const LaCase c{"scale_range", Rule::LINEAR, 1, 1, 1, 1, 1, 1, 1, true, false, false, 1.0e30f};
     model = make_model(c);
     model_ref = decomposed(model);
-    TensorVector inputs{Tensor(element::f32, Shape{1, 1, 1}),
-                        Tensor(element::f32, Shape{1, 1, 1}),
-                        Tensor(element::f32, Shape{1, 1, 1}),
+    TensorVector inputs{Tensor(element::f32, Shape{1, 1, 1, 1}),
+                        Tensor(element::f32, Shape{1, 1, 1, 1}),
+                        Tensor(element::f32, Shape{1, 1, 1, 1}),
                         Tensor(element::f32, Shape{1, 1, 1, 1})};
     inputs[0].data<float>()[0] = 1.0e30f;
     inputs[1].data<float>()[0] = 0.0f;
     inputs[2].data<float>()[0] = 0.0f;
     inputs[3].data<float>()[0] = 1.0e-30f;
-    TensorVector outputs(2);
+    TensorVector outputs(3);
     ASSERT_TRUE(model_ref->evaluate(outputs, inputs));
     ASSERT_TRUE(std::isfinite(outputs[0].data<float>()[0]));
     EXPECT_NEAR(outputs[0].data<float>()[0] / 1.0e30, 1.0, 1e-5);
@@ -321,6 +307,22 @@ TEST_F(LinearAttentionDecompositionTest, KeepsRuntimeInfoAndNames) {
     EXPECT_EQ(loops, 1u);
     EXPECT_EQ(model_ref->output(0).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la");
     EXPECT_EQ(model_ref->output(1).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la.1");
+    EXPECT_EQ(model_ref->output(2).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la.2");
+}
+
+// An unused `states` output is not built: the Loop only concatenates the readout and returns the final state.
+TEST_F(LinearAttentionDecompositionTest, UnusedStatesAreNotBuilt) {
+    const LaCase c{"no_states", Rule::GATED_DELTA, 4, 2, 2, 8, 8, 1, 3};
+    model = make_model(c, false);
+    model_ref = decomposed(model);
+    size_t loops = 0;
+    for (const auto& op : model_ref->get_ops()) {
+        if (const auto loop = ov::as_type_ptr<op::v5::Loop>(op)) {
+            ++loops;
+            EXPECT_EQ(loop->get_output_size(), 2u);
+        }
+    }
+    EXPECT_EQ(loops, 1u);
 }
 
 // A plugin that implements the op natively keeps it through the transformation callback; with model_ref unset the
