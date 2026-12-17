@@ -151,6 +151,7 @@
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
 #include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
+#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
@@ -1304,6 +1305,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         pass_config->set_callback<DisableFP16ComSinGenPatternForHiFiGAN>(
             [](const_node_ptr& node) -> bool { return ov::is_conversion_disabled(node, ov::element::f16); });
         manager.register_pass<DisableFP16ComSinGenPatternForHiFiGAN>();
+        // Fuses L2 norms and keeps the last-axis RMS in FP32 as MarkDivWithEps keeps the decomposed norm, except q/k
+        // norms, which run in f16. After FoldRMSTransposes (rebuilds an RMS without the mark) and the Gemma3 marker
+        // (would also mark an RMSFusion RMS feeding the residual of a fused L2 norm).
+        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
+        manager.register_pass<ov::intel_gpu::DisableFP16CompForL2NormRMS>();
         const bool keep_precision_sensitive_in_fp32_1 = true;
         const bool convert_input_output_precision = false;
         const bool store_original_precision_as_rt_attribute = true;
@@ -2000,7 +2006,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.set_per_pass_validation(false);
 
         manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
-        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
         manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(device_info.supports_immad);
