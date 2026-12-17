@@ -380,16 +380,18 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
 void check_file_weight_query_and_compile(ov::Core& core,
                                          const std::string& device,
                                          const ov::AnyMap& cache_config = {},
-                                         const std::filesystem::path& model_path = {}) {
+                                         const std::filesystem::path& model_path = {},
+                                         bool deferred = true) {
     const bool npu = device == "NPU";
+    const bool vary_weights = npu && !cache_config.empty();
     const size_t rows = npu ? 32 : 64;
     const size_t columns = npu ? 32 : 128;
     const ov::Shape weight_shape{rows, columns};
     std::vector<uint8_t> payload(rows * (columns / 32) * 34, 3);
     for (size_t block = 0; block < payload.size(); block += 34) {
         payload[block] = 0;
-        payload[block + 1] = !model_path.empty() && block / 34 % 2 != 0 ? 0x3c : 0x38;
-        if (!model_path.empty()) {
+        payload[block + 1] = vary_weights && block / 34 % 2 != 0 ? 0x3c : 0x38;
+        if (vary_weights) {
             for (size_t element = 0; element < 32; ++element) {
                 payload[block + 2 + element] = (block / 34 + element) % 32 + 1;
             }
@@ -406,13 +408,23 @@ void check_file_weight_query_and_compile(ov::Core& core,
                                                                      GGUF_TYPE_Q8_0,
                                                                      "blk.0.ffn_down.weight");
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, columns});
-    auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
+    std::shared_ptr<ov::Node> projection_weight = weight;
+    if (!deferred) {
+        std::vector<float> values(rows * columns);
+        for (size_t row = 0; row < rows; ++row) {
+            for (size_t col = 0; col < columns; ++col) {
+                values[row * columns + col] = ((row + col) % 32 + 1) * (row % 2 == 0 ? 0.5f : 1.f);
+            }
+        }
+        projection_weight = ov::op::v0::Constant::create(ov::element::f32, weight_shape, values);
+    }
+    auto projection = std::make_shared<ov::op::v0::MatMul>(input, projection_weight, false, true);
     projection->set_friendly_name("projection");
     auto model = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
     if (!npu) {
         EXPECT_EQ(core.query_model(model, device).count("projection"), 1);
     }
-    EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
+    EXPECT_EQ(projection->get_input_node_shared_ptr(1), projection_weight);
     auto check_inference = [&](ov::CompiledModel& compiled) {
         auto request = compiled.create_infer_request();
         auto input_tensor = request.get_input_tensor();
@@ -422,15 +434,17 @@ void check_file_weight_query_and_compile(ov::Core& core,
         ASSERT_EQ(output.get_size(), rows);
         const auto* values = output.data<const float>();
         for (size_t row = 0; row < rows; ++row) {
-            const float expected = model_path.empty() ? 1.5f * columns : 528.f * (row % 2 == 0 ? 0.5f : 1.f);
+            const float expected = vary_weights ? 528.f * (row % 2 == 0 ? 0.5f : 1.f) : 1.5f * columns;
             EXPECT_FLOAT_EQ(values[row], expected);
         }
     };
+    auto weights_path = model_path;
     if (!model_path.empty()) {
         ov::serialize(model, model_path);
-        auto weights_path = model_path;
         weights_path.replace_extension(".bin");
-        std::filesystem::resize_file(weights_path, 4096);
+        if (deferred) {
+            std::filesystem::resize_file(weights_path, 4096);
+        }
     }
     const auto compile = [&]() {
         return model_path.empty() ? core.compile_model(model, device, cache_config)
@@ -443,13 +457,11 @@ void check_file_weight_query_and_compile(ov::Core& core,
         auto cached = compile();
         EXPECT_TRUE(cached.get_property(ov::loaded_from_cache));
         check_inference(cached);
-        if (!model_path.empty()) {
-            return;
-        }
         std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
         compiled.export_model(blob);
         blob.seekg(0);
-        ov::AnyMap import_config{ov::hint::model(model)};
+        ov::AnyMap import_config = model_path.empty() ? ov::AnyMap{ov::hint::model(model)}
+                                                     : ov::AnyMap{ov::weights_path(weights_path.string())};
         if (!npu) {
             import_config.emplace(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
         }
@@ -459,7 +471,7 @@ void check_file_weight_query_and_compile(ov::Core& core,
         }
         check_inference(imported);
     }
-    EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
+    EXPECT_EQ(projection->get_input_node_shared_ptr(1), projection_weight);
 }
 
 TEST(GGUFDequant, CpuQueriesAndCompilesFileWeightWithoutMutatingModel) {
@@ -528,6 +540,26 @@ TEST(GGUFDequant, NpuReloadsFileWeightFromWeightlessCacheByFilename) {
         "NPU",
         {ov::cache_dir(cache_dir.string()), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE)},
         cache_dir / "projection.xml"));
+    std::filesystem::remove_all(cache_dir);
+}
+
+TEST(GGUFDequant, NpuReloadsOrdinaryIRFromWeightlessCacheByFilename) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device == "NPU" || device.find("NPU.") == 0;
+        })) {
+        GTEST_SKIP() << "NPU device is not available";
+    }
+
+    const auto cache_dir = std::filesystem::temp_directory_path() / ov::test::utils::generateTestFilePrefix();
+    ASSERT_TRUE(std::filesystem::create_directory(cache_dir));
+    EXPECT_NO_THROW(check_file_weight_query_and_compile(
+        core,
+        "NPU",
+        {ov::cache_dir(cache_dir.string()), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE)},
+        cache_dir / "projection.xml",
+        false));
     std::filesystem::remove_all(cache_dir);
 }
 
