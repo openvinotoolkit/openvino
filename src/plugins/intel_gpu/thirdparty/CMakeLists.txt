@@ -172,10 +172,11 @@ if(ENABLE_ONEDNN_FOR_GPU)
         set(ONEDNN_GPU_DIR ${CMAKE_CURRENT_SOURCE_DIR}/onednn_gpu)
         if(GPU_RUNTIME STREQUAL "ZE")
             set(ONEDNN_GPU_RT "ZE")
-            # OneDNN is using different version of L0 headers
-            # Disable LTO to avoid build issues
-            # Enable once headers are unified MFDNN-14973
-            set(ONEDNN_ENABLE_LTO OFF)
+            set(ONEDNN_ENABLE_LTO ${ENABLE_LTO})
+            set(ov_ze_headers "${OpenVINO_BINARY_DIR}/thirdparty/level_zero/include")
+            list(APPEND cmake_extra_args
+                "-DONEDNN_ZE_INCLUDE_DIR=${ov_ze_headers}"
+                "-DDNNL_ZE_INCLUDE_DIR=${ov_ze_headers}")
         elseif(GPU_RUNTIME STREQUAL "OCL")
             set(ONEDNN_GPU_RT "OCL")
             set(ONEDNN_ENABLE_LTO ${ENABLE_LTO})
@@ -228,6 +229,10 @@ if(ENABLE_ONEDNN_FOR_GPU)
             # Target Options:
             EXCLUDE_FROM_ALL ON
         )
+
+        if(GPU_RUNTIME STREQUAL "ZE")
+            add_dependencies(onednn_gpu_build${SUFFIX} prepare_ze_headers)
+        endif()
 
         if(WIN32 AND NOT BUILD_SHARED_LIBS)
             ExternalProject_Add_Step(onednn_gpu_build${SUFFIX} post-build

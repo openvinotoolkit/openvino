@@ -73,7 +73,7 @@ ov::pass::NormalizeVLLMRoPE::NormalizeVLLMRoPE() {
     auto second_half_m = wrap_type<v1::Add>({x2_cos_m, x1_sin_m});
     auto concat_m = wrap_type<v0::Concat>({first_half_m, second_half_m}, concats_last_axis);
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto concat = pattern_map.at(concat_m).get_node_shared_ptr();
         if (transformation_callback(concat)) {
