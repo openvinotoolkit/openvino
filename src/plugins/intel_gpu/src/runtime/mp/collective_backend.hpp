@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "intel_gpu/runtime/device.hpp"
@@ -41,7 +42,7 @@ class Backend {
 public:
     virtual ~Backend() = default;
 
-    virtual const std::string& name() const = 0;
+    virtual std::string_view name() const = 0;
     /// Empty if the backend serves `group`, which has no problem; otherwise why not.
     virtual std::string support(const DeviceGroup& group) const = 0;
     /// The communicator of this rank of `group`, which the backend serves; `config` holds the collectives' options.

@@ -609,6 +609,23 @@ TEST_P(MPCollectiveContractTest, ARankThatFailsBeforeACollectiveFailsItsPeersAtO
     EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds{long_timeout / 4});
 }
 
+// A rank whose tensors fail the request's check before its inference starts fails its peers' call at once too.
+TEST_P(MPCollectiveContractTest, ARankWhoseTensorsFailTheCheckFailsItsPeersAtOnce) {
+    constexpr int64_t long_timeout = 60000;
+    auto contexts = create_contexts({}, long_timeout);
+    auto requests = compile_allreduce(contexts);
+    std::vector<ov::Tensor> inputs;
+    for (size_t rank = 0; rank < m_world_size; ++rank) {
+        inputs.push_back(exact_input(rank));
+        requests[rank].set_input_tensor(inputs.back());
+    }
+    run_ranks(requests);
+    inputs.back().set_shape({1, elements - 1});
+    const auto started = std::chrono::steady_clock::now();
+    OV_EXPECT_THROW_HAS_SUBSTRING(run_ranks(requests), ov::Exception, "");
+    EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds{long_timeout / 4});
+}
+
 // ---- Memory ----
 
 TEST_P(MPCollectiveContractTest, HostTensorsOfAnyRankAreReadByEveryRank) {
@@ -722,7 +739,7 @@ TEST_P(MPCollectiveContractTest, ReportsNoCacheGroupsForAModelWithoutCaches) {
     auto contexts = create_contexts();
     const auto compiled = m_core.compile_model(make_allreduce_model(0, ranks()), contexts[0]);
     const auto groups =
-        compiled.get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
+        compiled.get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::AttentionCache::GroupInfo>>();
     EXPECT_TRUE(groups.empty()) << groups.size() << " cache groups";
 }
 

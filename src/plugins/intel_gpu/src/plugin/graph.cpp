@@ -315,6 +315,15 @@ void Graph::bind_collectives() {
     OPENVINO_ASSERT(communicator != nullptr,
                     "[GPU][MP] the model contains model-parallel collectives (", collectives.front().name,
                     ", ...) and needs an MP context, but was compiled for an ordinary context");
+    // The plugin asks for an in-order queue, but the environment or a debug config can still override it.
+    const auto queue_type = m_network->get_stream().get_queue_type();
+    OPENVINO_ASSERT(!communicator->requires_in_order_queue() || queue_type == QueueTypes::in_order,
+                    "[GPU][MP] communication backend ",
+                    communicator->backend(),
+                    " needs an in-order queue, the model's ",
+                    ov::intel_gpu::queue_type.name(),
+                    " resolved to ",
+                    queue_type);
     m_network->set_mp_channel(communicator->bind(collectives, m_stream_id));
 }
 
@@ -330,7 +339,7 @@ void Graph::abort_collectives(const std::string& reason) const {
     }
 }
 
-std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const {
+std::vector<ov::AttentionCache::GroupInfo> Graph::get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const {
     using cldnn::paged_attention;
     std::map<cldnn::primitive_id, size_t> port_of;
     for (const auto& [port, ids] : inputPrimitiveIDs) {
@@ -360,8 +369,8 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
         return {};
     }
 
-    ov::CacheGroupInfo group;
-    group.kind = ov::CacheGroupInfo::GroupKind::KEY_VALUE;
+    ov::AttentionCache::GroupInfo group;
+    group.kind = ov::AttentionCache::GroupInfo::Kind::KEY_VALUE;
     group.block_size = block_size;
     for (const auto port : cache_ports) {
         const auto& input = inputs.at(port);
@@ -388,7 +397,7 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
                                 return std::isdigit(static_cast<unsigned char>(c)) != 0;
                             }),
                         "[GPU][MP] paged-attention cache input ", name, " does not end in its layer index");
-        ov::CacheTensorInfo tensor;
+        ov::AttentionCache::TensorInfo tensor;
         tensor.name = name;
         tensor.layer = static_cast<size_t>(std::stoull(name.substr(dot + 1)));
         tensor.element_type = input.get_element_type();

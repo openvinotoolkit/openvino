@@ -37,7 +37,7 @@ namespace mp {
  * @brief How a model is split over the devices of the device name.
  * @ingroup ov_runtime_mp_prop_cpp_api
  */
-enum class Parallelism {
+enum class Parallelism : uint32_t {
     TENSOR = 0,    //!< Every layer is split over all devices, which work on the same token together
     PIPELINE = 1,  //!< Consecutive groups of layers on consecutive devices (not supported yet)
     DATA = 2,      //!< The whole model on every device, each serving its own requests (not supported yet)

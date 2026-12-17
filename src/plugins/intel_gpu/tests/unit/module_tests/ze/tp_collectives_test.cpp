@@ -646,6 +646,20 @@ protected:
 std::shared_ptr<ov::ZeroApi> TPCollectivesTest::zero_api;
 uint32_t TPCollectivesTest::available_gpus = 0;
 
+/// The cases that run on every world size: the parameter is the number of ranks.
+class TPCollectivesWorldTest : public TPCollectivesTest, public ::testing::WithParamInterface<uint32_t> {
+protected:
+    void SetUp() override {
+        TPCollectivesTest::SetUp();
+        if (!IsSkipped() && available_gpus < GetParam())
+            GTEST_SKIP() << "needs " << GetParam() << " GPUs, found " << available_gpus;
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(TP, TPCollectivesWorldTest, ::testing::Values(2u, 3u, 4u), [](const ::testing::TestParamInfo<uint32_t>& info) {
+    return "world" + std::to_string(info.param);
+});
+
 TEST_F(TPCollectivesTest, InitTeardownIsStable) {
     Watchdog watchdog(30);
 
@@ -893,44 +907,39 @@ TEST_F(TPCollectivesTest, SupportsInPlaceAllReduce) {
 
 // Every other case runs two ranks.  The reduction tree and the rendezvous both
 // depend on the rank count, so exercise wider worlds as well.
-TEST_F(TPCollectivesTest, AllReduceAcrossWiderWorlds) {
+TEST_P(TPCollectivesWorldTest, AllReduceRepeatsOnOneSlot) {
     Watchdog watchdog(120);
+    const uint32_t ranks = GetParam();
 
-    for (uint32_t ranks : {3u, 4u}) {
-        SCOPED_TRACE("ranks " + std::to_string(ranks));
-        if (available_gpus < ranks)
-            continue;
+    auto shared = make_shared_ctx(ranks);
+    auto coord = std::make_shared<Collectives>(shared, ranks, 1);
 
-        auto shared = make_shared_ctx(ranks);
-        auto coord = std::make_shared<Collectives>(shared, ranks, 1);
+    const size_t bytes = elements * sizeof(ov::float16);
+    CollectiveBuffers buffers(shared, ranks, bytes);
+    auto& rs = buffers.rs;
 
-        const size_t bytes = elements * sizeof(ov::float16);
-        CollectiveBuffers buffers(shared, ranks, bytes);
-        auto& rs = buffers.rs;
+    // Several iterations on the same collective slot: the recordings clear
+    // their own events from the recorded command lists, and a reset that
+    // lands in the wrong list only shows up from the second call on, when
+    // a stale signal lets a wait through early.
+    for (uint32_t k = 0; k < 5; ++k) {
+        SCOPED_TRACE("iteration " + std::to_string(k));
+        float expected = 0.0f;
+        for (uint32_t r = 0; r < ranks; ++r) {
+            // A distinct value per rank, so a rank missing from the sum is
+            // visible in the total rather than hidden by equal operands.
+            const float value = static_cast<float>(r + 1 + k);
+            expected += value;
+            std::vector<ov::float16> host(elements, ov::float16(value));
+            rs[r].copy_from_host(buffers.ins[r], host.data(), bytes);
+        }
 
-        // Several iterations on the same collective slot: the recordings clear
-        // their own events from the recorded command lists, and a reset that
-        // lands in the wrong list only shows up from the second call on, when
-        // a stale signal lets a wait through early.
-        for (uint32_t k = 0; k < 5; ++k) {
-            SCOPED_TRACE("iteration " + std::to_string(k));
-            float expected = 0.0f;
-            for (uint32_t r = 0; r < ranks; ++r) {
-                // A distinct value per rank, so a rank missing from the sum is
-                // visible in the total rather than hidden by equal operands.
-                const float value = static_cast<float>(r + 1 + k);
-                expected += value;
-                std::vector<ov::float16> host(elements, ov::float16(value));
-                rs[r].copy_from_host(buffers.ins[r], host.data(), bytes);
-            }
+        run_collective(*coord, 0, buffers.ins, buffers.outs, elements, ov::element::f16);
 
-            run_collective(*coord, 0, buffers.ins, buffers.outs, elements, ov::element::f16);
-
-            for (uint32_t r = 0; r < ranks; ++r) {
-                std::vector<ov::float16> host(elements);
-                rs[r].copy_to_host(host.data(), buffers.outs[r], bytes);
-                EXPECT_EQ(count_mismatches(host, expected, f16_tolerance), 0u) << "rank " << r;
-            }
+        for (uint32_t r = 0; r < ranks; ++r) {
+            std::vector<ov::float16> host(elements);
+            rs[r].copy_to_host(host.data(), buffers.outs[r], bytes);
+            EXPECT_EQ(count_mismatches(host, expected, f16_tolerance), 0u) << "rank " << r;
         }
     }
 }
@@ -1079,30 +1088,21 @@ TEST_F(TPCollectivesTest, AllReduceHandlesPayloadsBelowTheAlignmentUnit) {
 // Sizes chosen so that neither the world size nor the alignment divides them:
 // the last populated chunk is clipped to the payload and the tail must not run
 // past it.
-TEST_F(TPCollectivesTest, AllReduceHandlesPayloadsThatDoNotDivide) {
+TEST_P(TPCollectivesWorldTest, AllReduceHandlesPayloadsThatDoNotDivide) {
     Watchdog watchdog(120);
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
 
-    for (uint32_t ranks : {2u, 3u, 4u}) {
-        if (available_gpus < ranks)
-            continue;
-        SCOPED_TRACE("ranks " + std::to_string(ranks));
-        auto shared = make_shared_ctx(ranks);
-
-        for (bool halving : {true, false}) {
-            SCOPED_TRACE(halving ? "halving allowed" : "ring only");
-            for (size_t n : {size_t{1021}, size_t{4099}}) {
-                SCOPED_TRACE("n=" + std::to_string(n));
-                CollectiveOptions config;
-                config.enable_halving = halving;
-                auto coord = std::make_shared<Collectives>(shared,
-                                                                   ranks,
-                                                                   1,
-                                                                   std::chrono::milliseconds{5000},
-                                                                   config);
-                CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
-                expect_allreduce_sum<float>(*coord, buffers, 0, n, ov::element::f32, f32_tolerance);
-                EXPECT_FALSE(coord->is_aborted());
-            }
+    for (bool halving : {true, false}) {
+        SCOPED_TRACE(halving ? "halving allowed" : "ring only");
+        for (size_t n : {size_t{1021}, size_t{4099}}) {
+            SCOPED_TRACE("n=" + std::to_string(n));
+            CollectiveOptions config;
+            config.enable_halving = halving;
+            auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, config);
+            CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
+            expect_allreduce_sum<float>(*coord, buffers, 0, n, ov::element::f32, f32_tolerance);
+            EXPECT_FALSE(coord->is_aborted());
         }
     }
 }
@@ -1313,28 +1313,22 @@ void expect_ranks_agree(Collectives& coord, CollectiveBuffers& buffers, size_t n
     }
 }
 
-TEST_F(TPCollectivesTest, RanksAgreeBitwise) {
+TEST_P(TPCollectivesWorldTest, RanksAgreeBitwise) {
     Watchdog watchdog(180);
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
 
-    for (uint32_t ranks : {2u, 3u, 4u}) {
-        if (available_gpus < ranks)
-            continue;
-        SCOPED_TRACE("ranks " + std::to_string(ranks));
-        auto shared = make_shared_ctx(ranks);
-
-        for (bool halving : {true, false}) {
-            SCOPED_TRACE(halving ? "halving allowed" : "ring only");
-            CollectiveOptions config;
-            config.enable_halving = halving;
-            auto coord =
-                std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, config);
-            constexpr size_t n = 8 * 1024 + 5;
-            CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
-            expect_ranks_agree<ov::float16>(*coord, buffers, n, ov::element::f16);
-            expect_ranks_agree<ov::bfloat16>(*coord, buffers, n, ov::element::bf16);
-            expect_ranks_agree<float>(*coord, buffers, n, ov::element::f32);
-            EXPECT_FALSE(coord->is_aborted());
-        }
+    for (bool halving : {true, false}) {
+        SCOPED_TRACE(halving ? "halving allowed" : "ring only");
+        CollectiveOptions config;
+        config.enable_halving = halving;
+        auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, config);
+        constexpr size_t n = 8 * 1024 + 5;
+        CollectiveBuffers buffers(shared, ranks, n * sizeof(float));
+        expect_ranks_agree<ov::float16>(*coord, buffers, n, ov::element::f16);
+        expect_ranks_agree<ov::bfloat16>(*coord, buffers, n, ov::element::bf16);
+        expect_ranks_agree<float>(*coord, buffers, n, ov::element::f32);
+        EXPECT_FALSE(coord->is_aborted());
     }
 }
 
@@ -1677,33 +1671,26 @@ TEST_F(TPCollectivesTest, ForcingTheSyncPathKeepsTheSameResult) {
 
 constexpr size_t fixed_staging = 64 * 1024;
 
-TEST_F(TPCollectivesTest, ChunksMessagesLargerThanTheFixedStaging) {
+TEST_P(TPCollectivesWorldTest, ChunksMessagesLargerThanTheFixedStaging) {
     Watchdog watchdog(180);
+    const uint32_t ranks = GetParam();
+    auto shared = make_shared_ctx(ranks);
+    auto coord = std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, CollectiveOptions{}, fixed_staging);
+    if (!coord->run_spliced())
+        GTEST_SKIP() << no_splicing;
 
-    for (uint32_t ranks : {2u, 3u, 4u}) {
-        if (available_gpus < ranks)
-            continue;
-        SCOPED_TRACE("ranks " + std::to_string(ranks));
-        auto shared = make_shared_ctx(ranks);
-        auto coord =
-            std::make_shared<Collectives>(shared, ranks, 1, std::chrono::milliseconds{5000}, CollectiveOptions{},
-                                          fixed_staging);
-        if (!coord->run_spliced())
-            GTEST_SKIP() << no_splicing;
-
-        // One chunk, two, three (an odd count shifts the next call's parity) and seven.
-        constexpr size_t largest = 100003;
-        CollectiveBuffers buffers(shared, ranks, largest * sizeof(ov::float16));
-        for (size_t n : {size_t{1000}, size_t{20000}, size_t{33000}, largest}) {
-            SCOPED_TRACE("n=" + std::to_string(n));
-            for (int k = 0; k < 3; ++k) {
-                expect_spliced_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
-            }
-            expect_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
+    // One chunk, two, three (an odd count shifts the next call's parity) and seven.
+    constexpr size_t largest = 100003;
+    CollectiveBuffers buffers(shared, ranks, largest * sizeof(ov::float16));
+    for (size_t n : {size_t{1000}, size_t{20000}, size_t{33000}, largest}) {
+        SCOPED_TRACE("n=" + std::to_string(n));
+        for (int k = 0; k < 3; ++k) {
+            expect_spliced_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
         }
-        EXPECT_EQ(coord->get_scratch_stats().growth_count, 0u) << "a fixed staging never grows";
-        EXPECT_FALSE(coord->is_aborted());
+        expect_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
     }
+    EXPECT_EQ(coord->get_scratch_stats().growth_count, 0u) << "a fixed staging never grows";
+    EXPECT_FALSE(coord->is_aborted());
 }
 
 // Chunked calls spliced back to back with nothing in between: a chunk reuses

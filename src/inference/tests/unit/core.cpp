@@ -348,6 +348,17 @@ TEST(CoreTests, check_if_virtual_device) {
     ASSERT_EQ(ov::is_virtual_device("DEVICE:MP"), false);
 }
 
+// As with HETERO:, MULTI:, AUTO: and BATCH:, properties belong to MP itself, not to "MP:<devices>".
+TEST(CoreTests, rejects_properties_of_mp_with_its_devices) {
+    ov::CoreImpl core;
+    OV_EXPECT_THROW(core.set_property("MP:DEVICE.0,DEVICE.1", ov::AnyMap{}),
+                    ov::Exception,
+                    ::testing::HasSubstr("set_property is supported only for MP itself (without devices)"));
+    OV_EXPECT_THROW(std::ignore = core.get_property("MP:DEVICE.0,DEVICE.1", ov::supported_properties.name(), {}),
+                    ov::Exception,
+                    ::testing::HasSubstr("You can only get_property of the MP itself (without devices)"));
+}
+
 TEST(CoreTests_parse_device_config, get_device_config) {
     auto check_parsed_config = [&](const std::string& device,
                                    const ov::AnyMap& config,

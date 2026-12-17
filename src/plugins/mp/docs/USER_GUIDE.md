@@ -5,7 +5,8 @@
 `MP` (Model Parallel) is an OpenVINO meta-device that runs a single transformer
 model across two or more Intel discrete GPUs. The kind of parallelism is chosen
 with `ov::mp::parallelism`; today it is **tensor parallelism**
-(`ov::mp::Parallelism::TENSOR`), Megatron style:
+(`ov::mp::Parallelism::TENSOR`), Megatron style. `PIPELINE` and `DATA` are
+reserved for later and rejected by `compile_model`:
 
 - Q/K/V/gate/up MatMul weights are sharded column-wise across ranks —
   each rank computes a subset of attention heads / FFN channels.
@@ -154,7 +155,7 @@ Python in `openvino.properties.mp`.
 | Property                       | Type          | Default | Description |
 |--------------------------------|---------------|---------|-------------|
 | `MP_PARALLELISM` (`ov::mp::parallelism`) | `ov::mp::Parallelism` | none, required | The kind of parallelism: `TENSOR`; `PIPELINE` and `DATA` are named but not supported yet. `compile_model` without it is rejected, and the plugin's `get_property` reports no value until it is set. Part of the cache key. |
-| `MP_COMMUNICATION_BACKEND` (`ov::mp::communication_backend`) | `string` | `AUTO` | Communication backend of the rank devices' plugin, passed to it unchanged. The names each device plugin offers are listed in [Communication Backends](#communication-backends); a name the devices do not have is rejected with the ones they have. |
+| `MP_COMMUNICATION_BACKEND` (`ov::mp::communication_backend`) | `string` | `AUTO` | Communication backend of the rank devices' plugin, passed to it unchanged. The names each device plugin offers are listed in [Communication Backends](#communication-backends); a name the devices do not have is rejected with the ones they have. Part of the cache key. |
 | `MP_COMMUNICATION_TIMEOUT_MS` (`ov::mp::communication_timeout_ms`) | `int64_t` | `5000` | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected. |
 | `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `uint64_t` | `0` | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. More than a device allocates at once is refused by name; the GPU rounds it down to a multiple of 512 bytes and refuses less than 512. |
 
@@ -272,7 +273,7 @@ were not split:
 
 ```cpp
 auto cache = ov::AttentionCache::from(compiled);      // false: the application allocates the cache itself
-auto group = cache.get_groups()[0];                   // GroupKind::KEY_VALUE: key_cache.N / value_cache.N
+auto group = cache.get_groups()[0];                   // GroupInfo::Kind::KEY_VALUE: key_cache.N / value_cache.N
 size_t blocks = cache.get_available_memory() / group.block_size_in_bytes;
 cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer request
 // ... reallocate(), copy_blocks(), zero_blocks(), deallocate()

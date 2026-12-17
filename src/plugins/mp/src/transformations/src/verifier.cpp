@@ -1125,6 +1125,19 @@ private:
             if (in[i].kind != State::REPLICATED)
                 fail(node, "input " + std::to_string(i) + " must be Replicated");
         }
+        // Per-head inputs are not split with the heads yet: every rank would read the first heads' values.
+        const std::pair<size_t, const char*> per_head_inputs[] = {{11, "ALiBi slopes"}, {20, "attention sinks"}};
+        for (const auto& [index, what] : per_head_inputs) {
+            if (index >= node.get_input_size())
+                continue;
+            const auto& shape = node.get_input_partial_shape(index);
+            OPENVINO_ASSERT(shape.is_static() && ov::shape_size(shape.to_shape()) == 0,
+                            "[MP][TP] PagedAttention \"",
+                            node.get_friendly_name(),
+                            "\" has ",
+                            what,
+                            ", which tensor parallelism does not support yet");
+        }
         std::vector<State> result(node.get_output_size());
         result[0] = State::split(1, in[0].axes.begin()->second, in[0].origin);
         for (size_t i = 1; i < node.get_output_size(); ++i) {

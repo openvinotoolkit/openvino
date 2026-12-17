@@ -93,7 +93,12 @@ private:
     void check_rank_memory(const ov::Model& analyzed,
                            const std::vector<std::string>& device_names,
                            uint32_t shard_degree,
-                           size_t staging) const;
+                           size_t staging,
+                           const ov::AnyMap& rank_config) const;
+
+    /// The precision `device` keeps floating-point constants in when compiled with `rank_config`: its inference
+    /// precision; dynamic when it keeps them as they are (ACCURACY execution mode) or reports no precision.
+    ov::element::Type constant_precision(const std::string& device, const ov::AnyMap& rank_config) const;
 
     /// The UUIDs of the devices, which identify a device across its names.
     std::vector<std::string> device_uuids(const std::vector<std::string>& device_names) const;

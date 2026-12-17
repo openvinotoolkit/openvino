@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
 #include <thread>
 
 #include "openvino/core/any.hpp"
@@ -16,47 +17,39 @@ namespace {
 Payload payload_of(uint32_t rank, uint32_t round) {
     return Payload{static_cast<std::byte>(rank), static_cast<std::byte>(round)};
 }
+
+/// The world size of the group.
+class MPCollectiveExchangeTest : public ::testing::TestWithParam<uint32_t> {};
 }  // namespace
 
-TEST(MPCollectiveContractTest, EndpointsKnowTheirRank) {
-    const auto group = InProcessExchange::create_group(3, std::chrono::milliseconds{1000});
-    ASSERT_EQ(group.size(), 3u);
-    for (uint32_t rank = 0; rank < 3; ++rank) {
+TEST_P(MPCollectiveExchangeTest, EndpointsKnowTheirRank) {
+    const uint32_t world_size = GetParam();
+    const auto group = InProcessExchange::create_group(world_size, std::chrono::milliseconds{1000});
+    ASSERT_EQ(group.size(), world_size);
+    for (uint32_t rank = 0; rank < world_size; ++rank) {
         EXPECT_EQ(group[rank]->rank(), rank);
-        EXPECT_EQ(group[rank]->world_size(), 3u);
+        EXPECT_EQ(group[rank]->world_size(), world_size);
     }
 }
 
 // One thread publishes for every rank first and collects afterwards: the way the MP plugin creates contexts.
-TEST(MPCollectiveContractTest, PublishAllThenCollectOnOneThread) {
-    const auto group = InProcessExchange::create_group(4, std::chrono::milliseconds{1000});
-    for (uint32_t rank = 0; rank < 4; ++rank) {
+TEST_P(MPCollectiveExchangeTest, PublishAllThenCollectOnOneThread) {
+    const uint32_t world_size = GetParam();
+    const auto group = InProcessExchange::create_group(world_size, std::chrono::milliseconds{1000});
+    for (uint32_t rank = 0; rank < world_size; ++rank) {
         group[rank]->publish(payload_of(rank, 0));
     }
-    for (uint32_t rank = 0; rank < 4; ++rank) {
+    for (uint32_t rank = 0; rank < world_size; ++rank) {
         const auto payloads = group[rank]->collect();
-        ASSERT_EQ(payloads.size(), 4u);
-        for (uint32_t peer = 0; peer < 4; ++peer) {
+        ASSERT_EQ(payloads.size(), world_size);
+        for (uint32_t peer = 0; peer < world_size; ++peer) {
             EXPECT_EQ(payloads[peer], payload_of(peer, 0)) << "rank " << rank << " peer " << peer;
         }
     }
 }
 
-// A rank may run a round ahead of a peer that has not collected yet.
-TEST(MPCollectiveContractTest, RoundsStaySeparateWhenRanksRunAhead) {
-    const auto group = InProcessExchange::create_group(2, std::chrono::milliseconds{1000});
-    group[0]->publish(payload_of(0, 0));
-    group[1]->publish(payload_of(1, 0));
-    EXPECT_EQ(group[0]->collect(), (std::vector<Payload>{payload_of(0, 0), payload_of(1, 0)}));
-    group[0]->publish(payload_of(0, 1));
-    EXPECT_EQ(group[1]->collect(), (std::vector<Payload>{payload_of(0, 0), payload_of(1, 0)}));
-    group[1]->publish(payload_of(1, 1));
-    EXPECT_EQ(group[0]->collect(), (std::vector<Payload>{payload_of(0, 1), payload_of(1, 1)}));
-    EXPECT_EQ(group[1]->collect(), (std::vector<Payload>{payload_of(0, 1), payload_of(1, 1)}));
-}
-
-TEST(MPCollectiveContractTest, ConcurrentRanksExchangeManyRounds) {
-    constexpr uint32_t world_size = 4;
+TEST_P(MPCollectiveExchangeTest, ConcurrentRanksExchangeManyRounds) {
+    const uint32_t world_size = GetParam();
     constexpr uint32_t rounds = 50;
     const auto group = InProcessExchange::create_group(world_size, std::chrono::milliseconds{10000});
     std::vector<std::thread> threads;
@@ -78,6 +71,26 @@ TEST(MPCollectiveContractTest, ConcurrentRanksExchangeManyRounds) {
     for (uint32_t rank = 0; rank < world_size; ++rank) {
         EXPECT_EQ(mismatches[rank], 0u) << "rank " << rank;
     }
+}
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPCollectiveExchangeTest,
+                         ::testing::Values(1u, 2u, 3u, 4u, 8u),
+                         [](const ::testing::TestParamInfo<uint32_t>& info) {
+                             return "world" + std::to_string(info.param);
+                         });
+
+// A rank may run a round ahead of a peer that has not collected yet.
+TEST(MPCollectiveContractTest, RoundsStaySeparateWhenRanksRunAhead) {
+    const auto group = InProcessExchange::create_group(2, std::chrono::milliseconds{1000});
+    group[0]->publish(payload_of(0, 0));
+    group[1]->publish(payload_of(1, 0));
+    EXPECT_EQ(group[0]->collect(), (std::vector<Payload>{payload_of(0, 0), payload_of(1, 0)}));
+    group[0]->publish(payload_of(0, 1));
+    EXPECT_EQ(group[1]->collect(), (std::vector<Payload>{payload_of(0, 0), payload_of(1, 0)}));
+    group[1]->publish(payload_of(1, 1));
+    EXPECT_EQ(group[0]->collect(), (std::vector<Payload>{payload_of(0, 1), payload_of(1, 1)}));
+    EXPECT_EQ(group[1]->collect(), (std::vector<Payload>{payload_of(0, 1), payload_of(1, 1)}));
 }
 
 TEST(MPCollectiveContractTest, CollectTimesOutWhenARankNeverPublishes) {

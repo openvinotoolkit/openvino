@@ -66,7 +66,7 @@ CollectiveOptions collective_options(const ov::intel_gpu::ExecutionConfig& confi
 
 class L0P2PBackend final : public cldnn::mp::Backend {
 public:
-    const std::string& name() const override {
+    std::string_view name() const override {
         return m_name;
     }
 

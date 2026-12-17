@@ -38,7 +38,8 @@ public:
 
     /// The caller is not expected to supply the paged-attention cache: that
     /// memory belongs to the plugin, which binds it per rank. Every other
-    /// input still has to carry a tensor before an inference starts; rank 0 checks the outputs.
+    /// input still has to carry a tensor before an inference starts; so do the
+    /// output tensors the caller set, which rank 0 alone would check otherwise.
     void check_tensors() const override;
 
     std::vector<ov::SoPtr<ov::IVariableState>> query_state() const override;
@@ -75,6 +76,9 @@ private:
     /// Per user input: whether it names a paged-attention cache port.
     /// Those are filled from the cache controller, not from the caller's tensors.
     std::vector<uint8_t> m_cache_input;
+
+    /// Per user output: the tensor the caller set, if any; rank 0 writes into it.
+    std::vector<ov::SoPtr<ov::ITensor>> m_user_outputs;
 
     /// Registration with the cache controller, which binds the cache to the rank requests.
     uint64_t m_cache_registration = 0;

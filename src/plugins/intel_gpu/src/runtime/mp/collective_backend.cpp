@@ -21,7 +21,7 @@ class UnbuiltBackend final : public Backend {
 public:
     UnbuiltBackend(std::string name, std::string reason) : m_name(std::move(name)), m_reason(std::move(reason)) {}
 
-    const std::string& name() const override {
+    std::string_view name() const override {
         return m_name;
     }
     std::string support(const DeviceGroup& /*group*/) const override {
@@ -70,7 +70,7 @@ std::vector<std::string> supported_backends(const DeviceGroup& group) {
     std::vector<std::string> names;
     for (const auto* backend : known_backends()) {
         if (support_of(group, *backend).empty()) {
-            names.push_back(backend->name());
+            names.emplace_back(backend->name());
         }
     }
     return names;

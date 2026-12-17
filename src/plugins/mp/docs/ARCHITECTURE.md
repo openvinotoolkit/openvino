@@ -787,7 +787,7 @@ importing it against a different device set is rejected.
 `ov::cache_dir` works because the plugin advertises
 `ov::device::capability::EXPORT_IMPORT` and answers
 `ov::internal::caching_properties` — the rank device plugin's list plus the
-device list (`ov::device::priorities`), `MP_PARALLELISM`, `MP_TP_DISABLE_LM_HEAD_SHARDING` and
+device list (`ov::device::priorities`), `MP_PARALLELISM`, `MP_COMMUNICATION_BACKEND`, `MP_TP_DISABLE_LM_HEAD_SHARDING` and
 `ov::device::properties`, so two topologies, or two configurations of the
 rank devices, cannot collide on one hash. A device plugin's caching property
 set on `MP` is taken as it is; otherwise the device plugin's values are

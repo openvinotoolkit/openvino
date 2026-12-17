@@ -51,8 +51,6 @@ from openvino._pyopenvino import layout_helpers
 from openvino._pyopenvino import RemoteContext
 from openvino._pyopenvino import RemoteTensor
 from openvino._pyopenvino import AttentionCache
-from openvino._pyopenvino import CacheGroupInfo
-from openvino._pyopenvino import CacheTensorInfo
 
 # Import public classes from _ov_api
 from openvino._op_base import Op

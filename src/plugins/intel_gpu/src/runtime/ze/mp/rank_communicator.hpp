@@ -90,7 +90,7 @@ public:
     uint32_t world_size() const {
         return m_world_size;
     }
-    const std::string& backend() const override {
+    std::string_view backend() const override {
         return m_backend;
     }
     /// The impls record into the model's queue and rely on it to order the collective's producers and consumers.

@@ -116,12 +116,18 @@ TEST_P(TPRankPassesTest, CountsHowItCutTheWeights) {
 }
 
 TEST_P(TPRankPassesTest, InsertsOneAllReducePerRowParallelProjection) {
+    for (const auto& model : rank_models(make_transformer_block(BlockConfig{}), GetParam()))
+        EXPECT_EQ(count_ops_of_type(model, all_reduce), 2u);
+}
+
+TEST_P(TPRankPassesTest, InsertsOneAllReducePerRowParallelProjectionOfADenseMlp) {
     BlockConfig dense;
     dense.gated_mlp = false;
-    for (const auto& config : {BlockConfig{}, dense}) {
-        for (const auto& model : rank_models(make_transformer_block(config), GetParam()))
-            EXPECT_EQ(count_ops_of_type(model, all_reduce), 2u);
-    }
+    for (const auto& model : rank_models(make_transformer_block(dense), GetParam()))
+        EXPECT_EQ(count_ops_of_type(model, all_reduce), 2u);
+}
+
+TEST_P(TPRankPassesTest, InsertsOneAllReducePerRowParallelProjectionAroundPagedAttention) {
     for (const auto& model : rank_models(make_paged_attention_block(BlockConfig{}), GetParam()))
         EXPECT_EQ(count_ops_of_type(model, all_reduce), 2u);
 }
@@ -255,34 +261,41 @@ INSTANTIATE_TEST_SUITE_P(TPRankPasses,
 
 // Packed 4-bit elements keep their values when a rank's range starts or ends inside a byte, along
 // the outer axis (rows of five) as well as the inner one (three of six elements per row).
-TEST(TPRankPassesNibbleTest, CutsPacked4BitElementsInsideAByte) {
-    for (const int64_t axis : {0, 1}) {
-        SCOPED_TRACE("axis " + std::to_string(axis));
-        const auto shape = axis == 0 ? ov::Shape{2, 5} : ov::Shape{2, 6};
-        std::vector<int> values(ov::shape_size(shape));
-        for (size_t i = 0; i < values.size(); ++i)
-            values[i] = static_cast<int>(i);
-        const auto constant = ov::op::v0::Constant::create(ov::element::u4, shape, values);
-        const auto model = std::make_shared<ov::Model>(ov::OutputVector{constant}, ov::ParameterVector{});
-        const std::vector<Segment> segments{{shape[axis], 1}};
-        set_shard(constant, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, axis, segments, "test"));
-        for (uint32_t rank = 0; rank < 2; ++rank) {
-            const auto rank_model = model->clone();
-            TPWeightShardingPass(rank, 2).run_on_model(rank_model);
-            const auto sliced =
-                ov::as_type_ptr<ov::op::v0::Constant>(rank_model->get_results()[0]->get_input_node_shared_ptr(0));
-            ASSERT_NE(sliced, nullptr);
-            const auto range = rank_ranges(segments, rank, 2).front();
-            std::vector<int> expected;
-            for (size_t i = 0; i < values.size(); ++i) {
-                const size_t index = axis == 0 ? i / shape[1] : i % shape[1];
-                if (index >= range.offset && index < range.offset + range.length)
-                    expected.push_back(values[i]);
-            }
-            EXPECT_EQ(sliced->cast_vector<int>(), expected) << "rank " << rank;
+class TPRankPassesNibbleTest : public ::testing::TestWithParam<int64_t> {};
+
+TEST_P(TPRankPassesNibbleTest, CutsPacked4BitElementsInsideAByte) {
+    const int64_t axis = GetParam();
+    const auto shape = axis == 0 ? ov::Shape{2, 5} : ov::Shape{2, 6};
+    std::vector<int> values(ov::shape_size(shape));
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<int>(i);
+    const auto constant = ov::op::v0::Constant::create(ov::element::u4, shape, values);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{constant}, ov::ParameterVector{});
+    const std::vector<Segment> segments{{shape[axis], 1}};
+    set_shard(constant, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, axis, segments, "test"));
+    for (uint32_t rank = 0; rank < 2; ++rank) {
+        const auto rank_model = model->clone();
+        TPWeightShardingPass(rank, 2).run_on_model(rank_model);
+        const auto sliced =
+            ov::as_type_ptr<ov::op::v0::Constant>(rank_model->get_results()[0]->get_input_node_shared_ptr(0));
+        ASSERT_NE(sliced, nullptr);
+        const auto range = rank_ranges(segments, rank, 2).front();
+        std::vector<int> expected;
+        for (size_t i = 0; i < values.size(); ++i) {
+            const size_t index = axis == 0 ? i / shape[1] : i % shape[1];
+            if (index >= range.offset && index < range.offset + range.length)
+                expected.push_back(values[i]);
         }
+        EXPECT_EQ(sliced->cast_vector<int>(), expected) << "rank " << rank;
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(TPRankPasses,
+                         TPRankPassesNibbleTest,
+                         ::testing::Values(0, 1),
+                         [](const ::testing::TestParamInfo<int64_t>& info) {
+                             return "axis" + std::to_string(info.param);
+                         });
 
 // Fewer KV heads than ranks: every rank keeps the one KV head its query heads use.
 struct FewKvHeads {

@@ -30,35 +30,6 @@ class CompiledModel;
 class IAttentionCache;
 
 /**
- * @brief One model input whose storage the plugin manages, in the model-level representation.
- * @ingroup ov_runtime_cpp_api
- */
-struct CacheTensorInfo {
-    std::string name;  ///< e.g. "key_cache.3"
-    size_t layer = 0;
-    ov::element::Type element_type;
-    ov::PartialShape shape;  ///< as the compiled model reports the input; dimension 0: blocks (dynamic)
-};
-
-/**
- * @brief One kind of attention state with its own block pool.
- * @ingroup ov_runtime_cpp_api
- */
-struct CacheGroupInfo {
-    /// @brief Kind of a group. Later versions may add kinds: a consumer must handle a kind it does not know, e.g.
-    /// by rejecting the model.
-    enum class GroupKind : uint8_t {
-        KEY_VALUE = 0,               ///< paged-attention KV cache: key_cache.N / value_cache.N
-        LINEAR_ATTENTION_STATE = 1,  ///< fixed-size per-sequence state: <prefix>_state_table.N
-    };
-
-    GroupKind kind = GroupKind::KEY_VALUE;
-    std::vector<CacheTensorInfo> tensors;  ///< all tensors of the group
-    size_t block_size = 0;                 ///< tokens per block (KEY_VALUE); 1 for LINEAR_ATTENTION_STATE
-    size_t block_size_in_bytes = 0;        ///< one block of all tensors of the group, model-level
-};
-
-/**
  * @brief Paged storage for attention state that the plugin of a compiled model manages, e.g. because it splits
  * the state across devices.
  *
@@ -72,19 +43,52 @@ struct CacheGroupInfo {
  * the next inference when it returns; operations must not overlap an inference.
  * @ingroup ov_runtime_cpp_api
  */
-class OPENVINO_RUNTIME_API AttentionCache {
+class OPENVINO_RUNTIME_API AttentionCache final {
 public:
+    /// @brief One model input whose storage the plugin manages, in the model-level representation. Later versions
+    /// may add members.
+    struct TensorInfo {
+        std::string name;  ///< e.g. "key_cache.3"
+        size_t layer = 0;  ///< the index that ends the name, e.g. 3 for "key_cache.3"
+        ov::element::Type element_type;
+        ov::PartialShape shape;  ///< as the compiled model reports the input; dimension 0: blocks (dynamic)
+    };
+
+    /// @brief One kind of attention state with its own block pool. Later versions may add members.
+    struct GroupInfo {
+        /// @brief Later versions may add kinds: a consumer must handle a kind it does not know, e.g. by rejecting
+        /// the model.
+        enum class Kind : uint8_t {
+            KEY_VALUE = 0,               ///< paged-attention KV cache: key_cache.N / value_cache.N
+            LINEAR_ATTENTION_STATE = 1,  ///< fixed-size per-sequence state: <prefix>_state_table.N
+        };
+
+        Kind kind = Kind::KEY_VALUE;
+        std::vector<TensorInfo> tensors;  ///< all tensors of the group
+        size_t block_size = 0;            ///< tokens per block (KEY_VALUE); 1 for LINEAR_ATTENTION_STATE
+        /// One block of all tensors of the group as if the model were not split: a KV head that several devices
+        /// hold counts once.
+        size_t block_size_in_bytes = 0;
+    };
+
     /// @brief The storage the plugin of @p compiled_model manages; an empty object if the plugin manages none.
     static AttentionCache from(const CompiledModel& compiled_model);
 
     /// @brief An empty object.
     AttentionCache() = default;
 
+    /// @brief Copies share the storage.
+    AttentionCache(const AttentionCache& other) = default;
+    AttentionCache(AttentionCache&& other) = default;
+
+    /// @brief Releases the storage held before, then the plugin library if this was its last holder.
+    AttentionCache& operator=(AttentionCache other) noexcept;
+
     /// @brief Whether the object holds a plugin's storage.
     explicit operator bool() const noexcept;
 
     /// @brief The groups the plugin manages, model-level.
-    std::vector<CacheGroupInfo> get_groups() const;
+    std::vector<GroupInfo> get_groups() const;
 
     /// @brief Memory, in bytes, available to all groups together.
     size_t get_available_memory() const;
@@ -109,11 +113,10 @@ public:
     /// @brief Zeroes the listed blocks of a group.
     void zero_blocks(size_t group, const std::set<size_t>& block_indices);
 
-protected:
-    /// @brief Wraps the value of the compiled-model property ov::internal::attention_cache (dev API).
+private:
+    /// The value of the compiled-model property ov::internal::attention_cache (dev API).
     explicit AttentionCache(const ov::Any& value);
 
-private:
     ov::Any _value;                          ///< the plugin's implementation and the library that holds its code
     std::shared_ptr<IAttentionCache> _impl;  ///< declared last: released before _value unloads the library
 };

@@ -4,6 +4,8 @@
 
 #include "openvino/runtime/attention_cache.hpp"
 
+#include <utility>
+
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/compiled_model.hpp"
 #include "openvino/runtime/iattention_cache.hpp"
@@ -30,7 +32,7 @@ AttentionCache AttentionCache::from(const CompiledModel& compiled_model) {
     try {
         internal_properties = compiled_model.get_property(ov::internal::supported_properties);
     } catch (const ov::Exception&) {
-        // A plugin that reports no internal properties manages no attention cache.
+        // A compiled model that reports no internal properties has no attention cache.
         return {};
     }
     if (!util::contains(internal_properties, ov::internal::attention_cache.name())) {
@@ -46,11 +48,18 @@ AttentionCache::AttentionCache(const ov::Any& value)
     OPENVINO_ASSERT(_impl != nullptr, "AttentionCache was not initialized.");
 }
 
+// The old contents leave with `other`, whose destructor releases _impl before _value unloads the library.
+AttentionCache& AttentionCache::operator=(AttentionCache other) noexcept {
+    std::swap(_impl, other._impl);
+    std::swap(_value, other._value);
+    return *this;
+}
+
 AttentionCache::operator bool() const noexcept {
     return _impl != nullptr;
 }
 
-std::vector<CacheGroupInfo> AttentionCache::get_groups() const {
+std::vector<AttentionCache::GroupInfo> AttentionCache::get_groups() const {
     OV_ATTENTION_CACHE_CALL(return _impl->get_groups());
 }
 

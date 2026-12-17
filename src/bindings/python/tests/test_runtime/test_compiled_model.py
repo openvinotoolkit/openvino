@@ -19,7 +19,7 @@ from tests.utils.helpers import (
     create_filenames_for_ir,
     create_filename_for_test)
 from openvino import Model, Shape, Core, Tensor, serialize
-from openvino import AttentionCache, CacheGroupInfo, ConstOutput
+from openvino import AttentionCache, ConstOutput
 
 import openvino.properties as props
 import openvino.properties.hint as hints
@@ -39,8 +39,13 @@ def test_attention_cache_is_none_when_the_plugin_manages_none(device):
 
 
 def test_attention_cache_group_kinds():
-    assert CacheGroupInfo.GroupKind.KEY_VALUE.value == 0
-    assert CacheGroupInfo.GroupKind.LINEAR_ATTENTION_STATE.value == 1
+    assert AttentionCache.GroupInfo.Kind.KEY_VALUE.value == 0
+    assert AttentionCache.GroupInfo.Kind.LINEAR_ATTENTION_STATE.value == 1
+
+
+def test_attention_cache_needs_a_compiled_model():
+    with pytest.raises(TypeError):
+        AttentionCache.from_compiled_model("model.xml")
 
 
 def test_get_runtime_model(device):

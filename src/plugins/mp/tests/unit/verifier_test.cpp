@@ -70,6 +70,18 @@ void verify(const ov::OutputVector& results, const ov::ParameterVector& paramete
     TPShardingVerifier(2).run_on_model(model);
 }
 
+/// A paged-attention block whose PagedAttention takes a constant of `shape` as input `index`.
+std::shared_ptr<ov::Model> paged_attention_with(size_t index, const ov::Shape& shape) {
+    auto model = make_paged_attention_block(BlockConfig{});
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(op)) {
+            const std::vector<float> values(ov::shape_size(shape), 0.5f);
+            op->input(index).replace_source_output(ov::op::v0::Constant::create(ov::element::f32, shape, values));
+        }
+    }
+    return model;
+}
+
 }  // namespace
 
 TEST(TPShardingVerifierTest, ProvesAColumnThenRowParallelPair) {
@@ -280,6 +292,18 @@ TEST(TPShardingVerifierTest, RejectsAFusedSplitWithGlobalLengths) {
     OV_EXPECT_THROW(TPShardingVerifier(2).run_on_model(model),
                     ov::Exception,
                     AllOf(HasSubstr("(VariadicSplit)"), HasSubstr("is not its share of the global part")));
+}
+
+// ALiBi slopes and attention sinks hold one value per head; they are not split with the heads yet.
+TEST(TPShardingVerifierTest, RejectsPerHeadAttentionInputs) {
+    const BlockConfig config;
+    OV_ASSERT_NO_THROW(analyze(paged_attention_with(11, {0}), 2));
+    OV_EXPECT_THROW(analyze(paged_attention_with(11, {config.num_heads}), 2),
+                    ov::Exception,
+                    HasSubstr("has ALiBi slopes, which tensor parallelism does not support yet"));
+    OV_EXPECT_THROW(analyze(paged_attention_with(20, {1, config.num_heads, 1, 1}), 2),
+                    ov::Exception,
+                    HasSubstr("has attention sinks, which tensor parallelism does not support yet"));
 }
 
 }  // namespace ov::mp::tp::tests

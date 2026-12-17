@@ -96,7 +96,7 @@ public:
 
     /// The model's paged-attention caches as one KEY_VALUE group (empty without paged attention);
     /// `inputs` are the compiled model's inputs, by port index.
-    std::vector<ov::CacheGroupInfo> get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const;
+    std::vector<ov::AttentionCache::GroupInfo> get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const;
 
     std::vector<HostTimeProfilingEntry> host_exec_times;
 

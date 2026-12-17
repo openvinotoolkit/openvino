@@ -367,30 +367,35 @@ ov::SoPtr<ov::ITensor> SyncInferRequest::get_tensor(const ov::Output<const ov::N
 }
 
 void SyncInferRequest::check_tensors() const {
-    const auto& inputs = get_compiled_model()->inputs();
-    for (size_t i = 0; i < inputs.size(); i++) {
-        if (!is_batched_input(inputs[i])) {
-            // Skip not-yet-materialized lazy slots.
-            const bool not_allocated = [&] {
-                auto inputs = m_user_inputs.read();
-                auto it = inputs->find(i);
-                return it != inputs->end() && !it->second.ptr;
-            }();
-            if (not_allocated) {
+    try {
+        const auto& inputs = get_compiled_model()->inputs();
+        for (size_t i = 0; i < inputs.size(); i++) {
+            if (!is_batched_input(inputs[i])) {
+                // Skip not-yet-materialized lazy slots.
+                const bool not_allocated = [&] {
+                    auto inputs = m_user_inputs.read();
+                    auto it = inputs->find(i);
+                    return it != inputs->end() && !it->second.ptr;
+                }();
+                if (not_allocated) {
+                    continue;
+                }
+                check_tensor(inputs[i], get_tensor_ptr(inputs[i]));
+            }
+        }
+        const auto& outputs = get_compiled_model()->outputs();
+        for (size_t i = 0; i < outputs.size(); i++) {
+            auto user_outputs = m_user_outputs.read();
+            const auto it = user_outputs->find(i);
+            if (it != user_outputs->end() && !it->second.ptr) {
                 continue;
             }
-            check_tensor(inputs[i], get_tensor_ptr(inputs[i]));
-        }
-    }
-    const auto& outputs = get_compiled_model()->outputs();
-    for (size_t i = 0; i < outputs.size(); i++) {
-        auto user_outputs = m_user_outputs.read();
-        const auto it = user_outputs->find(i);
-        if (it != user_outputs->end() && !it->second.ptr) {
-            continue;
-        }
 
-        check_tensor(outputs[i], get_tensor_ptr(outputs[i]));
+            check_tensor(outputs[i], get_tensor_ptr(outputs[i]));
+        }
+    } catch (const std::exception& e) {
+        m_graph->abort_collectives(e.what());
+        throw;
     }
 }
 

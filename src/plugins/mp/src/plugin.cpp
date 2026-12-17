@@ -70,6 +70,25 @@ void force_one_stream(ov::AnyMap& forwarded) {
     forwarded[ov::num_streams.name()] = ov::streams::Num{1};
 }
 
+/// Drops what names a cache entry, also from the properties given per device: a rank compilation adds no entry.
+void strip_cache_location(ov::AnyMap& forwarded) {
+    const auto strip = [](ov::AnyMap& config) {
+        for (const auto* name :
+             {ov::cache_dir.name(), ov::cache_path.name(), ov::cache_model_path.name(), ov::cache_blob_id.name()})
+            config.erase(name);
+    };
+    strip(forwarded);
+    if (const auto it = forwarded.find(ov::device::properties.name()); it != forwarded.end()) {
+        auto devices = it->second.as<ov::AnyMap>();
+        for (auto& device : devices) {
+            auto properties = device.second.as<ov::AnyMap>();
+            strip(properties);
+            device.second = std::move(properties);
+        }
+        it->second = std::move(devices);
+    }
+}
+
 /// The kind of parallelism is the caller's choice, never a default: each kind
 /// splits a model differently, and only one of them exists so far.
 void check_parallelism(const MPConfig& config) {
@@ -334,6 +353,7 @@ void Plugin::build_call_config(const ov::AnyMap& properties, MPConfig& config, o
 
     // The MP blob contains the rank blobs, and the core caches it as a whole;
     // a rank compilation must not add a cache entry of its own.
+    strip_cache_location(forwarded);
     forwarded[ov::cache_dir.name()] = std::string{};
     force_one_stream(forwarded);
 
@@ -375,14 +395,15 @@ void Plugin::check_collective_support(const std::vector<std::string>& device_nam
 void Plugin::check_rank_memory(const ov::Model& analyzed,
                                const std::vector<std::string>& device_names,
                                uint32_t shard_degree,
-                               size_t staging) const {
+                               size_t staging,
+                               const ov::AnyMap& rank_config) const {
     const auto type = MPConfig::device_type(device_names);
     const auto internal = get_core()->get_property(type, ov::internal::supported_properties);
     if (!ov::util::contains(internal, ov::mp::internal::device_memory.name()))
         return;
 
     // The fixed staging is allocated with the rank contexts, before any weight: it counts as kept whole.
-    auto weights = tp::rank_weights(analyzed, shard_degree);
+    auto weights = tp::rank_weights(analyzed, shard_degree, constant_precision(device_names.front(), rank_config));
     weights.replicated += staging;
     for (auto& bytes : weights.per_rank)
         bytes += staging;
@@ -437,6 +458,24 @@ void Plugin::check_rank_memory(const ov::Model& analyzed,
                    ".");
 }
 
+ov::element::Type Plugin::constant_precision(const std::string& device, const ov::AnyMap& rank_config) const {
+    const auto config = get_core()->get_supported_property(device, rank_config, false);
+    const auto supported = get_core()->get_property(device, ov::supported_properties);
+    // The rank's compile configuration first, then what the device itself is set to.
+    const auto setting = [&](const std::string& name) -> ov::Any {
+        if (const auto it = config.find(name); it != config.end())
+            return it->second;
+        if (ov::util::contains(supported, name))
+            return get_core()->get_property(device, name, {});
+        return {};
+    };
+    const auto mode = setting(ov::hint::execution_mode.name());
+    if (!mode.empty() && mode.as<ov::hint::ExecutionMode>() == ov::hint::ExecutionMode::ACCURACY)
+        return ov::element::dynamic;
+    const auto precision = setting(ov::hint::inference_precision.name());
+    return precision.empty() ? ov::element::dynamic : precision.as<ov::element::Type>();
+}
+
 std::vector<std::string> Plugin::device_uuids(const std::vector<std::string>& device_names) const {
     std::vector<std::string> uuids;
     uuids.reserve(device_names.size());
@@ -482,7 +521,11 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     }
     const size_t num_collectives = shard_only ? 0 : count_collectives(*analyzed);
     log_analysis(*report, num_collectives);
-    check_rank_memory(*analyzed, device_names, shard_degree, shard_only ? 0 : cfg.get_communication_buffer_size());
+    check_rank_memory(*analyzed,
+                      device_names,
+                      shard_degree,
+                      shard_only ? 0 : cfg.get_communication_buffer_size(),
+                      config);
 
     // A shard stripped of its collectives runs alone, on an ordinary context.
     const auto rank_contexts =
@@ -622,6 +665,8 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
         auto properties = rank_caching_properties(arguments);
         properties.emplace_back(ov::device::priorities.name(), ov::PropertyMutability::RW);
         properties.emplace_back(ov::mp::parallelism.name(), ov::PropertyMutability::RW);
+        // The rank blobs hold the collectives of the backend the rank contexts resolved.
+        properties.emplace_back(ov::mp::communication_backend.name(), ov::PropertyMutability::RW);
         // Changes the rank models and the collectives baked into the blob.
         properties.emplace_back(ov::mp::tp::disable_lm_head_sharding.name(), ov::PropertyMutability::RW);
         // Properties for single rank devices change their blobs as well.
@@ -658,11 +703,13 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
 }
 
 ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap&) const {
-    OPENVINO_NOT_IMPLEMENTED;
+    OPENVINO_THROW_NOT_IMPLEMENTED("[MP] has no remote context of its own; the context of an MP compiled model, "
+                                   "CompiledModel::get_context(), gives host tensors");
 }
 
 ov::SoPtr<ov::IRemoteContext> Plugin::get_default_context(const ov::AnyMap&) const {
-    OPENVINO_NOT_IMPLEMENTED;
+    OPENVINO_THROW_NOT_IMPLEMENTED("[MP] has no remote context of its own; the context of an MP compiled model, "
+                                   "CompiledModel::get_context(), gives host tensors");
 }
 
 ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& model,

@@ -174,6 +174,30 @@ TEST_F(MPOptionsOnDevicesTest, WritesTheResultIntoTheCallersOutputTensor) {
     EXPECT_EQ(request.get_output_tensor().data(), output.data());
 }
 
+// An output tensor of the caller's that no longer fits the model fails the call before any rank runs, so the
+// request works again once the tensor fits.
+TEST_F(MPOptionsOnDevicesTest, AnOutputTensorThatNoLongerFitsFailsBeforeTheRanksRun) {
+    const BlockConfig config;
+    const auto block = make_transformer_block(config);
+    // Pooled over the tokens, so that the output shape is static and the tensor is checked against it.
+    const auto tokens = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    const auto pooled = std::make_shared<ov::op::v1::ReduceMean>(block->get_results()[0]->input_value(0), tokens);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{pooled}, block->get_parameters());
+    const auto input = make_block_input(config, 16);
+    const auto expected = run(model, input);
+
+    auto request = core.compile_model(model, mp_device(world_size), tensor_parallel()).create_infer_request();
+    ov::Tensor output(expected.get_element_type(), expected.get_shape());
+    request.set_output_tensor(output);
+    request.set_input_tensor(input);
+    output.set_shape({1, config.hidden - 1});
+    OV_EXPECT_THROW_HAS_SUBSTRING(request.infer(), ov::Exception, "output tensor size is not equal");
+
+    output.set_shape(expected.get_shape());
+    request.infer();
+    expect_same_bits(expected, output);
+}
+
 // After a reset every rank's slice of the state starts over: a prompt gives what it gave first.
 TEST_F(MPOptionsOnDevicesTest, ResetStateStartsEveryRankOver) {
     BlockConfig config;

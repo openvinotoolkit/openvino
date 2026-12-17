@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "intel_gpu/runtime/device.hpp"
@@ -44,7 +45,7 @@ public:
     virtual ~Communicator() = default;
 
     /// The resolved communication backend.
-    virtual const std::string& backend() const = 0;
+    virtual std::string_view backend() const = 0;
     /// Whether the backend's collectives rely on the model's queue running in submission order.
     virtual bool requires_in_order_queue() const = 0;
     /// The device this rank's context runs on.

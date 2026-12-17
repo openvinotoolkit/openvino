@@ -86,9 +86,9 @@ protected:
     }
 
     /// The KV cache a single device reports for its compiled model: what the TP model has to look like too.
-    static ov::CacheGroupInfo device_cache(const ov::CompiledModel& compiled) {
-        const auto groups =
-            compiled.get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
+    static ov::AttentionCache::GroupInfo device_cache(const ov::CompiledModel& compiled) {
+        const auto groups = compiled.get_property(ov::mp::internal::cache_groups.name())
+                                .as<std::vector<ov::AttentionCache::GroupInfo>>();
         OPENVINO_ASSERT(groups.size() == 1, "expected one KV cache group, got ", groups.size());
         return groups.front();
     }
@@ -172,6 +172,31 @@ protected:
     ov::Core core;
 };
 
+/// A paged-attention block the ranks split one way or another.
+struct PagedAttentionCase {
+    std::string name;
+    BlockConfig config;
+};
+
+std::vector<PagedAttentionCase> paged_attention_cases() {
+    // One KV head: both ranks keep it and half of its query heads each. Fused projections: one weight per fused
+    // projection, cut per part.
+    BlockConfig one_kv_head;
+    one_kv_head.num_kv_heads = 1;
+    BlockConfig fused;
+    fused.qkv = Fused::VARIADIC_SPLIT;
+    fused.gate_up = Fused::SPLIT;
+    return {{"split_kv_heads", BlockConfig{}}, {"one_kv_head", one_kv_head}, {"fused", fused}};
+}
+
+class TPPagedAttentionBlockTest : public TPPagedAttentionTest,
+                                  public ::testing::WithParamInterface<PagedAttentionCase> {
+public:
+    static std::string name(const ::testing::TestParamInfo<PagedAttentionCase>& info) {
+        return info.param.name;
+    }
+};
+
 // ---------------------------------------------------------------------------
 // The controller contract
 // ---------------------------------------------------------------------------
@@ -193,36 +218,32 @@ TEST_F(TPPagedAttentionTest, OffersTheCacheOnlyForPagedAttentionModels) {
     EXPECT_FALSE(static_cast<bool>(cache_of(compile_reference(model))));
 }
 
-TEST_F(TPPagedAttentionTest, ReportsTheModelLevelGroup) {
+TEST_P(TPPagedAttentionBlockTest, ReportsTheModelLevelGroup) {
     // Everything the facade reports is about the model as if it were not
     // split: the shapes and the block size are those a single device reports, so
     // the scheduler budgets the whole block and not one rank's share. One KV
     // head is kept by both ranks and still counted once.
-    BlockConfig one_kv_head;
-    one_kv_head.num_kv_heads = 1;
-    for (const auto& config : {BlockConfig{}, one_kv_head}) {
-        SCOPED_TRACE(std::to_string(config.num_kv_heads) + " KV heads");
-        auto reference = compile_reference(make_paged_attention_block(config));
-        auto parallel = core.compile_model(make_paged_attention_block(config), mp_device(world_size), tp_config());
+    const auto& config = GetParam().config;
+    auto reference = compile_reference(make_paged_attention_block(config));
+    auto parallel = core.compile_model(make_paged_attention_block(config), mp_device(world_size), tp_config());
 
-        const auto groups = cache_of(parallel).get_groups();
-        ASSERT_EQ(groups.size(), 1u);
-        const auto& group = groups[kv_group];
-        const auto expected = device_cache(reference);
-        EXPECT_EQ(group.kind, ov::CacheGroupInfo::GroupKind::KEY_VALUE);
-        EXPECT_EQ(group.block_size, expected.block_size);
-        EXPECT_EQ(group.block_size_in_bytes, expected.block_size_in_bytes);
+    const auto groups = cache_of(parallel).get_groups();
+    ASSERT_EQ(groups.size(), 1u);
+    const auto& group = groups[kv_group];
+    const auto expected = device_cache(reference);
+    EXPECT_EQ(group.kind, ov::AttentionCache::GroupInfo::Kind::KEY_VALUE);
+    EXPECT_EQ(group.block_size, expected.block_size);
+    EXPECT_EQ(group.block_size_in_bytes, expected.block_size_in_bytes);
 
-        ASSERT_EQ(group.tensors.size(), expected.tensors.size());
-        for (size_t i = 0; i < expected.tensors.size(); ++i) {
-            SCOPED_TRACE(expected.tensors[i].name);
-            EXPECT_EQ(group.tensors[i].name, expected.tensors[i].name);
-            EXPECT_EQ(group.tensors[i].layer, expected.tensors[i].layer);
-            EXPECT_EQ(group.tensors[i].element_type, expected.tensors[i].element_type);
-            EXPECT_EQ(group.tensors[i].shape, expected.tensors[i].shape);
-        }
-        EXPECT_EQ(cache_of(parallel).get_num_allocated_blocks(kv_group), 0u);
+    ASSERT_EQ(group.tensors.size(), expected.tensors.size());
+    for (size_t i = 0; i < expected.tensors.size(); ++i) {
+        SCOPED_TRACE(expected.tensors[i].name);
+        EXPECT_EQ(group.tensors[i].name, expected.tensors[i].name);
+        EXPECT_EQ(group.tensors[i].layer, expected.tensors[i].layer);
+        EXPECT_EQ(group.tensors[i].element_type, expected.tensors[i].element_type);
+        EXPECT_EQ(group.tensors[i].shape, expected.tensors[i].shape);
     }
+    EXPECT_EQ(cache_of(parallel).get_num_allocated_blocks(kv_group), 0u);
 }
 
 TEST_F(TPPagedAttentionTest, AllocatesReallocatesAndDeallocates) {
@@ -381,48 +402,43 @@ TEST_F(TPPagedAttentionTest, MatchesSingleDeviceOnAPrefill) {
                              1e-2);
 }
 
-TEST_F(TPPagedAttentionTest, MatchesSingleDeviceAcrossTwoSteps) {
-    // One KV head: both ranks keep it and half of its query heads each. Fused projections: one
-    // weight per fused projection, cut per part.
-    BlockConfig one_kv_head;
-    one_kv_head.num_kv_heads = 1;
-    BlockConfig fused;
-    fused.qkv = Fused::VARIADIC_SPLIT;
-    fused.gate_up = Fused::SPLIT;
-    for (const auto& config : {BlockConfig{}, one_kv_head, fused}) {
-        SCOPED_TRACE(std::to_string(config.num_kv_heads) + " KV heads, fused " +
-                     std::to_string(config.qkv != Fused::NONE));
-        auto model = make_paged_attention_block(config);
+TEST_P(TPPagedAttentionBlockTest, MatchesSingleDeviceAcrossTwoSteps) {
+    const auto& config = GetParam().config;
+    auto model = make_paged_attention_block(config);
 
-        auto reference_model = compile_reference(model);
-        auto reference = reference_model.create_infer_request();
+    auto reference_model = compile_reference(model);
+    auto reference = reference_model.create_infer_request();
 
-        auto parallel_model = core.compile_model(model, mp_device(world_size), tp_config());
-        // Created before the allocation: the cache is bound to it when allocated.
-        auto parallel = parallel_model.create_infer_request();
+    auto parallel_model = core.compile_model(model, mp_device(world_size), tp_config());
+    // Created before the allocation: the cache is bound to it when allocated.
+    auto parallel = parallel_model.create_infer_request();
 
-        auto cache = cache_of(parallel_model);
-        const size_t block_size = block_size_of(cache);
-        const size_t blocks = (prompt_tokens + block_size) / block_size;
+    auto cache = cache_of(parallel_model);
+    const size_t block_size = block_size_of(cache);
+    const size_t blocks = (prompt_tokens + block_size) / block_size;
 
-        auto reference_cache = allocate_reference_cache(reference_model, reference, blocks);
-        cache.allocate(kv_group, blocks, false);
+    auto reference_cache = allocate_reference_cache(reference_model, reference, blocks);
+    cache.allocate(kv_group, blocks, false);
 
-        // Prefill, then one generated token attending over what the prefill wrote.
-        // A cache sharded inconsistently with the query heads is still fine on the
-        // first step and wrong on the second.
-        prefill(reference, config, block_size);
-        prefill(parallel, config, block_size);
+    // Prefill, then one generated token attending over what the prefill wrote.
+    // A cache sharded inconsistently with the query heads is still fine on the
+    // first step and wrong on the second.
+    prefill(reference, config, block_size);
+    prefill(parallel, config, block_size);
 
-        // Growing the cache in between keeps what the prefill wrote and rebinds the request.
-        cache.reallocate(kv_group, blocks + 5, true);
+    // Growing the cache in between keeps what the prefill wrote and rebinds the request.
+    cache.reallocate(kv_group, blocks + 5, true);
 
-        ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
-                                 decode(parallel, config, block_range(0, blocks)),
-                                 1e-2,
-                                 1e-2);
-    }
+    ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
+                             decode(parallel, config, block_range(0, blocks)),
+                             1e-2,
+                             1e-2);
 }
+
+INSTANTIATE_TEST_SUITE_P(TP,
+                         TPPagedAttentionBlockTest,
+                         ::testing::ValuesIn(paged_attention_cases()),
+                         TPPagedAttentionBlockTest::name);
 
 TEST_F(TPPagedAttentionTest, CopiedBlocksHoldTheSameKeysAndValues) {
     // Copy-on-write duplicates blocks; the ranks hold different heads of the

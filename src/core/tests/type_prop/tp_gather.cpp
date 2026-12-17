@@ -9,6 +9,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/type_prop.hpp"
 #include "openvino/op/parameter.hpp"
+#include "tp_gather_shape_inference.hpp"
 
 namespace ov::test {
 
@@ -38,6 +39,51 @@ TEST_F(TypePropTPGatherTest, dynamic_dimensions) {
 
 TEST_F(TypePropTPGatherTest, negative_axis) {
     EXPECT_EQ(make_gather({2, 8}, 0, -2)->get_output_partial_shape(0), (PartialShape{8, 8}));
+}
+
+TEST_F(TypePropTPGatherTest, interval_bounds_of_the_axis_scale_on_the_root) {
+    EXPECT_EQ(make_gather({2, {3, -1}}, 0)->get_output_partial_shape(0), (PartialShape{2, {12, -1}}));
+    EXPECT_EQ(make_gather({2, {0, 5}}, 0)->get_output_partial_shape(0), (PartialShape{2, {0, 20}}));
+    EXPECT_EQ(make_gather({{1, 3}, {2, 8}}, 0)->get_output_partial_shape(0), (PartialShape{{1, 3}, {8, 32}}));
+    EXPECT_EQ(make_gather({{1, 3}, {2, 8}}, 1)->get_output_partial_shape(0), (PartialShape{{1, 3}, {2, 8}}));
+}
+
+TEST_F(TypePropTPGatherTest, symbols_stay_off_the_gathered_axis_of_the_root) {
+    PartialShape shape{2, -1, {4, 8}};
+    const auto symbols = set_shape_symbols(shape);
+
+    const auto root = make_gather(shape, 0)->get_output_partial_shape(0);
+    EXPECT_THAT(get_shape_symbols(root), testing::ElementsAre(symbols[0], symbols[1], nullptr));
+
+    const auto other = make_gather(shape, 2)->get_output_partial_shape(0);
+    EXPECT_EQ(get_shape_symbols(other), symbols);
+}
+
+// The GPU plugin infers the layout of its tp_gather primitive on an op configured through the setters, without inputs.
+TEST_F(TypePropTPGatherTest, shape_infer_of_an_op_set_up_through_setters) {
+    ov::op::internal::TPGather op;
+    op.set_group_size(4);
+    op.set_axis(-1);
+    const std::vector<PartialShape> input{{1, -1, {2, 8}}};
+
+    op.set_group_rank(0);
+    EXPECT_EQ(ov::op::internal::shape_infer(&op, input), (std::vector<PartialShape>{{1, -1, {8, 32}}}));
+    op.set_group_rank(3);
+    EXPECT_EQ(ov::op::internal::shape_infer(&op, input), input);
+
+    op.set_group_rank(0);
+    op.set_axis(0);
+    EXPECT_EQ(ov::op::internal::shape_infer(&op, std::vector<PartialShape>{{2, 8}}),
+              (std::vector<PartialShape>{{8, 8}}));
+    EXPECT_EQ(ov::op::internal::shape_infer(&op, std::vector<PartialShape>{PartialShape::dynamic()}),
+              (std::vector<PartialShape>{PartialShape::dynamic()}));
+    OV_EXPECT_THROW(ov::op::internal::shape_infer(&op, std::vector<PartialShape>{{}}),
+                    NodeValidationFailure,
+                    HasSubstr("A scalar has no axis"));
+    op.set_axis(2);
+    OV_EXPECT_THROW(ov::op::internal::shape_infer(&op, std::vector<PartialShape>{{2, 8}}),
+                    ov::Exception,
+                    HasSubstr("Axis 2 out of the tensor rank range [-2, 1]"));
 }
 
 TEST_F(TypePropTPGatherTest, clone_keeps_attributes) {

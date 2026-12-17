@@ -52,6 +52,23 @@ TEST(MPDeviceNameTest, RejectsVirtualDevicesAsRanks) {
         OV_EXPECT_THROW(core.compile_model(model, "MP:" + list), ov::Exception, HasSubstr("one device type"));
 }
 
+// The core treats "MP:<devices>" as it treats the other virtual devices with their devices.
+TEST(MPDeviceNameTest, TheCoreTreatsItLikeTheOtherVirtualDevices) {
+    ov::Core core;
+    const auto name = "MP:" + named(0) + "," + named(1);
+    OV_EXPECT_THROW(core.get_property(name, ov::supported_properties),
+                    ov::Exception,
+                    HasSubstr("You can only get_property of the MP itself"));
+    OV_EXPECT_THROW(core.set_property(name, ov::enable_profiling(true)),
+                    ov::Exception,
+                    HasSubstr("set_property is supported only for MP itself"));
+    OV_EXPECT_THROW(core.create_context(name, {}), ov::Exception, HasSubstr("[MP] has no remote context of its own"));
+    OV_EXPECT_THROW(core.get_default_context(name), ov::Exception, HasSubstr("[MP] has no remote context of its own"));
+    const auto versions = core.get_versions(name);
+    EXPECT_EQ(versions.count("MP"), 1u);
+    EXPECT_EQ(versions.count(rank_device_type()), 1u);
+}
+
 TEST(MPDeviceNameTest, RejectsMixedDeviceTypes) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
@@ -182,18 +199,26 @@ protected:
 
 // A property for the device type reaches the ranks; the compiled model answers
 // rank properties from rank 0.
-TEST_F(MPDevicePropertiesTest, DeviceTypePropertiesReachRanks) {
+class MPDevicePropertiesPrecisionTest : public MPDevicePropertiesTest,
+                                        public ::testing::WithParamInterface<ov::element::Type> {};
+
+TEST_P(MPDevicePropertiesPrecisionTest, DeviceTypePropertiesReachRanks) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
-    for (const auto precision : {ov::element::f32, ov::element::f16}) {
-        auto compiled =
-            core.compile_model(model,
-                               mp_device(2),
-                               tensor_parallel(),
-                               ov::device::properties(rank_device_type(), ov::hint::inference_precision(precision)));
-        EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
-    }
+    auto compiled =
+        core.compile_model(model,
+                           mp_device(2),
+                           tensor_parallel(),
+                           ov::device::properties(rank_device_type(), ov::hint::inference_precision(GetParam())));
+    EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), GetParam());
 }
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPDevicePropertiesPrecisionTest,
+                         ::testing::Values(ov::element::f32, ov::element::f16),
+                         [](const ::testing::TestParamInfo<ov::element::Type>& info) {
+                             return info.param.get_type_name();
+                         });
 
 // A property for one device applies to that rank only, over the device type's.
 TEST_F(MPDevicePropertiesTest, PerDevicePropertiesOverrideDeviceType) {

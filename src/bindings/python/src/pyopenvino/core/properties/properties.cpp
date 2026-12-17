@@ -430,9 +430,16 @@ void regmodule_properties(py::module m) {
     py::module m_mp = m_properties.def_submodule("mp", "openvino.properties.mp submodule that simulates ov::mp");
 
     py::enum_<ov::mp::Parallelism>(m_mp, "Parallelism", py::arithmetic())
-        .value("TENSOR", ov::mp::Parallelism::TENSOR)
-        .value("PIPELINE", ov::mp::Parallelism::PIPELINE)
-        .value("DATA", ov::mp::Parallelism::DATA);
+        .value("TENSOR",
+               ov::mp::Parallelism::TENSOR,
+               "Every layer is split over all devices, which work on the same token together.")
+        .value("PIPELINE",
+               ov::mp::Parallelism::PIPELINE,
+               "Consecutive groups of layers on consecutive devices. Not supported yet: compile_model rejects it.")
+        .value("DATA",
+               ov::mp::Parallelism::DATA,
+               "The whole model on every device, each serving its own requests. Not supported yet: compile_model "
+               "rejects it.");
 
     wrap_property_RW(m_mp, ov::mp::parallelism, "parallelism");
     wrap_property_RW(m_mp, ov::mp::communication_backend, "communication_backend");

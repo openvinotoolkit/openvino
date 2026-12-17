@@ -34,7 +34,7 @@ public:
                                                    std::shared_ptr<const ov::ICore> core,
                                                    size_t kv_replicas);
 
-    std::vector<ov::CacheGroupInfo> get_groups() const override;
+    std::vector<ov::AttentionCache::GroupInfo> get_groups() const override;
     size_t get_available_memory() const override;
     void allocate(size_t group, size_t num_blocks, bool zero_initialize) override;
     void reallocate(size_t group, size_t num_blocks, bool zero_initialize_new_blocks) override;
@@ -80,7 +80,7 @@ private:
 
     std::vector<Rank> m_ranks;
     std::shared_ptr<const ov::ICore> m_core;
-    ov::CacheGroupInfo m_group;
+    ov::AttentionCache::GroupInfo m_group;
 
     mutable std::mutex m_mutex;
     RankTensors m_tensors;

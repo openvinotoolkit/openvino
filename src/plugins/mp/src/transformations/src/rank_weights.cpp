@@ -8,22 +8,23 @@
 #include <unordered_map>
 
 #include "mp_transformations/annotations.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/util/math_util.hpp"
 
 namespace ov::mp::tp {
 namespace {
 
-size_t device_bytes(const ov::op::v0::Constant& constant) {
+size_t device_bytes(const ov::op::v0::Constant& constant, const ov::element::Type& constant_precision) {
     const auto type = constant.get_element_type();
-    if (type == ov::element::f32 || type == ov::element::f64)
-        return ov::shape_size(constant.get_shape()) * 2;
+    if (type.is_real() && constant_precision.is_real() && constant_precision.bitwidth() < type.bitwidth())
+        return ov::util::get_memory_size(constant_precision, ov::shape_size(constant.get_shape()));
     return constant.get_byte_size();
 }
 
 }  // namespace
 
-RankWeights rank_weights(const ov::Model& analyzed, uint32_t world_size) {
+RankWeights rank_weights(const ov::Model& analyzed, uint32_t world_size, const ov::element::Type& constant_precision) {
     // The constants each rank holds a share of, with the annotation that says which.
     std::unordered_map<const ov::Node*, const ShardAnnotation*> split;
     for (const auto& node : analyzed.get_ops()) {
@@ -38,7 +39,7 @@ RankWeights rank_weights(const ov::Model& analyzed, uint32_t world_size) {
         const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
         if (!constant)
             continue;
-        const size_t bytes = device_bytes(*constant);
+        const size_t bytes = device_bytes(*constant, constant_precision);
         const auto it = split.find(node.get());
         if (it == split.end()) {
             weights.replicated += bytes;

@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,28 @@ protected:
     std::string group_list() const {
         return m_devices[0] + "," + m_devices[1];
     }
+};
+
+/// Sets an environment variable for the lifetime of the object.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : m_name(name) {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 1);
+#endif
+    }
+    ~ScopedEnv() {
+#ifdef _WIN32
+        _putenv_s(m_name, "");
+#else
+        unsetenv(m_name);
+#endif
+    }
+
+private:
+    const char* m_name;
 };
 
 TEST_P(GPUMPContextTest, TheBackendIsL0P2P) {
@@ -117,6 +140,15 @@ TEST_P(GPUMPContextTest, RejectsASecondModelOnTheChannel) {
     OV_EXPECT_THROW(m_core.compile_model(make_allreduce_model(0, ranks()), contexts[0]),
                     ov::Exception,
                     HasSubstr("already bound to a model"));
+}
+
+// The collectives rely on an in-order queue, checked once the environment has had its say on the configuration.
+TEST_P(GPUMPContextTest, RejectsAnOutOfOrderQueueFromTheEnvironment) {
+    auto contexts = create_contexts();
+    ScopedEnv out_of_order("OV_GPU_QUEUE_TYPE", "out-of-order");
+    OV_EXPECT_THROW(m_core.compile_model(make_allreduce_model(0, ranks()), contexts[0]),
+                    ov::Exception,
+                    HasSubstr("needs an in-order queue, the model's GPU_QUEUE_TYPE resolved to out-of-order"));
 }
 
 // A staging the device cannot allocate is named in the error rather than left to a Level Zero code.

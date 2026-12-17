@@ -283,6 +283,7 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiled_
     for (const auto& input : compiled_model->inputs()) {
         allocate_port(input);
     }
+    m_user_outputs.resize(compiled_model->outputs().size());
 
     // Remember which user inputs the cache owns, so infer() leaves them alone.
     const size_t num_inputs = compiled_model->inputs().size();
@@ -324,6 +325,7 @@ bool InferRequest::is_cache_port(const ov::Output<const ov::Node>& port) const {
 void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) {
     if (auto found = find_port(port); found.is_output()) {
         m_rank_requests[0]->set_tensor(m_rank_requests[0]->get_compiled_model()->outputs()[found.idx], tensor);
+        m_user_outputs[found.idx] = tensor;
         return;
     }
     OPENVINO_ASSERT(!is_cache_port(port),
@@ -408,6 +410,13 @@ void InferRequest::check_tensors() const {
             continue;
         }
         check_tensor(inputs[i], get_tensor(inputs[i]));
+    }
+    // Checked here rather than by rank 0 alone, which would leave the other ranks waiting in a collective.
+    const auto& outputs = m_compiled_model->outputs();
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        if (m_user_outputs[i]) {
+            check_tensor(outputs[i], m_user_outputs[i]);
+        }
     }
 }
 

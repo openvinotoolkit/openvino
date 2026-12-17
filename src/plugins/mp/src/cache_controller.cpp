@@ -58,17 +58,18 @@ std::shared_ptr<CacheController> CacheController::create(
     controller->m_core = std::move(core);
 
     // What every rank's device reports about the caches it reads; the layout is its business.
-    std::vector<ov::CacheGroupInfo> rank_groups;
+    std::vector<ov::AttentionCache::GroupInfo> rank_groups;
     for (size_t r = 0; r < rank_compiled.size(); ++r) {
-        const auto groups =
-            rank_compiled[r]->get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
-        OPENVINO_ASSERT(
-            groups.size() <= 1 && (groups.empty() || groups.front().kind == ov::CacheGroupInfo::GroupKind::KEY_VALUE),
-            "[MP] Only a paged-attention KV cache can be split across the ranks; ",
-            device_names.at(r),
-            " reports ",
-            groups.size(),
-            " cache groups");
+        const auto groups = rank_compiled[r]
+                                ->get_property(ov::mp::internal::cache_groups.name())
+                                .as<std::vector<ov::AttentionCache::GroupInfo>>();
+        OPENVINO_ASSERT(groups.size() <= 1 &&
+                            (groups.empty() || groups.front().kind == ov::AttentionCache::GroupInfo::Kind::KEY_VALUE),
+                        "[MP] Only a paged-attention KV cache can be split across the ranks; ",
+                        device_names.at(r),
+                        " reports ",
+                        groups.size(),
+                        " cache groups");
         OPENVINO_ASSERT(r == 0 || groups.empty() == rank_groups.empty(),
                         "[MP] Rank models disagree on whether they use a paged-attention cache");
         if (!groups.empty()) {
@@ -127,7 +128,7 @@ std::shared_ptr<CacheController> CacheController::create(
     // The group in the model-level representation: every rank's KV heads, each shared head counted once.
     const auto& first = controller->m_ranks.front();
     auto& group = controller->m_group;
-    group.kind = ov::CacheGroupInfo::GroupKind::KEY_VALUE;
+    group.kind = ov::AttentionCache::GroupInfo::Kind::KEY_VALUE;
     group.block_size = rank_groups.front().block_size;
     for (size_t i = 0; i < first.ports.size(); ++i) {
         size_t heads = 0;
@@ -136,7 +137,7 @@ std::shared_ptr<CacheController> CacheController::create(
         }
         const auto& shape = first.shapes[i];
         const size_t model_heads = heads / kv_replicas;
-        ov::CacheTensorInfo tensor = rank_groups.front().tensors[i];
+        ov::AttentionCache::TensorInfo tensor = rank_groups.front().tensors[i];
         tensor.shape[0] = ov::Dimension::dynamic();
         tensor.shape[kHeadsAxis] = static_cast<int64_t>(model_heads);
         group.block_size_in_bytes +=
@@ -150,7 +151,7 @@ void CacheController::check_group(size_t group) const {
     OPENVINO_ASSERT(group == 0, "[MP] The model has one attention cache group (KEY_VALUE), not group ", group);
 }
 
-std::vector<ov::CacheGroupInfo> CacheController::get_groups() const {
+std::vector<ov::AttentionCache::GroupInfo> CacheController::get_groups() const {
     return {m_group};
 }
 

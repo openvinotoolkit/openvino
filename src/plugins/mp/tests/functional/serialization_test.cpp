@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -215,34 +216,42 @@ TEST_F(MPSerializationTest, ImportedModelKeepsTheSharedKvCacheSlices) {
         EXPECT_NO_THROW(state.set_state(whole));
     }
 }
-// ports, so a caller that binds tensors by name or by index against the
-// exported model keeps working against the imported one. With paged attention
-// rank 0's cache ports hold only its share of the KV heads, so they cannot
-// stand in for the model's.
-TEST_F(MPSerializationTest, ImportedModelKeepsPorts) {
-    for (const auto& model : {make_transformer_block(BlockConfig{}), make_paged_attention_block(BlockConfig{})}) {
-        std::stringstream blob;
-        auto compiled = core.compile_model(model, mp_device(world_size), tp_config());
-        compiled.export_model(blob);
 
-        auto imported = core.import_model(blob, mp_device(world_size), tp_config());
+// The imported model has the ports of the exported one, so a caller that binds tensors by name or by index against
+// the exported model keeps working against the imported one. With paged attention rank 0's cache ports hold only its
+// share of the KV heads, so they cannot stand in for the model's.
+class MPSerializationPortsTest : public MPSerializationTest, public ::testing::WithParamInterface<std::string> {};
 
-        ASSERT_EQ(imported.inputs().size(), compiled.inputs().size());
-        ASSERT_EQ(imported.outputs().size(), compiled.outputs().size());
-        for (size_t i = 0; i < compiled.inputs().size(); ++i) {
-            EXPECT_EQ(imported.input(i).get_element_type(), compiled.input(i).get_element_type());
-            EXPECT_EQ(imported.input(i).get_partial_shape(), compiled.input(i).get_partial_shape());
-            EXPECT_EQ(imported.input(i).get_names(), compiled.input(i).get_names());
-            EXPECT_EQ(imported.input(i).get_node()->get_friendly_name(),
-                      compiled.input(i).get_node()->get_friendly_name());
-        }
-        for (size_t i = 0; i < compiled.outputs().size(); ++i) {
-            EXPECT_EQ(imported.output(i).get_element_type(), compiled.output(i).get_element_type());
-            EXPECT_EQ(imported.output(i).get_partial_shape(), compiled.output(i).get_partial_shape());
-            EXPECT_EQ(imported.output(i).get_names(), compiled.output(i).get_names());
-        }
+TEST_P(MPSerializationPortsTest, ImportedModelKeepsPorts) {
+    const auto model = GetParam() == "paged_attention" ? make_paged_attention_block(BlockConfig{})
+                                                       : make_transformer_block(BlockConfig{});
+    std::stringstream blob;
+    auto compiled = core.compile_model(model, mp_device(world_size), tp_config());
+    compiled.export_model(blob);
+
+    auto imported = core.import_model(blob, mp_device(world_size), tp_config());
+
+    ASSERT_EQ(imported.inputs().size(), compiled.inputs().size());
+    ASSERT_EQ(imported.outputs().size(), compiled.outputs().size());
+    for (size_t i = 0; i < compiled.inputs().size(); ++i) {
+        EXPECT_EQ(imported.input(i).get_element_type(), compiled.input(i).get_element_type());
+        EXPECT_EQ(imported.input(i).get_partial_shape(), compiled.input(i).get_partial_shape());
+        EXPECT_EQ(imported.input(i).get_names(), compiled.input(i).get_names());
+        EXPECT_EQ(imported.input(i).get_node()->get_friendly_name(), compiled.input(i).get_node()->get_friendly_name());
+    }
+    for (size_t i = 0; i < compiled.outputs().size(); ++i) {
+        EXPECT_EQ(imported.output(i).get_element_type(), compiled.output(i).get_element_type());
+        EXPECT_EQ(imported.output(i).get_partial_shape(), compiled.output(i).get_partial_shape());
+        EXPECT_EQ(imported.output(i).get_names(), compiled.output(i).get_names());
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(MP,
+                         MPSerializationPortsTest,
+                         ::testing::Values("transformer", "paged_attention"),
+                         [](const ::testing::TestParamInfo<std::string>& info) {
+                             return info.param;
+                         });
 
 // The end users never call export_model themselves; they set ov::cache_dir and
 // expect the second compile to be a load.  That path goes through Core, which
@@ -282,6 +291,21 @@ TEST_F(MPSerializationTest, RanksAddNoCacheEntries) {
         entries.push_back(entry.path().filename().string());
     }
     EXPECT_EQ(entries.size(), 1u) << "cache entries: " << ov::Any(entries).as<std::string>();
+}
+
+// A cache path given for the rank devices as well reaches no rank compilation: the MP entry stays the only one.
+TEST_F(MPSerializationTest, ACachePathForTheRankDevicesAddsNoEntry) {
+    auto model = make_transformer_block(BlockConfig{});
+    const std::filesystem::path path = cache_dir();
+    for (const bool loaded : {false, true}) {
+        auto compiled = core.compile_model(model,
+                                           mp_device(world_size),
+                                           tensor_parallel(),
+                                           ov::cache_path(path),
+                                           ov::device::properties(rank_device_type(), ov::cache_path(path)));
+        EXPECT_EQ(compiled.get_property(ov::loaded_from_cache), loaded);
+    }
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(path), std::filesystem::directory_iterator{}), 1);
 }
 
 // The cache entry is the MP container itself, with no Core header in front, so that Core can map it and the ranks
@@ -543,6 +567,29 @@ TEST_F(MPSerializationTest, CacheKeyCoversPropertiesSetOnMP) {
         EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
     }
     core.set_property(ov::cache_dir(""));
+}
+
+// The communication backend asked for is part of the cache key: an entry compiled for one is not loaded for another.
+TEST_F(MPSerializationTest, CacheKeyCoversTheCommunicationBackend) {
+    auto model = make_transformer_block(BlockConfig{});
+    const std::vector<std::string> devices{rank_device(0), rank_device(1)};
+    const auto backends = core.get_property(rank_device_type(),
+                                            ov::mp::internal::communication_backends.name(),
+                                            {{ov::mp::internal::device_group.name(), devices}})
+                              .as<std::vector<std::string>>();
+    ASSERT_FALSE(backends.empty());
+    core.set_property(ov::cache_path(cache_dir()));
+    for (const auto& backend : {std::string(ov::mp::auto_backend), backends.front()}) {
+        auto compiled =
+            core.compile_model(model, mp_device(world_size), tensor_parallel(), ov::mp::communication_backend(backend));
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache)) << backend;
+    }
+    auto again = core.compile_model(model,
+                                    mp_device(world_size),
+                                    tensor_parallel(),
+                                    ov::mp::communication_backend(backends.front()));
+    EXPECT_TRUE(again.get_property(ov::loaded_from_cache));
+    core.set_property(ov::cache_path(""));
 }
 
 // Weightless caching keeps the weights out of the blob and reads them back from

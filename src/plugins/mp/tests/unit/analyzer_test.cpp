@@ -12,6 +12,7 @@
 
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/op/tp_all_reduce.hpp"
 #include "openvino/op/tp_gather.hpp"
 #include "openvino/runtime/core.hpp"
@@ -179,6 +180,43 @@ TEST(TPAnalyzerTest, RejectsAProjectionWithRuntimeWeights) {
     EXPECT_THROW(analyze(model, 2), ov::Exception);
 }
 
+// An attention whose result reaches no projection, here through an op the analysis does not look through, is not a
+// block it knows.
+TEST(TPAnalyzerTest, RejectsAnAttentionWithoutAnOutProjection) {
+    auto model = make_transformer_block(BlockConfig{});
+    for (const auto& op : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v13::ScaledDotProductAttention>(op))
+            continue;
+        const auto consumers = op->output(0).get_target_inputs();
+        const auto barrier = std::make_shared<ov::op::v8::Softmax>(op->output(0), -1);
+        for (auto consumer : consumers)
+            consumer.replace_source_output(barrier);
+        break;
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2), ov::Exception, HasSubstr("Could not find the out projection following"));
+}
+
+TEST(TPAnalyzerTest, RejectsAProjectionThatTransposesItsActivation) {
+    auto model = make_transformer_block(BlockConfig{});
+    for (const auto& op : model->get_ordered_ops()) {
+        const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(op);
+        if (!matmul)
+            continue;
+        const auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 2, 1});
+        const auto transposed = std::make_shared<ov::op::v1::Transpose>(matmul->input_value(0), order);
+        const auto replacement =
+            std::make_shared<ov::op::v0::MatMul>(transposed, matmul->input_value(1), true, matmul->get_transpose_b());
+        replacement->set_friendly_name("transposing_projection");
+        ov::replace_node(matmul, replacement);
+        break;
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2),
+                    ov::Exception,
+                    HasSubstr("Projection 'transposing_projection' transposes its activation input"));
+}
+
 // Every rank takes an equal share of the attention heads: 12 KV heads on 5 ranks are refused, and
 // so are 2 KV heads on 3 ranks (more ranks than KV heads).
 TEST(TPAnalyzerTest, RejectsKvHeadsTheRanksDoNotDivide) {
@@ -211,19 +249,25 @@ TEST(TPAnalyzerTest, RejectsAttentionBlocksThatShareTheirKvHeadsDifferently) {
 
 // Every rank takes an equal share of the MLP in whole quantization groups: 14 groups of 32 split
 // over two ranks, not over four, with a gate and an up projection or one gate_up_proj.
-TEST(TPAnalyzerTest, RejectsAnMlpTheRanksDoNotDivide) {
-    for (const auto gate_up : {Fused::NONE, Fused::SPLIT}) {
-        SCOPED_TRACE(gate_up == Fused::NONE ? "gate and up" : "gate_up_proj");
-        BlockConfig config;
-        config.intermediate = 448;
-        config.gate_up = gate_up;
-        EXPECT_NO_THROW(analyze(make_transformer_block(config), 2));
-        OV_EXPECT_THROW(analyze(make_transformer_block(config), 4),
-                        ov::Exception,
-                        HasSubstr("world size 4 does not divide the MLP's intermediate size 448 evenly in quantization "
-                                  "groups of 32 (14 unit(s))"));
-    }
+class TPAnalyzerMlpTest : public ::testing::TestWithParam<Fused> {};
+
+TEST_P(TPAnalyzerMlpTest, RejectsAnMlpTheRanksDoNotDivide) {
+    BlockConfig config;
+    config.intermediate = 448;
+    config.gate_up = GetParam();
+    EXPECT_NO_THROW(analyze(make_transformer_block(config), 2));
+    OV_EXPECT_THROW(analyze(make_transformer_block(config), 4),
+                    ov::Exception,
+                    HasSubstr("world size 4 does not divide the MLP's intermediate size 448 evenly in quantization "
+                              "groups of 32 (14 unit(s))"));
 }
+
+INSTANTIATE_TEST_SUITE_P(TPAnalyzer,
+                         TPAnalyzerMlpTest,
+                         ::testing::Values(Fused::NONE, Fused::SPLIT),
+                         [](const ::testing::TestParamInfo<Fused>& info) {
+                             return std::string(info.param == Fused::NONE ? "gate_and_up" : "gate_up_proj");
+                         });
 
 // Every weight is cut at compile time: a rank boundary inside a quantization group of the O
 // projection (six query heads of 32 per rank on four ranks, groups of 128), or a weight chain
@@ -249,8 +293,9 @@ TEST(TPAnalyzerTest, RejectsAWeightItCannotCutAtCompileTime) {
 }
 
 // Weights of whole bytes and 4-bit ones are split; other packings are rejected, naming the weight.
-TEST(TPAnalyzerTest, SplitsOnlyWeightsOfWholeBytesOrFourBits) {
-    auto with_weight_type = [](ov::element::Type type) {
+class TPAnalyzerWeightTypeTest : public ::testing::TestWithParam<ov::element::Type> {
+protected:
+    static std::shared_ptr<ov::Model> with_weight_type(ov::element::Type type) {
         auto model = make_transformer_block(BlockConfig{});
         for (const auto& op : model->get_ordered_ops()) {
             const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
@@ -263,16 +308,38 @@ TEST(TPAnalyzerTest, SplitsOnlyWeightsOfWholeBytesOrFourBits) {
         }
         model->validate_nodes_and_infer_types();
         return model;
-    };
-    for (const auto type : {ov::element::u8, ov::element::i8, ov::element::f16, ov::element::i4, ov::element::nf4})
-        EXPECT_NO_THROW(analyze(with_weight_type(type), 2)) << type;
-    for (const auto type : {ov::element::u1, ov::element::u2, ov::element::u3, ov::element::u6}) {
-        OV_EXPECT_THROW(analyze(with_weight_type(type), 2),
-                        ov::Exception,
-                        ::testing::HasSubstr("weight constant 'packed_weight' of element type " +
-                                             std::string(type.get_type_name())));
     }
+
+public:
+    static std::string name(const ::testing::TestParamInfo<ov::element::Type>& info) {
+        return info.param.get_type_name();
+    }
+};
+
+using TPAnalyzerSplitWeightTypeTest = TPAnalyzerWeightTypeTest;
+using TPAnalyzerRejectedWeightTypeTest = TPAnalyzerWeightTypeTest;
+
+TEST_P(TPAnalyzerSplitWeightTypeTest, SplitsWeightsOfWholeBytesOrFourBits) {
+    EXPECT_NO_THROW(analyze(with_weight_type(GetParam()), 2));
 }
+
+TEST_P(TPAnalyzerRejectedWeightTypeTest, RejectsOtherPackingsNamingTheWeight) {
+    OV_EXPECT_THROW(
+        analyze(with_weight_type(GetParam()), 2),
+        ov::Exception,
+        HasSubstr("weight constant 'packed_weight' of element type " + std::string(GetParam().get_type_name())));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TPAnalyzer,
+    TPAnalyzerSplitWeightTypeTest,
+    ::testing::Values(ov::element::u8, ov::element::i8, ov::element::f16, ov::element::i4, ov::element::nf4),
+    TPAnalyzerWeightTypeTest::name);
+
+INSTANTIATE_TEST_SUITE_P(TPAnalyzer,
+                         TPAnalyzerRejectedWeightTypeTest,
+                         ::testing::Values(ov::element::u1, ov::element::u2, ov::element::u3, ov::element::u6),
+                         TPAnalyzerWeightTypeTest::name);
 
 TEST(TPAnalyzerTest, SplitsTheVocabularyProjection) {
     auto model = make_block_with_lm_head(BlockConfig{}, 1024);

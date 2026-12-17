@@ -14,6 +14,7 @@ ov_add_test_target(
     SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/analyzer_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/annotations_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/block_utils_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/hsm_section_io_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_passes_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_weights_test.cpp
@@ -23,6 +24,7 @@ ov_add_test_target(
         ${CMAKE_CURRENT_SOURCE_DIR}/../common
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include
         ${CMAKE_CURRENT_SOURCE_DIR}/../../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../src/transformations/src
     LINK_LIBRARIES
         openvino_mp_transformations
         openvino::runtime::dev
