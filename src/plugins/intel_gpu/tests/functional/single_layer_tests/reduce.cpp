@@ -44,7 +44,7 @@ protected:
 
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
-        core->set_property(targetDevice, ov::enable_profiling(true));
+        configuration.insert(ov::enable_profiling(true));
 
         const auto& [_input_shape, input_precision, _reduce_axes, _keep_dims] = GetParam();
         input_shape = _input_shape;

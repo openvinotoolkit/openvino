@@ -790,13 +790,6 @@ public:
     /// @return true if the function executed and finalized successfully, or false otherwise
     /// @details The main inference function is expected to have the name 'main' and to have the same number and types
     /// of parameters as specified in the execution parameters (i.e. buffers for all inputs and outputs)
-    bool infer(npu_vm_runtime_execute_params_t* params);
-
-    /// Calls the main inference function with the specified execution parameters
-    /// @param params The execution parameters from the VM Runtime API, including input and output buffer information
-    /// @return true if the function executed and finalized successfully, or false otherwise
-    /// @details The main inference function is expected to have the name 'main' and to have the same number and types
-    /// of parameters as specified in the execution parameters (i.e. buffers for all inputs and outputs)
     bool infer(npu_vm_runtime_execute_params2_t* params);
 
     /// Calls the output shape prediction function with the specified execution parameters
@@ -849,10 +842,7 @@ bool VMEngine::loadModule(std::shared_ptr<BytecodeModule> bytecodeModule, npu_vm
     }
     ensureConstantPool(params ? params->ctx : nullptr);
 
-    auto contextType = params ? ExecutionContext::ExecutionContextType::V2 : ExecutionContext::ExecutionContextType::V1;
     if (metadata.has_value()) {
-        // V2 execution context is used when create_execution_context_params is provided,
-        // otherwise V1 execution context is used
         auto& executionContext = _state.getExecutionContext();
 
         // initialize the execution context with the number of command lists,
@@ -861,7 +851,7 @@ bool VMEngine::loadModule(std::shared_ptr<BytecodeModule> bytecodeModule, npu_vm
         auto batchMode = (loadParams) ? loadParams->batchMode : npu_vm_batch_mode_none;
         auto batchSize = (loadParams) ? loadParams->batchSize : 1;
         bool result =
-                executionContext.initialize(contextType, static_cast<uint32_t>(metadata->numCmdLists),
+                executionContext.initialize(static_cast<uint32_t>(metadata->numCmdLists),
                                             static_cast<uint32_t>(metadata->inputs.size() + metadata->outputs.size()),
                                             concurrentJobCount, counterBasedEventSupported, batchMode, batchSize);
         if (result == false) {
@@ -1217,19 +1207,6 @@ bool VMEngine::inferImpl(std::string_view functionName, Span<npu_vm_runtime_mem_
     return _state.getExecState() == ExecState::Finalized;
 }
 
-bool VMEngine::infer(npu_vm_runtime_execute_params_t* params) {
-    if (_state.getDDITableHandle() == nullptr) {
-        setLevelZeroObjects(params->ctx, params->graphDdiTableExt);
-    }
-
-    auto& executionContext = _state.getExecutionContext();
-    executionContext.setParams(params);
-
-    return inferImpl(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
-                     Span<npu_vm_runtime_mem_ref_handle_t>(params->pInputs, params->numOfInputs),
-                     Span<npu_vm_runtime_mem_ref_handle_t>(params->pOutputs, params->numOfOutputs));
-}
-
 bool VMEngine::infer(npu_vm_runtime_execute_params2_t* params) {
     auto& executionContext = _state.getExecutionContext();
     executionContext.setParams(params);
@@ -1275,7 +1252,8 @@ bool VMEngine::predictOutputShape(npu_vm_runtime_predict_output_shape_params_t2*
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     auto* const outputs = reinterpret_cast<npu_vm_runtime_mem_ref**>(params->pOutputs);
 
-    // Backing storage for the predicted shapes: one 1D vector per output, each sized to that output's rank
+    // Backing storage for the predicted shapes: one 1D vector per output, each sized to the rank of that output's
+    // buffer. The compiler imports a rank-0 network IO as a [1] buffer, so a rank-0 output gets one entry.
     std::vector<std::vector<int64_t>> predictedOutputShapes(numOutputs);
     // 1D MemRefs describing predictedOutputShapes, passed to the prediction function as output arguments
     std::vector<npu_vm_runtime_mem_ref> predictedOutputShapeMemrefs(numOutputs, npu_vm_runtime_mem_ref(1));
@@ -1283,18 +1261,19 @@ bool VMEngine::predictOutputShape(npu_vm_runtime_predict_output_shape_params_t2*
 
     for (uint32_t i = 0; i < numOutputs; ++i) {
         const auto* output = *std::next(outputs, static_cast<std::ptrdiff_t>(i));
-        if (output == nullptr || output->dimsCount <= 0) {
+        if (output == nullptr || output->dimsCount < 0) {
             NPU_VM_LOG_ERROR("Invalid output tensor");
             return false;
         }
+        const auto bufferRank = output->dimsCount == 0 ? int64_t{1} : output->dimsCount;
 
         auto& predictedShape = predictedOutputShapes.at(i);
-        predictedShape.assign(static_cast<size_t>(output->dimsCount), 0);
+        predictedShape.assign(static_cast<size_t>(bufferRank), 0);
 
-        // Describe the predicted shape as a packed 1D tensor of length dimsCount
+        // Describe the predicted shape as a packed 1D tensor of length bufferRank
         auto& memref = predictedOutputShapeMemrefs.at(i);
         memref.basePtr = memref.data = predictedShape.data();
-        memref.sizes.at(0) = output->dimsCount;
+        memref.sizes.at(0) = bufferRank;
         memref.strides.at(0) = 1;
 
         predictedOutputShapeMemrefPtrs.at(i) = &memref;
@@ -1315,6 +1294,17 @@ bool VMEngine::predictOutputShape(npu_vm_runtime_predict_output_shape_params_t2*
     for (uint32_t i = 0; i < numOutputs; ++i) {
         auto* output = *std::next(outputs, static_cast<std::ptrdiff_t>(i));
         const auto& predictedShape = predictedOutputShapes.at(i);
+
+        // A rank-0 output keeps its empty sizes and strides. Its [1] buffer holds the one element.
+        if (output->dimsCount == 0) {
+            if (predictedShape != std::vector<int64_t>{1}) {
+                NPU_VM_LOG_ERROR("Predicted shape {} of rank-0 output {} is not [1]",
+                                 intel_npu::vm::formatVector(predictedShape),
+                                 i);
+                return false;
+            }
+            continue;
+        }
 
         output->sizes = predictedShape;
 
@@ -3415,28 +3405,6 @@ NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_call_with_results(npu_vm_engin
                                                                     const npu_vm_value* arguments, uint32_t num_results,
                                                                     npu_vm_value* results) {
     return vmCallImpl(engine, name, num_arguments, arguments, num_results, results, "npu_vm_call_with_results");
-}
-
-NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_infer(npu_vm_engine* engine,
-                                                        npu_vm_runtime_execute_params_t* params) {
-    if (!isValid(engine)) {
-        NPU_VM_LOG_ERROR("Null pointer to engine instance");
-        return NPU_VM_ERROR_INVALID_NULL_POINTER;
-    }
-    if (params == nullptr) {
-        NPU_VM_LOG_ERROR("Null pointer passed for params");
-        return NPU_VM_ERROR_INVALID_NULL_POINTER;
-    }
-    try {
-        if (!engine->impl->infer(params)) {
-            NPU_VM_LOG_ERROR("Inference failed for the given parameters");
-            return NPU_VM_ERROR_INFERENCE_FAILED;
-        }
-    } catch (const std::exception& e) {
-        NPU_VM_LOG_ERROR("Error during npu_vm_infer: {}", e.what());
-        return NPU_VM_ERROR_UNKNOWN;
-    }
-    return NPU_VM_SUCCESS;
 }
 
 NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL
