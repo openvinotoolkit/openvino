@@ -33,6 +33,8 @@ struct paged_gated_delta_net_test_params {
     // gate and beta are views of wider buffers, as crops of the horizontally fused projection are: padded on the heads axis, with
     // another pad and so another token pitch and first element for each
     bool padded_gate_beta = false;
+    // the gated RMS norm of the output inside the op (needs fused_gate): gamma and z, z a padded view of a wider projection
+    bool fused_norm = false;
 };
 
 struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_gated_delta_net_test_params> {
@@ -340,8 +342,38 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
             gdn_inputs.emplace_back("gate_bias");
             gdn_inputs.emplace_back("gate_scale");
         }
+        constexpr int32_t z_pad_lower = 9, z_pad_upper = 4;
+        auto norm_gamma = rg.generate_random_1d<T>(head_size, 0.5F, 1.5F, 256);
+        auto z_dense = rg.generate_random_1d<T>(static_cast<size_t>(tokens) * v_heads * head_size, -4, 4, 256);
+        memory::ptr z_mem;
+        if (p.fused_norm) {
+            OPENVINO_ASSERT(p.fused_gate, "the fused norm needs the fused gate");
+            // z is a crop of a wider row: pad on the last axis, the padding holding a value a wrong pitch or offset would read
+            layout z_layout({tokens, v_heads * head_size}, p.precision, format::bfyx, padding({0, z_pad_lower, 0, 0}, {0, z_pad_upper, 0, 0}));
+            z_mem = engine.allocate_memory(z_layout);
+            {
+                const size_t row = static_cast<size_t>(v_heads * head_size);
+                const size_t pitch = row + z_pad_lower + z_pad_upper;
+                cldnn::mem_lock<T, mem_lock_type::write> lock(z_mem, get_test_stream());
+                ASSERT_GE(lock.size(), static_cast<size_t>(tokens) * pitch);
+                std::fill(lock.begin(), lock.end(), static_cast<T>(50));
+                for (size_t t = 0; t < static_cast<size_t>(tokens); t++) {
+                    for (size_t i = 0; i < row; i++) {
+                        lock[t * pitch + z_pad_lower + i] = z_dense[t * row + i];
+                    }
+                }
+            }
+            auto gamma_mem = engine.allocate_memory(layout({head_size}, p.precision, format::bfyx));
+            set_values(gamma_mem, norm_gamma);
+            topo.add(data("norm_gamma", gamma_mem));
+            topo.add(input_layout("z", z_mem->get_layout()));
+            gdn_inputs.emplace_back("norm_gamma");
+            gdn_inputs.emplace_back("z");
+        }
         paged_gated_delta_net gdn_prim("paged_gdn", gdn_inputs, true, 1e-6F, 1e-6F);
         gdn_prim.fused_gate = p.fused_gate;
+        gdn_prim.fused_norm = p.fused_norm;
+        gdn_prim.norm_eps = 1e-6F;
         topo.add(gdn_prim);
 
         ExecutionConfig config = get_test_default_config(engine);
@@ -359,6 +391,9 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         network->set_input_data("block_indices_begins", block_indices_begins_mem);
         network->set_input_data("past_lens", past_lens_mem);
         network->set_input_data("cache_interval", cache_interval_mem);
+        if (p.fused_norm) {
+            network->set_input_data("z", z_mem);
+        }
 
         auto outputs = network->execute();
         auto out_mem = outputs.at("paged_gdn").get_memory();
@@ -382,10 +417,33 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                       head_size,
                       ref_output);
 
+        if (p.fused_norm) {
+            // out = o * rsqrt(mean(o^2) + eps) * gamma * sigmoid(z) per (token, value head) row
+            for (int32_t row = 0; row < tokens * v_heads; row++) {
+                float sum = 0.0F;
+                for (int32_t d = 0; d < head_size; d++) {
+                    const float o = static_cast<float>(ref_output[static_cast<size_t>(row) * head_size + d]);
+                    sum += o * o;
+                }
+                const float scale = 1.0F / std::sqrt(sum / static_cast<float>(head_size) + 1e-6F);
+                for (int32_t d = 0; d < head_size; d++) {
+                    const size_t i = static_cast<size_t>(row) * head_size + d;
+                    const float gate = 1.0F / (1.0F + std::exp(-static_cast<float>(z_dense[i])));
+                    ref_output[i] = static_cast<T>(static_cast<float>(ref_output[i]) * scale * static_cast<float>(norm_gamma[d]) * gate);
+                }
+            }
+        }
+
         // f16 rounds to a relative step of up to 2^-10, so one ulp of a value of 128 or more (0.125) is more than the 5e-4 relative
         // part alone: the tolerance allows two ulps there
-        const float atol = std::is_same<T, ov::float16>::value ? 4e-2f : 1e-3f;
-        const float rtol = std::is_same<T, ov::float16>::value ? 2e-3f : 1e-5f;
+        // after the norm the values are of the order of gamma, and the f16 rounding of the pre-norm output is relative
+        constexpr bool is_f16 = std::is_same<T, ov::float16>::value;
+        float atol = is_f16 ? 4e-2F : 1e-3F;
+        float rtol = is_f16 ? 2e-3F : 1e-5F;
+        if (p.fused_norm) {
+            atol = is_f16 ? 2e-2F : 1e-3F;
+            rtol = is_f16 ? 8e-3F : 1e-4F;
+        }
 
         {
             cldnn::mem_lock<T, mem_lock_type::read> out_lock(out_mem, get_test_stream());
@@ -459,6 +517,9 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         if (info.param.padded_gate_beta) {
             result += "_padded_gate_beta";
         }
+        if (info.param.fused_norm) {
+            result += "_fused_norm";
+        }
         return result;
     }
 };
@@ -521,7 +582,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{1, 2, 3, 2}, {1, 3, 2, 4}, {2, 2, 3, 4}, 2, 4, 128, ov::element::f16, false, true, true},
                              paged_gated_delta_net_test_params{{2, 3, 2}, {1, 2, 4}, {2, 3, 2}, 2, 2, 64, ov::element::f32, false, true, true},
                              paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, false, true},
-                             paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true, true}),
+                             paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true, true},
+                             // the gated RMS norm of the output: decode (the short stage), a prefill sequence, f32, head sizes of the
+                             // linear attention layers, cached
+                             paged_gated_delta_net_test_params{{1, 2, 3, 2}, {1, 3, 2, 4}, {2, 2, 3, 4}, 2, 4, 128, ov::element::f16, false, true, false, true},
+                             paged_gated_delta_net_test_params{{16, 32, 48, 64}, {1, 17, 33, 49}, {16, 16, 16, 16}, 2, 2, 64, ov::element::f16, false, true, false, true},
+                             paged_gated_delta_net_test_params{{2, 3, 2}, {1, 2, 4}, {2, 3, 2}, 2, 2, 64, ov::element::f32, false, true, false, true},
+                             paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true, true, true},
+                             paged_gated_delta_net_test_params{{1, 1}, {5, 9}, {4, 4}, 16, 32, 128, ov::element::f16, false, true, true, true},
+                             paged_gated_delta_net_test_params{{3, 3}, {2, 3}, {2, 3}, 2, 2, 16, ov::element::f16, true, true, false, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
 
 }  // namespace
