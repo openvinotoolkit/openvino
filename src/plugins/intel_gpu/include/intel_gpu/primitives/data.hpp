@@ -133,18 +133,18 @@ struct weightless_cache_manager {
         reorder_rep = {input_layout, reorder};
     }
 
-    void set_const_program() { from_const_program = true; }
-    bool is_from_const_program() const { return from_const_program; }
+    void set_deferred_constant() { deferred_constant = true; }
+    bool is_deferred_constant() const { return deferred_constant; }
 
     bool save(BinaryOutputBuffer& ob, size_t data_size) const {
-        if (!do_weightless_caching && !from_const_program) {
+        if (!do_weightless_caching && !deferred_constant) {
             ob << false;
             return false;
         }
 
         ob << true;
-        ob << from_const_program;
-        if (from_const_program)
+        ob << deferred_constant;
+        if (deferred_constant)
             return true;
         ob << bin_offset;
         ob << do_precision_conversion;
@@ -175,8 +175,8 @@ struct weightless_cache_manager {
             return false;
         }
 
-        ib >> from_const_program;
-        if (from_const_program) {
+        ib >> deferred_constant;
+        if (deferred_constant) {
             do_weightless_caching = false;
             return true;
         }
@@ -229,7 +229,7 @@ private:
     bool do_precision_conversion = false;
     reorder_replication reorder_rep{};
 
-    bool from_const_program = false;
+    bool deferred_constant = false;
 
     size_t bin_offset = SIZE_MAX;
     size_t original_size = SIZE_MAX;
