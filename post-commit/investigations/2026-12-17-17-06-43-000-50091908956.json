@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-17-06-43-000-50091908956",
+  "timestamp": "2026-12-17T17:06:43Z",
+  "run_id": "50091908956",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50091908956",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "958e12bac5529a963e814d682d7bcefcef2e2fab",
+  "pr_number": "40363",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40363",
+  "author": "bri-prism",
+  "category": "Code Issue",
+  "title": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection fails: GPU.0 never compiled",
+  "signature": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection: EXPECT_EQ(recorder.streams(GPU.0), -100) got -200 (no GPU.0 compile)|Code Issue",
+  "signature_hash": "84bb750d9a41099b",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "1 of 46 AutoDynamicDeviceSelectionTest cases fails at src/plugins/auto/tests/unit/dynamic_device_selection_test.cpp:1163; all other tests pass"
+    },
+    {
+      "name": "LLM accuracy iGPU tests / LLM accuracy GPU tests",
+      "conclusion": "failure",
+      "symptom": "Checkout step fails: git fetch of 958e12ba from origin dies mid-packfile (curl 56, fatal: expected 'packfile') on every git retry on runner ov-dmz-06; no test code ran"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because upstream jobs failed; downstream symptom only, no independent root cause"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/auto/tests/unit/dynamic_device_selection_test.cpp:1163: Failure\nExpected equality of these values:\n  recorder.streams(\"GPU.0\")\n    Which is: -200\n  -100\n[  FAILED  ] AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection (3 ms)",
+    "##[error]error: RPC failed; curl 56 Connection died, tried 5 times before giving up\n##[error]fatal: expected 'packfile'\nThe process '/usr/bin/git' failed with exit code 128",
+    "E0000 00:00:1797525566.078736 37759 text_format.cc:378] Error parsing text-format tensorflow.GraphDef: 1:10: Message type \"tensorflow.GraphDef\" has no field named \"ONNX\". (log noise, unrelated to the failure)"
+  ],
+  "root_cause": "Primary (Code Issue, not localized): the test expects compile_model for GPU.0 to run without NUM_STREAMS (-100), but StreamsRecorder recorded no compile_model call for GPU.0 at all (-200). The fixture sets device priorities to GPU.0,CPU and the test sets no devices_utilization_threshold, low_power_device or perf_curve_table, so is_dynamic_candidate in src/plugins/auto/src/plugin.cpp (around line 556) is false and per-inference selection does not run. The same assertion failed on master at commit 44cc44d5 (run 49764259100, 2026-12-16), so this is a repeatable master failure rather than a one-off flake. The likely cause is the device chosen by the fixture default select_device, or shared state from earlier tests; neither was verified. Changed files in this push (src/plugins/template, src/core/reference, src/plugins/intel_cpu) do not include src/plugins/auto. Secondary (infrastructure, Network): the iGPU job failed at Checkout because the git fetch from origin over the DMZ proxy dropped mid-packfile on all 5 curl attempts, before any test ran. The text_format.cc 'Error parsing text-format tensorflow.GraphDef' lines are logging noise.",
+  "reproduction_steps": "1. Build the OpenVINO C++ unit tests with the AUTO plugin tests (src/plugins/auto/tests/unit). 2. Run the single failing case: --gtest_filter=AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection. 3. Run the whole AutoDynamicDeviceSelectionTest suite (46 cases) to check whether the failure depends on test order. The iGPU Checkout failure cannot be reproduced locally; it is a transient fetch failure on the self-hosted runner.",
+  "recommended_actions": [
+    "Run the failing case alone and then the full AutoDynamicDeviceSelectionTest suite to separate a test-order or shared-state effect from a fixture problem.",
+    "Check which device the fixture's default select_device returns (SetUp near dynamic_device_selection_test.cpp:199). If it is not GPU.0, either pin it with expect_selected_devices({\"GPU.0\"}) or correct the expectation.",
+    "Bisect the last master commits that touched src/plugins/auto/src/plugin.cpp (the is_dynamic_candidate gate) against 44cc44d5 and 958e12ba.",
+    "Route the auto plugin unit test to its owner for triage. Commit 958e12ba is the squash-merge of PR #40363 (bri-prism), which touches only template, core/reference and intel_cpu, so it is unlikely to be the direct cause.",
+    "For the iGPU job, re-run it because the Checkout failure is transient; consider adding retries or a shallower fetch on the DMZ runner."
+  ],
+  "prevention_strategies": "Pin the device that each AUTO unit-test fixture selects instead of relying on the default select_device. Make the AutoDynamicDeviceSelectionTest suite order-independent and run it shuffled in CI for a few cycles to catch shared-state leaks.",
+  "historical_context": "Same signature (84bb750d9a41099b) first seen 2026-12-16 on run 49764259100 at commit 44cc44d5 (PR #40790); now count 2 across two master commits, with no recorded resolution. Checkout Network failure b6ffe498d9d72857 is new (first seen here). Related but different: Network pattern f532434ad646f824 (external ALIKED git clone, count 2, 2026-12-04 and 2026-12-16)."
+}

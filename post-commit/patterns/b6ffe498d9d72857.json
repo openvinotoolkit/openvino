@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "git fetch of the target commit from origin fails on self-hosted runner: RPC failed; curl 56 Connection died, tried 5 times before giving up; fatal: expected 'packfile'|Network",
+  "signature_hash": "b6ffe498d9d72857",
+  "title": "LLM accuracy iGPU tests fail at Checkout: git fetch of target commit from origin dies mid-packfile (curl 56)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-17T17:06:43Z",
+  "last_seen": "2026-12-17T17:06:43Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50091908956"
+  ],
+  "affected_commits": [
+    "958e12bac5529a963e814d682d7bcefcef2e2fab"
+  ],
+  "recent_timestamps": [
+    "2026-12-17T17:06:43Z"
+  ]
+}

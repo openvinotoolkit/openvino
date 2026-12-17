@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 252,
+  "total": 253,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2587,6 +2587,17 @@
       "category": "Flaky Test",
       "signature_hash": "da5b0923c1cd0777",
       "commit_sha": "d025a05ed525c66ebc2780133ffb9434d653ac75"
+    },
+    {
+      "investigation_id": "2026-12-17-17-06-43-000-50091908956",
+      "run_id": "50091908956",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50091908956",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-17T17:06:43Z",
+      "title": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection fails: GPU.0 never compiled",
+      "category": "Code Issue",
+      "signature_hash": "84bb750d9a41099b",
+      "commit_sha": "958e12bac5529a963e814d682d7bcefcef2e2fab"
     }
   ]
 }
