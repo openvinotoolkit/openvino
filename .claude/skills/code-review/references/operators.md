@@ -43,7 +43,7 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 - If output type is neither fixed by the op specification nor derived from the input types, it must be exposed
   explicitly in the op API.
 - Ops returning indices, positions, or counts should support `i32` and `i64` when applicable.
-- Negative axes must be normalized against the input rank using the existing helpers
+- Negative axes must be normalized against the corresponding shape rank using the existing helpers
   (`openvino/core/validation_util.hpp`), and out-of-range axes must be rejected.
 - Unrelated inputs must not be forced to share one element type (for example, via `element::Type::merge` across all
   floating-point inputs) unless the op semantics require it. Check the real execution precisions: caches or weights
