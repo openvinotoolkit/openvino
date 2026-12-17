@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <set>
 #include <vector>
@@ -190,10 +189,6 @@
 #include "nodes/paged_attn.h"
 #include "nodes/rnn.h"
 
-#if defined(OPENVINO_ARCH_X86)
-#    include "transformations/cpu_opset/common/pass/decompose_integer_divide.hpp"
-#endif
-
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "cpu/aarch64/cpu_isa_traits.hpp"
 #    include "openvino/op/add.hpp"
@@ -204,6 +199,7 @@
 #endif
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    include <functional>
 #    include <numeric>
 
 #    include "low_precision/convolution_backprop_data.hpp"
@@ -226,6 +222,7 @@
 #    include "transformations/cpu_opset/common/op/sdpa.hpp"
 #    include "transformations/cpu_opset/common/pass/causal_mask_preprocess_fusion.hpp"
 #    include "transformations/cpu_opset/common/pass/convert_fq_rnn_to_quantized_rnn.hpp"
+#    include "transformations/cpu_opset/common/pass/decompose_integer_divide.hpp"
 #    include "transformations/cpu_opset/x64/pass/convert_to_interaction.hpp"
 #    include "transformations/cpu_opset/x64/pass/mlp_fusion.hpp"
 #    include "transformations/cpu_opset/x64/pass/qkv_proj_fusion.hpp"

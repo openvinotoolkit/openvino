@@ -41,8 +41,8 @@ public:
 private:
     struct MathContext {
         Math& node;
-        const float* src_data;
-        size_t dataSize;
+        const float* src_data = nullptr;
+        size_t dataSize = 0;
         bool executed = false;
     };
 
