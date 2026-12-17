@@ -25,18 +25,30 @@ void ov::npuw::function::patch_broadcast_constants(const std::shared_ptr<ov::Mod
         }
         // Inspect the constant
         auto shape_source = op->input(1).get_source_output().get_node_shared_ptr();
-        if (!ov::is_type<ov::op::v0::Constant>(shape_source)) {
+        const bool is_const_source = ov::is_type<ov::op::v0::Constant>(shape_source);
+        // A computed target shape (e.g. the GQA expand of granite-4.0-h: Concat(..., Add(past_len, q_len), ...))
+        // is folded and replaced only for BIDIRECTIONAL Broadcast, where a target of 1 keeps the input's length.
+        const bool is_bidirectional = ov::as_type_ptr<ov::op::v3::Broadcast>(op)->get_broadcast_spec().m_type ==
+                                      ov::op::BroadcastType::BIDIRECTIONAL;
+        auto shape_const =
+            (is_const_source || is_bidirectional) ? ov::util::get_constant_from_source(op->input_value(1)) : nullptr;
+        if (!shape_const) {
             LOG_WARN("SDPA Broadcast's 2nd input is not Const: " << shape_source << ", skipping");
             continue;
         }
 
-        auto shape_const = std::dynamic_pointer_cast<ov::op::v0::Constant>(shape_source);
         auto shape_values = shape_const->cast_vector<int32_t>();
+        bool patched = false;
         for (auto&& d : shape_values) {
             //  Assume the context length is the mask's innermost dimension
             if (static_cast<std::size_t>(d) == target_length) {
                 d = 1;
+                patched = true;
             }
+        }
+        if (!is_const_source && !patched) {
+            // Keep a computed target shape that has no context dimension: it still follows the reshape.
+            continue;
         }
         auto new_const = std::make_shared<ov::op::v0::Constant>(shape_const->get_element_type(),
                                                                 shape_const->get_shape(),
