@@ -517,9 +517,7 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
         return false;
     }
 
-    // Rules: M0 basic, M1 dep owns its buffer, M2 external buffer, M3 visibility, M3b/M3c forward view visible or concat slot,
-    // M4 in-place concat dep, M5 single read, M6 output port 0, M7 CPU/shape_of
-    // M0: basic conditions
+    // Basic conditions
     if (dep_node.get_users().size() != 1 || dep_node.is_constant() || p_node.is_output()) {
         return false;
     }
@@ -527,11 +525,11 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
     // The alias is only safe if dep's buffer is exclusively dep's own, read by p_node alone through this one input, and
     // invisible outside the network. Every rule below is a pure structural query: it runs at the freeze, at get_reused_eltwmem_idx
     // callers (also per inference) and must give the same answer to all of them.
-    // M6: dst is bound to output port 0 of the dependency
+    // The destination is bound to output port 0 of the dependency
     if (p_node.get_dependency_with_port(desc.outer_dep_start_idx).second != 0) {
         return false;
     }
-    // M5: p_node reads dep through another input as well (users == 1 means that is the only way it can read it twice)
+    // Single read: p_node must not read dep through another input as well (users == 1 means that is the only way it can read it twice)
     size_t reads_of_dep = 0;
     for (const auto& d : p_node.get_dependencies()) {
         if (d.first == &dep_node) {
@@ -541,32 +539,32 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
     if (reads_of_dep != 1) {
         return false;
     }
-    // M1: dep must own its buffer. settled_only on purpose: for a mul, "accepted at the freeze, rejected live" is a harmless
+    // The dependency must own its buffer. settled_only on purpose: for a mul, "accepted at the freeze, rejected live" is a harmless
     // downgrade and the reverse is stopped by the frozen post-op type check; callers all run after the graph passes, when the flags are stable.
     if (program_helpers::is_buffer_view_of_input0(dep_node, program_helpers::view_resolution::settled_only) ||
         program_helpers::in_place_concat_holder_of(dep_node) != nullptr || dep_node.is_type<lora>()) {
         return false;
     }
-    // M2: input_layout (replaced by set_data), data, mutable_data, variables, condition, loop. A condition or loop output may be a
+    // External buffers: input_layout (replaced by set_data), data, mutable_data, variables, condition, loop. A condition or loop output may be a
     // forwarded outer buffer (a skipped or identity body returns its input) whose other readers the body cannot see, so a mul
     // writing into it could corrupt them or the user's input tensor. Upstream #39820 only extends the memory dependencies of
     // forwarded buffers; it does not make such an alias safe, so aliasing through a condition is rejected on purpose.
     if (program_helpers::is_external_buffer_root(dep_node)) {
         return false;
     }
-    // M3: neither dep nor p_node may be or become user-visible (past_outputs bypasses the restriction carry-over for the latter)
+    // Visibility: neither dep nor p_node may be or become user-visible (past_outputs bypasses the restriction carry-over for the latter)
     if (program_helpers::is_or_becomes_output(dep_node) || program_helpers::is_or_becomes_output(p_node)) {
         return false;
     }
-    // M3b/M3c: p_node itself, or a view chain starting at it, is visible or a concat slot (dst would write the concat's buffer)
+    // Forward view chain: p_node itself, or a view chain starting at it, is visible or a concat slot (dst would write the concat's buffer)
     if (forward_view_chain_is_visible_or_concat_slot(p_node)) {
         return false;
     }
-    // M4: dep is a concat that is or may become in-place
+    // In-place concat: dep is a concat that is or may become in-place
     if (dep_node.is_type<concatenation>() && (dep_node.can_be_optimized() || dep_node.is_runtime_skippable())) {
         return false;
     }
-    // M7: shape_of subgraphs and CPU impls (dynamic nodes that may land on CPU are not covered yet)
+    // Placement: shape_of subgraphs and CPU impls (dynamic nodes that may land on CPU are not covered yet)
     const bool may_be_cpu = dep_node.get_selected_impl() ? dep_node.get_selected_impl()->is_cpu()
                                                           : dep_node.get_preferred_impl_type() == impl_types::cpu;
     return !dep_node.is_in_shape_of_subgraph() && !may_be_cpu;

@@ -17,23 +17,26 @@
 //                 == is_the_same_buffer(W.out, dep.out)           (a null buffer means "not the same buffer")
 // and guard against vacuous passes: the pre-fix predicate (guard_superset) must say "sum" for the same node.
 //
-// F6b (sum dependency is a view of a graph input) may crash before the fix (null dst, primitive_inst.cpp ~2896); run it in
+// The "sum dependency is a view of a graph input" case may crash before the fix (null dst, primitive_inst.cpp ~2896); run it in
 // its own process.
 //
-// The helper-level tests that need no oneDNN device live in inplace_alias_conflict_f6_f13_predicate_test.cpp. The predicate
-// tests in this file that do not execute the network (A3, strided_slice view, A4) still need supports_immad: a sum with an
-// outer dependency is only fused when oneDNN impls are enabled (prepare_primitive_fusing).
+// The helper-level tests that need no oneDNN device live in inplace_alias_conflict_external_buffer_predicate_test.cpp. The predicate
+// tests in this file that do not execute the network (writer becoming an output, strided_slice view, the disabled downstream-output-view case) still need
+// supports_immad: a sum with an outer dependency is only fused when oneDNN impls are enabled (prepare_primitive_fusing).
 
-#include "test_utils.h"
+#include <cmath>
+#include <iostream>
+#include <map>
+#include <set>
+#include <sstream>
 
-#include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
 #include "intel_gpu/primitives/activation.hpp"
-#include "intel_gpu/primitives/condition.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
+#include "intel_gpu/primitives/condition.hpp"
 #include "intel_gpu/primitives/convolution.hpp"
 #include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/eltwise.hpp"
@@ -44,18 +47,13 @@
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/strided_slice.hpp"
-
+#include "intel_gpu/runtime/engine.hpp"
 #include "pass_manager.h"
-#include "program_wrapper.h"
-#include "program_node.h"
-#include "program_helpers.h"
 #include "primitive_inst.h"
-
-#include <cmath>
-#include <iostream>
-#include <map>
-#include <set>
-#include <sstream>
+#include "program_helpers.h"
+#include "program_node.h"
+#include "program_wrapper.h"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -82,11 +80,9 @@ std::vector<float> read_f16_as_f32(memory::ptr mem) {
 std::string dump_flags(program& prog) {
     std::ostringstream os;
     for (auto* n : prog.get_processing_order()) {
-        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id()
-           << " type=" << n->get_primitive()->type_string() << " can_be_optimized=" << n->can_be_optimized()
-           << " runtime_skippable=" << n->is_runtime_skippable() << " is_output=" << n->is_output()
-           << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size()
-           << " impl=" << static_cast<int>(n->get_preferred_impl_type())
+        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id() << " type=" << n->get_primitive()->type_string()
+           << " can_be_optimized=" << n->can_be_optimized() << " runtime_skippable=" << n->is_runtime_skippable() << " is_output=" << n->is_output()
+           << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size() << " impl=" << static_cast<int>(n->get_preferred_impl_type())
            << " fmt=" << n->get_output_layout().format.to_string() << "\n";
     }
     return os.str();
@@ -223,8 +219,8 @@ void check_chain(network& net, const primitive_id& w_id, const primitive_id& dep
     const bool live = fusing::get_add_fusing_type(w, desc) == add_fusing_type::sum;
     const bool reused = fusing::get_reused_eltwmem_idx(w) != -1;
     const bool same = same_buffer(eng, net.get_primitive(w_id)->output_memory_ptr(), net.get_primitive(dep_id)->output_memory_ptr());
-    std::cout << "[CHAIN] frozen_sum=" << frozen << " live_sum=" << live << " reused=" << reused << " same_buffer=" << same
-              << " (expected " << expect_sum << ")" << std::endl;
+    std::cout << "[CHAIN] frozen_sum=" << frozen << " live_sum=" << live << " reused=" << reused << " same_buffer=" << same << " (expected " << expect_sum
+              << ")" << std::endl;
     EXPECT_EQ(frozen, live) << "frozen/live disagree";
     EXPECT_EQ(live, reused) << "live/reused_idx disagree";
     EXPECT_EQ(reused, same) << "reused_idx/shared buffer disagree";
@@ -341,11 +337,12 @@ void run_f6(dep_kind kind, bool expect_sum) {
     // vacuity guard: the pre-fix predicate accepts this sum. Not applicable when the owner is a network input or variable
     // state: master's dep_is_network_input_or_state already rejects those in every query mode, so these kinds pin the
     // behaviour (binary add, correct numbers) rather than discriminate the external or user-visible buffer guard.
-    const bool owner_is_input_or_state = kind == dep_kind::input || kind == dep_kind::view_of_input ||
-                                         kind == dep_kind::strided_slice_view_of_input || kind == dep_kind::read_value_dep;
+    const bool owner_is_input_or_state =
+        kind == dep_kind::input || kind == dep_kind::view_of_input || kind == dep_kind::strided_slice_view_of_input || kind == dep_kind::read_value_dep;
     if (!owner_is_input_or_state) {
         ASSERT_TRUE(fusing::get_add_fusing_type(W, *desc, fusing::add_fusing_query::guard_superset) == add_fusing_type::sum)
-            << "pre-fix predicate (guard_superset) does not say sum: the test would pass vacuously\n" << flags;
+            << "pre-fix predicate (guard_superset) does not say sum: the test would pass vacuously\n"
+            << flags;
     }
 
     // The reference graph is the same topology built without optimizations.
@@ -471,7 +468,8 @@ void get_misc_writer(engine& eng, misc_variant v, program::ptr& prog, program_no
     // to the freeze-time state and checks the vacuity guard itself.
     if (v != misc_variant::md_output) {
         ASSERT_TRUE(fusing::get_add_fusing_type(*w, *desc, fusing::add_fusing_query::guard_superset) == add_fusing_type::sum)
-            << "pre-fix predicate (guard_superset) does not say sum: the test would pass vacuously\n" << flags;
+            << "pre-fix predicate (guard_superset) does not say sum: the test would pass vacuously\n"
+            << flags;
     }
 }
 
@@ -479,7 +477,8 @@ void get_misc_writer(engine& eng, misc_variant v, program::ptr& prog, program_no
 
 memory::ptr make_conv_weights(engine& eng, size_t O, size_t I, size_t K) {
     layout l{ov::PartialShape{static_cast<int64_t>(O), static_cast<int64_t>(I), static_cast<int64_t>(K), static_cast<int64_t>(K)},
-             data_types::f16, format::bfyx};
+             data_types::f16,
+             format::bfyx};
     auto mem = eng.allocate_memory(l);
     std::vector<ov::float16> w(O * I * K * K);
     for (size_t o = 0; o < O; o++) {
@@ -502,8 +501,7 @@ memory::ptr make_img(engine& eng, size_t C, int variant) {
     auto mem = eng.allocate_memory(l);
     std::vector<ov::float16> v(l.count());
     for (size_t i = 0; i < v.size(); i++) {
-        v[i] = ov::float16(variant == 1 ? static_cast<float>(i % 17) * 0.125f - 1.0f
-                                        : static_cast<float>((i * 3) % 13) * 0.0625f - 0.5f);
+        v[i] = ov::float16(variant == 1 ? static_cast<float>(i % 17) * 0.125f - 1.0f : static_cast<float>((i * 3) % 13) * 0.0625f - 0.5f);
     }
     set_values(mem, v);
     return mem;
@@ -545,9 +543,14 @@ cascade_graph build_cascade(engine& eng) {
     t.add(eltwise("R", {input_info("P"), input_info("Z")}, eltwise_mode::prod));
     t.add(reorder("out_R", input_info("R"), format::bfyx, data_types::f32));
     g.outs = {"out_S", "out_Z", "out_R"};
-    g.forced = {{"P", conv_desc(impl_types::ocl)}, {"Q", conv_desc(impl_types::ocl)}, {"Q3", conv_desc(impl_types::ocl)},
-                {"C1", conv_desc(impl_types::ocl)}, {"C2", conv_desc(impl_types::ocl)}, {"Z", conv_desc(impl_types::ocl)},
-                {"R", conv_desc(impl_types::ocl)}, {"W", conv_desc(impl_types::onednn)}};
+    g.forced = {{"P", conv_desc(impl_types::ocl)},
+                {"Q", conv_desc(impl_types::ocl)},
+                {"Q3", conv_desc(impl_types::ocl)},
+                {"C1", conv_desc(impl_types::ocl)},
+                {"C2", conv_desc(impl_types::ocl)},
+                {"Z", conv_desc(impl_types::ocl)},
+                {"R", conv_desc(impl_types::ocl)},
+                {"W", conv_desc(impl_types::onednn)}};
     return g;
 }
 
@@ -556,42 +559,42 @@ cascade_graph build_cascade(engine& eng) {
 // ---------------------------------------------------------------- sum into an input_layout
 
 // W sums into a single-user input_layout. This is the ARBITER of the external-buffer analysis (it reverses upstream ceedce643f).
-TEST(inplace_alias_conflict_f6_f13, F13_sum_into_single_user_input) {
+TEST(inplace_alias_conflict_external_buffer, sum_into_single_user_input) {
     run_f6(dep_kind::input, /*expect_sum=*/false);
 }
 
 // ---------------------------------------------------------------- sum into external or visible buffers
 
-TEST(inplace_alias_conflict_f6_f13, F6a_sum_dep_is_network_output) {
+TEST(inplace_alias_conflict_external_buffer, sum_dep_is_network_output) {
     run_f6(dep_kind::output, /*expect_sum=*/false);
 }
 
 // Sum dep is a reshape view of a user input: the sum must be rejected (the view's owner is an external input_layout).
-TEST(inplace_alias_conflict_f6_f13, F6b_sum_dep_view_of_input) {
+TEST(inplace_alias_conflict_external_buffer, sum_dep_view_of_input) {
     run_f6(dep_kind::view_of_input, /*expect_sum=*/false);
 }
 
-TEST(inplace_alias_conflict_f6_f13, F6e_sum_dep_static_strided_slice_view_of_input) {
+TEST(inplace_alias_conflict_external_buffer, sum_dep_static_strided_slice_view_of_input) {
     run_f6(dep_kind::strided_slice_view_of_input, /*expect_sum=*/false);
 }
 
-TEST(inplace_alias_conflict_f6_f13, F6c_sum_dep_mutable_data) {
+TEST(inplace_alias_conflict_external_buffer, sum_dep_mutable_data) {
     run_f6(dep_kind::mutable_data_dep, /*expect_sum=*/false);
 }
 
-TEST(inplace_alias_conflict_f6_f13, F6d_sum_dep_read_value) {
+TEST(inplace_alias_conflict_external_buffer, sum_dep_read_value) {
     run_f6(dep_kind::read_value_dep, /*expect_sum=*/false);
 }
 
 // Control: an internal single-user dep that is not an output keeps sum (the fix must not over-reject).
-TEST(inplace_alias_conflict_f6_f13, F6_control_internal_dep) {
+TEST(inplace_alias_conflict_external_buffer, control_internal_dep) {
     run_f6(dep_kind::internal, /*expect_sum=*/true);
 }
 
 // ---------------------------------------------------------------- follow-up: cascaded concat slot
 
 // The concat-slot rule through nested in-place concats: the sum dependency C2 holds C1, whose slot P has a late reader R.
-TEST(inplace_alias_conflict_f6_f13, F10_cascaded_concat_slot_late_reader) {
+TEST(inplace_alias_conflict_external_buffer, cascaded_concat_slot_late_reader) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "oneDNN sum needs supports_immad";
@@ -632,11 +635,11 @@ TEST(inplace_alias_conflict_f6_f13, F10_cascaded_concat_slot_late_reader) {
     expect_outputs_match(res, ref, "cascade");
 }
 
-// ---------------------------------------------------------------- A3 / follow-ups (predicate level)
+// ---------------------------------------------------------------- writer becomes an output / follow-ups (predicate level)
 
-// A3: W's only user is an output mutable_data, so W becomes an output in basic_memory_dependencies, AFTER the freeze. The
+// Case: W's only user is an output mutable_data, so W becomes an output in basic_memory_dependencies, AFTER the freeze. The
 // exact predicate must already reject the sum at freeze time (flag still unset) and keep rejecting afterwards.
-TEST(inplace_alias_conflict_f6_f13, F6_A3_writer_becomes_output_exact_rejects_before_and_after_bmd) {
+TEST(inplace_alias_conflict_external_buffer, writer_becomes_output_exact_rejects_before_and_after_output_propagation) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "a sum with an outer dependency is only fused with oneDNN impls enabled";
@@ -662,7 +665,7 @@ TEST(inplace_alias_conflict_f6_f13, F6_A3_writer_becomes_output_exact_rejects_be
 }
 
 // Control: the same graph without the output mutable_data keeps sum (no over-rejection).
-TEST(inplace_alias_conflict_f6_f13, F6_A3_control_writer_not_output_keeps_sum) {
+TEST(inplace_alias_conflict_external_buffer, control_writer_not_output_keeps_sum) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "a sum with an outer dependency is only fused with oneDNN impls enabled";
@@ -677,7 +680,7 @@ TEST(inplace_alias_conflict_f6_f13, F6_A3_control_writer_not_output_keeps_sum) {
 // The view-read rule: the writer reads the sum dependency through a static no-op strided_slice (a post-freeze view).
 // (A view through a plain reorder cannot be built at predicate level: a surviving reorder changes dtype/format, which
 // already forbids the sum, and an identical one is removed.)
-TEST(inplace_alias_conflict_f6_f13, F11_self_read_through_static_strided_slice_view) {
+TEST(inplace_alias_conflict_external_buffer, self_read_through_static_strided_slice_view) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "a sum with an outer dependency is only fused with oneDNN impls enabled";
@@ -754,9 +757,10 @@ void run_view_owner(view_owner_variant v, bool expect_sum, bool check_runtime = 
     }
     // vacuity guard: the pre-fix predicate accepts this sum
     ASSERT_TRUE(fusing::get_add_fusing_type(W, *desc, fusing::add_fusing_query::guard_superset) == add_fusing_type::sum)
-        << "pre-fix predicate (guard_superset) does not say sum: the test would pass vacuously\n" << flags;
+        << "pre-fix predicate (guard_superset) does not say sum: the test would pass vacuously\n"
+        << flags;
     if (!check_runtime) {
-        // predicate level only: frozen, live and reuse index agree (see the F6h test for the runtime side)
+        // predicate level only: frozen, live and reuse index agree (see the runtime test sum_into_view_of_internal_producer_runtime for the runtime side)
         EXPECT_EQ(frozen_sum(W), expect_sum);
         EXPECT_EQ(fusing::get_add_fusing_type(W, *desc) == add_fusing_type::sum, expect_sum);
         EXPECT_EQ(fusing::get_reused_eltwmem_idx(W) != -1, expect_sum);
@@ -774,27 +778,27 @@ void run_view_owner(view_owner_variant v, bool expect_sum, bool check_runtime = 
 
 }  // namespace
 
-// F6f: the producer O (path node after the queried dep, not the dep itself) is a network output; dep V is a (no-op strided_slice) view of O.
-TEST(inplace_alias_conflict_f6_f13, F6f_path_non_first_node_is_output) {
+// Case: the producer O (path node after the queried dep, not the dep itself) is a network output; dep V is a (no-op strided_slice) view of O.
+TEST(inplace_alias_conflict_external_buffer, path_non_first_node_is_output) {
     run_view_owner(view_owner_variant::owner_is_output, /*expect_sum=*/false);
 }
 
 // Control: the same view of an internal, non-output producer keeps the sum (over-rejection guard). Pre-fix the sum is
 // fused here too (guard_superset says sum), so the control is not vacuous.
-TEST(inplace_alias_conflict_f6_f13, F6_control_internal_view_keeps_sum) {
+TEST(inplace_alias_conflict_external_buffer, control_internal_view_keeps_sum) {
     run_view_owner(view_owner_variant::control_internal, /*expect_sum=*/true, /*check_runtime=*/false);
 }
 
 // Re-pointing the sum destination after optimized views are bound (the test name keeps its historical label): when the sum dependency is a view (no-op
 // strided_slice) of an internal producer, W's dst was bound at construction to the view's private buffer and never re-pointed. Fixed by
 // primitive_inst::rebind_reused_eltw_output() (called from network::allocate_primitives). See the destination re-pointing in network::allocate_primitives().
-TEST(inplace_alias_conflict_f6_f13, F6h_sum_into_view_of_internal_producer_runtime) {
+TEST(inplace_alias_conflict_external_buffer, sum_into_view_of_internal_producer_runtime) {
     run_view_owner(view_owner_variant::control_internal, /*expect_sum=*/true, /*check_runtime=*/true);
 }
 
-// F6g: mutable_data cascade S -> md1 -> md2 (output) hanging off the writer. basic_memory_dependencies propagates only one
+// Case: mutable_data cascade S -> md1 -> md2 (output) hanging off the writer. basic_memory_dependencies propagates only one
 // level, so at freeze time neither W nor md1 is flagged; is_or_becomes_output must recurse through md1.
-TEST(inplace_alias_conflict_f6_f13, F6g_md_cascade_writer_becomes_output) {
+TEST(inplace_alias_conflict_external_buffer, mutable_data_cascade_writer_becomes_output) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "a sum with an outer dependency is only fused with oneDNN impls enabled";
@@ -828,9 +832,9 @@ TEST(inplace_alias_conflict_f6_f13, F6g_md_cascade_writer_becomes_output) {
         << "exact predicate accepts a sum although the writer becomes an output through a mutable_data cascade";
 }
 
-// F6i: the sum dependency is a condition output. condition re-points its output buffer on every execution, so a dst
+// Case: the sum dependency is a condition output. condition re-points its output buffer on every execution, so a dst
 // bound at construction would go stale; exact must reject (is_external_buffer_root covers condition).
-TEST(inplace_alias_conflict_f6_f13, F6i_sum_dep_is_condition_output) {
+TEST(inplace_alias_conflict_external_buffer, sum_dep_is_condition_output) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "oneDNN sum needs supports_immad";
@@ -873,7 +877,8 @@ TEST(inplace_alias_conflict_f6_f13, F6i_sum_dep_is_condition_output) {
     ASSERT_NE(desc, nullptr) << "W has no fused eltwise sum\n" << flags;
     ASSERT_EQ(W.get_dependency(desc->outer_dep_start_idx).id(), "C") << flags;
     ASSERT_TRUE(fusing::get_add_fusing_type(W, *desc, fusing::add_fusing_query::guard_superset) == add_fusing_type::sum)
-        << "pre-fix predicate (guard_superset) does not say sum: the test would pass vacuously\n" << flags;
+        << "pre-fix predicate (guard_superset) does not say sum: the test would pass vacuously\n"
+        << flags;
     EXPECT_TRUE(fusing::get_add_fusing_type(W, *desc) != add_fusing_type::sum) << "sum accepted into a condition output";
     EXPECT_EQ(fusing::get_reused_eltwmem_idx(W), -1);
     EXPECT_FALSE(frozen_sum(W));
@@ -895,7 +900,7 @@ TEST(inplace_alias_conflict_f6_f13, F6i_sum_dep_is_condition_output) {
 // The sum writer fc is viewed by a network output (reshape `out`, can_be_optimized). The caller binds its own buffer to `out`
 // before each execution (network::set_output_memory), which re-points the writer destination to that buffer; a sum would then
 // accumulate into the caller's data. The exact predicate must reject the sum when a view of the writer reaches an output.
-TEST(inplace_alias_conflict_f6_f13, sum_writer_viewed_by_output_reshape_with_user_output_buffer) {
+TEST(inplace_alias_conflict_external_buffer, sum_writer_viewed_by_output_reshape_with_user_output_buffer) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "oneDNN sum needs supports_immad";
@@ -951,12 +956,12 @@ TEST(inplace_alias_conflict_f6_f13, sum_writer_viewed_by_output_reshape_with_use
     EXPECT_FALSE(frozen_sum(fc));
 }
 
-// A4: DISABLED. Downstream output view members of the owner's class are not checked by the current predicate: D has an output view
+// DISABLED: Downstream output view members of the owner's class are not checked by the current predicate: D has an output view
 // (reshape outV) that reads D's buffer after W has written the sum into it.
 // Deferred to a later write-after-read analysis (virtual reader for output members).
 // NOTE: as written the topology does not reach a fused sum (the vacuity guard in get_misc_writer fails because D has three
 // users: outV, X and W), so it needs a redesign together with that analysis before it can be enabled.
-TEST(inplace_alias_conflict_f6_f13, DISABLED_A4_downstream_output_view_member_of_owner_class) {
+TEST(inplace_alias_conflict_external_buffer, DISABLED_downstream_output_view_member_of_owner_class) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "a sum with an outer dependency is only fused with oneDNN impls enabled";

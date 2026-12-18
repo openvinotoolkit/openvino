@@ -20,9 +20,12 @@
 // crop, and the fsv16 crop rules reject the channel-offset/size cases; so the view is never a settled
 // crop view in front of a oneDNN writer. The helper still handles it structurally.
 
-#include "test_utils.h"
+#include <cmath>
+#include <iostream>
+#include <map>
+#include <set>
+#include <sstream>
 
-#include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
@@ -33,17 +36,12 @@
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/resample.hpp"
+#include "intel_gpu/runtime/engine.hpp"
 #include "openvino/op/interpolate.hpp"
-
-#include "program_node.h"
-#include "program_helpers.h"
 #include "primitive_inst.h"
-
-#include <cmath>
-#include <iostream>
-#include <map>
-#include <set>
-#include <sstream>
+#include "program_helpers.h"
+#include "program_node.h"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -60,11 +58,9 @@ std::vector<float> read_f32(memory::ptr mem) {
 std::string dump_flags(program& prog) {
     std::ostringstream os;
     for (auto* n : prog.get_processing_order()) {
-        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id()
-           << " type=" << n->get_primitive()->type_string() << " can_be_optimized=" << n->can_be_optimized()
-           << " runtime_skippable=" << n->is_runtime_skippable() << " is_output=" << n->is_output()
-           << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size()
-           << " impl=" << static_cast<int>(n->get_preferred_impl_type())
+        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id() << " type=" << n->get_primitive()->type_string()
+           << " can_be_optimized=" << n->can_be_optimized() << " runtime_skippable=" << n->is_runtime_skippable() << " is_output=" << n->is_output()
+           << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size() << " impl=" << static_cast<int>(n->get_preferred_impl_type())
            << " fmt=" << n->get_output_layout().format.to_string() << "\n";
     }
     return os.str();
@@ -106,7 +102,8 @@ std::vector<ov::float16> make_weights_values(size_t O, size_t I, size_t K) {
 
 memory::ptr make_weights(engine& eng, size_t O, size_t I, size_t K) {
     auto mem = eng.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(O), static_cast<int64_t>(I), static_cast<int64_t>(K), static_cast<int64_t>(K)},
-                                          data_types::f16, format::bfyx});
+                                          data_types::f16,
+                                          format::bfyx});
     set_values(mem, make_weights_values(O, I, K));
     return mem;
 }
@@ -116,8 +113,7 @@ memory::ptr make_input(engine& eng, size_t C, int variant) {
     auto mem = eng.allocate_memory(l);
     std::vector<ov::float16> v(l.count());
     for (size_t i = 0; i < v.size(); i++) {
-        v[i] = ov::float16(variant == 1 ? static_cast<float>(i % 17) * 0.125f - 1.0f
-                                        : static_cast<float>((i * 3) % 13) * 0.0625f - 0.5f);
+        v[i] = ov::float16(variant == 1 ? static_cast<float>(i % 17) * 0.125f - 1.0f : static_cast<float>((i * 3) % 13) * 0.0625f - 0.5f);
     }
     set_values(mem, v);
     return mem;
@@ -184,8 +180,8 @@ void check_chain(network& net, const primitive_id& w_id, const primitive_id& dep
     const bool live = fusing::get_add_fusing_type(w, desc) == add_fusing_type::sum;
     const bool reused = fusing::get_reused_eltwmem_idx(w) != -1;
     const bool same = eng.is_the_same_buffer(*net.get_primitive(w_id)->output_memory_ptr(), *net.get_primitive(dep_id)->output_memory_ptr());
-    std::cout << "[CHAIN] frozen_sum=" << frozen << " live_sum=" << live << " reused=" << reused << " same_buffer=" << same
-              << " (expected " << expect_sum << ")" << std::endl;
+    std::cout << "[CHAIN] frozen_sum=" << frozen << " live_sum=" << live << " reused=" << reused << " same_buffer=" << same << " (expected " << expect_sum
+              << ")" << std::endl;
     EXPECT_EQ(frozen, live) << "frozen/live disagree";
     EXPECT_EQ(live, reused) << "live/reused_idx disagree";
     EXPECT_EQ(reused, same) << "reused_idx/shared buffer disagree";
@@ -236,10 +232,7 @@ f10_graph build_f10(engine& eng, int mode) {
             g.outs.push_back("out_R");
         }
     }
-    g.forced = {{"P", impl_desc(impl_types::ocl)},
-                {"Q", impl_desc(impl_types::ocl)},
-                {"C", impl_desc(impl_types::ocl)},
-                {"W", impl_desc(impl_types::onednn)}};
+    g.forced = {{"P", impl_desc(impl_types::ocl)}, {"Q", impl_desc(impl_types::ocl)}, {"C", impl_desc(impl_types::ocl)}, {"W", impl_desc(impl_types::onednn)}};
     if (!conservative) {
         g.forced.emplace("Z", impl_desc(impl_types::ocl));
         if (mode == 0) {
@@ -312,23 +305,23 @@ void run_f10(int mode, bool expect_sum) {
 }  // namespace
 
 // Pre-fix: W overwrites the slots of C while R still reads P's slot afterwards.
-TEST(inplace_alias_conflict_f10_f11, F10_concat_slot_late_reader) {
+TEST(inplace_alias_conflict_concat_slot_and_view_read, concat_slot_late_reader) {
     run_f10(0, /*expect_sum=*/false);
 }
 
 // Control: P has only the concat as user (same topology without R), so sum into the concat is legal and must be kept.
-TEST(inplace_alias_conflict_f10_f11, F10_control_single_user_slots) {
+TEST(inplace_alias_conflict_concat_slot_and_view_read, control_single_user_slots) {
     run_f10(1, /*expect_sum=*/true);
 }
 
 // R always runs before W, so the sum is in fact safe; the current rule rejects it conservatively.
-TEST(inplace_alias_conflict_f10_f11, F10_conservative_reader_before_writer) {
+TEST(inplace_alias_conflict_concat_slot_and_view_read, conservative_reader_before_writer) {
     // conservative rejection; a later write-after-read analysis may relax it
     run_f10(2, /*expect_sum=*/false);
 }
 
 // W reads D through V (a no-op resample that only becomes a view after the freeze) while summing into D.
-TEST(inplace_alias_conflict_f10_f11, F11a_self_read_through_post_freeze_resample_view) {
+TEST(inplace_alias_conflict_concat_slot_and_view_read, self_read_through_post_freeze_resample_view) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "oneDNN sum needs supports_immad";
@@ -343,9 +336,7 @@ TEST(inplace_alias_conflict_f10_f11, F11a_self_read_through_post_freeze_resample
     t.add(eltwise("S", {input_info("W"), input_info("D")}, eltwise_mode::sum));
     t.add(reorder("out_S", input_info("S"), format::bfyx, data_types::f32));
 
-    ov::intel_gpu::ImplForcingMap forced{{"D", impl_desc(impl_types::onednn)},
-                                         {"V", impl_desc(impl_types::ocl)},
-                                         {"W", impl_desc(impl_types::onednn)}};
+    ov::intel_gpu::ImplForcingMap forced{{"D", impl_desc(impl_types::onednn)}, {"V", impl_desc(impl_types::ocl)}, {"W", impl_desc(impl_types::onednn)}};
     std::map<std::string, memory::ptr> inputs{{"in1", make_input(engine, 16, 1)}};
 
     ExecutionConfig config = opt_config(engine, forced);

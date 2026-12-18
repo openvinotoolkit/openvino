@@ -5,11 +5,12 @@
 // Helper-level tests of the production helpers behind the rule that a sum must not write into an external or user-visible buffer. They need NO oneDNN device
 // and never skip: is_or_becomes_output() and is_external_buffer_root() are pure functions of node flags, users and node types (no fused sum is required).
 //
-// The predicate tests that need a fused eltwise sum (A3 before/after basic_memory_dependencies, view through a static
-// strided_slice, the DISABLED A4 case) live in inplace_alias_conflict_f6_f13_test.cpp: prepare_primitive_fusing only fuses
+// The predicate tests that need a fused eltwise sum (writer becoming an output before/after basic_memory_dependencies, view through a static
+// strided_slice, the disabled downstream-output-view case) live in inplace_alias_conflict_external_buffer_test.cpp: prepare_primitive_fusing only fuses
 // a sum with an outer dependency when oneDNN impls are enabled, so they cannot be built on a device without supports_immad.
 
-#include "test_utils.h"
+#include <iostream>
+#include <sstream>
 
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
@@ -23,14 +24,11 @@
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/strided_slice.hpp"
-
-#include "program_node.h"
-#include "program_helpers.h"
 #include "pass_manager.h"
+#include "program_helpers.h"
+#include "program_node.h"
 #include "program_wrapper.h"
-
-#include <iostream>
-#include <sstream>
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -42,9 +40,8 @@ const ov::PartialShape kShape{1, 16, 32, 32};
 std::string dump_flags(program& prog) {
     std::ostringstream os;
     for (auto* n : prog.get_processing_order()) {
-        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id()
-           << " type=" << n->get_primitive()->type_string() << " is_output=" << n->is_output()
-           << " users=" << n->get_users().size() << "\n";
+        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id() << " type=" << n->get_primitive()->type_string()
+           << " is_output=" << n->is_output() << " users=" << n->get_users().size() << "\n";
     }
     return os.str();
 }
@@ -63,7 +60,7 @@ memory::ptr make_f16(engine& eng, const ov::PartialShape& shape, float base) {
 }  // namespace
 
 // No immad and no optimizations needed: the helper only reads flags and users.
-TEST(inplace_alias_conflict_f6_f13, F6_md_output_precompute) {
+TEST(inplace_alias_conflict_external_buffer, mutable_data_output_precompute) {
     auto& engine = get_test_engine();
     topology t;
     t.add(input_layout("in", layout{kShape, data_types::f16, format::bfyx}));
@@ -89,7 +86,7 @@ TEST(inplace_alias_conflict_f6_f13, F6_md_output_precompute) {
 }
 
 // md -> md chain: the helper is recursive over mutable_data users.
-TEST(inplace_alias_conflict_f6_f13, F6_md_output_precompute_cascaded) {
+TEST(inplace_alias_conflict_external_buffer, mutable_data_output_precompute_cascaded) {
     auto& engine = get_test_engine();
     topology t;
     t.add(input_layout("in", layout{kShape, data_types::f16, format::bfyx}));
@@ -108,7 +105,7 @@ TEST(inplace_alias_conflict_f6_f13, F6_md_output_precompute_cascaded) {
     EXPECT_TRUE(program_helpers::is_or_becomes_output(D));
 }
 
-TEST(inplace_alias_conflict_f6_f13, F6_external_buffer_root_types) {
+TEST(inplace_alias_conflict_external_buffer, external_buffer_root_types) {
     auto& engine = get_test_engine();
     topology t;
     t.add(input_layout("in", layout{kShape, data_types::f16, format::bfyx}));
@@ -124,16 +121,16 @@ TEST(inplace_alias_conflict_f6_f13, F6_external_buffer_root_types) {
     EXPECT_TRUE(program_helpers::is_external_buffer_root(prog->get_node("wd")));
     EXPECT_TRUE(program_helpers::is_external_buffer_root(prog->get_node("m")));
     EXPECT_TRUE(program_helpers::is_external_buffer_root(prog->get_node("rv")));
-    // condition/loop are not asserted here: building one needs branch programs (see F6i in the f6_f13 test file)
+    // condition/loop are not asserted here: building one needs branch programs (see sum_dep_is_condition_output in
+    // inplace_alias_conflict_external_buffer_test.cpp)
     EXPECT_FALSE(program_helpers::is_external_buffer_root(prog->get_node("fc")));
     EXPECT_FALSE(program_helpers::is_external_buffer_root(prog->get_node("e")));
 }
 
-
-// S1: after the oneDNN freeze only reorders that keep the data type can become views (remove_redundant_reorders needs
+// After the oneDNN freeze only reorders that keep the data type can become views (remove_redundant_reorders needs
 // layout::compatible() or the fsv16 -> bfyx spatial-1 case, and both require identical data types). A converting reorder always
 // computes, so treating it as a view would reject safe sums.
-TEST(inplace_alias_conflict_f6_f13, S1_post_freeze_reorder_candidate_requires_same_data_type) {
+TEST(inplace_alias_conflict_external_buffer, post_freeze_reorder_candidate_requires_same_data_type) {
     auto& engine = get_test_engine();
     topology t;
     t.add(input_layout("in", layout{kShape, data_types::f16, format::bfyx}));

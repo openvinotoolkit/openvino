@@ -10,9 +10,12 @@
 //   same_buffer(W.out, dep.out) == 1
 // and compares the outputs with a non-optimized reference elementwise.
 
-#include "test_utils.h"
+#include <cmath>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <sstream>
 
-#include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
@@ -24,20 +27,15 @@
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
-#include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/resample.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/strided_slice.hpp"
-
+#include "intel_gpu/runtime/engine.hpp"
 #include "pass_manager.h"
+#include "primitive_inst.h"
 #include "program_helpers.h"
 #include "program_node.h"
-#include "primitive_inst.h"
-
-#include <cmath>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <sstream>
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -88,7 +86,9 @@ ov::intel_gpu::ImplementationDesc impl_desc(impl_types t) {
     return ov::intel_gpu::ImplementationDesc{format::bfyx, "", t};
 }
 
-ExecutionConfig opt_config(engine& eng, const ov::intel_gpu::ImplForcingMap& forced, const std::vector<std::string>& custom_outputs,
+ExecutionConfig opt_config(engine& eng,
+                           const ov::intel_gpu::ImplForcingMap& forced,
+                           const std::vector<std::string>& custom_outputs,
                            QueueTypes q = QueueTypes::in_order) {
     ExecutionConfig config = get_test_default_config(eng);
     config.set_property(ov::intel_gpu::optimize_data(true));
@@ -123,12 +123,10 @@ const fused_primitive_desc* fused_eltw(const program_node& p, eltwise_mode mode)
 std::string dump_flags(program& prog) {
     std::ostringstream os;
     for (auto* n : prog.get_processing_order()) {
-        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id()
-           << " type=" << n->get_primitive()->type_string() << " can_be_optimized=" << n->can_be_optimized()
-           << " runtime_skippable=" << n->is_runtime_skippable() << " is_output=" << n->is_output()
-           << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size()
-           << " can_share_buffer=" << n->can_share_buffer() << " impl=" << static_cast<int>(n->get_preferred_impl_type())
-           << " fmt=" << n->get_output_layout().format.to_string() << "\n";
+        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id() << " type=" << n->get_primitive()->type_string()
+           << " can_be_optimized=" << n->can_be_optimized() << " runtime_skippable=" << n->is_runtime_skippable() << " is_output=" << n->is_output()
+           << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size() << " can_share_buffer=" << n->can_share_buffer()
+           << " impl=" << static_cast<int>(n->get_preferred_impl_type()) << " fmt=" << n->get_output_layout().format.to_string() << "\n";
     }
     return os.str();
 }
@@ -154,8 +152,7 @@ std::map<std::string, std::vector<float>> run_net(network& net, engine& eng, con
     return r;
 }
 
-void expect_match(const std::map<std::string, std::vector<float>>& got, const std::map<std::string, std::vector<float>>& ref,
-                  const std::string& tag) {
+void expect_match(const std::map<std::string, std::vector<float>>& got, const std::map<std::string, std::vector<float>>& ref, const std::string& tag) {
     for (const auto& kv : ref) {
         const auto& g = got.at(kv.first);
         ASSERT_EQ(g.size(), kv.second.size()) << kv.first;
@@ -176,15 +173,19 @@ void expect_match(const std::map<std::string, std::vector<float>>& got, const st
 struct sum_case_opts {
     QueueTypes queue = QueueTypes::in_order;
     bool legacy_shape_infer = false;  // do not force allow_new_shape_infer (conv/resample topologies)
-    bool expect_same_buffer = true;  // sum cases: W.out must alias dep.out right after construction
+    bool expect_same_buffer = true;   // sum cases: W.out must alias dep.out right after construction
 };
 
 // W (oneDNN) has a fused sum whose outer dep is `dep_id`. Returns via ASSERT_*.
 // `make_graph` rebuilds an identical topology for the reference network: program::transfer_memory_to_device()
 // resets the shared `data` primitives' host memory (program.cpp, const_cast<...>(dprim->mem).reset()) after the
 // first build on dGPU, so a consumed topology must not be fed to a second build (null mem in data::calc_output_layouts).
-void run_sum_case(const f19_graph& g, const std::function<f19_graph()>& make_graph, const std::string& tag,
-                  const std::string& w_id, const std::string& dep_id, const sum_case_opts& o = {}) {
+void run_sum_case(const f19_graph& g,
+                  const std::function<f19_graph()>& make_graph,
+                  const std::string& tag,
+                  const std::string& w_id,
+                  const std::string& dep_id,
+                  const sum_case_opts& o = {}) {
     auto& engine = get_test_engine();
     auto cfg = opt_config(engine, g.forced, g.custom_outputs, o.queue);
     if (o.legacy_shape_infer) {
@@ -220,11 +221,11 @@ void run_sum_case(const f19_graph& g, const std::function<f19_graph()>& make_gra
     expect_match(res, ref, tag);
 }
 
-#define SKIP_IF_NO_IMMAD()                                                                \
-    do {                                                                                  \
-        if (!get_test_engine().get_device_info().supports_immad) {                        \
-            GTEST_SKIP() << "oneDNN sum needs supports_immad";                            \
-        }                                                                                 \
+#define SKIP_IF_NO_IMMAD()                                         \
+    do {                                                           \
+        if (!get_test_engine().get_device_info().supports_immad) { \
+            GTEST_SKIP() << "oneDNN sum needs supports_immad";     \
+        }                                                          \
     } while (0)
 
 // O = FC(in3) (ocl); V = no-op strided_slice(O); W = FC(in1) (onednn); sum(W, V); Z = FC(S) ; out_Z.
@@ -254,7 +255,7 @@ f19_graph build_base(engine& eng) {
 
 // 2. resample (optimized-out) feeds the oneDNN sum. Same topology as
 // basic_memory_dependencies.optimized_resample_to_onednn_sum_reuse_correctness, with the construction-time assertion.
-TEST(inplace_alias_conflict_f19, F19_resample_view_bound_at_construction) {
+TEST(inplace_alias_conflict_sum_dst_rebind, resample_view_bound_at_construction) {
     SKIP_IF_NO_IMMAD();
     auto& engine = get_test_engine();
     auto in_layout = layout{ov::PartialShape({1, 16, 32, 32}), data_types::f16, format::bfyx};
@@ -284,29 +285,36 @@ TEST(inplace_alias_conflict_f19, F19_resample_view_bound_at_construction) {
         gg.outs = {"reorder"};
         const auto fsv16 = format::b_fs_yx_fsv16;
         gg.forced = ov::intel_gpu::ImplForcingMap{{"conv1", {fsv16, "", impl_types::onednn}},
-                                                 {"conv2", {fsv16, "", impl_types::onednn}},
-                                                 {"conv2b", {fsv16, "", impl_types::onednn}},
-                                                 {"resample", {fsv16, "", impl_types::ocl}},
-                                                 {"conv3", {fsv16, "", impl_types::onednn}},
-                                                 {"eltwise", {fsv16, "", impl_types::ocl}}};
+                                                  {"conv2", {fsv16, "", impl_types::onednn}},
+                                                  {"conv2b", {fsv16, "", impl_types::onednn}},
+                                                  {"resample", {fsv16, "", impl_types::ocl}},
+                                                  {"conv3", {fsv16, "", impl_types::onednn}},
+                                                  {"eltwise", {fsv16, "", impl_types::ocl}}};
         return gg;
     };
     auto g = make();
     sum_case_opts o;
     o.legacy_shape_infer = true;
-    run_sum_case(g, make, "F19_resample", "conv3", "resample", o);
+    run_sum_case(g, make, "sum_dst_rebind_resample", "conv3", "resample", o);
 }
 
-// 1b. strided_slice view of an internal producer (the F6h test topology) in an independent form, plus the can_share_buffer guard
-// on the sum root.
-TEST(inplace_alias_conflict_f19, F19_strided_slice_view_of_internal_producer) {
+// 1b. strided_slice view of an internal producer (the topology of sum_into_view_of_internal_producer_runtime) in an independent form, plus the can_share_buffer
+// guard on the sum root.
+TEST(inplace_alias_conflict_sum_dst_rebind, strided_slice_view_of_internal_producer) {
     SKIP_IF_NO_IMMAD();
     auto g = build_base(get_test_engine());
-    run_sum_case(g, [&] { return build_base(get_test_engine()); }, "F19_ss_view", "W", "V");
+    run_sum_case(
+        g,
+        [&] {
+            return build_base(get_test_engine());
+        },
+        "sum_dst_rebind_ss_view",
+        "W",
+        "V");
 }
 
 // 3. view chain O -> RS1 (reshape to 3D) -> SS (no-op strided_slice) -> RS2 (reshape back to 2D) -> W (2D FC).
-TEST(inplace_alias_conflict_f19, F19_two_view_chain_reshape_of_strided_slice) {
+TEST(inplace_alias_conflict_sum_dst_rebind, two_view_chain_reshape_of_strided_slice) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     const ov::PartialShape shape3{2, 16, 16};
@@ -334,12 +342,12 @@ TEST(inplace_alias_conflict_f19, F19_two_view_chain_reshape_of_strided_slice) {
         return gg;
     };
     auto g = make();
-    run_sum_case(g, make, "F19_two_view_chain", "W", "RS2");
+    run_sum_case(g, make, "sum_dst_rebind_two_view_chain", "W", "RS2");
 }
 
 // 4. Two writers through views, the result depends on the PO order of the rebinds:
 //    O -> V0 -> W2 (sum dep V0);  W2 -> V1 -> W1 (sum dep V1).
-TEST(inplace_alias_conflict_f19, F19_two_writers_through_views_po_order) {
+TEST(inplace_alias_conflict_sum_dst_rebind, two_writers_through_views_processing_order) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
@@ -388,15 +396,16 @@ TEST(inplace_alias_conflict_f19, F19_two_writers_through_views_po_order) {
     EXPECT_TRUE(engine.is_the_same_buffer(*w2->output_memory_ptr(), *o->output_memory_ptr())) << "W2 dst is not O's buffer";
     EXPECT_TRUE(engine.is_the_same_buffer(*w1->output_memory_ptr(), *w2->output_memory_ptr())) << "W1 dst is not W2's buffer";
     auto res = run_net(net, engine, g);
-    f19_graph gref; make(gref);
+    f19_graph gref;
+    make(gref);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, gref), "F19_two_writers");
+    expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_two_writers");
 }
 
 // 5. Guard: binary_mul_inplace through a view of O, O has another reader after W. Re-pointing the sum destination must NOT bind W's dst to O. With the
-// binary_mul_inplace eligibility rules the in-place mul is rejected altogether (dep V is a view, M1): the mul must be fused and get_reused_eltwmem_idx must be
+// binary_mul_inplace eligibility rules the in-place mul is rejected altogether (dep V is a view): the mul must be fused and get_reused_eltwmem_idx must be
 // -1. This test never skips on "mul did not fuse": that is a failure of the topology.
-TEST(inplace_alias_conflict_f19, F19_mul_inplace_into_view_guard) {
+TEST(inplace_alias_conflict_sum_dst_rebind, mul_inplace_into_view_guard) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
@@ -452,14 +461,15 @@ TEST(inplace_alias_conflict_f19, F19_mul_inplace_into_view_guard) {
         EXPECT_EQ(net.get_primitive(n->id())->get_reused_eltw_dep_idx(), -1) << n->id();
     }
     auto res = run_net(net, engine, g);
-    f19_graph gref; make(gref);
+    f19_graph gref;
+    make(gref);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, gref), "F19_mul_guard");
+    expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_mul_guard");
 }
 
 // 6. crop as the sum dependency. An in-place crop carries padding in its layout, which collides with the equal-padding
 // requirement of the sum, so it is expected to be non-sum (unreachable). If it IS sum, the full sum checks apply.
-TEST(inplace_alias_conflict_f19, F19_crop_view_dep) {
+TEST(inplace_alias_conflict_sum_dst_rebind, crop_view_dep) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     const ov::PartialShape big{64, 16};
@@ -502,18 +512,27 @@ TEST(inplace_alias_conflict_f19, F19_crop_view_dep) {
         EXPECT_TRUE(engine.is_the_same_buffer(*w->output_memory_ptr(), *net.get_primitive("CR")->output_memory_ptr()));
     }
     auto res = run_net(net, engine, g);
-    f19_graph gref; make(gref);
+    f19_graph gref;
+    make(gref);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, gref), "F19_crop");
+    expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_crop");
 }
 
 // 7. Case 1 topology on an out-of-order queue.
-TEST(inplace_alias_conflict_f19, F19_oooq_variant) {
+TEST(inplace_alias_conflict_sum_dst_rebind, oooq_variant) {
     SKIP_IF_NO_IMMAD();
     auto g = build_base(get_test_engine());
     sum_case_opts o;
     o.queue = QueueTypes::out_of_order;
-    run_sum_case(g, [&] { return build_base(get_test_engine()); }, "F19_oooq", "W", "V", o);
+    run_sum_case(
+        g,
+        [&] {
+            return build_base(get_test_engine());
+        },
+        "sum_dst_rebind_oooq",
+        "W",
+        "V",
+        o);
 }
 
 // 8. A static view whose owner is a dynamic node. At construction the owner has no memory (dep_memory_ptr == nullptr),
@@ -522,7 +541,7 @@ TEST(inplace_alias_conflict_f19, F19_oooq_variant) {
 // (V's shape derives from O). A static view of a dynamic owner needs a shape-agnostic view whose output shape is static
 // although the input is dynamic; the shape inference gives V a dynamic shape too, and a dynamic V makes the sum
 // not_supported. The test builds this graph and asserts that W is NOT a sum (the unreachable-case check).
-TEST(inplace_alias_conflict_f19, F19b_static_view_of_dynamic_owner) {
+TEST(inplace_alias_conflict_sum_dst_rebind, static_view_of_dynamic_owner) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     f19_graph g;
@@ -556,7 +575,7 @@ TEST(inplace_alias_conflict_f19, F19b_static_view_of_dynamic_owner) {
 }
 
 // 9. The sum dependency is a view whose owner is an in-place concat holder.
-TEST(inplace_alias_conflict_f19, F19_view_of_inplace_concat_holder) {
+TEST(inplace_alias_conflict_sum_dst_rebind, view_of_inplace_concat_holder) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     const ov::PartialShape half{16, 16};
@@ -596,7 +615,7 @@ TEST(inplace_alias_conflict_f19, F19_view_of_inplace_concat_holder) {
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
     const bool is_sum = fused_eltw(W, eltwise_mode::sum) != nullptr && fusing::get_reused_eltwmem_idx(W) != -1;
     ASSERT_TRUE(prog->get_node("C").can_be_optimized()) << "concat is not an in-place holder: the test would be vacuous\n" << flags;
-    std::cout << "[F19_concat_holder] W_is_sum=" << is_sum << " C.can_be_optimized=" << prog->get_node("C").can_be_optimized()
+    std::cout << "[sum_dst_rebind_concat_holder] W_is_sum=" << is_sum << " C.can_be_optimized=" << prog->get_node("C").can_be_optimized()
               << " P1.can_share_buffer=" << prog->get_node("P1").can_share_buffer() << std::endl;
     if (is_sum) {
         EXPECT_FALSE(W.can_share_buffer());
@@ -605,13 +624,14 @@ TEST(inplace_alias_conflict_f19, F19_view_of_inplace_concat_holder) {
     }
     ASSERT_TRUE(is_sum) << flags;
     auto res = run_net(net, engine, g);
-    f19_graph gref; make(gref);
+    f19_graph gref;
+    make(gref);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, gref), "F19_concat_holder");
+    expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_concat_holder");
 }
 
 // Sum-root guard on the base topology: the root O of the sum chain must stay out of the pool.
-TEST(inplace_alias_conflict_f19, F19_sum_root_not_shareable) {
+TEST(inplace_alias_conflict_sum_dst_rebind, sum_root_not_shareable) {
     SKIP_IF_NO_IMMAD();
     auto& engine = get_test_engine();
     auto g = build_base(engine);

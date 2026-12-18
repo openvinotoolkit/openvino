@@ -23,9 +23,11 @@
 // Tests that could not be constructed with the available primitives (the other-port variants, CPU/shape_of dependencies, the runtime-skippable reorder variant
 // and the static resample view) are listed at the end of the file with the reason.
 
-#include "test_utils.h"
+#include <cmath>
+#include <iostream>
+#include <map>
+#include <sstream>
 
-#include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
@@ -40,16 +42,12 @@
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/softmax.hpp"
 #include "intel_gpu/primitives/strided_slice.hpp"
-
+#include "intel_gpu/runtime/engine.hpp"
 #include "pass_manager.h"
+#include "primitive_inst.h"
 #include "program_helpers.h"
 #include "program_node.h"
-#include "primitive_inst.h"
-
-#include <cmath>
-#include <iostream>
-#include <map>
-#include <sstream>
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -60,11 +58,11 @@ using fusing = onednn_eltwise_fusing_helpers;
 
 const ov::PartialShape kShape{32, 16};
 
-#define F17_SKIP_IF_NO_IMMAD()                                                       \
-    do {                                                                             \
-        if (!get_test_engine().get_device_info().supports_immad) {                   \
+#define SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE()                                               \
+    do {                                                                                 \
+        if (!get_test_engine().get_device_info().supports_immad) {                       \
             GTEST_SKIP() << "binary_mul_inplace needs a oneDNN device (supports_immad)"; \
-        }                                                                            \
+        }                                                                                \
     } while (0)
 
 // Reads the logical tensor only: a dynamic output buffer can be larger than the tensor it currently holds.
@@ -111,7 +109,9 @@ ov::intel_gpu::ImplementationDesc impl_desc(impl_types t) {
     return ov::intel_gpu::ImplementationDesc{format::bfyx, "", t};
 }
 
-ExecutionConfig opt_config(engine& eng, const ov::intel_gpu::ImplForcingMap& forced, const std::vector<std::string>& custom_outputs,
+ExecutionConfig opt_config(engine& eng,
+                           const ov::intel_gpu::ImplForcingMap& forced,
+                           const std::vector<std::string>& custom_outputs,
                            QueueTypes q = QueueTypes::in_order) {
     ExecutionConfig config = get_test_default_config(eng);
     config.set_property(ov::intel_gpu::optimize_data(true));
@@ -155,11 +155,10 @@ bool frozen_has_mul_inplace(const program_node& p) {
 std::string dump_flags(program& prog) {
     std::ostringstream os;
     for (auto* n : prog.get_processing_order()) {
-        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id()
-           << " type=" << n->get_primitive()->type_string() << " can_be_optimized=" << n->can_be_optimized()
-           << " runtime_skippable=" << n->is_runtime_skippable() << " is_output=" << n->is_output()
-           << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size()
-           << " dyn=" << n->is_dynamic() << " impl=" << static_cast<int>(n->get_preferred_impl_type()) << "\n";
+        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id() << " type=" << n->get_primitive()->type_string()
+           << " can_be_optimized=" << n->can_be_optimized() << " runtime_skippable=" << n->is_runtime_skippable() << " is_output=" << n->is_output()
+           << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size() << " dyn=" << n->is_dynamic()
+           << " impl=" << static_cast<int>(n->get_preferred_impl_type()) << "\n";
     }
     return os.str();
 }
@@ -208,8 +207,7 @@ std::map<std::string, std::vector<float>> run_net(network& net, const memmap& in
     return r;
 }
 
-void expect_match(const std::map<std::string, std::vector<float>>& got, const std::map<std::string, std::vector<float>>& ref,
-                  const std::string& tag) {
+void expect_match(const std::map<std::string, std::vector<float>>& got, const std::map<std::string, std::vector<float>>& ref, const std::string& tag) {
     for (const auto& kv : ref) {
         const auto& g = got.at(kv.first);
         ASSERT_EQ(g.size(), kv.second.size()) << kv.first;
@@ -324,7 +322,7 @@ mul_graph build_static(engine& eng, dep_kind kind, memory::ptr md_mem) {
 }
 
 void run_static_rejected(dep_kind kind, const std::string& tag, QueueTypes queue = QueueTypes::in_order) {
-    F17_SKIP_IF_NO_IMMAD();
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
 
     auto md_mem = make_f16(engine, kShape, 3);
@@ -406,34 +404,34 @@ void run_static_rejected(dep_kind kind, const std::string& tag, QueueTypes queue
     }
 }
 
-TEST(inplace_alias_conflict_f17, T2a_static_dep_is_input_layout) {
+TEST(inplace_alias_conflict_mul_inplace, static_dep_is_input_layout) {
     run_static_rejected(dep_kind::input, "input_dep");
 }
-TEST(inplace_alias_conflict_f17, T2b_static_dep_is_view_of_input) {
+TEST(inplace_alias_conflict_mul_inplace, static_dep_is_view_of_input) {
     run_static_rejected(dep_kind::view_of_input, "view_of_input");
 }
-TEST(inplace_alias_conflict_f17, T3b_static_dep_is_view_of_o_with_later_reader) {
+TEST(inplace_alias_conflict_mul_inplace, static_dep_is_view_of_o_with_later_reader) {
     run_static_rejected(dep_kind::view_of_o_with_reader, "view_of_o_with_reader");
 }
-TEST(inplace_alias_conflict_f17, T5a_static_dep_is_output) {
+TEST(inplace_alias_conflict_mul_inplace, static_dep_is_output) {
     run_static_rejected(dep_kind::output_dep, "output_dep");
 }
-TEST(inplace_alias_conflict_f17, T5b_static_writer_becomes_output_through_mutable_data) {
+TEST(inplace_alias_conflict_mul_inplace, static_writer_becomes_output_through_mutable_data) {
     run_static_rejected(dep_kind::writer_md_output, "writer_md_output");
 }
-TEST(inplace_alias_conflict_f17, T6a_static_dep_is_mutable_data) {
+TEST(inplace_alias_conflict_mul_inplace, static_dep_is_mutable_data) {
     run_static_rejected(dep_kind::mutable_data_dep, "mutable_data_dep");
 }
-TEST(inplace_alias_conflict_f17, T7_static_dep_is_in_place_concat) {
+TEST(inplace_alias_conflict_mul_inplace, static_dep_is_in_place_concat) {
     run_static_rejected(dep_kind::concat_holder, "concat_holder");
 }
-TEST(inplace_alias_conflict_f17, T11_ooo_queue_dep_is_input_layout) {
+TEST(inplace_alias_conflict_mul_inplace, ooo_queue_dep_is_input_layout) {
     run_static_rejected(dep_kind::input, "ooo_input_dep", QueueTypes::out_of_order);
 }
 
 // dep is a read_value. Structural only (no variable set up): the freeze and the live predicate must both reject.
-TEST(inplace_alias_conflict_f17, T6b_static_dep_is_read_value) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, static_dep_is_read_value) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     mul_graph g;
     auto& t = g.t;
@@ -459,7 +457,7 @@ TEST(inplace_alias_conflict_f17, T6b_static_dep_is_read_value) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------
-// Accepted cases: C-1 (pool test topology plus reused_eltw_alias_allowed) and C-2 (gated MLP), static and dynamic.
+// Accepted cases: pool test topology plus reused_eltw_alias_allowed, and gated MLP, static and dynamic.
 // ----------------------------------------------------------------------------------------------------------------------------
 
 struct accept_ctx {
@@ -505,9 +503,9 @@ ov::intel_gpu::ImplForcingMap fc_onednn() {
     return ov::intel_gpu::ImplForcingMap{{"fc", ov::intel_gpu::ImplementationDesc{format::bfyx, "", impl_types::onednn}}};
 }
 
-class f17_c1 : public ::testing::TestWithParam<bool> {};
-TEST_P(f17_c1, mul_inplace_still_taken_and_allowed) {
-    F17_SKIP_IF_NO_IMMAD();
+class mul_inplace_acceptance_basic : public ::testing::TestWithParam<bool> {};
+TEST_P(mul_inplace_acceptance_basic, mul_inplace_still_taken_and_allowed) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     const bool dynamic = GetParam();
     const std::vector<int64_t> batches = dynamic ? std::vector<int64_t>{16, 32, 8} : std::vector<int64_t>{16};
@@ -548,11 +546,11 @@ TEST_P(f17_c1, mul_inplace_still_taken_and_allowed) {
         EXPECT_TRUE(net.get_primitive("fc")->reused_eltw_alias_allowed(idx)) << "batch=" << batch << ": the actual impl must be compiled in place";
     }
 }
-INSTANTIATE_TEST_SUITE_P(smoke, f17_c1, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
+INSTANTIATE_TEST_SUITE_P(smoke, mul_inplace_acceptance_basic, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
     return info.param ? "dynamic" : "static";
 });
 
-// C-2: gated MLP: act(gate(x)) * up(x) -> down. The prod dependency is the gate branch (private, single reader).
+// Gated MLP: act(gate(x)) * up(x) -> down. The prod dependency is the gate branch (private, single reader).
 topology make_gated_mlp(const accept_ctx& c, memory::ptr wg, memory::ptr wu, memory::ptr wd) {
     return topology(input_layout("x_in", layout{ov::PartialShape{c.batch_dim, 64}, data_types::f16, format::bfyx}),
                     data("wg", wg),
@@ -566,9 +564,9 @@ topology make_gated_mlp(const accept_ctx& c, memory::ptr wg, memory::ptr wu, mem
                     reorder("out", input_info("down"), format::bfyx, data_types::f32));
 }
 
-class f17_c2 : public ::testing::TestWithParam<bool> {};
-TEST_P(f17_c2, gated_mlp_keeps_inplace) {
-    F17_SKIP_IF_NO_IMMAD();
+class mul_inplace_acceptance_gated_mlp : public ::testing::TestWithParam<bool> {};
+TEST_P(mul_inplace_acceptance_gated_mlp, gated_mlp_keeps_inplace) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     const bool dynamic = GetParam();
     const std::vector<int64_t> batches = dynamic ? std::vector<int64_t>{16, 32, 8} : std::vector<int64_t>{16};
@@ -576,8 +574,7 @@ TEST_P(f17_c2, gated_mlp_keeps_inplace) {
     auto wg = make_weights(engine, 32, 64, 0);
     auto wu = make_weights(engine, 32, 64, 1);
     auto wd = make_weights(engine, 16, 32, 2);
-    ov::intel_gpu::ImplForcingMap forced{{"gate", impl_desc(impl_types::onednn)}, {"up", impl_desc(impl_types::onednn)},
-                                         {"down", impl_desc(impl_types::ocl)}};
+    ov::intel_gpu::ImplForcingMap forced{{"gate", impl_desc(impl_types::onednn)}, {"up", impl_desc(impl_types::onednn)}, {"down", impl_desc(impl_types::ocl)}};
 
     network net_ref(engine, make_gated_mlp(c, wg, wu, wd), accept_config(engine, false, forced));
     auto prog = program::build_program(engine, make_gated_mlp(c, wg, wu, wd), accept_config(engine, true, forced));
@@ -619,7 +616,7 @@ TEST_P(f17_c2, gated_mlp_keeps_inplace) {
         EXPECT_TRUE(w_inst->reused_eltw_alias_allowed(idx)) << "batch=" << batch << ": the actual impl must be compiled in place";
     }
 }
-INSTANTIATE_TEST_SUITE_P(smoke, f17_c2, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
+INSTANTIATE_TEST_SUITE_P(smoke, mul_inplace_acceptance_gated_mlp, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
     return info.param ? "dynamic" : "static";
 });
 
@@ -629,8 +626,8 @@ INSTANTIATE_TEST_SUITE_P(smoke, f17_c2, ::testing::Bool(), [](const ::testing::T
 
 // Dynamic, dep is a single-user input_layout. Pre-fix, realloc binds dst to the user input memory and the FC writes into it.
 // Also covers "stale write": the same shape on the next round writes into the previous round's user memory.
-TEST(inplace_alias_conflict_f17, T1_dynamic_dep_is_input_layout) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, dynamic_dep_is_input_layout) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     auto c = make_ctx(true, 0);
     auto weights_mem = make_weights(engine, 32, 64, 0);
@@ -683,8 +680,8 @@ TEST(inplace_alias_conflict_f17, T1_dynamic_dep_is_input_layout) {
 }
 
 // Dynamic, dep is a view (reshape) of O and O has a later reader. A runtime-skipped / optimized view makes the dep buffer O's buffer.
-TEST(inplace_alias_conflict_f17, T4_dynamic_dep_is_view_of_o_with_later_reader) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, dynamic_dep_is_view_of_o_with_later_reader) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     auto c = make_ctx(true, 0);
     auto wO = make_weights(engine, 32, 64, 1);
@@ -743,8 +740,8 @@ TEST(inplace_alias_conflict_f17, T4_dynamic_dep_is_view_of_o_with_later_reader) 
 // Observation on the dev machine: W_a ends up with a plain-mul impl and does not alias in any round, which is consistent with a static
 // impls cache hit on W_b's impl (the cache key does not cover oneDNN post-op structure). This test cannot prove the cache was hit; the
 // opposite order (W_a compiled first and aliasing, existence of an aliased round) is the test after the cascade tests below.
-TEST(inplace_alias_conflict_f17, T13_dynamic_shared_impl_cache_alias_implies_inplace_impl) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, dynamic_shared_impl_cache_alias_implies_inplace_impl) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     auto c = make_ctx(true, 0);
     auto wb = make_weights(engine, 32, 64, 0);
@@ -815,8 +812,8 @@ TEST(inplace_alias_conflict_f17, T13_dynamic_shared_impl_cache_alias_implies_inp
 // ----------------------------------------------------------------------------------------------------------------------------
 
 // reused_eltw_alias_allowed is fail-safe on a structural mismatch between the node-side post-op list and the compiled attrs.
-TEST(inplace_alias_conflict_f17, C1_structural_mismatch_is_not_allowed) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, structural_mismatch_is_not_allowed) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     auto c = make_ctx(false, 16);
     auto weights_mem = make_weights(engine, 32, 64, 0);
@@ -860,8 +857,8 @@ TEST(inplace_alias_conflict_f17, C1_structural_mismatch_is_not_allowed) {
 
 // When the alias becomes illegal in a later round (here: the live predicate turns false because the dependency is now an output),
 // dst must be handed a private buffer instead of keeping the stale alias.
-TEST(inplace_alias_conflict_f17, C2_dynamic_stale_alias_is_dropped) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, dynamic_stale_alias_is_dropped) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     auto c = make_ctx(true, 0);
     auto weights_mem = make_weights(engine, 32, 64, 0);
@@ -913,8 +910,8 @@ TEST(inplace_alias_conflict_f17, C2_dynamic_stale_alias_is_dropped) {
 
 // Frozen post-op type check: frozen binary_mul, live "in place". FC fused [prod(A), prod(B)]: the freeze gives A the in-place slot and B a plain
 // binary_mul. If A is rejected live afterwards, B passes the live predicate but must not be aliased (oneDNN was never told).
-TEST(inplace_alias_conflict_f17, T8_frozen_binary_mul_live_inplace_is_not_aliased) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, frozen_binary_mul_live_inplace_is_not_aliased) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     auto make_graph = [&](mul_graph& g) {
         auto& t = g.t;
@@ -987,7 +984,7 @@ TEST(inplace_alias_conflict_f17, T8_frozen_binary_mul_live_inplace_is_not_aliase
 enum class cascade { sum_rejected_then_mul, mul_then_sum_rejected, sum_then_mul_both_ok };
 
 void run_cascade(cascade kind, const std::string& tag) {
-    F17_SKIP_IF_NO_IMMAD();
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     const ov::PartialShape sh{32, 16};
     auto make_graph = [&](mul_graph& g) {
@@ -1056,21 +1053,21 @@ void run_cascade(cascade kind, const std::string& tag) {
     expect_match(got, run_net(net_ref, ins, gref.outs), tag);
 }
 
-TEST(inplace_alias_conflict_f17, T14a_cascade_sum_rejected_then_mul) {
+TEST(inplace_alias_conflict_mul_inplace, cascade_sum_rejected_then_mul) {
     run_cascade(cascade::sum_rejected_then_mul, "sum_rejected_then_mul");
 }
-TEST(inplace_alias_conflict_f17, T14b_cascade_mul_then_sum_rejected) {
+TEST(inplace_alias_conflict_mul_inplace, cascade_mul_then_sum_rejected) {
     run_cascade(cascade::mul_then_sum_rejected, "mul_then_sum_rejected");
 }
-TEST(inplace_alias_conflict_f17, T14c_cascade_sum_then_mul_mul_stays_plain) {
+TEST(inplace_alias_conflict_mul_inplace, cascade_sum_then_mul_mul_stays_plain) {
     run_cascade(cascade::sum_then_mul_both_ok, "sum_then_mul_both_ok");
 }
 
 // The same shared-parameter pair in the opposite order. W_b consumes W_a's result, so W_a (dep = private activation) runs and is
 // compiled first; W_b (dep = input_layout) rejects the alias afterwards. Existence check: W_a MUST alias in every round and its impl must
 // be compiled in place; W_b must not alias (an in-place impl taken from the cache is the harmless direction for W_b).
-TEST(inplace_alias_conflict_f17, T13b_dynamic_first_writer_aliases_second_rejects) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, dynamic_first_writer_aliases_second_rejects) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     auto c = make_ctx(true, 0);
     auto wa = make_weights(engine, 64, 64, 0);
@@ -1123,8 +1120,8 @@ TEST(inplace_alias_conflict_f17, T13b_dynamic_first_writer_aliases_second_reject
 // Pool block -> alias transition: the first round runs with the alias rejected (dep flagged as output while the
 // network is built, so W's dst is a pool/private block), then the dep stops being an output and the next shape binds the alias. The
 // downstream dynamic users (softmax, sum) read W every round; outputs must stay correct and the executor must see the new dst.
-TEST(inplace_alias_conflict_f17, T17_dynamic_alias_established_after_first_round) {
-    F17_SKIP_IF_NO_IMMAD();
+TEST(inplace_alias_conflict_mul_inplace, dynamic_alias_established_after_first_round) {
+    SKIP_IF_NO_IMMAD_FOR_MUL_INPLACE();
     auto& engine = get_test_engine();
     auto c = make_ctx(true, 0);
     auto weights_mem = make_weights(engine, 32, 64, 0);
@@ -1161,7 +1158,7 @@ TEST(inplace_alias_conflict_f17, T17_dynamic_alias_established_after_first_round
     run_round(16, false);
     prog->get_node(dep_id).set_output(false);
     ASSERT_NE(fusing::get_reused_eltwmem_idx(fc_node), -1);
-    run_round(32, true);   // pool block -> alias
+    run_round(32, true);  // pool block -> alias
     run_round(8, true);
     run_round(32, true);
 }
