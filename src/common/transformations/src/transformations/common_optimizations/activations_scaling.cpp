@@ -27,6 +27,7 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/group_conv.hpp"
 #include "openvino/op/group_normalization.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
@@ -78,16 +79,21 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
 
     auto activation_m = pattern::any_input();
     auto weights_m = pattern::any_input();
-    auto convolution_m = pattern::wrap_type<v1::Convolution>({activation_m, weights_m});
+    // All of these are linear in the data input (input 0): op(x / s) = op(x) / s
+    auto convolution_m =
+        pattern::wrap_type<v1::Convolution, v1::GroupConvolution>({activation_m, weights_m}) |
+        pattern::wrap_type<v1::ConvolutionBackpropData>({activation_m, weights_m}) |
+        pattern::wrap_type<v1::ConvolutionBackpropData>({activation_m, weights_m, pattern::any_input()});
     auto matmul_m = pattern::wrap_type<v0::MatMul>({activation_m, weights_m});
     auto moe_m = ov::pass::pattern::wrap_type<ov::op::internal::MOECompressed>();
     auto scaled_op_m = convolution_m | matmul_m | moe_m;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         OPENVINO_ASSERT(pattern_map.count(convolution_m) || pattern_map.count(matmul_m) || pattern_map.count(moe_m),
-                        "Not found any Convolution, MatMul or MOECompressed layer");
+                        "Not found any Convolution, GroupConvolution, ConvolutionBackpropData, MatMul or "
+                        "MOECompressed layer");
 
         auto insert_scale_down_layer = [&](std::shared_ptr<ov::Node>& node, const size_t input_idx) {
             const std::vector<float> scale_down_value = {1.f / scale_factor};
@@ -238,7 +244,7 @@ activations_scaling::EliminateScalarMul::EliminateScalarMul() {
     auto shape_of_m = pattern::wrap_type<ov::op::util::ShapeOfBase>({post_convert_m});
     auto norm_m = mvn_m | rms_m | group_norm_m | shape_of_m;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         if (transformation_callback(m.get_match_root())) {
@@ -304,7 +310,7 @@ activations_scaling::MulShareTransformation::MulShareTransformation() {
     auto shape_of_m = pattern::wrap_type<v3::ShapeOf>({pattern::any_input()});
     auto norm_m = mvn_m | rms_m | group_norm_m | shape_of_m;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         if (transformation_callback(m.get_match_root())) {
@@ -378,7 +384,7 @@ activations_scaling::MoveDownScalarMul::MoveDownScalarMul() {
     auto activation_a_m = pattern::any_input(is_non_const_node);
     auto mul_a_m = pattern::wrap_type<v1::Multiply>({activation_a_m, mul_b_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         if (transformation_callback(m.get_match_root())) {

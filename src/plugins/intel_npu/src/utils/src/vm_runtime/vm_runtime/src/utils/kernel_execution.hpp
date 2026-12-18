@@ -97,7 +97,6 @@ public:
 class ExecutionContext {
 public:
     enum class HostSyncOjbectType : uint32_t { NONE, FENCE, EVENT, COUNTER_BASED_EVENT };
-    enum class ExecutionContextType : uint32_t { V1, V2 };
     enum class ExecutionMode : uint32_t {
         TILE_BOUND,
         TILE_AGNOSTIC_ROUND_ROBIN_CMDLIST,
@@ -382,9 +381,6 @@ protected:
     // Manages events for synchronization.
     EventPool _eventPool;
 
-    // Specifies execution context type
-    ExecutionContextType _executionContextType = ExecutionContextType::V1;
-
     // Specifies execution mode, which can be TILE_BOUND or TILE_AGNOSTIC.
     ExecutionMode _executionMode = ExecutionMode::TILE_BOUND;
 
@@ -398,7 +394,6 @@ protected:
     // Stores event for host sync
     ze_event_handle_t _hostSyncEvent{nullptr};
 
-    npu_vm_runtime_execute_params_t* _executeParamsV1{nullptr};
     npu_vm_runtime_execute_params2_t* _executeParamsV2{nullptr};
 
     CmdListPool _cmdListPool;
@@ -533,15 +528,6 @@ public:
 
     // Returns a command list handle from the array of command lists in the execution parameters
     // based on the given command list index.
-    ze_command_list_handle_t getCmdList(const npu_vm_runtime_execute_params_t& params, uint32_t cmdListIndex) {
-        if (cmdListIndex < params.numCommandLists && params.commandLists != nullptr) {
-            return *std::next(params.commandLists, static_cast<std::ptrdiff_t>(cmdListIndex));
-        }
-        return nullptr;
-    }
-
-    // Returns a command list handle from the array of command lists in the execution parameters
-    // based on the given command list index.
     // In the case of concurrent execution, it will return the command list handle based on the round index.
     ze_command_list_handle_t getCmdList(const npu_vm_runtime_execute_params2_t&, uint32_t cmdListIndex) {
         if (_concurrentJobCount == 1) {
@@ -579,8 +565,6 @@ public:
     ze_command_list_handle_t getCmdList(uint32_t cmdListIndex) {
         if (_executeParamsV2 != nullptr) {
             return getCmdList(*_executeParamsV2, cmdListIndex);
-        } else if (_executeParamsV1 != nullptr) {
-            return getCmdList(*_executeParamsV1, cmdListIndex);
         }
         return nullptr;
     }
@@ -591,32 +575,8 @@ public:
             if ((_currentCmdListIndex + _concurrentJobCount) <= _cmdListPool.size()) {
                 return _cmdListPool.getCmdListArrayPtr(_currentCmdListIndex);
             }
-        } else if (_executeParamsV1 != nullptr && _executeParamsV1->commandLists) {
-            if ((_currentCmdListIndex + _concurrentJobCount) <= _cmdListCount) {
-                return _executeParamsV1->commandLists + _currentCmdListIndex;
-            }
         }
         return nullptr;
-    }
-
-    // Sets the execution parameters for the executor, which will be used for executing the graph.
-    result_t setParams(npu_vm_runtime_execute_params_t* params) {
-        if (params != nullptr) {
-            if (_executionObjectsInitialized == false) {
-                // one time setting is required for level zero handles and DDI tables,
-                // which will be used for executing the graph
-                _context = params->ctx;
-                _device = params->device;
-                _graphDdiTable = params->graphDdiTableExt;
-            }
-
-            // all the parameters are set by the plugin
-            _commandQueue = params->commandQueue;
-            _hostSyncEvent = params->event;
-            _hostSyncFence = params->inferenceFence;
-        }
-        _executeParamsV1 = params;
-        return ZE_RESULT_SUCCESS;
     }
 
     // Creates a host synchronization object (fence or event) based on the specified type
@@ -701,12 +661,6 @@ public:
         return _hostSyncFence;
     }
 
-    // Returns the execution context type, which indicates
-    // whether the execution context is using V1 or V2 execution parameters.
-    ExecutionContextType getExecutionContextType() const {
-        return _executionContextType;
-    }
-
     // Returns the execution mode, which indicates the execution mode of
     // the command lists in the execution context.
     ExecutionMode getExecutionMode() const {
@@ -766,7 +720,7 @@ public:
     bool destroySyncObjects();
 
     // Initializes the execution context with the specified type, number of command lists, and concurrent job count
-    bool initialize(ExecutionContextType type, uint32_t numCmdLists, uint32_t /*numNetworkArgs*/,
+    bool initialize(uint32_t numCmdLists, uint32_t /*numNetworkArgs*/,
                     uint32_t concurrentJobCount, bool isCounterBasedEventSupported, npu_vm_batch_mode batchMode,
                     uint64_t batchSize);
 

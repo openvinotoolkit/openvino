@@ -13,7 +13,6 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "ov_ops/rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 
@@ -204,7 +203,7 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2(bool host_
     auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(host_rows));
     auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(host_rows));
 
-    bind_match = [OV_CAPTURE_CPY_AND_THIS](const auto& map_sin, const auto& map_cos) {
+    bind_match = [=, this](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
         this->matched_concat = nullptr;
         // concat_1 only participates in the match when the Broadcast node is actually present -
@@ -284,7 +283,7 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi(bool hos
     auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(host_rows));
     auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(host_rows));
 
-    bind_match = [OV_CAPTURE_CPY_AND_THIS](const auto& map_sin, const auto& map_cos) {
+    bind_match = [=, this](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
         this->matched_concat = nullptr;
         if (const auto it = map_sin.find(concat_1); it != map_sin.end()) {
@@ -371,7 +370,7 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5(bo
     auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(host_rows));
     auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(host_rows));
 
-    bind_match = [OV_CAPTURE_CPY_AND_THIS](const auto& map_sin, const auto& map_cos) {
+    bind_match = [=, this](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
         this->matched_concat = nullptr;
         if (const auto it = map_sin.find(concat_1); it != map_sin.end()) {
