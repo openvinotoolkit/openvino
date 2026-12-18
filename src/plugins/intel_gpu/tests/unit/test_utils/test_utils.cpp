@@ -296,13 +296,9 @@ cldnn::ExecutionConfig get_test_default_config(const cldnn::engine& engine,
                                                 std::initializer_list<ov::AnyMap::value_type> values) {
     ExecutionConfig config(values);
 
-    // oneDNN requires an in-order queue.
-#ifdef ENABLE_ONEDNN_FOR_GPU
-    const bool requires_in_order = onednn::is_device_supported(engine.get_device_info());
-#else
-    // Preserve the existing test scheduling policy when oneDNN is not built.
-    const bool requires_in_order = engine.get_device_info().supports_immad;
-#endif
+    // oneDNN requires an in-order queue; without oneDNN, IMMAD devices keep the existing in-order test policy.
+    const auto& info = engine.get_device_info();
+    const bool requires_in_order = onednn::is_device_supported(info) || info.supports_immad;
     if (requires_in_order) {
         config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
     }
