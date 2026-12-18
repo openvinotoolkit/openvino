@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "intel_npu/utils/zero/zero_driver.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
 using intel_npu::zeroUtils::isExtensionNameMatching;
@@ -68,6 +69,18 @@ TEST(ZeroExtensionQuery, ReturnsTargetVersionWhenDriverIsNewer) {
     const auto [version, name] = query(ZE_GRAPH_EXT_NAME, ZE_GRAPH_EXT_VERSION_1_19, extProps);
     EXPECT_EQ(version, static_cast<uint32_t>(ZE_GRAPH_EXT_VERSION_1_19));
     EXPECT_EQ(name, ZE_GRAPH_EXT_NAME);
+}
+
+TEST(ZeroExtensionQuery, DefaultGraphTargetSupportsCurrentAndOlderDrivers) {
+    const auto targetVersion = intel_npu::ZeroTargetVersions{}.graphNpuExtVersion;
+    EXPECT_EQ(targetVersion, static_cast<uint32_t>(ZE_GRAPH_EXT_VERSION_1_22));
+
+    for (const auto driverVersion : {ZE_GRAPH_EXT_VERSION_1_18, ZE_GRAPH_EXT_VERSION_1_22}) {
+        const auto [version, name] =
+            query(ZE_GRAPH_EXT_NAME, targetVersion, {makeExtension(ZE_GRAPH_EXT_NAME, driverVersion)});
+        EXPECT_EQ(version, static_cast<uint32_t>(driverVersion));
+        EXPECT_EQ(name, ZE_GRAPH_EXT_NAME);
+    }
 }
 
 TEST(ZeroExtensionQuery, PicksLatestVersionedGraphExtForOlderDriver) {
