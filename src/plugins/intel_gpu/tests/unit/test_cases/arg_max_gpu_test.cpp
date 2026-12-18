@@ -1968,17 +1968,38 @@ TEST(arg_max_gpu_topk_axis_bf16, dynamic_sort_axis) {
         false));
 }
 
-// Below 1024 values, k=1 keeps F16 on the axis kernel but selects radix for BF16.
+// Below 1024 values, k=1 keeps F16 on the axis kernel but selects radix for BF16 from 128 values.
 TEST(arg_max_gpu_topk_radix, bf16_k1_short_rows_select_radix) {
     const auto generate = [](size_t rows, size_t row_size) {
         return topk_radix_random_values(rows, row_size, 47);
     };
-    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>(
-        ov::PartialShape{2, 512, 1, 1}, {{2, 512, 1, 1}}, 1, ov::op::TopKMode::MAX, 1, generate,
-        ov::op::TopKSortType::SORT_VALUES, "arg_max_min_topk_radix", false));
-    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::float16>(
-        ov::PartialShape{2, 512, 1, 1}, {{2, 512, 1, 1}}, 1, ov::op::TopKMode::MAX, 1, generate,
-        ov::op::TopKSortType::SORT_VALUES, "arg_max_min_axis", false));
+    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>(ov::PartialShape{2, 128, 1, 1},
+                                                              {{2, 128, 1, 1}},
+                                                              1,
+                                                              ov::op::TopKMode::MAX,
+                                                              1,
+                                                              generate,
+                                                              ov::op::TopKSortType::SORT_VALUES,
+                                                              "arg_max_min_topk_radix",
+                                                              false));
+    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>(ov::PartialShape{2, 127, 1, 1},
+                                                              {{2, 127, 1, 1}},
+                                                              1,
+                                                              ov::op::TopKMode::MAX,
+                                                              1,
+                                                              generate,
+                                                              ov::op::TopKSortType::SORT_VALUES,
+                                                              "arg_max_min_axis",
+                                                              false));
+    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::float16>(ov::PartialShape{2, 512, 1, 1},
+                                                             {{2, 512, 1, 1}},
+                                                             1,
+                                                             ov::op::TopKMode::MAX,
+                                                             1,
+                                                             generate,
+                                                             ov::op::TopKSortType::SORT_VALUES,
+                                                             "arg_max_min_axis",
+                                                             false));
 }
 
 TEST(arg_max_gpu_topk_radix, bf16_static_special_values) {

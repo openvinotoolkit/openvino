@@ -330,9 +330,11 @@ KernelsPriority ArgMaxMinKernelTopKRadix::GetKernelsPriority(const Params& p) co
     // For small sort sizes, and for k=1 (pure argmax/argmin) below 1024 values,
     // the axis kernel's simple reduction is more efficient — especially when there
     // are many independent operations that amplify per-WG overhead.
-    // BF16 is excluded from the k=1 rule: the axis kernel scans BF16 rows linearly for k=1, which is slower than radix.
+    // BF16 is excluded from the k=1 rule: the axis kernel scans BF16 rows linearly for k=1,
+    // so radix is already faster from 128 values.
     const bool bf16 = params.inputs[0].GetDType() == Datatype::BF16;
-    if (sort_size < 256 || (params.topK == 1 && sort_size < 1024 && !bf16)) {
+    const size_t min_radix_sort_size = (bf16 && params.topK == 1) ? 128 : 256;
+    if (sort_size < min_radix_sort_size || (params.topK == 1 && sort_size < 1024 && !bf16)) {
         return FORCE_PRIORITY_5;
     }
 
