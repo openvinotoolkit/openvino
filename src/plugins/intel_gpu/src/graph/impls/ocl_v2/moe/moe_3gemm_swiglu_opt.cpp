@@ -807,6 +807,8 @@ public:
     // OTD slot ids read by kernels that are still in flight when execute() returns,
     // so the buffer must outlive the per-call scratch_buffers.
     memory::ptr _expert_index_buffer;
+    // Rows (one per routed expert and the shared expert) collected over the passes of exec_batched_gemv_chunked
+    memory::ptr _batched_gemv_rows;
 
     // --- OTD helper methods (used when _weight_provider->is_offloaded()) ---
 
@@ -1953,7 +1955,9 @@ public:
     cldnn::event::ptr exec_batched_gemv(const std::vector<cldnn::event::ptr>& events,
                                         typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                         scratch_buffers& scratch,
-                                        size_t token_num) {
+                                        size_t token_num,
+                                        memory::ptr expert_ids_override = nullptr,
+                                        bool run_reduce = true) {
         auto& cur_net = instance.get_network();
         auto& stream = cur_net.get_stream();
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
@@ -1966,8 +1970,12 @@ public:
 
         const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
 
-        auto batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
+        auto batch_mem_ptr = expert_ids_override ? expert_ids_override : get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
         if (!batch_mem_ptr) {
+            // More experts than resident slots: run the same batched GEMV on slot-sized groups of them
+            if (token_num == 1) {
+                return exec_batched_gemv_chunked(events, instance, scratch);
+            }
             return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
         }
 
@@ -2049,9 +2057,87 @@ public:
                                       {token_num * compute_experts, subgroup_size, static_cast<size_t>(_hidden_size / N_BLOCK)},
                                       {1, subgroup_size, SUBGROUP_NUM});
 
-            ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
+            ret = run_reduce ? exec_batched_gemv_reduce(ret_event, instance, scratch, token_num) : ret_event;
         }
         return ret;
+    }
+
+    // Single-token batched GEMV when the routed experts do not fit the resident slots at once. Each pass leases up to
+    // resident_slot_count() of the experts and runs the unchanged GEMV kernels over all pairs; the pairs of the other experts
+    // read a leased slot and their rows are discarded. The rows of each pass's own pairs are collected into one buffer that the
+    // usual per-token reduce then sums, so the result is bitwise that of the resident layer.
+    cldnn::event::ptr exec_batched_gemv_chunked(const std::vector<cldnn::event::ptr>& events,
+                                                typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                                scratch_buffers& scratch) {
+        auto& stream = instance.get_network().get_stream();
+        auto& engine = instance.get_network().get_engine();
+        const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
+        const size_t topk = config.top_k;
+        const size_t rows = topk + (_has_shared_expert ? 1 : 0);
+        const size_t capacity = resident_slot_count();
+
+        for (const auto& ev : events) {
+            if (ev) {
+                ev->wait();
+            }
+        }
+        stream.finish();
+
+        std::vector<uint32_t> ids(topk);
+        scratch.topk_id->copy_to(stream, ids.data(), 0, 0, topk * sizeof(uint32_t), true);
+        std::vector<uint32_t> unique_experts;
+        for (const auto id : ids) {
+            if (std::find(unique_experts.begin(), unique_experts.end(), id) == unique_experts.end()) {
+                unique_experts.push_back(id);
+            }
+        }
+
+        const auto y_layout = scratch.y->get_layout();
+        const size_t row_bytes = static_cast<size_t>(_hidden_size) * ov::element::Type(y_layout.data_type).size();
+        if (!_batched_gemv_rows || _batched_gemv_rows->size() < rows * row_bytes) {
+            _batched_gemv_rows = engine.allocate_memory(cldnn::layout({static_cast<ov::Dimension::value_type>(rows * _hidden_size)}, y_layout.data_type, cldnn::format::bfyx),
+                                                        allocation_type::usm_device,
+                                                        false);
+        }
+        const size_t index_bytes = topk * sizeof(uint32_t);
+        if (!_expert_index_buffer || _expert_index_buffer->size() < index_bytes) {
+            auto layout = cldnn::layout({1, 1, 1, static_cast<ov::Dimension::value_type>(index_bytes)}, ov::element::i8, cldnn::format::bfyx);
+            _expert_index_buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
+        }
+
+        for (size_t begin = 0; begin < unique_experts.size(); begin += capacity) {
+            const size_t end = std::min(begin + capacity, unique_experts.size());
+            const std::vector<uint32_t> chunk(unique_experts.begin() + begin, unique_experts.begin() + end);
+            auto lease = _weight_provider->try_acquire_simultaneous(chunk, get_routed_inputs(instance), get_slot_views(instance), stream);
+            OPENVINO_ASSERT(lease, "MoE offload: ", chunk.size(), " experts do not fit ", capacity, " resident slots");
+
+            std::vector<uint32_t> slots(topk, static_cast<uint32_t>((*lease)[0]));
+            std::vector<bool> in_chunk(topk, false);
+            for (size_t i = 0; i < topk; i++) {
+                const auto it = std::find(chunk.begin(), chunk.end(), ids[i]);
+                if (it != chunk.end()) {
+                    slots[i] = static_cast<uint32_t>((*lease)[static_cast<size_t>(it - chunk.begin())]);
+                    in_chunk[i] = true;
+                }
+            }
+            _expert_index_buffer->copy_from(stream, slots.data(), 0, 0, index_bytes, true);
+            scratch._expert_index_buffer = _expert_index_buffer;
+            set_otd_weight_pointers(instance, scratch);
+
+            exec_batched_gemv(begin == 0 ? events : std::vector<cldnn::event::ptr>{}, instance, scratch, 1, _expert_index_buffer, false);
+            stream.finish();
+            for (size_t i = 0; i < topk; i++) {
+                if (in_chunk[i]) {
+                    _batched_gemv_rows->copy_from(stream, *scratch.y, i * row_bytes, i * row_bytes, row_bytes, true);
+                }
+            }
+            if (begin == 0 && _has_shared_expert) {
+                _batched_gemv_rows->copy_from(stream, *scratch.y, topk * row_bytes, topk * row_bytes, row_bytes, true);
+            }
+        }
+
+        scratch.y = _batched_gemv_rows;
+        return exec_batched_gemv_reduce(nullptr, instance, scratch, 1);
     }
 
     // Experts of a batched GEMV path: the topk ids, or their remapped slots once OTD leased them. nullptr if they
@@ -2710,7 +2796,11 @@ public:
                                     num_actually_used_experts,
                                     events)) {
             if (_weight_provider->is_offloaded()) {
-                // OTD: unique experts > capacity → explicit fallback to per-expert loop
+                // OTD: unique experts > capacity → run the grouped GEMM on slot-sized groups of experts. Activations that are
+                // dynamically quantized and the other implementations fall back to the per-expert loop.
+                if (impl == MoeGemmImpl::grouped_gemm && !uses_dyn_quan(impl, token_num)) {
+                    return exec_grouped_gemm_otd_chunked(events, stream, instance, scratch, impl);
+                }
                 return exec_per_expert_onednn_linear(events, stream, instance, scratch);
             }
             // Non-OTD path: build mask from original expert IDs
@@ -2761,6 +2851,86 @@ public:
         }
 
         return exec_grouped_gemm_core(ret_event, stream, instance, scratch, impl, max_tokens_per_expert, int3_tile_count);
+    }
+
+    // Grouped GEMM prefill of an offloaded layer whose routed experts do not fit the resident slots at once. The experts are
+    // leased in slot-sized chunks; each chunk's rows are gathered, run through the same OneDNN grouped GEMMs on a window of the
+    // scratch buffers, and kept in place. The row_lut then points the usual scatter_reduce at all the chunks, so every row and
+    // the order they are summed in are those of the resident layer.
+    cldnn::event::ptr exec_grouped_gemm_otd_chunked(const std::vector<cldnn::event::ptr>& events,
+                                                    cldnn::stream& stream,
+                                                    typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                                    scratch_buffers& scratch,
+                                                    MoeGemmImpl impl) {
+        const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
+        auto [hidden_states_mem_ptr, hidden_states_layout] = get_input_info(instance, static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
+        const size_t token_num = get_seq_len(hidden_states_layout);
+        const size_t max_topk = config.top_k;
+        const size_t total = token_num * max_topk;
+        const auto& intermediates_memories = instance.get_intermediates_memories();
+        const size_t capacity = resident_slot_count();
+
+        stream.finish();  // topk_id is written by the routing kernel
+        std::vector<uint32_t> ids(total);
+        scratch.topk_id->copy_to(stream, ids.data(), 0, 0, total * sizeof(uint32_t), true);
+        std::vector<std::vector<int32_t>> pairs_of(config.num_expert);
+        for (size_t i = 0; i < total; i++) {
+            pairs_of[ids[i]].push_back(static_cast<int32_t>(i));
+        }
+        std::vector<uint32_t> used;
+        for (size_t e = 0; e < pairs_of.size(); e++) {
+            if (!pairs_of[e].empty()) {
+                used.push_back(static_cast<uint32_t>(e));
+            }
+        }
+
+        std::vector<int32_t> row_lut(total, -1);
+        cldnn::event::ptr ret_event = events.empty() ? nullptr : events[0];
+        size_t row_begin = 0;
+        for (size_t begin = 0; begin < used.size(); begin += capacity) {
+            const size_t end = std::min(begin + capacity, used.size());
+            const std::vector<uint32_t> chunk(used.begin() + begin, used.begin() + end);
+            auto lease = _weight_provider->try_acquire_simultaneous(chunk, get_routed_inputs(instance), get_slot_views(instance), stream);
+            OPENVINO_ASSERT(lease, "MoE offload: ", chunk.size(), " experts do not fit ", capacity, " resident slots");
+
+            // The grouped GEMM takes its groups in slot order
+            std::vector<int64_t> expert_of_slot(capacity, -1);
+            for (size_t k = 0; k < chunk.size(); k++) {
+                expert_of_slot[(*lease)[k]] = chunk[k];
+            }
+            std::vector<int32_t> chunk_tokens;
+            std::vector<int32_t> end_offsets(capacity, 0);
+            int max_rows_per_expert = 0;
+            for (size_t s = 0; s < capacity; s++) {
+                if (expert_of_slot[s] >= 0) {
+                    const auto& pairs = pairs_of[static_cast<size_t>(expert_of_slot[s])];
+                    max_rows_per_expert = std::max(max_rows_per_expert, static_cast<int>(pairs.size()));
+                    for (const auto pair : pairs) {
+                        row_lut[pair] = static_cast<int32_t>(row_begin + chunk_tokens.size());
+                        chunk_tokens.push_back(pair / static_cast<int32_t>(max_topk));
+                    }
+                }
+                end_offsets[s] = static_cast<int32_t>(chunk_tokens.size());
+            }
+            intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]->copy_from(stream, chunk_tokens.data(), 0, 0, chunk_tokens.size() * sizeof(int32_t), true);
+            intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS]->copy_from(stream, end_offsets.data(), 0, 0, end_offsets.size() * sizeof(int32_t), true);
+            set_otd_weight_pointers(instance, scratch);
+
+            ret_event = exec_onednn_grouped_gemm(ret_event,
+                                                 stream,
+                                                 instance,
+                                                 scratch,
+                                                 impl,
+                                                 static_cast<int>(total),
+                                                 max_rows_per_expert,
+                                                 static_cast<int>(row_begin),
+                                                 static_cast<int>(chunk_tokens.size()));
+            stream.finish();  // the next lease overwrites the slots
+            row_begin += chunk_tokens.size();
+        }
+
+        intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]->copy_from(stream, row_lut.data(), 0, 0, row_lut.size() * sizeof(int32_t), true);
+        return exec_prefill_scatter_reduce(ret_event, instance, scratch, token_num);
     }
 
     // Tile list of the u3 expert GEMMs: {expert, first row} of every MoE3GemmInt3Gemm::TILE_ROWS-row tile that holds
@@ -2833,10 +3003,11 @@ public:
     cldnn::event::ptr exec_prefill_gather(cldnn::event::ptr ret_event,
                                           typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                           int total_rows,
-                                          bool quantize) const {
+                                          bool quantize,
+                                          memory::ptr output = nullptr) const {
         const auto& intermediates_memories = instance.get_intermediates_memories();
         auto hidden_states = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
-        auto gemm_input = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
+        auto gemm_input = output ? output : intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
         if (!quantize) {
             auto& gather = MoE3GemmSwigluPrefillGather::is_vector_aligned(*hidden_states) ? *grouped_gemm_prefill_gather_aligned : *grouped_gemm_prefill_gather;
             return exec_gather_rows(ret_event, instance, gather, MoeGatherRows::hidden_states, hidden_states, gemm_input, total_rows);
@@ -2920,7 +3091,6 @@ public:
 
         auto [hidden_states_mem_ptr, hidden_states_layout] = get_input_info(instance, static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
         auto token_num = get_seq_len(hidden_states_layout);
-        const auto& intermediates_memories = instance.get_intermediates_memories();
         int total_gathered_tokens = static_cast<int>(token_num) * static_cast<int>(config.top_k);
 
         if (impl == MoeGemmImpl::int3_grouped_gemm) {
@@ -2932,6 +3102,14 @@ public:
         // ----------------------------------------------------------------
         // Step 6: scatter_reduce – weighted accumulate into output
         // ----------------------------------------------------------------
+        return exec_prefill_scatter_reduce(ret_event, instance, scratch, token_num);
+    }
+
+    cldnn::event::ptr exec_prefill_scatter_reduce(cldnn::event::ptr ret_event,
+                                                  typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                                  scratch_buffers& scratch,
+                                                  size_t token_num) {
+        const auto& intermediates_memories = instance.get_intermediates_memories();
         {
             auto [local_threads_count, batches_per_thread, _unused] =
                 calc_thread_count(const_cast<RuntimeParams&>(*instance.get_impl_params()), 4, _hidden_size);
@@ -2958,16 +3136,33 @@ public:
                                                scratch_buffers& scratch,
                                                MoeGemmImpl impl,
                                                int total_gathered_tokens,
-                                               int max_tokens_per_expert) {
+                                               int max_tokens_per_expert,
+                                               int row_begin = 0,
+                                               int row_count = -1) {
         auto& dnn_stream = stream.get_onednn_stream();
         const auto& intermediates_memories = instance.get_intermediates_memories();
         auto hidden_states_layout = instance.get_impl_params()->input_layouts[static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)];
         const bool dyn_quan = uses_dyn_quan(impl, get_seq_len(hidden_states_layout));
 
+        // A row window runs the GEMMs on rows [row_begin, row_begin + row_count) of the scratch buffers only
+        const bool windowed = row_count >= 0;
+        OPENVINO_ASSERT(!(windowed && dyn_quan), "MoE grouped GEMM row windows do not support dynamically quantized activations");
+        auto window = [&](const memory::ptr& mem) -> memory::ptr {
+            if (!windowed) {
+                return mem;
+            }
+            const auto mem_layout = mem->get_layout();
+            const size_t cols = mem_layout.get_shape()[1];
+            return instance.get_network().get_engine().create_subbuffer(
+                *mem,
+                cldnn::layout(ov::Shape{static_cast<size_t>(row_count), cols}, mem_layout.data_type, cldnn::format::bfyx),
+                static_cast<size_t>(row_begin) * cols * ov::element::Type(mem_layout.data_type).size());
+        };
+
         // ----------------------------------------------------------------
         // Step 2: GPU gather – reorder input tokens sorted by expert
         // ----------------------------------------------------------------
-        ret_event = exec_prefill_gather(ret_event, instance, total_gathered_tokens, dyn_quan);
+        ret_event = exec_prefill_gather(ret_event, instance, windowed ? row_count : total_gathered_tokens, dyn_quan, windowed ? window(scratch.x) : nullptr);
 
         // In OTD mode, ensure gather OCL kernel completes before OneDNN reads scratch.x.
         // Non-OTD relies on the in-order queue's implicit ordering.
@@ -3067,14 +3262,18 @@ public:
         }
 
         // up GEMM: [total, hidden] * W_up[E,hidden,inter] -> [total, inter]
-        exec_gemm(1, gk.up_prim, gk.up_pd, scratch.x, scratch.up, gk.up_scale_md, gk.up_zp_md, nullptr, nullptr, {});
+        const auto x_rows = window(scratch.x);
+        const auto up_rows = window(scratch.up);
+        const auto gate_rows = window(scratch.gate);
+        const auto y_rows = window(scratch.y);
+        exec_gemm(1, gk.up_prim, gk.up_pd, x_rows, up_rows, gk.up_scale_md, gk.up_zp_md, nullptr, nullptr, {});
 
         // gate GEMM with fused post-ops: gate_output = activation(X * W_gate) * up_output
         // Result written to scratch.gate, ready for down GEMM.
-        exec_gemm(0, gk.gate_prim, gk.gate_pd, scratch.x, scratch.gate, gk.gate_scale_md, gk.gate_zp_md, scratch.up, nullptr, {});
+        exec_gemm(0, gk.gate_prim, gk.gate_pd, x_rows, gate_rows, gk.gate_scale_md, gk.gate_zp_md, up_rows, nullptr, {});
 
         // down GEMM: [total, inter] * W_down[E,inter,hidden] -> [total, hidden]
-        exec_gemm(2, gk.down_prim, gk.down_pd, scratch.gate, scratch.y, gk.down_scale_md, gk.down_zp_md, nullptr, nullptr, {});
+        exec_gemm(2, gk.down_prim, gk.down_pd, gate_rows, y_rows, gk.down_scale_md, gk.down_zp_md, nullptr, nullptr, {});
 
         // Ensure all grouped GEMMs complete before scatter_reduce (OTD sync)
         on_after_grouped_gemm(stream);
