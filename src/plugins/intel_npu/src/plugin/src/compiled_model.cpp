@@ -146,6 +146,10 @@ void CompiledModel::export_model(std::ostream& stream) const {
     }
 
     // Plain raw blob. It should never be encrypted, there's no use case for that.
+    const bool isNullEncryption = !(config.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
+                                    config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt != nullptr);
+    OPENVINO_ASSERT(isNullEncryption, "A raw blob should not be encrypted or decrypted");
+
     _graph->export_main_blob([&stream](ov::util::MemoryView data) {
         stream.write(reinterpret_cast<const char*>(data.data()), data.size());
         OPENVINO_ASSERT(stream, "Stream invalidated during blob writing");

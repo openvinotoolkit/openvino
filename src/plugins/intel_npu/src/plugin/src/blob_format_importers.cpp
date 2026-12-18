@@ -224,7 +224,11 @@ private:
     /**
      * @brief No operation. The raw blob should never be encrypted, there's no use case for that.
      */
-    void decrypt_schedules() override {}
+    void decrypt_schedules() override {
+        const bool is_null_decryption = !(m_config.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
+                                          m_config.get<CACHE_ENCRYPTION_CALLBACKS>().decrypt != nullptr);
+        OPENVINO_ASSERT(is_null_decryption, "A raw blob should not be encrypted or decrypted");
+    }
 
     ov::Tensor extract_main_schedule() const override {
         return m_main_schedule;
