@@ -104,6 +104,16 @@ public:
 #define CASE_GATHER_ND_FP32_6D_3 data_types::f32, format::bfwzyx, { 5, 4, 6, 7, 2, 2 }, format::bfzyx, { 5, 4, 1, 2, 2 }, format::bfyx, { 80, 6, 1, 1 }, 5, 5, 4, data_types::f32, format::bfyx
 #define CASE_GATHER_ND_FP32_6D_4 data_types::f32, format::bfwzyx, { 5, 4, 6, 3, 2, 2 }, format::bfwzyx, { 5, 4, 1, 3, 2, 2 }, format::bfyx, { 240, 1, 1, 1 }, 5, 6, 5, data_types::f32, format::bfyx
 
+#define CASE_GATHER_ND_BF16_4D_1 data_types::bf16, format::bfyx, { 6, 7, 9, 8 }, format::bfyx, { 3, 1, 1, 1 }, format::bfyx, { 3, 7, 9, 8 }, 6, 2, 0, data_types::bf16, format::bfyx
+#define CASE_GATHER_ND_BF16_4D_2 data_types::bf16, format::bfyx, { 6, 7, 9, 8 }, format::bfyx, { 6, 1, 1, 1 }, format::bfyx, { 6, 8, 1, 9 }, 6, 2, 1, data_types::bf16, format::bfyx
+#define CASE_GATHER_ND_BF16_4D_3 data_types::bf16, format::bfyx, { 5, 4, 7, 2 }, format::bfyx, { 5, 4, 1, 2 }, format::bfyx, { 40, 1, 1, 1 }, 6, 4, 3, data_types::bf16, format::bfyx
+
+#define CASE_GATHER_ND_BF16_5D_1 data_types::bf16, format::bfzyx, { 5, 6, 7, 8, 5 }, format::bfyx, { 5, 1, 1, 1 }, format::bfzyx, { 5, 6, 7, 8, 5 }, 5, 2, 0, data_types::bf16, format::bfyx
+#define CASE_GATHER_ND_BF16_5D_6 data_types::bf16, format::bfzyx, { 5, 4, 7, 4, 4 }, format::bfzyx, { 5, 4, 1, 1, 3 }, format::bfzyx, { 20, 3, 7, 4, 1 }, 4, 5, 2, data_types::bf16, format::bfyx
+
+#define CASE_GATHER_ND_BF16_6D_1 data_types::bf16, format::bfwzyx, { 5, 4, 6, 7, 8, 5 }, format::bfyx, { 5, 4, 2, 2 }, format::bfyx, { 20, 2, 6, 7 }, 5, 4, 2, data_types::bf16, format::bfyx
+#define CASE_GATHER_ND_BF16_6D_4 data_types::bf16, format::bfwzyx, { 5, 4, 6, 3, 2, 2 }, format::bfwzyx, { 5, 4, 1, 3, 2, 2 }, format::bfyx, { 240, 1, 1, 1 }, 5, 6, 5, data_types::bf16, format::bfyx
+
 class gather_nd_quantize : public GatherNDPrimitiveFusingTest {};
 TEST_P(gather_nd_quantize, basic) {
     auto p = GetParam();
@@ -193,7 +203,8 @@ TEST_P(gather_nd_activation_scale_eltwise, basic) {
         reorder("reorder_bfyx", input_info("eltwise"), p.default_format, data_types::f32)
     );
 
-    tolerance = 1e-5f;
+    // The non-fused reference rounds every intermediate result to bf16, the fused kernel only the final one.
+    tolerance = p.data_type == data_types::bf16 ? 1e-2f : 1e-5f;
     execute(p);
 }
 
@@ -229,4 +240,12 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, gather_nd_activation_scale_eltwise, ::test
     gather_nd_test_params{ CASE_GATHER_ND_FP32_6D_2, 2, 5 },
     gather_nd_test_params{ CASE_GATHER_ND_FP32_6D_3, 2, 5 },
     gather_nd_test_params{ CASE_GATHER_ND_FP32_6D_4, 2, 5 },
+
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_4D_1, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_4D_2, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_4D_3, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_5D_1, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_5D_6, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_6D_1, 2, 5 },
+    gather_nd_test_params{ CASE_GATHER_ND_BF16_6D_4, 2, 5 },
 }));
