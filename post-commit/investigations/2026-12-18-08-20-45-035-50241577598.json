@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-18-08-20-45-035-50241577598",
+  "timestamp": "2026-12-18T08:20:45Z",
+  "run_id": "50241577598",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50241577598",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "953b625c6d0d93f65937f8d72c9c74344fb80653",
+  "pr_number": "39719",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39719",
+  "author": "sunxiaoxia2022",
+  "category": "Network",
+  "title": "OpenVINO GenAI wheel build fails: CMake FetchContent download of pybind11 v3.0.1 returns GitHub HTTP 504",
+  "signature": "CMake FetchContent download of pybind11 v3.0.1 tarball from github.com fails with HTTP 504 Gateway Time-out (curl status_code 22): CMake configure of openvino.genai wheel aborts during py_build_cmake metadata generation|Network",
+  "signature_hash": "321be2ff411eb820",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "OpenVINO GenAI / OpenVINO GenAI",
+      "conclusion": "failure",
+      "symptom": "Build GenAI wheel fails at CMake configure because the pybind11 v3.0.1 tarball download from github.com returned HTTP 504; the wheel upload steps then find no *.whl files"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Overall status aggregator fails only because the OpenVINO GenAI job failed"
+    }
+  ],
+  "key_errors": [
+    "-- [download 0% complete]\n  CMake Error at pybind11-subbuild/pybind11-populate-prefix/src/pybind11-populate-stamp/download-pybind11-populate.cmake:170 (message):\n    Each download failed!\n      error: downloading 'https://github.com/pybind/pybind11/archive/refs/tags/v3.0.1.tar.gz' failed\n            status_code: 22\n            status_string: \"HTTP response code said error\"",
+    "The requested URL returned error: 504",
+    "gmake[2]: *** [CMakeFiles/pybind11-populate.dir/build.make:100: pybind11-populate-prefix/src/pybind11-populate-stamp/pybind11-populate-download] Error 1",
+    "##[error]py_build_cmake.common:Subprocess failed",
+    "py_build_cmake.common.FormattedErrorMessage: ❌ CMake failed: -- Configuring incomplete, errors occurred!",
+    "error: metadata-generation-failed",
+    "[VERBOSE] No files matched search path '/__w/openvino/openvino/build/*.whl', applying if-no-files-found: 'error'",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The OpenVINO GenAI job builds the openvino.genai Python wheel through py_build_cmake. CMake FetchContent (pybind11-subbuild) downloaded https://github.com/pybind/pybind11/archive/refs/tags/v3.0.1.tar.gz at 07:36:22Z. github.com's edge returned HTTP 504 Gateway Time-out (curl status_code 22) at 0% progress, and the log shows no retry. CMake configure therefore aborted, metadata generation failed, no *.whl was produced, and the upload steps failed with if-no-files-found: error. The overall status job failed only because it aggregates job results. The triggering commit 953b625 (#39719, CPU thread-binding and performance change under src/inference and src/plugins/intel_cpu) does not touch the GenAI build or the pybind11 fetch, so the cause is a transient external GitHub gateway timeout, not the code change.",
+  "reproduction_steps": "Not reproducible outside CI in a reliable way; it depends on github.com availability at download time. To approximate locally, run the 'Build GenAI wheel' step (py_build_cmake build of openvino.genai with ENABLE_PYTHON=ON) with network access to https://github.com/pybind/pybind11/archive/refs/tags/v3.0.1.tar.gz blocked or returning 504.",
+  "recommended_actions": [
+    "Re-run the failed 'OpenVINO GenAI' job; the 504 is transient and no code change is indicated.",
+    "Make the pybind11 dependency resilient to github.com outages: prefer the pybind11 package already available in the build environment via find_package, or add retry or mirror logic for the FetchContent download in the openvino.genai build (workflow: .github/workflows/job_genai.yml).",
+    "Optionally make the upload steps report a clearer message when no wheel is produced, instead of only if-no-files-found: error."
+  ],
+  "prevention_strategies": "Prefer find_package for pybind11 with FetchContent only as a fallback, cache the pybind11 tarball, and add retry logic for network downloads performed during CMake configure.",
+  "historical_context": "Related Network signatures: 1ad44da714f0cb69 (node-api-headers FetchContent HTTP2 framing error), ccb160c523d99c6f (pcre2 FetchContent HTTP 618 during py_build_cmake wheel build), 8788a3eff93ab889 (openvino.genai git clone HTTP 504). This is the first recorded pybind11 FetchContent 504; no existing pattern shares its signature hash. Note: the GitHub API reports run attempt 2 as in progress; this investigation analyzes attempt 1 (the pre-downloaded logs)."
+}

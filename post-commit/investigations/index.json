@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 255,
+  "total": 256,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2620,6 +2620,17 @@
       "category": "Flaky Test",
       "signature_hash": "b878ff5ddae8734f",
       "commit_sha": "8c14ee8ae5b163c1f24072a05998a9f380af489b"
+    },
+    {
+      "investigation_id": "2026-12-18-08-20-45-035-50241577598",
+      "run_id": "50241577598",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50241577598",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-18T08:20:45Z",
+      "title": "OpenVINO GenAI wheel build fails: CMake FetchContent download of pybind11 v3.0.1 returns GitHub HTTP 504",
+      "category": "Network",
+      "signature_hash": "321be2ff411eb820",
+      "commit_sha": "953b625c6d0d93f65937f8d72c9c74344fb80653"
     }
   ]
 }

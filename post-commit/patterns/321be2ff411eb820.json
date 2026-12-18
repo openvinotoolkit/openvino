@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "CMake FetchContent download of pybind11 v3.0.1 tarball from github.com fails with HTTP 504 Gateway Time-out (curl status_code 22): CMake configure of openvino.genai wheel aborts during py_build_cmake metadata generation|Network",
+  "signature_hash": "321be2ff411eb820",
+  "title": "OpenVINO GenAI wheel build fails: CMake FetchContent download of pybind11 v3.0.1 returns GitHub HTTP 504",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-18T08:20:45Z",
+  "last_seen": "2026-12-18T08:20:45Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50241577598"
+  ],
+  "affected_commits": [
+    "953b625c6d0d93f65937f8d72c9c74344fb80653"
+  ],
+  "recent_timestamps": [
+    "2026-12-18T08:20:45Z"
+  ]
+}
