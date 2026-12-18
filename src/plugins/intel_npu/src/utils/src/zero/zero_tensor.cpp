@@ -296,6 +296,20 @@ void ZeroTensor::set_shape(ov::Shape new_shape) {
         OPENVINO_ASSERT(_user_tensor == nullptr,
                         "set_shape is not supported. Tensor re-allocation is not allowed for imported tensors.");
 
+        // Check against the driver's allocation limit here, before calling into ZeroMem, so a rejected growth
+        // reports the offending shape rather than just the raw byte count. A driver-reported 0 means the limit is
+        // unavailable (e.g. a failed RAM query), not a genuine zero-byte limit: skip this check and leave it to
+        // zeMemAllocHost to determine actual availability.
+        const uint64_t maxAllocSize = _init_structs->getMaxMemAllocSize();
+        OPENVINO_ASSERT(maxAllocSize == 0 || get_byte_size() <= maxAllocSize,
+                        "Cannot set shape ",
+                        _shape,
+                        " for the tensor: requires ",
+                        get_byte_size(),
+                        " bytes, which exceeds the driver's maximum single allocation size of ",
+                        maxAllocSize,
+                        " bytes");
+
         _mem_ref.reset();
         _ptr = nullptr;
 
