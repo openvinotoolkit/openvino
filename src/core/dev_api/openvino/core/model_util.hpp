@@ -95,4 +95,11 @@ OPENVINO_API void set_tensors_names(const AutoTag&,
                                     const TensorNamesMap& inputs_names = {},
                                     const TensorNamesMap& outputs_names = {});
 
+/** @brief Checks whether the model friendly name was set explicitly.
+ *
+ * @param model Model to check.
+ * @return True if the friendly name differs from the generated unique name.
+ */
+OPENVINO_API bool is_friendly_name_set(const Model& model);
+
 }  // namespace ov::util

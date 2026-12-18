@@ -216,4 +216,15 @@ TEST_F(ModelUtilTest, auto_set_missing_output_tensors_names) {
     EXPECT_FALSE(mismatch_error) << *mismatch_error;
 }
 
+TEST_F(ModelUtilTest, friendly_name_is_set_only_when_given) {
+    EXPECT_TRUE(util::is_friendly_name_set(*make_model_with_named_nodes()));
+
+    auto model = make_model_without_tensor_names();
+    model->set_friendly_name("");
+    EXPECT_FALSE(util::is_friendly_name_set(*model));
+
+    model->set_friendly_name("org/model");
+    EXPECT_TRUE(util::is_friendly_name_set(*model));
+}
+
 }  // namespace ov::test

@@ -272,7 +272,6 @@ ov::hetero::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model
                                          const Configuration& cfg)
     : ov::ICompiledModel(model, plugin, context),
       m_cfg(cfg),
-      m_name(model->get_friendly_name()),
       m_loaded_from_cache(false),
       m_mapping_info(mapping_info) {
     try {
@@ -390,7 +389,6 @@ ov::hetero::CompiledModel::CompiledModel(std::istream& model,
                                          const bool loaded_from_cache)
     : ov::ICompiledModel(nullptr, plugin),
       m_cfg(cfg),
-      m_name(),
       m_loaded_from_cache(loaded_from_cache) {
     const auto start = model.tellg();
     if (auto reader = ov::runtime::hsm::Reader::open(model)) {
@@ -423,7 +421,7 @@ ov::hetero::CompiledModel::CompiledModel(std::istream& model,
     using namespace ov::util::pugixml;
 
     pugi::xml_node heteroNode = heteroXmlDoc.document_element();
-    m_name = get_str_attr(heteroNode, "name");
+    set_model_name(get_str_attr(heteroNode, "name"));
     const auto version_attr = heteroNode.attribute(HETERO_BLOB_FORMAT_VERSION_ATTR);
     std::uint32_t blob_format_version = 1;
     if (version_attr) {
@@ -507,7 +505,6 @@ ov::hetero::CompiledModel::CompiledModel(const ov::Tensor& model,
                                          const bool loaded_from_cache)
     : ov::ICompiledModel(nullptr, plugin),
       m_cfg(cfg),
-      m_name(),
       m_loaded_from_cache(loaded_from_cache) {
     auto reader = ov::runtime::hsm::Reader::open(static_cast<const std::byte*>(model.data()), model.get_byte_size());
     OPENVINO_ASSERT(reader, "[HETERO] Cannot import compiled blob: invalid HSM container.");
@@ -536,7 +533,7 @@ void ov::hetero::CompiledModel::import_container(const ov::runtime::hsm::Reader&
         hetero_xml_doc.load_string(read_hsm_string(handler.metadata().section).c_str()).status == pugi::status_ok,
         "Failed to read Hetero device xml header");
     const auto hetero_node = hetero_xml_doc.document_element();
-    m_name = get_str_attr(hetero_node, "name");
+    set_model_name(get_str_attr(hetero_node, "name"));
     m_cfg = hetero_read_config(hetero_node, m_cfg);
 
     std::vector<std::string> devices;
@@ -654,7 +651,7 @@ ov::Any ov::hetero::CompiledModel::get_property(const std::string& name) const {
         }
         return all_devices;
     } else if (ov::model_name == name) {
-        return decltype(ov::model_name)::value_type(m_name);
+        return decltype(ov::model_name)::value_type(std::string(get_model_name()));
     } else if (ov::loaded_from_cache == name) {
         return decltype(ov::loaded_from_cache)::value_type{m_loaded_from_cache};
     } else if (ov::optimal_number_of_infer_requests == name) {
@@ -725,7 +722,8 @@ void ov::hetero::CompiledModel::set_inputs_and_outputs() {
 void ov::hetero::CompiledModel::export_container(std::ostream& model_stream) const {
     pugi::xml_document doc;
     auto hetero_node = doc.append_child("hetero");
-    hetero_node.append_attribute("name").set_value(m_name.c_str());
+    const auto model_name = get_model_name();
+    hetero_node.append_attribute("name").set_value(model_name.data(), model_name.size());
     hetero_write_metadata(hetero_node, m_mapping_info, m_compiled_submodels, m_cfg);
     std::ostringstream metadata;
     doc.save(metadata, nullptr, pugi::format_raw);
@@ -794,7 +792,8 @@ void ov::hetero::CompiledModel::export_model(std::ostream& model_stream) const {
 
     pugi::xml_document doc;
     auto heteroNode = doc.append_child("hetero");
-    heteroNode.append_attribute("name").set_value(m_name.c_str());
+    const auto model_name = get_model_name();
+    heteroNode.append_attribute("name").set_value(model_name.data(), model_name.size());
     heteroNode.append_attribute(HETERO_BLOB_FORMAT_VERSION_ATTR).set_value(HETERO_BLOB_FORMAT_VERSION);
     hetero_write_metadata(heteroNode, m_mapping_info, m_compiled_submodels, m_cfg);
 
