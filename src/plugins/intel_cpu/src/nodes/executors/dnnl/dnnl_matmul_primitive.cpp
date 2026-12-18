@@ -497,12 +497,19 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
 
     // fill batches
     for (size_t i = 0; i < inDims0.size() - 2; i++) {
-        if (outDims[i] != Shape::UNDEFINED_DIM) {
+        if (hasBatchBroadcast) {
             if (inDims0[i] == Shape::UNDEFINED_DIM) {
-                inDims0[i] = hasBatchBroadcast ? lowDummy(minDims0[i], maxDims0[i]) : outDims[i];
+                inDims0[i] = lowDummy(minDims0[i], maxDims0[i]);
             }
             if (inDims1[i] == Shape::UNDEFINED_DIM) {
-                inDims1[i] = hasBatchBroadcast ? lowDummy(minDims1[i], maxDims1[i]) : outDims[i];
+                inDims1[i] = lowDummy(minDims1[i], maxDims1[i]);
+            }
+        } else if (outDims[i] != Shape::UNDEFINED_DIM) {
+            if (inDims0[i] == Shape::UNDEFINED_DIM) {
+                inDims0[i] = outDims[i];
+            }
+            if (inDims1[i] == Shape::UNDEFINED_DIM) {
+                inDims1[i] = outDims[i];
             }
         } else {
             fillDummy(i, i, batchFallback);

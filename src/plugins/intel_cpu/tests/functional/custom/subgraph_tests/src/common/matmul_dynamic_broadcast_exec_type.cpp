@@ -90,5 +90,22 @@ TEST(smoke_MatMulDynamicBroadcastExecType, F16DynamicBatchRangeKeepsSupportedSha
     EXPECT_EQ(dynamic_exec_type, static_exec_type);
 }
 
+TEST(smoke_MatMulDynamicBroadcastExecType, F16AsymmetricDynamicBatchRangeKeepsSupportedShape) {
+    if (!intel_cpu::hasHardwareSupport(element::f16)) {
+        GTEST_SKIP() << "Host does not support f16 inference.";
+    }
+
+    const auto static_exec_type =
+        get_matmul_exec_type({2, 4, 32, 32}, {1, 1, 32, 16}, {2, 4, 32, 32}, {1, 1, 32, 16}, element::f16);
+    const auto dynamic_exec_type = get_matmul_exec_type(PartialShape{Dimension(2, 4), 4, 32, 32},
+                                                        PartialShape{Dimension(1, 4), 1, 32, 16},
+                                                        {2, 4, 32, 32},
+                                                        {1, 1, 32, 16},
+                                                        element::f16);
+
+    EXPECT_FALSE(static_exec_type.empty());
+    EXPECT_EQ(dynamic_exec_type, static_exec_type);
+}
+
 }  // namespace
 }  // namespace ov::test
