@@ -682,8 +682,10 @@ bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>&
             next_node = convert_targets.begin()->get_node();
         }
     }
-    if (ov::is_type_any_of<ov::op::v0::MatMul, ov::op::internal::MOE, ov::op::internal::GatherMatmulCompressed, ov::op::internal::GroupedMatMulCompressed>(
-            next_node)) {
+    if (ov::is_type_any_of<ov::op::v0::MatMul,
+                           ov::op::internal::MOE,
+                           ov::op::internal::GatherMatmulCompressed,
+                           ov::op::internal::GroupedMatMulCompressed>(next_node)) {
         return false;
     }
     return sincos_constants.count(node.get()) == 0;
