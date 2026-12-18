@@ -28,12 +28,17 @@
 
 namespace ov::test {
 
+namespace {
+
 constexpr char execution_failure[] = "Injected failure after evaluating the dynamic prefix";
 constexpr float failing_input_sum = 36.0f;
 
 class ThrowOnSum : public ov::op::Op {
 public:
-    OPENVINO_OP("ThrowOnSum");
+    const ov::DiscreteTypeInfo& get_type_info() const override {
+        static const ov::DiscreteTypeInfo type_info{"ThrowOnSum", "extension", &ov::op::Op::get_type_info_static()};
+        return type_info;
+    }
 
     explicit ThrowOnSum(const ov::Output<ov::Node>& input) : Op({input}) {
         constructor_validate_and_infer_types();
@@ -59,7 +64,13 @@ public:
     }
 };
 
-namespace {
+// ReadyDynamic requires at least 10 executable nodes per sync point and two available threads.
+// Keep the Softmax chains and thread configuration below to exercise that path. With fewer
+// available threads or a sequential backend, ParallelUpdate still tests recovery, but not parallel preparation.
+constexpr size_t parallel_padding_nodes = 12;
+const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32),
+                        ov::inference_num_threads(2),
+                        ov::streams::num(1)};
 
 std::shared_ptr<ov::Node> sum(const ov::Output<ov::Node>& input) {
     auto axes = ov::op::v0::Constant::create(ov::element::i64, {2}, {0, 1});
@@ -81,7 +92,7 @@ std::shared_ptr<ov::Model> make_model(bool parallel_update) {
     std::shared_ptr<ov::Node> output = std::make_shared<ov::op::v1::Add>(relu, zero_sum(probe));
     if (parallel_update) {
         ov::Output<ov::Node> padding = data;
-        for (size_t index = 0; index < 12; ++index) {
+        for (size_t index = 0; index < parallel_padding_nodes; ++index) {
             padding = std::make_shared<ov::op::v8::Softmax>(padding, 1);
         }
         output = std::make_shared<ov::op::v1::Add>(output, zero_sum(padding));
@@ -111,9 +122,9 @@ class FailedInferRecoveryCPUTest : public testing::TestWithParam<bool> {};
 TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterShapeInferenceFailure) {
     ov::Core core;
     const auto model = make_model(GetParam());
-    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_CPU);
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_CPU, config);
     auto request = compiled.create_infer_request();
-    auto reference = core.compile_model(model, ov::test::utils::DEVICE_CPU).create_infer_request();
+    auto reference = core.compile_model(model, ov::test::utils::DEVICE_CPU, config).create_infer_request();
     const auto expected = infer(reference, 1);
 
     ov::test::utils::compare(expected, infer(request, 1), 0.0, 0.0);
@@ -132,14 +143,11 @@ TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterExecutionFailure) {
     auto checked_sum = std::make_shared<ThrowOnSum>(sum(relu));
     ov::Output<ov::Node> output = std::make_shared<ov::op::v1::Add>(data, checked_sum);
     if (GetParam()) {
-        for (size_t index = 0; index < 12; ++index) {
+        for (size_t index = 0; index < parallel_padding_nodes; ++index) {
             output = std::make_shared<ov::op::v8::Softmax>(output, 1);
         }
     }
     auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{data});
-    const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32),
-                            ov::inference_num_threads(2),
-                            ov::streams::num(1)};
     auto request = core.compile_model(model, ov::test::utils::DEVICE_CPU, config).create_infer_request();
     auto reference = core.compile_model(model, ov::test::utils::DEVICE_CPU, config).create_infer_request();
     set_data(reference, 1);

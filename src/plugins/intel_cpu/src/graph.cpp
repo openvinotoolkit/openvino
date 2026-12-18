@@ -1598,6 +1598,7 @@ public:
             parallel_set_max_nested_levels(origin_nested_levels);
         }
 
+        // If both sections fail, propagate only the shape error and discard the parameter error.
         if (shapesError) {
             std::rethrow_exception(shapesError);
         }
