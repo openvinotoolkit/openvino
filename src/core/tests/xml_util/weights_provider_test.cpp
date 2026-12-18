@@ -97,7 +97,7 @@ TEST(WeightsProviderTest, buffer_provider_region_out_of_range_throws) {
 }
 
 TEST(WeightsProviderTest, buffer_provider_without_buffer_throws) {
-    ov::util::BufferWeightsProvider provider(std::shared_ptr<ov::util::IBuffer>{});
+    ov::util::BufferWeightsProvider provider(std::shared_ptr<ov::util::IMutableBuffer>{});
 
     EXPECT_THROW(std::ignore = provider.size(), ov::Exception);
     EXPECT_THROW(std::ignore = provider.make_region(0, 0), ov::Exception);

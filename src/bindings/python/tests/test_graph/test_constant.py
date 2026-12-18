@@ -926,24 +926,3 @@ def test_string_constant_with_shared_memory():
 def test_string_constant_not_encodable(value):
     with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
         ops.constant(value)
-
-
-@pytest.mark.parametrize("view_getter", [lambda c: c.tensor_view, lambda c: c.get_tensor_view()])
-def test_constant_tensor_view_data_is_read_only(view_getter):
-    arr = np.arange(6, dtype=np.float32).reshape(2, 3)
-    ov_const = ops.constant(arr)
-
-    data = view_getter(ov_const).data
-
-    assert np.array_equal(data, arr)
-    assert not data.flags.writeable
-    with pytest.raises(ValueError, match="read-only"):
-        data[0, 0] = 1.0
-
-
-def test_constant_tensor_view_string_data():
-    ov_const = ops.constant(np.array(["open", "vino"], dtype=str))
-    view = ov_const.tensor_view
-
-    assert view.str_data.tolist() == ["open", "vino"]
-    assert view.bytes_data.tolist() == [b"open", b"vino"]

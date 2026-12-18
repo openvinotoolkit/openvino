@@ -202,7 +202,8 @@ Strides calc_byte_strides(const Shape& shape, const element::Type& et) {
 }
 
 // The weight sharing descriptor is provided by SharedBuffer, so a raw mapping is wrapped like any file backed buffer.
-std::shared_ptr<ov::util::IBuffer> with_weight_sharing_descriptor(std::shared_ptr<ov::util::IBuffer> data) {
+std::shared_ptr<ov::util::IMutableBuffer> with_weight_sharing_descriptor(
+    std::shared_ptr<ov::util::IMutableBuffer> data) {
     if (auto mapped = std::dynamic_pointer_cast<ov::MappedMemory>(data)) {
         return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapped->data(),
                                                                                      mapped->size(),
@@ -273,14 +274,13 @@ void Constant::allocate_buffer(bool memset_allocation) {
         m_data = std::make_shared<StringAlignedBuffer>(m_shape_size, *byte_size, host_alignment(), memset_allocation);
     } else {
         constexpr uint8_t init_value = 0;
-        auto buffer = std::make_shared<AlignedBuffer>(*byte_size, host_alignment());
-        m_data = buffer;
+        m_data = std::make_shared<AlignedBuffer>(*byte_size, host_alignment());
 
         // AlignedBuffer allocates 1 byte for empty constants, and we set it to zero
         if (memset_allocation || *byte_size == 0) {
-            std::memset(buffer->data(), init_value, buffer->size());
+            std::memset(m_data->data(), init_value, m_data->size());
         } else {
-            set_unused_bits(buffer->data());
+            set_unused_bits(m_data->data());
         }
     }
 }
@@ -314,7 +314,7 @@ Constant::Constant(const element::Type& type, const Shape& shape, const void* da
     }
 }
 
-Constant::Constant(const element::Type& type, const Shape& shape, std::shared_ptr<ov::util::IBuffer> data)
+Constant::Constant(const element::Type& type, const Shape& shape, std::shared_ptr<ov::util::IMutableBuffer> data)
     : m_element_type(type),
       m_shape(shape),
       m_byte_strides(calc_byte_strides(m_shape, m_element_type)),
@@ -421,12 +421,7 @@ const void* Constant::get_data_ptr() const {
 }
 
 void* Constant::get_data_ptr_nc() {
-    if (!m_data) {
-        return nullptr;
-    }
-    const auto buffer = dynamic_cast<ov::util::IMutableBuffer*>(m_data.get());
-    OPENVINO_ASSERT(buffer, "Constant buffer is not mutable");
-    return buffer->data();
+    return (m_data ? m_data->data() : nullptr);
 }
 
 struct ValuesToString : ov::element::NotSupported<void> {

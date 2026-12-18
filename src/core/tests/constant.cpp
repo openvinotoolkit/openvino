@@ -2912,49 +2912,6 @@ TEST(constant, copy_of_constant_from_buffer_shares_memory) {
     EXPECT_EQ(reshaped.get_data_ptr(), buffer->data());
 }
 
-namespace {
-class ReadOnlyBuffer final : public ov::util::IBuffer {
-public:
-    explicit ReadOnlyBuffer(size_t size) : m_data(size) {}
-
-    const std::byte* data() const noexcept override {
-        return m_data.data();
-    }
-    size_t size() const noexcept override {
-        return m_data.size();
-    }
-    const ov::util::MemoryProperties& get_properties() const noexcept override {
-        return m_properties;
-    }
-    void hint_evict(size_t, size_t) noexcept override {}
-    ov::util::PrefetchToken hint_prefetch(size_t, size_t) noexcept override {
-        return {};
-    }
-
-private:
-    std::vector<std::byte> m_data;
-    ov::util::MemoryProperties m_properties;
-};
-}  // namespace
-
-TEST(constant, fill_data_on_read_only_buffer_throws) {
-    ov::op::v0::Constant c(element::u8, Shape{4}, std::make_shared<ReadOnlyBuffer>(4));
-
-    EXPECT_THROW(c.fill_data(element::u8, 1), ov::Exception);
-    EXPECT_EQ(c.get_vector<uint8_t>(), vector<uint8_t>(4, 0));
-}
-
-TEST(constant, fill_data_on_writable_storage) {
-    ov::op::v0::Constant own_buffer(element::u8, Shape{4});
-    own_buffer.fill_data(element::u8, 7);
-    EXPECT_EQ(own_buffer.get_vector<uint8_t>(), vector<uint8_t>(4, 7));
-
-    ov::Tensor tensor(element::u8, Shape{4});
-    ov::op::v0::Constant from_tensor(tensor);
-    from_tensor.fill_data(element::u8, 9);
-    EXPECT_EQ(vector<uint8_t>(tensor.data<uint8_t>(), tensor.data<uint8_t>() + 4), vector<uint8_t>(4, 9));
-}
-
 TEST(constant, default_constructed_members_do_not_crash) {
     ov::op::v0::Constant c;
     EXPECT_EQ(c.get_byte_size(), 0u);
