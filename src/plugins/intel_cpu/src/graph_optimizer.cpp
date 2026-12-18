@@ -1028,11 +1028,14 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
             return false;
         }
 
-        // Convolution::canFuse does not fuse a FakeQuantize whose output scale/shift cannot be folded into an ACL
+        // Convolution::canFuse does not fuse a FakeQuantize whose input or output stage cannot be folded into an ACL
         // int8 destination, so the u8 convolution would not run on ACL and the zero point, applied only by ACL,
         // would be dropped. Keep the Subtract in that case.
         const auto* fq = dynamic_cast<const FakeQuantize*>(fakeQuantizeNode.get());
-        if (!fq || !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
+        if (!fq || !canFoldFakeQuantize(fq->getInputScale(),
+                                        fq->getInputShift(),
+                                        fq->getOutputScale(),
+                                        fq->getOutputShift())) {
             return false;
         }
 

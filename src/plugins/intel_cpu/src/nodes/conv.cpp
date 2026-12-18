@@ -603,8 +603,10 @@ bool Convolution::canFuse(const NodePtr& node) const {
     // (see ACLConvolutionExecutor). Floating-point convolutions keep the generic FakeQuantize post-op.
     if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
         if (any_of(getOriginalInputPrecisionAtPort(0), ov::element::u8, ov::element::i8) &&
-            (!canFoldFakeQuantizeInputStage(fq->getInputScale(), fq->getInputShift()) ||
-             !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift()))) {
+            !canFoldFakeQuantize(fq->getInputScale(),
+                                 fq->getInputShift(),
+                                 fq->getOutputScale(),
+                                 fq->getOutputShift())) {
             return false;
         }
     }

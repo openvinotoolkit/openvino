@@ -79,10 +79,8 @@ ACLConvolutionExecutor::ACLConvolutionExecutor(const ConvAttrs& attrs,
             fqOutputShift = fq->outputShift();
 
             // Convolution::canFuse fuses only such FakeQuantize: the destination has a single scale and zero point.
-            OPENVINO_ASSERT(canFoldFakeQuantizeInputStage(fqInputScale, fqInputShift),
-                            "ACLConvolutionExecutor: FakeQuantize input scale/shift cannot be folded");
-            OPENVINO_ASSERT(canFoldFakeQuantizeOutputShift(fqOutputScale, fqOutputShift),
-                            "ACLConvolutionExecutor: FakeQuantize output scale/shift cannot be folded");
+            OPENVINO_ASSERT(canFoldFakeQuantize(fqInputScale, fqInputShift, fqOutputScale, fqOutputShift),
+                            "ACLConvolutionExecutor: FakeQuantize scales/shifts cannot be folded");
 
             // ACL destination quantization supports only per-tensor scale/shift.
             // For per-channel FQ input scales, move channel-wise ratios to weights scales.

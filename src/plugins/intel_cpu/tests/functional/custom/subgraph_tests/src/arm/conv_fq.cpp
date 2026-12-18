@@ -60,6 +60,7 @@ struct QuantizationParams {
     element::Type expectedPrecision;                  // convolution expected precision
     bool perChannelWeightsScale;                      // use per-channel scale on weights
     double absoluteThreshold = 1e-2f;
+    std::vector<size_t> outputFqConstShapes = {};  // constant shapes of the fq after convolution
 };
 
 typedef std::tuple<InputShape,          // input shape
@@ -92,8 +93,11 @@ public:
         }
         results << "_fqShapes=" << ov::util::vector_to_string(quantizationParams.fqConstShapes)
                 << "_withBias=" << withBias << "_withSwish=" << withSwish << "_convolutionType=" << convType
-                << "_perChannelWeightsScale=" << quantizationParams.perChannelWeightsScale
-                << "_targetDevice=" << targetName;
+                << "_perChannelWeightsScale=" << quantizationParams.perChannelWeightsScale;
+        if (!quantizationParams.outputFqConstShapes.empty()) {
+            results << "_outputFqShapes=" << ov::util::vector_to_string(quantizationParams.outputFqConstShapes);
+        }
+        results << "_targetDevice=" << targetName;
 
         return results.str();
     }
@@ -195,11 +199,11 @@ protected:
         auto fq_after = ov::test::utils::make_fake_quantize(fqInput,
                                                             inputPrecision,
                                                             256,
-                                                            {},
-                                                            {outputIntervals[0][0]},
-                                                            {outputIntervals[1][0]},
-                                                            {outputIntervals[2][0]},
-                                                            {outputIntervals[3][0]});
+                                                            quantizationParams.outputFqConstShapes,
+                                                            outputIntervals[0],
+                                                            outputIntervals[1],
+                                                            outputIntervals[2],
+                                                            outputIntervals[3]);
 
         if (!withMatMul) {
             function = create_ov_model(inputPrecision, input_params, fq_after, "ConvFQ");
@@ -673,21 +677,49 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
                                             ::testing::Values(utils::DEVICE_CPU)),
                          ConvAndFQChainedI8ZeroPoint::getTestCaseName);
 
+enum class NonFoldableFQ : std::uint8_t {
+    OutputScale,
+    PerChannelOutputScale,
+    PerChannelInputShift,
+    PerChannelInputScaleAndShift,
+};
+
+inline std::ostream& operator<<(std::ostream& os, NonFoldableFQ type) {
+    switch (type) {
+    case NonFoldableFQ::OutputScale:
+        return os << "OutputScale";
+    case NonFoldableFQ::PerChannelOutputScale:
+        return os << "PerChannelOutputScale";
+    case NonFoldableFQ::PerChannelInputShift:
+        return os << "PerChannelInputShift";
+    case NonFoldableFQ::PerChannelInputScaleAndShift:
+        return os << "PerChannelInputScaleAndShift";
+    }
+    return os;
+}
+
+using ConvZeroPointAndNonFoldableFQParams = std::tuple<InputShape,    // input shape
+                                                       NonFoldableFQ  // FakeQuantize ranges
+                                                       >;
+
 /*
- * u8 activations with a per-tensor zero point, and a u8 FakeQuantize whose output scale (0.5) cannot be folded into
- * an ACL int8 destination:
- *   Parameter(u8) -> Subtract(u8 zero point 32) -> 1x1 identity Convolution -> FakeQuantize(u8, [0, 255] -> [0, 127.5])
+ * u8 activations with a per-tensor zero point, and a u8 FakeQuantize that cannot be folded into an ACL int8
+ * destination:
+ *   Parameter(u8) -> Subtract(u8 zero point 32) -> 1x1 identity Convolution -> FakeQuantize(u8)
+ * - OutputScale: [0, 255] -> [0, 127.5], the output scale is 0.5;
+ * - PerChannelInputShift: per-channel input ranges -> [0, 255], the input shift differs across channels.
  * Such a FakeQuantize is not fused into a u8 convolution, so the convolution does not run on ACL int8 and the
  * Subtract must stay in the graph instead of becoming an ACL input zero point.
  * With snippets disabled FakeQuantizeDecomposition does not run, so the FakeQuantize reaches graph fusion as is.
  */
-class ConvZeroPointAndNonFoldableFQ : public testing::WithParamInterface<InputShape>,
+class ConvZeroPointAndNonFoldableFQ : public testing::WithParamInterface<ConvZeroPointAndNonFoldableFQParams>,
                                       virtual public SubgraphBaseTest,
                                       public CPUTestsBase {
 public:
-    static std::string getTestCaseName(const testing::TestParamInfo<InputShape>& obj) {
+    static std::string getTestCaseName(const testing::TestParamInfo<ConvZeroPointAndNonFoldableFQParams>& obj) {
+        const auto& [inputShape, fqType] = obj.param;
         std::ostringstream results;
-        results << "IS=" << obj.param;
+        results << "IS=" << inputShape << "_FQ=" << fqType;
         return results.str();
     }
 
@@ -726,13 +758,35 @@ protected:
                                                           Strides{1, 1},
                                                           op::PadType::EXPLICIT);
 
-        auto fq = ov::test::utils::make_fake_quantize(conv, element::f32, 256, {}, {0.F}, {255.F}, {0.F}, {127.5F});
+        Shape inputShape{};
+        std::vector<float> inputLow{0.F};
+        std::vector<float> inputHigh{255.F};
+        std::vector<float> outputHigh{255.F};
+        switch (std::get<1>(GetParam())) {
+        case NonFoldableFQ::OutputScale:
+            // Output scale 0.5.
+            outputHigh = {127.5F};
+            break;
+        case NonFoldableFQ::PerChannelInputShift:
+            // Input scale 1 and input shifts of 0, -4, -8, -12.
+            inputShape = Shape{1, channels, 1, 1};
+            inputLow = {0.F, 4.F, 8.F, 12.F};
+            inputHigh = {255.F, 259.F, 263.F, 267.F};
+            break;
+        default:
+            OPENVINO_THROW("Unexpected FakeQuantize type: ", std::get<1>(GetParam()));
+        }
+        auto fq = std::make_shared<op::v0::FakeQuantize>(conv,
+                                                         op::v0::Constant::create(element::f32, inputShape, inputLow),
+                                                         op::v0::Constant::create(element::f32, inputShape, inputHigh),
+                                                         op::v0::Constant::create(element::f32, Shape{}, {0.F}),
+                                                         op::v0::Constant::create(element::f32, Shape{}, outputHigh),
+                                                         256);
         std::shared_ptr<Node> result;
         if (reference) {
             result = std::make_shared<op::v0::Convert>(fq, element::u8);
         } else {
-            result = std::make_shared<op::TypeRelaxed<op::v0::FakeQuantize>>(*as_type_ptr<op::v0::FakeQuantize>(fq),
-                                                                             element::u8);
+            result = std::make_shared<op::TypeRelaxed<op::v0::FakeQuantize>>(*fq, element::u8);
         }
         return std::make_shared<Model>(OutputVector{result}, ParameterVector{param}, "ConvZeroPointAndNonFoldableFQ");
     }
@@ -741,7 +795,7 @@ protected:
         targetDevice = utils::DEVICE_CPU;
         configuration.insert(ov::hint::inference_precision(element::f32));
         configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
-        init_input_shapes({GetParam()});
+        init_input_shapes({std::get<0>(GetParam())});
         function = buildModel(false);
         functionRefs = buildModel(true);
     }
@@ -751,8 +805,8 @@ protected:
         const auto input = function->input();
         Tensor tensor(input.get_element_type(), targetInputStaticShapes[0]);
         auto* data = tensor.data<uint8_t>();
-        // Even values in [0, 254], starting at the zero point: below it the result clamps to 0, and (x - 32) / 2 is
-        // an integer, so the u8 result is exact.
+        // Even values in [0, 254], starting at the zero point: below it the result clamps to 0, and (x - 32) / 2 and
+        // x - 32 - inputLow are integers, so the u8 result is exact.
         for (size_t i = 0; i < tensor.get_size(); i++) {
             data[i] = static_cast<uint8_t>((32 + 2 * i) % 256);
         }
@@ -762,15 +816,22 @@ protected:
 
 TEST_P(ConvZeroPointAndNonFoldableFQ, CompareWithRefs) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    // The Subtract stays, so the convolution runs in f32 with the per-channel FakeQuantize fused into it.
+    // oneDNN gemm convolution segfaults on such a post-op: it prepares the post-op rhs arguments on x64 only.
+    if (std::get<1>(GetParam()) == NonFoldableFQ::PerChannelInputShift) {
+        GTEST_SKIP() << "f32 convolution with a per-channel FakeQuantize post-op crashes in oneDNN on ARM";
+    }
     run();
     CheckNumberOfNodesWithType(compiledModel, "Convolution", 1);
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_ConvZeroPointAndNonFoldableFQ_CPU,
-                         ConvZeroPointAndNonFoldableFQ,
-                         ::testing::Values(InputShape{{}, {{1, 4, 4, 4}}},
-                                           InputShape{{-1, 4, -1, -1}, {{1, 4, 4, 4}, {2, 4, 3, 5}}}),
-                         ConvZeroPointAndNonFoldableFQ::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ConvZeroPointAndNonFoldableFQ_CPU,
+    ConvZeroPointAndNonFoldableFQ,
+    ::testing::Combine(::testing::Values(InputShape{{}, {{1, 4, 4, 4}}},
+                                         InputShape{{-1, 4, -1, -1}, {{1, 4, 4, 4}, {2, 4, 3, 5}}}),
+                       ::testing::Values(NonFoldableFQ::OutputScale, NonFoldableFQ::PerChannelInputShift)),
+    ConvZeroPointAndNonFoldableFQ::getTestCaseName);
 
 /*
  * INT8 Convolution followed by an i8 FakeQuantize that ACL int8 convolution cannot apply through its single
@@ -784,27 +845,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvZeroPointAndNonFoldableFQ_CPU,
  * an i8 convolution only if its output is i8 too.
  * With snippets disabled FakeQuantizeDecomposition does not run, so the FakeQuantize reaches graph fusion as is.
  */
-enum class NonFoldableFQ : std::uint8_t {
-    OutputScale,
-    PerChannelOutputScale,
-    PerChannelInputShift,
-    PerChannelInputScaleAndShift,
-};
-
-inline std::ostream& operator<<(std::ostream& os, NonFoldableFQ type) {
-    switch (type) {
-    case NonFoldableFQ::OutputScale:
-        return os << "OutputScale";
-    case NonFoldableFQ::PerChannelOutputScale:
-        return os << "PerChannelOutputScale";
-    case NonFoldableFQ::PerChannelInputShift:
-        return os << "PerChannelInputShift";
-    case NonFoldableFQ::PerChannelInputScaleAndShift:
-        return os << "PerChannelInputScaleAndShift";
-    }
-    return os;
-}
-
 using ConvInt8AndNonFoldableFQParams = std::tuple<InputShape,    // input shape
                                                   NonFoldableFQ  // FakeQuantize ranges
                                                   >;
@@ -978,6 +1018,51 @@ std::vector<QuantizationParams> quantizationParams{
     {unsignedIntervals, unsignedIntervals, {}, expectedConvPrecByUnsignedFQRange, false},  // u8 -> u8, per-tensor
     {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, true},         // i8 -> i8, per-channel
 };
+
+#if defined(OPENVINO_ARCH_ARM64)
+// The FakeQuantize after the convolution has per-channel input scales and a uniform input shift, so it is fused into
+// the ACL int8 convolution: the ratios of the scales to the first one are moved to the weights scale.
+const std::vector<std::vector<float>> perChannelSignedOutputIntervals{{-5.12f, -2.56f, -10.24f, -1.28f},
+                                                                      {5.08f, 2.54f, 10.16f, 1.27f},
+                                                                      {-1.28f},
+                                                                      {1.27f}};
+const std::vector<std::vector<float>> perChannelUnsignedOutputIntervals{{0.f},
+                                                                        {10.2f, 5.1f, 20.4f, 2.55f},
+                                                                        {0.f},
+                                                                        {2.55f}};
+
+std::vector<QuantizationParams> perChannelOutputFQParams{
+    // i8 -> i8, per-tensor weights scale
+    {signedIntervals, perChannelSignedOutputIntervals, {}, element::i8, false, 1e-2, {1, 4, 1, 1}},
+    // i8 -> i8, per-channel weights scale
+    {signedIntervals, perChannelSignedOutputIntervals, {}, element::i8, true, 1e-2, {1, 4, 1, 1}},
+    // u8 -> u8, per-channel weights scale
+    {unsignedIntervals, perChannelUnsignedOutputIntervals, {}, element::u8, true, 1e-2, {1, 4, 1, 1}},
+};
+
+class ConvAndPerChannelFQ : public ConvAndFQ {};
+
+TEST_P(ConvAndPerChannelFQ, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    runAndCheckConvolution();
+    // The output is i8/u8 only if the FakeQuantize is fused into the convolution.
+    const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+    ASSERT_EQ(convolutions.size(), 1u);
+    EXPECT_EQ(convolutions.front()->get_rt_info().at(exec_model_info::OUTPUT_PRECISIONS).as<std::string>(),
+              std::get<QuantizationParams>(GetParam()).expectedPrecision.get_type_name());
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndPerChannelFQ_CPU,
+                         ConvAndPerChannelFQ,
+                         ::testing::Combine(::testing::ValuesIn(inputShapes),
+                                            ::testing::Values(element::f32),
+                                            ::testing::ValuesIn(perChannelOutputFQParams),
+                                            ::testing::Values(false, true),
+                                            ::testing::Values(false),
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         ConvAndPerChannelFQ::getTestCaseName);
+#endif
 
 std::vector<QuantizationParams> mixedOutputQuantizationParams{
     {unsignedIntervals, signedIntervals, {}, expectedConvPrecByUnsignedFQRange, false},  // u8 -> i8
