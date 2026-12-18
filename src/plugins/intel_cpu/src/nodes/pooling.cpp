@@ -652,22 +652,21 @@ bool Pooling::canFuse(const NodePtr& node) const {
             any_of(getOriginalInputPrecisionAtPort(0), ov::element::i8, ov::element::u8)) {
             const auto& inShapeForSel = getInputShapeAtPort(0);
             const auto& outShapeForSel = getOutputShapeAtPort(0);
-            if (inShapeForSel.isDynamic() || outShapeForSel.isDynamic()) {
-                return false;
-            }
-            const auto& inDims = inShapeForSel.getStaticDims();
-            const auto& outDims = outShapeForSel.getStaticDims();
-            if (inDims.size() == outDims.size() && inDims.size() >= 3) {
-                size_t minElems = inDims[0] * inDims[1];
-                for (size_t i = 2; i < inDims.size(); ++i) {
-                    minElems *= std::min(inDims[i], outDims[i]);
-                }
-                const auto dstPrc = node->getOriginalOutputPrecisionAtPort(0);
-                const auto effectiveDstSize =
-                    any_of(dstPrc, ov::element::bf16, ov::element::f16) ? sizeof(float) : dstPrc.size();
-                constexpr size_t avx2Vlen = 32;
-                if (effectiveDstSize > 0 && minElems < avx2Vlen / effectiveDstSize) {
-                    return false;
+            if (inShapeForSel.isStatic() && outShapeForSel.isStatic()) {
+                const auto& inDims = inShapeForSel.getStaticDims();
+                const auto& outDims = outShapeForSel.getStaticDims();
+                if (inDims.size() == outDims.size() && inDims.size() >= 3) {
+                    size_t minElems = inDims[0] * inDims[1];
+                    for (size_t i = 2; i < inDims.size(); ++i) {
+                        minElems *= std::min(inDims[i], outDims[i]);
+                    }
+                    const auto dstPrc = node->getOriginalOutputPrecisionAtPort(0);
+                    const auto effectiveDstSize =
+                        any_of(dstPrc, ov::element::bf16, ov::element::f16) ? sizeof(float) : dstPrc.size();
+                    constexpr size_t avx2Vlen = 32;
+                    if (effectiveDstSize > 0 && minElems < avx2Vlen / effectiveDstSize) {
+                        return false;
+                    }
                 }
             }
         }
