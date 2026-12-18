@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <optional>
 
+#include "compare.hpp"
 #include "dimension_util.hpp"
 #include "openvino/op/interpolate.hpp"
 #include "utils.hpp"

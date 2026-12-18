@@ -10,6 +10,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
@@ -23,6 +24,8 @@ namespace ov::frontend::gguf::op {
 
 // ggml_top_k(a, k): the indices of the k largest values along ne[0] (the OV last axis).
 // The caller supplies k; legacy decoders encode it in the output's last dimension.
+// With `normalized_weights`, a second output holds the selected values divided by their sum, the
+// renormalized routing weights in the form the plugins fuse into one router.
 OutputVector translate_top_k(const NodeContext& context) {
     num_inputs_check(context, 1, 1);
 
@@ -73,8 +76,15 @@ OutputVector translate_top_k(const NodeContext& context) {
 
     auto k_node = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {k});
     auto indices = make_topk_indices(input, k_node, -1, ov::op::v11::TopK::Mode::MAX);
+    if (!context.get_attribute<bool>("normalized_weights", false))
+        return rename_outputs_with_suffix({std::move(indices)}, context.get_name());
 
-    return rename_outputs_with_suffix({std::move(indices)}, context.get_name());
+    FRONT_END_OP_CONVERSION_CHECK(groups == 1, "TOP_K normalized_weights does not support expert groups");
+    const auto values = indices.get_node()->output(0);
+    const auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    const auto sum = std::make_shared<ov::op::v1::ReduceSum>(values, axis, true);
+    ov::Output<ov::Node> weights = std::make_shared<ov::op::v1::Divide>(values, sum);
+    return rename_outputs_with_suffix({std::move(indices), std::move(weights)}, context.get_name());
 }
 
 }  // namespace ov::frontend::gguf::op

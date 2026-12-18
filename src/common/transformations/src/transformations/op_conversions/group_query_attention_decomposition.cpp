@@ -54,6 +54,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/utils/utils.hpp"
 
 using ov::pass::pattern::Matcher;
 
@@ -65,6 +66,7 @@ namespace v3 = ov::op::v3;
 namespace v4 = ov::op::v4;
 namespace v5 = ov::op::v5;
 namespace v8 = ov::op::v8;
+namespace v12 = ov::op::v12;
 namespace v13 = ov::op::v13;
 namespace v15 = ov::op::v15;
 
@@ -82,7 +84,7 @@ ov::pass::GroupQueryAttentionDecomposition::GroupQueryAttentionDecomposition() {
     MATCHER_SCOPE(GroupQueryAttentionDecomposition);
     auto pattern_node = ov::pass::pattern::wrap_type<ov::op::internal::GroupQueryAttention>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto node = ov::as_type_ptr<ov::op::internal::GroupQueryAttention>(
             pattern_to_output.at(pattern_node).get_node_shared_ptr());
@@ -92,6 +94,7 @@ ov::pass::GroupQueryAttentionDecomposition::GroupQueryAttentionDecomposition() {
         }
 
         auto new_output_node = decompose(node);
+        ov::copy_runtime_info(node, get_new_nodes());
         ov::replace_node(node, new_output_node);
         return true;
     };
@@ -556,7 +559,7 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         qga_output = make_sdpa(Q, K, V, mask, make_scale_node(), sink, false, local_window_size, *metadata);
     } else if (scale != 0.0f) {
         auto scale_node = register_new_node(v0::Constant::create(T, Shape{}, {scale}));
-        qga_output = make_sdpa(Q, K, V, mask, scale_node, {}, false, local_window_size, *metadata);
+        qga_output = make_sdpa(Q, K, V, mask, scale_node, {}, !mask, local_window_size, *metadata);
     } else {
         qga_output = make_sdpa(Q, K, V, mask, {}, {}, !mask, local_window_size, *metadata);
     }
@@ -612,11 +615,56 @@ ov::Output<ov::Node> ov::pass::GroupQueryAttentionDecomposition::resize_kv_to_ca
     return register_new_node<v0::Concat>(ov::OutputVector{trimmed, filler}, 2)->output(0);
 }
 
+// A present longer than the preallocated past: pad the past to the present length, so the new rows are scattered
+// in place and the padded buffer is present itself (one copy, no trim). GROWING adds kv_sequence_length rows;
+// RUNTIME adds max(total_sequence_length - past_rows, 0), i.e. ONNX Runtime's max(past_rows, total_sequence_length).
+// Applied by the default KV-cache writers only, so a plugin override (e.g. StatelessKV) receives the unpadded past.
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> ov::pass::GroupQueryAttentionDecomposition::pad_past_to_present(
+    const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
+    const ov::Output<ov::Node>& past_key,
+    const ov::Output<ov::Node>& past_value) {
+    const auto present_kv = node->get_present_kv();
+    if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::AUTO) {
+        return {past_key, past_value};
+    }
+    const auto past_rows = past_key.get_partial_shape()[2].get_length();
+    const auto pads_begin = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0}));
+    ov::Output<ov::Node> pads_end;
+    if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::GROWING) {
+        const auto headroom = node->get_output_partial_shape(1)[2].get_length() - past_rows;
+        pads_end = register_new_node(
+            v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, headroom, 0}));
+    } else {
+        // Folds when total_sequence_length is a Constant; otherwise the headroom stays a runtime computation.
+        const auto fold = [&](const std::shared_ptr<ov::Node>& n) {
+            return register_new_node(n)->output(0);
+        };
+        const auto i64_const = [&](const ov::Shape& shape, const std::vector<int64_t>& value) {
+            return fold(v0::Constant::create(ov::element::i64, shape, value));
+        };
+        const auto total = fold(ov::op::util::make_try_fold<v1::Reshape>(
+            fold(ov::op::util::make_try_fold<v0::Convert>(
+                node->input_value(
+                    static_cast<size_t>(ov::op::internal::GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH)),
+                ov::element::i64)),
+            i64_const(ov::Shape{1}, {1}),
+            false));
+        const auto headroom = fold(ov::op::util::make_try_fold<v1::Maximum>(
+            fold(ov::op::util::make_try_fold<v1::Subtract>(total, i64_const(ov::Shape{1}, {past_rows}))),
+            i64_const(ov::Shape{1}, {0})));
+        pads_end = fold(ov::op::util::make_try_fold<v0::Concat>(
+            ov::OutputVector{i64_const(ov::Shape{2}, {0, 0}), headroom, i64_const(ov::Shape{1}, {0})},
+            0));
+    }
+    return {register_new_node<v12::Pad>(past_key, pads_begin, pads_end, ov::op::PadMode::CONSTANT),
+            register_new_node<v12::Pad>(past_value, pads_begin, pads_end, ov::op::PadMode::CONSTANT)};
+}
+
 ov::pass::GroupQueryAttentionDecomposition::KVCacheOutputs
 ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
     const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
-    const ov::Output<ov::Node>& past_key,
-    const ov::Output<ov::Node>& past_value,
+    const ov::Output<ov::Node>& orig_past_key,
+    const ov::Output<ov::Node>& orig_past_value,
     const ov::Output<ov::Node>& key,
     const ov::Output<ov::Node>& value,
     const ov::Output<ov::Node>& seqlens_1d,
@@ -624,6 +672,9 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
     const std::shared_ptr<ov::Node>& past_seqlen,
     const ov::Output<ov::Node>& current_seqlen_scalar,
     [[maybe_unused]] KVCacheMetadata& metadata) {
+    const auto padded_past = pad_past_to_present(node, orig_past_key, orig_past_value);
+    const auto& past_key = padded_past.first;
+    const auto& past_value = padded_past.second;
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
     const auto zero_without_shape = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
     const auto one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
@@ -639,7 +690,7 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
     // A preallocated cache (static capacity and step length, whatever the batch) is written in place. A
     // zero-capacity past (an absent ONNX past or an empty cache) has nothing to write into, so it grows by
     // concatenation instead. Same rule as the op's present shape inference.
-    const auto is_static_input = node->has_fixed_kv_capacity();
+    const auto is_static_input = node->has_static_kv_inputs();
 
     if (node->get_sliding_window_cache()) {
         // Windowed KV cache (capacity C, rolled with front eviction). end_before/end_after are the resident
@@ -764,7 +815,11 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
         const auto scatter_axis = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}));
         outputs.present_key = register_new_node<v3::ScatterUpdate>(base_key, scatter_idx, key, scatter_axis);
         outputs.present_value = register_new_node<v3::ScatterUpdate>(base_value, scatter_idx, value, scatter_axis);
-        if (node->has_query_seqlens()) {
+        // A grown or runtime-sized present keeps the buffer as written; only attention reads sanitized copies.
+        const bool grows_present = node->get_present_kv() != ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
+        outputs.sdpa_key = outputs.present_key;
+        outputs.sdpa_value = outputs.present_value;
+        if (node->has_query_seqlens() || grows_present) {
             // Positions >= the valid total may hold never-written filler. Masking alone can't neutralize NaN
             // there (NaN + mask bias is still NaN), so zero it directly, mirroring the new-chunk padding above.
             const auto capacity = get_dimensions(register_new_node<v3::ShapeOf>(outputs.present_key), {2});
@@ -777,11 +832,13 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
                 false);
             const auto valid_cols = register_new_node<v1::Less>(rows, seqlens_1d);
             const auto zero_fill = register_new_node(v0::Constant::create(kv_cache_type, ov::Shape{}, {0}));
-            outputs.present_key = register_new_node<v1::Select>(valid_cols, outputs.present_key, zero_fill);
-            outputs.present_value = register_new_node<v1::Select>(valid_cols, outputs.present_value, zero_fill);
+            outputs.sdpa_key = register_new_node<v1::Select>(valid_cols, outputs.sdpa_key, zero_fill);
+            outputs.sdpa_value = register_new_node<v1::Select>(valid_cols, outputs.sdpa_value, zero_fill);
+            if (node->has_query_seqlens()) {
+                outputs.present_key = outputs.sdpa_key;
+                outputs.present_value = outputs.sdpa_value;
+            }
         }
-        outputs.sdpa_key = outputs.present_key;
-        outputs.sdpa_value = outputs.present_value;
     } else {
         auto construct_kv_cache = [&](const ov::Output<ov::Node>& past, const ov::Output<ov::Node>& current) {
             return register_new_node<v0::Concat>(ov::OutputVector{past, current}, 2);
@@ -825,20 +882,23 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
 ov::pass::GroupQueryAttentionDecomposition::KVCacheOutputs
 ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
     const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
-    const ov::Output<ov::Node>& past_key,
-    const ov::Output<ov::Node>& past_value,
+    const ov::Output<ov::Node>& orig_past_key,
+    const ov::Output<ov::Node>& orig_past_value,
     const ov::Output<ov::Node>& key,
     const ov::Output<ov::Node>& value,
     const std::shared_ptr<ov::Node>& kv_past_b,
     const std::shared_ptr<ov::Node>& kv_rows,
     const std::shared_ptr<ov::Node>& total_b,
     [[maybe_unused]] KVCacheMetadata& metadata) {
+    const auto padded_past = pad_past_to_present(node, orig_past_key, orig_past_value);
+    const auto& past_key = padded_past.first;
+    const auto& past_value = padded_past.second;
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
     const auto zero_without_shape = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
     const auto one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
     const auto one_without_shape = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {1}));
     const auto kv_num_heads = node->get_kv_num_heads();
-    const auto is_static_input = node->has_fixed_kv_capacity();
+    const auto is_static_input = node->has_static_kv_inputs();
 
     KVCacheOutputs outputs;
     outputs.bias_col_offset = zero;
@@ -918,7 +978,12 @@ ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
     };
     outputs.sdpa_key = write(past_key, key);
     outputs.sdpa_value = write(past_value, value);
-    if (node->has_query_seqlens()) {
+    // A grown or runtime-sized present leaves unwritten rows past each batch's total, so attention reads sanitized
+    // copies while present keeps the buffer as written.
+    const bool grows_present = node->get_present_kv() != ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
+    const auto written_key = outputs.sdpa_key;
+    const auto written_value = outputs.sdpa_value;
+    if (node->has_query_seqlens() || grows_present) {
         // Same unwritten-capacity-tail NaN hazard as the non-batched writer (see construct_kvcache above), per
         // batch: zero columns at or beyond that batch's running valid total (total_b). Applies to both the
         // static (preallocated, grown-before-scatter) and dynamic (Concat-grown) buffers above -- a dynamic
@@ -945,6 +1010,9 @@ ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
         outputs.present_value = resize_kv_to_capacity(get_dimensions(register_new_node<v3::ShapeOf>(past_value), {2}),
                                                       outputs.sdpa_value,
                                                       total_sequence_length);
+    } else if (grows_present) {
+        outputs.present_key = written_key;
+        outputs.present_value = written_value;
     } else {
         outputs.present_key = outputs.sdpa_key;
         outputs.present_value = outputs.sdpa_value;

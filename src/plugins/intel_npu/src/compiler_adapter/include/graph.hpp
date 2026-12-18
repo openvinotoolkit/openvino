@@ -13,15 +13,15 @@
 #include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/iprofiling_decoder.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
 
 class Graph : public IGraph {
 public:
-    Graph(const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+    Graph(const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
           const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
           const GraphDescriptor& graphDesc,
           NetworkMetadata metadata,
@@ -79,7 +79,7 @@ protected:
     bool release_blob(const Config& config);
     std::optional<size_t> determine_batch_size();
 
-    std::shared_ptr<ZeGraphExtWrappers> _zeGraphExt;
+    std::shared_ptr<ZeroGraphExtWrappers> _zeGraphExt;
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
 

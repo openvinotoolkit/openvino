@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/runtime/device_info.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
 
 namespace ov::intel_gpu {
@@ -19,6 +21,11 @@ public:
     static bool ShouldUseGs128(bool is_wei_i8u8, bool use_gs128_for_int8_per_token, uint64_t group_size, bool use_gs128_for_linear_attention) {
         return group_size == UINT64_MAX && (use_gs128_for_linear_attention || (is_wei_i8u8 && use_gs128_for_int8_per_token));
     }
+    static bool u2_fc_takes_int8_activations(const op::FullyConnectedCompressed& fc,
+                                             cldnn::gpu_arch arch,
+                                             uint64_t group_size,
+                                             bool asymmetric,
+                                             uint64_t threshold);
 };
 
 }   // namespace ov::intel_gpu
