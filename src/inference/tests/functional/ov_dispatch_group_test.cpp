@@ -549,7 +549,7 @@ TEST_F(DispatchGroupTest, register_plugin_append_invalidates_cached_dispatch_map
     OV_EXPECT_THROW(std::ignore = resolved_tag(core), ov::Exception, ::testing::HasSubstr("enumeration probe"));
 }
 
-// A present but corrupt dispatch-group library must not abort AUTO probing with a raw loader error.
+// A present but corrupt dispatch-group library must not hide the group's working candidate from AUTO.
 #    if defined(ENABLE_AUTO)
 TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
     const auto corrupt_lib = ov::util::make_plugin_library_name(
@@ -579,10 +579,12 @@ TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
     const auto relu = std::make_shared<ov::op::v0::Relu>(param);
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{param});
 
-    // The group is skipped and AUTO reports its own error.
+    // The corrupt candidate is skipped, so AUTO reaches the mock serving FAKE.0, whose compile_model is not implemented.
     OV_EXPECT_THROW(std::ignore = core.compile_model(model, "AUTO:" + device),
                     ov::Exception,
-                    ::testing::HasSubstr("No available device to filter AUTO plugin"));
+                    ::testing::AllOf(::testing::HasSubstr("compile model failed, " + device + ".0"),
+                                     ::testing::HasSubstr("Not Implemented"),
+                                     ::testing::Not(::testing::HasSubstr("Cannot load library"))));
 }
 #    endif  // ENABLE_AUTO
 
