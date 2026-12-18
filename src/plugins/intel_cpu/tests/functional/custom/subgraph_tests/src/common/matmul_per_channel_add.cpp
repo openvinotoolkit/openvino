@@ -134,7 +134,7 @@ TEST_P(MatMulPerChannelAddTest, smoke_CompareWithRefs) {
     // Some ACL kernels are reported as `unknown_*` (for example brg:sve_512 on SVE-512 hosts), so
     // derive the expected implementation from the same MatMul without the bias Add instead of hardcoding it.
     const auto refModel = makeMatMulOnlyModel();
-    const auto refCompiledModel = core->compile_model(refModel, targetDevice, configuration);
+    auto refCompiledModel = core->compile_model(refModel, targetDevice, configuration);
     auto refRequest = refCompiledModel.create_infer_request();
     const auto& refParams = refModel->get_parameters();
     for (size_t i = 0; i < refParams.size(); ++i) {
