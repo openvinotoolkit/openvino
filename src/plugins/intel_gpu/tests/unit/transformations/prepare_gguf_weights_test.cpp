@@ -11,8 +11,13 @@
 #include <string>
 #include <vector>
 
+#include "graph/impls/ocl_v2/gguf/gguf_weight_shuffle.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/primitives/input_layout.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
@@ -23,6 +28,7 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "ov_ops/gather_compressed.hpp"
+#include "test_utils.h"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace ov::intel_gpu {
@@ -545,6 +551,68 @@ void check_native_k_quant_fc(element::Type weight_type,
 
 TEST(PrepareGGUFWeights, NativeQ4KFcMatchesIndependentFp32Reference) {
     check_native_k_quant_fc(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144);
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KDecodeDispatchesExplicitShuffledWeights) {
+    auto& engine = ::tests::get_test_engine();
+    const auto& device = engine.get_device_info();
+    if (!device.supports_fp16 || !device.supports_intel_required_subgroup_size ||
+        !device.supports_intel_subgroups || !device.supports_intel_subgroups_short) {
+        GTEST_SKIP() << "Requires Intel short subgroup block reads";
+    }
+
+    constexpr size_t channels = 32;
+    constexpr size_t width = 512;
+    const Shape weight_shape{channels, width};
+    const auto weights = make_k_quant_weights(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
+    const auto bytes = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(bytes);
+    const cldnn::layout weight_layout{PartialShape(weight_shape), element::gguf_q4_k, cldnn::format::bfyx};
+    const cldnn::layout input_layout{PartialShape{1, width}, element::f32, cldnn::format::bfyx};
+    const auto input = engine.allocate_memory(input_layout);
+    std::vector<float> activation(width);
+    for (size_t index = 0; index < width; ++index) {
+        activation[index] = 0.25f * (static_cast<int>(index % 23) - 11);
+    }
+    ::tests::set_values(input, activation);
+    auto raw = engine.allocate_memory(weight_layout, false);
+    raw->copy_from(engine.get_service_stream(), bytes->get_data_ptr(), 0, 0, bytes->get_byte_size(), true);
+    cldnn::kernel::ptr shuffle_kernel;
+    auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::gguf_q4_k, weight_shape,
+                                                      bytes->get_data_ptr(), shuffle_kernel);
+    ASSERT_NE(raw, shuffled);
+    for (const bool use_shuffle : {false, true}) {
+        SCOPED_TRACE(use_shuffle);
+        auto fc = cldnn::fully_connected("fc", cldnn::input_info("input"), "weights");
+        fc.gguf_weights_shuffled = use_shuffle;
+        cldnn::topology topology(cldnn::input_layout("input", input_layout),
+                                 cldnn::data("weights", use_shuffle ? shuffled : raw), fc);
+        auto config = ::tests::get_test_default_config(engine);
+        config.set_property(allow_new_shape_infer(true));
+        cldnn::network network(engine, topology, config);
+        network.set_input_data("input", input);
+        const auto output = network.execute().at("fc").get_memory();
+        const auto implementation = network.get_implementation_info("fc");
+        EXPECT_TRUE(implementation.starts_with(use_shuffle ? "fc_gguf_q4k_sg__" : "ocl::fc_gguf::opt__")) << implementation;
+        const cldnn::mem_lock<float> values(output, network.get_stream());
+        ASSERT_EQ(values.size(), channels);
+        for (size_t channel = 0; channel < channels; ++channel) {
+            float expected = 0.f;
+            for (size_t index = 0; index < width; ++index) {
+                expected += activation[index] * weights.dense[channel * width + index];
+            }
+            EXPECT_FLOAT_EQ(values.data()[channel], expected) << "channel=" << channel;
+        }
+    }
+
+    auto prefill = cldnn::fully_connected("fc", cldnn::input_info("input"), "weights");
+    prefill.gguf_weights_shuffled = true;
+    cldnn::topology unsupported(
+        cldnn::input_layout("input", {PartialShape{2, width}, element::f32, cldnn::format::bfyx}),
+        cldnn::data("weights", shuffled), prefill);
+    auto config = ::tests::get_test_default_config(engine);
+    config.set_property(allow_new_shape_infer(true));
+    EXPECT_THROW(static_cast<void>(cldnn::network(engine, unsupported, config)), ov::Exception);
 }
 
 TEST(PrepareGGUFWeights, NativeRankFourQ4KFcRestoresOutputAndMatchesIndependentFp32Reference) {

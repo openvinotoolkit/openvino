@@ -25,8 +25,10 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/gather_matmul/gathermatmul_sort_gen.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gguf/fc_gguf_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gguf/fc_gguf_opt.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/gguf/fc_gguf_shuffle_gen.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gguf/gather_gguf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gguf/gather_gguf.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/gguf/gguf_weight_shuffle.hpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_base.hpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_bfyx_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_bfyx_opt.hpp
@@ -148,8 +150,10 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/gathermatmul_gather.cl
     ${CMAKE_CURRENT_LIST_DIR}/gathermatmul_scatter.cl
     ${CMAKE_CURRENT_LIST_DIR}/gathermatmul_sort.cl
+    ${CMAKE_CURRENT_LIST_DIR}/fc_gguf_gemv_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/fc_gguf_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/gather_gguf.cl
+    ${CMAKE_CURRENT_LIST_DIR}/gguf_weight_shuffle.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_bfyx_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_fsv16.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.cl

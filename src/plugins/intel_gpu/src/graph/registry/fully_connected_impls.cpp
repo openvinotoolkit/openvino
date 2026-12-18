@@ -40,8 +40,10 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
 #if OV_GPU_WITH_OCL && defined(OV_GPU_WITH_OCL_RT)
     static const auto gguf_supports_weights = [](const program_node& node) {
         const auto& device = node.get_program().get_engine().get_device_info();
+         const auto& prim = node.as<fully_connected>().get_primitive();
         return node.get_dependency(1).is_constant() && device.supports_fp16 &&
-               device.supports_intel_required_subgroup_size;
+             device.supports_intel_required_subgroup_size &&
+             (!prim->gguf_weights_shuffled || (device.supports_intel_subgroups && device.supports_intel_subgroups_short));
     };
 #endif
 

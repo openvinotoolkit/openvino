@@ -8,6 +8,7 @@
 #include "../primitive_ocl_base.hpp"
 #include "../utils/jitter.hpp"
 #include "../utils/kernel_generator.hpp"
+#include "fc_gguf_shuffle_gen.hpp"
 #include "fully_connected_inst.h"
 
 namespace ov::intel_gpu::ocl {
@@ -83,15 +84,58 @@ protected:
     }
 };
 
+class FCGGUFQ4kDecodeGenerator : public FCGGUFQ4kSgGenerator {
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        const auto weights = params.get_input_layout(1).get_shape();
+        jit.add(make_type_jit_constants("INPUT0", params.get_input_layout(0).data_type));
+        jit.add(make_type_jit_constants("OUTPUT", params.get_output_layout(0).data_type));
+        jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
+        jit.make("OPTIONAL_SHAPE_INFO_TENSOR", "");
+        jit.make("OUTPUT_FEATURE_NUM", weights[0]);
+        jit.make("K_SIZE", weights[1]);
+        jit.make("N_SIZE", weights[0]);
+        jit.make("SG_SIZE", subgroup_size);
+        jit.make("OPG", subgroup_size);
+        jit.make("KSPLIT", gguf_shuffle_choose_ksplit(weights[0], weights[1]));
+        jit.make("GG_FMT_Q4_K", 1);
+        jit.make("HAS_FUSED_OPS", 0);
+        jit.make("HAS_FUSED_OPS_DECLS", 0);
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {{ArgumentDescriptor::Types::INPUT, 0},
+                {ArgumentDescriptor::Types::INPUT, 1},
+                {ArgumentDescriptor::Types::OUTPUT, 0}};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            const auto weights = params.get_input_layout(1).get_shape();
+            const auto split = static_cast<size_t>(gguf_shuffle_choose_ksplit(weights[0], weights[1]));
+            kd.params.workGroups.global = {weights[0], 1, split};
+            kd.params.workGroups.local = {subgroup_size, 1, split};
+        }};
+    }
+};
+
 class FCGGUFOptImpl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::FCGGUFOptImpl)
 
     Stage::Ptr fc = make_stage<FCGGUFOptGenerator>();
+    Stage::Ptr q4k_decode = make_stage<FCGGUFQ4kDecodeGenerator>();
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
-        add_stage(fc, params);
+        if (params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
+            add_stage(q4k_decode, params);
+            _kernel_name = "fc_gguf_q4k_sg";
+        } else {
+            add_stage(fc, params);
+        }
         OPENVINO_ASSERT(!_order.empty(), "[GPU] fc_gguf_opt: no kernel stage was added");
     }
 
@@ -129,6 +173,11 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
         const auto& activation_shape = input.get_partial_shape();
     const auto weight_shape = weights.get_shape();
         const auto& output_shape = output.get_partial_shape();
+    if (prim->gguf_weights_shuffled &&
+        (weight_type != element::gguf_q4_k || !input.is_static() || activation_shape[0] != ov::Dimension(1) ||
+         weight_shape[0] % subgroup_size != 0 || weights.bytes_count() > std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
     return prim->weights_transposed && prim->weights_layout == op::FcWeightsLayout::NK && !prim->bias.is_valid() &&
            !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 && node.get_fused_primitives().empty() &&
             activation_shape[0].get_min_length() > 0 && weight_shape[0] > 0 && weight_shape[1] > 0 &&
