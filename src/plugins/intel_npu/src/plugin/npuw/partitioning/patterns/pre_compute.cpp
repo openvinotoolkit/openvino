@@ -201,6 +201,13 @@ bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
     };
     replace(rpe->matched_cos, pair[0]);
     replace(rpe->matched_sin, pair[1]);
+
+    // The Broadcast shape chain (ShapeOf->Gather->Concat) is dead now, but its live Gather still lists
+    // the Concat as a reader. The partitioner counts such readers and adds Results with no consumer.
+    if (rpe->matched_concat) {
+        auto gather_input_to_concat = rpe->matched_concat->input(0);
+        gather_input_to_concat.get_source_output().remove_target_input(gather_input_to_concat);
+    }
     return true;
 }
 
