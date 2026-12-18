@@ -295,17 +295,18 @@ class TestScaledDotProductAttentionGQAGraph:
         model = TestScaledDotProductAttentionGQAGraph.aten_sdpa_gqa()
         shapes = [ov.PartialShape(list(x.shape)) for x in example]
         if conversion == "trace_static":
-            ov_model = ov.convert_model(model, example_input=example, input=shapes)
+            ov_model = ov.convert_model(model, example_input=example, input=shapes, dynamo=False)
         elif conversion == "trace_dynamic":
-            ov_model = ov.convert_model(model, example_input=example, input=[ov.PartialShape([-1] * 4)] * 3)
+            ov_model = ov.convert_model(model, example_input=example, input=[ov.PartialShape([-1] * 4)] * 3,
+                                        dynamo=False)
         elif conversion == "script_dynamic_rank":
-            ov_model = ov.convert_model(torch.jit.script(model))
+            ov_model = ov.convert_model(torch.jit.script(model), dynamo=False)
             static_heads = TestScaledDotProductAttentionGQAGraph._static_heads(ov_model)
             # Inputs are of dynamic rank here; set static shapes to make the graph checkable.
             ov_model.reshape(dict(zip(ov_model.inputs, shapes)))
             return ov_model, static_heads
         elif conversion == "export":
-            ov_model = ov.convert_model(torch.export.export(model, example))
+            ov_model = ov.convert_model(torch.export.export(model, example), dynamo=True)
         else:
             raise ValueError(conversion)
         return ov_model, TestScaledDotProductAttentionGQAGraph._static_heads(ov_model)
@@ -385,12 +386,12 @@ class TestScaledDotProductAttentionGQAKVCacheFusion:
                                                                     enable_gqa=True)
 
     @staticmethod
-    def _make_stateful_model(heads, head_size, prefix=(), scale=None, with_mask=False):
+    def _make_stateful_model(heads, head_size, prefix=(), scale=None, with_mask=False, dynamo=False):
         import openvino.opset13 as ops
         from openvino import op
 
         num_q_heads, num_k_heads, num_v_heads = heads
-        lead = [1, *prefix]
+        lead = [2, *prefix]
         example = [torch.randn(*lead, num_q_heads, 2, head_size),
                    torch.randn(*lead, num_k_heads, 5, head_size),
                    torch.randn(*lead, num_v_heads, 5, head_size)]
@@ -398,8 +399,19 @@ class TestScaledDotProductAttentionGQAKVCacheFusion:
         if with_mask:
             example.append(torch.randn(1, 1, 2, 5))
             shapes.append(ov.PartialShape([1, 1, -1, -1]))
-        attention = ov.convert_model(TestScaledDotProductAttentionGQAKVCacheFusion.aten_sdpa_gqa(scale),
-                                     example_input=tuple(example), input=shapes)
+        model = TestScaledDotProductAttentionGQAKVCacheFusion.aten_sdpa_gqa(scale)
+        if dynamo:
+            batch = torch.export.Dim("batch")
+            query_length = torch.export.Dim("query_length")
+            cache_length = torch.export.Dim("cache_length")
+            dynamic_shapes = [{0: batch, len(x.shape) - 2: query_length if i == 0 else cache_length}
+                              for i, x in enumerate(example[:3])]
+            if with_mask:
+                dynamic_shapes.append({2: query_length, 3: cache_length})
+            model = torch.export.export(model, tuple(example), dynamic_shapes=tuple(dynamic_shapes))
+            attention = ov.convert_model(model, dynamo=True)
+        else:
+            attention = ov.convert_model(model, example_input=tuple(example), input=shapes, dynamo=False)
         query, present_key, present_value, *mask = attention.get_parameters()
         query.output(0).get_tensor().set_names({"query"})
         if mask:
@@ -457,12 +469,14 @@ class TestScaledDotProductAttentionGQAKVCacheFusion:
 
     @pytest.mark.nightly
     @pytest.mark.precommit
+    @pytest.mark.parametrize("dynamo", [False, True])
     @pytest.mark.parametrize("num_kv_heads,scale,with_mask", [(2, None, False), (1, None, False), (2, 0.125, True)])
-    def test_scaled_dot_product_atten_gqa_kv_cache_fusion(self, ie_device, precision, num_kv_heads, scale, with_mask):
+    def test_scaled_dot_product_atten_gqa_kv_cache_fusion(self, ie_device, precision, num_kv_heads, scale, with_mask,
+                                                          dynamo):
         if ie_device != "CPU" or precision != "FP32":
             pytest.skip("checks the CPU KV-cache fusion")
         heads, head_size = (8, num_kv_heads, num_kv_heads), 64
-        model = self._make_stateful_model(heads, head_size, scale=scale, with_mask=with_mask)
+        model = self._make_stateful_model(heads, head_size, scale=scale, with_mask=with_mask, dynamo=dynamo)
         compiled, op_types = self._compile(model, ie_device)
         assert op_types.count("ScaledDotProductAttention") == 1, op_types
         assert not {"MatMul", "Softmax", "Subgraph"} & set(op_types), op_types
@@ -479,12 +493,13 @@ class TestScaledDotProductAttentionGQAKVCacheFusion:
 
     @pytest.mark.nightly
     @pytest.mark.precommit
+    @pytest.mark.parametrize("dynamo", [False, True])
     @pytest.mark.parametrize("case", list(FALLBACK_CASES))
-    def test_scaled_dot_product_atten_gqa_kv_cache_fallback(self, ie_device, precision, case):
+    def test_scaled_dot_product_atten_gqa_kv_cache_fallback(self, ie_device, precision, case, dynamo):
         if ie_device != "CPU" or precision != "FP32":
             pytest.skip("checks the CPU KV-cache fusion")
         heads, prefix, scale, with_mask = self.FALLBACK_CASES[case]
         head_size = 64
-        model = self._make_stateful_model(heads, head_size, prefix, scale, with_mask)
+        model = self._make_stateful_model(heads, head_size, prefix, scale, with_mask, dynamo)
         compiled, _ = self._compile(model, ie_device)
         self._check_outputs(compiled, heads, head_size, prefix, scale, with_mask)

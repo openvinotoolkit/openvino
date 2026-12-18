@@ -1,3 +1,7 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 #include <gtest/gtest.h>
 
 #include <string>
@@ -105,6 +109,56 @@ TEST(RegisterPluginTests, getVersionforNoRegisteredPluginNoThrows) {
                                                                 std::string("mock_engine") + OV_BUILD_POSTFIX),
                              mock_plugin_name));
     OV_ASSERT_NO_THROW(core.get_versions("MOCK_HARDWARE"));
+}
+
+TEST(RegisterPluginTests, getVersionSkipsUnloadableAutoCandidate) {
+    ov::Core core;
+    const std::string broken_plugin_name{"BROKEN_HARDWARE"};
+    OV_ASSERT_NO_THROW(core.register_plugin("not_existing_plugin_library", broken_plugin_name));
+
+    // a device requested directly still reports that its library cannot be loaded
+    ASSERT_THROW(core.get_versions(broken_plugin_name), ov::Exception);
+
+    // AUTO falls back from a candidate it cannot load, so the candidate is skipped
+    std::map<std::string, ov::Version> versions;
+    OV_ASSERT_NO_THROW(versions = core.get_versions("AUTO:" + broken_plugin_name));
+    ASSERT_EQ(versions.count(broken_plugin_name), 0u);
+
+    // a loadable candidate next to the broken one is still reported
+    auto plugin = std::make_shared<NiceMock<ov::MockIPlugin>>();
+    ON_CALL(*plugin, get_property(ov::supported_properties.name(), _))
+        .WillByDefault(Return(std::vector<ov::PropertyName>{}));
+    ON_CALL(*plugin, get_property(ov::internal::supported_properties.name(), _))
+        .WillByDefault(Return(std::vector<ov::PropertyName>{}));
+    ON_CALL(*plugin, set_property(_)).WillByDefault(Return());
+    std::shared_ptr<ov::IPlugin> base_plugin = plugin;
+    InjectedMockPlugin injected(core, base_plugin);
+    const std::string mock_plugin_name{"MOCK_HARDWARE"};
+    OV_ASSERT_NO_THROW(
+        core.register_plugin(ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
+                                                                std::string("mock_engine") + OV_BUILD_POSTFIX),
+                             mock_plugin_name));
+    OV_ASSERT_NO_THROW(versions = core.get_versions("AUTO:" + broken_plugin_name + "," + mock_plugin_name));
+    ASSERT_EQ(versions.count(mock_plugin_name), 1u);
+
+    // other virtual devices keep reporting the error
+    ASSERT_THROW(core.get_versions("HETERO:" + broken_plugin_name), ov::Exception);
+}
+
+TEST(RegisterPluginTests, getVersionSkipsAutoCandidateWithoutPluginEntryPoint) {
+    ov::Core core;
+    const std::string no_entry_name{"NO_ENTRY_POINT"};
+    // loadable library which does not export the plugin entry point
+    OV_ASSERT_NO_THROW(core.register_plugin(
+        ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
+                                           std::string("openvino_template_extension") + OV_BUILD_POSTFIX),
+        no_entry_name));
+
+    ASSERT_THROW(core.get_versions(no_entry_name), ov::Exception);
+
+    std::map<std::string, ov::Version> versions;
+    OV_ASSERT_NO_THROW(versions = core.get_versions("AUTO:" + no_entry_name));
+    ASSERT_EQ(versions.count(no_entry_name), 0u);
 }
 
 namespace {

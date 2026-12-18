@@ -871,8 +871,9 @@ const std::vector<intel_npu::vm::Span<uint8_t>>& intel_npu::vm::BytecodeReader::
     return _sections;
 }
 
-intel_npu::vm::Span<uint8_t> intel_npu::vm::BytecodeReader::getDataSectionEntry(intel_npu::vm::SectionType sectionType,
-                                                                                size_t entryIndex) const {
+std::optional<intel_npu::vm::Span<uint8_t>> intel_npu::vm::BytecodeReader::findDataSectionEntry(
+    intel_npu::vm::SectionType sectionType,
+    size_t entryIndex) const {
     const auto& sectionHeaders = _sectionHeaderTable.getSectionHeaders();
     const auto& sections = getSections();
     for (size_t i = 0; i < sectionHeaders.size(); ++i) {
@@ -884,31 +885,36 @@ intel_npu::vm::Span<uint8_t> intel_npu::vm::BytecodeReader::getDataSectionEntry(
         if (dataSectionInfo == nullptr) {
             NPU_VM_LOG_ERROR("Section header for section of type {} does not contain data section info",
                              static_cast<int>(sectionType));
-            return {};
+            return std::nullopt;
         }
         if (entryIndex >= dataSectionInfo->numData) {
             NPU_VM_LOG_ERROR("Entry index {} out of bounds for section with {} entries", entryIndex,
                              dataSectionInfo->numData);
-            return {};
+            return std::nullopt;
         }
         if (entryIndex >= dataSectionInfo->dataInfos.size()) {
             NPU_VM_LOG_ERROR("Entry index {} out of bounds for section with {} data infos", entryIndex,
                              dataSectionInfo->dataInfos.size());
-            return {};
+            return std::nullopt;
         }
         if (i >= sections.size()) {
             NPU_VM_LOG_ERROR("Could not find associated section with section header {}", i);
-            return {};
+            return std::nullopt;
         }
         const auto& dataInfo = dataSectionInfo->dataInfos.at(entryIndex);
         auto& sectionContent = sections.at(i);
         if (dataInfo.offset > sectionContent.size() || dataInfo.size > sectionContent.size() - dataInfo.offset) {
             NPU_VM_LOG_ERROR("Entry with offset {} and size {} exceeds section bounds", dataInfo.offset, dataInfo.size);
-            return {};
+            return std::nullopt;
         }
         return sectionContent.subspan(dataInfo.offset, dataInfo.size);
     }
-    return {};
+    return std::nullopt;
+}
+
+intel_npu::vm::Span<uint8_t> intel_npu::vm::BytecodeReader::getDataSectionEntry(intel_npu::vm::SectionType sectionType,
+                                                                                size_t entryIndex) const {
+    return findDataSectionEntry(sectionType, entryIndex).value_or(Span<uint8_t>{});
 }
 
 std::optional<std::string> intel_npu::vm::BytecodeReader::getString(size_t stringIndex) const {

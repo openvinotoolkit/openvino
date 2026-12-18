@@ -2,44 +2,49 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 #include "prepare_buffer_fusing.h"
-#include "pooling_inst.h"
-#include "kv_cache_inst.h"
-#include "gather_inst.h"
-#include "primitive_inst.h"
+
 #include "activation_inst.h"
+#include "assign_inst.h"
+#include "border_inst.h"
 #include "concatenation_inst.h"
 #include "crop_inst.h"
-#include "eltwise_inst.h"
-#include "gemm_inst.h"
-#include "assign_inst.h"
-#include "read_value_inst.h"
-#include "reshape_inst.h"
-#include "permute_inst.h"
 #include "depth_to_space_inst.h"
-#include "resample_inst.h"
-#include "loop_inst.h"
-#include "lstm_cell_inst.h"
-#include "strided_slice_inst.h"
-#include "shape_of_inst.h"
-#include "non_max_suppression_inst.h"
+#include "dynamic_quantize_inst.h"
+#include "eltwise_inst.h"
 #include "experimental_detectron_roi_feature_extractor_inst.hpp"
-#include "lstm_seq_inst.h"
-#include "border_inst.h"
+#include "gather_inst.h"
+#include "gemm_inst.h"
+#include "kv_cache_inst.h"
+#include "loop_inst.h"
 #include "lora_inst.h"
+#include "lstm_cell_inst.h"
+#include "lstm_seq_inst.h"
+#include "non_max_suppression_inst.h"
+#include "permute_inst.h"
+#include "pooling_inst.h"
+#include "primitive_inst.h"
+#include "read_value_inst.h"
+#include "resample_inst.h"
+#include "reshape_inst.h"
+#include "shape_of_inst.h"
+#include "strided_slice_inst.h"
+#ifdef ENABLE_MLIR_FOR_GPU
+#include "mlir_primitive_inst.h"
+#endif
+#include <algorithm>
+#include <list>
+#include <utility>
+#include <vector>
+
 #include "mvn_inst.h"
 #include "paged_qsa_indexer_inst.h"
-#include "qsa_indexer_inst.h"
-#include "sparse_pa_inst.h"
-#include "sparse_sdpa_inst.h"
-#include "scaled_dot_product_attention_inst.h"
-
 #include "pass_manager.h"
 #include "program_helpers.h"
-
-#include <algorithm>
-#include <utility>
-#include <list>
-#include <vector>
+#include "qsa_indexer_inst.h"
+#include "rms_inst.h"
+#include "scaled_dot_product_attention_inst.h"
+#include "sparse_pa_inst.h"
+#include "sparse_sdpa_inst.h"
 
 using namespace cldnn;
 
@@ -87,6 +92,10 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
                                          std::vector<kernel_impl_params>& pred_params,
                                          bool is_runtime) {
     if (concat_node.is_output() || !concat_params.fused_desc.empty() || concat_node.is_in_shape_of_subgraph()) {
+        return false;
+    }
+    // do not optimize concat, that must be calculated in propagate_constants
+    if (concat_node.is_constant()) {
         return false;
     }
     bool do_runtime_buffer_fusing = true;
@@ -146,6 +155,10 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
     size_t onednn_byte_offset = 0;
     for (const auto& pred : pred_nodes) {
         if (!available_pred(*pred.first)) {
+            return false;
+        }
+        // propagate_constants replaces a computed constant by data, which keeps its own buffer: the concat would not read it
+        if (pred.first->is_constant()) {
             return false;
         }
         if (pred.first->is_output()) {
@@ -238,7 +251,7 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
             }
 
             for (const auto& fused_op : pred_params[idx].fused_desc) {
-                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(*pred.first, fused_op);
+                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(*pred.first, fused_op, onednn_eltwise_fusing_helpers::add_fusing_query::guard_superset);
                 if (add_type == add_fusing_type::sum) {
                     return false;
                 }
@@ -423,11 +436,23 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
         (input_layout.spatial(0) - offsets.spatial[0] - output_layout.get_tensor().spatial[0]) != 0 ||
         (input_layout.spatial(1) - offsets.spatial[1] - output_layout.get_tensor().spatial[1]) != 0));
 
-    if (is_input_lower_pad || is_input_upper_pad) {
-        for (const auto* user : node.get_users()) {
-            if (user->is_type<gemm>() && user->get_dependency_index(node) < 2) {
-                return false;
-            }
+    // gemm_inst::transform_input_layouts() prepends 1s to a gemm input of rank < 4 ([b, f] -> [1, 1, b, f],
+    // [b, f, y] -> [1, b, f, y]). Padding on the batch axis of such an input then lands on the feature or y axis
+    // of the gemm, which the opt kernel does not support either.
+    bool is_batch_pad =
+        offsets.batch[0] != 0 || (output_layout.is_static() && (input_layout.batch() - offsets.batch[0] - output_layout.get_tensor().batch[0]) != 0);
+
+    for (const auto* user : node.get_users()) {
+        if (!user->is_type<gemm>() || user->get_dependency_index(node) >= 2) {
+            continue;
+        }
+        if (is_input_lower_pad || is_input_upper_pad) {
+            return false;
+        }
+        const auto& gemm_desc = user->as<gemm>().get_primitive();
+        size_t gemm_input_rank = user->get_dependency_index(node) == 0 ? gemm_desc->input_rank : gemm_desc->weight_rank;
+        if (is_batch_pad && gemm_input_rank < 4) {
+            return false;
         }
     }
 
@@ -447,6 +472,13 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
     });
 }
 
+static bool has_fused_dynamic_quantize(const program_node& node) {
+    const auto& fused = node.get_fused_primitives();
+    return std::any_of(fused.begin(), fused.end(), [](const fused_primitive_desc& f_desc) {
+        return f_desc.is_type<dynamic_quantize>();
+    });
+}
+
 // Denylist, not allowlist: eltwise/reorder/rope/vl_sdpa already read padded/strided
 // input correctly via the standard pitch-aware layout addressing; sdpa's 4 kernels
 // (ref/opt/gen_opt/gen_micro) are the only ones known to assume contiguous memory.
@@ -454,7 +486,8 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
 // gemm is here for the same reason (ocl gemm_tiled_opt), reached when a non-f16 precision
 // decomposes sdpa. Unconditional: preferred impl type is not the impl that gets built.
 static bool requires_contiguous_input(const program_node& node) {
-    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>();
+    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>() ||
+           ((node.is_type<rms>() || node.is_type<mvn>()) && has_fused_dynamic_quantize(node));
 }
 
 bool crop_in_place_optimization::can_crop_be_optimized_along_feature(const layout& crop_layout,
@@ -482,6 +515,12 @@ bool crop_in_place_optimization::can_crop_be_optimized_simple_data_format(const 
 }
 
 static bool can_read_value_be_optimize(const read_value_node& node) {
+    // F14: an optimized read_value returns the variable buffer itself; a network output is read
+    // after assign overwrites it. read_value bypasses run()::can_optimize's is_output/fused filter.
+    // Old cached blobs keep the old flag (no recompute on import).
+    if (node.is_output() || node.has_fused_primitives()) {
+        return false;
+    }
     std::unordered_set<const cldnn::program_node*> unique_users;
     for (const auto* const user : node.get_users()) {
         if (!user->is_type<shape_of>()) {
@@ -562,6 +601,15 @@ bool crop_in_place_optimization::match(const program_node& node,
                            (!is_runtime && !node.get_dependencies().empty() &&
                             node.get_dependency(0).is_dynamic());
 
+    // The dynamic padding mask is indexed by the crop axis (padding::DynamicDimsMask is a bitset<SHAPE_RANK_MAX>). A crop built from the
+    // reference/offset form carries axis=-1; indexing the mask with it is out of bounds (silent on libstdc++, access violation on MSVC).
+    if (dyn_aware) {
+        const auto crop_axis_value = crop_params.typed_desc<crop>()->axis;
+        if (crop_axis_value < 0 || static_cast<size_t>(crop_axis_value) >= SHAPE_RANK_MAX) {
+            return false;
+        }
+    }
+
     // Loop and If do not run do_runtime_in_place_crop(), so a dynamic crop offset stays 0.
     if (dyn_aware && !node.get_dependencies().empty() &&
         (node.get_dependency(0).is_type<loop>() || node.get_dependency(0).is_type<condition>())) {
@@ -615,6 +663,16 @@ bool crop_in_place_optimization::match(const program_node& node,
         }
         // The QSA kernels address their activations as dense arrays.
         if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>()) {
+            return false;
+        }
+#ifdef ENABLE_MLIR_FOR_GPU
+        // MLIR kernels require dense inputs
+        if (user->is_type<mlir_primitive>()) {
+            return false;
+        }
+#endif
+        // Fused MVN/RMS + DynamicQuantize kernels assume unpadded contiguous rows.
+        if ((user->is_type<rms>() || user->is_type<mvn>()) && has_fused_dynamic_quantize(*user)) {
             return false;
         }
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
@@ -1145,27 +1203,6 @@ void prepare_buffer_fusing::run(program& p) {
                 if (user_info.first) {
                     node.get_users().front()->set_output_layout(user_info.second);
                 }
-
-                // In case that the rank of weight node of gemm is less than 4 and,
-                // it transforms to extend to 4 dims by adding 1 to begin().
-                // Therefore, the padding of crop_layout should be shifted properly.
-                const size_t TDIM = 4;
-                auto* user = node.get_users().front();
-                bool allow_new_shape_infer = node.get_program().is_new_shape_infer();
-                if (!allow_new_shape_infer && user->is_type<gemm>() && user->get_dependency(1).id() == node.id()) {
-                    auto input_rank = user->get_kernel_impl_params()->typed_desc<gemm>()->weight_rank;
-                    if (input_rank < TDIM) {
-                        std::vector<ov::Dimension::value_type> l_pad = {0, 0, 0, 0};
-                        std::vector<ov::Dimension::value_type> u_pad = {0, 0, 0, 0};
-
-                        //shift right
-                        size_t shift_right = TDIM - input_rank;
-                        std::copy_n(crop_layout.data_padding._lower_size.begin(), l_pad.size() - shift_right, l_pad.begin() + shift_right);
-                        std::copy_n(crop_layout.data_padding._upper_size.begin(), u_pad.size() - shift_right, u_pad.begin() + shift_right);
-
-                        crop_layout.data_padding = padding(l_pad, u_pad);
-                    }
-                }
             }
             node.set_output_layout(crop_layout);
             node.can_be_optimized(true);
@@ -1318,10 +1355,34 @@ void prepare_buffer_fusing::run(program& p) {
             if (!permute_node.get_fused_primitives().empty()) {
                 return;
             }
+            // F12: an optimized-out output permute would alias the network output onto the reorder's
+            // input (often an input_layout) and drop set_output_memory() bindings at on_execute().
+            // Old cached blobs keep the old flag (no recompute on import).
+            if (permute_node.is_output()) {
+                return;
+            }
+
+            // Permute rebinds its output to the memory of the (optimized) reorder, which in turn aliases the reorder input.
+            // If a user of permute is an in-place concat, it may have already planned to write permute output into its own buffer
+            // (concat in-place runs earlier and cannot see this later mark). Keep permute as a real primitive in that case.
+            for (const auto* permute_user : permute_node.get_users()) {
+                if (permute_user->is_type<concatenation>() && permute_user->can_be_optimized()) {
+                    return;
+                }
+            }
 
             const auto& input_layout = node.get_input_layout(0);
             const auto& output_layout = node.get_output_layout(false);
             if (!format::is_simple_data_format(input_layout.format) || input_layout.data_type != output_layout.data_type) {
+                return;
+            }
+
+            // The pair is a physical no-op only if both the reorder output and the permute output are in the default format
+            // of their rank: then the permute order (equal to the source dims order) maps the logical bfyx-like view of the
+            // reorder output onto the very same bytes of the source memory.
+            const auto& permute_output_layout = permute_node.get_output_layout(false);
+            if (output_layout.format != format::get_default_format(output_layout.get_rank()) ||
+                permute_output_layout.format != format::get_default_format(permute_output_layout.get_rank())) {
                 return;
             }
 

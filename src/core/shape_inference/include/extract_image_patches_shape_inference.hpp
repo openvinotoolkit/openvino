@@ -3,6 +3,7 @@
 //
 #pragma once
 
+#include "compare.hpp"
 #include "dimension_util.hpp"
 #include "openvino/op/extractimagepatches.hpp"
 #include "utils.hpp"
