@@ -90,6 +90,11 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
     m_package = std::make_shared<Package>(
         package,
         npuDeviceFactory(core.get(), turbo != properties.end() && turbo->second.as<bool>()));
+    if (const auto chunk = text("MEGAKERNEL_PREFILL_CHUNK"); !chunk.empty()) {
+        const auto tokens = std::stoull(chunk);
+        OPENVINO_ASSERT(tokens != 0, "Megakernel: MEGAKERNEL_PREFILL_CHUNK must be at least 1");
+        m_package->setPrefillChunk(static_cast<std::size_t>(tokens));
+    }
 
     const auto& manifest = m_package->manifest();
     const std::size_t portVocab = checkPorts(*model, manifest.embedWidth);

@@ -61,6 +61,13 @@ TEST_F(MegakernelSession, AStepTakesAsManyTokensAsTheTokenBufferOfThePrefillKern
     EXPECT_EQ(session->maxStepTokens(), kPrefillTokens);
 }
 
+TEST_F(MegakernelSession, ALaunchIsCutAtThePrefillChunkOfThePackageWhenThatIsSmaller) {
+    loaded.package->setPrefillChunk(kPrefillTokens - 1);
+    EXPECT_EQ(session->maxStepTokens(), kPrefillTokens - 1);
+    loaded.package->setPrefillChunk(kPrefillTokens + 100);
+    EXPECT_EQ(session->maxStepTokens(), kPrefillTokens) << "the chunk never exceeds the kernel's buffer";
+}
+
 TEST_F(MegakernelSession, StartsAtPositionZero) {
     EXPECT_EQ(session->position(), 0u);
     EXPECT_TRUE(session->canRewindTo(0));
