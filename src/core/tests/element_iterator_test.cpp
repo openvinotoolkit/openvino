@@ -25,23 +25,23 @@ constexpr size_t get_buffer_size(const size_t bit_width, const size_t num_of_ele
 }  // namespace
 
 TEST(ElementIteratorTest, gguf_block_types_are_not_byte_types) {
-    constexpr std::array gguf_types{element::gguf_q4_0,
-                                    element::gguf_q4_1,
-                                    element::gguf_q5_0,
-                                    element::gguf_q5_1,
-                                    element::gguf_q8_0,
-                                    element::gguf_q8_1,
-                                    element::gguf_q2_k,
-                                    element::gguf_q3_k,
-                                    element::gguf_q4_k,
-                                    element::gguf_q5_k,
-                                    element::gguf_q6_k,
-                                    element::gguf_q8_k,
-                                    element::gguf_q1_0,
-                                    element::gguf_q2_0,
-                                    element::gguf_pq2_0,
-                                    element::gguf_ptq1_0,
-                                    element::gguf_mxfp4};
+    constexpr std::array gguf_types{element::ggufq40,
+                                    element::ggufq41,
+                                    element::ggufq50,
+                                    element::ggufq51,
+                                    element::ggufq80,
+                                    element::ggufq81,
+                                    element::ggufq2k,
+                                    element::ggufq3k,
+                                    element::ggufq4k,
+                                    element::ggufq5k,
+                                    element::ggufq6k,
+                                    element::ggufq8k,
+                                    element::ggufq10,
+                                    element::ggufq20,
+                                    element::ggufpq20,
+                                    element::ggufptq10,
+                                    element::ggufmxfp4};
     for (const auto type : gguf_types) {
         EXPECT_FALSE(element::is_byte_type(type));
     }

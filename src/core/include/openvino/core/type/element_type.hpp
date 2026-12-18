@@ -35,9 +35,9 @@
 namespace ov {
 namespace element {
 /// \brief Enum to define possible element types
-/// \details The `gguf_*` values describe packed weight blocks, not scalar numeric types.
+/// \details The GGUF element types describe packed weight blocks, not scalar numeric types.
 /// Each block encodes multiple logical values and may include format-specific metadata.
-/// OpenVINO IR port precisions use the uppercase spelling of these names (for example, `GGUF_Q4_K`).
+/// OpenVINO IR port precisions use the uppercase spelling of these names (for example, `GGUFQ4K`).
 /// \ingroup ov_element_cpp_api
 enum class Type_t {
     dynamic,      //!< Dynamic element type
@@ -66,23 +66,23 @@ enum class Type_t {
     string,       //!< string element type
     f4e2m1,       //!< f4e2m1 element type
     f8e8m0,       //!< f8e8m0 element type
-    gguf_q4_k,    //!< GGUF Q4_K packed weight blocks
-    gguf_q4_0,    //!< GGUF Q4_0 packed weight blocks
-    gguf_q4_1,    //!< GGUF Q4_1 packed weight blocks
-    gguf_q5_k,    //!< GGUF Q5_K packed weight blocks
-    gguf_q6_k,    //!< GGUF Q6_K packed weight blocks
-    gguf_q8_0,    //!< GGUF Q8_0 packed weight blocks
-    gguf_q3_k,    //!< GGUF Q3_K packed weight blocks
-    gguf_q2_k,    //!< GGUF Q2_K packed weight blocks
-    gguf_q5_0,    //!< GGUF Q5_0 packed weight blocks
-    gguf_q5_1,    //!< GGUF Q5_1 packed weight blocks
-    gguf_q8_1,    //!< GGUF Q8_1 packed weight blocks
-    gguf_q8_k,    //!< GGUF Q8_K packed weight blocks
-    gguf_q1_0,    //!< GGUF Q1_0 packed weight blocks
-    gguf_q2_0,    //!< GGUF Q2_0 packed weight blocks
-    gguf_pq2_0,   //!< GGUF PQ2_0 packed weight blocks
-    gguf_ptq1_0,  //!< GGUF PTQ1_0 packed weight blocks
-    gguf_mxfp4,   //!< GGUF MXFP4 packed weight blocks
+    ggufq40,      //!< GGUF Q4_0 packed weight blocks
+    ggufq41,      //!< GGUF Q4_1 packed weight blocks
+    ggufq50,      //!< GGUF Q5_0 packed weight blocks
+    ggufq51,      //!< GGUF Q5_1 packed weight blocks
+    ggufq80,      //!< GGUF Q8_0 packed weight blocks
+    ggufq81,      //!< GGUF Q8_1 packed weight blocks
+    ggufq2k,      //!< GGUF Q2_K packed weight blocks
+    ggufq3k,      //!< GGUF Q3_K packed weight blocks
+    ggufq4k,      //!< GGUF Q4_K packed weight blocks
+    ggufq5k,      //!< GGUF Q5_K packed weight blocks
+    ggufq6k,      //!< GGUF Q6_K packed weight blocks
+    ggufq8k,      //!< GGUF Q8_K packed weight blocks
+    ggufmxfp4,    //!< GGUF MXFP4 packed weight blocks
+    ggufq10,      //!< GGUF Q1_0 packed weight blocks
+    ggufq20,      //!< GGUF Q2_0 packed weight blocks
+    ggufpq20,     //!< GGUF PQ2_0 packed weight blocks
+    ggufptq10,    //!< GGUF PTQ1_0 packed weight blocks
 };
 
 /// \brief Base class to define element type
@@ -246,23 +246,23 @@ inline constexpr Type f8e8m0(Type_t::f8e8m0);
 /// \name GGUF packed weight storage types
 /// \ingroup ov_element_cpp_api
 /// @{
-inline constexpr Type gguf_q4_k(Type_t::gguf_q4_k);      //!< GGUF Q4_K storage type
-inline constexpr Type gguf_q4_0(Type_t::gguf_q4_0);      //!< GGUF Q4_0 storage type
-inline constexpr Type gguf_q4_1(Type_t::gguf_q4_1);      //!< GGUF Q4_1 storage type
-inline constexpr Type gguf_q5_k(Type_t::gguf_q5_k);      //!< GGUF Q5_K storage type
-inline constexpr Type gguf_q6_k(Type_t::gguf_q6_k);      //!< GGUF Q6_K storage type
-inline constexpr Type gguf_q8_0(Type_t::gguf_q8_0);      //!< GGUF Q8_0 storage type
-inline constexpr Type gguf_q3_k(Type_t::gguf_q3_k);      //!< GGUF Q3_K storage type
-inline constexpr Type gguf_q2_k(Type_t::gguf_q2_k);      //!< GGUF Q2_K storage type
-inline constexpr Type gguf_q5_0(Type_t::gguf_q5_0);      //!< GGUF Q5_0 storage type
-inline constexpr Type gguf_q5_1(Type_t::gguf_q5_1);      //!< GGUF Q5_1 storage type
-inline constexpr Type gguf_q8_1(Type_t::gguf_q8_1);      //!< GGUF Q8_1 storage type
-inline constexpr Type gguf_q8_k(Type_t::gguf_q8_k);      //!< GGUF Q8_K storage type
-inline constexpr Type gguf_q1_0(Type_t::gguf_q1_0);      //!< GGUF Q1_0 storage type
-inline constexpr Type gguf_q2_0(Type_t::gguf_q2_0);      //!< GGUF Q2_0 storage type
-inline constexpr Type gguf_pq2_0(Type_t::gguf_pq2_0);    //!< GGUF PQ2_0 storage type
-inline constexpr Type gguf_ptq1_0(Type_t::gguf_ptq1_0);  //!< GGUF PTQ1_0 storage type
-inline constexpr Type gguf_mxfp4(Type_t::gguf_mxfp4);    //!< GGUF MXFP4 storage type
+inline constexpr Type ggufq40(Type_t::ggufq40);      //!< GGUF Q4_0 storage type
+inline constexpr Type ggufq41(Type_t::ggufq41);      //!< GGUF Q4_1 storage type
+inline constexpr Type ggufq50(Type_t::ggufq50);      //!< GGUF Q5_0 storage type
+inline constexpr Type ggufq51(Type_t::ggufq51);      //!< GGUF Q5_1 storage type
+inline constexpr Type ggufq80(Type_t::ggufq80);      //!< GGUF Q8_0 storage type
+inline constexpr Type ggufq81(Type_t::ggufq81);      //!< GGUF Q8_1 storage type
+inline constexpr Type ggufq2k(Type_t::ggufq2k);      //!< GGUF Q2_K storage type
+inline constexpr Type ggufq3k(Type_t::ggufq3k);      //!< GGUF Q3_K storage type
+inline constexpr Type ggufq4k(Type_t::ggufq4k);      //!< GGUF Q4_K storage type
+inline constexpr Type ggufq5k(Type_t::ggufq5k);      //!< GGUF Q5_K storage type
+inline constexpr Type ggufq6k(Type_t::ggufq6k);      //!< GGUF Q6_K storage type
+inline constexpr Type ggufq8k(Type_t::ggufq8k);      //!< GGUF Q8_K storage type
+inline constexpr Type ggufmxfp4(Type_t::ggufmxfp4);  //!< GGUF MXFP4 storage type
+inline constexpr Type ggufq10(Type_t::ggufq10);      //!< GGUF Q1_0 storage type
+inline constexpr Type ggufq20(Type_t::ggufq20);      //!< GGUF Q2_0 storage type
+inline constexpr Type ggufpq20(Type_t::ggufpq20);    //!< GGUF PQ2_0 storage type
+inline constexpr Type ggufptq10(Type_t::ggufptq10);  //!< GGUF PTQ1_0 storage type
 /// @}
 
 /// \brief Returns the number of logical values encoded in one GGUF block.
@@ -271,27 +271,27 @@ inline constexpr Type gguf_mxfp4(Type_t::gguf_mxfp4);    //!< GGUF MXFP4 storage
 /// \ingroup ov_element_cpp_api
 constexpr size_t gguf_block_elem_count(Type_t type) noexcept {
     switch (type) {
-    case Type_t::gguf_q2_0:
+    case Type_t::ggufq20:
         return 64;
-    case Type_t::gguf_q1_0:
-    case Type_t::gguf_pq2_0:
-    case Type_t::gguf_ptq1_0:
+    case Type_t::ggufq10:
+    case Type_t::ggufpq20:
+    case Type_t::ggufptq10:
         return 128;
-    case Type_t::gguf_q2_k:
-    case Type_t::gguf_q8_k:
+    case Type_t::ggufq2k:
+    case Type_t::ggufq8k:
         return 256;
-    case Type_t::gguf_q5_0:
-    case Type_t::gguf_q5_1:
-    case Type_t::gguf_q8_1:
-    case Type_t::gguf_mxfp4:
-    case Type_t::gguf_q4_0:
-    case Type_t::gguf_q4_1:
-    case Type_t::gguf_q8_0:
+    case Type_t::ggufq50:
+    case Type_t::ggufq51:
+    case Type_t::ggufq81:
+    case Type_t::ggufmxfp4:
+    case Type_t::ggufq40:
+    case Type_t::ggufq41:
+    case Type_t::ggufq80:
         return 32;
-    case Type_t::gguf_q4_k:
-    case Type_t::gguf_q5_k:
-    case Type_t::gguf_q6_k:
-    case Type_t::gguf_q3_k:
+    case Type_t::ggufq4k:
+    case Type_t::ggufq5k:
+    case Type_t::ggufq6k:
+    case Type_t::ggufq3k:
         return 256;
     default:
         return 0;
@@ -304,38 +304,38 @@ constexpr size_t gguf_block_elem_count(Type_t type) noexcept {
 /// \ingroup ov_element_cpp_api
 constexpr size_t gguf_block_byte_size(Type_t type) noexcept {
     switch (type) {
-    case Type_t::gguf_q2_k:
+    case Type_t::ggufq2k:
         return 84;
-    case Type_t::gguf_q5_0:
+    case Type_t::ggufq50:
         return 22;
-    case Type_t::gguf_q5_1:
+    case Type_t::ggufq51:
         return 24;
-    case Type_t::gguf_q8_1:
+    case Type_t::ggufq81:
         return 36;
-    case Type_t::gguf_q8_k:
+    case Type_t::ggufq8k:
         return 292;
-    case Type_t::gguf_q1_0:
-    case Type_t::gguf_q2_0:
+    case Type_t::ggufq10:
+    case Type_t::ggufq20:
         return 18;
-    case Type_t::gguf_pq2_0:
+    case Type_t::ggufpq20:
         return 34;
-    case Type_t::gguf_ptq1_0:
+    case Type_t::ggufptq10:
         return 28;
-    case Type_t::gguf_mxfp4:
+    case Type_t::ggufmxfp4:
         return 17;
-    case Type_t::gguf_q4_0:
+    case Type_t::ggufq40:
         return 18;
-    case Type_t::gguf_q4_1:
+    case Type_t::ggufq41:
         return 20;
-    case Type_t::gguf_q8_0:
+    case Type_t::ggufq80:
         return 34;
-    case Type_t::gguf_q3_k:
+    case Type_t::ggufq3k:
         return 110;
-    case Type_t::gguf_q4_k:
+    case Type_t::ggufq4k:
         return 144;
-    case Type_t::gguf_q5_k:
+    case Type_t::ggufq5k:
         return 176;
-    case Type_t::gguf_q6_k:
+    case Type_t::ggufq6k:
         return 210;
     default:
         return 0;

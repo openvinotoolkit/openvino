@@ -97,39 +97,39 @@ GgufBlockLayout gguf_block_layout(uint32_t type) {
 ov::element::Type gguf_native_element_type(uint32_t type) {
     switch (type) {
     case GGUF_TYPE_Q4_0:
-        return element::gguf_q4_0;
+        return element::ggufq40;
     case GGUF_TYPE_Q4_1:
-        return element::gguf_q4_1;
+        return element::ggufq41;
     case GGUF_TYPE_Q4_K:
-        return element::gguf_q4_k;
+        return element::ggufq4k;
     case GGUF_TYPE_Q5_K:
-        return element::gguf_q5_k;
+        return element::ggufq5k;
     case GGUF_TYPE_Q6_K:
-        return element::gguf_q6_k;
+        return element::ggufq6k;
     case GGUF_TYPE_Q8_0:
-        return element::gguf_q8_0;
+        return element::ggufq80;
     case GGUF_TYPE_Q3_K:
-        return element::gguf_q3_k;
+        return element::ggufq3k;
     case GGUF_TYPE_Q2_K:
-        return element::gguf_q2_k;
+        return element::ggufq2k;
     case GGUF_TYPE_Q5_0:
-        return element::gguf_q5_0;
+        return element::ggufq50;
     case GGUF_TYPE_Q5_1:
-        return element::gguf_q5_1;
+        return element::ggufq51;
     case GGUF_TYPE_Q8_1:
-        return element::gguf_q8_1;
+        return element::ggufq81;
     case GGUF_TYPE_Q8_K:
-        return element::gguf_q8_k;
+        return element::ggufq8k;
     case GGUF_TYPE_Q1_0:
-        return element::gguf_q1_0;
+        return element::ggufq10;
     case GGUF_TYPE_Q2_0:
-        return element::gguf_q2_0;
+        return element::ggufq20;
     case GGUF_TYPE_PQ2_0:
-        return element::gguf_pq2_0;
+        return element::ggufpq20;
     case GGUF_TYPE_PTQ1_0:
-        return element::gguf_ptq1_0;
+        return element::ggufptq10;
     case GGUF_TYPE_MXFP4:
-        return element::gguf_mxfp4;
+        return element::ggufmxfp4;
     default:
         return element::dynamic;
     }

@@ -29,8 +29,8 @@ public:
 constexpr auto max_dim = std::numeric_limits<size_t>::max();
 
 TEST(GGUFBlockMemory, q4_k_geometry_and_sizes) {
-    const element::Type type("gguf_q4_k");
-    EXPECT_EQ(type, element::gguf_q4_k);
+    const element::Type type("ggufq4k");
+    EXPECT_EQ(type, element::ggufq4k);
     EXPECT_TRUE(type.is_gguf_block());
     EXPECT_FALSE(type.is_integral_number());
     EXPECT_EQ(type.block_elem_count(), 256);
@@ -46,7 +46,7 @@ TEST(GGUFBlockMemory, q4_k_geometry_and_sizes) {
 }
 
 TEST(GGUFBlockMemory, q4_k_overflow_boundaries) {
-    const auto type = element::gguf_q4_k;
+    const auto type = element::ggufq4k;
     const auto expected_bytes = (max_dim / 256 + 1) * 144;
     EXPECT_EQ(ov::util::get_memory_size_safe(type, max_dim), std::optional<size_t>(expected_bytes));
     EXPECT_EQ(ov::util::get_memory_size(type, max_dim), expected_bytes);

@@ -15,7 +15,7 @@ from enum import Enum
 import platform
 
 
-@pytest.mark.parametrize(("type_name", "block_bytes"), [("gguf_q4_0", 18), ("gguf_q8_0", 34)])
+@pytest.mark.parametrize(("type_name", "block_bytes"), [("ggufq40", 18), ("ggufq80", 34)])
 def test_gguf_packed_byte_access(type_name, block_bytes):
     shape = [2, 32]
     payload = np.arange(2 * block_bytes, dtype=np.uint8)

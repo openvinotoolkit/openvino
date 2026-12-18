@@ -36,7 +36,7 @@ Normalization folds compatible weight-only row concatenations, slices and gather
 producing the final weight nodes. It also combines compatible two-bit projections sharing
 an activation. No `GGUFConstant` survives conversion.
 
-By default, conversion preserves supported file-backed blocks in typed `gguf_*` Constants
+By default, conversion preserves supported file-backed blocks in Constants with GGUF element types (such as `ggufq40`)
 wrapped by `GGUFFileWeight`, including in target/draft conversion. Compatible row views and
 aligned column selections can be recorded without unpacking the blocks. Unsupported views,
 including unaligned column gathers, retain ordinary graph operations over the weight leaves.

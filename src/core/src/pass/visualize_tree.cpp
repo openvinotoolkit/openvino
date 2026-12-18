@@ -503,23 +503,23 @@ static std::string get_value(const std::shared_ptr<ov::op::v0::Constant>& consta
     case ov::element::Type_t::f8e5m2:
     case ov::element::Type_t::f4e2m1:
     case ov::element::Type_t::f8e8m0:
-    case ov::element::Type_t::gguf_q4_k:
-    case ov::element::Type_t::gguf_q4_0:
-    case ov::element::Type_t::gguf_q4_1:
-    case ov::element::Type_t::gguf_q5_k:
-    case ov::element::Type_t::gguf_q6_k:
-    case ov::element::Type_t::gguf_q8_0:
-    case ov::element::Type_t::gguf_q3_k:
-    case ov::element::Type_t::gguf_q2_k:
-    case ov::element::Type_t::gguf_q5_0:
-    case ov::element::Type_t::gguf_q5_1:
-    case ov::element::Type_t::gguf_q8_1:
-    case ov::element::Type_t::gguf_q8_k:
-    case ov::element::Type_t::gguf_q1_0:
-    case ov::element::Type_t::gguf_q2_0:
-    case ov::element::Type_t::gguf_pq2_0:
-    case ov::element::Type_t::gguf_ptq1_0:
-    case ov::element::Type_t::gguf_mxfp4:
+    case ov::element::Type_t::ggufq4k:
+    case ov::element::Type_t::ggufq40:
+    case ov::element::Type_t::ggufq41:
+    case ov::element::Type_t::ggufq5k:
+    case ov::element::Type_t::ggufq6k:
+    case ov::element::Type_t::ggufq80:
+    case ov::element::Type_t::ggufq3k:
+    case ov::element::Type_t::ggufq2k:
+    case ov::element::Type_t::ggufq50:
+    case ov::element::Type_t::ggufq51:
+    case ov::element::Type_t::ggufq81:
+    case ov::element::Type_t::ggufq8k:
+    case ov::element::Type_t::ggufq10:
+    case ov::element::Type_t::ggufq20:
+    case ov::element::Type_t::ggufpq20:
+    case ov::element::Type_t::ggufptq10:
+    case ov::element::Type_t::ggufmxfp4:
         ss << constant->get_output_element_type(0).get_type_name() << " value";
         break;
     case ov::element::Type_t::bf16:
