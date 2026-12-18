@@ -5,6 +5,7 @@
 #include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 
 #include <cmath>
+#include <limits>
 
 #include "itt.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -53,8 +54,11 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
     MATCHER_SCOPE(ConvertLinearAttentionToGatedDeltaNet);
     // GatedDeltaNet scales by 1 / sqrt(dk). Any other scale stays on the decomposition: pre-scaling the query or
     // rescaling the output would underflow or overflow f32 values the requested scale keeps representable.
+    // The serialized default may differ from 1 / sqrt(dk) by a few ulps, so it is compared with a tolerance.
     const auto default_scale = [](const LA* node, int64_t dk) {
-        return node->get_scale() == 0.0f || node->get_scale() == 1.0f / std::sqrt(static_cast<float>(dk));
+        const auto scale = node->get_scale();
+        const auto expected = 1.0f / std::sqrt(static_cast<float>(dk));
+        return scale == 0.0f || std::abs(scale - expected) <= 8 * std::numeric_limits<float>::epsilon() * expected;
     };
     const auto expressible = [=](const ov::Output<ov::Node>& output) {
         const auto node = ov::as_type<const LA>(output.get_node());

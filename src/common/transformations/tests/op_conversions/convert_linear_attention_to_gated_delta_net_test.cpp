@@ -158,6 +158,11 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                                 [](GdnCase& c) {
                                                     c.scale = 1.0f / std::sqrt(8.0f);
                                                 }),
+                                           with("default_scale_within_ulps",
+                                                [](GdnCase& c) {
+                                                    const auto exact = 1.0f / std::sqrt(8.0f);
+                                                    c.scale = std::nextafter(std::nextafter(exact, 1.0f), 1.0f);
+                                                }),
                                            with("single_head_shared_beta",
                                                 [](GdnCase& c) {
                                                     c.q_heads = c.kv_heads = c.k_heads = 1;
