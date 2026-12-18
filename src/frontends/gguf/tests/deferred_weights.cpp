@@ -400,7 +400,9 @@ TEST_P(GGUFSharedTernaryProjections, GroupsAfterIRRoundTrip) {
         const auto lower = [](std::shared_ptr<ov::Model>& transformed) {
             ov::pass::ConvertGGUFFileWeights().run_on_model(transformed);
         };
-        const auto supported = ov::get_supported_nodes(model, lower, [](const auto&) { return true; });
+        const auto supported = ov::get_supported_nodes(model, lower, [](const auto&) {
+            return true;
+        });
         EXPECT_EQ(supported.count("ternary_weight"), 1);
         EXPECT_EQ(supported.count("code_three_weight"), 1);
         EXPECT_EQ(supported.count("hadamard_rotation"), 1);

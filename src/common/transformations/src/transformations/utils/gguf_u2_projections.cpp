@@ -290,7 +290,9 @@ void decompose_hadamard(Output<Node> input) {
         replacement = std::make_shared<ov::op::v1::Reshape>(replacement, shape, false);
     ov::NodeVector decomposed_nodes;
     ov::traverse_nodes({replacement.get_node_shared_ptr()},
-                       [&](const auto& node) { decomposed_nodes.push_back(node); },
+                       [&](const auto& node) {
+                           decomposed_nodes.push_back(node);
+                       },
                        {rotation->input_value(0).get_node_shared_ptr()});
     const auto& fused_names_key = ov::FusedNames::get_type_info_static();
     rt_info.try_emplace(fused_names_key, ov::FusedNames{rotation->get_friendly_name()});
