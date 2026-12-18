@@ -393,25 +393,43 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
                 }
 
                 if (is_flush_token(prev_nums, seq_interval, t, seq_tokens)) {
-                    for (size_t ch = h_begin; ch < h_end; ch++) {
-                        float* state_h = thread_local_state + ch * window;
-                        for (size_t w = 0; w < window; w++) {
-                            state_h[w] = static_cast<float>(oldest_ptr[w * hidden_size + ch]);
+                    if constexpr (std::is_same_v<DataT, StateType>) {
+                        // The state is the window's input rows: copy them straight into the table slot. Later
+                        // tokens of this task take this path too, so the local state is not needed any more.
+                        const int32_t cached_tokens = prev_nums + (t + 1);
+                        const int32_t slot = (seq_interval > 0) ? (1 + (cached_tokens - 1) / seq_interval) : 1;
+                        if (slot < block_span) {
+                            StateType* dst = conv_state_table +
+                                             static_cast<size_t>(block_indices[blk_begin + slot]) * state_stride +
+                                             state_off;
+                            const DataT* src = oldest_ptr + h_begin;
+                            for (size_t i = 0; i < h_count; i++) {
+                                for (size_t w = 0; w < window; w++) {
+                                    dst[i * window + w] = src[w * hidden_size + i];
+                                }
+                            }
                         }
+                    } else {
+                        for (size_t ch = h_begin; ch < h_end; ch++) {
+                            float* state_h = thread_local_state + ch * window;
+                            for (size_t w = 0; w < window; w++) {
+                                state_h[w] = static_cast<float>(oldest_ptr[w * hidden_size + ch]);
+                            }
+                        }
+                        maybe_flush_state(conv_state_table,
+                                          thread_local_state,
+                                          block_indices,
+                                          blk_begin,
+                                          block_span,
+                                          prev_nums,
+                                          seq_interval,
+                                          t,
+                                          seq_tokens,
+                                          state_stride,
+                                          state_off,
+                                          h_count,
+                                          window);
                     }
-                    maybe_flush_state(conv_state_table,
-                                      thread_local_state,
-                                      block_indices,
-                                      blk_begin,
-                                      block_span,
-                                      prev_nums,
-                                      seq_interval,
-                                      t,
-                                      seq_tokens,
-                                      state_stride,
-                                      state_off,
-                                      h_count,
-                                      window);
                 }
                 continue;
             }
