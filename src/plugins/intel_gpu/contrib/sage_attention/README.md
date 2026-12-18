@@ -1,13 +1,14 @@
-# SageAttention (INT8 Q·Kᵀ) OpenCL kernel for Intel Xe2 GPUs
+# SageAttention (INT8 Q·Kᵀ) OpenCL kernel for Intel Xe2 / Xe3 GPUs
 
-This folder holds a standalone OpenCL C implementation of SageAttention for the Intel GPU plugin: forward scaled dot-product attention with INT8 Q·Kᵀ on XMX (DPAS) and FP16/BF16 P·V with FP32 accumulation. It has been tuned on an Arc Pro B70 (Battlemage, BMG-G31) and measured against the GPU plugin's `ocl::sdpa::opt` on the attention shapes of LTX-2.3.
+This folder documents and provides a standalone OpenCL benchmark for the Intel GPU plugin's SageAttention SDPA implementation: forward scaled dot-product attention with INT8 Q·Kᵀ on XMX (DPAS) and FP16/BF16 P·V with FP32 accumulation, with hardware- and shape-class-aware static dispatch across Intel Xe2 (Lunar Lake, Arc Pro B70) and Xe3 (Panther Lake) GPUs.
 
-The folder is **not part of the plugin build yet**. Nothing in `src/` references it, so this branch builds and behaves exactly like upstream `master`. Section 7 outlines how the kernel could become an SDPA implementation.
+The kernel is **wired into the `intel_gpu` plugin** as `ocl::sdpa::sage` (`src/graph/impls/ocl_v2/sdpa/sdpa_sage.{hpp,cpp}`, `src/graph/impls/ocl_v2/sage_attention.cl`) and is **disabled by default**. Users can manually opt in or turn it off via `ov::intel_gpu::hint::enable_sage_attention` (`GPU_ENABLE_SAGE_ATTENTION`).
 
 | File | Purpose |
 |---|---|
-| `sage_attention.cl` | The kernel source: four kernels (`sage_k_centre`, `sage_quantize_q`, `sage_quantize_k`, `sage_attention`). It has no includes and needs only Intel OpenCL extensions. |
-| `bench_opencl.cpp` | A standalone host program (plain OpenCL, no OpenVINO or PyTorch). It builds the kernel, runs the four stages, times them with OpenCL events and optionally checks the output against an FP64 CPU reference. |
+| `../../src/graph/impls/ocl_v2/sage_attention.cl` | The dispatched kernel source: four kernels (`sage_k_centre`, `sage_quantize_q`, `sage_quantize_k`, `sage_attention`), hardware/shape-class dispatch table, and `[B, S, H, D]` / `[B, H, S, D]` layout support. |
+| `../../src/graph/impls/ocl_v2/sdpa/sdpa_sage.{hpp,cpp}` | `ocl::sdpa::sage` SDPA `ImplementationManager` and `PrimitiveImplOCL` registered ahead of `SDPAOpt` in `registry/sdpa_impls.cpp`. |
+| `bench_opencl.cpp` | A standalone host program (plain OpenCL, no OpenVINO or PyTorch). It builds `../../src/graph/impls/ocl_v2/sage_attention.cl` with queried device facts and shape class, runs the four stages, times them with OpenCL events and optionally checks the output against an FP64 CPU reference. |
 
 ## 1. What it computes
 
@@ -161,14 +162,15 @@ Standalone speed on the B70 (BF16, Hq=32, Hkv=4, all four stages):
 
 The attention loop is limited by vector-instruction issue (dequantisation, softmax, the P conversion), not by XMX throughput or memory bandwidth. At 6K tokens the attention stage is 92% of the call and Q+K quantisation 8%; for text cross-attention Q quantisation is 19%.
 
-## 7. Integration into the GPU plugin
+## 7. Plugin integration, dispatch, and configuration
 
-A possible path, for discussion:
-
-- Add an SDPA implementation under `src/graph/impls/ocl_v2/sdpa/` and register it in `registry/sdpa_impls.cpp` ahead of `SDPAOpt`.
-- Select it only for non-causal or causal calls with no mask (or an all-zero mask), D of 64 or 128, FP16/BF16, default scale, on devices with the extensions in section 3.
-- Run the four stages as one primitive with internal buffers sized as in section 3.
-- Support the `[B, H, S, D]` and transposed layouts the plugin sees through strides, instead of the current contiguous `[B, S, H, D]` contract.
-- Keep the LTX-2.3 audio sites (126 tokens, D=64) on the existing kernels; a size threshold would handle that generally.
-
-Next kernel step: fuse Q quantisation into the attention prologue (each Q tile is read by exactly one work-group), worth about 3% on video self-attention and about 15% on text cross-attention.
+- **Plugin wiring**: `ocl::sdpa::sage` (`src/graph/impls/ocl_v2/sdpa/sdpa_sage.{hpp,cpp}`) is registered in `src/graph/registry/sdpa_impls.cpp` ahead of `SDPAOpt`, and embeds `src/graph/impls/ocl_v2/sage_attention.cl` via `ocl_v2/sources.cmake`.
+- **Turning SageAttention on and off**: controlled by the dedicated GPU plugin property `ov::intel_gpu::hint::enable_sage_attention` (`"GPU_ENABLE_SAGE_ATTENTION"`, default `false`).
+  - C++: `core.compile_model(model, "GPU", ov::intel_gpu::hint::enable_sage_attention(true))`
+  - Python: `core.compile_model(model, "GPU", {"GPU_ENABLE_SAGE_ATTENTION": True})` or `ov.properties.intel_gpu.hint.enable_sage_attention(True)`
+  - When disabled (`false`), `SDPASage::validate_impl()` returns `false` and the plugin uses the standard SDPA implementations unchanged. When enabled (`true`), eligible SDPA ops (Intel Xe2/Xe3 with XMX, FP16/BF16, D=64/128, `[B, H, S, D]` or `[B, S, H, D]`, default scale, no arbitrary attention mask) run `ocl::sdpa::sage`, and all other SDPA ops fall back automatically to `SDPAOpt` / `SDPARef`.
+- **Hardware and shape-class dispatch**: `sage_attention.cl` selects `(SAGE_Q_SUBGROUPS, SAGE_K8_PREFETCH, SAGE_WG_SYNC, SAGE_V_ROWS)` statically from queried device topology (`DEVICE_THREADS_PER_EU`, `DEVICE_XE_CORES`) and KV sequence length class (`0: Skv < 8192`, `1: 8192 <= Skv < 65536`, `2: Skv >= 65536`). For dynamic shapes, `SDPASageImpl` stages all three shape classes and dispatches per call based on the live `Skv`.
+- **Dispatched vs original B70-tuned kernel (BF16, D=128, 14 Qwen3-Omni & Qwen3-VL shapes, all 19 correctness cases passing)**:
+  - **Arc Pro B70** (`0xe223`, 2200 MHz): **1.082×** geomean speedup (1.071×–1.097×, 0 regressions).
+  - **Panther Lake (PTL)** (`0xb082`, 2200 MHz): **1.050×** geomean speedup (0.994×–1.122×, 0 regressions).
+  - **Lunar Lake (LNL)** (`0x64a0`, 1800 MHz): **1.092×** geomean speedup (1.076×–1.102×, 0 regressions).

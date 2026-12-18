@@ -1,31 +1,36 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 /*
- * SageAttention-style attention (optional causal mask) for Intel OpenCL 3.0 devices.
+ * SageAttention-style scaled dot-product attention for Intel OpenCL 3.0 Xe2/Xe3 devices.
  *
- * Inputs and outputs use [B,S,H,D] contiguous, head-major-after-sequence layout.
- * Q can have more heads than K/V (GQA); Hq must be a multiple of Hkv. The input
- * element bits are either FP16 or BF16, selected at compile time with
- * SAGE_INPUT_BF16. SAGE_HEAD_DIM must be 64 or 128.
+ * Supports both [B, S, H, D] (default, SAGE_*_BHSD=0) and [B, H, S, D] (SAGE_*_BHSD=1)
+ * contiguous layouts independently for Q, K, V and output. Q can have more heads than K/V
+ * (GQA; Hq must be a multiple of Hkv). Element bits are FP16 or BF16, selected at compile
+ * time with SAGE_INPUT_BF16. SAGE_HEAD_DIM must be 64 or 128.
  *
- * Launch order and work sizes (QTile = 256 for D=128, 128 for D=64; SqPad = Sq rounded up
- * to QTile; SkvPad = Skv rounded up to 64):
- *   1. sage_k_centre    global (B*Hkv*256),               local (256)
- *   2. sage_quantize_q  global (B*Hq*QTile, SqPad/QTile), local (QTile, 1)
- *   3. sage_quantize_k  global (B*Hkv*ceil(SkvPad/128)*128), local (128)
- *   4. sage_attention   global (ceil(Sq/QTile)*QTile, B*Hq), local (QTile, 1)
+ * Launch order and work sizes (QTile = 16 * SAGE_Q_SUBGROUPS from the dispatch table;
+ * SqPad = Sq rounded up to QTile; SkvPad = Skv rounded up to 64):
+ *   1. sage_k_centre    global (B*Hkv*256),                         local (256)
+ *   2. sage_quantize_q  global (B*Hq*QTile, SqPad/QTile),           local (QTile, 1)
+ *   3. sage_quantize_k  global (B*Hkv*ceil(SkvPad/128)*128),        local (128)
+ *   4. sage_attention   global (ceil(Sq/QTile)*QTile, B*Hq),        local (QTile, 1)
  *
  * Buffer contracts:
  *   q8               [B,Hq,SqPad/8,D/32,8,16] ushort, INT8 DPAS A operand (padded rows zero)
  *   q_scale          [B,Hq,SqPad]       fp32 (log2(e)/sqrt(D) folded in; padded rows zero)
+ *   q_bound          [B,Hq,SqPad]       fp32 (max-skip Cauchy-Schwarz bound)
  *   k8_packed        [B,Hkv,SkvPad/16,D/32,8,16] uint, INT8 DPAS B operand
  *   k_scale          [B,Hkv,SkvPad]     fp32
+ *   k_bound          [B,Hkv,SkvPad/16]  fp32 (max-skip Cauchy-Schwarz bound)
  *   k_mean           [B,Hkv,D]          fp32
- *   v                [B,Skv,Hkv,D]      raw FP16/BF16 bits, VNNI-transformed on load
+ *   v                raw FP16/BF16 bits, VNNI-transformed on load
  *
- * The Q*K^T path uses INT8 DPAS with per-token scales. K is centered before
- * quantization; because a key-center offset is constant across all K scores in
- * a query row, softmax cancels it exactly. P*V uses FP16/BF16 DPAS with FP32
- * accumulation. It uses OpenCL builtins only (no inline Gen ISA).
- * Build with -cl-intel-256-GRF-per-thread.
+ * The Q*K^T path uses INT8 DPAS with per-token scales. K is centered before quantization;
+ * because a key-center offset is constant across all K scores in a query row, softmax cancels
+ * it exactly. P*V uses FP16/BF16 DPAS with FP32 accumulation. Build with
+ * -cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread.
  */
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -37,6 +42,103 @@
 #endif
 #ifndef SAGE_INPUT_BF16
 #define SAGE_INPUT_BF16 0
+#endif
+#ifndef SAGE_Q_BHSD
+#define SAGE_Q_BHSD 0
+#endif
+#ifndef SAGE_K_BHSD
+#define SAGE_K_BHSD 0
+#endif
+#ifndef SAGE_V_BHSD
+#define SAGE_V_BHSD 0
+#endif
+#ifndef SAGE_OUT_BHSD
+#define SAGE_OUT_BHSD 0
+#endif
+
+/* Static dispatch table. The host passes queried DEVICE_* facts and SAGE_SHAPE_CLASS; an
+ * explicit -D<PARAM> overrides the table. Hardware buckets use floor semantics:
+ *   2: Xe3 (DEVICE_THREADS_PER_EU >= 10, e.g. Panther Lake)
+ *   1: Xe2 with >= 32 Xe-cores (Arc Pro B70), also the fallback when topology is unknown
+ *   0: Xe2 with < 32 Xe-cores (Lunar Lake, B580)
+ * Shape classes (from the live KV length):
+ *   0: Skv < 8192
+ *   1: 8192 <= Skv < 65536
+ *   2: Skv >= 65536
+ *
+ * Measured across LNL, PTL and B70:
+ *   - V_ROWS=16 beats V_ROWS=32 on all three architectures (lower GRF pressure);
+ *   - Bucket 0 (LNL): Q_SUBGROUPS=16, WG_SYNC=1, K8_PREFETCH=1 (Skv<64K) / 2 (Skv>=64K);
+ *   - Buckets 1 (B70) and 2 (PTL):
+ *       class 0 (Skv < 8K):         Q_SUBGROUPS=8,  WG_SYNC=0, K8_PREFETCH=1
+ *       class 1 (8K <= Skv < 64K):  Q_SUBGROUPS=16, WG_SYNC=1, K8_PREFETCH=1
+ *       class 2 (Skv >= 64K):       Q_SUBGROUPS=16, WG_SYNC=1, K8_PREFETCH=4 */
+#ifndef SAGE_SHAPE_CLASS
+#define SAGE_SHAPE_CLASS 0
+#endif
+#if defined(DEVICE_THREADS_PER_EU) && DEVICE_THREADS_PER_EU >= 10
+#define SAGE_HW_BUCKET 2
+#elif !defined(DEVICE_XE_CORES) || DEVICE_XE_CORES >= 32
+#define SAGE_HW_BUCKET 1
+#else
+#define SAGE_HW_BUCKET 0
+#endif
+
+#if SAGE_HW_BUCKET == 2
+/* Xe3 (Panther Lake) */
+#define SAGE_PICK_V_ROWS 16
+#if SAGE_SHAPE_CLASS >= 2
+#define SAGE_PICK_Q_SUBGROUPS 16
+#define SAGE_PICK_K8_PREFETCH 4
+#define SAGE_PICK_WG_SYNC 1
+#elif SAGE_SHAPE_CLASS == 1
+#define SAGE_PICK_Q_SUBGROUPS 16
+#define SAGE_PICK_K8_PREFETCH 1
+#define SAGE_PICK_WG_SYNC 1
+#else
+#define SAGE_PICK_Q_SUBGROUPS 8
+#define SAGE_PICK_K8_PREFETCH 1
+#define SAGE_PICK_WG_SYNC 0
+#endif
+#elif SAGE_HW_BUCKET == 1
+/* Xe2 with >= 32 Xe-cores (Arc Pro B70) */
+#define SAGE_PICK_V_ROWS 16
+#if SAGE_SHAPE_CLASS >= 2
+#define SAGE_PICK_Q_SUBGROUPS 16
+#define SAGE_PICK_K8_PREFETCH 4
+#define SAGE_PICK_WG_SYNC 1
+#elif SAGE_SHAPE_CLASS == 1
+#define SAGE_PICK_Q_SUBGROUPS 16
+#define SAGE_PICK_K8_PREFETCH 1
+#define SAGE_PICK_WG_SYNC 1
+#else
+#define SAGE_PICK_Q_SUBGROUPS 8
+#define SAGE_PICK_K8_PREFETCH 1
+#define SAGE_PICK_WG_SYNC 0
+#endif
+#else
+/* Xe2 with < 32 Xe-cores (Lunar Lake, B580) */
+#define SAGE_PICK_Q_SUBGROUPS 16
+#define SAGE_PICK_WG_SYNC 1
+#define SAGE_PICK_V_ROWS 16
+#if SAGE_SHAPE_CLASS >= 2
+#define SAGE_PICK_K8_PREFETCH 2
+#else
+#define SAGE_PICK_K8_PREFETCH 1
+#endif
+#endif
+
+#if !defined(SAGE_Q_SUBGROUPS)
+#define SAGE_Q_SUBGROUPS (SAGE_HEAD_DIM == 128 ? SAGE_PICK_Q_SUBGROUPS : 8)
+#endif
+#if !defined(SAGE_K8_PREFETCH)
+#define SAGE_K8_PREFETCH SAGE_PICK_K8_PREFETCH
+#endif
+#if !defined(SAGE_WG_SYNC)
+#define SAGE_WG_SYNC SAGE_PICK_WG_SYNC
+#endif
+#if !defined(SAGE_V_ROWS)
+#define SAGE_V_ROWS SAGE_PICK_V_ROWS
 #endif
 
 #define SAGE_SG 16
@@ -50,8 +152,7 @@
 #define SAGE_MEAN_FULL 2048
 #define SAGE_LOG2E_RSQRTD (1.4426950408889634f / sqrt((float)SAGE_HEAD_DIM))
 #define SAGE_LAZY_RESCALE 8.0f
-#define SAGE_Q_TILE (SAGE_HEAD_DIM == 128 ? 256 : 128)
-#define SAGE_Q_SUBGROUPS (SAGE_Q_TILE / 16)
+#define SAGE_Q_TILE (SAGE_Q_SUBGROUPS * 16)
 
 static inline float sage_input_to_float(ushort bits) {
 #if SAGE_INPUT_BF16
@@ -61,7 +162,7 @@ static inline float sage_input_to_float(ushort bits) {
 #endif
 }
 
-/* Round to nearest even. */
+/* Round to nearest even, matching the SYCL rint path. */
 static inline char sage_quantize_value(float value, float inv_scale) {
     const float rounded = rint(value * inv_scale);
     return convert_char_sat(rounded);
@@ -107,7 +208,7 @@ static inline ushort sage_float_to_pv_bits(float value) {
 #define SAGE_WG_SYNC_MIN_KV 4096
 #endif
 #ifndef SAGE_FMA_SCORE
-#define SAGE_FMA_SCORE 1     /* row scale folded into the exp FMA (changes rounding only) */
+#define SAGE_FMA_SCORE 1     /* row scale folded into the exp FMA */
 #endif
 #ifndef SAGE_MAX_SKIP
 #define SAGE_MAX_SKIP 1      /* skip the exact block max when the q/k norm bound allows it */
@@ -115,12 +216,11 @@ static inline ushort sage_float_to_pv_bits(float value) {
 #ifndef SAGE_SKIP_T
 /* Largest log2 P allowed by a skipped tile. BF16 P has the FP32 exponent range; with
  * P <= 2^80, Skv <= 2^20 and |V| <= 2^16 the FP32 sums stay below 2^116 (FLT_MAX ~ 2^128).
- * On real Qwen3-Omni layers 80 beats 64 by 1.2% (the norm bound is loose on some heads).
  * FP16 P must stay below 65504 = 2^16, so keep a margin there. */
 #define SAGE_SKIP_T (SAGE_INPUT_BF16 ? 80.0f : 12.0f)
 #endif
 #ifndef SAGE_V_ROWS
-#define SAGE_V_ROWS 32       /* rows per V transform read: 16 or 32 */
+#define SAGE_V_ROWS 16       /* rows per V transform read: 16 or 32 */
 #endif
 #ifndef SAGE_HOIST_ONES
 #define SAGE_HOIST_ONES 0     /* 1 cuts 32 movs per tile but is ~20% slower at 63K (8 more live GRF) */
@@ -235,9 +335,10 @@ static inline float sage_quantize_rows16(float x[16][SAGE_CH], uint w[16][SAGE_C
     return amax;
 }
 
+#if !defined(SAGE_SELECT_KERNEL) || defined(SAGE_KERNEL_K_CENTRE)
 /* One work-group of 16 subgroups per batch/KV-head. Subgroup s sums sampled rows s, s + 16, ...
  * with lane l owning channels CH l .. CH l + CH - 1; the 16 partials are then summed in order
- * through local memory, so the summation order (and k_mean) is deterministic. */
+ * through local memory. */
 __attribute__((intel_reqd_sub_group_size(SAGE_SG)))
 __attribute__((reqd_work_group_size(SAGE_CENTRE_SGS * SAGE_SG, 1, 1)))
 __kernel void sage_k_centre(__global const ushort *k,
@@ -251,8 +352,13 @@ __kernel void sage_k_centre(__global const ushort *k,
     const int lid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
     const int n = sage_mean_rows(kv_len);
     const int full = kv_len < SAGE_MEAN_FULL;
+#if SAGE_K_BHSD
+    const size_t row_stride = (size_t)SAGE_HEAD_DIM;
+    __global const ushort *k_head = k + (size_t)bh * kv_len * SAGE_HEAD_DIM;
+#else
     const size_t row_stride = (size_t)kv_heads * SAGE_HEAD_DIM;
     __global const ushort *k_head = k + (size_t)b * kv_len * row_stride + (size_t)h * SAGE_HEAD_DIM;
+#endif
     float acc[SAGE_CH];
     #pragma unroll
     for (int c = 0; c < SAGE_CH; ++c) acc[c] = 0.0f;
@@ -274,7 +380,9 @@ __kernel void sage_k_centre(__global const ushort *k,
         k_mean[(size_t)bh * SAGE_HEAD_DIM + lid] = sum / (float)n;
     }
 }
+#endif
 
+#if !defined(SAGE_SELECT_KERNEL) || defined(SAGE_KERNEL_QUANTIZE_Q)
 /* Quantize a Q tile per token; subgroup s owns rows 16 s .. 16 s + 15 of the tile and writes
  * them straight into the INT8 DPAS A-operand image [B,Hq,SqPad/8,D/32,8,16] of ushort words. */
 __attribute__((intel_reqd_sub_group_size(SAGE_SG)))
@@ -291,13 +399,19 @@ __kernel void sage_quantize_q(__global const ushort *q,
     const int b = bh / heads, h = bh - b * heads;
     const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
     const int row0 = qb * SAGE_Q_TILE + sg * 16;
+#if SAGE_Q_BHSD
+    const size_t q_row_stride = (size_t)SAGE_HEAD_DIM;
+    __global const ushort *q_head = q + (size_t)bh * q_len * SAGE_HEAD_DIM;
+#else
+    const size_t q_row_stride = (size_t)heads * SAGE_HEAD_DIM;
+    __global const ushort *q_head = q + (size_t)b * q_len * q_row_stride + (size_t)h * SAGE_HEAD_DIM;
+#endif
     float x[16][SAGE_CH];
     /* Clamped, branch-free loads keep all 16 rows in flight. */
     #pragma unroll
     for (int r = 0; r < 16; ++r) {
         const int valid = row0 + r < q_len;
-        sage_load_row_ch(q + (((size_t)b * q_len + min(row0 + r, q_len - 1)) * heads + h)
-                             * SAGE_HEAD_DIM, x[r]);
+        sage_load_row_ch(q_head + (size_t)min(row0 + r, q_len - 1) * q_row_stride, x[r]);
         #pragma unroll
         for (int c = 0; c < SAGE_CH; ++c) x[r][c] = valid ? x[r][c] : 0.0f;
     }
@@ -324,8 +438,10 @@ __kernel void sage_quantize_q(__global const ushort *q,
 #endif
     }
 }
+#endif
 
-/* 16 keys per subgroup; writes K directly in the INT8 DPAS B-operand layout. */
+#if !defined(SAGE_SELECT_KERNEL) || defined(SAGE_KERNEL_QUANTIZE_K)
+/* 16-key subgroup quantizer and K B-operand register image. */
 __attribute__((intel_reqd_sub_group_size(SAGE_SG)))
 __attribute__((reqd_work_group_size(128, 1, 1)))
 __kernel void sage_quantize_k(__global const ushort *k,
@@ -347,6 +463,13 @@ __kernel void sage_quantize_k(__global const ushort *k,
     const int row0 = tile * 16;
     if (row0 >= kv_pad) return;
 
+#if SAGE_K_BHSD
+    const size_t k_row_stride = (size_t)SAGE_HEAD_DIM;
+    __global const ushort *k_head = k + (size_t)bh * kv_len * SAGE_HEAD_DIM;
+#else
+    const size_t k_row_stride = (size_t)kv_heads * SAGE_HEAD_DIM;
+    __global const ushort *k_head = k + (size_t)b * kv_len * k_row_stride + (size_t)h * SAGE_HEAD_DIM;
+#endif
     float mean[SAGE_CH], x[16][SAGE_CH];
     #pragma unroll
     for (int c = 0; c < SAGE_CH; ++c)
@@ -355,8 +478,7 @@ __kernel void sage_quantize_k(__global const ushort *k,
     #pragma unroll
     for (int r = 0; r < 16; ++r) {
         const int valid = row0 + r < kv_len;
-        sage_load_row_ch(k + (((size_t)b * kv_len + min(row0 + r, kv_len - 1)) * kv_heads + h)
-                             * SAGE_HEAD_DIM, x[r]);
+        sage_load_row_ch(k_head + (size_t)min(row0 + r, kv_len - 1) * k_row_stride, x[r]);
         #pragma unroll
         for (int c = 0; c < SAGE_CH; ++c) x[r][c] = valid ? x[r][c] - mean[c] : 0.0f;
     }
@@ -377,9 +499,13 @@ __kernel void sage_quantize_k(__global const ushort *k,
             vstore4((uint4)(w[r][i], w[r + 1][i], w[r + 2][i], w[r + 3][i]), 0,
                     dst + ((SAGE_CH / 4) * lane + i) * 16 + r);
 }
+#endif
 
+#if !defined(SAGE_SELECT_KERNEL) || defined(SAGE_KERNEL_ATTENTION)
 /*
- * FMHA mainloop: 16 query rows/subgroup, large Q work-group tile.
+ * FMHA mainloop: 16 query rows/subgroup, dispatched Q work-group tile.
+ * causal: 0 = non-causal, 1 = bottom-right aligned (j <= i + kv_len - q_len),
+ *         2 = top-left aligned (j <= i).
  */
 __attribute__((intel_reqd_sub_group_size(SAGE_SG)))
 __attribute__((reqd_work_group_size(SAGE_SG * SAGE_Q_SUBGROUPS, 1, 1)))
@@ -409,7 +535,7 @@ __kernel void sage_attention(__global const char *q8,
     const int hkv = hq / (heads_q / heads_kv), bhkv = b * heads_kv + hkv;
     const int lane = get_sub_group_local_id(), sg = get_sub_group_id();
     const int q0 = q_block * SAGE_Q_TILE + sg * 16;
-    const int causal_offset = kv_len - q_len;
+    const int causal_offset = causal == 1 ? (kv_len - q_len) : 0;
     int k_blocks = (kv_len + SAGE_K_TILE - 1) / SAGE_K_TILE;
     /* No work-group barriers in this loop, so each subgroup stops after the last KV tile
      * its own rows can see. Skipped tiles would be fully masked (P = 0) and add nothing. */
@@ -462,13 +588,18 @@ __kernel void sage_attention(__global const char *q8,
 
     __global const uint *k8_head = k8_packed + (size_t)bhkv * (kv_pad / 16) * (SAGE_HEAD_DIM / 32) * 128;
     __global const float *ks_head = k_scale + (size_t)bhkv * kv_pad;
-    /* Raw V is [B,Skv,Hkv,D] with no padding: rows >= kv_len are zero-filled by the 2D read.
+    /* Raw V with no padding: rows >= kv_len are zero-filled by the 2D read.
      * The 2D block builtins take the real width (bytes), height (rows) and pitch (bytes). */
+#if SAGE_V_BHSD
+    __global const ushort *v_head = v + (size_t)bhkv * kv_len * SAGE_HEAD_DIM;
+    const int v_pitch = SAGE_HEAD_DIM * (int)sizeof(ushort);
+#else
     __global const ushort *v_head = v
                                   + ((size_t)b * kv_len * heads_kv + hkv) * SAGE_HEAD_DIM;
+    const int v_pitch = heads_kv * SAGE_HEAD_DIM * (int)sizeof(ushort);
+#endif
     const int v_width_bytes = SAGE_HEAD_DIM * (int)sizeof(ushort);
     const int v_height = kv_len;
-    const int v_pitch = heads_kv * SAGE_HEAD_DIM * (int)sizeof(ushort);
     for (int stage = 0; stage < SAGE_K8_PREFETCH; ++stage)
         if (stage < k_blocks) sage_prefetch_k8_tile(k8_head, stage);
 
@@ -533,7 +664,6 @@ __kernel void sage_attention(__global const char *q8,
 #if SAGE_MAX_SKIP
         /* Skip the exact block max when the Cauchy-Schwarz bound shows no row of this tile can
          * exceed its running max by more than SAGE_SKIP_T (then P <= 2^SAGE_SKIP_T). */
-        /* (Loading this one iteration ahead was tried: no spill, but 30% slower at 63K.) */
         const float kmax = sage_tile_kmax(kb_head, kb);
         const int skip = kb > 0 && sub_group_all(qb_l * kmax <= max_l + SAGE_SKIP_T);
 #else
@@ -653,8 +783,12 @@ __kernel void sage_attention(__global const char *q8,
             #pragma unroll
             for (int dt = 0; dt < SAGE_D_TILES; ++dt)
                 o[dt] = sage_float_to_pv_bits(((float *)&accum[m / 8][dt])[m % 8] * inv);
+#if SAGE_OUT_BHSD
+            __global ushort *dst = out + ((size_t)bhq * q_len + row) * SAGE_HEAD_DIM;
+#else
             __global ushort *dst = out + ((size_t)b * q_len + row) * heads_q * SAGE_HEAD_DIM
                                  + (size_t)hq * SAGE_HEAD_DIM;
+#endif
 #if SAGE_HEAD_DIM == 128
             intel_sub_group_block_write_us8(dst, (ushort8)(o[0], o[1], o[2], o[3],
                                                            o[4], o[5], o[6], o[7]));
@@ -664,3 +798,4 @@ __kernel void sage_attention(__global const char *q8,
         }
     }
 }
+#endif

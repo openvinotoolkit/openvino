@@ -197,6 +197,7 @@ void regmodule_properties(py::module m) {
     wrap_property_RW(m_intel_gpu_hint, ov::intel_gpu::hint::available_device_mem, "available_device_mem");
     wrap_property_RW(m_intel_gpu_hint, ov::intel_gpu::hint::enable_lora_operation, "enable_lora_operation");
     wrap_property_RW(m_intel_gpu_hint, ov::intel_gpu::hint::enable_large_allocations, "enable_large_allocations");
+    wrap_property_RW(m_intel_gpu_hint, ov::intel_gpu::hint::enable_sage_attention, "enable_sage_attention");
 
     // Submodule device
     py::module m_device =

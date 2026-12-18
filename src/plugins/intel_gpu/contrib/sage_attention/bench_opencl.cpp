@@ -143,11 +143,9 @@ struct Runner {
     cl_mem q{}, k{}, v{}, km{}, q8{}, qs{}, k8{}, ks{}, out{}, qb{}, kbnd{};
     cl_mem debug{};
     std::vector<uint16_t> q_host, k_host, v_host;
-    size_t q_pad, kv_pad;
+    size_t qtile{}, q_pad{}, kv_pad{};
 
-    explicit Runner(const Options &opts) : o(opts), q_pad((o.q_len + (o.head_dim == 128 ? 255 : 127)) /
-                (o.head_dim == 128 ? 256 : 128) * (o.head_dim == 128 ? 256 : 128)),
-                                         kv_pad((o.kv_len + 63) / 64 * 64) {
+    explicit Runner(const Options &opts) : o(opts), kv_pad((o.kv_len + 63) / 64 * 64) {
         cl_uint np = 0;
         CL_CHECK(clGetPlatformIDs(0, nullptr, &np));
         std::vector<cl_platform_id> platforms(np);
@@ -167,14 +165,33 @@ struct Runner {
         queue = clCreateCommandQueueWithProperties(context, device, props, &err);
         CL_CHECK(err);
 
-        const std::string source = read_file("sage_attention.cl");
+        std::string source_path = "../../src/graph/impls/ocl_v2/sage_attention.cl";
+        if (const char *env_src = std::getenv("SAGE_OCL_SOURCE")) {
+            source_path = env_src;
+        } else if (!std::ifstream(source_path).good()) {
+            source_path = "sage_attention.cl";
+        }
+        const std::string source = read_file(source_path);
         const char *src = source.c_str();
         const size_t len = source.size();
         program = clCreateProgramWithSource(context, 1, &src, &len, &err);
         CL_CHECK(err);
+
+        const int shape_cls = o.kv_len < 8192 ? 0 : (o.kv_len < 65536 ? 1 : 2);
+        cl_uint max_cu = 0, eus_per_ss = 0, threads_per_eu = 0;
+        clGetDeviceInfo(device, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(max_cu), &max_cu, nullptr);
+        const bool has_eus = clGetDeviceInfo(device, 0x4254 /* CL_DEVICE_NUM_EUS_PER_SUB_SLICE_INTEL */,
+                                             sizeof(eus_per_ss), &eus_per_ss, nullptr) == CL_SUCCESS && eus_per_ss > 0;
+        const bool has_tpe = clGetDeviceInfo(device, 0x4255 /* CL_DEVICE_NUM_THREADS_PER_EU_INTEL */,
+                                             sizeof(threads_per_eu), &threads_per_eu, nullptr) == CL_SUCCESS && threads_per_eu > 0;
+
         std::ostringstream opts_text;
         opts_text << "-cl-std=CL3.0 -cl-mad-enable -DSAGE_HEAD_DIM=" << o.head_dim
-                  << " -DSAGE_INPUT_BF16=" << (o.bf16 ? 1 : 0);
+                  << " -DSAGE_INPUT_BF16=" << (o.bf16 ? 1 : 0)
+                  << " -DSAGE_SHAPE_CLASS=" << shape_cls;
+        if (has_tpe) opts_text << " -DDEVICE_THREADS_PER_EU=" << threads_per_eu;
+        if (has_eus && max_cu > 0 && (max_cu % eus_per_ss) == 0)
+            opts_text << " -DDEVICE_XE_CORES=" << (max_cu / eus_per_ss);
         if (o.large_grf) opts_text << " -cl-intel-256-GRF-per-thread";
         if (const char *extra = std::getenv("SAGE_OCL_OPTIONS")) opts_text << ' ' << extra;
         err = clBuildProgram(program, 1, &device, opts_text.str().c_str(), nullptr, nullptr);
@@ -189,6 +206,11 @@ struct Runner {
         quant_q = clCreateKernel(program, "sage_quantize_q", &err); CL_CHECK(err);
         quant_k = clCreateKernel(program, "sage_quantize_k", &err); CL_CHECK(err);
         attention = clCreateKernel(program, "sage_attention", &err); CL_CHECK(err);
+        size_t reqd_wg[3]{};
+        CL_CHECK(clGetKernelWorkGroupInfo(attention, device, CL_KERNEL_COMPILE_WORK_GROUP_SIZE,
+                                          sizeof(reqd_wg), reqd_wg, nullptr));
+        qtile = reqd_wg[0] > 0 ? reqd_wg[0] : (o.head_dim == 128 ? 256 : 128);
+        q_pad = ((static_cast<size_t>(o.q_len) + qtile - 1) / qtile) * qtile;
         if (o.debug_scores > 0) {
             debug_kernel = clCreateKernel(program, "sage_debug_scores", &err);
             if (err != CL_SUCCESS) debug_kernel = nullptr;
@@ -293,7 +315,6 @@ struct Runner {
         size_t cglobal = static_cast<size_t>(o.batch) * o.kv_heads * 256;  // 16 subgroups per (b, kv head)
         size_t clocal = 256;
         CL_CHECK(clEnqueueNDRangeKernel(queue, centre, 1, nullptr, &cglobal, &clocal, 0, nullptr, &events[0]));
-        const size_t qtile = o.head_dim == 128 ? 256 : 128;
         const size_t qglobal[2] = {static_cast<size_t>(o.batch) * o.q_heads * qtile, q_pad / qtile};
         const size_t qlocal[2] = {qtile, 1};
         CL_CHECK(clEnqueueNDRangeKernel(queue, quant_q, 2, nullptr, qglobal, qlocal, 0, nullptr, &events[1]));
