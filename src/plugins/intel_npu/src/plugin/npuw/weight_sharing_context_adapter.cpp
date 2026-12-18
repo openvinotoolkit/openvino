@@ -525,8 +525,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
             stream & uid;
             const WeightMetaData& weight_meta_map =
                 m_context->m_weight_registry.find(source_id)->second.find(constant_id)->second;
-            bool is_initialized =
-                true;  // once the weight is found in m_weight_registry, it is considered initialized
+            bool is_initialized = true;  // once the weight is found in m_weight_registry, it is considered initialized
             stream & is_initialized;
 
             // 4) serialize the weight metadata
