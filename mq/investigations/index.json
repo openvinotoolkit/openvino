@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 702,
+  "total": 703,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7601,6 +7601,15 @@
       "category": "Code Issue",
       "signature_hash": "23eb12a647ebe41e",
       "pr_number": "41195"
+    },
+    {
+      "investigation_id": "2026-12-18-18-42-31-961-50346820283",
+      "run_id": "50346820283",
+      "timestamp": "2026-12-18T18:42:31Z",
+      "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+      "category": "Flaky Test",
+      "signature_hash": "888e75100389da06",
+      "pr_number": "38891"
     }
   ]
 }
