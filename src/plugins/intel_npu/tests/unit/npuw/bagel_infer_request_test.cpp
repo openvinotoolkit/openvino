@@ -511,6 +511,20 @@ TEST_F(BagelInferRequestTest, StridedOutputTensorIsFilledRespectingItsStrides) {
     // Raw copies would write the two rows back to back; the two columns outside of the view stay untouched
     const std::vector<float> expected{0.f, 1.f, 2.f, -1.f, -1.f, 3.f, 4.f, 5.f, -1.f, -1.f};
     EXPECT_EQ(std::vector<float>(backing.data<float>(), backing.data<float>() + 10), expected);
+
+    // Resizing the ROI to one row makes it continuous; a subsequent two-row call makes it strided again after
+    // set_shape() and must still use the stride-aware copy_to() fallback without touching padding columns
+    run(make_lm_inputs(1, 3, 0));
+    ASSERT_TRUE(view.is_continuous());
+    EXPECT_EQ(view.get_shape(), (ov::Shape{1, 3}));
+
+    std::fill_n(backing.data<float>(), 10, -1.0f);
+    run(make_lm_inputs(2, 3, 0));
+    EXPECT_FALSE(view.is_continuous());
+    EXPECT_EQ(view.get_shape(), (ov::Shape{2, 3}));
+    const std::vector<float>
+        expected_after_regrow{2000.f, 2001.f, 2002.f, -1.f, -1.f, 2003.f, 2004.f, 2005.f, -1.f, -1.f};
+    EXPECT_EQ(std::vector<float>(backing.data<float>(), backing.data<float>() + 10), expected_after_regrow);
 }
 
 // --- Variants ---------------------------------------------------------------
