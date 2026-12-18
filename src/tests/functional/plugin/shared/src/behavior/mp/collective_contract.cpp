@@ -96,10 +96,9 @@ void expect_same_bits(Requests& requests) {
 
 std::shared_ptr<ov::Model> MPCollectiveContractTest::make_allreduce_model(uint32_t rank,
                                                                           uint32_t world_size,
-                                                                          uint32_t group_id,
-                                                                          ReduceOp reduce_op) {
+                                                                          uint32_t group_id) {
     auto x = make_input();
-    auto reduce = std::make_shared<TPAllReduce>(x, rank, world_size, group_id, 0, reduce_op);
+    auto reduce = std::make_shared<TPAllReduce>(x, rank, world_size, group_id, 0, ReduceOp::SUM);
     return std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{x});
 }
 
@@ -366,30 +365,6 @@ TEST_P(MPCollectiveContractTest, AllReduceIsWithinTheToleranceAndBitwiseEqualOnA
         for (size_t rank = 0; rank < m_world_size; ++rank)
             expect_values(requests[rank].get_output_tensor(), expected, tolerance, rank);
         expect_same_bits(requests);
-    }
-}
-
-// MAX and MIN may be unsupported; then compilation fails instead of computing something else.
-TEST_P(MPCollectiveContractTest, ReduceOpsAreExactOrRejected) {
-    for (const auto reduce_op : {ReduceOp::MAX, ReduceOp::MIN}) {
-        SCOPED_TRACE(reduce_op == ReduceOp::MAX ? "MAX" : "MIN");
-        const auto make_model = [&](uint32_t rank) {
-            return make_allreduce_model(rank, ranks(), 0, reduce_op);
-        };
-        auto contexts = create_contexts();
-        if (!supports_collectives(make_model(0))) {
-            EXPECT_THROW(compile(contexts, make_model), ov::Exception);
-            continue;
-        }
-        auto requests = compile(contexts, make_model);
-        for (size_t rank = 0; rank < m_world_size; ++rank)
-            requests[rank].set_input_tensor(exact_input(rank));
-        run_ranks(requests);
-        std::vector<float> expected(elements);
-        for (size_t i = 0; i < elements; ++i)
-            expected[i] = static_cast<float>(reduce_op == ReduceOp::MAX ? m_world_size : 1) * static_cast<float>(i % 7);
-        for (size_t rank = 0; rank < m_world_size; ++rank)
-            expect_values(requests[rank].get_output_tensor(), expected, 0.0f, rank);
     }
 }
 

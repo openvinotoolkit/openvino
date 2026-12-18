@@ -744,7 +744,10 @@ private:
                 fail(node, "the Slice axes are not constant");
             axes = *values;
         } else {
-            for (int64_t a = 0; a < rank; ++a)
+            const auto& starts = node.get_input_partial_shape(1);
+            if (starts.rank().is_dynamic() || starts.size() != 1 || starts[0].is_dynamic())
+                fail(node, "the Slice start has no static length");
+            for (int64_t a = 0; a < starts[0].get_length(); ++a)
                 axes.push_back(a);
         }
         for (auto& a : axes)
@@ -1091,8 +1094,12 @@ private:
         for (size_t i = 3; i < in.size(); ++i) {
             if (in[i].kind != State::REPLICATED)
                 fail(node, "input " + std::to_string(i) + " must be Replicated");
-            if (i == 3 && rank_of(node.get_input_partial_shape(i)) >= 0 && !broadcasts(node, i, heads, rank))
-                fail(node, "the attention mask does not broadcast along the head axis");
+            // The mask and the sink may hold a value per head, which the ranks would not split.
+            if ((i == 3 || i == 5) && rank_of(node.get_input_partial_shape(i)) >= 0 &&
+                !broadcasts(node, i, heads, rank))
+                fail(node,
+                     std::string(i == 3 ? "the attention mask" : "the attention sink") +
+                         " does not broadcast along the head axis");
         }
         return State::split(heads, layouts[0], in[0].origin);
     }
@@ -1103,7 +1110,10 @@ private:
             const auto it = rt_info.find(key);
             if (it == rt_info.end())
                 fail(node, std::string("the head size '") + key + "' is not recorded in rt_info");
-            return static_cast<size_t>(it->second.as<int64_t>());
+            const auto value = it->second.as<int64_t>();
+            if (value <= 0)
+                fail(node, std::string("the head size '") + key + "' must be positive, got " + std::to_string(value));
+            return static_cast<size_t>(value);
         };
         const size_t sizes_of[3] = {head_size("k_head_size"), head_size("k_head_size"), head_size("v_head_size")};
         Layout heads[3];

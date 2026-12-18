@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/op/ops.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
@@ -77,6 +78,29 @@ std::shared_ptr<ov::Model> paged_attention_with(size_t index, const ov::Shape& s
         if (ov::is_type<ov::op::PagedAttentionExtension>(op)) {
             const std::vector<float> values(ov::shape_size(shape), 0.5f);
             op->input(index).replace_source_output(ov::op::v0::Constant::create(ov::element::f32, shape, values));
+        }
+    }
+    return model;
+}
+
+/// A transformer block whose SDPA also takes a mask, a scale and an attention sink of `sink_shape`.
+std::shared_ptr<ov::Model> sdpa_with_sink(const ov::Shape& sink_shape) {
+    auto model = make_transformer_block(BlockConfig{});
+    auto scalar = [](float value) {
+        return ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {value});
+    };
+    for (const auto& op : model->get_ordered_ops()) {
+        if (const auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
+            const std::vector<float> values(ov::shape_size(sink_shape), 0.5f);
+            auto sink = ov::op::v0::Constant::create(ov::element::f32, sink_shape, values);
+            ov::replace_node(sdpa,
+                             std::make_shared<ov::op::v13::ScaledDotProductAttention>(sdpa->input_value(0),
+                                                                                      sdpa->input_value(1),
+                                                                                      sdpa->input_value(2),
+                                                                                      scalar(0.0f),
+                                                                                      scalar(0.125f),
+                                                                                      sink,
+                                                                                      /*causal=*/true));
         }
     }
     return model;
@@ -301,6 +325,39 @@ TEST(TPShardingVerifierTest, RejectsPerHeadAttentionInputs) {
     OV_EXPECT_THROW(analyze(paged_attention_with(20, {1, config.num_heads, 1, 1}), 2),
                     ov::Exception,
                     HasSubstr("has attention sinks, which tensor parallelism does not support yet"));
+}
+
+// An SDPA sink is per head unless it broadcasts over the heads; every rank would read the first heads'.
+TEST(TPShardingVerifierTest, RejectsAPerHeadSdpaSink) {
+    const BlockConfig config;
+    OV_ASSERT_NO_THROW(analyze(sdpa_with_sink({1, 1, 1, 1}), 2));
+    OV_EXPECT_THROW(analyze(sdpa_with_sink({1, config.num_heads, 1, 1}), 2),
+                    ov::Exception,
+                    AllOf(HasSubstr("(ScaledDotProductAttention)"),
+                          HasSubstr("the attention sink does not broadcast along the head axis")));
+}
+
+// The head sizes come from the model file: a zero would divide by zero, a negative one wrap around.
+TEST(TPShardingVerifierTest, RejectsAHeadSizeThatIsNotPositive) {
+    for (const auto& [key, size] : {std::pair<std::string, int64_t>{"k_head_size", 0}, {"v_head_size", -32}}) {
+        auto model = make_paged_attention_block(BlockConfig{});
+        for (const auto& op : model->get_ordered_ops()) {
+            if (ov::is_type<ov::op::PagedAttentionExtension>(op))
+                op->get_rt_info()[key] = size;
+        }
+        OV_EXPECT_THROW(analyze(model, 2),
+                        ov::Exception,
+                        HasSubstr("the head size '" + key + "' must be positive, got " + std::to_string(size)));
+    }
+}
+
+// Slice-8 without an axes input cuts the first len(start) axes: unknown for a start of unknown length.
+TEST(TPShardingVerifierTest, RejectsASliceWhoseAxesAreUnknown) {
+    auto x = input();
+    auto bound = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    auto slice = std::make_shared<ov::op::v8::Slice>(column(x), bound, bound, bound);
+    ASSERT_EQ(slice->get_input_size(), 4u);
+    OV_EXPECT_THROW(verify({row(slice)}, {x, bound}), ov::Exception, HasSubstr("the Slice start has no static length"));
 }
 
 }  // namespace ov::mp::tp::tests

@@ -13,8 +13,6 @@ namespace ov::intel_gpu {
 static void CreateTPAllReduceOp(ProgramBuilder& p,
                                 const std::shared_ptr<ov::op::internal::TPAllReduce>& op) {
     validate_inputs_count(op, {1});
-    OPENVINO_ASSERT(op->get_reduce_op() == ov::op::internal::ReduceOp::SUM,
-                    "[GPU][TP] TPAllReduce ", op->get_friendly_name(), ": only SUM is supported");
     OPENVINO_ASSERT(op->get_group_id() == 0,
                     "[GPU][TP] TPAllReduce ", op->get_friendly_name(), ": only collective group 0 is supported, got ", op->get_group_id());
     auto inputs = p.GetInputInfo(op);

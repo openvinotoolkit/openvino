@@ -59,8 +59,6 @@ OPENVINO_API EnumNames<ov::op::internal::ReduceOp>& EnumNames<ov::op::internal::
     static auto enum_names = EnumNames<ov::op::internal::ReduceOp>("ov::op::internal::ReduceOp",
                                                                    {
                                                                        {"sum", ov::op::internal::ReduceOp::SUM},
-                                                                       {"max", ov::op::internal::ReduceOp::MAX},
-                                                                       {"min", ov::op::internal::ReduceOp::MIN},
                                                                    });
     return enum_names;
 }

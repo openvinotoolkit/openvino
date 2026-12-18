@@ -9,11 +9,11 @@ __all__: list[str] = ['Parallelism', 'communication_backend', 'communication_buf
 class Parallelism:
     """
     Members:
-
+    
       TENSOR : Every layer is split over all devices, which work on the same token together.
-
+    
       PIPELINE : Consecutive groups of layers on consecutive devices. Not supported yet: compile_model rejects it.
-
+    
       DATA : The whole model on every device, each serving its own requests. Not supported yet: compile_model rejects it.
     """
     DATA: typing.ClassVar[Parallelism]  # value = <Parallelism.DATA: 2>

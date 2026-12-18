@@ -75,7 +75,13 @@ void TPRecording::reset(uint32_t parity, bool timed) {
 void TPRecording::splice_into(ze_command_list_handle_t model_queue, uint32_t parity) {
     // Up before the driver call, so a block inside it still looks outstanding to the watchdog.
     m_splices[parity].in_flight.store(1, std::memory_order_release);
-    OV_ZE_EXPECT(ze_api()->zeCommandListImmediateAppendCommandListsExp(model_queue, 1, &m_res.lists[parity], m_splices[parity].done, 0, nullptr));
+    try {
+        OV_ZE_EXPECT(ze_api()->zeCommandListImmediateAppendCommandListsExp(model_queue, 1, &m_res.lists[parity], m_splices[parity].done, 0, nullptr));
+    } catch (...) {
+        // Nothing was queued, so `done` will never be signaled for the destructor to wait on.
+        m_splices[parity].in_flight.store(0, std::memory_order_release);
+        throw;
+    }
     m_group->handed_over(m_rank, &m_splices[parity]);
 }
 

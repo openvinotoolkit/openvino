@@ -24,18 +24,6 @@
 namespace ov::mp::tp::tests {
 namespace {
 
-/// The number of output features the projection's weight still carries.
-int64_t lm_head_rows(const std::shared_ptr<ov::Model>& model) {
-    for (const auto& op : model->get_ordered_ops()) {
-        auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(op);
-        if (!matmul || matmul->get_friendly_name() != "lm_head")
-            continue;
-        const auto& weight = matmul->input_value(1).get_partial_shape();
-        return weight[matmul->get_transpose_b() ? weight.size() - 2 : weight.size() - 1].get_length();
-    }
-    return -1;
-}
-
 /// KV heads every rank owns.
 int64_t local_kv_heads(const BlockConfig& config, uint32_t world_size) {
     return static_cast<int64_t>(config.num_kv_heads / world_size);
@@ -52,9 +40,6 @@ std::shared_ptr<ov::Node> paged_attention(const std::shared_ptr<ov::Model>& mode
     return found;
 }
 
-const auto& all_reduce = ov::op::internal::TPAllReduce::get_type_info_static();
-const auto& gather = ov::op::internal::TPGather::get_type_info_static();
-
 /// The collectives' names and ids, in graph order.
 std::vector<std::pair<std::string, uint64_t>> collective_ids(const std::shared_ptr<ov::Model>& model) {
     std::vector<std::pair<std::string, uint64_t>> ids;
@@ -69,15 +54,6 @@ std::vector<std::pair<std::string, uint64_t>> collective_ids(const std::shared_p
 
 class TPRankPassesTest : public ::testing::TestWithParam<uint32_t> {};
 
-TEST_P(TPRankPassesTest, GivesEveryRankOneBandOfTheVocabulary) {
-    const uint32_t world_size = GetParam();
-    const size_t vocab = 1536;  // divides by two, three and four
-    for (const auto& model : rank_models(make_block_with_lm_head(BlockConfig{}, vocab), world_size)) {
-        EXPECT_EQ(lm_head_rows(model), static_cast<int64_t>(vocab / world_size));
-        EXPECT_EQ(count_ops_of_type(model, gather), 1u);
-    }
-}
-
 TEST_P(TPRankPassesTest, OnlyRankZeroSeesTheWholeVocabulary) {
     const uint32_t world_size = GetParam();
     const size_t vocab = 1536;
@@ -87,20 +63,6 @@ TEST_P(TPRankPassesTest, OnlyRankZeroSeesTheWholeVocabulary) {
         const auto expected = static_cast<int64_t>(rank == 0 ? vocab : vocab / world_size);
         EXPECT_EQ(shape[shape.size() - 1].get_length(), expected) << "rank " << rank;
     }
-}
-
-TEST_P(TPRankPassesTest, KeepsTheVocabularyProjectionWholeOnRequest) {
-    const uint32_t world_size = GetParam();
-    const size_t vocab = 1536;
-    for (const auto& model : rank_models(make_block_with_lm_head(BlockConfig{}, vocab), world_size, false)) {
-        EXPECT_EQ(lm_head_rows(model), static_cast<int64_t>(vocab));
-        EXPECT_EQ(count_ops_of_type(model, gather), 0u);
-    }
-}
-
-TEST_P(TPRankPassesTest, InsertsNoGatherWithoutAVocabularyProjection) {
-    for (const auto& model : rank_models(make_transformer_block(BlockConfig{}), GetParam()))
-        EXPECT_EQ(count_ops_of_type(model, gather), 0u);
 }
 
 TEST_P(TPRankPassesTest, CountsHowItCutTheWeights) {
@@ -113,23 +75,6 @@ TEST_P(TPRankPassesTest, CountsHowItCutTheWeights) {
     EXPECT_GT(stats->views, 0u);
     EXPECT_GT(stats->copies, 0u);
     EXPECT_GT(stats->copied_bytes, 0u);
-}
-
-TEST_P(TPRankPassesTest, InsertsOneAllReducePerRowParallelProjection) {
-    for (const auto& model : rank_models(make_transformer_block(BlockConfig{}), GetParam()))
-        EXPECT_EQ(count_ops_of_type(model, all_reduce), 2u);
-}
-
-TEST_P(TPRankPassesTest, InsertsOneAllReducePerRowParallelProjectionOfADenseMlp) {
-    BlockConfig dense;
-    dense.gated_mlp = false;
-    for (const auto& model : rank_models(make_transformer_block(dense), GetParam()))
-        EXPECT_EQ(count_ops_of_type(model, all_reduce), 2u);
-}
-
-TEST_P(TPRankPassesTest, InsertsOneAllReducePerRowParallelProjectionAroundPagedAttention) {
-    for (const auto& model : rank_models(make_paged_attention_block(BlockConfig{}), GetParam()))
-        EXPECT_EQ(count_ops_of_type(model, all_reduce), 2u);
 }
 
 // The device plugins check that the ranks reach the same collective by its id.
@@ -365,88 +310,6 @@ INSTANTIATE_TEST_SUITE_P(TPRankPasses,
                                     std::to_string(info.param.world_size);
                          });
 
-// Fused qkv_proj / gate_up_proj: one MatMul whose output is split; every rank's weight holds its
-// share of every part, and the split takes the rank's parts.
-struct FusedCase {
-    std::string name;
-    BlockConfig config;
-};
-
-static std::vector<FusedCase> fused_cases() {
-    std::vector<FusedCase> cases;
-    for (const auto qkv : {Fused::VARIADIC_SPLIT, Fused::SLICES}) {
-        for (const auto gate_up : {Fused::SPLIT, Fused::VARIADIC_SPLIT}) {
-            BlockConfig c;
-            c.qkv = qkv;
-            c.gate_up = gate_up;
-            cases.push_back({std::string(qkv == Fused::SLICES ? "slices" : "variadic") +
-                                 (gate_up == Fused::SPLIT ? "_chunk" : "_variadic"),
-                             c});
-        }
-    }
-    BlockConfig c;
-    c.qkv = Fused::SLICES;
-    c.gate_up = Fused::SPLIT;
-    c.with_bias = true;
-    c.stateful = true;
-    cases.push_back({"bias_stateful", c});
-    c = BlockConfig{};
-    c.qkv = Fused::SLICES;
-    c.num_heads = 24;  // an even number of quantization groups per rank on 2, 3 and 4 ranks
-    c.num_kv_heads = 1;
-    cases.push_back({"one_kv_head", c});
-    return cases;
-}
-
-class TPRankPassesFusedTest : public ::testing::TestWithParam<std::tuple<FusedCase, uint32_t>> {};
-
-TEST_P(TPRankPassesFusedTest, GivesEveryRankItsShareOfEveryPart) {
-    const auto& [fused, world_size] = GetParam();
-    const auto& c = fused.config;
-    auto analyzed = make_transformer_block(c);
-    const auto report = analyze(analyzed, world_size);
-    EXPECT_EQ(report->attention_blocks, 1u);
-    EXPECT_EQ(report->mlp_blocks, 1u);
-    EXPECT_EQ(roles(analyzed).size(), c.gate_up != Fused::NONE ? 4u : 5u);  // qkv, o, gate_up or gate + up, down
-
-    const auto replicas = world_size > c.num_kv_heads ? world_size / c.num_kv_heads : 1;
-    const auto group = c.num_heads / c.num_kv_heads;
-    const auto hd = static_cast<int64_t>(c.head_dim);
-    for (uint32_t rank = 0; rank < world_size; ++rank) {
-        SCOPED_TRACE("rank " + std::to_string(rank));
-        const auto model = rank_model(analyzed, rank, world_size);
-        const auto q_heads = static_cast<int64_t>(rank_length({{c.num_heads, group / replicas}}, rank, world_size));
-        const auto kv_heads =
-            replicas > 1 ? 1 : static_cast<int64_t>(rank_length({{c.num_kv_heads, 1}}, rank, world_size));
-        int64_t fused_qkv = -1, fused_gate_up = -1, down_in = -1;
-        for (const auto& op : model->get_ordered_ops()) {
-            const auto out = op->get_output_partial_shape(0);
-            if (op->get_friendly_name() == "qkv_proj")
-                fused_qkv = out[2].get_length();
-            if (op->get_friendly_name() == "gate_up_proj")
-                fused_gate_up = out[2].get_length();
-            if (ov::is_type<ov::op::v0::MatMul>(op) && ov::is_type<ov::op::v1::Multiply>(op->get_input_node_ptr(0)))
-                down_in = op->get_input_partial_shape(0)[2].get_length();
-            if (const auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
-                for (size_t i = 0; i < 3; ++i)
-                    EXPECT_EQ(sdpa->get_input_partial_shape(i)[1].get_length(), q_heads) << "input " << i;
-            }
-        }
-        EXPECT_EQ(fused_qkv, (q_heads + 2 * kv_heads) * hd);
-        if (c.gate_up != Fused::NONE) {
-            EXPECT_EQ(fused_gate_up, 2 * down_in);
-        }
-        EXPECT_EQ(count_ops_of_type(model, all_reduce), 2u);
-    }
-}
-
-INSTANTIATE_TEST_SUITE_P(TPRankPasses,
-                         TPRankPassesFusedTest,
-                         ::testing::Combine(::testing::ValuesIn(fused_cases()), ::testing::Values(2u, 3u, 4u)),
-                         [](const ::testing::TestParamInfo<std::tuple<FusedCase, uint32_t>>& info) {
-                             return std::get<0>(info.param).name + "_world" + std::to_string(std::get<1>(info.param));
-                         });
-
 // Reference models: one rank's model after a pass, on small annotated graphs. TransformationTestsF also
 // checks that every node carries fused names (rt_info is carried over) and that Results keep their
 // tensor names.
@@ -567,6 +430,41 @@ TEST_F(TPRankPassesReferenceTest, InsertsNothingTheSecondTime) {
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
+// A dense MLP x -> up -> Swish -> down, found by its block pass and cut for rank 1 of 2: up keeps output
+// features [4, 8), down the same input features, and its partial sum goes through a TPAllReduce.
+TEST_F(TPRankPassesReferenceTest, CutsADenseMlpForItsRank) {
+    auto mlp = [](const std::shared_ptr<ov::Node>& up_weight,
+                  const std::shared_ptr<ov::Node>& down_weight,
+                  bool reduced) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 4});
+        auto up = std::make_shared<ov::op::v0::MatMul>(x, up_weight, false, true);
+        auto down =
+            std::make_shared<ov::op::v0::MatMul>(std::make_shared<ov::op::v4::Swish>(up), down_weight, false, true);
+        std::shared_ptr<ov::Node> output = down;
+        if (reduced)
+            output = std::make_shared<ov::op::internal::TPAllReduce>(down, 1, 2, 0, 0, ov::op::internal::ReduceOp::SUM);
+        return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{x});
+    };
+    const auto up_values = sequence(8 * 4);
+    const auto down_values = sequence(4 * 8);
+    model = mlp(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{8, 4}, up_values),
+                ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4, 8}, down_values),
+                false);
+    manager.register_pass<TPDenseMLPBlock>(TPAnalyzerConfig{2, false}, std::make_shared<TPAnalysisReport>());
+    manager.register_pass<TPWeightShardingPass>(1, 2);
+    manager.register_pass<TPInsertCollectives>(1, 2);
+
+    const std::vector<float> up_rows(up_values.begin() + 4 * 4, up_values.end());
+    std::vector<float> down_columns;
+    for (size_t row = 0; row < 4; ++row)
+        down_columns.insert(down_columns.end(), down_values.begin() + row * 8 + 4, down_values.begin() + row * 8 + 8);
+    model_ref = mlp(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4, 4}, up_rows),
+                    ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4, 4}, down_columns),
+                    true);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
 // x -> lm_head -> [TPGather] -> Result: the gather now produces the model output, under the
 // projection's tensor names and a name that contains the projection's.
 TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
@@ -591,5 +489,122 @@ TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     enable_soft_names_comparison();
 }
+
+// A whole block through the analysis and the rank passes, against what its builder gives the rank: its
+// share of every weight, shape constant and head count, and the collectives that join the shares.
+namespace {
+
+struct BlockCase {
+    enum class Kind { SDPA, LM_HEAD, PAGED };
+
+    std::string name;
+    BlockConfig config;
+    Kind kind = Kind::SDPA;
+    bool shard_lm_head = true;
+
+    std::shared_ptr<ov::Model> build(const RankView& view) const {
+        switch (kind) {
+        case Kind::LM_HEAD:
+            return make_block_with_lm_head(config, 1536, view);
+        case Kind::PAGED:
+            return make_paged_attention_block(config, view);
+        case Kind::SDPA:
+            break;
+        }
+        return make_transformer_block(config, view);
+    }
+};
+
+using Kind = BlockCase::Kind;
+
+const std::vector<BlockCase> blocks{
+    {"block", {}},
+    {"lm_head", {}, Kind::LM_HEAD},
+    {"lm_head_whole", {}, Kind::LM_HEAD, false},
+    {"paged", {}, Kind::PAGED},
+    {"dense_mlp", {.gated_mlp = false}},
+    {"stateful", {.stateful = true}},
+    {"bias", {.with_bias = true}},
+    {"infer_heads", {.infer_heads = true}},
+    {"untransposed", {.transpose_b = false}},
+    {"fused_variadic_chunk", {.qkv = Fused::VARIADIC_SPLIT, .gate_up = Fused::SPLIT}},
+    {"fused_variadic_variadic", {.qkv = Fused::VARIADIC_SPLIT, .gate_up = Fused::VARIADIC_SPLIT}},
+    {"fused_slices_chunk", {.qkv = Fused::SLICES, .gate_up = Fused::SPLIT}},
+    {"fused_slices_variadic", {.qkv = Fused::SLICES, .gate_up = Fused::VARIADIC_SPLIT}},
+    {"fused_bias_stateful", {.with_bias = true, .stateful = true, .qkv = Fused::SLICES, .gate_up = Fused::SPLIT}},
+    {"fused_one_kv_head", {.num_kv_heads = 1, .qkv = Fused::SLICES}},
+    // Fewer KV heads than ranks: the ranks sharing a KV head each expand it to their part of its group.
+    {"kv1", {.num_heads = 12, .num_kv_heads = 1, .stateful = true}},
+    {"paged_kv1", {.num_heads = 12, .num_kv_heads = 1}, Kind::PAGED},
+};
+
+// Two KV heads, each shared by two of four ranks; three ranks cannot split them.
+const std::vector<BlockCase> two_kv_head_blocks{
+    {"kv2", {.num_heads = 12, .num_kv_heads = 2, .stateful = true}},
+    {"paged_kv2", {.num_heads = 12, .num_kv_heads = 2}, Kind::PAGED},
+};
+
+/// A block, a world size and a rank of it.
+using BlockRank = std::tuple<BlockCase, uint32_t, uint32_t>;
+
+}  // namespace
+
+class TPRankPassesBlockReferenceTest : public TransformationTestsF, public ::testing::WithParamInterface<BlockRank> {
+public:
+    TPRankPassesBlockReferenceTest() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+
+    static std::string getTestCaseName(const ::testing::TestParamInfo<BlockRank>& info) {
+        const auto& [block, world_size, rank] = info.param;
+        return block.name + "_world" + std::to_string(world_size) + "_rank" + std::to_string(rank);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& [block, world_size, rank] = GetParam();
+        model = block.build({});
+        manager.register_pass<TPLayerAnalyzer>(TPAnalyzerConfig{world_size, block.shard_lm_head},
+                                               std::make_shared<TPAnalysisReport>());
+        manager.register_pass<TPWeightShardingPass>(rank, world_size);
+        manager.register_pass<TPInsertCollectives>(rank, world_size);
+        model_ref = block.build({rank, world_size, block.shard_lm_head});
+        // The vocabulary gather takes over the model output, under a name that contains the projection's.
+        if (block.kind == Kind::LM_HEAD && block.shard_lm_head)
+            enable_soft_names_comparison();
+    }
+};
+
+TEST_P(TPRankPassesBlockReferenceTest, LeavesTheRankItsShareOfTheBlock) {}
+
+INSTANTIATE_TEST_SUITE_P(TPRankPassesWorld2,
+                         TPRankPassesBlockReferenceTest,
+                         ::testing::Combine(::testing::ValuesIn(blocks),
+                                            ::testing::Values(2u),
+                                            ::testing::Values(0u, 1u)),
+                         TPRankPassesBlockReferenceTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(TPRankPassesWorld3,
+                         TPRankPassesBlockReferenceTest,
+                         ::testing::Combine(::testing::ValuesIn(blocks),
+                                            ::testing::Values(3u),
+                                            ::testing::Values(0u, 1u, 2u)),
+                         TPRankPassesBlockReferenceTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(TPRankPassesWorld4,
+                         TPRankPassesBlockReferenceTest,
+                         ::testing::Combine(::testing::ValuesIn(blocks),
+                                            ::testing::Values(4u),
+                                            ::testing::Values(0u, 1u, 2u, 3u)),
+                         TPRankPassesBlockReferenceTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(TPRankPassesTwoKvHeadsWorld4,
+                         TPRankPassesBlockReferenceTest,
+                         ::testing::Combine(::testing::ValuesIn(two_kv_head_blocks),
+                                            ::testing::Values(4u),
+                                            ::testing::Values(0u, 1u, 2u, 3u)),
+                         TPRankPassesBlockReferenceTest::getTestCaseName);
 
 }  // namespace ov::mp::tp::tests

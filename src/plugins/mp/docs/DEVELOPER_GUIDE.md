@@ -28,9 +28,9 @@ and their options on every runtime; the impls, the group infrastructure under
 The build produces `bin/intel64/Release/libopenvino_mp_plugin.so`, registered as the
 device `MP` (the list of plugins is fixed when OpenVINO is built).
 
-Debug options exist only with the debug caps: the MP plugin's with `-DENABLE_MP_DEBUG_CAPS=ON`,
-the collectives' (the debug `GPU_MP_*` ones) with the GPU plugin's `ENABLE_GPU_DEBUG_CAPS`;
-`-DENABLE_DEBUG_CAPS=ON` turns both on.
+Debug options exist only with the debug caps, which `-DENABLE_DEBUG_CAPS=ON` turns on: the MP plugin's
+(`ENABLE_MP_DEBUG_CAPS`) and the collectives' (the debug `GPU_MP_*` ones, `ENABLE_GPU_DEBUG_CAPS`) follow
+it, and `-DENABLE_MP_DEBUG_CAPS=OFF` or `-DENABLE_GPU_DEBUG_CAPS=OFF` leaves one of them out.
 
 After a change to the collective contract, rebuild both plugins:
 

@@ -42,11 +42,7 @@ protected:
     static constexpr int64_t default_timeout_ms = 5000;
 
     /// x -> TPAllReduce -> result, for `rank` of `world_size`.
-    static std::shared_ptr<ov::Model> make_allreduce_model(
-        uint32_t rank,
-        uint32_t world_size,
-        uint32_t group_id = 0,
-        ov::op::internal::ReduceOp reduce_op = ov::op::internal::ReduceOp::SUM);
+    static std::shared_ptr<ov::Model> make_allreduce_model(uint32_t rank, uint32_t world_size, uint32_t group_id = 0);
 
     uint32_t ranks() const;
     Group make_group(int64_t timeout_ms = default_timeout_ms) const;

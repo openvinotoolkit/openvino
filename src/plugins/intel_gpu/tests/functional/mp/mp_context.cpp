@@ -19,7 +19,6 @@
 namespace {
 
 using ::testing::HasSubstr;
-using ov::op::internal::ReduceOp;
 
 class GPUMPContextTest : public ov::test::behavior::MPCollectiveContractTest {
 protected:
@@ -125,9 +124,6 @@ TEST_P(GPUMPContextTest, RejectsWhatACollectiveCannotBeCompiledFor) {
     OV_EXPECT_THROW(m_core.compile_model(make_allreduce_model(1, ranks()), contexts[0]),
                     ov::Exception,
                     HasSubstr("is for rank 1 of " + world + ", the context is rank 0 of " + world));
-    OV_EXPECT_THROW(m_core.compile_model(make_allreduce_model(0, ranks(), 0, ReduceOp::MAX), contexts[0]),
-                    ov::Exception,
-                    HasSubstr("only SUM is supported"));
     OV_EXPECT_THROW(m_core.compile_model(make_allreduce_model(0, ranks(), 1), contexts[0]),
                     ov::Exception,
                     HasSubstr("only collective group 0 is supported"));

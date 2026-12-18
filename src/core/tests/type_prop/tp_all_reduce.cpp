@@ -47,14 +47,14 @@ TEST_F(TypePropTPAllReduceTest, dynamic_rank_and_type) {
 
 TEST_F(TypePropTPAllReduceTest, clone_keeps_attributes) {
     const auto input = std::make_shared<Parameter>(element::f16, PartialShape{2, 8});
-    const auto op = make_op(input, 2, 3, 1, 42, ov::op::internal::ReduceOp::MAX);
+    const auto op = make_op(input, 2, 3, 1, 42, ov::op::internal::ReduceOp::SUM);
     const auto clone = as_type_ptr<ov::op::internal::TPAllReduce>(op->clone_with_new_inputs({input}));
     ASSERT_NE(clone, nullptr);
     EXPECT_EQ(clone->get_group_rank(), 2u);
     EXPECT_EQ(clone->get_group_size(), 3u);
     EXPECT_EQ(clone->get_group_id(), 1u);
     EXPECT_EQ(clone->get_collective_id(), 42u);
-    EXPECT_EQ(clone->get_reduce_op(), ov::op::internal::ReduceOp::MAX);
+    EXPECT_EQ(clone->get_reduce_op(), ov::op::internal::ReduceOp::SUM);
 }
 
 TEST_F(TypePropTPAllReduceTest, is_a_collective) {

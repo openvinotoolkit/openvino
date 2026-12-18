@@ -847,7 +847,7 @@ The table has three tiers:
 |------------------|-------------------------|----------------------------------|
 | release          | public API, environment | every build                      |
 | release-internal | environment             | every build                      |
-| debug            | environment             | only `-DENABLE_MP_DEBUG_CAPS=ON` |
+| debug            | environment             | only `-DENABLE_DEBUG_CAPS=ON`    |
 
 The debug tier is compiled out rather than ignored: without the flag those
 options have no getters, so the code they guard folds away instead of costing a

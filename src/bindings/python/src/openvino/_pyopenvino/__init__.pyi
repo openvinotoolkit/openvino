@@ -31,7 +31,7 @@ class AsyncInferQueue:
     def __init__(self, model: CompiledModel, jobs: typing.SupportsInt | typing.SupportsIndex = 0) -> None:
         """
                         Creates AsyncInferQueue.
-
+        
                         :param model: Model to be used to create InferRequests in a pool.
                         :type model: openvino.CompiledModel
                         :param jobs: Number of InferRequests objects in a pool. If 0, jobs number
@@ -44,7 +44,7 @@ class AsyncInferQueue:
     def __len__(self) -> int:
         """
                 Number of InferRequests in the pool.
-
+        
                 :rtype: int
         """
     def __repr__(self) -> str:
@@ -53,18 +53,18 @@ class AsyncInferQueue:
         """
                     Returns next free id of InferRequest from queue's pool.
                     Function waits for any request to complete and then returns this request's id.
-
+        
                     GIL is released while running this function.
-
+        
                     :rtype: int
         """
     def is_ready(self) -> bool:
         """
                     One of 'flow control' functions.
                     Returns True if any free request in the pool, otherwise False.
-
+        
                     GIL is released while running this function.
-
+        
                     :return: If there is at least one free InferRequest in a pool, returns True.
                     :rtype: bool
         """
@@ -74,15 +74,15 @@ class AsyncInferQueue:
                     Signature of such function should have two arguments, where
                     first one is InferRequest object and second one is userdata
                     connected to InferRequest from the AsyncInferQueue's pool.
-
+        
                     .. code-block:: python
-
+        
                         def f(request, userdata):
                             result = request.output_tensors[0]
                             print(result + userdata)
-
+        
                         async_infer_queue.set_callback(f)
-
+        
                     :param callback: Any Python defined function that matches callback's requirements.
                     :type callback: function
         """
@@ -90,40 +90,40 @@ class AsyncInferQueue:
     def start_async(self, inputs: Tensor, userdata: typing.Any) -> None:
         """
                     Run asynchronous inference using the next available InferRequest.
-
+        
                     This function releases the GIL, so another Python thread can
                     work while this function runs in the background.
-
+        
                     :param inputs: Data to set on single input tensor of next available InferRequest from
                     AsyncInferQueue's pool.
                     :type inputs: openvino.Tensor
                     :param userdata: Any data that will be passed to a callback
                     :type userdata: Any
                     :rtype: None
-
+        
                     GIL is released while waiting for the next available InferRequest.
         """
     @typing.overload
     def start_async(self, inputs: dict, userdata: typing.Any) -> None:
         """
                     Run asynchronous inference using the next available InferRequest.
-
+        
                     This function releases the GIL, so another Python thread can
                     work while this function runs in the background.
-
+        
                     :param inputs: Data to set on input tensors of next available InferRequest from
                     AsyncInferQueue's pool.
                     :type inputs: dict[Union[int, str, openvino.ConstOutput] : openvino.Tensor]
                     :param userdata: Any data that will be passed to a callback
                     :rtype: None
-
+        
                     GIL is released while waiting for the next available InferRequest.
         """
     def wait_all(self) -> None:
         """
                     One of 'flow control' functions. Blocking call.
                     Waits for all InferRequests in a pool to finish scheduled work.
-
+        
                     GIL is released while running this function.
         """
     @property
@@ -159,9 +159,9 @@ class AttentionCache:
         class Kind:
             """
             Members:
-
+            
               KEY_VALUE
-
+            
               LINEAR_ATTENTION_STATE
             """
             KEY_VALUE: typing.ClassVar[AttentionCache.GroupInfo.Kind]  # value = <Kind.KEY_VALUE: 0>
@@ -227,7 +227,7 @@ class AttentionCache:
     def allocate(self, group: typing.SupportsInt | typing.SupportsIndex, num_blocks: typing.SupportsInt | typing.SupportsIndex, zero_initialize: bool) -> None:
         """
                     Allocates blocks for a group that holds none.
-
+        
                     :param group: Index of the group in get_groups().
                     :type group: int
                     :param num_blocks: Number of blocks, more than 0.
@@ -239,7 +239,7 @@ class AttentionCache:
     def copy_blocks(self, group: typing.SupportsInt | typing.SupportsIndex, block_copies: collections.abc.Sequence[tuple[typing.SupportsInt | typing.SupportsIndex, typing.SupportsInt | typing.SupportsIndex]]) -> None:
         """
                     Copies blocks within a group, one (source, destination) pair per copy.
-
+        
                     :param group: Index of the group in get_groups().
                     :type group: int
                     :param block_copies: Source and destination block indices of each copy.
@@ -249,7 +249,7 @@ class AttentionCache:
     def deallocate(self, group: typing.SupportsInt | typing.SupportsIndex) -> None:
         """
                     Frees a group's storage.
-
+        
                     :param group: Index of the group in get_groups().
                     :type group: int
                     :raises RuntimeError: If the group is unknown.
@@ -276,7 +276,7 @@ class AttentionCache:
     def reallocate(self, group: typing.SupportsInt | typing.SupportsIndex, num_blocks: typing.SupportsInt | typing.SupportsIndex, zero_initialize_new_blocks: bool) -> None:
         """
                     Grows or shrinks a group's storage; the blocks both sizes have keep their contents.
-
+        
                     :param group: Index of the group in get_groups().
                     :type group: int
                     :param num_blocks: New number of blocks, more than 0.
@@ -289,7 +289,7 @@ class AttentionCache:
     def zero_blocks(self, group: typing.SupportsInt | typing.SupportsIndex, block_indices: collections.abc.Sequence[typing.SupportsInt | typing.SupportsIndex]) -> None:
         """
                     Zeroes the listed blocks of a group; order and repeats do not matter.
-
+        
                     :param group: Index of the group in get_groups().
                     :type group: int
                     :param block_indices: Indices of the blocks to zero.
@@ -350,7 +350,7 @@ class CompiledModel:
         """
                     Creates an inference request object used to infer the compiled model.
                     The created request has allocated input and output tensors.
-
+        
                     :return: New InferRequest object.
                     :rtype: openvino.InferRequest
         """
@@ -358,56 +358,56 @@ class CompiledModel:
     def export_model(self) -> typing.Any:
         """
                     Exports the compiled model to bytes/output stream.
-
+        
                     GIL is released while running this function.
-
+        
                     :return: Bytes object that contains this compiled model.
                     :rtype: bytes
-
+        
                     .. code-block:: python
-
+        
                         user_stream = compiled.export_model()
-
+        
                         with open('./my_model', 'wb') as f:
                             f.write(user_stream)
-
+        
                         # ...
-
+        
                         new_compiled = core.import_model(user_stream, "CPU")
         """
     @typing.overload
     def export_model(self, model_stream: typing.Any) -> None:
         """
                     Exports the compiled model to bytes/output stream.
-
+        
                     Advanced version of `export_model`. It utilizes, streams from the standard
                     Python library `io`.
-
+        
                     Function performs flushing of the stream, writes to it, and then rewinds
                     the stream to the beginning (using seek(0)).
-
+        
                     GIL is released while running this function.
-
+        
                     :param model_stream: A stream object to which the model will be serialized.
                     :type model_stream: io.BytesIO
                     :rtype: None
-
+        
                     .. code-block:: python
-
+        
                         user_stream = io.BytesIO()
                         compiled.export_model(user_stream)
-
+        
                         with open('./my_model', 'wb') as f:
                             f.write(user_stream.getvalue()) # or read() if seek(0) was applied before
-
+        
                         # ...
-
+        
                         new_compiled = core.import_model(user_stream, "CPU")
         """
     def get_property(self, property: str) -> typing.Any:
         """
                     Gets properties for current compiled model.
-
+        
                     :param name: Property name.
                     :type name: str
                     :rtype: Any
@@ -415,12 +415,12 @@ class CompiledModel:
     def get_runtime_model(self) -> Model:
         """
                         Gets runtime model information from a device.
-
+        
                         This object (returned model) represents the internal device-specific model
                         which is optimized for the particular accelerator. It contains device-specific nodes,
                         runtime information, and can be used only to understand how the source model
                         is optimized and which kernels, element types, and layouts are selected.
-
+        
                         :return: Model, containing Executable Graph information.
                         :rtype: openvino.Model
         """
@@ -429,7 +429,7 @@ class CompiledModel:
         """
                         Gets a single input of a compiled model.
                         If a model has more than one input, this method throws an exception.
-
+        
                         :return: A compiled model input.
                         :rtype: openvino.ConstOutput
         """
@@ -438,7 +438,7 @@ class CompiledModel:
         """
                         Gets input of a compiled model identified by an index.
                         If the input with given index is not found, this method throws an exception.
-
+        
                         :param index: An input index.
                         :type index: int
                         :return: A compiled model input.
@@ -449,7 +449,7 @@ class CompiledModel:
         """
                         Gets input of a compiled model identified by a tensor_name.
                         If the input with given tensor name is not found, this method throws an exception.
-
+        
                         :param tensor_name: An input tensor name.
                         :type tensor_name: str
                         :return: A compiled model input.
@@ -460,7 +460,7 @@ class CompiledModel:
         """
                         Gets a single output of a compiled model.
                         If the model has more than one output, this method throws an exception.
-
+        
                         :return: A compiled model output.
                         :rtype: openvino.ConstOutput
         """
@@ -469,7 +469,7 @@ class CompiledModel:
         """
                         Gets output of a compiled model identified by an index.
                         If the output with given index is not found, this method throws an exception.
-
+        
                         :param index: An output index.
                         :type index: int
                         :return: A compiled model output.
@@ -480,7 +480,7 @@ class CompiledModel:
         """
                         Gets output of a compiled model identified by a tensor_name.
                         If the output with given tensor name is not found, this method throws an exception.
-
+        
                         :param tensor_name: An output tensor name.
                         :type tensor_name: str
                         :return: A compiled model output.
@@ -489,7 +489,7 @@ class CompiledModel:
     def release_memory(self) -> None:
         """
                         Release intermediate memory.
-
+        
                         This method forces the Compiled model to release memory allocated for intermediate structures,
                         e.g. caches, tensors, temporal buffers etc., when possible
         """
@@ -497,7 +497,7 @@ class CompiledModel:
     def set_property(self, properties: collections.abc.Mapping[str, typing.Any]) -> None:
         """
                     Sets properties for current compiled model.
-
+        
                     :param properties: dict of pairs: (property name, property value)
                     :type properties: dict
                     :rtype: None
@@ -506,7 +506,7 @@ class CompiledModel:
     def set_property(self, property: tuple[str, typing.Any]) -> None:
         """
                     Sets properties for current compiled model.
-
+        
                     :param property: tuple of (property name, matching property value).
                     :type property: tuple
         """
@@ -514,7 +514,7 @@ class CompiledModel:
     def inputs(self) -> list[ConstOutput]:
         """
                                         Gets all inputs of a compiled model.
-
+        
                                         :return: Inputs of a compiled model.
                                         :rtype: list[openvino.ConstOutput]
         """
@@ -522,7 +522,7 @@ class CompiledModel:
     def outputs(self) -> list[ConstOutput]:
         """
                                         Gets all outputs of a compiled model.
-
+        
                                         :return: Outputs of a compiled model.
                                         :rtype: list[openvino.ConstOutput]
         """
@@ -556,42 +556,42 @@ class ConstOutput:
         """
                         One of the tensor names associated with this output.
                         Note: first name in lexicographical order.
-
+        
                         :return: Tensor name as string.
                         :rtype: str
         """
     def get_element_type(self) -> Type:
         """
                         The element type of the output referred to by this output handle.
-
+        
                         :return: Type of the output.
                         :rtype: openvino.Type
         """
     def get_index(self) -> int:
         """
                         The index of the output referred to by this output handle.
-
+        
                         :return: Index value as integer.
                         :rtype: int
         """
     def get_names(self) -> set[str]:
         """
                         The tensor names associated with this output.
-
+        
                         :return: set of tensor names.
                         :rtype: set[str]
         """
     def get_node(self) -> Node:
         """
                         Get node referenced by this output handle.
-
+        
                         :return: Node object referenced by this output handle.
                         :rtype: openvino.Node
         """
     def get_partial_shape(self) -> PartialShape:
         """
                         The partial shape of the output referred to by this output handle.
-
+        
                         :return: Copy of PartialShape of the output.
                         :rtype: openvino.PartialShape
         """
@@ -600,14 +600,14 @@ class ConstOutput:
                     Returns a view of the RTMap for this output.
                     Reads are transparent; writes are deprecated (to be removed in 2027.0).
                     Use a non-const output to modify runtime info.
-
+        
                     :return: View of runtime info dictionary.
                     :rtype: openvino.RTMap
         """
     def get_shape(self) -> Shape:
         """
                         The shape of the output referred to by this output handle.
-
+        
                         :return: Copy of Shape of the output.
                         :rtype: openvino.Shape
         """
@@ -615,14 +615,14 @@ class ConstOutput:
         """
                         A set containing handles for all inputs, targeted by the output,
                         referenced by this output handle.
-
+        
                         :return: set of Inputs.
                         :rtype: set[openvino.Input]
         """
     def get_tensor(self) -> DescriptorTensor:
         """
                         A reference to the tensor descriptor for this output.
-
+        
                         :return: Tensor of the output.
                         :rtype: openvino._pyopenvino.DescriptorTensor
         """
@@ -722,7 +722,7 @@ class Core:
     def add_extension(self, library_path: os.PathLike | str | bytes) -> None:
         """
                         Registers an extension to a Core object.
-
+        
                         :param library_path: Path to library with ov::Extension
                         :type library_path: str
         """
@@ -730,7 +730,7 @@ class Core:
     def add_extension(self, extension: Extension) -> None:
         """
                         Registers an extension to a Core object.
-
+        
                         :param extension: Extension object.
                         :type extension: openvino.Extension
         """
@@ -738,7 +738,7 @@ class Core:
     def add_extension(self, extensions: collections.abc.Sequence[Extension]) -> None:
         """
                     Registers extensions to a Core object.
-
+        
                     :param extensions: list of Extension objects.
                     :type extensions: list[openvino.Extension]
         """
@@ -746,7 +746,7 @@ class Core:
     def add_extension(self, custom_op: typing.Any) -> None:
         """
                     Registers custom Op to a Core object.
-
+        
                     :param custom_op: type of custom Op
                     :type custom_op: type[openvino.Op]
         """
@@ -756,9 +756,9 @@ class Core:
                     Creates a compiled model from a source model object.
                     Users can create as many compiled models as they need, and use them simultaneously
                     (up to the limitation of the hardware resources).
-
+        
                     GIL is released while running this function.
-
+        
                     :param model: Model acquired from read_model function.
                     :type model: openvino.Model
                     :param device_name: Name of the device which will load the model.
@@ -774,9 +774,9 @@ class Core:
                     Creates and loads a compiled model from a source model to the default OpenVINO device
                     selected by AUTO plugin. Users can create as many compiled models as they need, and use
                     them simultaneously (up to the limitation of the hardware resources).
-
+        
                     GIL is released while running this function.
-
+        
                     :param model: Model acquired from read_model function.
                     :type model: openvino.Model
                     :param properties: Optional dict of pairs: (property name, property value) relevant only for this load operation.
@@ -790,9 +790,9 @@ class Core:
                     Reads model and creates a compiled model from IR / ONNX / PDPD / TF and TFLite file.
                     This can be more efficient than using read_model + compile_model(model_in_memory_object) flow,
                     especially for cases when caching is enabled and cached model is available.
-
+        
                     GIL is released while running this function.
-
+        
                     :param model_path: A path to a model in IR / ONNX / PDPD / TF and TFLite format.
                     :type model_path: Union[str, bytes, pathlib.Path]
                     :param device_name: Name of the device to load the model to.
@@ -808,9 +808,9 @@ class Core:
                     Create a compiled model from IR model buffer and weight buffer in memory.
                     This can be more efficient than using read_model + compile_model(model_in_memory_object) flow,
                     especially for cases when caching is enabled and cached model is available.
-
+        
                     GIL is released while running this function.
-
+        
                     :param model_buffer: A string buffer of IR xml in memory
                     :type model_buffer: str
                     :param weight_buffer: A byte buffer of IR weights in memory
@@ -828,9 +828,9 @@ class Core:
                     Reads model and creates a compiled model from IR / ONNX / PDPD / TF and TFLite file with device selected by AUTO plugin.
                     This can be more efficient than using read_model + compile_model(model_in_memory_object) flow,
                     especially for cases when caching is enabled and cached model is available.
-
+        
                     GIL is released while running this function.
-
+        
                     :param model_path: A path to a model in IR / ONNX / PDPD / TF and TFLite format.
                     :type model_path: Union[str, bytes, pathlib.Path]
                     :param properties: Optional dict of pairs: (property name, property value) relevant only for this load operation.
@@ -842,9 +842,9 @@ class Core:
     def compile_model(self, model: Model, context: RemoteContext, properties: collections.abc.Mapping[str, typing.Any]) -> CompiledModel:
         """
                     Creates a compiled model from a source model within a specified remote context.
-
+        
                     GIL is released while running this function.
-
+        
                     :param model: Model acquired from read_model function.
                     :type model: openvino.Model
                     :param context: RemoteContext instance.
@@ -858,7 +858,7 @@ class Core:
         """
                     Creates a new remote shared context object on the specified accelerator device
                     using specified plugin-specific low-level device API parameters.
-
+        
                     :param device_name: Name of a device to create a new shared context on.
                     :type device_name: str
                     :param properties: dict of device-specific shared context remote properties.
@@ -869,9 +869,9 @@ class Core:
     def get_available_devices(self) -> list[str]:
         """
                         Returns devices available for inference Core objects goes over all registered plugins.
-
+        
                         GIL is released while running this function.
-
+        
                         :returns: A list of devices. The devices are returned as: CPU, GPU.0, GPU.1, NPU...
                             If there more than one device of specific type, they are enumerated with .# suffix.
                             Such enumerated device can later be used as a device name in all Core methods like:
@@ -881,7 +881,7 @@ class Core:
     def get_default_context(self, device_name: str) -> RemoteContext:
         """
                     Gets default (plugin-supplied) shared context object for the specified accelerator device.
-
+        
                     :param device_name: Name of a device to get a default shared context from.
                     :type device_name: str
                     :return: Remote context instance.
@@ -891,7 +891,7 @@ class Core:
     def get_property(self, device_name: str, name: str, arguments: collections.abc.Mapping[str, typing.Any]) -> typing.Any:
         """
                     Gets properties dedicated to device behaviour.
-
+        
                     :param device_name: A name of a device to get a properties value.
                     :type device_name: str
                     :param name: Property or name of Property.
@@ -905,7 +905,7 @@ class Core:
     def get_property(self, device_name: str, property: str) -> typing.Any:
         """
                     Gets properties dedicated to device behaviour.
-
+        
                     :param device_name: A name of a device to get a properties value.
                     :type device_name: str
                     :param property: Property or name of Property.
@@ -917,7 +917,7 @@ class Core:
     def get_property(self, property: str) -> typing.Any:
         """
                     Gets properties dedicated to Core behaviour.
-
+        
                     :param property: Property or name of Property.
                     :type property: str
                     :return: Extracted information from property.
@@ -926,7 +926,7 @@ class Core:
     def get_versions(self, device_name: str) -> dict[str, Version]:
         """
                         Returns device plugins version information.
-
+        
                         :param device_name: Device name to identify a plugin.
                         :type device_name: str
                         :return: Plugin version information.
@@ -936,9 +936,9 @@ class Core:
     def import_model(self, tensor: Tensor, device_name: str, properties: collections.abc.Mapping[str, typing.Any]) -> CompiledModel:
         """
                     Imports a compiled model from a previously exported one.
-
+        
                     GIL is released while running this function.
-
+        
                     :param compiled_blob: ov::Tensor input blob containing a model previously exported using the ov::CompiledModel::export_model method.
                     :type compiled_blob: openvino.Tensor
                     :param device_name: Name of device to which compiled model is imported.
@@ -953,13 +953,13 @@ class Core:
     def import_model(self, model_stream: typing.Any, device_name: str, properties: collections.abc.Mapping[str, typing.Any]) -> CompiledModel:
         """
                     Imports a compiled model from a previously exported one.
-
+        
                     Advanced version of `import_model`. It utilizes, streams from standard
                     Python library `io`.
-
+        
                     GIL is released while running this function.
-
-
+        
+        
                     :param model_stream: Input stream, containing a model previously exported, using export_model method.
                     :type model_stream: typing.Union[io.BytesIO, bytes]
                     :param device_name: Name of device to which compiled model is imported.
@@ -969,26 +969,26 @@ class Core:
                     :type properties: dict[str, typing.Any], optional
                     :return: A compiled model.
                     :rtype: openvino.CompiledModel
-
+        
                     :Example:
                     .. code-block:: python
-
+        
                         user_stream = io.BytesIO()
                         compiled.export_model(user_stream)
-
+        
                         with open('./my_model', 'wb') as f:
                             f.write(user_stream.getvalue()) # or read() if seek(0) was applied before
-
+        
                         # ...
-
+        
                         new_compiled = core.import_model(user_stream, "CPU")
         """
     def query_model(self, model: Model, device_name: str, properties: collections.abc.Mapping[str, typing.Any] = {}) -> dict[str, str]:
         """
                     Query device if it supports specified model with specified properties.
-
+        
                     GIL is released while running this function.
-
+        
                     :param model: Model object to query.
                     :type model: openvino.Model
                     :param device_name: A name of a device to query.
@@ -1002,9 +1002,9 @@ class Core:
     def read_model(self, model: bytes, weights: bytes = b'') -> Model:
         """
                     Reads models from IR / ONNX / PDPD / TF and TFLite formats.
-
+        
                     GIL is released while running this function.
-
+        
                     :param model: Bytes with model in IR / ONNX / PDPD / TF and TFLite format.
                     :type model: bytes
                     :param weights: Bytes with tensor's data.
@@ -1016,9 +1016,9 @@ class Core:
     def read_model(self, model: str, weights: Tensor) -> Model:
         """
                     Reads models from IR / ONNX / PDPD / TF and TFLite formats.
-
+        
                     GIL is released while running this function.
-
+        
                     :param model: A string with model in IR / ONNX / PDPD / TF and TFLite format.
                     :type model: str
                     :param weights: Tensor with weights. Reading ONNX / PDPD / TF and TFLite models
@@ -1031,9 +1031,9 @@ class Core:
     def read_model(self, model: typing.Any, weights: typing.Any = None, config: collections.abc.Mapping[str, typing.Any] = {}) -> Model:
         """
                     Reads models from IR / ONNX / PDPD / TF and TFLite formats.
-
+        
                     GIL is released while running this function.
-
+        
                     :param model: A path to a model in IR / ONNX / PDPD / TF and TFLite format or a model itself wrapped in io.BytesIO format.
                     :type model: Union[str, pathlib.Path, io.BytesIO]
                     :param weights: A path to a data file For IR format (*.bin): if path is empty,
@@ -1052,7 +1052,7 @@ class Core:
     def register_plugin(self, plugin: typing.Any, device_name: str, config: collections.abc.Mapping[str, typing.Any] = {}) -> None:
         """
                         Register a new device and plugin which enable this device inside OpenVINO Runtime.
-
+        
                         :param plugin: A path (absolute or relative) or name of a plugin. Depending on platform,
                                             `plugin_name` is wrapped with shared library suffix and prefix to identify
                                             library full name E.g. on Linux platform plugin name specified as `plugin_name`
@@ -1067,7 +1067,7 @@ class Core:
         """
                         Registers a device plugin to OpenVINO Runtime Core instance using XML configuration
                         file with plugins description.
-
+        
                         :param xml_config_file: A path to .xml file with plugins to register.
                         :type xml_config_file: Union[str, bytes, pathlib.Path]
         """
@@ -1075,7 +1075,7 @@ class Core:
     def set_property(self, properties: collections.abc.Mapping[str, typing.Any]) -> None:
         """
                     Sets properties.
-
+        
                     :param properties: dict of pairs: (property name, property value).
                     :type properties: dict[str, typing.Any]
         """
@@ -1083,7 +1083,7 @@ class Core:
     def set_property(self, property: tuple[str, typing.Any]) -> None:
         """
                     Sets properties for the device.
-
+        
                     :param property: tuple of (property name, matching property value).
                     :type property: tuple[str, typing.Any]
         """
@@ -1091,7 +1091,7 @@ class Core:
     def set_property(self, device_name: str, properties: collections.abc.Mapping[str, typing.Any]) -> None:
         """
                     Sets properties for the device.
-
+        
                     :param device_name: Name of the device.
                     :type device_name: str
                     :param properties: dict of pairs: (property name, property value).
@@ -1101,7 +1101,7 @@ class Core:
     def set_property(self, device_name: str, property: tuple[str, typing.Any]) -> None:
         """
                     Sets properties for the device.
-
+        
                     :param device_name: Name of the device.
                     :type device_name: str
                     :param property: tuple of (property name, matching property value).
@@ -1112,7 +1112,7 @@ class Core:
                         Unloads the previously loaded plugin identified by device_name from OpenVINO Runtime.
                         The method is needed to remove loaded plugin instance and free its resources.
                         If plugin for a specified device has not been created before, the method throws an exception.
-
+        
                         :param device_name: A device name identifying plugin to remove from OpenVINO.
                         :type device_name: str
         """
@@ -1120,9 +1120,9 @@ class Core:
     def available_devices(self) -> list[str]:
         """
                                             Returns devices available for inference Core objects goes over all registered plugins.
-
+        
                                             GIL is released while running this function.
-
+        
                                             :returns: A list of devices. The devices are returned as: CPU, GPU.0, GPU.1, NPU...
                                                 If there more than one device of specific type, they are enumerated with .# suffix.
                                                 Such enumerated device can later be used as a device name in all Core methods like:
@@ -1140,98 +1140,98 @@ class DescriptorTensor:
     def add_names(self, names: collections.abc.Set[str]) -> None:
         """
                         Adds names for tensor.
-
+        
                         :param names: Add names.
                         :type names: set
         """
     def get_any_name(self) -> str:
         """
                         Returns any of set name.
-
+        
                         :return: Any name.
                         :rtype: string
         """
     def get_element_type(self) -> Type:
         """
                         Returns the element type description.
-
+        
                         :return: Type description.
                         :rtype: openvino.Type
         """
     def get_lower_value(self) -> Tensor:
         """
                         Returns the lower bound of the tensor.
-
+        
                         :return: Lower bound.
                         :rtype: openvino.Tensor
         """
     def get_names(self) -> set[str]:
         """
                         Returns names.
-
+        
                         :return: Get names.
                         :rtype: set
         """
     def get_partial_shape(self) -> PartialShape:
         """
                         Returns the partial shape description.
-
+        
                         :return: PartialShape description.
                         :rtype: openvino.PartialShape
         """
     def get_rt_info(self) -> RTMap:
         """
                         Returns PyRTMap which is a dictionary of user defined runtime info.
-
+        
                         :return: A dictionary of user defined data.
                         :rtype: openvino.RTMap
         """
     def get_shape(self) -> Shape:
         """
                         Returns the shape description.
-
+        
                         :return: The shape description.
                         :rtype:  openvino.Shape
         """
     def get_upper_value(self) -> Tensor:
         """
                         Returns the upper bound of the tensor.
-
+        
                         :return: Upper bound.
                         :rtype: openvino.Tensor
         """
     def get_value_symbol(self) -> list[Symbol]:
         """
                         Returns the list of symbols.
-
+        
                         :return: list of Symbols.
                         :rtype: list[openvino.Symbol]
         """
     def set_lower_value(self, lower_bound: Tensor) -> None:
         """
                         Sets the lower bound of the tensor.
-
+        
                         :param lower_bound: The lower bound value.
                         :type lower_bound: openvino.Tensor
         """
     def set_names(self, names: collections.abc.Set[str]) -> None:
         """
                         Set names for tensor.
-
+        
                         :param names: set of names.
                         :type names: set
         """
     def set_upper_value(self, upper_bound: Tensor) -> None:
         """
                         Sets the upper bound of the tensor.
-
+        
                         :param upper_bound: Sets the upper bound value.
                         :type upper_bound: openvino.Tensor
         """
     def set_value_symbol(self, value_symbol: collections.abc.Sequence[Symbol]) -> None:
         """
                         Sets the value symbol of the tensor.
-
+        
                         :param value_symbol: list of Symbols
                         :type value_symbol: list[openvino.Symbol]
         """
@@ -1280,7 +1280,7 @@ class Dimension:
     def __init__(self, dimension: typing.SupportsInt | typing.SupportsIndex) -> None:
         """
                         Construct a static dimension.
-
+        
                         :param dimension: Value of the dimension.
                         :type dimension: int
         """
@@ -1288,7 +1288,7 @@ class Dimension:
     def __init__(self, min_dimension: typing.SupportsInt | typing.SupportsIndex, max_dimension: typing.SupportsInt | typing.SupportsIndex) -> None:
         """
                         Construct a dynamic dimension with bounded range.
-
+        
                         :param min_dimension: The lower inclusive limit for the dimension.
                         :type min_dimension: int
                         :param max_dimension: The upper inclusive limit for the dimension.
@@ -1307,7 +1307,7 @@ class Dimension:
         """
                         Check whether this dimension is capable of being merged
                         with the argument dimension.
-
+        
                         :param dim: The dimension to compare this dimension with.
                         :type dim: Dimension
                         :return: True if this dimension is compatible with d, else False.
@@ -1317,7 +1317,7 @@ class Dimension:
         """
                         Return this dimension as integer.
                         This dimension must be static and non-negative.
-
+        
                         :return: Value of the dimension.
                         :rtype: int
         """
@@ -1325,7 +1325,7 @@ class Dimension:
         """
                         Return this dimension's max_dimension as integer.
                         This dimension must be dynamic and non-negative.
-
+        
                         :return: Value of the dimension.
                         :rtype: int
         """
@@ -1333,21 +1333,21 @@ class Dimension:
         """
                         Return this dimension's min_dimension as integer.
                         This dimension must be dynamic and non-negative.
-
+        
                         :return: Value of the dimension.
                         :rtype: int
         """
     def get_symbol(self) -> Symbol:
         """
                         Return this dimension's symbol as Symbol object.
-
+        
                         :return: Value of the dimension.
                         :rtype: openvino.Symbol
         """
     def has_symbol(self) -> bool:
         """
                       Check if Dimension has meaningful symbol.
-
+        
                       :return: True if symbol was set, else False.
                       :rtype: bool
         """
@@ -1355,12 +1355,12 @@ class Dimension:
         """
                         Check whether this dimension is a refinement of the argument.
                         This dimension refines (or is a refinement of) d if:
-
+        
                         (1) this and d are static and equal
                         (2) d dimension contains this dimension
-
+        
                         this.refines(d) is equivalent to d.relaxes(this).
-
+        
                         :param dim: The dimension to compare this dimension with.
                         :type dim: Dimension
                         :return: True if this dimension refines d, else False.
@@ -1370,12 +1370,12 @@ class Dimension:
         """
                         Check whether this dimension is a relaxation of the argument.
                         This dimension relaxes (or is a relaxation of) d if:
-
+        
                         (1) this and d are static and equal
                         (2) this dimension contains d dimension
-
+        
                         this.relaxes(d) is equivalent to d.refines(this).
-
+        
                         :param dim: The dimension to compare this dimension with.
                         :type dim: Dimension
                         :return: True if this dimension relaxes d, else False.
@@ -1385,7 +1385,7 @@ class Dimension:
         """
                         Return this dimension's max_dimension as integer.
                         This dimension must be dynamic and non-negative.
-
+        
                         :param dim: The other dimension to compare this dimension to.
                         :type dim: Dimension
                         :return: True if this dimension and dim are both dynamic,
@@ -1395,7 +1395,7 @@ class Dimension:
     def set_symbol(self, symbol: Symbol) -> None:
         """
                         Sets provided Symbol as this dimension's symbol.
-
+        
                         :param symbol: The symbol to set to this dimension.
                         :type symbol: openvino.Symbol
         """
@@ -1412,7 +1412,7 @@ class Dimension:
     def is_static(self) -> bool:
         """
                                         Check if Dimension is static.
-
+        
                                         :return: True if static, else False.
                                         :rtype: bool
         """
@@ -1421,7 +1421,7 @@ class Dimension:
         """
                         Return this dimension's max_dimension as integer.
                         This dimension must be dynamic and non-negative.
-
+        
                         :return: Value of the dimension.
                         :rtype: int
         """
@@ -1430,7 +1430,7 @@ class Dimension:
         """
                         Return this dimension's min_dimension as integer.
                         This dimension must be dynamic and non-negative.
-
+        
                         :return: Value of the dimension.
                         :rtype: int
         """
@@ -1487,7 +1487,7 @@ class FrontEnd:
         """
                         Add extension defined by an object inheriting from Extension
                         used in order to extend capabilities of Frontend.
-
+        
                         :param extension: Provided extension object.
                         :type extension: Extension
         """
@@ -1496,7 +1496,7 @@ class FrontEnd:
         """
                         Add extensions defined by objects inheriting from Extension
                         used in order to extend capabilities of Frontend.
-
+        
                         :param extension: Provided extension objects.
                         :type extension: list[Extension]
         """
@@ -1505,7 +1505,7 @@ class FrontEnd:
         """
                         Add extension defined in external library indicated by a extension_path
                         used in order to extend capabilities of Frontend.
-
+        
                         :param extension_path: A path to extension.
                         :type extension_path: str, Path
         """
@@ -1513,7 +1513,7 @@ class FrontEnd:
     def convert(self, model: InputModel) -> Model:
         """
                         Completely convert and normalize entire function, throws if it is not possible.
-
+        
                         :param model: Input model.
                         :type model: openvino.frontend.InputModel
                         :return: Fully converted OpenVINO Model.
@@ -1523,7 +1523,7 @@ class FrontEnd:
     def convert(self, model: typing.Any) -> None:
         """
                         Completely convert the remaining, not converted part of a function.
-
+        
                         :param model: Partially converted OpenVINO model.
                         :type model: openvino.frontend.Model
                         :return: Fully converted OpenVINO Model.
@@ -1534,7 +1534,7 @@ class FrontEnd:
                         Convert only those parts of the model that can be converted leaving others as-is.
                         Converted parts are not normalized by additional transformations; normalize function or
                         another form of convert function should be called to finalize the conversion process.
-
+        
                         :param model : Input model.
                         :type model: openvino.frontend.InputModel
                         :return: Partially converted OpenVINO Model.
@@ -1545,7 +1545,7 @@ class FrontEnd:
                         Convert operations with one-to-one mapping with decoding nodes.
                         Each decoding node is an nGraph node representing a single FW operation node with
                         all attributes represented in FW-independent way.
-
+        
                         :param model : Input model.
                         :type model: openvino.frontend.InputModel
                         :return: OpenVINO Model after decoding.
@@ -1555,14 +1555,14 @@ class FrontEnd:
         """
                         Gets name of this FrontEnd. Can be used by clients
                         if frontend is selected automatically by FrontEndManager::load_by_model.
-
+        
                         :return: Current frontend name. Returns empty string if not implemented.
                         :rtype: str
         """
     def load(self, path: typing.Any, enable_mmap: bool = True) -> InputModel:
         """
                         Loads an input model.
-
+        
                         :param path: Object describing the model. It can be path to model file.
                         :type path: Any
                         :param enable_mmap: Use mmap feature to map memory of a model's weights instead of reading directly. Optional. The default value is true.
@@ -1573,14 +1573,14 @@ class FrontEnd:
     def normalize(self, model: typing.Any) -> None:
         """
                         Runs normalization passes on function that was loaded with partial conversion.
-
+        
                         :param model : Partially converted OpenVINO model.
                         :type model: openvino.Model
         """
     def supported(self, model: typing.Any) -> bool:
         """
                         Checks if model type is supported.
-
+        
                         :param model: Object describing the model. It can be path to model file.
                         :type model: Any
                         :return: True if model type is supported, otherwise False.
@@ -1601,14 +1601,14 @@ class FrontEndManager:
     def get_available_front_ends(self) -> list[str]:
         """
                         Gets list of registered frontends.
-
+        
                         :return: list of available frontend names.
                         :rtype: list[str]
         """
     def load_by_framework(self, framework: str) -> FrontEnd:
         """
                         Loads frontend by name of framework and capabilities.
-
+        
                         :param framework: Framework name. Throws exception if name is not in list of available frontends.
                         :type framework: str
                         :return: Frontend interface for further loading of models.
@@ -1617,7 +1617,7 @@ class FrontEndManager:
     def load_by_model(self, model: typing.Any) -> FrontEnd:
         """
                         Selects and loads appropriate frontend depending on model type or model file extension and other file info (header).
-
+        
                         :param model: A model object or path to a model file/directory.
                         :type model: Any
                         :return: Frontend interface for further loading of models. 'None' if no suitable frontend is found.
@@ -1626,15 +1626,15 @@ class FrontEndManager:
     def register_front_end(self, name: str, library_path: typing.Any) -> None:
         """
                         Register frontend with name and factory loaded from provided library.
-
+        
                         :param name: Name of front end.
                         :type name: str
-
+        
                         :param library_path: Path (absolute or relative) or name of a frontend library. If name is
                         provided, depending on platform, it will be wrapped with shared library suffix and prefix
                         to identify library full name.
                         :type library_path: Union[str, pathlib.Path]
-
+        
                         :return: None
         """
 class GeneralFailure(Exception):
@@ -1654,7 +1654,7 @@ class InferRequest:
     def get_compiled_model(self) -> CompiledModel:
         """
                     Returns the compiled model.
-
+        
                     :return: Compiled model object.
                     :rtype: openvino.CompiledModel
         """
@@ -1662,7 +1662,7 @@ class InferRequest:
     def get_input_tensor(self, index: typing.SupportsInt | typing.SupportsIndex) -> Tensor:
         """
                     Gets input tensor of InferRequest.
-
+        
                     :param idx: An index of tensor to get.
                     :type idx: int
                     :return: An input Tensor with index idx for the model.
@@ -1674,7 +1674,7 @@ class InferRequest:
     def get_input_tensor(self) -> Tensor:
         """
                     Gets input tensor of InferRequest.
-
+        
                     :return: An input Tensor for the model.
                              If model has several inputs, an exception is thrown.
                     :rtype: openvino.Tensor
@@ -1683,7 +1683,7 @@ class InferRequest:
     def get_output_tensor(self, index: typing.SupportsInt | typing.SupportsIndex) -> Tensor:
         """
                     Gets output tensor of InferRequest.
-
+        
                     :param idx: An index of tensor to get.
                     :type idx: int
                     :return: An output Tensor with index idx for the model.
@@ -1694,7 +1694,7 @@ class InferRequest:
     def get_output_tensor(self) -> Tensor:
         """
                     Gets output tensor of InferRequest.
-
+        
                     :return: An output Tensor for the model.
                              If model has several outputs, an exception is thrown.
                     :rtype: openvino.Tensor
@@ -1704,9 +1704,9 @@ class InferRequest:
                     Queries performance is measured per layer to get feedback on what
                     is the most time-consuming operation, not all plugins provide
                     meaningful data.
-
+        
                     GIL is released while running this function.
-
+        
                     :return: list of profiling information for operations in model.
                     :rtype: list[openvino.ProfilingInfo]
         """
@@ -1714,7 +1714,7 @@ class InferRequest:
     def get_tensor(self, name: str) -> Tensor:
         """
                     Gets input/output tensor of InferRequest.
-
+        
                     :param name: Name of tensor to get.
                     :type name: str
                     :return: A Tensor object with given name.
@@ -1724,7 +1724,7 @@ class InferRequest:
     def get_tensor(self, port: ConstOutput) -> Tensor:
         """
                     Gets input/output tensor of InferRequest.
-
+        
                     :param port: Port of tensor to get.
                     :type port: openvino.ConstOutput
                     :return: A Tensor object for the port.
@@ -1734,7 +1734,7 @@ class InferRequest:
     def get_tensor(self, port: Output) -> Tensor:
         """
                     Gets input/output tensor of InferRequest.
-
+        
                     :param port: Port of tensor to get.
                     :type port: openvino.Output
                     :return: A Tensor object for the port.
@@ -1746,9 +1746,9 @@ class InferRequest:
                     Infers specified input(s) in synchronous mode.
                     Blocks all methods of InferRequest while request is running.
                     Calling any method will lead to throwing exceptions.
-
+        
                     GIL is released while running the inference.
-
+        
                     :param inputs: Data to set on single input tensor.
                     :type inputs: openvino.Tensor
                     :return: Dictionary of results from output tensors with ports as keys.
@@ -1760,9 +1760,9 @@ class InferRequest:
                     Infers specified input(s) in synchronous mode.
                     Blocks all methods of InferRequest while request is running.
                     Calling any method will lead to throwing exceptions.
-
+        
                     GIL is released while running the inference.
-
+        
                     :param inputs: Data to set on input tensors.
                     :type inputs: dict[Union[int, str, openvino.ConstOutput], openvino.Tensor]
                     :return: Dictionary of results from output tensors with ports as keys.
@@ -1771,9 +1771,9 @@ class InferRequest:
     def query_state(self) -> list[VariableState]:
         """
                     Gets state control interface for given infer request.
-
+        
                     GIL is released while running this function.
-
+        
                     :return: list of VariableState objects.
                     :rtype: list[openvino.VariableState]
         """
@@ -1785,7 +1785,7 @@ class InferRequest:
     def set_callback(self, callback: collections.abc.Callable, userdata: typing.Any) -> None:
         """
                     Sets a callback function that will be called on success or failure of asynchronous InferRequest.
-
+        
                     :param callback: Function defined in Python.
                     :type callback: function
                     :param userdata: Any data that will be passed inside callback call.
@@ -1795,7 +1795,7 @@ class InferRequest:
     def set_input_tensor(self, index: typing.SupportsInt | typing.SupportsIndex, tensor: Tensor) -> None:
         """
                     Sets input tensor of InferRequest.
-
+        
                     :param idx: Index of input tensor. If idx is greater than number of model's inputs,
                                 an exception is thrown.
                     :type idx: int
@@ -1808,7 +1808,7 @@ class InferRequest:
         """
                     Sets input tensor of InferRequest with single input.
                     If model has several inputs, an exception is thrown.
-
+        
                     :param tensor: Tensor object. The element_type and shape of a tensor
                                    must match the model's input element_type and shape.
                     :type tensor: openvino.Tensor
@@ -1817,7 +1817,7 @@ class InferRequest:
     def set_input_tensors(self, inputs: dict) -> None:
         """
                     Set input tensors using given indexes.
-
+        
                     :param inputs: Data to set on output tensors.
                     :type inputs: dict[int, openvino.Tensor]
         """
@@ -1827,7 +1827,7 @@ class InferRequest:
                     Sets batch of tensors for single input data.
                     Model input needs to have batch dimension and the number of `tensors`
                     needs to match with batch size.
-
+        
                     :param tensors:  Input tensors for batched infer request. The type of each tensor
                                      must match the model input element type and shape (except batch dimension).
                                      Total size of tensors needs to match with input's size.
@@ -1839,7 +1839,7 @@ class InferRequest:
                     Sets batch of tensors for single input data.
                     Model input needs to have batch dimension and the number of `tensors`
                     needs to match with batch size.
-
+        
                     :param tensors:  Input tensors for batched infer request. The type of each tensor
                                      must match the model input element type and shape (except batch dimension).
                                      Total size of tensors needs to match with input's size.
@@ -1851,7 +1851,7 @@ class InferRequest:
                     Sets batch of tensors for single input data to infer by index.
                     Model input needs to have batch dimension and the number of `tensors`
                     needs to match with batch size.
-
+        
                     :param idx: Index of input tensor.
                     :type idx: int
                     :param tensors: Input tensors for batched infer request. The type of each tensor
@@ -1865,7 +1865,7 @@ class InferRequest:
                     Sets batch of tensors for single input data to infer by index.
                     Model input needs to have batch dimension and the number of `tensors`
                     needs to match with batch size.
-
+        
                     :param idx: Index of input tensor.
                     :type idx: int
                     :param tensors: Input tensors for batched infer request. The type of each tensor
@@ -1877,7 +1877,7 @@ class InferRequest:
     def set_output_tensor(self, index: typing.SupportsInt | typing.SupportsIndex, tensor: Tensor) -> None:
         """
                     Sets output tensor of InferRequest.
-
+        
                     :param idx: Index of output tensor.
                     :type idx: int
                     :param tensor: Tensor object. The element_type and shape of a tensor
@@ -1889,7 +1889,7 @@ class InferRequest:
         """
                     Sets output tensor of InferRequest with single output.
                     If model has several outputs, an exception is thrown.
-
+        
                     :param tensor: Tensor object. The element_type and shape of a tensor
                                    must match the model's output element_type and shape.
                     :type tensor: openvino.Tensor
@@ -1897,7 +1897,7 @@ class InferRequest:
     def set_output_tensors(self, outputs: dict) -> None:
         """
                     Set output tensors using given indexes.
-
+        
                     :param outputs: Data to set on output tensors.
                     :type outputs: dict[int, openvino.Tensor]
         """
@@ -1905,7 +1905,7 @@ class InferRequest:
     def set_tensor(self, name: str, tensor: RemoteTensor) -> None:
         """
                     Sets input/output tensor of InferRequest.
-
+        
                     :param name: Name of input/output tensor.
                     :type name: str
                     :param tensor: RemoteTensor object. The element_type and shape of a tensor
@@ -1916,7 +1916,7 @@ class InferRequest:
     def set_tensor(self, name: str, tensor: Tensor) -> None:
         """
                     Sets input/output tensor of InferRequest.
-
+        
                     :param name: Name of input/output tensor.
                     :type name: str
                     :param tensor: Tensor object. The element_type and shape of a tensor
@@ -1927,7 +1927,7 @@ class InferRequest:
     def set_tensor(self, port: ConstOutput, tensor: Tensor) -> None:
         """
                     Sets input/output tensor of InferRequest.
-
+        
                     :param port: Port of input/output tensor.
                     :type port: openvino.ConstOutput
                     :param tensor: Tensor object. The element_type and shape of a tensor
@@ -1938,7 +1938,7 @@ class InferRequest:
     def set_tensor(self, port: Output, tensor: Tensor) -> None:
         """
                     Sets input/output tensor of InferRequest.
-
+        
                     :param port: Port of input/output tensor.
                     :type port: openvino.Output
                     :param tensor: Tensor object. The element_type and shape of a tensor
@@ -1949,7 +1949,7 @@ class InferRequest:
     def set_tensors(self, inputs: dict) -> None:
         """
                     Set tensors using given keys.
-
+        
                     :param inputs: Data to set on tensors.
                     :type inputs: dict[Union[int, str, openvino.ConstOutput], openvino.Tensor]
         """
@@ -1961,7 +1961,7 @@ class InferRequest:
                     matched with batch size. Current version supports set tensors to model inputs only.
                     In case if `tensor_name` is associated with output (or any other non-input node),
                     an exception will be thrown.
-
+        
                     :param tensor_name: Name of input tensor.
                     :type tensor_name: str
                     :param tensors: Input tensors for batched infer request. The type of each tensor
@@ -1977,7 +1977,7 @@ class InferRequest:
                     matched with batch size. Current version supports set tensors to model inputs only.
                     In case if `tensor_name` is associated with output (or any other non-input node),
                     an exception will be thrown.
-
+        
                     :param tensor_name: Name of input tensor.
                     :type tensor_name: str
                     :param tensors: Input tensors for batched infer request. The type of each tensor
@@ -1993,8 +1993,8 @@ class InferRequest:
                     matched with batch size. Current version supports set tensors to model inputs only.
                     In case if `port` is associated with output (or any other non-input node),
                     an exception will be thrown.
-
-
+        
+        
                     :param port: Port of input tensor.
                     :type port: openvino.ConstOutput
                     :param tensors: Input tensors for batched infer request. The type of each tensor
@@ -2011,8 +2011,8 @@ class InferRequest:
                     matched with batch size. Current version supports set tensors to model inputs only.
                     In case if `port` is associated with output (or any other non-input node),
                     an exception will be thrown.
-
-
+        
+        
                     :param port: Port of input tensor.
                     :type port: openvino.ConstOutput
                     :param tensors: Input tensors for batched infer request. The type of each tensor
@@ -2026,12 +2026,12 @@ class InferRequest:
         """
                     Starts inference of specified input(s) in asynchronous mode.
                     Returns immediately. Inference starts also immediately.
-
+        
                     GIL is released while running the inference.
-
+        
                     Calling any method on this InferRequest while the request is
                     running will lead to throwing exceptions.
-
+        
                     :param inputs: Data to set on single input tensors.
                     :type inputs: openvino.Tensor
                     :param userdata: Any data that will be passed inside callback call.
@@ -2042,12 +2042,12 @@ class InferRequest:
         """
                     Starts inference of specified input(s) in asynchronous mode.
                     Returns immediately. Inference starts also immediately.
-
+        
                     GIL is released while running the inference.
-
+        
                     Calling any method on this InferRequest while the request is
                     running will lead to throwing exceptions.
-
+        
                     :param inputs: Data to set on input tensors.
                     :type inputs: dict[Union[int, str, openvino.ConstOutput], openvino.Tensor]
                     :param userdata: Any data that will be passed inside callback call.
@@ -2057,7 +2057,7 @@ class InferRequest:
         """
                     Waits for the result to become available.
                     Blocks until the result becomes available.
-
+        
                     GIL is released while running this function.
         """
     def wait_for(self, timeout: typing.SupportsInt | typing.SupportsIndex) -> bool:
@@ -2065,9 +2065,9 @@ class InferRequest:
                     Waits for the result to become available.
                     Blocks until specified timeout has elapsed or
                     the result becomes available, whichever comes first.
-
+        
                     GIL is released while running this function.
-
+        
                     :param timeout: Maximum duration in milliseconds (ms) of blocking call.
                     :type timeout: int
                     :return: True if InferRequest is ready, False otherwise.
@@ -2077,35 +2077,35 @@ class InferRequest:
     def input_tensors(self) -> list:
         """
                     Gets all input tensors of this InferRequest.
-
+        
                     :rtype: list[openvino.Tensor]
         """
     @property
     def latency(self) -> float:
         """
                     Gets latency of this InferRequest.
-
+        
                     :rtype: float
         """
     @property
     def model_inputs(self) -> list[ConstOutput]:
         """
                     Gets all inputs of a compiled model which was used to create this InferRequest.
-
+        
                     :rtype: list[openvino.ConstOutput]
         """
     @property
     def model_outputs(self) -> list[ConstOutput]:
         """
                     Gets all outputs of a compiled model which was used to create this InferRequest.
-
+        
                     :rtype: list[openvino.ConstOutput]
         """
     @property
     def output_tensors(self) -> list:
         """
                     Gets all output tensors of this InferRequest.
-
+        
                     :rtype: list[openvino.Tensor]
         """
     @property
@@ -2113,9 +2113,9 @@ class InferRequest:
         """
                     Performance is measured per layer to get feedback on the most time-consuming operation.
                     Not all plugins provide meaningful data!
-
+        
                     GIL is released while running this function.
-
+        
                     :return: Inference time.
                     :rtype: list[openvino.ProfilingInfo]
         """
@@ -2123,9 +2123,9 @@ class InferRequest:
     def results(self) -> dict:
         """
                     Gets all outputs tensors of this InferRequest.
-
+        
                     Note: All string-based data is decoded by default.
-
+        
                     :return: Dictionary of results from output tensors with ports as keys.
                     :rtype: dict[openvino.ConstOutput, numpy.array]
         """
@@ -2133,7 +2133,7 @@ class InferRequest:
     def userdata(self) -> typing.Any:
         """
                     Gets currently held userdata.
-
+        
                     :rtype: Any
         """
 class InitializationFailure(Exception):
@@ -2147,70 +2147,70 @@ class Input:
     def get_element_type(self) -> Type:
         """
                         The element type of the input referred to by this input handle.
-
+        
                         :return: Type of the input.
                         :rtype: openvino.Type
         """
     def get_index(self) -> int:
         """
                         The index of the input referred to by this input handle.
-
+        
                         :return: Index value as integer.
                         :rtype: int
         """
     def get_node(self) -> ...:
         """
                         Get node referenced by this input handle.
-
+        
                         :return: Node object referenced by this input handle.
                         :rtype: openvino.Node
         """
     def get_partial_shape(self) -> PartialShape:
         """
                         The partial shape of the input referred to by this input handle.
-
+        
                         :return: PartialShape of the input.
                         :rtype: openvino.PartialShape
         """
     def get_rt_info(self) -> RTMap:
         """
                         Returns RTMap which is a dictionary of user defined runtime info.
-
+        
                         :return: A dictionary of user defined data.
                         :rtype: openvino.RTMap
         """
     def get_shape(self) -> Shape:
         """
                         The shape of the input referred to by this input handle.
-
+        
                         :return: Shape of the input.
                         :rtype: openvino.Shape
         """
     def get_source_output(self) -> Output:
         """
                         A handle to the output that is connected to this input.
-
+        
                         :return: Output that is connected to the input.
                         :rtype: openvino.Output
         """
     def get_tensor(self) -> DescriptorTensor:
         """
                         A reference to the tensor descriptor for this input.
-
+        
                         :return: Tensor of the input.
                         :rtype: openvino._pyopenvino.DescriptorTensor
         """
     def replace_source_output(self, new_source_output: Output) -> None:
         """
                         Replaces the source output of this input.
-
+        
                         :param new_source_output: A handle for the output that will replace this input's source.
                         :type new_source_output: openvino.Input
         """
     def set_rt_info(self, value: typing.Any, key: str) -> None:
         """
                         Add a value to the runtime info.
-
+        
                         :param value: Value for the runtime info.
                         :type value: Any
                         :param key: String that defines a key in the runtime info dictionary.
@@ -2226,7 +2226,7 @@ class InputModel:
     def add_name_for_tensor(self, tensor: Place, new_name: str) -> None:
         """
                         Adds new name for tensor
-
+        
                         :param tensor: Tensor place.
                         :type tensor: openvino.frontend.Place
                         :param new_name: New name to be added to this place.
@@ -2235,7 +2235,7 @@ class InputModel:
     def add_output(self, place: Place) -> Place:
         """
                         Assign this place as new output or add necessary nodes to represent a new output.
-
+        
                         :param place: Anchor point to add an output.
                         :type place: openvino.frontend.Place
         """
@@ -2243,7 +2243,7 @@ class InputModel:
         """
                         Cut immediately before this place and assign this place as new input; prune
                         all nodes that don't contribute to any output.
-
+        
                        :param place: New place to be assigned as input.
                        :type place: openvino.frontend.Place
                        :param new_name: Optional new name assigned to this input place.
@@ -2253,7 +2253,7 @@ class InputModel:
         """
                         Cut immediately before this place and assign this place as new output; prune
                         all nodes that don't contribute to any output.
-
+        
                         :param place: New place to be assigned as output.
                         :type place: openvino.frontend.Place
                         :param new_name: Optional new name assigned to this output place.
@@ -2262,7 +2262,7 @@ class InputModel:
     def extract_subgraph(self, inputs: collections.abc.Sequence[Place], outputs: collections.abc.Sequence[Place]) -> None:
         """
                         Leaves only subgraph that are defined by new inputs and new outputs.
-
+        
                         :param inputs: Array of new input places.
                         :type inputs: list[openvino.frontend.Place]
                         :param outputs: Array of new output places.
@@ -2271,21 +2271,21 @@ class InputModel:
     def free_name_for_operation(self, name: str) -> None:
         """
                         Unassign specified name from operation place(s).
-
+        
                         :param name: Name of operation.
                         :type name: str
         """
     def free_name_for_tensor(self, name: str) -> None:
         """
                         Unassign specified name from tensor place(s).
-
+        
                         :param name: Name of tensor.
                         :type name: str
         """
     def get_element_type(self, place: Place) -> Type:
         """
                         Returns current element type used for this place.
-
+        
                         :param place: Model place.
                         :type place: openvino.frontend.Place
                         :return: Element type for this place.
@@ -2294,21 +2294,21 @@ class InputModel:
     def get_inputs(self) -> list[Place]:
         """
                         Returns all inputs for a model.
-
+        
                         :return: A list of input places.
                         :rtype: list[openvino.frontend.Place]
         """
     def get_outputs(self) -> list[Place]:
         """
                         Returns all outputs for a model. An output is a terminal place in a graph where data escapes the flow.
-
+        
                         :return: A list of output places.
                         :rtype: list[openvino.frontend.Place]
         """
     def get_partial_shape(self, place: Place) -> PartialShape:
         """
                         Returns current partial shape used for this place.
-
+        
                         :param place: Model place.
                         :type place: openvino.frontend.Place
                         :return: Partial shape for this place.
@@ -2317,7 +2317,7 @@ class InputModel:
     def get_place_by_input_index(self, input_idx: typing.SupportsInt | typing.SupportsIndex) -> Place:
         """
                         Returns a tensor place by an input index.
-
+        
                         :param input_idx: Index of model input.
                         :type input_idx: int
                         :return: Tensor place corresponding to specified input index or nullptr.
@@ -2327,7 +2327,7 @@ class InputModel:
         """
                         Returns an operation place by an operation name following framework conventions, or
                         nullptr if an operation with this name doesn't exist.
-
+        
                         :param operation_name: Name of operation.
                         :type operation_name: str
                         :return: Place representing operation.
@@ -2336,7 +2336,7 @@ class InputModel:
     def get_place_by_operation_name_and_input_port(self, operation_name: str, input_port_index: typing.SupportsInt | typing.SupportsIndex) -> Place:
         """
                         Returns an input port place by operation name and appropriate port index.
-
+        
                         :param operation_name: Name of operation.
                         :type operation_name: str
                         :param input_port_index: Index of input port for this operation.
@@ -2347,7 +2347,7 @@ class InputModel:
     def get_place_by_operation_name_and_output_port(self, operation_name: str, output_port_index: typing.SupportsInt | typing.SupportsIndex) -> Place:
         """
                         Returns an output port place by operation name and appropriate port index.
-
+        
                         :param operation_name: Name of operation.
                         :type operation_name: str
                         :param output_port_index: Index of output port for this operation.
@@ -2359,7 +2359,7 @@ class InputModel:
         """
                         Returns a tensor place by a tensor name following framework conventions, or
                         nullptr if a tensor with this name doesn't exist.
-
+        
                         :param tensor_name: Name of tensor.
                         :type tensor_name: str
                         :return: Tensor place corresponding to specified tensor name.
@@ -2369,7 +2369,7 @@ class InputModel:
         """
                         Modifies the graph to use new inputs instead of existing ones. New inputs
                         should completely satisfy all existing outputs.
-
+        
                         :param inputs: Array of new input places.
                         :type inputs: list[openvino.frontend.Place]
         """
@@ -2377,7 +2377,7 @@ class InputModel:
         """
                         Replaces all existing outputs with new ones removing all data flow that
                         is not required for new outputs.
-
+        
                         :param outputs: Vector with places that will become new outputs; may intersect existing outputs.
                         :type outputs: list[openvino.frontend.Place]
         """
@@ -2385,14 +2385,14 @@ class InputModel:
         """
                         Removes any sinks directly attached to this place with all inbound data flow
                         if it is not required by any other output.
-
+        
                         :param place: Model place.
                         :type place: openvino.frontend.Place
         """
     def set_element_type(self, place: Place, type: Type) -> None:
         """
                         Sets new element type for a place.
-
+        
                         :param place: Model place.
                         :type place: openvino.frontend.Place
                         :param type: New element type.
@@ -2401,7 +2401,7 @@ class InputModel:
     def set_name_for_dimension(self, place: Place, dim_index: typing.SupportsInt | typing.SupportsIndex, dim_name: str) -> None:
         """
                         Set name for a particular dimension of a place (e.g. batch dimension).
-
+        
                         :param place: Model's place.
                         :type place: openvino.frontend.Place
                         :param dim_index: Dimension index.
@@ -2412,7 +2412,7 @@ class InputModel:
     def set_name_for_operation(self, operation: Place, new_name: str) -> None:
         """
                         Adds new name for tensor.
-
+        
                         :param operation: Operation place.
                         :type operation: openvino.frontend.Place
                         :param new_name: New name for this operation.
@@ -2421,7 +2421,7 @@ class InputModel:
     def set_name_for_tensor(self, tensor: Place, new_name: str) -> None:
         """
                         Sets name for tensor. Overwrites existing names of this place.
-
+        
                         :param tensor: Tensor place.
                         :type tensor: openvino.frontend.Place
                         :param new_name: New name for this tensor.
@@ -2433,7 +2433,7 @@ class InputModel:
                         uniquely refer to some data. This partial shape will be converted to corresponding
                         shape of results ngraph nodes and will define shape inference when the model is
                         converted to ngraph.
-
+        
                         :param place: Model place.
                         :type place: openvino.frontend.Place
                         :param shape: Partial shape for this place.
@@ -2442,7 +2442,7 @@ class InputModel:
     def set_tensor_value(self, place: Place, value: numpy.ndarray[typing.Any, numpy.dtype[typing.Any]]) -> None:
         """
                     Sets new element type for a place.
-
+        
                     :param place: Model place.
                     :type place: openvino.frontend.Place
                     :param value: New value to assign.
@@ -2504,7 +2504,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[op.Result], sinks: collections.abc.Sequence[Node], parameters: collections.abc.Sequence[op.Parameter], name: str = '') -> None:
         """
                             Create user-defined Model which is a representation of a model.
-
+        
                             :param results: list of results.
                             :type results: list[op.Result]
                             :param sinks: list of Nodes to be used as Sinks (e.g. Assign ops).
@@ -2518,7 +2518,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[op.Result], parameters: collections.abc.Sequence[op.Parameter], name: str = '') -> None:
         """
                             Create user-defined Model which is a representation of a model.
-
+        
                             :param results: list of results.
                             :type results: list[op.Result]
                             :param parameters: list of parameters.
@@ -2530,7 +2530,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[Node], parameters: collections.abc.Sequence[op.Parameter], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model.
-
+        
                     :param results: list of Nodes to be used as results.
                     :type results: list[openvino.Node]
                     :param parameters: list of parameters.
@@ -2542,7 +2542,7 @@ class Model:
     def __init__(self, result: Node, parameters: collections.abc.Sequence[op.Parameter], name: str = '') -> None:
         """
                             Create user-defined Model which is a representation of a model.
-
+        
                             :param result: Node to be used as result.
                             :type result: openvino.Node
                             :param parameters: list of parameters.
@@ -2554,7 +2554,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[Output], parameters: collections.abc.Sequence[op.Parameter], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model
-
+        
                     :param results: list of outputs.
                     :type results: list[openvino.Output]
                     :param parameters: list of parameters.
@@ -2566,7 +2566,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[Output], sinks: collections.abc.Sequence[Node], parameters: collections.abc.Sequence[op.Parameter], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model
-
+        
                     :param results: list of outputs.
                     :type results: list[openvino.Output]
                     :param sinks: list of Nodes to be used as Sinks (e.g. Assign ops).
@@ -2580,7 +2580,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[Output], sinks: collections.abc.Sequence[Output], parameters: collections.abc.Sequence[op.Parameter], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model
-
+        
                     :param results: list of outputs.
                     :type results: list[openvino.Output]
                     :param sinks: list of Output sink node handles.
@@ -2594,7 +2594,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[Output], sinks: collections.abc.Sequence[Output], parameters: collections.abc.Sequence[op.Parameter], variables: collections.abc.Sequence[op.util.Variable], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model
-
+        
                     :param results: list of outputs.
                     :type results: list[openvino.Output]
                     :param sinks: list of Output sink node handles.
@@ -2610,7 +2610,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[op.Result], sinks: collections.abc.Sequence[Output], parameters: collections.abc.Sequence[op.Parameter], name: str = '') -> None:
         """
                 Create user-defined Model which is a representation of a model
-
+        
                 :param results: list of results.
                 :type results: list[op.Result]
                 :param sinks: list of Output sink node handles.
@@ -2624,7 +2624,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[op.Result], sinks: collections.abc.Sequence[Output], parameters: collections.abc.Sequence[op.Parameter], variables: collections.abc.Sequence[op.util.Variable], name: str = '') -> None:
         """
                 Create user-defined Model which is a representation of a model
-
+        
                 :param results: list of results.
                 :type results: list[op.Result]
                 :param sinks: list of Output sink node handles.
@@ -2640,7 +2640,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[op.Result], sinks: collections.abc.Sequence[Node], parameters: collections.abc.Sequence[op.Parameter], variables: collections.abc.Sequence[op.util.Variable], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model
-
+        
                     :param results: list of results.
                     :type results: list[op.Result]
                     :param sinks: list of Nodes to be used as Sinks (e.g. Assign ops).
@@ -2656,7 +2656,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[Output], sinks: collections.abc.Sequence[Node], parameters: collections.abc.Sequence[op.Parameter], variables: collections.abc.Sequence[op.util.Variable], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model
-
+        
                     :param results: list of results.
                     :type results: list[openvino.Output]
                     :param sinks: list of Nodes to be used as Sinks (e.g. Assign ops).
@@ -2670,7 +2670,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[op.Result], parameters: collections.abc.Sequence[op.Parameter], variables: collections.abc.Sequence[op.util.Variable], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model
-
+        
                     :param results: list of results.
                     :type results: list[op.Result]
                     :param parameters: list of parameters.
@@ -2684,7 +2684,7 @@ class Model:
     def __init__(self, results: collections.abc.Sequence[Output], parameters: collections.abc.Sequence[op.Parameter], variables: collections.abc.Sequence[op.util.Variable], name: str = '') -> None:
         """
                     Create user-defined Model which is a representation of a model
-
+        
                     :param results: list of results.
                     :type results: list[openvino.Output]
                     :param parameters: list of parameters.
@@ -2697,9 +2697,9 @@ class Model:
     def _get_raw_address(self) -> int:
         """
                 Returns a raw address of the Model object from C++.
-
+        
                 Use this function in order to compare underlying C++ addresses instead of using `__eq__` in Python.
-
+        
                 :return: a raw address of the Model object.
                 :rtype: int
         """
@@ -2708,41 +2708,41 @@ class Model:
     def add_parameters(self, parameters: collections.abc.Sequence[op.Parameter]) -> None:
         """
                             Add new Parameter nodes to the list.
-
+        
                             Method doesn't change or validate graph, it should be done manually.
                             For example, if you want to replace `ReadValue` node by `Parameter`, you should do the
                             following steps:
                             * replace node `ReadValue` by `Parameter` in graph
                             * call add_parameter() to add new input to the list
                             * call graph validation to check correctness of changes
-
+        
                             :param parameter: new Parameter nodes.
                             :type parameter: list[op.Parameter]
         """
     def add_results(self, results: collections.abc.Sequence[op.Result]) -> None:
         """
                             Add new Result nodes to the list.
-
+        
                             Method doesn't validate graph, it should be done manually after all changes.
-
+        
                             :param results: new Result nodes.
                             :type results: list[op.Result]
         """
     def add_sinks(self, sinks: list) -> None:
         """
                     Add new sink nodes to the list.
-
+        
                     Method doesn't validate graph, it should be done manually after all changes.
-
+        
                     :param sinks: new sink nodes.
                     :type sinks: list[openvino.Node]
         """
     def add_variables(self, variables: collections.abc.Sequence[op.util.Variable]) -> None:
         """
                             Add new variables to the list.
-
+        
                             Method doesn't validate graph, it should be done manually after all changes.
-
+        
                             :param variables: new variables to add.
                             :type variables: list[op.util.Variable]
         """
@@ -2755,7 +2755,7 @@ class Model:
     def evaluate(self, output_tensors: TensorVector, input_tensors: TensorVector, evaluation_context: RTMap = ...) -> bool:
         """
                     Evaluate the model on inputs, putting results in outputs
-
+        
                     :param output_tensors: Tensors for the outputs to compute. One for each result
                     :type output_tensors: Union[list[openvino.Tensor], TensorVector]
                     :param input_tensors: Tensors for the inputs. One for each inputs.
@@ -2771,35 +2771,35 @@ class Model:
                             Gets the friendly name for a model. If no
                             friendly name has been set via set_friendly_name
                             then the model's unique name is returned.
-
+        
                             :return: String with a friendly name of the model.
                             :rtype: str
         """
     def get_name(self) -> str:
         """
                             Get the unique name of the model.
-
+        
                             :return: String with a name of the model.
                             :rtype: str
         """
     def get_ops(self) -> list[Node]:
         """
                             Return ops used in the model.
-
+        
                             :return: list of Nodes representing ops used in model.
                             :rtype: list[openvino.Node]
         """
     def get_ordered_ops(self) -> list[Node]:
         """
                             Return ops used in the model in topological order.
-
+        
                             :return: list of sorted Nodes representing ops used in model.
                             :rtype: list[openvino.Node]
         """
     def get_output_element_type(self, index: typing.SupportsInt | typing.SupportsIndex) -> Type:
         """
                             Return the element type of output i
-
+        
                             :param index: output index
                             :type index: int
                             :return: Type object of output i
@@ -2808,7 +2808,7 @@ class Model:
     def get_output_op(self, index: typing.SupportsInt | typing.SupportsIndex) -> Node:
         """
                             Return the op that generates output i
-
+        
                             :param index: output index
                             :type index: output index
                             :return: Node object that generates output i
@@ -2817,7 +2817,7 @@ class Model:
     def get_output_partial_shape(self, index: typing.SupportsInt | typing.SupportsIndex) -> PartialShape:
         """
                             Return the partial shape of element i
-
+        
                             :param index: element index
                             :type index: int
                             :return: PartialShape object of element i
@@ -2826,7 +2826,7 @@ class Model:
     def get_output_shape(self, index: typing.SupportsInt | typing.SupportsIndex) -> Shape:
         """
                             Return the shape of element i
-
+        
                             :param index: element index
                             :type index: int
                             :return: Shape object of element i
@@ -2835,16 +2835,16 @@ class Model:
     def get_output_size(self) -> int:
         """
                             Return the number of outputs for the model.
-
+        
                             :return: Number of outputs.
                             :rtype: int
         """
     def get_parameter_index(self, parameter: op.Parameter) -> int:
         """
                             Return the index position of `parameter`
-
+        
                             Return -1 if parameter not matched.
-
+        
                             :param parameter: Parameter, which index is to be found.
                             :type parameter: op.Parameter
                             :return: Index for parameter
@@ -2853,14 +2853,14 @@ class Model:
     def get_parameters(self) -> list[op.Parameter]:
         """
                             Return the model parameters.
-
+        
                             :return: a list of model's parameters.
                             :rtype: list[op.Parameter]
         """
     def get_result(self) -> Node:
         """
                             Return single result.
-
+        
                             :return: Node object representing result.
                             :rtype: op.Result
         """
@@ -2868,9 +2868,9 @@ class Model:
     def get_result_index(self, value: Output) -> int:
         """
                             Return index of result.
-
+        
                             Return -1 if `value` not matched.
-
+        
                             :param value: Output containing Node
                             :type value: openvino.Output
                             :return: Index for value referencing it.
@@ -2880,9 +2880,9 @@ class Model:
     def get_result_index(self, value: ConstOutput) -> int:
         """
                             Return index of result.
-
+        
                             Return -1 if `value` not matched.
-
+        
                             :param value: Output containing Node
                             :type value: openvino.Output
                             :return: Index for value referencing it.
@@ -2892,9 +2892,9 @@ class Model:
     def get_result_index(self, result: op.Result) -> int:
         """
                         Return index of result.
-
+        
                         Return -1 if `result` not matched.
-
+        
                         :param result: Result operation
                         :type result: op.Result
                         :return: Index for result referencing it.
@@ -2903,7 +2903,7 @@ class Model:
     def get_results(self) -> list[op.Result]:
         """
                             Return a list of model outputs.
-
+        
                             :return: a list of model's result nodes.
                             :rtype: list[op.Result]
         """
@@ -2911,7 +2911,7 @@ class Model:
     def get_rt_info(self) -> RTMap:
         """
                         Returns PyRTMap which is a dictionary of user defined runtime info.
-
+        
                         :return: A dictionary of user defined data.
                         :rtype: openvino.RTMap
         """
@@ -2919,10 +2919,10 @@ class Model:
     def get_rt_info(self, path: list) -> typing.Any:
         """
                         Returns runtime attribute as a OVAny object.
-
+        
                         :param path: list of strings which defines a path to runtime info.
                         :type path: list[str]
-
+        
                         :return: A runtime attribute.
                         :rtype: openvino.OVAny
         """
@@ -2930,10 +2930,10 @@ class Model:
     def get_rt_info(self, path: str) -> typing.Any:
         """
                         Returns runtime attribute as a OVAny object.
-
+        
                         :param path: list of strings which defines a path to runtime info.
                         :type path: str
-
+        
                         :return: A runtime attribute.
                         :rtype: openvino.OVAny
         """
@@ -2941,9 +2941,9 @@ class Model:
     def get_sink_index(self, value: Output) -> int:
         """
                             Return index of sink.
-
+        
                             Return -1 if `value` not matched.
-
+        
                             :param value: Output sink node handle
                             :type value: openvino.Output
                             :return: Index of sink node referenced by output handle.
@@ -2953,9 +2953,9 @@ class Model:
     def get_sink_index(self, value: ConstOutput) -> int:
         """
                             Return index of sink.
-
+        
                             Return -1 if `value` not matched.
-
+        
                             :param value: Output sink node handle
                             :type value: openvino.Output
                             :return: Index of sink node referenced by output handle.
@@ -2965,9 +2965,9 @@ class Model:
     def get_sink_index(self, sink: typing.Any) -> int:
         """
                             Return index of sink node.
-
+        
                             Return -1 if `sink` not matched.
-
+        
                             :param sink: Sink node.
                             :type sink: openvino.Node
                             :return: Index of sink node.
@@ -2976,14 +2976,14 @@ class Model:
     def get_sinks(self) -> list[Node]:
         """
                     Return a list of model's sinks.
-
+        
                     :return: a list of model's sinks.
                     :rtype: list[openvino.Node]
         """
     def get_variable_by_id(self, arg0: str) -> op.util.Variable:
         """
                             Return a variable by specified variable_id.
-
+        
                             :param variable_id: a variable id to get variable node.
                             :type variable_id: str
                             :return: a variable node.
@@ -2992,7 +2992,7 @@ class Model:
     def get_variables(self) -> list[op.util.Variable]:
         """
                             Return a list of model's variables.
-
+        
                             :return: a list of model's variables.
                             :rtype: list[op.util.Variable]
         """
@@ -3000,10 +3000,10 @@ class Model:
     def has_rt_info(self, path: list) -> bool:
         """
                         Checks if given path exists in runtime info of the model.
-
+        
                         :param path: list of strings which defines a path to runtime info.
                         :type path: list[str]
-
+        
                         :return: `True` if path exists, otherwise `False`.
                         :rtype: bool
         """
@@ -3011,10 +3011,10 @@ class Model:
     def has_rt_info(self, path: str) -> bool:
         """
                         Checks if given path exists in runtime info of the model.
-
+        
                         :param path: list of strings which defines a path to runtime info.
                         :type path: str
-
+        
                         :return: `True` if path exists, otherwise `False`.
                         :rtype: bool
         """
@@ -3040,7 +3040,7 @@ class Model:
         """
                             Returns true if any of the op's defined in the model
                             contains partial shape.
-
+        
                             :rtype: bool
         """
     @typing.overload
@@ -3065,29 +3065,29 @@ class Model:
         """
                     Delete Parameter node from the list of parameters. Method will not delete node from graph.
                     You need to replace Parameter with other operation manually.
-
+        
                     Attention: Indexing of parameters can be changed.
-
+        
                     Possible use of method is to replace input by variable. For it the following steps should be done:
                     * `Parameter` node should be replaced by `ReadValue`
                     * call remove_parameter(param) to remove input from the list
                     * check if any parameter indexes are saved/used somewhere, update it for all inputs because indexes can be changed
                     * call graph validation to check all changes
-
+        
                     :param parameter: Parameter node to delete.
                     :type parameter: op.Parameter
         """
     def remove_result(self, result: op.Result) -> None:
         """
                         Delete Result node from the list of results. Method will not delete node from graph.
-
+        
                         :param result: Result node to delete.
                         :type result: op.Result
         """
     def remove_sink(self, sink: typing.Any) -> None:
         """
                         Delete sink node from the list of sinks. Method doesn't delete node from graph.
-
+        
                         :param sink: Sink to delete.
                         :type sink: openvino.Node
         """
@@ -3095,17 +3095,17 @@ class Model:
         """
                             Delete variable from the list of variables.
                             Method doesn't delete nodes that used this variable from the graph.
-
+        
                             :param variable:  Variable to delete.
                             :type variable: op.util.Variable
         """
     def replace_parameter(self, parameter_index: typing.SupportsInt | typing.SupportsIndex, parameter: op.Parameter) -> None:
         """
                             Replace the `parameter_index` parameter of the model with `parameter`
-
+        
                             All users of the `parameter_index` parameter are redirected to `parameter` , and the
                             `parameter_index` entry in the model parameter list is replaced with `parameter`
-
+        
                             :param parameter_index: The index of the parameter to replace.
                             :type parameter_index: int
                             :param parameter: The parameter to substitute for the `parameter_index` parameter.
@@ -3115,17 +3115,17 @@ class Model:
     def reshape(self, partial_shape: PartialShape, variables_shapes: dict = {}) -> None:
         """
                         Reshape model input.
-
+        
                         The allowed types of keys in the `variables_shapes` dictionary is `str`.
                         The allowed types of values in the `variables_shapes` are:
-
+        
                         (1) `openvino.PartialShape`
                         (2) `list` consisting of dimensions
                         (3) `tuple` consisting of dimensions
                         (4) `str`, string representation of `openvino.PartialShape`
-
+        
                         When list or tuple are used to describe dimensions, each dimension can be written in form:
-
+        
                         (1) non-negative `int` which means static value for the dimension
                         (2) `[min, max]`, dynamic dimension where `min` specifies lower bound and `max` specifies upper bound;
                         the range includes both `min` and `max`; using `-1` for `min` or `max` means no known bound (3) `(min,
@@ -3135,9 +3135,9 @@ class Model:
                             '1' - to define dimension which length is 1
                             '1..10' - to define bounded dimension
                             '..10' or '1..' to define dimension with only lower or only upper limit
-
+        
                         GIL is released while running this function.
-
+        
                         :param partial_shape: New shape.
                         :type partial_shape: openvino.PartialShape
                         :param variables_shapes: New shapes for variables
@@ -3148,17 +3148,17 @@ class Model:
     def reshape(self, partial_shape: list, variables_shapes: dict = {}) -> None:
         """
                         Reshape model input.
-
+        
                         The allowed types of keys in the `variables_shapes` dictionary is `str`.
                         The allowed types of values in the `variables_shapes` are:
-
+        
                         (1) `openvino.PartialShape`
                         (2) `list` consisting of dimensions
                         (3) `tuple` consisting of dimensions
                         (4) `str`, string representation of `openvino.PartialShape`
-
+        
                         When list or tuple are used to describe dimensions, each dimension can be written in form:
-
+        
                         (1) non-negative `int` which means static value for the dimension
                         (2) `[min, max]`, dynamic dimension where `min` specifies lower bound and `max` specifies upper bound;
                         the range includes both `min` and `max`; using `-1` for `min` or `max` means no known bound (3) `(min,
@@ -3168,9 +3168,9 @@ class Model:
                             '1' - to define dimension which length is 1
                             '1..10' - to define bounded dimension
                             '..10' or '1..' to define dimension with only lower or only upper limit
-
+        
                         GIL is released while running this function.
-
+        
                         :param partial_shape: New shape.
                         :type partial_shape: list
                         :param variables_shapes: New shapes for variables
@@ -3181,17 +3181,17 @@ class Model:
     def reshape(self, partial_shape: tuple, variables_shapes: dict = {}) -> None:
         """
                         Reshape model input.
-
+        
                         The allowed types of keys in the `variables_shapes` dictionary is `str`.
                         The allowed types of values in the `variables_shapes` are:
-
+        
                         (1) `openvino.PartialShape`
                         (2) `list` consisting of dimensions
                         (3) `tuple` consisting of dimensions
                         (4) `str`, string representation of `openvino.PartialShape`
-
+        
                         When list or tuple are used to describe dimensions, each dimension can be written in form:
-
+        
                         (1) non-negative `int` which means static value for the dimension
                         (2) `[min, max]`, dynamic dimension where `min` specifies lower bound and `max` specifies upper bound;
                         the range includes both `min` and `max`; using `-1` for `min` or `max` means no known bound (3) `(min,
@@ -3201,9 +3201,9 @@ class Model:
                             '1' - to define dimension which length is 1
                             '1..10' - to define bounded dimension
                             '..10' or '1..' to define dimension with only lower or only upper limit
-
+        
                         GIL is released while running this function.
-
+        
                         :param partial_shape: New shape.
                         :type partial_shape: tuple
                         :param variables_shapes: New shapes for variables
@@ -3214,17 +3214,17 @@ class Model:
     def reshape(self, partial_shape: str, variables_shapes: dict = {}) -> None:
         """
                         Reshape model input.
-
+        
                         The allowed types of keys in the `variables_shapes` dictionary is `str`.
                         The allowed types of values in the `variables_shapes` are:
-
+        
                         (1) `openvino.PartialShape`
                         (2) `list` consisting of dimensions
                         (3) `tuple` consisting of dimensions
                         (4) `str`, string representation of `openvino.PartialShape`
-
+        
                         When list or tuple are used to describe dimensions, each dimension can be written in form:
-
+        
                         (1) non-negative `int` which means static value for the dimension
                         (2) `[min, max]`, dynamic dimension where `min` specifies lower bound and `max` specifies upper bound;
                         the range includes both `min` and `max`; using `-1` for `min` or `max` means no known bound (3) `(min,
@@ -3234,10 +3234,10 @@ class Model:
                             '1' - to define dimension which length is 1
                             '1..10' - to define bounded dimension
                             '..10' or '1..' to define dimension with only lower or only upper limit
-
-
+        
+        
                         GIL is released while running this function.
-
+        
                         :param partial_shape: New shape.
                         :type partial_shape: str
                         :param variables_shapes: New shapes for variables
@@ -3248,22 +3248,22 @@ class Model:
     def reshape(self, partial_shapes: dict, variables_shapes: dict = {}) -> None:
         """
          Reshape model inputs.
-
+        
                     The allowed types of keys in the `partial_shapes` dictionary are:
-
+        
                     (1) `int`, input index
                     (2) `str`, input tensor name
                     (3) `openvino.Output`
-
+        
                     The allowed types of values in the `partial_shapes` are:
-
+        
                     (1) `openvino.PartialShape`
                     (2) `list` consisting of dimensions
                     (3) `tuple` consisting of dimensions
                     (4) `str`, string representation of `openvino.PartialShape`
-
+        
                     When list or tuple are used to describe dimensions, each dimension can be written in form:
-
+        
                     (1) non-negative `int` which means static value for the dimension
                     (2) `[min, max]`, dynamic dimension where `min` specifies lower bound and `max` specifies upper bound; the range includes both `min` and `max`; using `-1` for `min` or `max` means no known bound
                     (3) `(min, max)`, the same as above
@@ -3274,17 +3274,17 @@ class Model:
                         '1' - to define dimension which length is 1
                         '1..10' - to define bounded dimension
                         '..10' or '1..' to define dimension with only lower or only upper limit
-
+        
                     The allowed types of keys in the `variables_shapes` dictionary is `str`.
                     The allowed types of values in the `variables_shapes` are:
-
+        
                     (1) `openvino.PartialShape`
                     (2) `list` consisting of dimensions
                     (3) `tuple` consisting of dimensions
                     (4) `str`, string representation of `openvino.PartialShape`
-
+        
                     When list or tuple are used to describe dimensions, each dimension can be written in form:
-
+        
                     (1) non-negative `int` which means static value for the dimension
                     (2) `[min, max]`, dynamic dimension where `min` specifies lower bound and `max` specifies upper bound;
                     the range includes both `min` and `max`; using `-1` for `min` or `max` means no known bound (3) `(min,
@@ -3294,11 +3294,11 @@ class Model:
                         '1' - to define dimension which length is 1
                         '1..10' - to define bounded dimension
                         '..10' or '1..' to define dimension with only lower or only upper limit
-
+        
                     Reshape model inputs.
-
+        
                     GIL is released while running this function.
-
+        
                     :param partial_shapes: New shapes.
                     :type partial_shapes: dict[keys, values]
                     :param variables_shapes: New shapes for variables
@@ -3310,7 +3310,7 @@ class Model:
                             not overwrite the unique name of the model and
                             is retrieved via get_friendly_name(). Used mainly
                             for debugging.
-
+        
                             :param name: String to set as the friendly name.
                             :type name: str
         """
@@ -3318,7 +3318,7 @@ class Model:
     def set_rt_info(self, obj: typing.Any, path: list) -> None:
         """
                         Add value inside runtime info
-
+        
                         :param obj: value for the runtime info
                         :type obj: py:object
                         :param path: list of strings which defines a path to runtime info.
@@ -3328,7 +3328,7 @@ class Model:
     def set_rt_info(self, obj: typing.Any, path: str) -> None:
         """
                         Add value inside runtime info
-
+        
                         :param obj: value for the runtime info
                         :type obj: Any
                         :param path: String which defines a path to runtime info.
@@ -3341,7 +3341,7 @@ class Model:
         """
                                                 Returns true if any of the op's defined in the model
                                                 contains partial shape.
-
+        
                                                 :rtype: bool
         """
     @property
@@ -3357,7 +3357,7 @@ class Model:
     def parameters(self) -> list[op.Parameter]:
         """
                                                 Return the model parameters.
-
+        
                                                 :return: a list of model's parameters.
                                                 :rtype: list[op.Parameter]
         """
@@ -3365,7 +3365,7 @@ class Model:
     def result(self) -> Node:
         """
                                                 Return single result.
-
+        
                                                 :return: Node object representing result.
                                                 :rtype: op.Result
         """
@@ -3373,7 +3373,7 @@ class Model:
     def results(self) -> list[op.Result]:
         """
                                             Return a list of model outputs.
-
+        
                                             :return: a list of model's result nodes.
                                             :rtype: list[op.Result]
         """
@@ -3384,7 +3384,7 @@ class Model:
     def sinks(self) -> list[Node]:
         """
                     Return a list of model's sinks.
-
+        
                     :return: a list of model's sinks.
                     :rtype: list[openvino.Node]
         """
@@ -3392,7 +3392,7 @@ class Model:
     def variables(self) -> list[op.util.Variable]:
         """
                                             Return a list of model's variables.
-
+        
                                             :return: a list of model's variables.
                                             :rtype: list[op.util.Variable]
         """
@@ -3404,7 +3404,7 @@ class Node:
     def __add__(self, right: openvino._pyopenvino.Node | typing.SupportsInt | typing.SupportsIndex | typing.SupportsFloat | typing.SupportsIndex | numpy.ndarray) -> Node:
         """
                     Return node which applies f(A,B) = A+B to the input nodes element-wise.
-
+        
                     :param right: The right operand.
                     :type right: Union[openvino.Node, int, float, numpy.ndarray]
                     :return: The node performing element-wise addition.
@@ -3417,7 +3417,7 @@ class Node:
     def __mul__(self, right: openvino._pyopenvino.Node | typing.SupportsInt | typing.SupportsIndex | typing.SupportsFloat | typing.SupportsIndex | numpy.ndarray) -> Node:
         """
                     Return node which applies f(A,B) = A*B to the input nodes element-wise.
-
+        
                     :param right: The right operand.
                     :type right: Union[openvino.Node, int, float, numpy.ndarray]
                     :return: The node performing element-wise multiplication.
@@ -3436,7 +3436,7 @@ class Node:
     def __sub__(self, right: openvino._pyopenvino.Node | typing.SupportsInt | typing.SupportsIndex | typing.SupportsFloat | typing.SupportsIndex | numpy.ndarray) -> Node:
         """
                     Return node which applies f(A,B) = A-B to the input nodes element-wise.
-
+        
                     :param right: The right operand.
                     :type right: Union[openvino.Node, int, float, numpy.ndarray]
                     :return: The node performing element-wise subtraction.
@@ -3445,7 +3445,7 @@ class Node:
     def __truediv__(self, right: openvino._pyopenvino.Node | typing.SupportsInt | typing.SupportsIndex | typing.SupportsFloat | typing.SupportsIndex | numpy.ndarray) -> Node:
         """
                     Return node which applies f(A,B) = A/B to the input nodes element-wise.
-
+        
                     :param right: The right operand.
                     :type right: Union[openvino.Node, int, float, numpy.ndarray]
                     :return: The node performing element-wise division.
@@ -3457,7 +3457,7 @@ class Node:
     def evaluate(self, output_values: TensorVector, input_values: TensorVector, evaluationContext: RTMap = ...) -> bool:
         """
                         Evaluate the node on inputs, putting results in outputs
-
+        
                         :param output_tensors: Tensors for the outputs to compute. One for each result.
                         :type output_tensors: openvino.TensorVector
                         :param input_tensors: Tensors for the inputs. One for each inputs.
@@ -3471,7 +3471,7 @@ class Node:
     def evaluate(self, output_values: list, input_values: list, evaluationContext: RTMap = ...) -> bool:
         """
                         Evaluate the node on inputs, putting results in outputs
-
+        
                         :param output_tensors: Tensors for the outputs to compute. One for each result.
                         :type output_tensors: openvino.TensorVector
                         :param input_tensors: Tensors for the inputs. One for each inputs.
@@ -3486,7 +3486,7 @@ class Node:
     def get_element_type(self) -> Type:
         """
                         Checks that there is exactly one output and returns it's element type.
-
+        
                         :return: Type of the output.
                         :rtype: openvino.Type
         """
@@ -3495,14 +3495,14 @@ class Node:
                         Gets the friendly name for a node. If no friendly name has
                         been set via set_friendly_name then the node's unique name
                         is returned.
-
+        
                         :return: Friendly name of the node.
                         :rtype: str
         """
     def get_input_element_type(self, index: typing.SupportsInt | typing.SupportsIndex) -> Type:
         """
                         Returns the element type for input index
-
+        
                         :param index: Index of the input.
                         :type index: int
                         :return: Type of the input index
@@ -3511,7 +3511,7 @@ class Node:
     def get_input_partial_shape(self, index: typing.SupportsInt | typing.SupportsIndex) -> PartialShape:
         """
                         Returns the partial shape for input index
-
+        
                         :param index: Index of the input.
                         :type index: int
                         :return: PartialShape of the input index
@@ -3520,7 +3520,7 @@ class Node:
     def get_input_shape(self, index: typing.SupportsInt | typing.SupportsIndex) -> Shape:
         """
                         Returns the shape for input index
-
+        
                         :param index: Index of the input.
                         :type index: int
                         :return: Shape of the input index
@@ -3529,14 +3529,14 @@ class Node:
     def get_input_size(self) -> int:
         """
                         Returns the number of inputs to the node.
-
+        
                         :return: Number of inputs.
                         :rtype: int
         """
     def get_input_tensor(self, index: typing.SupportsInt | typing.SupportsIndex) -> DescriptorTensor:
         """
                         Returns the tensor for the node's input with index i
-
+        
                         :param index: Index of Input.
                         :type index: int
                         :return: Tensor of the input index
@@ -3546,21 +3546,21 @@ class Node:
         """
                         Returns id of the node.
                         May be used to compare nodes if they are same instances.
-
+        
                         :return: id of the node.
                         :rtype: int
         """
     def get_name(self) -> str:
         """
                         Get the unique name of the node
-
+        
                         :return: Unique name of the node.
                         :rtype: str
         """
     def get_output_element_type(self, index: typing.SupportsInt | typing.SupportsIndex) -> Type:
         """
                         Returns the element type for output index
-
+        
                         :param index: Index of the output.
                         :type index: int
                         :return: Type of the output index
@@ -3569,7 +3569,7 @@ class Node:
     def get_output_partial_shape(self, index: typing.SupportsInt | typing.SupportsIndex) -> PartialShape:
         """
                         Returns the partial shape for output index
-
+        
                         :param index: Index of the output.
                         :type index: int
                         :return: PartialShape of the output index
@@ -3578,7 +3578,7 @@ class Node:
     def get_output_shape(self, index: typing.SupportsInt | typing.SupportsIndex) -> Shape:
         """
                         Returns the shape for output index
-
+        
                         :param index: Index of the output.
                         :type index: int
                         :return: Shape of the output index
@@ -3587,14 +3587,14 @@ class Node:
     def get_output_size(self) -> int:
         """
                         Returns the number of outputs from the node.
-
+        
                         :return: Number of outputs.
                         :rtype: int
         """
     def get_output_tensor(self, index: typing.SupportsInt | typing.SupportsIndex) -> DescriptorTensor:
         """
                         Returns the tensor for output index
-
+        
                         :param index: Index of the output.
                         :type index: int
                         :return: Tensor of the output index
@@ -3603,7 +3603,7 @@ class Node:
     def get_rt_info(self) -> RTMap:
         """
                         Returns RTMap which is a dictionary of user defined runtime info.
-
+        
                         :return: A dictionary of user defined data.
                         :rtype: openvino.RTMap
         """
@@ -3612,14 +3612,14 @@ class Node:
     def get_type_name(self) -> str:
         """
                         Returns Type's name from the node.
-
+        
                         :return: String representing Type's name.
                         :rtype: str
         """
     def input(self, input_index: typing.SupportsInt | typing.SupportsIndex) -> Input:
         """
                         A handle to the input_index input of this node.
-
+        
                         :param input_index: Index of Input.
                         :type input_index: int
                         :return: Input of this node.
@@ -3628,7 +3628,7 @@ class Node:
     def input_value(self, index: typing.SupportsInt | typing.SupportsIndex) -> Output:
         """
                         Returns input of the node with index i
-
+        
                         :param index: Index of Input.
                         :type index: int
                         :return: Input of this node.
@@ -3637,21 +3637,21 @@ class Node:
     def input_values(self) -> list[Output]:
         """
                          Returns list of node's inputs, in order.
-
+        
                          :return: list of node's inputs
                          :rtype: list[openvino.Input]
         """
     def inputs(self) -> list[Input]:
         """
                         A list containing a handle for each of this node's inputs, in order.
-
+        
                         :return: list of node's inputs.
                         :rtype: list[openvino.Input]
         """
     def output(self, output_index: typing.SupportsInt | typing.SupportsIndex) -> Output:
         """
                         A handle to the output_index output of this node.
-
+        
                         :param output_index: Index of Output.
                         :type output_index: int
                         :return: Output of this node.
@@ -3660,7 +3660,7 @@ class Node:
     def outputs(self) -> list[Output]:
         """
                         A list containing a handle for each of this node's outputs, in order.
-
+        
                         :return: list of node's outputs.
                         :rtype: list[openvino.Output]
         """
@@ -3679,21 +3679,21 @@ class Node:
                         Sets a friendly name for a node. This does not overwrite the unique name
                         of the node and is retrieved via get_friendly_name(). Used mainly for
                         debugging. The friendly name may be set exactly once.
-
+        
                         :param name: Friendly name to set.
                         :type name: str
         """
     def set_output_size(self, size: typing.SupportsInt | typing.SupportsIndex) -> None:
         """
                         Sets the number of outputs
-
+        
                         :param size: number of outputs.
                         :type size: int
         """
     def set_output_type(self, index: typing.SupportsInt | typing.SupportsIndex, element_type: Type, shape: PartialShape) -> None:
         """
                         Sets output's element type and shape.
-
+        
                         :param index: Index of the output.
                         :type index: int
                         :param element_type: Element type of the output.
@@ -3704,7 +3704,7 @@ class Node:
     def set_rt_info(self, value: typing.Any, key: str) -> None:
         """
                         Add a value to the runtime info.
-
+        
                         :param value: Value for the runtime info.
                         :type value: Any
                         :param key: String that defines a key in the runtime info dictionary.
@@ -3714,7 +3714,7 @@ class Node:
         """
                 Verifies that attributes and inputs are consistent and computes output shapes and element types.
                 Must be implemented by concrete child classes so that it can be run any number of times.
-
+        
                 Throws if the node is invalid.
         """
     def visit_attributes(self, arg0: AttributeVisitor) -> bool:
@@ -3817,20 +3817,20 @@ class OVAny:
     def aslist(self, dtype: typing.Any = None) -> typing.Any:
         """
                     Returns runtime attribute as a list with specified data type.
-
+        
                     :param dtype: Data type of a list in which runtime attribute will be casted.
                     :type dtype: Union[bool, int, str, float]
-
+        
                     :return: A runtime attribute as a list.
                     :rtype: Union[list[float], list[int], list[str], list[bool]]
         """
     def astype(self, arg0: typing.Any) -> typing.Any:
         """
                     Returns runtime attribute casted to defined data type.
-
+        
                     :param dtype: Data type in which runtime attribute will be casted.
                     :type dtype: Union[bool, int, str, float, dict]
-
+        
                     :return: A runtime attribute.
                     :rtype: Any
         """
@@ -3896,7 +3896,7 @@ class Output:
     def add_names(self, names: collections.abc.Set[str]) -> None:
         """
                     Add tensor names associated with this output.
-
+        
                     :param names: set of tensor names.
                     :type names: set[str]
         """
@@ -3904,56 +3904,56 @@ class Output:
         """
                         One of the tensor names associated with this output.
                         Note: first name in lexicographical order.
-
+        
                         :return: Tensor name as string.
                         :rtype: str
         """
     def get_element_type(self) -> Type:
         """
                         The element type of the output referred to by this output handle.
-
+        
                         :return: Type of the output.
                         :rtype: openvino.Type
         """
     def get_index(self) -> int:
         """
                         The index of the output referred to by this output handle.
-
+        
                         :return: Index value as integer.
                         :rtype: int
         """
     def get_names(self) -> set[str]:
         """
                         The tensor names associated with this output.
-
+        
                         :return: set of tensor names.
                         :rtype: set[str]
         """
     def get_node(self) -> ...:
         """
                         Get node referenced by this output handle.
-
+        
                         :return: Node object referenced by this output handle.
                         :rtype: openvino.Node
         """
     def get_partial_shape(self) -> PartialShape:
         """
                         The partial shape of the output referred to by this output handle.
-
+        
                         :return: Copy of PartialShape of the output.
                         :rtype: openvino.PartialShape
         """
     def get_rt_info(self) -> RTMap:
         """
                     Returns RTMap which is a dictionary of user defined runtime info.
-
+        
                     :return: A dictionary of user defined data.
                     :rtype: openvino.RTMap
         """
     def get_shape(self) -> Shape:
         """
                         The shape of the output referred to by this output handle.
-
+        
                         :return: Copy of Shape of the output.
                         :rtype: openvino.Shape
         """
@@ -3961,42 +3961,42 @@ class Output:
         """
                         A set containing handles for all inputs, targeted by the output,
                         referenced by this output handle.
-
+        
                         :return: set of Inputs.
                         :rtype: set[openvino.Input]
         """
     def get_tensor(self) -> ...:
         """
                         A reference to the tensor descriptor for this output.
-
+        
                         :return: Tensor of the output.
                         :rtype: openvino._pyopenvino.DescriptorTensor
         """
     def remove_target_input(self, target_input: typing.Any) -> None:
         """
                         Removes a target input from the output referenced by this output handle.
-
+        
                         :param target_input: The target input to remove.
                         :type target_input: openvino.Output
         """
     def replace(self, replacement: Output) -> None:
         """
                         Replace all users of this value with replacement.
-
+        
                         :param replacement: The node that is a replacement.
                         :type replacement: openvino.Output
         """
     def set_names(self, names: collections.abc.Set[str]) -> None:
         """
                     Set tensor names associated with this output.
-
+        
                     :param names: set of tensor names.
                     :type names: set[str]
         """
     def set_rt_info(self, value: typing.Any, key: str) -> None:
         """
                         Add a value to the runtime info.
-
+        
                         :param value: Value for the runtime info.
                         :type value: Any
                         :param key: String that defines a key in the runtime info dictionary.
@@ -4042,7 +4042,7 @@ class PartialShape:
     def dynamic(rank: Dimension = ...) -> PartialShape:
         """
                                Construct a PartialShape with the given rank and all dimensions are dynamic.
-
+        
                                :param rank: The rank of the PartialShape. This is the number of dimensions in the shape.
                                :type rank: openvino.Dimension
                                :return: A PartialShape with the given rank (or undefined rank if not provided), and all dimensions are dynamic.
@@ -4052,7 +4052,7 @@ class PartialShape:
     def dynamic(rank: typing.SupportsInt | typing.SupportsIndex) -> PartialShape:
         """
                     Construct a PartialShape with the given rank and all dimensions are dynamic.
-
+        
                     :param rank: The rank of the PartialShape. This is the number of dimensions in the shape.
                     :type rank: int
                     :return: A PartialShape with the given rank, and all dimensions are dynamic.
@@ -4114,7 +4114,7 @@ class PartialShape:
         """
                         Check whether this shape is compatible with the argument, i.e.,
                         whether it is possible to merge them.
-
+        
                         :param shape: The shape to be checked for compatibility with this shape.
                         :type shape: openvino.PartialShape
                         :return: True if this shape is compatible with s, else False.
@@ -4123,7 +4123,7 @@ class PartialShape:
     def get_dimension(self, index: typing.SupportsInt | typing.SupportsIndex) -> Dimension:
         """
                     Get the dimension at specified index of a partial shape.
-
+        
                     :param index: The index of dimension.
                     :type index: int
                     :return: Get the particular dimension of a partial shape.
@@ -4147,7 +4147,7 @@ class PartialShape:
     def refines(self, shape: PartialShape) -> bool:
         """
                         Check whether this shape is a refinement of the argument.
-
+        
                         :param shape: The shape which is being compared against this shape.
                         :type shape: openvino.PartialShape
                         :return: True if this shape refines s, else False.
@@ -4156,7 +4156,7 @@ class PartialShape:
     def relaxes(self, shape: PartialShape) -> bool:
         """
                         Check whether this shape is a relaxation of the argument.
-
+        
                         :param shape: The shape which is being compared against this shape.
                         :type shape: openvino.PartialShape
                         :return: True if this shape relaxes s, else False.
@@ -4165,7 +4165,7 @@ class PartialShape:
     def same_scheme(self, shape: PartialShape) -> bool:
         """
                         Check whether this shape represents the same scheme as the argument.
-
+        
                         :param shape: The shape which is being compared against this shape.
                         :type shape: openvino.PartialShape
                         :return: True if shape represents the same scheme as s, else False.
@@ -4211,7 +4211,7 @@ class Place:
         """
                         Returns references to all operation nodes that consume data from this place for specified output port.
                         Note: It can be called for any kind of graph place searching for the first consuming operations.
-
+        
                         :param output_name: Name of output port group. May not be set if node has one output port group.
                         :type output_name: str
                         :param output_port_index: If place is an operational node it specifies which output port should be considered
@@ -4223,14 +4223,14 @@ class Place:
     def get_consuming_ports(self) -> list[Place]:
         """
                         Returns all input ports that consume data flows through this place.
-
+        
                         :return: Input ports that consume data flows through this place.
                         :rtype: list[openvino.frontend.Place]
         """
     def get_input_port(self, input_name: typing.Any = None, input_port_index: typing.Any = None) -> Place:
         """
                         For operation node returns reference to an input port with specified name and index.
-
+        
                         :param input_name: Name of port group. May not be set if node has one input port group.
                         :type input_name: str
                         :param input_port_index: Input port index in a group. May not be set if node has one input port in a group.
@@ -4241,7 +4241,7 @@ class Place:
     def get_names(self) -> list[str]:
         """
                         All associated names (synonyms) that identify this place in the graph in a framework specific way.
-
+        
                         :return: A vector of strings each representing a name that identifies this place in the graph.
                                  Can be empty if there are no names associated with this place or name cannot be attached.
                         :rtype: list[str]
@@ -4249,7 +4249,7 @@ class Place:
     def get_output_port(self, output_name: typing.Any = None, output_port_index: typing.Any = None) -> Place:
         """
                         For operation node returns reference to an output port with specified name and index.
-
+        
                         :param output_name: Name of output port group. May not be set if node has one output port group.
                         :type output_name: str
                         :param output_port_index: Output port index. May not be set if node has one output port in a group.
@@ -4260,7 +4260,7 @@ class Place:
     def get_producing_operation(self, input_name: typing.Any = None, input_port_index: typing.Any = None) -> Place:
         """
                         Get an operation node place that immediately produces data for this place.
-
+        
                         :param input_name: Name of port group. May not be set if node has one input port group.
                         :type input_name: str
                         :param input_port_index: If a given place is itself an operation node, this specifies a port index.
@@ -4272,7 +4272,7 @@ class Place:
     def get_producing_port(self) -> Place:
         """
                         Returns a port that produces data for this place.
-
+        
                         :return: A port place that produces data for this place.
                         :rtype: openvino.frontend.Place
         """
@@ -4280,7 +4280,7 @@ class Place:
         """
                         Returns a tensor place that supplies data for this place; applicable for operations,
                         input ports and input edges.
-
+        
                         :param input_name : Name of port group. May not be set if node has one input port group.
                         :type input_name: str
                         :param input_port_index: Input port index for operational node. May not be specified if place has only one input port.
@@ -4292,7 +4292,7 @@ class Place:
         """
                         Returns a tensor place that gets data from this place; applicable for operations,
                         output ports and output edges.
-
+        
                         :param output_name: Name of output port group. May not be set if node has one output port group.
                         :type output_name: str
                         :param output_port_index: Output port index if the current place is an operation node and has multiple output ports.
@@ -4304,7 +4304,7 @@ class Place:
     def is_equal(self, other: Place) -> bool:
         """
                         Returns true if another place is the same as this place.
-
+        
                         :param other: Another place object.
                         :type other: openvino.frontend.Place
                         :return: True if another place is the same as this place.
@@ -4315,7 +4315,7 @@ class Place:
                         Returns true if another place points to the same data.
                         Note: The same data means all places on path:
                               output port -> output edge -> tensor -> input edge -> input port.
-
+        
                         :param other: Another place object.
                         :type other: openvino.frontend.Place
                         :return: True if another place points to the same data.
@@ -4324,14 +4324,14 @@ class Place:
     def is_input(self) -> bool:
         """
                         Returns true if this place is input for a model.
-
+        
                         :return: True if this place is input for a model
                         :rtype: bool
         """
     def is_output(self) -> bool:
         """
                         Returns true if this place is output for a model.
-
+        
                         :return: True if this place is output for a model.
                         :rtype: bool
         """
@@ -4342,11 +4342,11 @@ class ProfilingInfo:
     class Status:
         """
         Members:
-
+        
           NOT_RUN
-
+        
           OPTIMIZED_OUT
-
+        
           EXECUTED
         """
         EXECUTED: typing.ClassVar[ProfilingInfo.Status]  # value = <Status.EXECUTED: 2>
@@ -4451,9 +4451,9 @@ class RemoteContext:
                     current context. For example, GPU context may allocate USM host memory
                     (if corresponding extension is available), which could be more efficient
                     than regular host memory.
-
+        
                     GIL is released while running this function.
-
+        
                     :param type: Defines the element type of the tensor.
                     :type type: openvino.Type
                     :param shape: Defines the shape of the tensor.
@@ -4466,9 +4466,9 @@ class RemoteContext:
                     Allocates memory tensor in device memory or wraps user-supplied memory handle
                     using the specified tensor description and low-level device-specific parameters.
                     Returns the object that implements the RemoteTensor interface.
-
+        
                     GIL is released while running this function.
-
+        
                     :param type: Defines the element type of the tensor.
                     :type type: openvino.Type
                     :param shape: Defines the shape of the tensor.
@@ -4481,7 +4481,7 @@ class RemoteContext:
     def get_device_name(self) -> str:
         """
                 Returns name of a device on which the context is allocated.
-
+        
                 :return: A device name string in fully specified format `<device_name>[.<device_id>[.<tile_id>]]`.
                 :rtype: str
         """
@@ -4492,7 +4492,7 @@ class RemoteContext:
                 Parameters include device/context handles, access flags, etc.
                 Content of the returned dict depends on remote execution context that is
                 currently set on the device (working scenario).
-
+        
                 :return: A dictionary of device-specific parameters.
                 :rtype: dict
         """
@@ -4500,7 +4500,7 @@ class RemoteTensor:
     def __init__(self, remote_tensor: RemoteTensor, begin: Coordinate, end: Coordinate) -> None:
         """
                 Constructs a RoiRemoteTensor object using a specified range of coordinates on an existing RemoteTensor.
-
+        
                 :param remote_tensor: The RemoteTensor object on which the RoiRemoteTensor will be based.
                 :type remote_tensor: openvino.RemoteTensor
                 :param begin: The starting coordinates for the tensor bound.
@@ -4515,7 +4515,7 @@ class RemoteTensor:
         """
                 Copy source remote tensor's data to this tensor. Tensors should have the same element type.
                 In case of RoiTensor, tensors should also have the same shape.
-
+        
                 :param source_tensor: The source remote tensor from which the data will be copied.
                 :type source_tensor: openvino.RemoteTensor
         """
@@ -4524,7 +4524,7 @@ class RemoteTensor:
         """
                 Copy source tensor's data to this tensor. Tensors should have the same element type and shape.
                 In case of RoiTensor, tensors should also have the same shape.
-
+        
                 :param source_tensor: The source tensor from which the data will be copied.
                 :type source_tensor: openvino.Tensor
         """
@@ -4533,7 +4533,7 @@ class RemoteTensor:
         """
                 Copy tensor's data to a destination remote tensor. The destination tensor should have the same element type.
                 In case of RoiTensor, the destination tensor should also have the same shape.
-
+        
                 :param target_tensor: The destination remote tensor to which the data will be copied.
                 :type target_tensor: openvino.RemoteTensor
         """
@@ -4542,20 +4542,20 @@ class RemoteTensor:
         """
                 Copy tensor's data to a destination tensor. The destination tensor should have the same element type.
                 In case of RoiTensor, the destination tensor should also have the same shape.
-
+        
                 :param target_tensor: The destination tensor to which the data will be copied.
                 :type target_tensor: openvino.Tensor
         """
     def get_byte_size(self) -> int:
         """
                 Gets Tensor's size in bytes.
-
+        
                 :rtype: int
         """
     def get_device_name(self) -> str:
         """
                 Returns name of a device on which the tensor is allocated.
-
+        
                 :return: A device name string in fully specified format `<device_name>[.<device_id>[.<tile_id>]]`.
                 :rtype: str
         """
@@ -4566,14 +4566,14 @@ class RemoteTensor:
                 Parameters include device/context/surface/buffer handles, access flags, etc.
                 Content of the returned dict depends on remote execution context that is
                 currently set on the device (working scenario).
-
+        
                 :return: A dictionary of device-specific parameters.
                 :rtype: dict
         """
     def get_shape(self) -> Shape:
         """
                 Gets Tensor's shape.
-
+        
                 :rtype: openvino.Shape
         """
     @property
@@ -4716,7 +4716,7 @@ class Tensor:
     def __init__(self, array: numpy.ndarray[typing.Any, numpy.dtype[typing.Any]], shared_memory: bool = False) -> None:
         """
                         Tensor's special constructor.
-
+        
                         :param array: Array to create the tensor from.
                         :type array: numpy.array
                         :param shared_memory: If `True`, this Tensor memory is being shared with a host.
@@ -4730,11 +4730,11 @@ class Tensor:
     def __init__(self, array: numpy.ndarray[typing.Any, numpy.dtype[typing.Any]], shape: Shape, type: Type = ...) -> None:
         """
                         Another Tensor's special constructor.
-
+        
                         Represents array in the memory with given shape and element type.
                         It's recommended to use this constructor only for wrapping array's
                         memory with the specific openvino element type parameter.
-
+        
                         :param array: C_CONTIGUOUS numpy array which will be wrapped in
                                       openvino.Tensor with given parameters (shape
                                       and element_type). Array's memory is being shared with a host.
@@ -4744,13 +4744,13 @@ class Tensor:
                         :type shape: openvino.Shape
                         :param type: Element type
                         :type type: openvino.Type
-
+        
                         :Example:
                         .. code-block:: python
-
+        
                             import openvino as ov
                             import numpy as np
-
+        
                             arr = np.array(shape=(100), dtype=np.uint8)
                             t = ov.Tensor(arr, ov.Shape([100, 8]), ov.Type.u1)
         """
@@ -4758,11 +4758,11 @@ class Tensor:
     def __init__(self, array: numpy.ndarray[typing.Any, numpy.dtype[typing.Any]], shape: collections.abc.Sequence[typing.SupportsInt | typing.SupportsIndex], type: Type = ...) -> None:
         """
                          Another Tensor's special constructor.
-
+        
                         Represents array in the memory with given shape and element type.
                         It's recommended to use this constructor only for wrapping array's
                         memory with the specific openvino element type parameter.
-
+        
                         :param array: C_CONTIGUOUS numpy array which will be wrapped in
                                       openvino.Tensor with given parameters (shape
                                       and element_type). Array's memory is being shared with a host.
@@ -4772,13 +4772,13 @@ class Tensor:
                         :type shape: list or tuple
                         :param type: Element type.
                         :type type: openvino.Type
-
+        
                         :Example:
                         .. code-block:: python
-
+        
                             import openvino as ov
                             import numpy as np
-
+        
                             arr = np.array(shape=(100), dtype=np.uint8)
                             t = ov.Tensor(arr, [100, 8], ov.Type.u1)
         """
@@ -4786,10 +4786,10 @@ class Tensor:
     def __init__(self, list: list) -> None:
         """
                         Tensor's special constructor.
-
+        
                         Creates a Tensor from a given Python list.
                         Warning: It is always a copy of list's data!
-
+        
                         :param array: list to create the tensor from.
                         :type array: list[int, float, str]
         """
@@ -4816,7 +4816,7 @@ class Tensor:
         """
                         Constructs Tensor using port from node.
                         Type and shape will be taken from the port.
-
+        
                         :param port: Output port from a node.
                         :type param: openvino.Output
         """
@@ -4825,7 +4825,7 @@ class Tensor:
         """
                         Constructs Tensor using port from node.
                         Type and shape will be taken from the port.
-
+        
                         :param port: Output port from a node.
                         :type param: openvino.Output
                         :param array: C_CONTIGUOUS numpy array which will be wrapped in
@@ -4838,7 +4838,7 @@ class Tensor:
         """
                     Constructs Tensor using port from node.
                     Type and shape will be taken from the port.
-
+        
                     :param port: Output port from a node.
                     :type param: openvino.ConstOutput
         """
@@ -4847,7 +4847,7 @@ class Tensor:
         """
                         Constructs Tensor using port from node.
                         Type and shape will be taken from the port.
-
+        
                         :param port: Output port from a node.
                         :type param: openvino.ConstOutput
                         :param array: C_CONTIGUOUS numpy array which will be wrapped in
@@ -4865,15 +4865,15 @@ class Tensor:
     def __init__(self, image: typing.Any) -> None:
         """
                     Constructs Tensor from a Pillow Image.
-
+        
                     :param image: Pillow Image to create the tensor from.
                     :type image: PIL.Image.Image
                     :Example:
                     .. code-block:: python
-
+        
                         from PIL import Image
                         import openvino as ov
-
+        
                         img = Image.open("example.jpg")
                         tensor = ov.Tensor(img)
         """
@@ -4883,7 +4883,7 @@ class Tensor:
     def copy_from(self, source_tensor: Tensor) -> None:
         """
                 Copy source tensor's data to this tensor. Tensors should have the same element type and shape.
-
+        
                 :param source_tensor: The source tensor from which the data will be copied.
                 :type source_tensor: openvino.Tensor
         """
@@ -4892,7 +4892,7 @@ class Tensor:
         """
                 Copy source remote tensor's data to this tensor. Tensors should have the same element type.
                 In case of RoiTensor, tensors should also have the same shape.
-
+        
                 :param source_tensor: The source remote tensor from which the data will be copied.
                 :type source_tensor: openvino.RemoteTensor
         """
@@ -4912,7 +4912,7 @@ class Tensor:
     def copy_to(self, target_tensor: Tensor) -> None:
         """
                 Copy tensor's data to a destination tensor. The destination tensor should have the same element type and shape.
-
+        
                 :param target_tensor: The destination tensor to which the data will be copied.
                 :type target_tensor: openvino.Tensor
         """
@@ -4921,38 +4921,38 @@ class Tensor:
         """
                 Copy tensor's data to a destination remote tensor. The destination remote tensor should have the same element type.
                 In case of RoiRemoteTensor, the destination tensor should also have the same shape.
-
+        
                 :param target_tensor: The destination remote tensor to which the data will be copied.
                 :type target_tensor: openvino.RemoteTensor
         """
     def get_byte_size(self) -> int:
         """
                     Gets Tensor's size in bytes.
-
+        
                     :rtype: int
         """
     def get_element_type(self) -> Type:
         """
                     Gets Tensor's element type.
-
+        
                     :rtype: openvino.Type
         """
     def get_shape(self) -> Shape:
         """
                     Gets Tensor's shape.
-
+        
                     :rtype: openvino.Shape
         """
     def get_size(self) -> int:
         """
                     Gets Tensor's size as total number of elements.
-
+        
                     :rtype: int
         """
     def get_strides(self) -> Strides:
         """
                     Gets Tensor's strides in bytes.
-
+        
                     :rtype: openvino.Strides
         """
     def is_continuous(self) -> bool:
@@ -4975,17 +4975,17 @@ class Tensor:
     def byte_size(self) -> int:
         """
                                         Tensor's size in bytes.
-
+        
                                         :rtype: int
         """
     @property
     def bytes_data(self) -> numpy.ndarray[typing.Any, numpy.dtype[typing.Any]]:
         """
                     Access to Tensor's data with string Type in `np.bytes_` dtype.
-
+        
                     Getter returns a numpy array with corresponding shape and dtype.
                     Warning: Data of string type is always a copy of underlying memory!
-
+        
                     Setter fills underlying Tensor's memory by copying strings from `other`.
                     `other` must have the same size (number of elements) as the Tensor.
                     Tensor's shape is not changed by performing this operation!
@@ -4997,25 +4997,25 @@ class Tensor:
     def data(self) -> numpy.ndarray[typing.Any, numpy.dtype[typing.Any]]:
         """
                     Access to Tensor's data.
-
+        
                     Returns numpy array with corresponding shape and dtype.
-
+        
                     For tensors with OpenVINO specific element type, such as u1, u2, u3, u4, u6 or i4
                     it returns linear array, with uint8 / int8 numpy dtype.
-
+        
                     For tensors with string element type, returns a numpy array of bytes
                     without any decoding.
                     To change the underlying data use `str_data`/`bytes_data` properties
                     or the `copy_from` function.
                     Warning: Data of string type is always a copy of underlying memory!
-
+        
                     :rtype: numpy.array
         """
     @property
     def element_type(self) -> Type:
         """
                                         Tensor's element type.
-
+        
                                         :rtype: openvino.Type
         """
     @property
@@ -5030,17 +5030,17 @@ class Tensor:
     def size(self) -> int:
         """
                                         Tensor's size as total number of elements.
-
+        
                                         :rtype: int
         """
     @property
     def str_data(self) -> numpy.ndarray[typing.Any, numpy.dtype[typing.Any]]:
         """
                     Access to Tensor's data with string Type in `np.str_` dtype.
-
+        
                     Getter returns a numpy array with corresponding shape and dtype.
                     Warning: Data of string type is always a copy of underlying memory!
-
+        
                     Setter fills underlying Tensor's memory by copying strings from `other`.
                     `other` must have the same size (number of elements) as the Tensor.
                     Tensor's shape is not changed by performing this operation!
@@ -5052,7 +5052,7 @@ class Tensor:
     def strides(self) -> Strides:
         """
                                         Tensor's strides in bytes.
-
+        
                                         :rtype: openvino.Strides
         """
 class TensorVector:
@@ -5170,7 +5170,7 @@ class Type:
     def __init__(self, dtype: typing.Any) -> None:
         """
                     Convert numpy dtype into OpenVINO type
-
+        
                     :param dtype: numpy dtype
                     :type dtype: numpy.dtype
                     :return: OpenVINO type object
@@ -5182,7 +5182,7 @@ class Type:
         """
                         Checks whether this element type is merge-compatible with
                         `other`.
-
+        
                         :param other: The element type to compare this element type to.
                         :type other: openvino.Type
                         :return: `True` if element types are compatible, otherwise `False`.
@@ -5212,7 +5212,7 @@ class Type:
         """
                     Merge two element types and return result if successful,
                     otherwise return None.
-
+        
                     :param other: The element type to merge with this element type.
                     :type other: openvino.Type
                     :return: If element types are compatible return the least
@@ -5222,7 +5222,7 @@ class Type:
     def to_dtype(self) -> numpy.dtype[typing.Any]:
         """
                     Convert Type to numpy dtype.
-
+        
                     :return: dtype object
                     :rtype: numpy.dtype
         """
@@ -5256,7 +5256,7 @@ class VAContext(RemoteContext):
     def __init__(self, core: Core, display: typing_extensions.CapsuleType, target_tile_id: typing.SupportsInt | typing.SupportsIndex = -1) -> None:
         """
                     Constructs remote context object from valid VA display handle.
-
+        
                     :param core: OpenVINO Runtime Core object.
                     :type core: openvino.Core
                     :param device: A valid `VADisplay` to create remote context from.
@@ -5270,9 +5270,9 @@ class VAContext(RemoteContext):
     def create_tensor(self, type: Type, shape: Shape, surface: typing.SupportsInt | typing.SupportsIndex, plane: typing.SupportsInt | typing.SupportsIndex = 0) -> VASurfaceTensorWrapper:
         """
                     Create remote tensor from VA surface handle.
-
+        
                     GIL is released while running this function.
-
+        
                     :param type: Defines the element type of the tensor.
                     :type type: openvino.Type
                     :param shape: Defines the shape of the tensor.
@@ -5288,9 +5288,9 @@ class VAContext(RemoteContext):
         """
                     This function is used to obtain a NV12 tensor from NV12 VA decoder output.
                     The result contains two remote tensors for Y and UV planes of the surface.
-
+        
                     GIL is released while running this function.
-
+        
                     :param height: A height of Y plane.
                     :type height: int
                     :param width: A width of Y plane
@@ -5312,7 +5312,7 @@ class VASurfaceTensor(RemoteTensor):
     def plane_id(self) -> int:
         """
                 Returns plane ID of underlying video decoder surface.
-
+        
                 :return: Plane ID of underlying video decoder surface.
                 :rtype: int
         """
@@ -5320,7 +5320,7 @@ class VASurfaceTensor(RemoteTensor):
     def surface_id(self) -> int:
         """
                 Returns ID of underlying video decoder surface.
-
+        
                 :return: VASurfaceID of the tensor.
                 :rtype: int
         """
@@ -5339,7 +5339,7 @@ class VariableState:
     def name(self) -> str:
         """
                 Gets name of current variable state.
-
+        
                 :return: A string representing a state name.
                 :rtype: str
         """
@@ -5432,18 +5432,18 @@ def save_model(model: typing.Any, output_model: typing.Any, compress_to_fp16: bo
                 This method saves a model to IR applying all necessary transformations that usually applied
                 in model conversion flow provided by OVC tool. Particularly, floating point weights are
                 compressed to FP16, debug information in model nodes are cleaned up, etc.
-
+    
                 :param model: model which will be converted to IR representation
                 :type model: openvino.Model
                 :param output_model: path to output model file
                 :type output_model: Union[str, bytes, pathlib.Path]
                 :param compress_to_fp16: whether to compress floating point weights to FP16 (default: True). The parameter is ignored for pre-optimized models.
                 :type compress_to_fp16: bool
-
+    
                 :Examples:
-
+    
                 .. code-block:: python
-
+    
                     model = convert_model('your_model.onnx')
                     save_model(model, './model.xml')
     """
@@ -5454,7 +5454,7 @@ def serialize(model: typing.Any, xml_path: typing.Any, bin_path: typing.Any = ''
                 This method serializes model "as-is" that means no weights compression is applied.
                 It is recommended to use ov::save_model function instead of ov::serialize in all cases
                 when it is not related to debugging.
-
+    
                 :param model: model which will be converted to IR representation
                 :type model: openvino.Model
                 :param xml_path: path where .xml file will be saved
@@ -5464,18 +5464,18 @@ def serialize(model: typing.Any, xml_path: typing.Any, bin_path: typing.Any = ''
                 :type bin_path: Union[str, bytes, pathlib.Path]
                 :param version: version of the generated IR (optional).
                 :type version: str
-
+    
                 Supported versions are:
                 - "UNSPECIFIED" (default) : Use the latest or model version
                 - "IR_V10" : v10 IR
                 - "IR_V11" : v11 IR
-
+    
                 :Examples:
-
+    
                 1. Default IR version:
-
+    
                 .. code-block:: python
-
+    
                     shape = [2, 2]
                     parameter_a = ov.parameter(shape, dtype=np.float32, name="A")
                     parameter_b = ov.parameter(shape, dtype=np.float32, name="B")
@@ -5485,9 +5485,9 @@ def serialize(model: typing.Any, xml_path: typing.Any, bin_path: typing.Any = ''
                     # IR generated with default version
                     serialize(model, xml_path="./serialized.xml", bin_path="./serialized.bin")
                 2. IR version 11:
-
+    
                 .. code-block:: python
-
+    
                     parameter_a = ov.parameter(shape, dtype=np.float32, name="A")
                     parameter_b = ov.parameter(shape, dtype=np.float32, name="B")
                     parameter_c = ov.parameter(shape, dtype=np.float32, name="C")
@@ -5506,9 +5506,9 @@ def shutdown() -> None:
     """
                         Shut down the OpenVINO by deleting all static-duration objects allocated by the library and releasing
                         dependent resources
-
+    
                         This function should be used by advanced user to control unload the resources.
-
+    
                         You might want to use this function if you are developing a dynamically-loaded library which should clean up all
                         resources after itself when the library is unloaded.
     """

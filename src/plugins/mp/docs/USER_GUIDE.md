@@ -183,7 +183,7 @@ run in the last bits, the same way on every run.
 The vocabulary projection (LM head) is split across the ranks too. When it shares its weight
 with the embedding (tied weights), the embedding table stays whole on every rank and the split
 adds a cut copy of the table, `table / N`, on each; `OV_MP_VERBOSE=LOG_INFO` (a build with
-`-DENABLE_MP_DEBUG_CAPS=ON`) reports its size.
+`-DENABLE_DEBUG_CAPS=ON`) reports its size.
 The environment variable `OV_MP_TP_DISABLE_LM_HEAD_SHARDING=YES` keeps the LM head whole instead:
 less device memory, a slower decode step. It is part of the model cache key.
 
@@ -369,7 +369,7 @@ activation memory (a vocabulary projection that shares its weight with the
 embedding adds its slice on top of the whole table, see
 [Configuration Properties](#configuration-properties)). Effective memory per rank is
 roughly `(sharded weights / N) + (unsharded weights) + (full activation
-budget)`; `OV_MP_VERBOSE=LOG_INFO` (a build with `-DENABLE_MP_DEBUG_CAPS=ON`) prints each
+budget)`; `OV_MP_VERBOSE=LOG_INFO` (a build with `-DENABLE_DEBUG_CAPS=ON`) prints each
 rank's weights next to its device's free memory.
 
 ### Outputs differ slightly from the single-GPU baseline

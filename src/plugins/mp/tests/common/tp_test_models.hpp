@@ -4,6 +4,10 @@
 // Synthetic transformer blocks shared by the unit and functional suites, so
 // that what the analysis is checked against structurally is the same thing the
 // accuracy tests run on hardware.
+//
+// Every builder takes a RankView: by default the whole block, or what the rank
+// passes leave one rank of it, cut weights and collectives included -- the
+// reference a rank model is compared with.
 
 #pragma once
 
@@ -16,9 +20,10 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
-#include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/tp_all_reduce.hpp"
+#include "openvino/op/tp_gather.hpp"
 
 namespace ov::mp::tp::tests {
 
@@ -59,39 +64,231 @@ struct BlockConfig {
     bool infer_heads = false;
 };
 
+/// What a builder builds: the whole block (`world_size` 1), or the model the rank passes leave rank
+/// `rank` -- its share of every split, the collectives that join the shares, nothing else changed.
+struct RankView {
+    uint32_t rank = 0;
+    uint32_t world_size = 1;
+    /// Split the vocabulary projection and gather it into rank 0, as TPAnalyzerConfig says.
+    bool shard_lm_head = true;
+};
+
+/// [begin, end) along a split dimension.
+struct Span {
+    size_t begin = 0;
+    size_t end = 0;
+    size_t size() const {
+        return end - begin;
+    }
+};
+
+/// The part of the block a rank holds, in heads and features of the whole block.
+struct RankShare {
+    Span q_heads;
+    Span kv_heads;
+    Span intermediate;
+    /// Query heads a KV head serves on the rank: its share of the group when ranks share the KV head.
+    size_t group = 0;
+    /// Head Reshapes write -1 for the head count; a rank's write its count, as the rank passes leave them.
+    bool infer_heads = false;
+};
+
+/// Every split divides evenly: consecutive ranks share a KV head when there are fewer than ranks.
+inline RankShare rank_share(const BlockConfig& config, const RankView& view) {
+    const size_t world = view.world_size;
+    const size_t replicas = world > config.num_kv_heads ? world / config.num_kv_heads : 1;
+    auto share = [](size_t total, size_t shares, size_t index) {
+        return Span{index * total / shares, (index + 1) * total / shares};
+    };
+    return {share(config.num_heads, world, view.rank),
+            share(config.num_kv_heads, world / replicas, view.rank / replicas),
+            share(config.intermediate, world, view.rank),
+            config.num_heads / config.num_kv_heads / replicas,
+            config.infer_heads && world == 1};
+}
+
+/// The contiguous features of `heads` heads of `head_dim` each.
+inline Span head_features(const Span& heads, size_t head_dim) {
+    return {heads.begin * head_dim, heads.end * head_dim};
+}
+
+/// splitmix64.
+inline uint64_t splitmix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+/// Element (`row`, `column`) of constant `salt` of the projection seeded `seed`, in [low, high]: the same
+/// in a rank's cut as in the whole constant, so a reference builds the cut directly.
+inline int64_t value_at(size_t seed, size_t salt, size_t row, size_t column, int64_t low, int64_t high) {
+    const uint64_t hash = splitmix(splitmix(splitmix(seed * 4 + salt) ^ row) ^ column);
+    return low + static_cast<int64_t>(hash % static_cast<uint64_t>(high - low + 1));
+}
+
+/// The decompressed weight of a projection, built the way initMatMulDecompressionSubgraph builds it:
+/// `Constant -> Convert -> Subtract(zero points) -> Multiply(scales) [-> Reshape]`, a scale and a zero
+/// point per output feature and quantization group. Only output features `outputs` and input features
+/// `inputs` are built: the whole weight, or a rank's cut of it.
+inline std::shared_ptr<ov::Node> make_weights(size_t in_features,
+                                              size_t out_features,
+                                              const BlockConfig& config,
+                                              size_t seed,
+                                              const std::vector<Span>& outputs,
+                                              const Span& inputs) {
+    std::vector<size_t> rows;
+    for (const auto& span : outputs) {
+        for (size_t o = span.begin; o < span.end; ++o)
+            rows.push_back(o);
+    }
+    const bool grouped = config.group_size > 0;
+    const size_t width = grouped ? static_cast<size_t>(config.group_size) : 1;
+    OPENVINO_ASSERT(in_features % width == 0 && inputs.begin % width == 0 && inputs.size() % width == 0,
+                    "the input features do not cut into whole quantization groups");
+    const size_t out = rows.size();
+    const size_t in = inputs.size();
+    const size_t groups = grouped ? in / width : 1;
+    const size_t first_group = grouped ? inputs.begin / width : 0;
+    const auto precision = config.weights_precision;
+    int64_t low = 1;
+    int64_t high = 15;
+    if (precision == ov::element::u2 || precision == ov::element::u3 || precision == ov::element::i4) {
+        low = 0;
+        high = precision == ov::element::u2 ? 3 : 7;
+    }
+
+    std::vector<int64_t> values;
+    values.reserve(out * in);
+    if (config.transpose_b) {
+        for (const auto o : rows) {
+            for (size_t i = inputs.begin; i < inputs.end; ++i)
+                values.push_back(value_at(seed, 0, o, i, low, high));
+        }
+    } else {
+        for (size_t i = inputs.begin; i < inputs.end; ++i) {
+            for (const auto o : rows)
+                values.push_back(value_at(seed, 0, o, i, low, high));
+        }
+    }
+    ov::Shape shape = config.transpose_b ? ov::Shape{out, in} : ov::Shape{in, out};
+    if (grouped) {
+        const size_t axis = config.transpose_b ? 1 : 0;
+        shape[axis] = groups;
+        shape.insert(shape.begin() + axis + 1, width);
+    }
+    std::shared_ptr<ov::Node> decompressed =
+        std::make_shared<ov::op::v0::Convert>(ov::op::v0::Constant::create(precision, shape, values), ov::element::f32);
+
+    // Scales and zero points reshaped to [out, groups, 1] for an [out, in] weight, [groups, 1, out] for
+    // [in, out]. Their constants leave out the dimensions that are 1 in the whole weight, and only those.
+    enum class Dim { OUT, GROUPS, ONE };
+    std::vector<Dim> dims =
+        config.transpose_b ? std::vector<Dim>{Dim::OUT, Dim::GROUPS} : std::vector<Dim>{Dim::GROUPS, Dim::OUT};
+    if (grouped)
+        dims.insert(dims.begin() + (config.transpose_b ? 2 : 1), Dim::ONE);
+    std::vector<int64_t> target;
+    ov::Shape constant_shape;
+    for (const auto dim : dims) {
+        const size_t whole = dim == Dim::OUT ? out_features : dim == Dim::GROUPS ? in_features / width : 1;
+        const size_t part = dim == Dim::OUT ? out : dim == Dim::GROUPS ? groups : 1;
+        target.push_back(static_cast<int64_t>(part));
+        if (whole != 1)
+            constant_shape.push_back(part);
+    }
+    std::vector<int64_t> zero_points;
+    std::vector<float> scales;
+    auto per_group = [&](size_t o, size_t g) {
+        zero_points.push_back(value_at(seed, 1, o, g, low, high));
+        scales.push_back(0.001f + 0.009f * static_cast<float>(value_at(seed, 2, o, g, 0, 1023)) / 1023.0f);
+    };
+    if (config.transpose_b) {
+        for (const auto o : rows) {
+            for (size_t g = first_group; g < first_group + groups; ++g)
+                per_group(o, g);
+        }
+    } else {
+        for (size_t g = first_group; g < first_group + groups; ++g) {
+            for (const auto o : rows)
+                per_group(o, g);
+        }
+    }
+    auto reshaped = [&](const ov::Output<ov::Node>& per_group_constant) {
+        return std::make_shared<ov::op::v1::Reshape>(
+            per_group_constant,
+            ov::op::v0::Constant::create(ov::element::i32, ov::Shape{target.size()}, target),
+            false);
+    };
+    auto shift =
+        std::make_shared<ov::op::v0::Convert>(ov::op::v0::Constant::create(precision, constant_shape, zero_points),
+                                              ov::element::f32);
+    decompressed = std::make_shared<ov::op::v1::Subtract>(decompressed, reshaped(shift));
+    decompressed = std::make_shared<ov::op::v1::Multiply>(
+        decompressed,
+        reshaped(ov::op::v0::Constant::create(ov::element::f32, constant_shape, scales)));
+    if (grouped) {
+        const auto in_size = static_cast<int64_t>(in);
+        decompressed = std::make_shared<ov::op::v1::Reshape>(
+            decompressed,
+            ov::op::v0::Constant::create(
+                ov::element::i32,
+                ov::Shape{2},
+                config.transpose_b ? std::vector<int64_t>{-1, in_size} : std::vector<int64_t>{in_size, -1}),
+            false);
+    }
+    return decompressed;
+}
+
 /// A linear layer with a decompressed weight, matching how PyTorch exports one:
 /// `MatMul(x, W, transpose_b=true)` over a `Constant -> Convert -> Subtract ->
-/// Multiply -> Reshape` chain, with per-group scales and zero-points.
+/// Multiply -> Reshape` chain, with per-group scales and zero-points. `outputs` and `inputs`, when
+/// given, are the output and input features a rank holds.
 inline std::shared_ptr<ov::Node> make_projection(const ov::Output<ov::Node>& input,
                                                  size_t in_features,
                                                  size_t out_features,
                                                  const BlockConfig& config,
                                                  bool with_bias,
-                                                 size_t seed) {
-    auto weights = ov::test::utils::initMatMulDecompressionSubgraph(
-        ov::Shape{in_features, out_features},
-        config.group_size,
-        ov::element::f32,                          // data precision
-        config.weights_precision,                  // stored weight precision
-        ov::element::f32,                          // decompression precision
-        ov::element::f32,                          // scale precision
-        config.transpose_b,                        // weight layout
-        ov::test::utils::DecompressionType::full,  // per-group scales
-        ov::test::utils::DecompressionType::full,  // per-group zero-points
-        /*reshape_on_decompression_constant=*/true,
-        /*insert_transpose_node=*/false,  // transpose_b on the MatMul instead
-        seed);
+                                                 size_t seed,
+                                                 std::vector<Span> outputs = {},
+                                                 Span inputs = {}) {
+    if (outputs.empty())
+        outputs = {{0, out_features}};
+    if (inputs.size() == 0)
+        inputs = {0, in_features};
+    size_t out = 0;
+    for (const auto& span : outputs)
+        out += span.size();
 
     std::shared_ptr<ov::Node> projection =
-        std::make_shared<ov::op::v0::MatMul>(input, weights, /*transpose_a=*/false, config.transpose_b);
+        std::make_shared<ov::op::v0::MatMul>(input,
+                                             make_weights(in_features, out_features, config, seed, outputs, inputs),
+                                             /*transpose_a=*/false,
+                                             config.transpose_b);
 
     if (with_bias) {
-        auto bias = ov::op::v0::Constant::create(ov::element::f32,
-                                                 ov::Shape{1, 1, out_features},
-                                                 std::vector<float>(out_features, 0.1f));
+        auto bias = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, out}, std::vector<float>(out, 0.1f));
         projection = std::make_shared<ov::op::v1::Add>(projection, bias);
     }
     return projection;
+}
+
+/// A row-parallel projection's partial sum, summed over the ranks: collective `id` in graph order.
+inline ov::Output<ov::Node> reduced(const ov::Output<ov::Node>& partial, const RankView& view, uint64_t id) {
+    if (view.world_size == 1)
+        return partial;
+    return std::make_shared<ov::op::internal::TPAllReduce>(partial,
+                                                           view.rank,
+                                                           view.world_size,
+                                                           0,
+                                                           id,
+                                                           ov::op::internal::ReduceOp::SUM);
+}
+
+/// The ranks' bands of the vocabulary, concatenated into rank 0: collective `id` in graph order.
+inline ov::Output<ov::Node> gathered(const ov::Output<ov::Node>& band, const RankView& view, uint64_t id) {
+    if (view.world_size == 1 || !view.shard_lm_head)
+        return band;
+    return std::make_shared<ov::op::internal::TPGather>(band, view.rank, view.world_size, 0, id, -1);
 }
 
 inline std::shared_ptr<ov::Node> reshape_to_heads(const ov::Output<ov::Node>& input,
@@ -142,36 +339,48 @@ inline ov::OutputVector split_features(const ov::Output<ov::Node>& x, const std:
 }
 
 /// The Q, K and V projections of `data`: three MatMuls, or one qkv_proj split as `config.qkv` says.
-inline std::array<ov::Output<ov::Node>, 3> make_qkv(const ov::Output<ov::Node>& data, const BlockConfig& config) {
+inline std::array<ov::Output<ov::Node>, 3> make_qkv(const ov::Output<ov::Node>& data,
+                                                    const BlockConfig& config,
+                                                    const RankShare& share) {
     const auto q_features = config.num_heads * config.head_dim;
     const auto kv_features = config.num_kv_heads * config.head_dim;
+    const auto q = head_features(share.q_heads, config.head_dim);
+    const auto kv = head_features(share.kv_heads, config.head_dim);
     if (config.qkv == Fused::NONE) {
-        return {make_projection(data, config.hidden, q_features, config, config.with_bias, 1)->output(0),
-                make_projection(data, config.hidden, kv_features, config, config.with_bias, 2)->output(0),
-                make_projection(data, config.hidden, kv_features, config, config.with_bias, 3)->output(0)};
+        return {make_projection(data, config.hidden, q_features, config, config.with_bias, 1, {q})->output(0),
+                make_projection(data, config.hidden, kv_features, config, config.with_bias, 2, {kv})->output(0),
+                make_projection(data, config.hidden, kv_features, config, config.with_bias, 3, {kv})->output(0)};
     }
-    auto qkv = make_projection(data, config.hidden, q_features + 2 * kv_features, config, config.with_bias, 1);
+    // A rank's rows of the fused weight: its Q heads, then its K head(s), then its V head(s).
+    const Span k{q_features + kv.begin, q_features + kv.end};
+    const Span v{k.begin + kv_features, k.end + kv_features};
+    auto qkv =
+        make_projection(data, config.hidden, q_features + 2 * kv_features, config, config.with_bias, 1, {q, k, v});
     qkv->set_friendly_name("qkv_proj");
     const auto parts = split_features(
         qkv,
-        {static_cast<int64_t>(q_features), static_cast<int64_t>(kv_features), static_cast<int64_t>(kv_features)},
+        {static_cast<int64_t>(q.size()), static_cast<int64_t>(kv.size()), static_cast<int64_t>(kv.size())},
         config.qkv);
     return {parts[0], parts[1], parts[2]};
 }
 
 /// What the down projection reads: act(up(x)), act(gate(x)) * up(x), or the same with one gate_up_proj.
-inline ov::Output<ov::Node> make_mlp_body(const ov::Output<ov::Node>& x, const BlockConfig& config) {
+inline ov::Output<ov::Node> make_mlp_body(const ov::Output<ov::Node>& x,
+                                          const BlockConfig& config,
+                                          const RankShare& share) {
+    const auto& part = share.intermediate;
     if (config.gate_up != Fused::NONE) {
-        auto gate_up = make_projection(x, config.hidden, 2 * config.intermediate, config, false, 5);
+        const Span up{config.intermediate + part.begin, config.intermediate + part.end};
+        auto gate_up = make_projection(x, config.hidden, 2 * config.intermediate, config, false, 5, {part, up});
         gate_up->set_friendly_name("gate_up_proj");
-        const auto size = static_cast<int64_t>(config.intermediate);
+        const auto size = static_cast<int64_t>(part.size());
         const auto parts = split_features(gate_up, {size, size}, config.gate_up);
         return std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(parts[0]), parts[1]);
     }
-    auto up = make_projection(x, config.hidden, config.intermediate, config, false, 6);
+    auto up = make_projection(x, config.hidden, config.intermediate, config, false, 6, {part});
     if (!config.gated_mlp)
         return std::make_shared<ov::op::v4::Swish>(up);
-    auto gate = make_projection(x, config.hidden, config.intermediate, config, false, 5);
+    auto gate = make_projection(x, config.hidden, config.intermediate, config, false, 5, {part});
     return std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(gate), up);
 }
 
@@ -179,20 +388,21 @@ inline ov::Output<ov::Node> make_mlp_body(const ov::Output<ov::Node>& x, const B
 /// Unsqueeze -> multiply by a tensor of ones -> Reshape. The ones constant
 /// broadcasts over the KV dimension, so the subgraph keeps working after the
 /// rank passes split it -- exactly like the ShapeOf-driven form real exports use.
-inline std::shared_ptr<ov::Node> expand_kv_heads(const ov::Output<ov::Node>& kv, const BlockConfig& config) {
-    const auto group = config.num_heads / config.num_kv_heads;
-
+inline std::shared_ptr<ov::Node> expand_kv_heads(const ov::Output<ov::Node>& kv,
+                                                 const BlockConfig& config,
+                                                 const RankShare& share) {
     auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{2});
     auto unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(kv, axis);
 
-    auto ones =
-        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, group, 1, 1}, std::vector<float>(group, 1.0f));
+    auto ones = ov::op::v0::Constant::create(ov::element::f32,
+                                             ov::Shape{1, 1, share.group, 1, 1},
+                                             std::vector<float>(share.group, 1.0f));
     auto expanded = std::make_shared<ov::op::v1::Multiply>(unsqueezed, ones);
 
     auto merged = ov::op::v0::Constant::create(
         ov::element::i64,
         ov::Shape{4},
-        std::vector<int64_t>{0, static_cast<int64_t>(config.num_heads), -1, static_cast<int64_t>(config.head_dim)});
+        std::vector<int64_t>{0, static_cast<int64_t>(share.q_heads.size()), -1, static_cast<int64_t>(config.head_dim)});
     return std::make_shared<ov::op::v1::Reshape>(expanded, merged, /*special_zero=*/true);
 }
 
@@ -203,20 +413,17 @@ inline std::shared_ptr<ov::Node> expand_kv_heads(const ov::Output<ov::Node>& kv,
 inline std::shared_ptr<ov::Node> make_kv_cache(const ov::Output<ov::Node>& current,
                                                const std::string& variable_id,
                                                const BlockConfig& config,
+                                               const RankShare& share,
                                                ov::SinkVector& sinks) {
-    auto variable = std::make_shared<ov::op::util::Variable>(
-        ov::op::util::VariableInfo{ov::PartialShape{1,
-                                                    static_cast<int64_t>(config.num_kv_heads),
-                                                    ov::Dimension::dynamic(),
-                                                    static_cast<int64_t>(config.head_dim)},
-                                   ov::element::f32,
-                                   variable_id});
+    const auto kv_heads = static_cast<int64_t>(share.kv_heads.size());
+    auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{
+        ov::PartialShape{1, kv_heads, ov::Dimension::dynamic(), static_cast<int64_t>(config.head_dim)},
+        ov::element::f32,
+        variable_id});
 
     auto zero = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, std::vector<float>{0.0f});
     auto batch = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
-    auto heads = ov::op::v0::Constant::create(ov::element::i64,
-                                              ov::Shape{1},
-                                              std::vector<int64_t>{static_cast<int64_t>(config.num_kv_heads)});
+    auto heads = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{kv_heads});
     auto length = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0});
     auto features = ov::op::v0::Constant::create(ov::element::i64,
                                                  ov::Shape{1},
@@ -231,44 +438,55 @@ inline std::shared_ptr<ov::Node> make_kv_cache(const ov::Output<ov::Node>& curre
 }
 
 /// One transformer block: grouped-query attention followed by an MLP.
-inline std::shared_ptr<ov::Model> make_transformer_block(const BlockConfig& config) {
+inline std::shared_ptr<ov::Model> make_transformer_block(const BlockConfig& config, const RankView& view = {}) {
     const auto q_features = config.num_heads * config.head_dim;
+    const auto share = rank_share(config, view);
+    const auto q_heads_held = share.q_heads.size();
+    const auto kv_heads_held = share.kv_heads.size();
 
     auto data = std::make_shared<ov::op::v0::Parameter>(
         ov::element::f32,
         ov::PartialShape{1, ov::Dimension::dynamic(), static_cast<int64_t>(config.hidden)});
     data->set_friendly_name("input");
 
-    const auto [q, k, v] = make_qkv(data, config);
+    const auto [q, k, v] = make_qkv(data, config, share);
 
-    auto q_heads = transpose_heads(reshape_to_heads(q, config.num_heads, config.head_dim, config.infer_heads));
+    auto q_heads = transpose_heads(reshape_to_heads(q, q_heads_held, config.head_dim, share.infer_heads));
     std::shared_ptr<ov::Node> k_heads =
-        transpose_heads(reshape_to_heads(k, config.num_kv_heads, config.head_dim, config.infer_heads));
+        transpose_heads(reshape_to_heads(k, kv_heads_held, config.head_dim, share.infer_heads));
     std::shared_ptr<ov::Node> v_heads =
-        transpose_heads(reshape_to_heads(v, config.num_kv_heads, config.head_dim, config.infer_heads));
+        transpose_heads(reshape_to_heads(v, kv_heads_held, config.head_dim, share.infer_heads));
 
     ov::SinkVector sinks;
     if (config.stateful) {
-        k_heads = make_kv_cache(k_heads, "past_key_values.0.key", config, sinks);
-        v_heads = make_kv_cache(v_heads, "past_key_values.0.value", config, sinks);
+        k_heads = make_kv_cache(k_heads, "past_key_values.0.key", config, share, sinks);
+        v_heads = make_kv_cache(v_heads, "past_key_values.0.value", config, share, sinks);
     }
 
     auto attention = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q_heads,
-                                                                              expand_kv_heads(k_heads, config),
-                                                                              expand_kv_heads(v_heads, config),
+                                                                              expand_kv_heads(k_heads, config, share),
+                                                                              expand_kv_heads(v_heads, config, share),
                                                                               /*causal=*/true);
 
+    const auto q_held = head_features(share.q_heads, config.head_dim);
     auto merged = ov::op::v0::Constant::create(ov::element::i64,
                                                ov::Shape{3},
-                                               std::vector<int64_t>{0, 0, static_cast<int64_t>(q_features)});
+                                               std::vector<int64_t>{0, 0, static_cast<int64_t>(q_held.size())});
     auto attention_out =
         std::make_shared<ov::op::v1::Reshape>(transpose_heads(attention), merged, /*special_zero=*/true);
 
-    auto out_proj = make_projection(attention_out, q_features, config.hidden, config, false, 4);
-    auto residual = std::make_shared<ov::op::v1::Add>(data, out_proj);
-    auto down = make_projection(make_mlp_body(residual, config), config.intermediate, config.hidden, config, false, 7);
+    auto out_proj = make_projection(attention_out, q_features, config.hidden, config, false, 4, {}, q_held);
+    auto residual = std::make_shared<ov::op::v1::Add>(data, reduced(out_proj, view, 0));
+    auto down = make_projection(make_mlp_body(residual, config, share),
+                                config.intermediate,
+                                config.hidden,
+                                config,
+                                false,
+                                7,
+                                {},
+                                share.intermediate);
 
-    auto result = std::make_shared<ov::op::v1::Add>(residual, down);
+    auto result = std::make_shared<ov::op::v1::Add>(residual, reduced(down, view, 1));
     return std::make_shared<ov::Model>(ov::OutputVector{result}, sinks, ov::ParameterVector{data}, "TPTestBlock");
 }
 
@@ -276,12 +494,17 @@ inline std::shared_ptr<ov::Model> make_transformer_block(const BlockConfig& conf
 /// state goes straight into a projection over the vocabulary and from there
 /// into the only Result. Nothing sits in between, which is the shape the
 /// TPVocabParallelBlock accepts for splitting the projection across ranks.
-inline std::shared_ptr<ov::Model> make_block_with_lm_head(const BlockConfig& config, size_t vocab) {
-    auto block = make_transformer_block(config);
+inline std::shared_ptr<ov::Model> make_block_with_lm_head(const BlockConfig& config,
+                                                          size_t vocab,
+                                                          const RankView& view = {}) {
+    auto block = make_transformer_block(config, view);
     auto hidden = block->get_results()[0]->input_value(0);
-    auto logits = make_projection(hidden, config.hidden, vocab, config, /*with_bias=*/false, /*seed=*/8);
+    Span band{0, vocab};
+    if (view.world_size > 1 && view.shard_lm_head)
+        band = {view.rank * vocab / view.world_size, (view.rank + 1) * vocab / view.world_size};
+    auto logits = make_projection(hidden, config.hidden, vocab, config, /*with_bias=*/false, /*seed=*/8, {band});
     logits->set_friendly_name("lm_head");
-    return std::make_shared<ov::Model>(ov::OutputVector{logits},
+    return std::make_shared<ov::Model>(ov::OutputVector{gathered(logits, view, 2)},
                                        block->get_sinks(),
                                        block->get_parameters(),
                                        "TPTestBlockWithLMHead");
@@ -301,8 +524,11 @@ inline std::shared_ptr<ov::Model> make_block_with_lm_head(const BlockConfig& con
 ///
 /// The cache parameters are left open in shape and precision, as the converted
 /// model leaves them: whoever allocates the cache decides both.
-inline std::shared_ptr<ov::Model> make_paged_attention_block(const BlockConfig& config) {
+inline std::shared_ptr<ov::Model> make_paged_attention_block(const BlockConfig& config, const RankView& view = {}) {
     const auto q_features = config.num_heads * config.head_dim;
+    const auto share = rank_share(config, view);
+    const auto q_heads_held = share.q_heads.size();
+    const auto kv_heads_held = share.kv_heads.size();
 
     // Tokens come first and the batch axis sits second, which is the layout a
     // converted model carries: continuous batching flattens every sequence of
@@ -317,13 +543,13 @@ inline std::shared_ptr<ov::Model> make_paged_attention_block(const BlockConfig& 
     // ports have no meaningful order to a caller.
     data->output(0).set_names({"input"});
 
-    const auto [q, k, v] = make_qkv(data, config);
+    const auto [q, k, v] = make_qkv(data, config, share);
 
     // Heads are formed and transposed exactly as in the SDPA block -- that is
     // where rotary embeddings would sit -- and only then flattened for the op.
-    auto q_heads = transpose_heads(reshape_to_heads(q, config.num_heads, config.head_dim, config.infer_heads));
-    auto k_heads = transpose_heads(reshape_to_heads(k, config.num_kv_heads, config.head_dim, config.infer_heads));
-    auto v_heads = transpose_heads(reshape_to_heads(v, config.num_kv_heads, config.head_dim, config.infer_heads));
+    auto q_heads = transpose_heads(reshape_to_heads(q, q_heads_held, config.head_dim, share.infer_heads));
+    auto k_heads = transpose_heads(reshape_to_heads(k, kv_heads_held, config.head_dim, share.infer_heads));
+    auto v_heads = transpose_heads(reshape_to_heads(v, kv_heads_held, config.head_dim, share.infer_heads));
 
     auto flatten = [](const ov::Output<ov::Node>& heads) {
         auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{0, -1});
@@ -397,8 +623,8 @@ inline std::shared_ptr<ov::Model> make_paged_attention_block(const BlockConfig& 
     auto attention = std::make_shared<ov::op::PagedAttentionExtension>(arguments);
     // All four entries the conversion records: the pass that sizes the cache
     // needs every one of them, and it sizes the value cache from num_v_heads.
-    attention->get_rt_info()["num_k_heads"] = static_cast<size_t>(config.num_kv_heads);
-    attention->get_rt_info()["num_v_heads"] = static_cast<size_t>(config.num_kv_heads);
+    attention->get_rt_info()["num_k_heads"] = kv_heads_held;
+    attention->get_rt_info()["num_v_heads"] = kv_heads_held;
     attention->get_rt_info()["k_head_size"] = static_cast<size_t>(config.head_dim);
     attention->get_rt_info()["v_head_size"] = static_cast<size_t>(config.head_dim);
 
@@ -425,17 +651,25 @@ inline std::shared_ptr<ov::Model> make_paged_attention_block(const BlockConfig& 
     // Back to [tokens, batch, hidden] for the out projection. Dimension 1 is
     // the batch axis, which stays put, so the head and head_dim axes are the
     // ones folded together.
+    const auto q_held = head_features(share.q_heads, config.head_dim);
     auto merged = ov::op::v0::Constant::create(ov::element::i64,
                                                ov::Shape{3},
-                                               std::vector<int64_t>{0, 1, static_cast<int64_t>(q_features)});
+                                               std::vector<int64_t>{0, 1, static_cast<int64_t>(q_held.size())});
     auto attention_out =
         std::make_shared<ov::op::v1::Reshape>(transpose_heads(restored), merged, /*special_zero=*/true);
 
-    auto out_proj = make_projection(attention_out, q_features, config.hidden, config, false, 4);
-    auto residual = std::make_shared<ov::op::v1::Add>(data, out_proj);
-    auto down = make_projection(make_mlp_body(residual, config), config.intermediate, config.hidden, config, false, 7);
+    auto out_proj = make_projection(attention_out, q_features, config.hidden, config, false, 4, {}, q_held);
+    auto residual = std::make_shared<ov::op::v1::Add>(data, reduced(out_proj, view, 0));
+    auto down = make_projection(make_mlp_body(residual, config, share),
+                                config.intermediate,
+                                config.hidden,
+                                config,
+                                false,
+                                7,
+                                {},
+                                share.intermediate);
 
-    auto result = std::make_shared<ov::op::v1::Add>(residual, down);
+    auto result = std::make_shared<ov::op::v1::Add>(residual, reduced(down, view, 1));
     return std::make_shared<ov::Model>(ov::OutputVector{result},
                                        ov::ParameterVector{data,
                                                            key_cache,

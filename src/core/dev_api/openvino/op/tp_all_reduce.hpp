@@ -12,7 +12,7 @@
 
 namespace ov::op::internal {
 
-enum class ReduceOp { SUM, MAX, MIN };
+enum class ReduceOp { SUM };
 
 /// \brief Element-wise reduction of the inputs of all ranks of the group; every rank gets the result.
 class OPENVINO_API TPAllReduce : public ov::op::util::MPCollectiveBase {
