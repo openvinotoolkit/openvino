@@ -6,6 +6,8 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string_view>
 
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_mem.hpp"
@@ -14,6 +16,22 @@
 #include "openvino/runtime/so_ptr.hpp"
 
 namespace intel_npu {
+
+/**
+ * @brief Builds the allocation name of a tensor: <origin>:<label>:<dtype>[<d0,d1,...>][#<index>]. See AllocationName.
+ */
+inline AllocationName make_allocation_name(const name_origin origin,
+                                           const std::string_view label,
+                                           const ov::element::Type& type,
+                                           const ov::Shape& shape,
+                                           const std::optional<size_t> index = std::nullopt) {
+    // get_type_name() creates a string: do not call it if the name is not going to be built
+    if (!AllocationName::is_enabled()) {
+        return AllocationName::make(origin, label, index);
+    }
+
+    return AllocationName::make(origin, label, type.get_type_name(), shape, index);
+}
 
 /**
  * @brief ZeroTensor API holding NPU device memory

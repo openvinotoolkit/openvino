@@ -50,7 +50,7 @@ void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest
             // context.
             const auto& metadata = foundPort.is_input() ? _metadata.inputs : _metadata.outputs;
             const AllocationInfo allocationInfo(memory_purpose::user_tensor,
-                                                AllocationName::make(name_origin::port,
+                                                make_allocation_name(name_origin::port,
                                                                      metadata.at(foundPort.idx).nameFromCompiler,
                                                                      tensor->get_element_type(),
                                                                      tensor->get_shape()));
@@ -174,7 +174,7 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
                                                allocatedTensorShape,
                                                isInput,
                                                AllocationInfo(isInput ? memory_purpose::input : memory_purpose::output,
-                                                              AllocationName::make(name_origin::port,
+                                                              make_allocation_name(name_origin::port,
                                                                                    descriptor.nameFromCompiler,
                                                                                    descriptor.precision,
                                                                                    allocatedTensorShape)));

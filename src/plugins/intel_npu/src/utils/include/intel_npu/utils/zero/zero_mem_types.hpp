@@ -7,12 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
-
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type/element_type.hpp"
 
 namespace intel_npu {
 
@@ -59,6 +57,12 @@ public:
     static constexpr size_t MAX_LABEL_LENGTH = 128;
 
     /**
+     * @brief True if the names are built, which means the info logs are printed. When it is false make() returns an
+     * empty name, so the arguments of the name need not be prepared.
+     */
+    static bool is_enabled();
+
+    /**
      * @brief The name of an allocation which was not given one: "other:-", so it is easy to find in the logs.
      */
     AllocationName();
@@ -71,18 +75,19 @@ public:
 
     /**
      * @brief Builds the name <origin>:<label>:<dtype>[<d0,d1,...>][#<index>]. A scalar shape is reported as [].
+     * @param type_name Name of the element type, for example "f32".
      */
     static AllocationName make(name_origin origin,
                                std::string_view label,
-                               const ov::element::Type& type,
-                               const ov::Shape& shape,
+                               std::string_view type_name,
+                               std::span<const size_t> shape,
                                std::optional<size_t> index = std::nullopt);
 
     /**
      * @brief Replaces the type and the shape of a name which has them, so the name follows a tensor that is
      * reallocated with a new shape. An empty name and a name without a type and a shape are left unchanged.
      */
-    void set_type_and_shape(const ov::element::Type& type, const ov::Shape& shape);
+    void set_type_and_shape(std::string_view type_name, std::span<const size_t> shape);
 
     const std::string& str() const;
 

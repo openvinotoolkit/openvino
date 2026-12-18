@@ -9,6 +9,7 @@
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_mem_pool.hpp"
 #include "intel_npu/utils/zero/zero_mem_types.hpp"
+#include "intel_npu/utils/zero/zero_tensor.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -345,7 +346,7 @@ void ZeroRemoteTensor::copy_file_data_to_level_zero_memory(const size_t size_to_
         size_to_read,
         utils::STANDARD_PAGE_SIZE,
         _tensor_type == TensorType::INPUT ? true : false,
-        AllocationInfo(purpose, AllocationName::make(name_origin::remote_file, "", _element_type, _shape)));
+        AllocationInfo(purpose, make_allocation_name(name_origin::remote_file, "", _element_type, _shape)));
     _data = _host_memory->data();
 
     std::streamoff bytes_to_read = static_cast<std::streamoff>(size_to_read);
@@ -367,7 +368,7 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
             bytes,
             utils::STANDARD_PAGE_SIZE,
             _tensor_type == TensorType::INPUT ? true : false,
-            AllocationInfo(purpose, AllocationName::make(name_origin::remote_l0, "", _element_type, _shape)));
+            AllocationInfo(purpose, make_allocation_name(name_origin::remote_l0, "", _element_type, _shape)));
         _data = _host_memory->data();
         break;
     }
@@ -377,7 +378,7 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
             _init_structs,
             _mem,
             bytes,
-            AllocationInfo(purpose, AllocationName::make(name_origin::remote_shared, "", _element_type, _shape)));
+            AllocationInfo(purpose, make_allocation_name(name_origin::remote_shared, "", _element_type, _shape)));
         _data = _host_memory->data();
         break;
     }
@@ -413,7 +414,7 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
         try {
             size_t aligned_size = utils::align_size_to_standard_page_size(bytes);
             const AllocationInfo info(tensor_purpose(_tensor_type),
-                                      AllocationName::make(name_origin::remote_mmap, "", _element_type, _shape));
+                                      make_allocation_name(name_origin::remote_mmap, "", _element_type, _shape));
             _host_memory = zero_mem::import_standard_allocation_memory(_init_structs,
                                                                        std::as_const(_mmap_tensor).data(),
                                                                        aligned_size,
@@ -428,7 +429,7 @@ void ZeroRemoteTensor::allocate(const size_t bytes) {
         break;
     }
     case MemType::CPU_VA: {
-        const AllocationInfo info(purpose, AllocationName::make(name_origin::remote_cpu_va, "", _element_type, _shape));
+        const AllocationInfo info(purpose, make_allocation_name(name_origin::remote_cpu_va, "", _element_type, _shape));
         _host_memory = zero_mem::import_standard_allocation_memory(_init_structs,
                                                                    _mem,
                                                                    bytes,

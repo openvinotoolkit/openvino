@@ -10,6 +10,7 @@
 
 #include "common/utils.hpp"
 #include "intel_npu/utils/zero/zero_mem_types.hpp"
+#include "intel_npu/utils/zero/zero_tensor.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
 
@@ -55,10 +56,10 @@ TEST_F(ZeroMemTypesTests, EveryOriginMatchesTheGrammar) {
         const auto label_only = AllocationName::make(origin, "label");
         EXPECT_EQ(label_only.str(), prefix + "label");
 
-        const auto with_type_and_shape = AllocationName::make(origin, "label", ov::element::f32, ov::Shape{1, 3});
+        const auto with_type_and_shape = make_allocation_name(origin, "label", ov::element::f32, ov::Shape{1, 3});
         EXPECT_EQ(with_type_and_shape.str(), prefix + "label:f32[1,3]");
 
-        const auto with_index = AllocationName::make(origin, "label", ov::element::u8, ov::Shape{7}, 5);
+        const auto with_index = make_allocation_name(origin, "label", ov::element::u8, ov::Shape{7}, 5);
         EXPECT_EQ(with_index.str(), prefix + "label:u8[7]#5");
 
         const auto index_only = AllocationName::make(origin, "label", 2);
@@ -72,28 +73,28 @@ TEST_F(ZeroMemTypesTests, EveryOriginMatchesTheGrammar) {
 }
 
 TEST_F(ZeroMemTypesTests, ExamplesOfTheNamingScheme) {
-    EXPECT_EQ(AllocationName::make(name_origin::port, "result.1", ov::element::u8, ov::Shape{1, 3, 224, 224}).str(),
+    EXPECT_EQ(make_allocation_name(name_origin::port, "result.1", ov::element::u8, ov::Shape{1, 3, 224, 224}).str(),
               "port:result.1:u8[1,3,224,224]");
-    EXPECT_EQ(AllocationName::make(name_origin::port, "495", ov::element::f32, ov::Shape{1, 1000}).str(),
+    EXPECT_EQ(make_allocation_name(name_origin::port, "495", ov::element::f32, ov::Shape{1, 1000}).str(),
               "port:495:f32[1,1000]");
-    EXPECT_EQ(AllocationName::make(name_origin::port_list, "input_ids", ov::element::i64, ov::Shape{1, 128}, 3).str(),
+    EXPECT_EQ(make_allocation_name(name_origin::port_list, "input_ids", ov::element::i64, ov::Shape{1, 128}, 3).str(),
               "port_list:input_ids:i64[1,128]#3");
-    EXPECT_EQ(AllocationName::make(name_origin::variable_state,
+    EXPECT_EQ(make_allocation_name(name_origin::variable_state,
                                    "past_key_values.0.key",
                                    ov::element::f16,
                                    ov::Shape{1, 8, 0, 128})
                   .str(),
               "variable_state:past_key_values.0.key:f16[1,8,0,128]");
-    EXPECT_EQ(AllocationName::make(name_origin::weightless_init, "inputs", ov::element::u8, ov::Shape{123456}, 3).str(),
+    EXPECT_EQ(make_allocation_name(name_origin::weightless_init, "inputs", ov::element::u8, ov::Shape{123456}, 3).str(),
               "weightless_init:inputs:u8[123456]#3");
-    EXPECT_EQ(AllocationName::make(name_origin::remote_l0, "", ov::element::f32, ov::Shape{1, 3, 224, 224}).str(),
+    EXPECT_EQ(make_allocation_name(name_origin::remote_l0, "", ov::element::f32, ov::Shape{1, 3, 224, 224}).str(),
               "remote_l0:-:f32[1,3,224,224]");
     EXPECT_EQ(AllocationName::make(name_origin::other, "file_staging").str(), "other:file_staging");
     EXPECT_EQ(AllocationName::make(name_origin::other, "").str(), "other:-");
 }
 
 TEST_F(ZeroMemTypesTests, ScalarShapeIsReportedAsEmptyBrackets) {
-    EXPECT_EQ(AllocationName::make(name_origin::port, "scalar", ov::element::i32, ov::Shape{}).str(),
+    EXPECT_EQ(make_allocation_name(name_origin::port, "scalar", ov::element::i32, ov::Shape{}).str(),
               "port:scalar:i32[]");
 }
 
@@ -105,7 +106,7 @@ TEST_F(ZeroMemTypesTests, LabelIsSanitized) {
     EXPECT_EQ(AllocationName::make(name_origin::port, "tensor\nname\t1").str(), "port:tensor_name_1");
 
     std::smatch match;
-    const auto name = AllocationName::make(name_origin::port, "a b:c#d[e]", ov::element::f32, ov::Shape{2});
+    const auto name = make_allocation_name(name_origin::port, "a b:c#d[e]", ov::element::f32, ov::Shape{2});
     EXPECT_TRUE(std::regex_match(name.str(), match, name_regex)) << name.str();
     EXPECT_EQ(match[2].str(), "a_b_c_d_e_");
 }
@@ -116,7 +117,7 @@ TEST_F(ZeroMemTypesTests, LabelIsTruncated) {
               "other:" + std::string(AllocationName::MAX_LABEL_LENGTH, 'a'));
 
     // the type, the shape and the index are not truncated
-    EXPECT_EQ(AllocationName::make(name_origin::other, long_label, ov::element::u8, ov::Shape{4}, 1).str(),
+    EXPECT_EQ(make_allocation_name(name_origin::other, long_label, ov::element::u8, ov::Shape{4}, 1).str(),
               "other:" + std::string(AllocationName::MAX_LABEL_LENGTH, 'a') + ":u8[4]#1");
 }
 
@@ -124,14 +125,16 @@ TEST_F(ZeroMemTypesTests, NameIsNotBuiltIfInfoLogsAreNotPrinted) {
     {
         ov::test::utils::LoggerLevelGuard warning_level_guard(ov::log::Level::WARNING);
 
+        EXPECT_FALSE(AllocationName::is_enabled());
         EXPECT_TRUE(AllocationName::make(name_origin::port, "label").empty());
-        EXPECT_TRUE(AllocationName::make(name_origin::port, "label", ov::element::f32, ov::Shape{1}).empty());
-        EXPECT_TRUE(AllocationName::make(name_origin::port_list, "label", ov::element::f32, ov::Shape{1}, 1).empty());
+        EXPECT_TRUE(make_allocation_name(name_origin::port, "label", ov::element::f32, ov::Shape{1}).empty());
+        EXPECT_TRUE(make_allocation_name(name_origin::port_list, "label", ov::element::f32, ov::Shape{1}, 1).empty());
 
         // a name which was not given is still the default one
         EXPECT_EQ(AllocationName().str(), "other:-");
     }
 
+    EXPECT_TRUE(AllocationName::is_enabled());
     EXPECT_FALSE(AllocationName::make(name_origin::port, "label").empty());
 }
 
@@ -159,11 +162,11 @@ TEST(ZeroMemTypesPurposeTests, PurposeToString) {
 }
 
 TEST_F(ZeroMemTypesTests, SetTypeAndShapeReplacesTheShapeOnly) {
-    auto name = AllocationName::make(name_origin::weightless_init, "inputs", ov::element::u8, ov::Shape{4096}, 3);
+    auto name = make_allocation_name(name_origin::weightless_init, "inputs", ov::element::u8, ov::Shape{4096}, 3);
     name.set_type_and_shape(ov::element::u8, ov::Shape{8192});
     EXPECT_EQ(name.str(), "weightless_init:inputs:u8[8192]#3");
 
-    auto without_index = AllocationName::make(name_origin::port, "input", ov::element::f32, ov::Shape{1, 3});
+    auto without_index = make_allocation_name(name_origin::port, "input", ov::element::f32, ov::Shape{1, 3});
     without_index.set_type_and_shape(ov::element::f16, ov::Shape{});
     EXPECT_EQ(without_index.str(), "port:input:f16[]");
 }
@@ -180,9 +183,18 @@ TEST_F(ZeroMemTypesTests, SetTypeAndShapeKeepsTheNamesWithoutThem) {
     AllocationName empty_name;
     {
         ov::test::utils::LoggerLevelGuard warning_level_guard(ov::log::Level::WARNING);
-        empty_name = AllocationName::make(name_origin::port, "label", ov::element::f32, ov::Shape{1});
+        empty_name = make_allocation_name(name_origin::port, "label", ov::element::f32, ov::Shape{1});
     }
     ASSERT_TRUE(empty_name.empty());
     empty_name.set_type_and_shape(ov::element::f32, ov::Shape{4});
     EXPECT_TRUE(empty_name.empty());
+}
+
+TEST_F(ZeroMemTypesTests, TypeAndShapeCanBeGivenWithoutOpenVINOTypes) {
+    const std::array<size_t, 2> shape = {2, 3};
+    EXPECT_EQ(AllocationName::make(name_origin::port, "p", "f32", shape).str(), "port:p:f32[2,3]");
+
+    auto name = AllocationName::make(name_origin::port_list, "p", "f32", shape, 1);
+    name.set_type_and_shape("i8", std::array<size_t, 1>{7});
+    EXPECT_EQ(name.str(), "port_list:p:i8[7]#1");
 }

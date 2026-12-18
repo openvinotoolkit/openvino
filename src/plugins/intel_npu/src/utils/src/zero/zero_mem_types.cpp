@@ -34,9 +34,9 @@ void append_label(std::string& name, const std::string_view label) {
     }
 }
 
-void append_type_and_shape(std::string& name, const ov::element::Type& type, const ov::Shape& shape) {
+void append_type_and_shape(std::string& name, const std::string_view type_name, const std::span<const size_t> shape) {
     name += ':';
-    name += type.get_type_name();
+    name += type_name;
     name += '[';
     for (size_t i = 0; i < shape.size(); ++i) {
         if (i > 0) {
@@ -100,6 +100,10 @@ const char* name_origin_to_string(const name_origin origin) {
 
 AllocationName::AllocationName() : _value("other:-") {}
 
+bool AllocationName::is_enabled() {
+    return is_reported();
+}
+
 AllocationName::AllocationName(std::string value) : _value(std::move(value)) {}
 
 AllocationName AllocationName::make(const name_origin origin,
@@ -119,8 +123,8 @@ AllocationName AllocationName::make(const name_origin origin,
 
 AllocationName AllocationName::make(const name_origin origin,
                                     const std::string_view label,
-                                    const ov::element::Type& type,
-                                    const ov::Shape& shape,
+                                    const std::string_view type_name,
+                                    const std::span<const size_t> shape,
                                     const std::optional<size_t> index) {
     if (!is_reported()) {
         return AllocationName(std::string());
@@ -129,13 +133,13 @@ AllocationName AllocationName::make(const name_origin origin,
     std::string name = name_origin_to_string(origin);
     name += ':';
     append_label(name, label);
-    append_type_and_shape(name, type, shape);
+    append_type_and_shape(name, type_name, shape);
     append_index(name, index);
 
     return AllocationName(std::move(name));
 }
 
-void AllocationName::set_type_and_shape(const ov::element::Type& type, const ov::Shape& shape) {
+void AllocationName::set_type_and_shape(const std::string_view type_name, const std::span<const size_t> shape) {
     // the label never contains ':' or '#', so the type starts at the second ':' and the index at the '#' after it
     const size_t origin_end = _value.find(':');
     const size_t type_start = origin_end == std::string::npos ? std::string::npos : _value.find(':', origin_end + 1);
@@ -145,7 +149,7 @@ void AllocationName::set_type_and_shape(const ov::element::Type& type, const ov:
 
     const size_t index_start = _value.find('#', type_start);
     std::string name = _value.substr(0, type_start);
-    append_type_and_shape(name, type, shape);
+    append_type_and_shape(name, type_name, shape);
     if (index_start != std::string::npos) {
         name.append(_value, index_start, std::string::npos);
     }

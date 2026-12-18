@@ -198,7 +198,9 @@ void ZeroTensor::set_shape(ov::Shape new_shape) {
         _mem_ref.reset();
         _ptr = nullptr;
 
-        _alloc_info.name.set_type_and_shape(_element_type, _shape);
+        if (!_alloc_info.name.empty()) {
+            _alloc_info.name.set_type_and_shape(_element_type.get_type_name(), _shape);
+        }
 
         // allocate buffer and initialize objects from scratch
         const auto byte_size = ov::util::get_memory_size_safe(_element_type, _shape);

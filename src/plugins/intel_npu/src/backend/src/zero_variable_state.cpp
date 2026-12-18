@@ -85,7 +85,7 @@ void ZeroVariableState::set_state(const ov::SoPtr<ov::ITensor>& new_state) {
         // Try to use the user tensor directly if its underlying data is already allocated in the same Level Zero
         // context.
         const AllocationInfo importInfo(memory_purpose::input_output,
-                                        AllocationName::make(name_origin::variable_state,
+                                        make_allocation_name(name_origin::variable_state,
                                                              get_name(),
                                                              m_state->get_element_type(),
                                                              m_state->get_shape()));
@@ -100,7 +100,7 @@ void ZeroVariableState::set_state(const ov::SoPtr<ov::ITensor>& new_state) {
             const auto& stateShape = m_state->get_shape();
             const AllocationInfo allocationInfo(
                 memory_purpose::input_output,
-                AllocationName::make(name_origin::variable_state, get_name(), stateType, stateShape));
+                make_allocation_name(name_origin::variable_state, get_name(), stateType, stateShape));
             _zero_state = std::make_shared<ZeroTensor>(_init_structs,
                                                        m_state->get_element_type(),
                                                        m_state->get_shape(),

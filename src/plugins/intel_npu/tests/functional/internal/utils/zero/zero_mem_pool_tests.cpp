@@ -594,7 +594,7 @@ TEST_P(ZeroMemPoolTests, ZeroTensorLogsNameAndInputOutputPurpose) {
 
         const ov::Shape shape{1, 1024};
         const AllocationInfo info(memory_purpose::output,
-                                  AllocationName::make(name_origin::port, "my_output_port", ov::element::f32, shape));
+                                  make_allocation_name(name_origin::port, "my_output_port", ov::element::f32, shape));
         auto output_tensor =
             std::make_shared<::intel_npu::ZeroTensor>(init_struct, ov::element::f32, shape, false, info);
         auto input_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, ov::element::f32, shape, true);
@@ -629,7 +629,7 @@ TEST_P(ZeroMemPoolTests, ZeroTensorLogsExplicitPurpose) {
         const ov::Shape shape{4096};
         const AllocationInfo info(
             memory_purpose::input_output,
-            AllocationName::make(name_origin::weightless_init, "inputs", ov::element::u8, shape, 0));
+            make_allocation_name(name_origin::weightless_init, "inputs", ov::element::u8, shape, 0));
         auto tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, ov::element::u8, shape, true, info);
         // the purpose must be kept and the name must follow the new shape when the tensor is reallocated
         tensor->set_shape(ov::Shape{8192});
@@ -666,7 +666,7 @@ TEST_P(ZeroMemPoolTests, ZeroTensorImportedFromUserTensorLogsUserTensorPurpose) 
 
         auto user_tensor = make_tensor(ov::element::f32, shape, data);
         const AllocationInfo info(memory_purpose::user_tensor,
-                                  AllocationName::make(name_origin::port, "user_port", ov::element::f32, shape));
+                                  make_allocation_name(name_origin::port, "user_port", ov::element::f32, shape));
         auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, user_tensor, info);
         zero_tensor = {};
     }
