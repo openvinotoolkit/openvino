@@ -32,6 +32,12 @@
     },
     "devDependencies": {
         "@vercel/ncc": "^0.44.0",
-        "jest": "^30.4.2"
+        "jest": "^30.5.2"
+    },
+    "overrides": {
+        "jest": {
+            "glob": "^15.0.2",
+            "minimatch": "^11.0.10"
+        }
     }
 }
