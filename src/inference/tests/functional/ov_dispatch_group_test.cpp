@@ -579,7 +579,8 @@ TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
     const auto relu = std::make_shared<ov::op::v0::Relu>(param);
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{param});
 
-    // The corrupt candidate is skipped, so AUTO reaches the mock serving FAKE.0, whose compile_model is not implemented.
+    // The corrupt candidate is skipped,
+    // AUTO reaches the mock serving FAKE.0, whose compile_model is not implemented.
     OV_EXPECT_THROW(std::ignore = core.compile_model(model, "AUTO:" + device),
                     ov::Exception,
                     ::testing::AllOf(::testing::HasSubstr("compile model failed, " + device + ".0"),
