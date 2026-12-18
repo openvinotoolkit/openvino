@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov {
@@ -43,8 +44,24 @@ TEST(ElementIteratorTest, gguf_block_types_are_not_byte_types) {
                                     element::ggufptq10,
                                     element::ggufmxfp4};
     for (const auto type : gguf_types) {
+        SCOPED_TRACE(type);
         EXPECT_FALSE(element::is_byte_type(type));
+        EXPECT_FALSE(type.is_integral());
+        EXPECT_FALSE(type.is_signed());
+        const auto block_elems = element::gguf_block_elem_count(type);
+        const auto block_bytes = element::gguf_block_byte_size(type);
+        ASSERT_GT(block_elems, 0);
+        EXPECT_EQ(type.bitwidth(), (block_bytes * 8 + block_elems - 1) / block_elems);
     }
+}
+
+TEST(ElementIteratorTest, gguf_tensor_access_preserves_block_type) {
+    Tensor tensor(element::ggufq40, Shape{32});
+    ASSERT_EQ(tensor.get_byte_size(), 18);
+    EXPECT_NE(tensor.data(), nullptr);
+    EXPECT_EQ(tensor.data(element::ggufq40), tensor.data());
+    EXPECT_ANY_THROW(tensor.data<uint8_t>());
+    EXPECT_ANY_THROW(tensor.data(element::ggufq41));
 }
 
 // bits number in comments are counted [b7, b6, ..., b0]

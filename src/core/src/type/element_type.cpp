@@ -117,23 +117,24 @@ static constexpr std::array<TypeInfo, enum_types_size> types_info = {
     type_info(8 * sizeof(std::string), false, false, false, "string", "string", string_aliases),  // string
     type_info(4, true, true, true, "f4e2m1", "f4e2m1", f4e2m1_aliases),                           // f4e2m1
     type_info(8, true, true, true, "f8e8m0", "f8e8m0", f8e8m0_aliases),                           // f8e8m0
-    type_info(5, false, true, true, "ggufq40", "ggufq40", ggufq40_aliases, 32, 18),
-    type_info(5, false, false, true, "ggufq41", "ggufq41", ggufq41_aliases, 32, 20),
-    type_info(6, false, true, true, "ggufq50", "ggufq50", ggufq50_aliases, 32, 22),
-    type_info(6, false, false, true, "ggufq51", "ggufq51", ggufq51_aliases, 32, 24),
-    type_info(9, false, true, true, "ggufq80", "ggufq80", ggufq80_aliases, 32, 34),
-    type_info(9, false, true, true, "ggufq81", "ggufq81", ggufq81_aliases, 32, 36),
-    type_info(3, false, false, true, "ggufq2k", "ggufq2k", ggufq2k_aliases, 256, 84),
-    type_info(4, false, true, true, "ggufq3k", "ggufq3k", ggufq3k_aliases, 256, 110),
-    type_info(5, false, false, true, "ggufq4k", "ggufq4k", ggufq4k_aliases, 256, 144),
-    type_info(6, false, false, true, "ggufq5k", "ggufq5k", ggufq5k_aliases, 256, 176),
-    type_info(7, false, true, true, "ggufq6k", "ggufq6k", ggufq6k_aliases, 256, 210),
-    type_info(10, false, true, true, "ggufq8k", "ggufq8k", ggufq8k_aliases, 256, 292),
-    type_info(5, false, true, true, "ggufmxfp4", "ggufmxfp4", ggufmxfp4_aliases, 32, 17),
-    type_info(2, false, true, true, "ggufq10", "ggufq10", ggufq10_aliases, 128, 18),
-    type_info(3, false, true, true, "ggufq20", "ggufq20", ggufq20_aliases, 64, 18),
-    type_info(3, false, true, true, "ggufpq20", "ggufpq20", ggufpq20_aliases, 128, 34),
-    type_info(2, false, true, true, "ggufptq10", "ggufptq10", ggufptq10_aliases, 128, 28)};
+    type_info(5, false, false, true, "ggufq40", "ggufq40", ggufq40_aliases, 32, 18),              // ggufq40
+    type_info(5, false, false, true, "ggufq41", "ggufq41", ggufq41_aliases, 32, 20),              // ggufq41
+    type_info(6, false, false, true, "ggufq50", "ggufq50", ggufq50_aliases, 32, 22),              // ggufq50
+    type_info(6, false, false, true, "ggufq51", "ggufq51", ggufq51_aliases, 32, 24),              // ggufq51
+    type_info(9, false, false, true, "ggufq80", "ggufq80", ggufq80_aliases, 32, 34),              // ggufq80
+    type_info(9, false, false, true, "ggufq81", "ggufq81", ggufq81_aliases, 32, 36),              // ggufq81
+    type_info(3, false, false, true, "ggufq2k", "ggufq2k", ggufq2k_aliases, 256, 84),             // ggufq2k
+    type_info(4, false, false, true, "ggufq3k", "ggufq3k", ggufq3k_aliases, 256, 110),            // ggufq3k
+    type_info(5, false, false, true, "ggufq4k", "ggufq4k", ggufq4k_aliases, 256, 144),            // ggufq4k
+    type_info(6, false, false, true, "ggufq5k", "ggufq5k", ggufq5k_aliases, 256, 176),            // ggufq5k
+    type_info(7, false, false, true, "ggufq6k", "ggufq6k", ggufq6k_aliases, 256, 210),            // ggufq6k
+    type_info(10, false, false, true, "ggufq8k", "ggufq8k", ggufq8k_aliases, 256, 292),           // ggufq8k
+    type_info(5, false, false, true, "ggufmxfp4", "ggufmxfp4", ggufmxfp4_aliases, 32, 17),        // ggufmxfp4
+    type_info(2, false, false, true, "ggufq10", "ggufq10", ggufq10_aliases, 128, 18),             // ggufq10
+    type_info(3, false, false, true, "ggufq20", "ggufq20", ggufq20_aliases, 64, 18),              // ggufq20
+    type_info(3, false, false, true, "ggufpq20", "ggufpq20", ggufpq20_aliases, 128, 34),          // ggufpq20
+    type_info(2, false, false, true, "ggufptq10", "ggufptq10", ggufptq10_aliases, 128, 28),       // ggufptq10
+};
 
 constexpr bool validate_types_info(decltype(types_info)& info, size_t i = 0) {
     return i >= info.size() ? true : info[i].is_valid() ? validate_types_info(info, i + 1) : false;
