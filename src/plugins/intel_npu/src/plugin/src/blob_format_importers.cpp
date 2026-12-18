@@ -222,23 +222,9 @@ public:
 
 private:
     /**
-     * @brief Decrypts the compiler main schedule if a decryption callback was received.
+     * @brief No operation. The raw blob should never be encrypted, there's no use case for that.
      */
-    void decrypt_schedules() override {
-        const bool is_null_decryption = !(m_config.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
-                                          m_config.get<CACHE_ENCRYPTION_CALLBACKS>().decrypt != nullptr);
-        if (is_null_decryption) {
-            m_logger.debug("No decryption callback found");
-            return;
-        }
-
-        m_logger.warning(
-            "Received decryption callback, but metadata parsing is skipped and cannot determine if blob was "
-            "encrypted or not.");
-
-        m_logger.debug(DECRYPTING_PAYLOAD_MESSAGE.data());
-        utils::decrypt_payload(m_main_schedule, m_config.get<CACHE_ENCRYPTION_CALLBACKS>().decrypt, m_logger);
-    }
+    void decrypt_schedules() override {}
 
     ov::Tensor extract_main_schedule() const override {
         return m_main_schedule;

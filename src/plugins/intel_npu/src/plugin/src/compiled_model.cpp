@@ -145,32 +145,11 @@ void CompiledModel::export_model(std::ostream& stream) const {
         return;
     }
 
-    if (!(config.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
-          config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt != nullptr)) {
-        // Plain raw blob
-        _graph->export_main_blob([&stream](ov::util::MemoryView data) {
-            stream.write(reinterpret_cast<const char*>(data.data()), data.size());
-            OPENVINO_ASSERT(stream, "Stream invalidated during blob writing");
-        });
-        return;
-    }
-
-    // Encrypted raw blob
-    std::string encryptedPayload;
-    {
-        std::string tmpPlainPayload;
-        {
-            std::stringstream tmpStream;
-            _graph->export_main_blob([&tmpStream](ov::util::MemoryView data) {
-                tmpStream.write(reinterpret_cast<const char*>(data.data()), data.size());
-                OPENVINO_ASSERT(tmpStream, "Stream invalidated during blob writing");
-            });                                 // +1x blob size
-            tmpPlainPayload = tmpStream.str();  // +2x blob size
-        }  // -1x blob size when deallocating temporary stringstream
-        encryptedPayload = config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt(tmpPlainPayload);  // +2x blob size
-    }  // -1x blob size when deallocating temporary blob string
-
-    stream.write(encryptedPayload.c_str(), encryptedPayload.size());
+    // Plain raw blob. It should never be encrypted, there's no use case for that.
+    _graph->export_main_blob([&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, "Stream invalidated during blob writing");
+    });
 }
 
 std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
