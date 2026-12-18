@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-18-08-39-00-000-50247630967",
+  "timestamp": "2026-12-18T08:39:00Z",
+  "run_id": "50247630967",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50247630967",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "e4000d27e43bb9aefc3c586b710f3a46ed436696",
+  "pr_number": "40045",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40045",
+  "author": "azhai219",
+  "category": "Configuration",
+  "title": "Conformance Artifacts pack step fails: tar archives conformance_artifacts.tar.gz while pigz is writing it",
+  "signature": "tar: <file>: file changed as we read it|Configuration",
+  "signature_hash": "0f46479703bc9762",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Conformance (OP)",
+      "conclusion": "failure",
+      "symptom": "Pack Conformance Artifacts step exits 1 after tar reports conformance_artifacts.tar.gz changed while being read; the conformance run itself completed and its report was written."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check fails only because Conformance (OP) failed."
+    }
+  ],
+  "key_errors": [
+    "~~~text\nCPU_logs/logs/hash_table.csv\nconformance_artifacts.tar.gz\ntar: conformance_artifacts.tar.gz: file changed as we read it\nmodels/\nmodels/conformance_ir_files.lst\n~~~",
+    "~~~text\n2026-12-18T08:12:40.8523528Z   tar -cvf - * | pigz > ${CONFORMANCE_ARTIFACTS_DIR}/conformance_artifacts.tar.gz\n2026-12-18T08:12:42.5003200Z ##[error]Process completed with exit code 1.\n~~~",
+    "~~~text\n2026-12-18T08:00:28.7420068Z ERROR:conformance_utilities:/__w/openvino does not contain applicable directories to pattern: bin\n~~~"
+  ],
+  "root_cause": "The 'Pack Conformance Artifacts' step runs `tar -cvf - * | pigz > ${CONFORMANCE_ARTIFACTS_DIR}/conformance_artifacts.tar.gz` inside CONFORMANCE_ARTIFACTS_DIR, so the output archive lives in the directory being archived. Bash expands the `*` glob in the tar subshell and creates the redirect target in the pigz subshell; when the redirect wins the race, the partially written conformance_artifacts.tar.gz is included in the listing. GNU tar then reads the file while it grows and exits 1 with 'file changed as we read it'. Under the step's `bash -e -o pipefail`, that exit status fails the step even though the archive was produced and the upload succeeded. The 'ERROR:conformance_utilities ... does not contain applicable directories to pattern: bin' lines are informational and not the failure. The race is intermittent: recent master runs of this workflow passed, which is consistent with a timing-dependent failure rather than a deterministic one. The same step shape is in the API pack step (ubuntu_22.yml around line 323).",
+  "reproduction_steps": "N/A (CI-only; depends on the run's CONFORMANCE_ARTIFACTS_DIR contents and scheduling). A local attempt with 40 iterations of `tar -cvf - * | gzip > conformance_artifacts.tar.gz` in a copy of the workflow directory did not reproduce the warning, so the race is timing-dependent.",
+  "recommended_actions": [
+    "In .github/workflows/ubuntu_22.yml, both 'Pack Conformance Artifacts' steps (OP around line 296 and API around line 323): write the archive outside the archived directory, for example to ${RUNNER_TEMP}, then move it into ${CONFORMANCE_ARTIFACTS_DIR} after tar completes.",
+    "Alternatively, exclude the output from the archive with `tar -cvf - --exclude=conformance_artifacts.tar.gz *`. This is a smaller change but still leaves the output inside the directory being archived.",
+    "Optionally audit the other `tar -cvf - * | pigz` steps in job_build_linux.yml, mac_arm64.yml and linux_riscv.yml. Those write to BUILD_DIR rather than the archived directory, so they are not affected by this race."
+  ],
+  "prevention_strategies": "Never write a tar output file into the directory that tar archives. Write archives to RUNNER_TEMP or a sibling directory and move them afterwards. Keep `pipefail` in mind: any non-zero tar warning fails the step even when the artifact is complete.",
+  "historical_context": "No prior pattern record or investigation matched 'file changed as we read it' or 'Pack Conformance Artifacts'. Related but distinct recent entries exist (for example 0ee6d732 ARM64 cache, 80cfa127 Windows linker OOM); none involve tar."
+}

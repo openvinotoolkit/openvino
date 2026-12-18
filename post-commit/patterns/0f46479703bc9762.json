@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "tar: <file>: file changed as we read it|Configuration",
+  "signature_hash": "0f46479703bc9762",
+  "title": "Conformance Artifacts pack step fails: tar archives conformance_artifacts.tar.gz while pigz is writing it",
+  "category": "Configuration",
+  "count": 1,
+  "first_seen": "2026-12-18T08:39:00Z",
+  "last_seen": "2026-12-18T08:39:00Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50247630967"
+  ],
+  "affected_commits": [
+    "e4000d27e43bb9aefc3c586b710f3a46ed436696"
+  ],
+  "recent_timestamps": [
+    "2026-12-18T08:39:00Z"
+  ]
+}
