@@ -37,15 +37,18 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
     static const auto no_hadamard_input = [](const program_node& node) {
         return node.as<fully_connected>().get_primitive()->hadamard_block == 0;
     };
+#if OV_GPU_WITH_OCL && defined(OV_GPU_WITH_OCL_RT)
+    static const auto gguf_supports_weights = [](const program_node& node) {
+        const auto& device = node.get_program().get_engine().get_device_info();
+        return node.get_dependency(1).is_constant() && device.supports_fp16 &&
+               device.supports_intel_required_subgroup_size;
+    };
+#endif
 
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
     #if OV_GPU_WITH_OCL && defined(OV_GPU_WITH_OCL_RT)
-        OV_GPU_CREATE_INSTANCE_OCL(ocl::FCGGUFOpt, shape_types::static_shape,
-            [](const program_node& node) {
-                const auto& device = node.get_program().get_engine().get_device_info();
-                return node.get_dependency(1).is_constant() && device.supports_fp16 &&
-                       device.supports_intel_required_subgroup_size;
-            })
+        OV_GPU_CREATE_INSTANCE_OCL(ocl::FCGGUFOpt, shape_types::static_shape, gguf_supports_weights)
+        OV_GPU_CREATE_INSTANCE_OCL(ocl::FCGGUFOpt, shape_types::dynamic_shape, gguf_supports_weights)
     #endif
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::dynamic_shape)
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::static_shape)

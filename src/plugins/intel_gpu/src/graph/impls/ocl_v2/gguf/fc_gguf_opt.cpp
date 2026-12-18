@@ -15,6 +15,18 @@ namespace {
 
 constexpr size_t subgroup_size = 16;
 
+const char* gguf_format_flag(element::Type type) {
+    if (type == element::gguf_q8_0)
+        return "GGUF_IS_Q8_0";
+    if (type == element::gguf_q4_k)
+        return "GGUF_IS_Q4_K";
+    if (type == element::gguf_q5_k)
+        return "GGUF_IS_Q5_K";
+    if (type == element::gguf_q6_k)
+        return "GGUF_IS_Q6_K";
+    return nullptr;
+}
+
 class FCGGUFOptGenerator : public KernelGenerator {
 public:
     FCGGUFOptGenerator() : KernelGenerator("fc_gguf_opt") {}
@@ -26,6 +38,8 @@ protected:
         const auto input_type = params.get_input_layout(0).data_type;
         const auto output_type = params.get_output_layout(0).data_type;
         const element::Type weight_type(params.get_input_layout(1).data_type);
+        jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
+        jit.make("OPTIONAL_SHAPE_INFO_TENSOR", "");
         jit.add(make_type_jit_constants("INPUT0", input_type));
         jit.add(make_type_jit_constants("OUTPUT", output_type));
         jit.make("INPUT0_GET_INDEX(b,f,y,x)", "((b) * K_SIZE + (f))");
@@ -39,7 +53,9 @@ protected:
         jit.make("GGUF_BLOCK_BYTES", weight_type.block_byte_size());
         jit.make("SG_SIZE", subgroup_size);
         jit.make("NROW", 1);
-        jit.make("GGUF_IS_Q8_0", 1);
+        const auto* format_flag = gguf_format_flag(weight_type);
+        OPENVINO_ASSERT(format_flag, "[GPU] fc_gguf_opt: unsupported weight type ", weight_type);
+        jit.make(format_flag, 1);
         jit.make("HAS_FUSED_OPS", 0);
         jit.make("HAS_FUSED_OPS_DECLS", 0);
         return jit;
@@ -53,7 +69,14 @@ protected:
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            if (params.is_dynamic()) {
+                return;
+            }
             const auto output = params.get_output_layout(0).get_shape();
+            const auto width = params.get_input_layout(1).get_shape()[1];
+            OPENVINO_ASSERT(output[0] > 0 &&
+                                output[0] <= std::numeric_limits<int>::max() / std::max(width, output[1]),
+                            "[GPU] fc_gguf_opt: unsupported row count for 32-bit addressing");
             kd.params.workGroups.global = {output[1] * subgroup_size, output[0], 1};
             kd.params.workGroups.local = {subgroup_size, 1, 1};
         }};
@@ -92,25 +115,28 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto& weights = node.get_input_layout(1);
     const auto& output = node.get_output_layout(0);
     const auto is_contiguous = [](const cldnn::layout& value) {
-        return value.is_static() && value.get_partial_shape().rank() == 2 && !value.data_padding &&
+        return value.get_partial_shape().rank() == 2 && !value.data_padding &&
                value.format == cldnn::format::bfyx;
     };
     const auto is_float = [](element::Type type) { return type == element::f16 || type == element::f32; };
-    if (weights.data_type != element::gguf_q8_0 || !is_float(input.data_type) || !is_float(output.data_type) ||
-        !is_contiguous(input) || !is_contiguous(weights) || !is_contiguous(output)) {
+    const element::Type weight_type(weights.data_type);
+    if (!gguf_format_flag(weight_type) || !is_float(input.data_type) || !is_float(output.data_type) ||
+        !is_contiguous(input) || !weights.is_static() || !is_contiguous(weights) || !is_contiguous(output)) {
         return false;
     }
 
     const auto prim = node.as<cldnn::fully_connected>().get_primitive();
-    const auto activation_shape = input.get_shape();
+        const auto& activation_shape = input.get_partial_shape();
     const auto weight_shape = weights.get_shape();
-    const auto output_shape = output.get_shape();
+        const auto& output_shape = output.get_partial_shape();
     return prim->weights_transposed && prim->weights_layout == op::FcWeightsLayout::NK && !prim->bias.is_valid() &&
            !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 && node.get_fused_primitives().empty() &&
-           activation_shape[0] > 0 && weight_shape[0] > 0 && weight_shape[1] > 0 && weight_shape[1] % 32 == 0 &&
-           activation_shape[1] == weight_shape[1] && output_shape[0] == activation_shape[0] &&
-           output_shape[1] == weight_shape[0] && input.count() <= std::numeric_limits<int>::max() &&
-           weights.count() <= std::numeric_limits<int>::max() && output.count() <= std::numeric_limits<int>::max();
+            activation_shape[0].get_min_length() > 0 && weight_shape[0] > 0 && weight_shape[1] > 0 &&
+           weight_shape[1] % weight_type.block_elem_count() == 0 &&
+            activation_shape[1] == ov::Dimension(weight_shape[1]) && output_shape[0] == activation_shape[0] &&
+            output_shape[1] == ov::Dimension(weight_shape[0]) && weights.count() <= std::numeric_limits<int>::max() &&
+            (!input.is_static() || input.count() <= std::numeric_limits<int>::max()) &&
+            (!output.is_static() || output.count() <= std::numeric_limits<int>::max());
 }
 
 std::unique_ptr<cldnn::primitive_impl> FCGGUFOpt::create_impl(const cldnn::program_node&, const RuntimeParams& params) const {

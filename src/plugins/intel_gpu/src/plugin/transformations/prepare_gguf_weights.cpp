@@ -201,11 +201,12 @@ bool can_execute_native_gguf_weights(const Model& model, bool opencl_fp16, bool 
                 continue;
             }
             const auto& activation = matmul->get_input_partial_shape(0);
-            if (!required_subgroup_size || weight->get_gguf_type() != gguf::GGUF_TYPE_Q8_0 ||
-                !activation.is_static() || activation.rank() != 2 || activation[0].get_length() == 0 ||
-                shape_size(activation.to_shape()) > std::numeric_limits<int>::max() ||
-                shape_size(weight->get_output_shape(0)) > std::numeric_limits<int>::max() ||
-                shape_size(matmul->get_output_shape(0)) > std::numeric_limits<int>::max()) {
+            const auto weight_shape = weight->get_output_shape(0);
+            if (!required_subgroup_size || activation.rank() != 2 || activation[0].get_min_length() == 0 ||
+                activation[1] != Dimension(weight_shape[1]) ||
+                shape_size(weight_shape) > std::numeric_limits<int>::max() ||
+                activation[0].get_min_length() >
+                    std::numeric_limits<int>::max() / std::max(weight_shape[0], weight_shape[1])) {
                 return false;
             }
         } else if (const auto gather = as_type_ptr<ov::op::v8::Gather>(node);
