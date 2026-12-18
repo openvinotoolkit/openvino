@@ -177,6 +177,7 @@ sycl_kernel_builder::sycl_kernel_builder(const sycl_device& device)
 
     cldnn::sycl::sycl_kernel::create_kernels(
         _device.get_context(),
+        _device.get_device(),
         std::make_shared<const std::vector<std::byte>>(std::move(spirv)),
         std::make_shared<const std::string>(std::move(build_log)),
         out);

@@ -294,7 +294,7 @@ To tune a new GPU or network:
 4. **Add the winners** to `gemv_tile()`, `mt_tile()` or `int8_tile()` (the
    integrated or discrete table, or a new table selected from
    `device_info.arch`), then check the end-to-end tokens and speed with the
-   benchmark from the Bonsai 2 guide.
+   benchmark from the [Bonsai 2 guide](ternocl_int2_bonsai2_from_scratch.md).
 
 ---
 
@@ -304,9 +304,10 @@ Bonsai 2 stores its ternary weights in a rotated basis: every folded
 projection expects its input `x` replaced by `H_B (s * x) / sqrt(B)`, per
 B-wide block along K with a fixed `+-1` sign vector `s`. B comes from the checkpoint
 (`prism.hadamard.block_size`): 512 for Bonsai 2 2B and 4B, 1024 for 27B, 4096 for 9B.
-In the IR this arrives as `[Multiply(s)] -> Reshape(..., K/B, B) -> MatMul(H_B) -> Reshape(..., K)`
-in front of the compressed FC (produced by `tools/int2_bonsai/bonsai2_gguf_to_ir.py`). The
-Reshapes are absent when K = B.
+In the model this arrives as `[Multiply(s)] -> Reshape(..., K/B, B) -> MatMul(H_B) -> Reshape(..., K)`
+in front of the compressed FC: the GGUF frontend emits it for every `u2` projection that the
+checkpoint's `prism.hadamard.*` metadata marks as rotated (`apply_hadamard()` in
+`src/frontends/gguf/src/utils.cpp`). The Reshapes are absent when K = B.
 
 `FuseHadamardIntoFC` (registered after the horizontal FC fusion, so a merged
 gate/up FC absorbs the shared rotation once) recognises the chain, verifies the
