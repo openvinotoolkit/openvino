@@ -60,8 +60,12 @@ private:
     // The input shape used to select the implementation. Undefined dimensions are replaced by dummy ones.
     Shape getInputShapeForSelection() const;
 #if defined(OV_CPU_WITH_ACL)
-    // Whether the ACL executor supports this pooling with the given output precision.
-    bool isSupportedByAcl(const Shape& srcShape, const ov::element::Type& dstPrecision) const;
+    bool useCeilTorchReference = false;
+    void executeCeilTorchReference();
+    // Whether the ACL executor supports this pooling with the given precisions.
+    bool isSupportedByAcl(const Shape& srcShape,
+                          const ov::element::Type& srcPrecision,
+                          const ov::element::Type& dstPrecision) const;
 #endif
     dnnl::algorithm getPoolingAlgorithm() const;
     dnnl::pooling_forward::primitive_desc createDescriptorInternal(const dnnl::memory::desc& in_candidate,

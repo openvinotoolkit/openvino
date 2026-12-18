@@ -67,6 +67,38 @@ using namespace dnnl;
 namespace ov::intel_cpu::node {
 namespace {
 
+#if defined(OV_CPU_WITH_ACL)
+bool needsF32AvgPool(const PoolingAttrs& attrs, const ov::element::Type& srcPrecision) {
+    // ACL CPU pooling ignores fp_mixed_precision and sums FP16 in FP16. Promote large 2D windows;
+    // keep the existing small-window paths (up to the common 3x3 window area).
+    constexpr ptrdiff_t smallWindowArea = 9;
+    return attrs.algorithm == Algorithm::PoolingAvg && srcPrecision == ov::element::f16 && attrs.kernel.size() == 2 &&
+           attrs.kernel[0] > 0 && attrs.kernel[1] > 0 && attrs.kernel[0] > smallWindowArea / attrs.kernel[1];
+}
+
+struct AvgPoolWindow {
+    ptrdiff_t start;
+    ptrdiff_t begin;
+    ptrdiff_t end;
+    ptrdiff_t divisor;
+};
+
+AvgPoolWindow getAvgPoolWindow(const PoolingAttrs& attrs, size_t axis, size_t output, size_t input) {
+    const auto start = static_cast<ptrdiff_t>(output) * attrs.stride[axis] - attrs.data_pad_begin[axis];
+    const auto dilation = attrs.dilation[axis];
+    const auto kernel = attrs.kernel[axis];
+    const auto inputEnd = static_cast<ptrdiff_t>(input);
+    // Convert an exclusive coordinate limit to a kernel tap index, clamped to the window.
+    const auto tapAtOrAfter = [&](ptrdiff_t limit) {
+        return limit > start ? std::min(kernel, 1 + (limit - start - 1) / dilation) : 0;
+    };
+    return {start,
+            tapAtOrAfter(0),
+            tapAtOrAfter(inputEnd),
+            tapAtOrAfter(inputEnd + attrs.data_pad_end[axis])};
+}
+#endif
+
 struct PoolingKey {
     DnnlMemoryDescCPtr inp;
     DnnlMemoryDescCPtr out;
@@ -323,7 +355,9 @@ Shape Pooling::getInputShapeForSelection() const {
 }
 
 #if defined(OV_CPU_WITH_ACL)
-bool Pooling::isSupportedByAcl(const Shape& srcShape, const ov::element::Type& dstPrecision) const {
+bool Pooling::isSupportedByAcl(const Shape& srcShape,
+                              const ov::element::Type& srcPrecision,
+                              const ov::element::Type& dstPrecision) const {
     const auto& childShape = getOutputShapeAtPort(0);
     // WA: we may specify any layout here (NCHW or NHWC) since both are supported by ACL
     arm_compute::DataLayout dataLayout =
@@ -331,7 +365,7 @@ bool Pooling::isSupportedByAcl(const Shape& srcShape, const ov::element::Type& d
     arm_compute::TensorInfo srcTensorInfo =
         arm_compute::TensorInfo(shapeCast(srcShape.getDims()),
                                 1,
-                                convertToQuantizedType(precisionToAclDataType(getOriginalInputPrecisionAtPort(0))),
+                                convertToQuantizedType(precisionToAclDataType(srcPrecision)),
                                 dataLayout);
     arm_compute::TensorInfo dstTensorInfo = arm_compute::TensorInfo(
         shapeCast(isDynamicNode() ? MemoryDescUtils::makeDummyShape(childShape).getDims() : childShape.getDims()),
@@ -388,9 +422,39 @@ void Pooling::getSupportedDescriptors() {
     inShape = getInputShapeForSelection();
 
 #if defined(OV_CPU_WITH_ACL)
-    useACL =
-        isSupportedByAcl(inShape,
-                         fusedWith.empty() ? outputPrecision : fusedWith.back()->getOriginalOutputPrecisionAtPort(0));
+    if (needsF32AvgPool(poolingAttrs, inputPrecision)) {
+        // Use the original ACL padding for include-pad CEIL_TORCH. oneDNN's effective right/bottom
+        // padding can extend the last window's divisor beyond the actual padded input.
+        if (poolingAttrs.rounding == op::RoundingType::CEIL_TORCH && !poolingAttrs.exclude_pad) {
+            // ACL implements CEIL, not CEIL_TORCH. For dynamic shapes, require each last window to start
+            // inside the input plus begin padding for any concrete input size.
+            const bool hasStableRounding =
+                !isDynamicNode() || (!poolingAttrs.auto_pad &&
+                                     poolingAttrs.data_pad_end[0] <= poolingAttrs.kernel[0] - poolingAttrs.stride[0] &&
+                                     poolingAttrs.data_pad_end[1] <= poolingAttrs.kernel[1] - poolingAttrs.stride[1]);
+            useACL = hasStableRounding && isSupportedByAcl(inShape, inputPrecision, outputPrecision) &&
+                     isSupportedByAcl(inShape, ov::element::f32, ov::element::f32);
+            // Do not configure ACL on a dummy shape when its CEIL output can differ at runtime.
+            // The FP32 reference path uses the actual output shape and retains the original padding.
+            useCeilTorchReference = !useACL;
+        }
+        // oneDNN can also dispatch to ACL. Use FP32 descriptors so that even that path accumulates in FP32.
+        // The graph inserts any required reorders around this node; the model's inference hint is unchanged.
+        inputPrecision = ov::element::f32;
+        outputPrecision = ov::element::f32;
+        // AvgPool-16 may leave the default dilations unspecified; oneDNN needs a value for each axis.
+        if (!useACL && poolingAttrs.dilation.empty()) {
+            poolingAttrs.dilation.resize(poolingAttrs.kernel.size(), 1);
+        }
+        if (useCeilTorchReference) {
+            return;
+        }
+    } else {
+        useACL = isSupportedByAcl(inShape,
+                                  inputPrecision,
+                                  fusedWith.empty() ? outputPrecision
+                                                    : fusedWith.back()->getOriginalOutputPrecisionAtPort(0));
+    }
 #endif
     if (useACL) {
         return;
@@ -489,6 +553,16 @@ void Pooling::getSupportedDescriptors() {
 }
 
 void Pooling::prepareParams() {
+#if defined(OV_CPU_WITH_ACL)
+    if (useCeilTorchReference) {
+        if (isDynamicNode() && poolingAttrs.auto_pad) {
+            poolingAttrs.data_pad_begin = shapeInference->get_pads_begin();
+            poolingAttrs.data_pad_end = shapeInference->get_pads_end();
+        }
+        return;
+    }
+#endif
+
     auto* selected_pd = getSelectedPrimitiveDescriptor();
     CPU_NODE_ASSERT(selected_pd, "did not set preferable primitive descriptor");
 
@@ -595,6 +669,12 @@ void Pooling::prepareParams() {
 }
 
 void Pooling::execute(const dnnl::stream& strm) {
+#if defined(OV_CPU_WITH_ACL)
+    if (useCeilTorchReference) {
+        executeCeilTorchReference();
+        return;
+    }
+#endif
     if (dnnlExecPtr) {
         dnnlExecPtr->exec(primArgs, strm);
     } else if (execPtr) {
@@ -612,6 +692,36 @@ void Pooling::execute(const dnnl::stream& strm) {
         CPU_NODE_THROW("doesn't have an initialized executor");
     }
 }
+
+#if defined(OV_CPU_WITH_ACL)
+void Pooling::executeCeilTorchReference() {
+    const auto& in = getSrcMemoryAtPort(0)->getStaticDims();
+    const auto& out = getDstMemoryAtPort(0)->getStaticDims();
+    const auto* src = getSrcDataAtPortAs<const float>(0);
+    auto* dst = getDstDataAtPortAs<float>(0);
+    const auto& cpuParallel = context->getCpuParallel();
+
+    cpuParallel->parallel_for3d(out[0], out[1], out[2], [&](size_t n, size_t c, size_t h) {
+        const auto y = getAvgPoolWindow(poolingAttrs, 0, h, in[2]);
+        const auto channel = n * out[1] + c;
+        const auto* srcPlane = src + channel * in[2] * in[3];
+        auto* dstRow = dst + (channel * out[2] + h) * out[3];
+        for (size_t w = 0; w < out[3]; ++w) {
+            const auto x = getAvgPoolWindow(poolingAttrs, 1, w, in[3]);
+            float sum = 0;
+            for (auto ky = y.begin; ky < y.end; ++ky) {
+                const auto* srcRow = srcPlane + (y.start + ky * poolingAttrs.dilation[0]) * in[3];
+                for (auto kx = x.begin; kx < x.end; ++kx) {
+                    sum += srcRow[x.start + kx * poolingAttrs.dilation[1]];
+                }
+            }
+            // Include taps in the explicit padded extent, not the implicit extension used for ceil rounding.
+            const auto divisor = static_cast<float>(y.divisor) * static_cast<float>(x.divisor);
+            dstRow[w] = divisor != 0 ? sum / divisor : 0.F;
+        }
+    });
+}
+#endif
 
 void Pooling::executeDynamicImpl(const dnnl::stream& strm) {
     execute(strm);
@@ -631,9 +741,10 @@ bool Pooling::canFuse(const NodePtr& node) const {
         return false;
     }
 #if defined(OV_CPU_WITH_ACL)
-    // A pooling that the ACL executor does not support runs on the oneDNN reference pooling.
-    // This is the same check that getSupportedDescriptors uses to select the executor.
-    if (!isSupportedByAcl(getInputShapeForSelection(), node->getOriginalOutputPrecisionAtPort(0))) {
+    // Keep FakeQuantize separate when promoting AvgPool or when the ACL executor cannot handle the fused node.
+    const auto srcPrecision = getOriginalInputPrecisionAtPort(0);
+    if (needsF32AvgPool(poolingAttrs, srcPrecision) ||
+        !isSupportedByAcl(getInputShapeForSelection(), srcPrecision, node->getOriginalOutputPrecisionAtPort(0))) {
         return false;
     }
     // ACL int8 pooling takes a single destination scale and zero point, so only a per-tensor FakeQuantize whose
@@ -723,7 +834,21 @@ void Pooling::initSupportedPrimitiveDescriptors() {
         return;
     }
 
+#if defined(OV_CPU_WITH_ACL)
+    if (useCeilTorchReference) {
+        addSupportedPrimDesc({{LayoutType::ncsp, ov::element::f32, false, -1}},
+                             {{LayoutType::ncsp, ov::element::f32, false, -1}},
+                             impl_desc_type::ref_any);
+        return;
+    }
+#endif
+
     if (useACL) {
+#if defined(OV_CPU_WITH_ACL)
+        const bool promoteAvgPool = needsF32AvgPool(poolingAttrs, getOriginalInputPrecisionAtPort(0));
+#else
+        constexpr bool promoteAvgPool = false;
+#endif
         const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
         auto pushDesc = [&](LayoutType format) {
             NodeConfig config;
@@ -732,16 +857,19 @@ void Pooling::initSupportedPrimitiveDescriptors() {
 
             std::vector<MemoryDescPtr> srcMemoryDescs;
             for (size_t i = 0; i < config.inConfs.size(); i++) {
+                const auto inputPrecision = promoteAvgPool ? ov::element::f32 : getOriginalInputPrecisionAtPort(i);
                 config.inConfs[i].setMemDesc(
-                    creatorsMap.at(format)->createSharedDesc(getOriginalInputPrecisionAtPort(i),
-                                                             getInputShapeAtPort(i)));
+                    creatorsMap.at(format)->createSharedDesc(inputPrecision, getInputShapeAtPort(i)));
                 srcMemoryDescs.push_back(config.inConfs[i].getMemDesc());
             }
             std::vector<MemoryDescPtr> dstMemoryDescs;
             for (size_t i = 0; i < config.outConfs.size(); i++) {
-                const auto outputPrecision = (i == 0 && !fusedWith.empty())
-                                                 ? fusedWith.back()->getOriginalOutputPrecisionAtPort(0)
-                                                 : getOriginalOutputPrecisionAtPort(i);
+                auto outputPrecision = (i == 0 && !fusedWith.empty())
+                                           ? fusedWith.back()->getOriginalOutputPrecisionAtPort(0)
+                                           : getOriginalOutputPrecisionAtPort(i);
+                if (promoteAvgPool) {
+                    outputPrecision = ov::element::f32;
+                }
                 config.outConfs[i].setMemDesc(
                     creatorsMap.at(format)->createSharedDesc(outputPrecision, getOutputShapeAtPort(i)));
                 dstMemoryDescs.push_back(config.outConfs[i].getMemDesc());
