@@ -910,6 +910,76 @@ TYPED_TEST(non_max_suppression_basic, nms_gather_score_threshold) {
     this->test_nms_gather_score_threshold(false);
 }
 
+// The optimized nms_gather re-binds every output port to the matching input port. When port 0 already aliases input 0 the loop must go on
+// (it used to return), otherwise ports 1 and 2 keep pointing at buffers the producer no longer uses.
+TYPED_TEST(non_max_suppression_basic, nms_gather_rebinds_later_ports_when_port0_unchanged) {
+    auto& engine = tests::get_test_engine();
+
+    auto num_per_class_mem = engine.allocate_memory(layout(data_types::f32, format::bfyx, tensor(batch(1))));
+    tests::set_values(num_per_class_mem, {3.f});
+    auto iou_threshold_mem = engine.allocate_memory(layout(data_types::f32, format::bfyx, tensor(batch(1))));
+    tests::set_values(iou_threshold_mem, {0.4f});
+    auto score_threshold_mem = engine.allocate_memory(layout(data_types::f32, format::bfyx, tensor(batch(1))));
+    tests::set_values(score_threshold_mem, {0.4f});
+
+    const auto l_boxes = this->boxes_layout;
+    const auto l_scores = this->scores_layout;
+
+    topology topo;
+    topo.add(input_layout("boxes", layout{ov::PartialShape{l_boxes.batch(), l_boxes.feature(), l_boxes.spatial(1)}, l_boxes.data_type, l_boxes.format}));
+    topo.add(input_layout("scores", layout{ov::PartialShape{l_scores.batch(), l_scores.feature(), l_scores.spatial(1)}, l_scores.data_type, l_scores.format}));
+    topo.add(data("num_per_class", num_per_class_mem));
+    topo.add(data("iou_threshold", iou_threshold_mem));
+    topo.add(data("score_threshold", score_threshold_mem));
+    topo.add(reorder("reformat_boxes", input_info("boxes"), this->layout_format, this->data_type));
+    topo.add(reorder("reformat_scores", input_info("scores"), this->layout_format, this->data_type));
+
+    auto nms = non_max_suppression("nms",
+                                   input_info("reformat_boxes"),
+                                   input_info("reformat_scores"),
+                                   this->batch_size * this->classes_num * this->boxes_num,
+                                   false,
+                                   true,
+                                   "num_per_class",
+                                   "iou_threshold",
+                                   "score_threshold",
+                                   "", "", "", 3);
+    nms.output_data_types = {optional_data_type{}, optional_data_type{this->data_type}, optional_data_type{}};
+    nms.output_paddings = {padding(), padding(), padding()};
+    topo.add(nms);
+    topo.add(non_max_suppression_gather("nms_gather", {input_info("nms", 0), input_info("nms", 1), input_info("nms", 2)}, 3));
+    topo.add(reorder("plane_nms0", input_info("nms_gather", 0), format::bfyx, cldnn::data_types::i32));
+    topo.add(reorder("plane_nms1", input_info("nms_gather", 1), format::bfyx, this->data_type));
+    topo.add(reorder("plane_nms2", input_info("nms_gather", 2), format::bfyx, cldnn::data_types::i32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    cldnn::network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+    net->set_input_data("boxes", this->get_boxes_memory(engine));
+    net->set_input_data("scores", this->get_scores_memory(engine));
+    net->execute();
+
+    auto nms_inst = net->get_primitive("nms");
+    auto gather_inst = net->get_primitive("nms_gather");
+    ASSERT_TRUE(gather_inst->can_be_optimized());
+    for (size_t i = 0; i < 3; ++i) {
+        ASSERT_TRUE(engine.is_the_same_buffer(gather_inst->output_memory(i), nms_inst->output_memory(i))) << "precondition, port " << i;
+    }
+
+    // the producer re-binds ports 1 and 2 to new buffers while port 0 stays as it is
+    for (size_t i = 1; i < 3; ++i) {
+        auto fresh = engine.allocate_memory(nms_inst->output_memory(i).get_layout());
+        nms_inst->set_output_memory(fresh, false, i);
+    }
+    gather_inst->update_output_memory();
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(engine.is_the_same_buffer(gather_inst->output_memory(i), nms_inst->output_memory(i)))
+            << "nms_gather output port " << i << " does not follow its input after update_output_memory";
+    }
+}
+
 TYPED_TEST(non_max_suppression_basic, soft_nms_sigma) {
     this->test_soft_nms_sigma(false);
 }
