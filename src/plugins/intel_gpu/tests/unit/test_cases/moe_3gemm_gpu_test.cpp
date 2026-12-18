@@ -2807,8 +2807,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128}.with_symmetric_down(),
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 128}.with_shared(data_types::u3, 0).with_symmetric_down(),
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_shared(data_types::u3, 0).with_symmetric_down(),
-                             // u3 gate and up next to a u4 or u8 down (GGUF Q3_K with Q4_K): neither u3 kernel takes them, so decode
-                             // and prefill run on the OneDNN grouped GEMM
+                             // u3 gate and up next to a u4 or u8 down (e.g. int3/int4 mixed precision, one group size): neither u3
+                             // kernel takes them, so decode and prefill run on the OneDNN grouped GEMM
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128}.with_routed_down(data_types::u4),
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 128}.with_routed_down(data_types::u4),
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_routed_down(data_types::u4),

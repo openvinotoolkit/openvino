@@ -611,8 +611,8 @@ INSTANTIATE_TEST_SUITE_P(
                     SharedExpertCase{"RoutedU3SharedU3PerChannel", with_compression(routed_u3, all_gemms({element::u3, true, 0}))},
                     SharedExpertCase{"RoutedU3SharedU3ScalarZeroPoint", with_compression(routed_u3, all_gemms({element::u3, true, 128, element::u3, true}))},
                     SharedExpertCase{"RoutedU3SharedU4", with_compression(routed_u3, {})},
-                    // u3 gate and up next to a down of another type run on the OneDNN grouped GEMM: the routed experts as GGUF
-                    // Q3_K with Q4_K, and the shared one
+                    // u3 gate and up next to a down of another type run on the OneDNN grouped GEMM, in the routed experts (e.g.
+                    // int3/int4 mixed precision, one group size) and in the shared one
                     SharedExpertCase{"RoutedU3GateUpU4Down",
                                      with_compression({GemmCompression{element::u3, true, 128, element::u8},
                                                        GemmCompression{element::u3, true, 128, element::u8},
