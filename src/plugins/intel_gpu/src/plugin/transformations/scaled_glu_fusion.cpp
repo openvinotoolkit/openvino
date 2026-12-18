@@ -31,7 +31,7 @@ ScaledGLUFusion::ScaledGLUFusion() {
     // Only a split of the last axis of an up to 5D tensor into two equal halves, as ov::pass::GLUFusion. A half of 2
     // would select the alternating gate/up layout of the swiglu kernel, so it is left as is.
     auto split_in_halves = [](const ov::Output<ov::Node>& output) {
-        const auto split = output.get_node();
+        auto* const split = output.get_node();
         const auto& in_ps = split->get_input_partial_shape(0);
         const auto split_lengths = ov::as_type_ptr<ov::op::v0::Constant>(split->get_input_node_shared_ptr(2));
         if (split->get_output_size() != 2 || !split_lengths || in_ps.rank().is_dynamic() || in_ps.size() > 5) {

@@ -33,7 +33,7 @@ FuseScalarMultiplyIntoRMS::FuseScalarMultiplyIntoRMS() {
     // Only data with f16 values: their unscaled sum of squares fits the FP32 accumulator of the RMS kernels, while f32
     // values may not. f32 data converted from f16 has f16 values too, e.g. in front of a norm kept in f32.
     auto f16_values = [](const ov::Output<ov::Node>& output) {
-        const auto node = output.get_node();
+        auto* const node = output.get_node();
         if (output.get_element_type() == ov::element::f16) {
             return !ov::is_type<ov::op::v0::Constant>(node);
         }
