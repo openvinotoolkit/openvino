@@ -495,7 +495,7 @@ void ov::npuw::LLMInferRequest::init_lora_states() {
 
 ov::npuw::LLMInferRequest::LLMInferRequest(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled_model)
     : ov::npuw::LLMInferBaseRequest(compiled_model),
-      m_rope_rows(compiled_model->m_rope) {
+      m_rope_filler(compiled_model->m_rope) {
     init_ports();
 
     auto input_ids_port =
@@ -557,9 +557,9 @@ ov::npuw::LLMInferRequest::LLMInferRequest(const std::shared_ptr<ov::npuw::LLMCo
             OPENVINO_ASSERT(res.second, "Duplicate prefill input tensor name across ports: ", name);
         }
     }
-    m_rope_rows.validate_ports(m_prefill_in_ports);
+    m_rope_filler.validate_ports(m_prefill_in_ports);
     for (const auto& variant : m_generate_variant_in_ports) {
-        m_rope_rows.validate_ports(variant.second);
+        m_rope_filler.validate_ports(variant.second);
     }
     for (const auto& output_port : m_prefill_request->get_compiled_model()->outputs()) {
         for (const auto& name : output_port.get_names()) {
@@ -1535,7 +1535,7 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
         });
 
         m_llm_profile["1/prefill:3a.rope_rows"].record([&]() {
-            m_rope_rows.fill_prefill(m_prefill_request, m_prefill_in_ports, m_longrope_long_mode);
+            m_rope_filler.fill(m_prefill_request, m_prefill_in_ports, m_rope_mode);
         });
         m_llm_profile["1/prefill:3b.infer"].record([&]() {
             m_prefill_request->infer();
@@ -1656,7 +1656,7 @@ void ov::npuw::LLMInferRequest::infer_whole_prefill(ov::SoPtr<ov::ITensor> input
     });
 
     m_llm_profile["1/prefill:3a.rope_rows"].record([&]() {
-        m_rope_rows.fill_prefill(m_prefill_request, m_prefill_in_ports, m_longrope_long_mode);
+        m_rope_filler.fill(m_prefill_request, m_prefill_in_ports, m_rope_mode);
     });
     m_llm_profile["1/prefill:3b.infer"].record([&]() {
         m_prefill_request->infer();
@@ -1672,24 +1672,25 @@ void ov::npuw::LLMInferRequest::sync_longrope_mode(const std::shared_ptr<ov::IAs
                                                    const PortsMap& in_ports,
                                                    const ov::SoPtr<ov::ITensor>& position_ids,
                                                    uint32_t num_cached_tokens) {
-    const bool is_long = m_rope_rows.long_mode(position_ids, m_npuw_llm_compiled_model->m_longrope_context_limit);
-    if (is_long == m_longrope_long_mode) {
+    const auto mode =
+        m_npuw_llm_compiled_model->m_rope.mode(position_ids, m_npuw_llm_compiled_model->m_longrope_context_limit);
+    if (mode == m_rope_mode) {
         return;
     }
 
-    if (num_cached_tokens > 0u && m_npuw_llm_compiled_model->m_rope.has_long) {
+    if (num_cached_tokens > 0u && m_npuw_llm_compiled_model->m_rope.has_longrope()) {
         // The KV layouts this rewrite cannot turn are rejected when the model is
         // compiled (see LLMCompiledModel), except when the limit is at or past the KV
         // capacity and only offset positions can cross it. In all cases the strategy
         // checks every live key first and throws rather than leave the cache
-        // half-turned, and m_longrope_long_mode below is only reached once it did not.
+        // half-turned, and m_rope_mode below is only reached once it did not.
         m_llm_profile["longrope:rerotate_kv"].record([&]() {
-            m_kvcache_strategy->rerotate_longrope_keys(request, in_ports, num_cached_tokens, is_long);
+            m_kvcache_strategy->rerotate_longrope_keys(request, in_ports, num_cached_tokens, mode);
         });
     }
 
     // Only now do the cached keys really belong to this mode.
-    m_longrope_long_mode = is_long;
+    m_rope_mode = mode;
 }
 
 void ov::npuw::LLMInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_ids,
@@ -1999,7 +2000,7 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
     });
 
     m_llm_profile["N/generate:1b.rope_rows"].record([&]() {
-        m_rope_rows.fill_generate(m_kvcache_request, m_kvcache_in_ports, m_longrope_long_mode);
+        m_rope_filler.fill_cached(m_kvcache_request, m_kvcache_in_ports, m_rope_mode);
     });
     m_llm_profile["N/generate:2.infer"].record([&]() {
         m_kvcache_request->infer();

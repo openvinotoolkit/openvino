@@ -165,7 +165,7 @@ protected:
     uint64_t m_prefix_caching_max_num_blocks = 0;
     uint64_t m_longrope_context_limit = 0;
 
-    ov::npuw::rope::HostRope m_rope;
+    ov::npuw::rope::ModelRope m_rope;
 
     // Continuous prefill is on whenever this compiled model can serve it, unless
     // NPUW_LLM_ENABLE_CONTINUOUS_PREFILL is set to NO. Resolved once after compilation

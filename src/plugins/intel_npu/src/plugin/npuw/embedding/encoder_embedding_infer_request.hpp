@@ -29,7 +29,7 @@ private:
     std::unordered_map<std::string, ov::Output<const ov::Node>> m_prefill_in_ports;
 
     std::shared_ptr<ov::IAsyncInferRequest> m_prefill_request;
-    rope::Feeder m_rope_rows;
+    rope::RowFiller m_rope_filler;
 
     // The compiled encoder's own output tensor, returned to the caller unchanged: it is already
     // sized [1, max_prompt_size, hidden], so there is nothing to copy it into.

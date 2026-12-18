@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "llm_rope_rows.hpp"
+#include "llm_rope_filler.hpp"
 #include "openvino/core/descriptor/output.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
@@ -40,11 +40,14 @@ struct ModeDelta {
 //   k' = k * (cos_new + i*sin_new) / (cos_old + i*sin_old)
 //
 // The quotient - rather than the plain difference of the two angles - is what inverts
-// the f16 table values the graph actually used, whose magnitude is only approximately
+// the f16 coefficient rows the graph actually used, whose magnitude is only approximately
 // one.
 //
 // Returns an empty delta (half == 0) when the two modes share their coefficients.
-ModeDelta make_mode_delta(const rope::BlockDesc& lr, int64_t first_position_id, uint32_t num_tokens, bool to_long);
+ModeDelta make_mode_delta(const rope::CosSinSpec& spec,
+                          int64_t first_position_id,
+                          uint32_t num_tokens,
+                          rope::RopeMode mode);
 
 // One past-key tensor resolved down to what the rewrite actually walks: a host pointer
 // plus the plane/row geometry derived from its shape. Produced by check_key_tensor(),
@@ -102,11 +105,11 @@ void rerotate_keys(const ov::SoPtr<ov::ITensor>& tensor, uint32_t seq_dim, uint3
 void rerotate_cached_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                           const PortsMap& in_ports,
                           const std::vector<std::string>& past_kv_names,
-                          const rope::BlockDesc& lr,
+                          const rope::CosSinSpec& spec,
                           uint32_t seq_dim,
                           uint32_t num_tokens,
                           int64_t first_position_id,
-                          bool to_long);
+                          rope::RopeMode mode);
 
 // One key block of a block-based cache: the block's own tensor, plus where its rows sit
 // in the conversation. first_token is the index within the cache of the block's row 0,
@@ -126,11 +129,11 @@ struct KeyBlock {
 // cached key exists exactly once. Every block is resolved and checked before the first
 // byte is written, as in the flat case.
 void rerotate_cached_key_blocks(const std::vector<KeyBlock>& blocks,
-                                const rope::BlockDesc& lr,
+                                const rope::CosSinSpec& spec,
                                 uint32_t seq_dim,
                                 uint32_t num_cached_tokens,
                                 int64_t first_position_id,
-                                bool to_long);
+                                rope::RopeMode mode);
 
 }  // namespace longrope
 }  // namespace npuw

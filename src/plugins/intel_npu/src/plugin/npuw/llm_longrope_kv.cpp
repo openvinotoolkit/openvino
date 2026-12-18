@@ -52,18 +52,18 @@ void rerotate_planes(T* data,
 
 }  // anonymous namespace
 
-ov::npuw::longrope::ModeDelta ov::npuw::longrope::make_mode_delta(const rope::BlockDesc& lr,
+ov::npuw::longrope::ModeDelta ov::npuw::longrope::make_mode_delta(const rope::CosSinSpec& spec,
                                                                   int64_t first_position_id,
                                                                   uint32_t num_tokens,
-                                                                  bool to_long) {
+                                                                  rope::RopeMode mode) {
     ModeDelta delta;
-    if (num_tokens == 0u || lr.inv_freq_long.empty()) {
+    if (num_tokens == 0u || spec.inv_freq_long.empty()) {
         // Without a distinct long-factor set both modes share the same coefficients,
         // so a flip changes nothing about the cached keys.
         return delta;
     }
-    const size_t rotary_ndims = lr.row_width();
-    OPENVINO_ASSERT(lr.duplicate, "NPUW: LongRoPE requires duplicated frequencies.");
+    const size_t rotary_ndims = spec.row_width();
+    OPENVINO_ASSERT(spec.rotate_half, "NPUW: LongRoPE requires rotate_half layout.");
     OPENVINO_ASSERT(first_position_id <= std::numeric_limits<int64_t>::max() - (num_tokens - 1),
                     "NPUW: cached LongRoPE position overflow.");
 
@@ -88,8 +88,12 @@ ov::npuw::longrope::ModeDelta ov::npuw::longrope::make_mode_delta(const rope::Bl
         auto* so = co + tile_rows * rotary_ndims;
         auto* cn = so + tile_rows * rotary_ndims;
         auto* sn = cn + tile_rows * rotary_ndims;
-        lr.compute_rows(positions.data(), rows, !to_long, co, so);
-        lr.compute_rows(positions.data(), rows, to_long, cn, sn);
+        spec.compute_rows(positions.data(),
+                          rows,
+                          mode == rope::RopeMode::Long ? rope::RopeMode::Short : rope::RopeMode::Long,
+                          co,
+                          so);
+        spec.compute_rows(positions.data(), rows, mode, cn, sn);
         for (size_t t = 0; t < rows; ++t) {
             for (size_t j = 0; j < delta.half; ++j) {
                 const float c_old = static_cast<float>(co[t * rotary_ndims + j]);
@@ -236,12 +240,12 @@ void ov::npuw::longrope::rerotate_keys(const ov::SoPtr<ov::ITensor>& tensor,
 void ov::npuw::longrope::rerotate_cached_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                                               const PortsMap& in_ports,
                                               const std::vector<std::string>& past_kv_names,
-                                              const rope::BlockDesc& lr,
+                                              const rope::CosSinSpec& spec,
                                               uint32_t seq_dim,
                                               uint32_t num_tokens,
                                               int64_t first_position_id,
-                                              bool to_long) {
-    const auto delta = make_mode_delta(lr, first_position_id, num_tokens, to_long);
+                                              rope::RopeMode mode) {
+    const auto delta = make_mode_delta(spec, first_position_id, num_tokens, mode);
     if (delta.half == 0u) {
         return;
     }
@@ -264,7 +268,7 @@ void ov::npuw::longrope::rerotate_cached_keys(const std::shared_ptr<ov::IAsyncIn
     }
 
     LOG_DEBUG("Re-rotating " << num_tokens << " cached keys of " << layouts.size() << " layers into the "
-                             << (to_long ? "long" : "short") << "-factor LongRoPE mode.");
+                             << (mode == rope::RopeMode::Long ? "long" : "short") << "-factor LongRoPE mode.");
 
     ov::parallel_for(layouts.size(), [&](size_t idx) {
         rerotate_keys(layouts[idx], num_tokens, delta);
@@ -272,14 +276,14 @@ void ov::npuw::longrope::rerotate_cached_keys(const std::shared_ptr<ov::IAsyncIn
 }
 
 void ov::npuw::longrope::rerotate_cached_key_blocks(const std::vector<KeyBlock>& blocks,
-                                                    const rope::BlockDesc& lr,
+                                                    const rope::CosSinSpec& spec,
                                                     uint32_t seq_dim,
                                                     uint32_t num_cached_tokens,
                                                     int64_t first_position_id,
-                                                    bool to_long) {
+                                                    rope::RopeMode mode) {
     // One delta for the whole conversation; each block reads the rows its own positions
     // land on, so the blocks need not be contiguous or in any particular order.
-    const auto delta = make_mode_delta(lr, first_position_id, num_cached_tokens, to_long);
+    const auto delta = make_mode_delta(spec, first_position_id, num_cached_tokens, mode);
     if (delta.half == 0u) {
         return;
     }
@@ -299,7 +303,7 @@ void ov::npuw::longrope::rerotate_cached_key_blocks(const std::vector<KeyBlock>&
     }
 
     LOG_DEBUG("Re-rotating " << num_cached_tokens << " cached keys held in " << layouts.size() << " blocks into the "
-                             << (to_long ? "long" : "short") << "-factor LongRoPE mode.");
+                             << (mode == rope::RopeMode::Long ? "long" : "short") << "-factor LongRoPE mode.");
 
     ov::parallel_for(layouts.size(), [&](size_t idx) {
         rerotate_keys(layouts[idx], blocks[idx].num_tokens, delta, blocks[idx].first_token);

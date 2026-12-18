@@ -54,7 +54,7 @@ inline std::shared_ptr<ov::Model> build_llm_test_model() {
 
 /// Phi-style LongRoPE LLM: the RoPE inverse frequencies are picked from
 /// max(position_ids) + 1 <= context_limit, so extract_longrope_context_limit() finds the
-/// limit and RopeCache rewrites the chain into the host-fed RoPE cos/sin
+/// limit and RopeHostInputs rewrites the chain into the host-fed RoPE cos/sin
 /// model inputs. Compile it with NPUW_LLM_CACHE_ROPE=YES to get that rewrite.
 inline std::shared_ptr<ov::Model> build_longrope_llm_test_model(int64_t context_limit, bool use_inputs_embeds = false) {
     auto cfg = make_test_model_config();
