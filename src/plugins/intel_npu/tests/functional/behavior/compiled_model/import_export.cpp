@@ -522,6 +522,9 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SameEncryptedBlobViaExportAndManualFu
     configuration.insert(ov::cache_encryption_callbacks(ov::EncryptionCallbacks{ov::util::codec_xor, nullptr}));
     core.import_model(plain_blob_stream, target_device, configuration).export_model(encrypted_blob_stream);
 
+    plain_blob_stream.seekg(0, std::ios::beg);
+    encrypted_blob_stream.seekg(0, std::ios::beg);
+
     // Only the main schedule should be encrypted. Extract, manually encrypt, and then compare
     const std::optional<ov::Tensor> plain_schedule = ov::test::utils::extractELFMainSchedule(plain_blob_stream);
     ASSERT_TRUE(plain_schedule.has_value());
