@@ -4,11 +4,17 @@
 
 #include "decoder_flatbuffer.h"
 
+#include <cmath>
+#include <cstring>
+#include <map>
+
 #ifdef FLATBUFFERS_LOCALE_INDEPENDENT
 #    undef FLATBUFFERS_LOCALE_INDEPENDENT
 #endif
 #define FLATBUFFERS_LOCALE_INDEPENDENT 0
 #include "flatbuffers/flexbuffers.h"
+#include "openvino/core/type/bfloat16.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "schema_generated.h"
 #include "utils.hpp"
 
@@ -25,6 +31,395 @@ void validate_tensor_name(const tflite::Tensor* tensor) {
 std::string safe_tensor_name(const tflite::Tensor* tensor) {
     validate_tensor_name(tensor);
     return tensor->name()->str();
+}
+
+// Pattern matcher for the comparator region of STABLEHLO_SORT. The LiteRT converter stores the region as a
+// separate subgraph with 2N scalar inputs (lhs_0, rhs_0, lhs_1, rhs_1, ...) and one boolean output. The
+// region is inspected rather than translated: STABLEHLO_COMPARE has no standalone translator, and the
+// subgraphs of the model are not available through NodeContext::get_subgraph for an op that is itself inside
+// a subgraph (WHILE body).
+//
+// Accepted comparators are lexicographic orders over one or more operands:
+//   cmp := key | LOGICAL_OR(key, LOGICAL_AND(EQUAL(same args as key), cmp))  (operands of OR/AND in any order)
+//   key := LESS | GREATER | STABLEHLO_COMPARE(LT | GT) applied to (lhs_i, rhs_i) or (rhs_i, lhs_i)
+// where each argument may be wrapped in the float canonicalization that JAX emits for sort comparators:
+//   SELECT(EQUAL(x, 0), 0, x) (-0 -> +0) and SELECT(NOT_EQUAL(x, x), NaN, x) (NaN -> canonical NaN).
+// LESS_EQUAL/GREATER_EQUAL and any other structure are rejected (not a strict weak ordering / unknown).
+class SortComparatorMatcher {
+public:
+    SortComparatorMatcher(const tflite::Model* model, const tflite::SubGraph* region)
+        : m_model(model),
+          m_region(region) {
+        const auto inputs = region->inputs();
+        for (flatbuffers::uoffset_t i = 0; i < inputs->size(); ++i)
+            m_params.emplace(inputs->Get(i), static_cast<int64_t>(i));
+        if (const auto ops = region->operators()) {
+            for (const auto op : *ops) {
+                if (op != nullptr && op->outputs() != nullptr) {
+                    for (const auto output : *op->outputs())
+                        m_producers[output] = op;
+                }
+            }
+        }
+    }
+
+    // Returns the sort keys, most significant first, or an empty vector (see error()) if the comparator is
+    // not supported.
+    std::vector<ov::AnyMap> match() {
+        std::vector<ov::AnyMap> keys;
+        if (!match_lexicographic(m_region->outputs()->Get(0), keys)) {
+            keys.clear();
+            if (m_error.empty())
+                m_error = "comparator is not a lexicographic LESS/GREATER comparison of the operands";
+        }
+        return keys;
+    }
+
+    const std::string& error() const {
+        return m_error;
+    }
+
+private:
+    enum class Direction { EQ, NE, GE, GT, LE, LT };
+    struct Compare {
+        Direction direction;
+        bool total_order;
+        int32_t lhs, rhs;
+    };
+    struct Argument {
+        int64_t param = -1;  // input position in the region, -1 if not a (canonicalized) region input
+        bool zero_canonicalized = false;
+        bool nan_canonicalized = false;
+    };
+
+    bool fail(const std::string& error) {
+        if (m_error.empty())
+            m_error = error;
+        return false;
+    }
+
+    const tflite::Operator* producer(int32_t tensor) const {
+        const auto it = m_producers.find(tensor);
+        return it != m_producers.end() ? it->second : nullptr;
+    }
+
+    std::string type_of(const tflite::Operator* op) const {
+        const auto op_codes = m_model->operator_codes();
+        if (op_codes == nullptr || op->opcode_index() >= op_codes->size() ||
+            op_codes->Get(op->opcode_index()) == nullptr)
+            return "<invalid>";
+        const auto op_code = op_codes->Get(op->opcode_index());
+        const auto deprecated_code = op_code->deprecated_builtin_code();
+        const auto code = deprecated_code < tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES
+                              ? static_cast<tflite::BuiltinOperator>(deprecated_code)
+                              : op_code->builtin_code();
+        if (code == tflite::BuiltinOperator_CUSTOM)
+            return op_code->custom_code() != nullptr ? op_code->custom_code()->str() : "CUSTOM";
+        return code >= tflite::BuiltinOperator_MIN && code <= tflite::BuiltinOperator_MAX
+                   ? tflite::EnumNameBuiltinOperator(code)
+                   : std::to_string(code);
+    }
+
+    bool input_pair(const tflite::Operator* op, size_t expected_size) const {
+        return op->inputs() != nullptr && op->inputs()->size() == expected_size;
+    }
+
+    // Recognizes comparison operators (TFL builtins and STABLEHLO_COMPARE).
+    bool get_compare(int32_t tensor, Compare& cmp) {
+        const auto op = producer(tensor);
+        if (op == nullptr || !input_pair(op, 2))
+            return false;
+        static const std::map<std::string, Direction> tfl_compares = {{"EQUAL", Direction::EQ},
+                                                                      {"NOT_EQUAL", Direction::NE},
+                                                                      {"GREATER_EQUAL", Direction::GE},
+                                                                      {"GREATER", Direction::GT},
+                                                                      {"LESS_EQUAL", Direction::LE},
+                                                                      {"LESS", Direction::LT}};
+        const auto type = type_of(op);
+        cmp.lhs = op->inputs()->Get(0);
+        cmp.rhs = op->inputs()->Get(1);
+        cmp.total_order = false;
+        if (const auto it = tfl_compares.find(type); it != tfl_compares.end()) {
+            cmp.direction = it->second;
+            return true;
+        }
+        if (type != "STABLEHLO_COMPARE")
+            return false;
+        const auto options = op->builtin_options_2_as_StablehloCompareOptions();
+        if (options == nullptr)
+            return fail("STABLEHLO_COMPARE without StablehloCompareOptions");
+        const auto direction = options->comparison_direction();
+        if (direction > tflite::StablehloComparisonDirection_MAX)
+            return fail("STABLEHLO_COMPARE with unknown comparison_direction " + std::to_string(direction));
+        const auto compare_type = options->compare_type();
+        if (compare_type > tflite::StablehloComparisonType_MAX)
+            return fail("STABLEHLO_COMPARE with unknown compare_type " + std::to_string(compare_type));
+        cmp.direction = static_cast<Direction>(direction - tflite::StablehloComparisonDirection_MIN);
+        cmp.total_order = compare_type == tflite::StablehloComparisonType_STABLEHLO_COMPARISON_TYPE_FLOAT_TOTAL_ORDER;
+        if (compare_type == tflite::StablehloComparisonType_STABLEHLO_COMPARISON_TYPE_SIGNED ||
+            compare_type == tflite::StablehloComparisonType_STABLEHLO_COMPARISON_TYPE_UNSIGNED) {
+            // A signed comparison of unsigned data (or vice versa) is not the order of the element type.
+            const auto tensors = m_region->tensors();
+            if (tensors != nullptr && static_cast<flatbuffers::uoffset_t>(cmp.lhs) < tensors->size() &&
+                tensors->Get(cmp.lhs) != nullptr) {
+                const auto element_type = tensors->Get(cmp.lhs)->type();
+                const bool is_unsigned =
+                    element_type == tflite::TensorType_UINT8 || element_type == tflite::TensorType_UINT16 ||
+                    element_type == tflite::TensorType_UINT32 || element_type == tflite::TensorType_UINT64 ||
+                    element_type == tflite::TensorType_BOOL;
+                const bool is_signed =
+                    element_type == tflite::TensorType_INT8 || element_type == tflite::TensorType_INT16 ||
+                    element_type == tflite::TensorType_INT32 || element_type == tflite::TensorType_INT64;
+                const bool unsigned_compare =
+                    compare_type == tflite::StablehloComparisonType_STABLEHLO_COMPARISON_TYPE_UNSIGNED;
+                if ((unsigned_compare && is_signed) || (!unsigned_compare && is_unsigned))
+                    return fail(std::string("STABLEHLO_COMPARE with compare_type ") +
+                                tflite::EnumNameStablehloComparisonType(compare_type) + " on " +
+                                tflite::EnumNameTensorType(element_type) + " operands");
+            }
+        }
+        return true;
+    }
+
+    // Reads a constant floating-point scalar as double.
+    bool get_scalar(int32_t tensor_index, double& value) const {
+        const auto tensors = m_region->tensors();
+        const auto buffers = m_model->buffers();
+        if (tensors == nullptr || buffers == nullptr || tensor_index < 0 ||
+            static_cast<flatbuffers::uoffset_t>(tensor_index) >= tensors->size())
+            return false;
+        const auto tensor = tensors->Get(tensor_index);
+        if (tensor == nullptr || tensor->buffer() >= buffers->size() || buffers->Get(tensor->buffer()) == nullptr)
+            return false;
+        const auto data = buffers->Get(tensor->buffer())->data();
+        if (data == nullptr)
+            return false;
+        const auto bytes = data->data();
+        const auto size = data->size();
+        switch (tensor->type()) {
+        case tflite::TensorType_FLOAT32: {
+            float v;
+            if (size != sizeof(v))
+                return false;
+            std::memcpy(&v, bytes, sizeof(v));
+            value = v;
+            return true;
+        }
+        case tflite::TensorType_FLOAT64:
+            if (size != sizeof(double))
+                return false;
+            std::memcpy(&value, bytes, sizeof(value));
+            return true;
+        case tflite::TensorType_FLOAT16:
+        case tflite::TensorType_BFLOAT16: {
+            uint16_t bits;
+            if (size != sizeof(bits))
+                return false;
+            std::memcpy(&bits, bytes, sizeof(bits));
+            value = tensor->type() == tflite::TensorType_FLOAT16
+                        ? static_cast<double>(static_cast<float>(ov::float16::from_bits(bits)))
+                        : static_cast<double>(static_cast<float>(ov::bfloat16::from_bits(bits)));
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+    // Position of the tensor among the region inputs, or -1.
+    int64_t param_of(int32_t tensor) const {
+        const auto it = m_params.find(tensor);
+        return it != m_params.end() ? it->second : -1;
+    }
+
+    // Matches SELECT(cond, constant, on_false) where cond is a (not TOTALORDER) comparison.
+    bool get_canonicalization(int32_t tensor, Compare& cmp, double& value, int32_t& on_false) {
+        const auto op = producer(tensor);
+        if (op == nullptr || !input_pair(op, 3))
+            return false;
+        const auto type = type_of(op);
+        if (type != "SELECT" && type != "SELECT_V2" && type != "STABLEHLO_SELECT")
+            return false;
+        if (!get_compare(op->inputs()->Get(0), cmp) || !get_scalar(op->inputs()->Get(1), value))
+            return false;
+        // A TOTALORDER comparison does not test for zero (-0 != +0) or NaN (NaN == NaN).
+        if (cmp.total_order)
+            return false;
+        on_false = op->inputs()->Get(2);
+        return true;
+    }
+
+    // -0 -> +0: SELECT(EQUAL(x, 0), 0, x), with the EQUAL arguments in either order.
+    bool is_zero_canonicalization(const Compare& cmp, double value, int32_t on_false) const {
+        double zero = 1.0;
+        return cmp.direction == Direction::EQ && value == 0.0 &&
+               ((cmp.lhs == on_false && get_scalar(cmp.rhs, zero) && zero == 0.0) ||
+                (cmp.rhs == on_false && get_scalar(cmp.lhs, zero) && zero == 0.0));
+    }
+
+    // The region input of `tensor` if it is a region input or its zero canonicalization, otherwise -1.
+    int64_t zero_canonicalized_param(int32_t tensor) {
+        if (const auto param = param_of(tensor); param >= 0)
+            return param;
+        Compare cmp;
+        double value = 0.0;
+        int32_t on_false = -1;
+        if (get_canonicalization(tensor, cmp, value, on_false) && is_zero_canonicalization(cmp, value, on_false))
+            return param_of(on_false);
+        return -1;
+    }
+
+    // Peels the JAX float canonicalization (SELECT(EQUAL(x, 0), 0, x) and SELECT(NOT_EQUAL(x, x), NaN, x),
+    // each at most once and in either order) and returns the region input the tensor is derived from. The
+    // matching is iterative with a fixed number of steps, so the time does not depend on the region structure.
+    Argument strip(int32_t tensor) {
+        Argument arg;
+        int64_t nan_tested = -1;
+        // at most two canonicalizations followed by a region input
+        for (int step = 0; step < 3; ++step) {
+            if (const auto param = param_of(tensor); param >= 0) {
+                if (arg.nan_canonicalized && param != nan_tested)
+                    return {};
+                arg.param = param;
+                return arg;
+            }
+            Compare cmp;
+            double value = 0.0;
+            int32_t on_false = -1;
+            if (!get_canonicalization(tensor, cmp, value, on_false))
+                return {};
+            if (!arg.zero_canonicalized && is_zero_canonicalization(cmp, value, on_false)) {
+                arg.zero_canonicalized = true;
+            } else if (!arg.nan_canonicalized && cmp.direction == Direction::NE && std::isnan(value)) {
+                // NaN -> canonical NaN: SELECT(NOT_EQUAL(y, y), NaN, x), where y is the region input that x is
+                // derived from, or its zero canonicalization
+                if (std::signbit(value)) {
+                    fail("NaN canonicalization to a negative NaN is not supported");
+                    return {};
+                }
+                if (cmp.lhs != cmp.rhs)
+                    return {};
+                nan_tested = zero_canonicalized_param(cmp.lhs);
+                if (nan_tested < 0)
+                    return {};
+                arg.nan_canonicalized = true;
+            } else {
+                return {};
+            }
+            tensor = on_false;
+        }
+        return {};
+    }
+
+    // key := LESS/GREATER/STABLEHLO_COMPARE(LT/GT) of (lhs_i, rhs_i) in either order.
+    bool match_key(int32_t tensor, ov::AnyMap& key, Compare& cmp) {
+        if (!get_compare(tensor, cmp))
+            return false;
+        if (cmp.direction == Direction::LE || cmp.direction == Direction::GE)
+            return fail("LESS_EQUAL/GREATER_EQUAL comparators are not a strict weak ordering");
+        if (cmp.direction != Direction::LT && cmp.direction != Direction::GT)
+            return false;
+        const auto lhs = strip(cmp.lhs);
+        const auto rhs = strip(cmp.rhs);
+        if (lhs.param < 0 || rhs.param < 0)
+            return false;
+        if (lhs.param / 2 != rhs.param / 2 || lhs.param == rhs.param)
+            return fail("comparison of region inputs " + std::to_string(lhs.param) + " and " +
+                        std::to_string(rhs.param) + " is not a comparison of lhs and rhs of one operand");
+        if (lhs.zero_canonicalized != rhs.zero_canonicalized || lhs.nan_canonicalized != rhs.nan_canonicalized)
+            return fail("lhs and rhs of a key comparison are canonicalized differently");
+        // LT(lhs, rhs) and GT(rhs, lhs) sort ascending; GT(lhs, rhs) and LT(rhs, lhs) sort descending.
+        const bool lhs_first = lhs.param % 2 == 0;
+        key = {{"operand", static_cast<int64_t>(lhs.param / 2)},
+               {"descending", (cmp.direction == Direction::GT) == lhs_first},
+               {"total_order", cmp.total_order},
+               {"zero_canonicalized", lhs.zero_canonicalized}};
+        return true;
+    }
+
+    bool match_lexicographic(int32_t tensor, std::vector<ov::AnyMap>& keys) {
+        ov::AnyMap key;
+        Compare key_cmp;
+        if (keys.size() >= 64)
+            return fail("too many sort keys");
+        const auto op = producer(tensor);
+        if (op == nullptr)
+            return false;
+        const auto type = type_of(op);
+        if (type != "LOGICAL_OR" && type != "STABLEHLO_OR") {
+            if (!match_key(tensor, key, key_cmp))
+                return false;
+            keys.push_back(key);
+            return true;
+        }
+        if (!input_pair(op, 2))
+            return false;
+        for (int order = 0; order < 2; ++order) {
+            const int32_t first = op->inputs()->Get(order);
+            const int32_t second = op->inputs()->Get(1 - order);
+            const auto and_op = producer(second);
+            if (and_op == nullptr || !input_pair(and_op, 2) ||
+                (type_of(and_op) != "LOGICAL_AND" && type_of(and_op) != "STABLEHLO_AND"))
+                continue;
+            if (!match_key(first, key, key_cmp))
+                continue;
+            for (int and_order = 0; and_order < 2; ++and_order) {
+                Compare eq;
+                if (!get_compare(and_op->inputs()->Get(and_order), eq) || eq.direction != Direction::EQ)
+                    continue;
+                // The equality must compare the same (canonicalized) tensors as the key comparison.
+                if (!((eq.lhs == key_cmp.lhs && eq.rhs == key_cmp.rhs) ||
+                      (eq.lhs == key_cmp.rhs && eq.rhs == key_cmp.lhs)))
+                    continue;
+                // A FLOAT tie test with a TOTALORDER key (or vice versa) groups NaN or -0/+0 differently from the key.
+                if (eq.total_order != key_cmp.total_order) {
+                    fail("the equality comparison of a lexicographic comparator must use the compare type of its key "
+                         "comparison (FLOAT_TOTAL_ORDER or not)");
+                    continue;
+                }
+                keys.push_back(key);
+                if (match_lexicographic(and_op->inputs()->Get(1 - and_order), keys))
+                    return true;
+                keys.pop_back();
+            }
+        }
+        return false;
+    }
+
+    const tflite::Model* m_model;
+    const tflite::SubGraph* m_region;
+    std::map<int32_t, int64_t> m_params;
+    std::map<int32_t, const tflite::Operator*> m_producers;
+    std::string m_error;
+};
+
+// Returns the keys of the STABLEHLO_SORT comparator (std::vector<ov::AnyMap>, most significant first, each with
+// "operand", "descending", "total_order" and "zero_canonicalized") or a std::string describing why the
+// comparator is not supported.
+ov::Any analyze_sort_comparator(const tflite::Model* model, int32_t subgraph_index, size_t num_operands) {
+    FRONT_END_GENERAL_CHECK(model != nullptr && model->subgraphs() != nullptr,
+                            "STABLEHLO_SORT: the model subgraphs are not accessible");
+    const auto subgraphs = model->subgraphs();
+    FRONT_END_GENERAL_CHECK(
+        subgraph_index > 0 && static_cast<flatbuffers::uoffset_t>(subgraph_index) < subgraphs->size(),
+        "STABLEHLO_SORT: comparator_subgraph_index ",
+        subgraph_index,
+        " is out of range. Number of subgraphs: ",
+        subgraphs->size());
+    const auto region = subgraphs->Get(subgraph_index);
+    FRONT_END_GENERAL_CHECK(region != nullptr && region->inputs() != nullptr && region->outputs() != nullptr,
+                            "STABLEHLO_SORT: malformed comparator subgraph ",
+                            subgraph_index);
+    if (region->inputs()->size() != 2 * num_operands || region->outputs()->size() != 1) {
+        return std::string("comparator with ") + std::to_string(region->inputs()->size()) + " inputs and " +
+               std::to_string(region->outputs()->size()) + " outputs for " + std::to_string(num_operands) +
+               " operands (expected " + std::to_string(2 * num_operands) + " inputs and 1 output)";
+    }
+    SortComparatorMatcher matcher(model, region);
+    auto keys = matcher.match();
+    if (keys.empty())
+        return matcher.error();
+    return keys;
 }
 
 TensorMetaInfo extract_tensor_meta_info(const TensorInfo& tensor_info) {
@@ -243,6 +638,19 @@ ov::Any DecoderFlatBuffer::get_attribute(const std::string& name) const {
         auto squeeze_dims = this->get_attribute(&tflite::SqueezeOptions::squeeze_dims);
         std::vector<int64_t> axes{squeeze_dims->begin(), squeeze_dims->end()};
         return axes;
+    } else if (m_type == "STABLEHLO_SORT") {
+        const auto opts = m_node_def->builtin_options_2_as<tflite::StablehloSortOptions>();
+        FRONT_END_GENERAL_CHECK(opts != nullptr, "StablehloSortOptions not found for STABLEHLO_SORT op");
+        if (name == "dimension")
+            return static_cast<int64_t>(opts->dimension());
+        if (name == "is_stable")
+            return opts->is_stable();
+        if (name == "comparator") {
+            if (!flatbuffers::IsFieldPresent(opts, tflite::StablehloSortOptions::VT_COMPARATOR_SUBGRAPH_INDEX))
+                return {};
+            return analyze_sort_comparator(m_model, opts->comparator_subgraph_index(), get_input_size());
+        }
+        return {};
     } else if (name == "begin_mask" && m_type == "STRIDED_SLICE") {
         return static_cast<int64_t>(this->get_attribute(&tflite::StridedSliceOptions::begin_mask));
     } else if (name == "end_mask" && m_type == "STRIDED_SLICE") {
