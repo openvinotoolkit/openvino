@@ -12,6 +12,18 @@
 #include <intel_gpu/primitives/data.hpp>
 #include "strided_slice_inst.h"
 
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/maximum.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/range.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/op/gated_delta_net.hpp"
+
 using namespace cldnn;
 using namespace ::tests;
 
@@ -3156,4 +3168,107 @@ TEST(strided_slice_gpu_mark_skippable, runtime_strides_not_skippable) {
 
     const auto& node = prog->get_node("strided_slice");
     ASSERT_FALSE(node.is_runtime_skippable());
+}
+
+TEST(strided_slice_gpu_dynamic_prefix, gdn_snapshots_prefix_slice_matches_gather) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr int64_t H = 2;
+    constexpr int64_t D = 16;
+    constexpr int64_t snapshot_count = 3;
+
+    auto build_model = [&](bool use_slice) {
+        auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, H, D});
+        auto k = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, H, D});
+        auto v = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, H, D});
+        auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, H, D, D});
+        auto g = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, H});
+        auto beta = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, H});
+
+        auto i64 = [](const ov::Shape& shape, const std::vector<int64_t>& values) {
+            return ov::op::v0::Constant::create(ov::element::i64, shape, values);
+        };
+        auto shape = std::make_shared<ov::op::v3::ShapeOf>(q, ov::element::i64);
+        auto tokens = std::make_shared<ov::op::v8::Gather>(shape, i64({1}, {1}), i64({}, {0}));
+
+        ov::OutputVector outputs;
+        for (int64_t offset = 0; offset < snapshot_count; ++offset) {
+            auto end = std::make_shared<ov::op::v1::Maximum>(
+                std::make_shared<ov::op::v1::Subtract>(tokens, i64({1}, {offset})),
+                i64({1}, {1}));
+            auto prefix = [&](const ov::Output<ov::Node>& value) -> ov::Output<ov::Node> {
+                if (offset == 0) {
+                    return value;
+                }
+                if (use_slice) {
+                    return std::make_shared<ov::op::v8::Slice>(value, i64({1}, {0}), end, i64({1}, {1}), i64({1}, {1}));
+                }
+                auto indices = std::make_shared<ov::op::v4::Range>(
+                    i64({}, {0}), std::make_shared<ov::op::v0::Squeeze>(end), i64({}, {1}), ov::element::i64);
+                return std::make_shared<ov::op::v8::Gather>(value, indices, i64({}, {1}));
+            };
+            auto gdn = std::make_shared<ov::op::internal::GatedDeltaNet>(
+                prefix(q), prefix(k), prefix(v), state, prefix(g), prefix(beta), true, 1e-6f, 1e-6f);
+            if (offset == 0) {
+                outputs.push_back(gdn->output(0));
+            }
+            outputs.push_back(gdn->output(1));
+        }
+        return std::make_shared<ov::Model>(outputs, ov::ParameterVector{q, k, v, state, g, beta});
+    };
+
+    const auto device_name = get_engine_gpu_device_name();
+    auto ref_compiled = core.compile_model(build_model(false), device_name);
+    auto slice_compiled = core.compile_model(build_model(true), device_name);
+    auto ref_req = ref_compiled.create_infer_request();
+    auto slice_req = slice_compiled.create_infer_request();
+
+    auto run_case = [&](size_t B, size_t T) {
+        auto make_tensor = [](const ov::Shape& s, float base, float step) {
+            ov::Tensor t(ov::element::f32, s);
+            auto* p = t.data<float>();
+            for (size_t i = 0; i < t.get_size(); ++i) {
+                p[i] = base + step * static_cast<float>(static_cast<int>(i % 17) - 8);
+            }
+            return t;
+        };
+        auto q_t = make_tensor({B, T, H, D}, 0.1f, 0.05f);
+        auto k_t = make_tensor({B, T, H, D}, -0.1f, 0.04f);
+        auto v_t = make_tensor({B, T, H, D}, 0.2f, 0.03f);
+        auto s_t = make_tensor({B, H, D, D}, 0.0f, 0.02f);
+        auto g_t = make_tensor({B, T, H}, -0.3f, 0.02f);
+        auto b_t = make_tensor({B, T, H}, 0.5f, 0.01f);
+
+        for (auto* req : {&ref_req, &slice_req}) {
+            req->set_input_tensor(0, q_t);
+            req->set_input_tensor(1, k_t);
+            req->set_input_tensor(2, v_t);
+            req->set_input_tensor(3, s_t);
+            req->set_input_tensor(4, g_t);
+            req->set_input_tensor(5, b_t);
+            req->infer();
+        }
+
+        for (size_t out_idx = 0; out_idx < 1 + static_cast<size_t>(snapshot_count); ++out_idx) {
+            auto ref_out = ref_req.get_output_tensor(out_idx);
+            auto slice_out = slice_req.get_output_tensor(out_idx);
+            ASSERT_EQ(slice_out.get_shape(), ref_out.get_shape()) << "B=" << B << " T=" << T << " out=" << out_idx;
+            const auto* rp = ref_out.data<float>();
+            const auto* sp = slice_out.data<float>();
+            for (size_t i = 0; i < ref_out.get_size(); ++i) {
+                ASSERT_NEAR(sp[i], rp[i], 1e-3f) << "B=" << B << " T=" << T << " out=" << out_idx << " idx=" << i;
+            }
+        }
+    };
+
+    // Exercise decode -> 2-token (same output shape as decode!) -> prefill -> decode -> batched prefill transitions
+    run_case(1, 1);
+    run_case(1, 2);
+    run_case(1, 4);
+    run_case(1, 1);
+    run_case(2, 4);
 }

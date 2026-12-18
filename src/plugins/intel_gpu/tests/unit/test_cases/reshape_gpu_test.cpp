@@ -17,6 +17,12 @@
 #include "reshape_inst.h"
 #include "program_wrapper.h"
 
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/runtime/core.hpp"
+
 
 using namespace cldnn;
 using namespace ::tests;
@@ -2086,5 +2092,59 @@ TEST(reshape_gpu_f32, followed_by_convolution_dynamic_w_pad) {
                 ASSERT_EQ(output_vec[y][x], output_ptr[y * x_size + x]);
             }
         }
+    }
+}
+
+TEST(reshape_gpu_squeeze_zero_dim, static_and_dynamic_zero_token_batches) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    const auto device_name = get_engine_gpu_device_name();
+    auto run_squeeze = [&](const ov::PartialShape& param_shape,
+                           const std::vector<int64_t>& axes,
+                           const ov::Shape& runtime_shape,
+                           const ov::Shape& expected_shape) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, param_shape);
+        auto axes_const = ov::op::v0::Constant::create(ov::element::i64, {axes.size()}, axes);
+        auto squeeze = std::make_shared<ov::op::v0::Squeeze>(input, axes_const);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{squeeze}, ov::ParameterVector{input});
+
+        auto compiled = core.compile_model(model, device_name);
+        auto req = compiled.create_infer_request();
+        ov::Tensor in_tensor(ov::element::i32, runtime_shape);
+        req.set_input_tensor(in_tensor);
+        req.infer();
+        auto out_tensor = req.get_output_tensor();
+        EXPECT_EQ(out_tensor.get_shape(), expected_shape)
+            << "param_shape=" << param_shape << " runtime_shape=" << runtime_shape;
+    };
+
+    // Static zero-dimension shapes
+    run_squeeze({1, 1, 1, 0}, {0, 1}, {1, 1, 1, 0}, {1, 0});
+    run_squeeze({1, 1, 0, 4}, {0, 1}, {1, 1, 0, 4}, {0, 4});
+
+    // Squeeze -> Gather with a static zero-token batch (mirrors get_rows)
+    {
+        const ov::PartialShape idx_pshape{1, 1, 1, 0};
+        auto table = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{8, 16});
+        auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, idx_pshape);
+        auto axes_const = ov::op::v0::Constant::create(ov::element::i64, {2}, {0, 1});
+        auto squeezed = std::make_shared<ov::op::v0::Squeeze>(indices, axes_const);
+        auto axis0 = ov::op::v0::Constant::create(ov::element::i32, {}, {0});
+        auto gather = std::make_shared<ov::op::v8::Gather>(table, squeezed, axis0);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{table, indices});
+
+        auto compiled = core.compile_model(model, "GPU");
+        auto req = compiled.create_infer_request();
+        ov::Tensor table_t(ov::element::f32, {8, 16});
+        ov::Tensor idx_t(ov::element::i32, {1, 1, 1, 0});
+        req.set_input_tensor(0, table_t);
+        req.set_input_tensor(1, idx_t);
+        req.infer();
+        EXPECT_EQ(req.get_output_tensor().get_shape(), (ov::Shape{1, 0, 16}))
+            << "idx_pshape=" << idx_pshape;
     }
 }

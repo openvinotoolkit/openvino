@@ -83,6 +83,7 @@ static void CreateCommonReshapeOp(ProgramBuilder& p, const std::shared_ptr<ov::N
                                         reshape_input,
                                         outTensor,
                                         mode);
+        reshapePrim.output_partial_shape = output_pshape;
 
         p.add_primitive(*op, reshapePrim);
     }

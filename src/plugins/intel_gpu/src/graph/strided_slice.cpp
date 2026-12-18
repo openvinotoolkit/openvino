@@ -5,6 +5,8 @@
 #include "strided_slice_inst.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
+#include <array>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -41,73 +43,21 @@ std::vector<layout> strided_slice_inst::calc_output_layouts(strided_slice_node c
     const auto& end_data = desc->end;
     const auto& strides_data = desc->strides;
 
-    if ((begin_data.empty() && !constant_mem.count(1))
-        || (end_data.empty() && !constant_mem.count(2))
-        || (strides_data.empty() && !constant_mem.count(3))) {
-        auto num_of_axis_mask_bit = [] (std::vector<int64_t> mask) -> size_t {
-            size_t count = 0;
-            for (size_t i = 0; i < mask.size(); i++) {
-                if (mask[i]) count++;
-            }
-            return count;
-        };
-
-        const auto& input0_pshape = input0_layout.get_partial_shape();
-        auto input0_len = input0_pshape.size();
-        auto num_of_new_axis_bit = num_of_axis_mask_bit(desc->new_axis_mask);
-        auto num_of_shrink_axis_bit = num_of_axis_mask_bit(desc->shrink_axis_mask);
-
-        auto output_len = input0_len;
-        if (num_of_new_axis_bit) {
-            output_len += num_of_new_axis_bit;
-        } else if (num_of_shrink_axis_bit) {
-            output_len -= num_of_shrink_axis_bit;
-        }
-
-        auto output_shape = ov::PartialShape::dynamic(output_len);
-        if (input0_layout.is_dynamic()) {
-            // Fill with static shape until it finds dynamic while scaling output shape size based on the attributes
-            //    1) new_axis_mask    : increase by the number of bits in new_axis_mask.
-            //    2) shrink_axis_mask : decrease by the number of bits in shrink_mask.
-            //
-            // Notice :
-            //     According to op implementation,
-            //     new_axis_mask has higher priority than shrink_axis_mask,
-            //     so that in case where bits of new_axis_mask is at the same position to that of shrink_axis_mask,
-            //     the bits of shrink_axis_mask are ignored.
-            //
-            // To-Do :
-            //    1) Consider the case where ellipsis_mask is enabled.
-            //    2) Consider each combination of new_axis_mask, shrink_axis_mask and ellipsis_mask.
-            size_t output_idx = 0;
-            size_t input_idx = 0;
-            for (size_t i = 0; i < output_len; i++) {
-                if (num_of_new_axis_bit && desc->new_axis_mask[i]) {
-                    output_shape[output_idx++] = {1};
-                    continue;
-                }
-                if (num_of_shrink_axis_bit && desc->shrink_axis_mask[i]) {
-                    continue;
-                }
-
-                if (input0_pshape[input_idx].is_static()) {
-                    output_shape[output_idx++] = input0_pshape[input_idx];
-                    input_idx++;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        return { layout{output_shape, input0_layout.data_type, format::get_default_format(output_len)} };
-    }
-
     ov::op::v1::StridedSlice op;
-    ShapeType begin_shape = begin_data.empty() ? impl_param.get_input_layout(1).get<ShapeType>() : ov::Shape{ begin_data.size() };
-    ShapeType end_shape = end_data.empty() ? impl_param.get_input_layout(2).get<ShapeType>() : ov::Shape{ end_data.size() };
-    ShapeType strides_shape = strides_data.empty() ? impl_param.get_input_layout(3).get<ShapeType>() : ov::Shape{ strides_data.size() };
+    auto get_param_shape = [&](const std::vector<int64_t>& data, size_t dep_idx) -> ShapeType {
+        if (!data.empty()) {
+            return ShapeType(ov::Shape{data.size()});
+        }
+        if (impl_param.input_layouts.size() > dep_idx) {
+            return impl_param.get_input_layout(dep_idx).get<ShapeType>();
+        }
+        return ShapeType::dynamic(1);
+    };
 
-    std::vector<ShapeType> output_shapes;
+    ShapeType begin_shape = get_param_shape(begin_data, 1);
+    ShapeType end_shape = get_param_shape(end_data, 2);
+    ShapeType strides_shape = get_param_shape(strides_data, 3);
+
     std::vector<ShapeType> input_shapes = {
         std::move(input0_shape),
         begin_shape,
@@ -123,35 +73,54 @@ std::vector<layout> strided_slice_inst::calc_output_layouts(strided_slice_node c
     op.set_ellipsis_mask_mask(desc->ellipsis_mask);
 
     std::unordered_map<size_t, ov::Tensor> const_data;
-    const auto ta = ov::make_tensor_accessor(const_data);
-    if (!begin_data.empty() && !end_data.empty() && !strides_data.empty()) {
-        auto begin_tensor = make_tensor({ begin_shape, data_types::i64, format::bfyx }, const_cast<void*>(static_cast<const void*>(begin_data.data())));
-        auto end_tensor = make_tensor({ end_shape, data_types::i64, format::bfyx }, const_cast<void*>(static_cast<const void*>(end_data.data())));
-        auto strides_tensor = make_tensor({ strides_shape, data_types::i64, format::bfyx }, const_cast<void*>(static_cast<const void*>(strides_data.data())));
+    std::array<std::optional<cldnn::mem_lock<uint8_t, mem_lock_type::read>>, 3> mem_locks;
+    auto add_const_param = [&](size_t dep_idx, const std::vector<int64_t>& data, const ShapeType& shape) {
+        if (!data.empty()) {
+            const_data.emplace(
+                dep_idx,
+                make_tensor({shape, data_types::i64, format::bfyx},
+                            const_cast<void*>(static_cast<const void*>(data.data()))));
+        } else if (constant_mem.count(dep_idx) > 0) {
+            auto mem = constant_mem.at(dep_idx);
+            auto& lock = mem_locks[dep_idx - 1].emplace(mem, impl_param.get_stream());
+            const_data.emplace(dep_idx, make_tensor(mem->get_layout(), lock.data()));
+        }
+    };
 
-        const_data.emplace(1, begin_tensor);
-        const_data.emplace(2, end_tensor);
-        const_data.emplace(3, strides_tensor);
+    add_const_param(1, begin_data, begin_shape);
+    add_const_param(2, end_data, end_shape);
+    add_const_param(3, strides_data, strides_shape);
 
-        output_shapes = ov::op::v1::shape_infer(&op, input_shapes, ta);
-    } else {
-        auto begin_mem = constant_mem.at(1);
-        auto end_mem = constant_mem.at(2);
-        auto strides_mem = constant_mem.at(3);
-
-        cldnn::mem_lock<uint8_t, mem_lock_type::read> lock1(begin_mem, impl_param.get_stream());
-        cldnn::mem_lock<uint8_t, mem_lock_type::read> lock2(end_mem, impl_param.get_stream());
-        cldnn::mem_lock<uint8_t, mem_lock_type::read> lock3(strides_mem, impl_param.get_stream());
-
-        auto begin_tensor = make_tensor(begin_mem->get_layout(), lock1.data());
-        auto end_tensor = make_tensor(end_mem->get_layout(), lock2.data());
-        auto strides_tensor = make_tensor(strides_mem->get_layout(), lock3.data());
-
-        const_data.emplace(1, begin_tensor);
-        const_data.emplace(2, end_tensor);
-        const_data.emplace(3, strides_tensor);
-
-        output_shapes = ov::op::v1::shape_infer(&op, input_shapes, ta);
+    auto output_shapes = ov::op::v1::shape_infer(&op, input_shapes, ov::make_tensor_accessor(const_data));
+    if (output_shapes[0].rank().is_dynamic()) {
+        auto num_of_axis_mask_bit = [](const std::vector<int64_t>& mask) -> size_t {
+            size_t count = 0;
+            for (size_t i = 0; i < mask.size(); i++) {
+                if (mask[i]) {
+                    count++;
+                }
+            }
+            return count;
+        };
+        const auto& input0_pshape = input0_layout.get_partial_shape();
+        if (input0_pshape.rank().is_static()) {
+            auto output_len = input0_pshape.size();
+            const size_t num_of_new_axis_bit = num_of_axis_mask_bit(desc->new_axis_mask);
+            size_t num_of_shrink_axis_bit = 0;
+            for (size_t i = 0; i < desc->shrink_axis_mask.size(); i++) {
+                // new_axis_mask has higher priority than shrink_axis_mask at the same position.
+                const bool is_new_axis = i < desc->new_axis_mask.size() && desc->new_axis_mask[i];
+                if (desc->shrink_axis_mask[i] && !is_new_axis) {
+                    num_of_shrink_axis_bit++;
+                }
+            }
+            output_len += num_of_new_axis_bit;
+            if (output_len >= num_of_shrink_axis_bit) {
+                output_len -= num_of_shrink_axis_bit;
+            }
+            return { layout{ov::PartialShape::dynamic(output_len), input0_layout.data_type, format::get_default_format(output_len)} };
+        }
+        return { layout{output_shapes[0], input0_layout.data_type, input0_layout.format} };
     }
 
     auto output_format = format::get_default_format(output_shapes[0].size());
