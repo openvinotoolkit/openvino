@@ -210,40 +210,40 @@ KERNEL(gather_nd_ref)(
         uint dst_idx = output_idx + i;
         INPUT0_TYPE val = data[data_idx + i];
 
-        #if HAS_FUSED_OPS
-            const uint b_remain = dst_idx % b_pitch;
-            const uint f_remain = b_remain % f_pitch;
-            #if OUTPUT_DIMS == 4
-                const uint y_remain = f_remain % y_pitch;
+#if HAS_FUSED_OPS
+        const uint b_remain = dst_idx % b_pitch;
+        const uint f_remain = b_remain % f_pitch;
+#    if OUTPUT_DIMS == 4
+        const uint y_remain = f_remain % y_pitch;
 
-                const uint y = f_remain / y_pitch;
-            #elif OUTPUT_DIMS == 5
-                const uint z_remain = f_remain % z_pitch;
-                const uint y_remain = z_remain % y_pitch;
+        const uint y = f_remain / y_pitch;
+#    elif OUTPUT_DIMS == 5
+        const uint z_remain = f_remain % z_pitch;
+        const uint y_remain = z_remain % y_pitch;
 
-                const uint z = f_remain / z_pitch;
-                const uint y = z_remain / y_pitch;
-            #else
-                const uint w_remain = f_remain % w_pitch;
-                const uint z_remain = w_remain % z_pitch;
-                const uint y_remain = z_remain % y_pitch;
+        const uint z = f_remain / z_pitch;
+        const uint y = z_remain / y_pitch;
+#    else
+        const uint w_remain = f_remain % w_pitch;
+        const uint z_remain = w_remain % z_pitch;
+        const uint y_remain = z_remain % y_pitch;
 
-                const uint w = f_remain / w_pitch;
-                const uint z = w_remain / z_pitch;
-                const uint y = z_remain / y_pitch;
-            #endif
-            const uint b = dst_idx / b_pitch;
-            const uint f = b_remain / f_pitch;
-            const uint x = y_remain;
+        const uint w = f_remain / w_pitch;
+        const uint z = w_remain / z_pitch;
+        const uint y = z_remain / y_pitch;
+#    endif
+        const uint b = dst_idx / b_pitch;
+        const uint f = b_remain / f_pitch;
+        const uint x = y_remain;
 
-            #if FUSED_OPS_CAN_USE_PRELOAD
-                FUSED_OPS_PRELOAD;
-                FUSED_OPS_CALC;
-            #else
-                FUSED_OPS;
-            #endif
+#    if FUSED_OPS_CAN_USE_PRELOAD
+        FUSED_OPS_PRELOAD;
+        FUSED_OPS_CALC;
+#    else
+        FUSED_OPS;
+#    endif
 
-            output[dst_idx] = FUSED_OPS_RESULT;
+        output[dst_idx] = FUSED_OPS_RESULT;
 #else
         output[dst_idx] = GATHER_ND_OUTPUT_VALUE(val);
 #endif
