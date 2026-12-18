@@ -79,12 +79,20 @@ public:
 private:
     void setProperties();
     void destroyLocked();
+    // Populates _cached_total_mem_size and _cached_is_total_mem_size_aggregate_budget on the first call; later calls
+    // are no-ops. Both values depend only on the driver's graph_extension version and a single driver query, neither
+    // of which change for the lifetime of a context.
+    void cacheTotalMemSize() const;
 
     std::shared_ptr<IDriver> _driver;
     std::shared_ptr<ze_context_npu_dditable_ext_curr_t> _context_ext_table;
 
     std::atomic<ze_context_handle_t> _context{nullptr};
     uint32_t _context_options = 0;
+
+    mutable std::once_flag _total_mem_size_once;
+    mutable uint64_t _cached_total_mem_size = 0;
+    mutable bool _cached_is_total_mem_size_aggregate_budget = false;
 
     // Per-context global registry for ZeroMem tracking.
     // The pool object lives in the context, while all create/import/look-up operations
