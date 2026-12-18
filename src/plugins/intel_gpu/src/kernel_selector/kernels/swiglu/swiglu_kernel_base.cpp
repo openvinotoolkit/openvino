@@ -97,6 +97,11 @@ bool SwiGLUKernelBase::Validate(const Params& params) const {
 }
 
 Datatype SwiGLUKernelBase::GetAccumulatorType(const swiglu_params& params) {
+    // SCALE_FACTOR brings activations scaled down against FP16 overflow back to their original range, so the
+    // restored gate / up values and their product are computed in FP32.
+    if (params.scale_factor > 0.0F) {
+        return Datatype::F32;
+    }
     Datatype types[] = {Datatype::F32, Datatype::F16, Datatype::INT64, Datatype::INT32, Datatype::UINT32};
 
     for (Datatype type : types) {

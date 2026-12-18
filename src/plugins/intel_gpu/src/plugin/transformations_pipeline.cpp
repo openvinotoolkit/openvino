@@ -157,6 +157,8 @@
 #include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
+#include "plugin/transformations/scaled_glu_fusion.hpp"
+#include "plugin/transformations/fuse_scalar_multiply_into_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
 #include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
 #include "plugin/transformations/increase_rms_input_precision.hpp"
@@ -2026,6 +2028,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         ov::pass::Manager manager("GPU:PostLPT");
         manager.set_per_pass_validation(false);
 
+        // The OCL RMS kernels accumulate in FP32, so the scale-downs that ActivationsScaling keeps in front of RMS norms of
+        // f16 values are not needed. The fold runs after transformMLIR, whose MLIR RMS computes in the input type and needs them.
+        if (infer_precision == ov::element::f16 && config.get_activations_scale_factor() > 0.F) {
+            manager.register_pass<ov::intel_gpu::FuseScalarMultiplyIntoRMS>();
+        }
         manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
@@ -2124,6 +2131,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::ExpandBroadcastReshapeSDPAFusion>();
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 
+        // ActivationsScaling leaves a scalar Multiply in front of the gate activation, which GLUFusion does not match.
+        if (infer_precision == ov::element::f16 && config.get_activations_scale_factor() > 0.F) {
+            manager.register_pass<ov::intel_gpu::ScaledGLUFusion>();
+        }
         manager.register_pass<ov::pass::GLUFusion>();
         // SparseAttention becomes the GPU SparseSDPA op, whose caches IndirectKVCache and KVCacheCompression handle.
         manager.register_pass<ov::intel_gpu::ConvertSparseAttentionToInternal>();
