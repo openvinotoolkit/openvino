@@ -64,7 +64,12 @@
     #define MIN_MODE 3
     #define MAX_MODE 4
     #define MEAN_MODE 5
-    #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE == 4   // f32
+    #define TRACK_UPDATES     (REDUCE_MODE == MEAN_MODE || (INPUT2_IS_BF16 && !USE_INIT_VAL))
+    #define FLOAT_ACCUMULATOR (INPUT2_IS_BF16 || (INPUT2_IS_FP && INPUT2_TYPE_SIZE == 4))
+    #if INPUT2_IS_BF16
+        #define FP_INT_MAX 0x1.fep127f
+        #define FP_INT_MIN (-FP_INT_MAX)
+    #elif INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE == 4   // f32
         #define FP_INT_MAX  MAXFLOAT
         #define FP_INT_MIN  (-MAXFLOAT)
     #elif INPUT2_IS_FP == 1                           // fp16
@@ -111,19 +116,17 @@
     // to_int: encode INPUT2_TYPE value into int32 accumulator representation.
     // from_int: decode int32 accumulator back to float for output writeback.
     //
-    // f32:  bit-reinterpret (as_int/as_float) — no scale, full f32 range.
+    // f32/bf16: bit-reinterpret the decoded float (as_int/as_float).
     // fp16: fixed-point scale (FP_SCALE) — fp16 range fits within int32.
     // int:  identity — value is already an integer.
     inline int FUNC(to_int)(INPUT2_TYPE data_in)
     {
-        #if INPUT2_IS_FP
-            #if INPUT2_TYPE_SIZE == 4
-                return as_int((float)data_in);
-            #else
-                float scaled = convert_float((half)data_in) * FP_SCALE;
-                scaled = clamp(scaled, FP_SCALE_MIN, FP_SCALE_MAX);
-                return convert_int_rte(scaled);
-            #endif
+        #if FLOAT_ACCUMULATOR
+            return as_int(DECODE_INPUT2_COMPUTE_TYPE(data_in));
+        #elif INPUT2_IS_FP
+            float scaled = convert_float((half)data_in) * FP_SCALE;
+            scaled = clamp(scaled, FP_SCALE_MIN, FP_SCALE_MAX);
+            return convert_int_rte(scaled);
         #else
             return data_in;
         #endif
@@ -131,7 +134,7 @@
 
     inline float FUNC(from_int)(int acc)
     {
-        #if INPUT2_IS_FP && INPUT2_TYPE_SIZE == 4
+        #if FLOAT_ACCUMULATOR
             return as_float(acc);
         #elif INPUT2_IS_FP
             return convert_float(acc) / FP_SCALE;
@@ -144,10 +147,10 @@
         #error "Invalid REDUCE_MODE value"
     #endif
 
-    // f32: native float atomics unavailable in OpenCL — use bit-reinterpret CAS for all modes.
+    // f32/bf16: use a CAS loop over the float accumulator's bits.
     // fp16 / int: native atomic ops suffice for SUM/MIN/MAX/MEAN (fixed-point representation
     //             preserves ordering); only PROD requires a CAS loop.
-    #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE == 4
+    #if FLOAT_ACCUMULATOR
         #if REDUCE_MODE == SUM_MODE || REDUCE_MODE == MEAN_MODE
             #define ATOMIC_REDUCE_OP(addr, val, scope) \
                 CAS_OP(addr, val, scope, as_int(as_float(expected_value) + as_float(val)))
@@ -210,10 +213,10 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
 #endif
 #if REDUCE_MODE != 0
                    , __global INPUT1_TYPE* output_fp
-#if REDUCE_MODE == MEAN_MODE
+#if TRACK_UPDATES
                    , __global INPUT1_TYPE* count_k
 #endif
-#if ITER >= 1
+#if ITER >= 1 && !INPUT2_IS_BF16
 #ifdef NO_LOCAL_MEMORY
                    , __global INPUT1_TYPE* reduction_v
 #else
@@ -254,12 +257,15 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
     #ifndef REDUCE_MODE
         #if HAS_FUSED_OPS
             FUSED_OPS_FIRST_KERNEL;
-            output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT_FIRST_KERNEL);
+            output[output_idx] = FUSED_OPS_RESULT_FIRST_KERNEL;
         #else
-            output[output_idx] = ACTIVATION(val, ACTIVATION_PARAMS);
+            output[output_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
         #endif
     #else
-        #if REDUCE_MODE == MEAN_MODE && USE_INIT_VAL == 0
+        #if INPUT2_IS_BF16 && !USE_INIT_VAL
+            // Initialize once per output, before updates from any work-group can arrive.
+            output_fp[output_idx] = as_int((float)REDUCTION_NEUTRAL_VALUE);
+        #elif REDUCE_MODE == MEAN_MODE && USE_INIT_VAL == 0
             // For MEAN with USE_INIT_VAL=0: init to neutral so only scattered updates
             // contribute to the sum. Non-scattered positions restored in ITER=2.
             output_fp[output_idx] = FUNC_CALL(to_int)(REDUCTION_NEUTRAL_VALUE);
@@ -267,7 +273,7 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
             INPUT1_TYPE val_fp = FUNC_CALL(to_int)(val);
             output_fp[output_idx] = val_fp;
         #endif
-        #if REDUCE_MODE == MEAN_MODE
+        #if TRACK_UPDATES
             count_k[output_idx] = INPUT1_VAL_ZERO;
         #endif
     #endif
@@ -302,6 +308,12 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
         if (index < 0) { index += SIZE; }
         ASSIGN_INDEX(index);
         const uint output_idx = GET_OUTPUT_INDEX(ORDER);
+        #if INPUT2_IS_BF16
+        FUNC_CALL(atomic_reduce_global)(&output_fp[output_idx], FUNC_CALL(to_int)(val));
+            #if TRACK_UPDATES
+        FUNC_CALL(count_add_global)(&count_k[output_idx], 1);
+            #endif
+        #else
         #ifndef NO_LOCAL_MEMORY
             reduction_thread[output_idx] = 0;
         #endif
@@ -352,6 +364,7 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
 
             FUNC_CALL(atomic_reduce_global)(&output_fp[output_idx], val_fixed);
         #endif
+        #endif // INPUT2_IS_BF16
     #else // REDUCE_MODE==NONE.
         uint ORDER;
         #if OUTPUT_DIMS == 4
@@ -382,9 +395,9 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
         const uint output_idx = GET_OUTPUT_INDEX(ORDER);
         #if HAS_FUSED_OPS
             FUSED_OPS_SECOND_KERNEL;
-            output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT_SECOND_KERNEL);
+            output[output_idx] = FUSED_OPS_RESULT_SECOND_KERNEL;
         #else
-            output[output_idx] = ACTIVATION(val, ACTIVATION_PARAMS);
+            output[output_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT2_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
         #endif
     #endif
 #elif ITER == 2 && REDUCE_MODE != 0
@@ -411,6 +424,21 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
     const uint input_idx = GET_INPUT_INDEX(ORDER);
     const uint output_idx = GET_OUTPUT_INDEX(ORDER);
 
+    #if INPUT2_IS_BF16
+    float reduced = FUNC_CALL(from_int)(output_fp[output_idx]);
+    #if REDUCE_MODE == MEAN_MODE
+    const int count = count_k[output_idx];
+    if (count != 0) {
+        reduced /= convert_float(count) + USE_INIT_VAL;
+    }
+    #endif
+    INPUT2_TYPE val = TO_INPUT2_TYPE(reduced);
+    #if !USE_INIT_VAL
+    if (count_k[output_idx] == 0) {
+        val = data[input_idx];
+    }
+    #endif
+    #else
     #if INPUT2_IS_FP == 1
         float val_f32 = FUNC_CALL(from_int)(output_fp[input_idx]);
         INPUT2_TYPE val = TO_OUTPUT_TYPE(val_f32);
@@ -429,10 +457,13 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
         }
         #endif
     #endif
+    #endif // INPUT2_IS_BF16
 
     #if HAS_FUSED_OPS
         FUSED_OPS_SECOND_KERNEL;
-        output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT_SECOND_KERNEL);
+        output[output_idx] = FUSED_OPS_RESULT_SECOND_KERNEL;
+    #elif INPUT2_IS_BF16
+        output[output_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT2_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
     #else
         output[output_idx] = ACTIVATION(val, ACTIVATION_PARAMS);
     #endif
@@ -446,10 +477,12 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
     #undef MAX_MODE
     #undef MEAN_MODE
     #undef REDUCTION_NEUTRAL_VALUE
+    #undef TRACK_UPDATES
+    #undef FLOAT_ACCUMULATOR
     #undef ATOMIC_REDUCE_OP
     #undef DEFINE_ATOMIC_REDUCE
     #undef CAS_OP
-    #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE != 4
+    #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE != 4 && !INPUT2_IS_BF16
         #undef FP_SCALE
         #undef FP_SCALE_MAX
         #undef FP_SCALE_MIN
