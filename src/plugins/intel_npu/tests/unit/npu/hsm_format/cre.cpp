@@ -263,10 +263,11 @@ TEST_F(CRETests, AppendingAvoidsRedundancy) {
 }
 
 /**
- * @brief Brackets should be added when subexpressions containing binary operators are appended, to ensure the tokens
- * are evaluated in the right order. The first subexpression is an exception, it should never have added brackets.
+ * @brief Additional brackets should be added only when subexpressions containing binary operators are appended, to
+ * ensure the tokens are evaluated in the right order. The first subexpression is an exception, it should never have
+ * added brackets.
  */
-TEST_F(CRETests, AppendAndBrackets) {
+TEST_F(CRETests, AppendToExpressionNoBrackets) {
     CRE cre;
     std::vector<std::shared_ptr<CREToken>> addition{BATCH_SIZE_TOKEN, CRE::AND_PTR, COMPILER_VERSION_TOKEN};
     cre.append_to_expression(addition);
@@ -281,6 +282,7 @@ TEST_F(CRETests, AppendAndBrackets) {
                                                      ELF_MAIN_SCHEDULE_TOKEN};
     ASSERT_EQ(cre.get_expression(), reference);
 
+    // Redundant subexpressions should not be added
     cre.append_to_expression(addition);
     ASSERT_EQ(cre.get_expression(), reference);
 
@@ -301,21 +303,23 @@ TEST_F(CRETests, AppendAndBrackets) {
 
     cre.append_to_expression(addition);
     ASSERT_EQ(cre.get_expression(), reference);
+}
+
+/**
+ * @brief Additional brackets should be added only when subexpressions containing binary operators are appended, to
+ * ensure the tokens are evaluated in the right order. The first subexpression is an exception, it should never have
+ * added brackets.
+ */
+TEST_F(CRETests, AppendToExpressionBrackets) {
+    CRE cre;
+    std::vector<std::shared_ptr<CREToken>> addition{BATCH_SIZE_TOKEN};
+    cre.append_to_expression(addition);
+    ASSERT_EQ(cre.get_expression(), addition);
 
     addition = {COMPILER_VERSION_TOKEN, CRE::OR_PTR, BATCH_SIZE_TOKEN};
     cre.append_to_expression(addition);
-    reference = {
+    std::vector<std::shared_ptr<CREToken>> reference = {
         BATCH_SIZE_TOKEN,
-        CRE::AND_PTR,
-        COMPILER_VERSION_TOKEN,
-        CRE::AND_PTR,
-        ELF_MAIN_SCHEDULE_TOKEN,
-        CRE::AND_PTR,
-        CRE::OPEN_PTR,
-        CRE::NOT_PTR,
-        CRE::NOT_PTR,
-        BATCH_SIZE_TOKEN,
-        CRE::CLOSE_PTR,
         CRE::AND_PTR,
         CRE::OPEN_PTR,
         COMPILER_VERSION_TOKEN,
@@ -323,6 +327,37 @@ TEST_F(CRETests, AppendAndBrackets) {
         BATCH_SIZE_TOKEN,
         CRE::CLOSE_PTR,
     };
+    ASSERT_EQ(cre.get_expression(), reference);
+
+    // Redundant subexpressions should not be added
+    cre.append_to_expression(addition);
+    ASSERT_EQ(cre.get_expression(), reference);
+
+    addition = {CRE::OPEN_PTR,
+                COMPILER_VERSION_TOKEN,
+                CRE::CLOSE_PTR,
+                CRE::OR_PTR,
+                CRE::OPEN_PTR,
+                BATCH_SIZE_TOKEN,
+                CRE::CLOSE_PTR};
+    cre.append_to_expression(addition);
+    reference = {BATCH_SIZE_TOKEN,
+                 CRE::AND_PTR,
+                 CRE::OPEN_PTR,
+                 COMPILER_VERSION_TOKEN,
+                 CRE::OR_PTR,
+                 BATCH_SIZE_TOKEN,
+                 CRE::CLOSE_PTR,
+                 CRE::AND_PTR,
+                 CRE::OPEN_PTR,
+                 CRE::OPEN_PTR,
+                 COMPILER_VERSION_TOKEN,
+                 CRE::CLOSE_PTR,
+                 CRE::OR_PTR,
+                 CRE::OPEN_PTR,
+                 BATCH_SIZE_TOKEN,
+                 CRE::CLOSE_PTR,
+                 CRE::CLOSE_PTR};
     ASSERT_EQ(cre.get_expression(), reference);
 
     cre.append_to_expression(addition);
