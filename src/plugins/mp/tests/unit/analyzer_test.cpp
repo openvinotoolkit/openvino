@@ -13,8 +13,8 @@
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/graph_util.hpp"
-#include "openvino/op/tp_all_reduce.hpp"
-#include "openvino/op/tp_gather.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
+#include "openvino/op/collective_gather.hpp"
 #include "openvino/runtime/core.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
@@ -569,9 +569,10 @@ TEST(TPAnalyzerModels, BuildEveryRankModel) {
             EXPECT_TRUE(report->unclaimed.empty()) << report->unclaimed.front();
             for (uint32_t rank = 0; rank < world_size; ++rank) {
                 const auto model_of_rank = rank_model(analyzed, rank, world_size);
-                EXPECT_EQ(count_ops_of_type(model_of_rank, ov::op::internal::TPAllReduce::get_type_info_static()),
-                          2 * report->attention_blocks);
-                EXPECT_EQ(count_ops_of_type(model_of_rank, ov::op::internal::TPGather::get_type_info_static()),
+                EXPECT_EQ(
+                    count_ops_of_type(model_of_rank, ov::op::internal::CollectiveAllReduce::get_type_info_static()),
+                    2 * report->attention_blocks);
+                EXPECT_EQ(count_ops_of_type(model_of_rank, ov::op::internal::CollectiveGather::get_type_info_static()),
                           report->lm_head ? 1u : 0u);
                 EXPECT_EQ(gather_tables(model_of_rank), tables) << "an embedding table was cut";
             }

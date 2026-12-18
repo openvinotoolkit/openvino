@@ -20,10 +20,10 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
+#include "openvino/op/collective_gather.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
-#include "openvino/op/tp_all_reduce.hpp"
-#include "openvino/op/tp_gather.hpp"
 
 namespace ov::mp::tp::tests {
 
@@ -276,19 +276,19 @@ inline std::shared_ptr<ov::Node> make_projection(const ov::Output<ov::Node>& inp
 inline ov::Output<ov::Node> reduced(const ov::Output<ov::Node>& partial, const RankView& view, uint64_t id) {
     if (view.world_size == 1)
         return partial;
-    return std::make_shared<ov::op::internal::TPAllReduce>(partial,
-                                                           view.rank,
-                                                           view.world_size,
-                                                           0,
-                                                           id,
-                                                           ov::op::internal::ReduceOp::SUM);
+    return std::make_shared<ov::op::internal::CollectiveAllReduce>(partial,
+                                                                   view.rank,
+                                                                   view.world_size,
+                                                                   0,
+                                                                   id,
+                                                                   ov::op::internal::ReduceOp::SUM);
 }
 
 /// The ranks' bands of the vocabulary, concatenated into rank 0: collective `id` in graph order.
 inline ov::Output<ov::Node> gathered(const ov::Output<ov::Node>& band, const RankView& view, uint64_t id) {
     if (view.world_size == 1 || !view.shard_lm_head)
         return band;
-    return std::make_shared<ov::op::internal::TPGather>(band, view.rank, view.world_size, 0, id, -1);
+    return std::make_shared<ov::op::internal::CollectiveGather>(band, view.rank, view.world_size, 0, id, -1);
 }
 
 inline std::shared_ptr<ov::Node> reshape_to_heads(const ov::Output<ov::Node>& input,

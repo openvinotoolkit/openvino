@@ -79,6 +79,8 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/ceiling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/clamp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/collective_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/convert.cpp
@@ -275,8 +277,6 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/tensor_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/tile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/topk.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/op/tp_all_reduce.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/op/tp_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/transpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/type_relaxed.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/unique.cpp

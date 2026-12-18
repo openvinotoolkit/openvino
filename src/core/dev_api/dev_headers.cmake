@@ -21,6 +21,8 @@ set(DEV_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/type/element_type_info.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/type/float_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/type/nf4.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/collective_all_reduce.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/collective_gather.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gated_delta_net.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gated_residual.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/group_query_attention.hpp
@@ -38,8 +40,6 @@ set(DEV_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/qsa_indexer.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/rms_norm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/selective_ssm.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/tp_all_reduce.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/tp_gather.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/util/node_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/util/sdpa_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/util/slice_plan.hpp

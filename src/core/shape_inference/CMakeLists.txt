@@ -31,6 +31,8 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/broadcast_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/bucketize_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/col2im_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/collective_all_reduce_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/collective_gather_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/compare.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/concat_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/convolution_backprop_shape_inference.hpp
@@ -160,8 +162,6 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/tensor_data_accessor.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/tile_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/topk_shape_inference.hpp
-    ${SHAPE_INFER_INCLUDE_DIR}/tp_all_reduce_shape_inference.hpp
-    ${SHAPE_INFER_INCLUDE_DIR}/tp_gather_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/transpose_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/unsqueeze_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/utils.hpp

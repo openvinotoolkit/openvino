@@ -43,7 +43,7 @@ std::shared_ptr<ov::Node> column(const ov::Output<ov::Node>& x) {
     return mm;
 }
 
-/// [1, S, features] split -> [1, S, hidden]; `role` false leaves the Partial sum without a TPAllReduce.
+/// [1, S, features] split -> [1, S, hidden]; `role` false leaves the Partial sum without a CollectiveAllReduce.
 std::shared_ptr<ov::Node> row(const ov::Output<ov::Node>& x, bool role = true) {
     auto mm = std::make_shared<ov::op::v0::MatMul>(x, weight({hidden, features}, 1), false, true);
     mm->set_friendly_name("row");
@@ -113,13 +113,14 @@ TEST(TPShardingVerifierTest, ProvesAColumnThenRowParallelPair) {
     OV_ASSERT_NO_THROW(verify({row(std::make_shared<ov::op::v4::Swish>(column(x)))}, {x}));
 }
 
-TEST(TPShardingVerifierTest, RejectsAPartialSumOutsideATPAllReduce) {
+TEST(TPShardingVerifierTest, RejectsAPartialSumOutsideACollectiveAllReduce) {
     auto x = input();
     auto act = std::make_shared<ov::op::v4::Swish>(row(column(x), /*role=*/false));
     act->set_friendly_name("act");
-    OV_EXPECT_THROW(verify({act}, {x}),
-                    ov::Exception,
-                    AllOf(HasSubstr("failed at node \"act\" (Swish)"), HasSubstr("may only enter a TPAllReduce")));
+    OV_EXPECT_THROW(
+        verify({act}, {x}),
+        ov::Exception,
+        AllOf(HasSubstr("failed at node \"act\" (Swish)"), HasSubstr("may only enter a CollectiveAllReduce")));
 }
 
 TEST(TPShardingVerifierTest, DumpsEverySplitOrAnnotatedNode) {
@@ -134,7 +135,7 @@ TEST(TPShardingVerifierTest, DumpsEverySplitOrAnnotatedNode) {
     EXPECT_THAT(text, HasSubstr("MatMul \"column\" [1,?,32]: Split(axis 2 r0:[0,16) r1:[16,32)) from Constant"));
     EXPECT_THAT(text, HasSubstr("\n    tp_role: COLUMN_PARALLEL NONE by test\n"));
     EXPECT_THAT(text, HasSubstr("Swish \"act\" [1,?,32]: Split(axis 2 r0:[0,16) r1:[16,32))"));
-    // The row-parallel projection's Partial sum is Replicated past its TPAllReduce.
+    // The row-parallel projection's Partial sum is Replicated past its CollectiveAllReduce.
     EXPECT_THAT(
         text,
         HasSubstr("MatMul \"row\" [1,?,16]: Replicated\n    tp_role: ROW_PARALLEL ALL_REDUCE group 0 id 0 by test\n"));

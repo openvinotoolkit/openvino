@@ -48,8 +48,8 @@ private:
 /// Pass 3, per rank: the collective of every tp_role projection on its output, where a row-parallel
 /// projection leaves a partial sum and a vocabulary-parallel one a band of the logits.
 ///
-///     proj (ALL_REDUCE) - consumers   =>   proj - TPAllReduce(SUM) - consumers
-///     proj (GATHER)     - consumers   =>   proj - TPGather(axis -1) - consumers
+///     proj (ALL_REDUCE) - consumers   =>   proj - CollectiveAllReduce(SUM) - consumers
+///     proj (GATHER)     - consumers   =>   proj - CollectiveGather(axis -1) - consumers
 ///
 /// The collective carries the role's group and collective id, takes over the projection's rt_info (but
 /// for tp_role) and output tensor names, and is named "tp_allreduce/<proj>" or "tp_gather/<proj>".

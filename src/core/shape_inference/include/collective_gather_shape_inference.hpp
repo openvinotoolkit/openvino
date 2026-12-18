@@ -5,12 +5,12 @@
 #pragma once
 
 #include "openvino/core/validation_util.hpp"
-#include "openvino/op/tp_gather.hpp"
+#include "openvino/op/collective_gather.hpp"
 #include "utils.hpp"
 
 namespace ov::op::internal {
 template <class TShape, class TRShape = result_shape_t<TShape>>
-std::vector<TRShape> shape_infer(const TPGather* op, const std::vector<TShape>& input_shapes) {
+std::vector<TRShape> shape_infer(const CollectiveGather* op, const std::vector<TShape>& input_shapes) {
     NODE_SHAPE_INFER_CHECK(op, input_shapes, input_shapes.size() == 1);
 
     auto output_shape = TRShape(input_shapes[0]);

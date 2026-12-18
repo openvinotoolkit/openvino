@@ -9,6 +9,8 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/ceiling.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
+#include "openvino/op/collective_gather.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
@@ -25,8 +27,6 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
-#include "openvino/op/tp_all_reduce.hpp"
-#include "openvino/op/tp_gather.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "ov_ops/type_relaxed.hpp"
 
@@ -663,10 +663,12 @@ TEST_F(SharedTransformationTestsF, SharedRelu) {
 TEST_F(SharedTransformationTestsF, CollectivesAreNotShared) {
     {
         auto data = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, 64});
-        auto op_0 = std::make_shared<ov::op::internal::TPAllReduce>(data, 0, 2, 0, 0, ov::op::internal::ReduceOp::SUM);
-        auto op_1 = std::make_shared<ov::op::internal::TPAllReduce>(data, 0, 2, 0, 0, ov::op::internal::ReduceOp::SUM);
-        auto gather_0 = std::make_shared<ov::op::internal::TPGather>(data, 0, 2, 0, 0, -1);
-        auto gather_1 = std::make_shared<ov::op::internal::TPGather>(data, 0, 2, 0, 0, -1);
+        auto op_0 =
+            std::make_shared<ov::op::internal::CollectiveAllReduce>(data, 0, 2, 0, 0, ov::op::internal::ReduceOp::SUM);
+        auto op_1 =
+            std::make_shared<ov::op::internal::CollectiveAllReduce>(data, 0, 2, 0, 0, ov::op::internal::ReduceOp::SUM);
+        auto gather_0 = std::make_shared<ov::op::internal::CollectiveGather>(data, 0, 2, 0, 0, -1);
+        auto gather_1 = std::make_shared<ov::op::internal::CollectiveGather>(data, 0, 2, 0, 0, -1);
 
         auto concat = std::make_shared<v0::Concat>(OutputVector{op_0, op_1}, 0);
         auto gathers = std::make_shared<v0::Concat>(OutputVector{gather_0, gather_1}, 0);

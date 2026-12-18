@@ -13,7 +13,7 @@
 
 namespace ov::intel_gpu::ocl {
 
-/// \brief The Level Zero allreduce-sum of one TPAllReduce on one rank.
+/// \brief The Level Zero allreduce-sum of one CollectiveAllReduce on one rank.
 ///
 /// Three schedules, chosen per recording: two ranks exchange directly, larger
 /// worlds use a ring, and a power-of-two world carrying a small payload uses

@@ -5,7 +5,7 @@
 #include "tp_gather_inst.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
-#include "tp_gather_shape_inference.hpp"
+#include "collective_gather_shape_inference.hpp"
 
 #include <string>
 
@@ -18,7 +18,7 @@ std::vector<layout> tp_gather_inst::calc_output_layouts(const tp_gather_node& no
     auto desc = impl_param.typed_desc<tp_gather>();
     auto input_layout = impl_param.get_input_layout();
 
-    ov::op::internal::TPGather op;
+    ov::op::internal::CollectiveGather op;
     op.set_friendly_name(desc->id);
     op.set_group_rank(desc->rank);
     op.set_group_size(desc->world_size);

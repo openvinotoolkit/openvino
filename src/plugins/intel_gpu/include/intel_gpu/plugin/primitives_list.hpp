@@ -347,5 +347,5 @@ REGISTER_FACTORY(internal, PagedSparseAttention);
 REGISTER_FACTORY(internal, SparseSDPA);
 
 // ------------------------- Tensor Parallel ops ----------------------------- //
-REGISTER_FACTORY(internal, TPAllReduce);
-REGISTER_FACTORY(internal, TPGather);
+REGISTER_FACTORY(internal, CollectiveAllReduce);
+REGISTER_FACTORY(internal, CollectiveGather);

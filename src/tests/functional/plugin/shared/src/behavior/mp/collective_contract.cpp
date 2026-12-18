@@ -15,12 +15,12 @@
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
+#include "openvino/op/collective_gather.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/tp_all_reduce.hpp"
-#include "openvino/op/tp_gather.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -30,9 +30,9 @@ namespace test {
 namespace behavior {
 namespace {
 
+using ov::op::internal::CollectiveAllReduce;
+using ov::op::internal::CollectiveGather;
 using ov::op::internal::ReduceOp;
-using ov::op::internal::TPAllReduce;
-using ov::op::internal::TPGather;
 using ov::mp::CollectiveGroup;
 using ov::mp::InProcessExchange;
 
@@ -98,7 +98,7 @@ std::shared_ptr<ov::Model> MPCollectiveContractTest::make_allreduce_model(uint32
                                                                           uint32_t world_size,
                                                                           uint32_t group_id) {
     auto x = make_input();
-    auto reduce = std::make_shared<TPAllReduce>(x, rank, world_size, group_id, 0, ReduceOp::SUM);
+    auto reduce = std::make_shared<CollectiveAllReduce>(x, rank, world_size, group_id, 0, ReduceOp::SUM);
     return std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{x});
 }
 
@@ -378,8 +378,8 @@ TEST_P(MPCollectiveContractTest, RejectsACollectiveOfAGroupTheContextDoesNotHave
 TEST_P(MPCollectiveContractTest, RejectsTwoCollectivesWithOneId) {
     auto contexts = create_contexts();
     auto x = make_input();
-    auto first = std::make_shared<TPAllReduce>(x, 0, ranks(), 0, 5, ReduceOp::SUM);
-    auto second = std::make_shared<TPAllReduce>(first, 0, ranks(), 0, 5, ReduceOp::SUM);
+    auto first = std::make_shared<CollectiveAllReduce>(x, 0, ranks(), 0, 5, ReduceOp::SUM);
+    auto second = std::make_shared<CollectiveAllReduce>(first, 0, ranks(), 0, 5, ReduceOp::SUM);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{second}, ov::ParameterVector{x});
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(model, contexts[0]), ov::Exception, "");
 }
@@ -391,8 +391,8 @@ TEST_P(MPCollectiveContractTest, RanksAtDifferentCollectivesFailTheCall) {
     auto requests = compile(contexts, [&](uint32_t rank) {
         const uint64_t first_id = rank == 0 ? 2 : 1;
         auto x = make_input();
-        auto first = std::make_shared<TPAllReduce>(x, rank, ranks(), 0, first_id, ReduceOp::SUM);
-        auto second = std::make_shared<TPAllReduce>(first, rank, ranks(), 0, 3 - first_id, ReduceOp::SUM);
+        auto first = std::make_shared<CollectiveAllReduce>(x, rank, ranks(), 0, first_id, ReduceOp::SUM);
+        auto second = std::make_shared<CollectiveAllReduce>(first, rank, ranks(), 0, 3 - first_id, ReduceOp::SUM);
         return std::make_shared<ov::Model>(ov::OutputVector{second}, ov::ParameterVector{x});
     });
     for (size_t rank = 0; rank < m_world_size; ++rank)
@@ -409,13 +409,13 @@ TEST_P(MPCollectiveContractTest, GatherConcatenatesOnTheRootOrIsRejected) {
         const size_t rows = ov::shape_size(shape) / slice;
         const auto make_model = [&](uint32_t rank) {
             auto x = make_input(shape);
-            auto gather = std::make_shared<TPGather>(x, rank, ranks(), 0, 0, -1);
+            auto gather = std::make_shared<CollectiveGather>(x, rank, ranks(), 0, 0, -1);
             return std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{x});
         };
         auto contexts = create_contexts();
         if (!supports_collectives(make_model(0))) {
             EXPECT_THROW(compile(contexts, make_model), ov::Exception);
-            GTEST_SKIP() << "the device does not implement TPGather";
+            GTEST_SKIP() << "the device does not implement CollectiveGather";
         }
         auto requests = compile(contexts, make_model);
         std::vector<ov::Tensor> inputs;
@@ -449,16 +449,16 @@ TEST_P(MPCollectiveContractTest, CollectivesRunInGraphOrderAcrossManyInferences)
     auto contexts = create_contexts();
     auto requests = compile(contexts, [&](uint32_t rank) {
         auto x = make_input();
-        auto first = std::make_shared<TPAllReduce>(x, rank, ranks(), 0, 300, ReduceOp::SUM);
+        auto first = std::make_shared<CollectiveAllReduce>(x, rank, ranks(), 0, 300, ReduceOp::SUM);
         auto scale = ov::op::v0::Constant::create(ov::element::f32, {}, {scale_of(rank)});
         auto scaled = std::make_shared<ov::op::v1::Multiply>(first, scale);
-        auto second = std::make_shared<TPAllReduce>(scaled, rank, ranks(), 0, 200, ReduceOp::SUM);
-        auto branch = std::make_shared<TPAllReduce>(std::make_shared<ov::op::v1::Multiply>(x, scale),
-                                                    rank,
-                                                    ranks(),
-                                                    0,
-                                                    100,
-                                                    ReduceOp::SUM);
+        auto second = std::make_shared<CollectiveAllReduce>(scaled, rank, ranks(), 0, 200, ReduceOp::SUM);
+        auto branch = std::make_shared<CollectiveAllReduce>(std::make_shared<ov::op::v1::Multiply>(x, scale),
+                                                            rank,
+                                                            ranks(),
+                                                            0,
+                                                            100,
+                                                            ReduceOp::SUM);
         auto sum = std::make_shared<ov::op::v1::Add>(second, branch);
         return std::make_shared<ov::Model>(ov::OutputVector{sum}, ov::ParameterVector{x});
     });
@@ -569,7 +569,7 @@ TEST_P(MPCollectiveContractTest, ARankThatFailsBeforeACollectiveFailsItsPeersAtO
         auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
         auto pairs = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {2, -1});
         auto fold = std::make_shared<ov::op::v1::Reshape>(x, pairs, false);
-        auto reduce = std::make_shared<TPAllReduce>(fold, rank, ranks(), 0, 0, ReduceOp::SUM);
+        auto reduce = std::make_shared<CollectiveAllReduce>(fold, rank, ranks(), 0, 0, ReduceOp::SUM);
         return std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{x});
     });
     auto run_with_last_rank_folding = [&](size_t last_elements) {
@@ -635,7 +635,7 @@ TEST_P(MPCollectiveContractTest, ConstantsAreViewsAndAreNotReadInPlace) {
         ov::Tensor view(weights, {r, 0}, {r + 1, elements});
         auto x = make_input();
         auto add = std::make_shared<ov::op::v1::Add>(x, std::make_shared<ov::op::v0::Constant>(view));
-        auto reduce = std::make_shared<TPAllReduce>(add, rank, ranks(), 0, 0, ReduceOp::SUM);
+        auto reduce = std::make_shared<CollectiveAllReduce>(add, rank, ranks(), 0, 0, ReduceOp::SUM);
         return std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{x});
     });
     std::fill_n(weights.data<float>(), weights.get_size(), 1000.0f);

@@ -14,10 +14,10 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/type/element_iterator.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
+#include "openvino/op/collective_gather.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/read_value.hpp"
-#include "openvino/op/tp_all_reduce.hpp"
-#include "openvino/op/tp_gather.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 
@@ -214,20 +214,20 @@ bool TPInsertCollectives::run_on_model(const std::shared_ptr<ov::Model>& model) 
 
         std::shared_ptr<ov::Node> collective;
         if (role->collective == Collective::ALL_REDUCE) {
-            collective = std::make_shared<ov::op::internal::TPAllReduce>(node->output(0),
-                                                                         m_rank,
-                                                                         m_world_size,
-                                                                         role->group_id,
-                                                                         role->collective_id,
-                                                                         ov::op::internal::ReduceOp::SUM);
+            collective = std::make_shared<ov::op::internal::CollectiveAllReduce>(node->output(0),
+                                                                                 m_rank,
+                                                                                 m_world_size,
+                                                                                 role->group_id,
+                                                                                 role->collective_id,
+                                                                                 ov::op::internal::ReduceOp::SUM);
             collective->set_friendly_name("tp_allreduce/" + node->get_friendly_name());
         } else {
-            collective = std::make_shared<ov::op::internal::TPGather>(node->output(0),
-                                                                      m_rank,
-                                                                      m_world_size,
-                                                                      role->group_id,
-                                                                      role->collective_id,
-                                                                      /*axis=*/-1);
+            collective = std::make_shared<ov::op::internal::CollectiveGather>(node->output(0),
+                                                                              m_rank,
+                                                                              m_world_size,
+                                                                              role->group_id,
+                                                                              role->collective_id,
+                                                                              /*axis=*/-1);
             collective->set_friendly_name("tp_gather/" + node->get_friendly_name());
         }
         // The collective takes over the projection's output: its rt_info (precision markers among

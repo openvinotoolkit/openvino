@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "openvino/op/tp_all_reduce.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
 #include "openvino/runtime/core.hpp"
 
 namespace ov {
@@ -41,7 +41,7 @@ protected:
 
     static constexpr int64_t default_timeout_ms = 5000;
 
-    /// x -> TPAllReduce -> result, for `rank` of `world_size`.
+    /// x -> CollectiveAllReduce -> result, for `rank` of `world_size`.
     static std::shared_ptr<ov::Model> make_allreduce_model(uint32_t rank, uint32_t world_size, uint32_t group_id = 0);
 
     uint32_t ranks() const;

@@ -122,7 +122,7 @@ void reject_linear_attention(const ov::Model& model) {
 /// no collectives, no cross-rank dispatch and no coordinator.
 ///
 /// AllReduce preserves its shape, so it is dropped by reconnecting consumers to
-/// its input. TPGather does not: on rank 0 it widens the vocabulary axis, and
+/// its input. CollectiveGather does not: on rank 0 it widens the vocabulary axis, and
 /// its consumer is the model's Result. It becomes a concatenation of the shard
 /// with itself -- the shape returns, the weights stay sharded, and only a copy
 /// of a few hundred kilobytes of logits is added.
@@ -143,7 +143,7 @@ void strip_collectives(const std::shared_ptr<ov::Model>& shard) {
             continue;
         }
 
-        // Only TPGather changes the shape: on rank 0 one axis grows by the number of ranks.
+        // Only CollectiveGather changes the shape: on rank 0 one axis grows by the number of ranks.
         int64_t axis = -1;
         if (out_shape.rank() == in_shape.rank()) {
             for (int64_t i = 0; i < in_shape.rank().get_length(); ++i) {

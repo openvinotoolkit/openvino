@@ -13,16 +13,20 @@
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
+#include "openvino/op/collective_all_reduce.hpp"
+#include "openvino/op/collective_gather.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
-#include "openvino/op/tp_all_reduce.hpp"
-#include "openvino/op/tp_gather.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
 
 namespace ov::mp::tp::tests {
 namespace {
+
+using ov::op::internal::CollectiveAllReduce;
+using ov::op::internal::CollectiveGather;
+using ov::op::internal::ReduceOp;
 
 /// KV heads every rank owns.
 int64_t local_kv_heads(const BlockConfig& config, uint32_t world_size) {
@@ -323,7 +327,7 @@ std::vector<float> sequence(size_t size) {
     return values;
 }
 
-/// x -> o_proj -> [TPAllReduce] -> Add(bias) -> Result
+/// x -> o_proj -> [CollectiveAllReduce] -> Add(bias) -> Result
 std::shared_ptr<ov::Model> row_parallel_projection(bool annotated, bool reduced) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
     auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4, 4}, sequence(16));
@@ -336,7 +340,7 @@ std::shared_ptr<ov::Model> row_parallel_projection(bool annotated, bool reduced)
     }
     std::shared_ptr<ov::Node> output = matmul;
     if (reduced)
-        output = std::make_shared<ov::op::internal::TPAllReduce>(matmul, 1, 2, 0, 5, ov::op::internal::ReduceOp::SUM);
+        output = std::make_shared<CollectiveAllReduce>(matmul, 1, 2, 0, 5, ReduceOp::SUM);
     auto bias = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4}, sequence(4));
     auto add = std::make_shared<ov::op::v1::Add>(output, bias);
     return std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{x});
@@ -431,20 +435,19 @@ TEST_F(TPRankPassesReferenceTest, InsertsNothingTheSecondTime) {
 }
 
 // A dense MLP x -> up -> Swish -> down, found by its block pass and cut for rank 1 of 2: up keeps output
-// features [4, 8), down the same input features, and its partial sum goes through a TPAllReduce.
+// features [4, 8), down the same input features, and its partial sum goes through a CollectiveAllReduce.
 TEST_F(TPRankPassesReferenceTest, CutsADenseMlpForItsRank) {
-    auto mlp = [](const std::shared_ptr<ov::Node>& up_weight,
-                  const std::shared_ptr<ov::Node>& down_weight,
-                  bool reduced) {
-        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 4});
-        auto up = std::make_shared<ov::op::v0::MatMul>(x, up_weight, false, true);
-        auto down =
-            std::make_shared<ov::op::v0::MatMul>(std::make_shared<ov::op::v4::Swish>(up), down_weight, false, true);
-        std::shared_ptr<ov::Node> output = down;
-        if (reduced)
-            output = std::make_shared<ov::op::internal::TPAllReduce>(down, 1, 2, 0, 0, ov::op::internal::ReduceOp::SUM);
-        return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{x});
-    };
+    auto mlp =
+        [](const std::shared_ptr<ov::Node>& up_weight, const std::shared_ptr<ov::Node>& down_weight, bool reduced) {
+            auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 4});
+            auto up = std::make_shared<ov::op::v0::MatMul>(x, up_weight, false, true);
+            auto down =
+                std::make_shared<ov::op::v0::MatMul>(std::make_shared<ov::op::v4::Swish>(up), down_weight, false, true);
+            std::shared_ptr<ov::Node> output = down;
+            if (reduced)
+                output = std::make_shared<CollectiveAllReduce>(down, 1, 2, 0, 0, ReduceOp::SUM);
+            return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{x});
+        };
     const auto up_values = sequence(8 * 4);
     const auto down_values = sequence(4 * 8);
     model = mlp(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{8, 4}, up_values),
@@ -465,7 +468,7 @@ TEST_F(TPRankPassesReferenceTest, CutsADenseMlpForItsRank) {
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
-// x -> lm_head -> [TPGather] -> Result: the gather now produces the model output, under the
+// x -> lm_head -> [CollectiveGather] -> Result: the gather now produces the model output, under the
 // projection's tensor names and a name that contains the projection's.
 TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
     auto lm_head = [](bool annotated, bool gathered) {
@@ -480,7 +483,7 @@ TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
         }
         std::shared_ptr<ov::Node> output = matmul;
         if (gathered)
-            output = std::make_shared<ov::op::internal::TPGather>(matmul, 0, 2, 0, 7, -1);
+            output = std::make_shared<CollectiveGather>(matmul, 0, 2, 0, 7, -1);
         return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{x});
     };
     model = lm_head(true, false);

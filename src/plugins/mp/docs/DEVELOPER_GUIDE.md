@@ -44,8 +44,9 @@ cmake --build . --target openvino_mp_plugin openvino_intel_gpu_plugin -j$(nproc)
 src/inference/include/openvino/runtime/mp/properties.hpp    ← public properties (ov::mp; Python: openvino.properties.mp)
 src/inference/dev_api/openvino/runtime/mp/collective_contract.hpp  ← the private collective contract
 src/core/dev_api/openvino/op/util/mp_collective_base.hpp    ← MPCollectiveBase, the base of the collective ops
-src/core/dev_api/openvino/op/tp_{all_reduce,gather}.hpp     ← TPAllReduce, TPGather (sources in src/core/src/op/,
-                                                              shape inference in src/core/shape_inference/include/)
+src/core/dev_api/openvino/op/collective_{all_reduce,gather}.hpp  ← CollectiveAllReduce, CollectiveGather
+                                                                   (sources in src/core/src/op/, shape inference
+                                                                   in src/core/shape_inference/include/)
 
 src/plugins/mp/
 ├── include/mp/
@@ -340,7 +341,7 @@ support reasons come from the device plugin's own queries
 `src/tests/functional/plugin/shared/{include,src}/behavior/mp/collective_contract.*`:
 what a device plugin taking MP ranks guarantees and the op contract, driven through the
 `ov::mp::internal` properties only -- MP contexts from `create_context()`,
-hand-sharded rank models with `TPAllReduce` / `TPGather`, no MP plugin. A
+hand-sharded rank models with `CollectiveAllReduce` / `CollectiveGather`, no MP plugin. A
 device plugin that wants to take MP ranks instantiates it with its device type
 and world sizes; intel_gpu does in
 `tests/functional/shared_tests_instances/behavior/mp/collective_contract.cpp`
@@ -497,8 +498,8 @@ calls, 0 differ`). Both drain the queue at every check, so the run is many times
 to find the collective, not to time anything.
 
 The tensors themselves come from the GPU plugin's dump, which works on every rank: with
-`OV_GPU_DUMP_TENSORS_PATH=<dir>/`, `OV_GPU_DUMP_LAYER_NAMES="tpallreduce:tp_allreduce/<projection name>"`
-(`tpgather:tp_gather/<projection name>` for a gather)
+`OV_GPU_DUMP_TENSORS_PATH=<dir>/`, `OV_GPU_DUMP_LAYER_NAMES="collectiveallreduce:tp_allreduce/<projection name>"`
+(`collectivegather:tp_gather/<projection name>` for a gather)
 and `OV_GPU_DUMP_ITERATIONS=<n>` every rank writes the collective's input (`src0`, its partial sum) and
 output (`dst0`, the sum). The ranks' files differ by their network id, in rank order
 (`program1_network1_*` is rank 0, `program3_network2_*` rank 1 on two ranks).
@@ -576,16 +577,16 @@ To support a new pattern:
 
 ## Adding a New Collective Op
 
-The plugin defines exactly two ops, `TPAllReduce` and `TPGather`, and
+The plugin defines exactly two ops, `CollectiveAllReduce` and `CollectiveGather`, and
 both are inserted by `TPInsertCollectives`. To add a third:
 
-1. Declare it in a file of its own, `src/core/dev_api/openvino/op/tp_my_op.hpp`, with its source in
-   `src/core/src/op/tp_my_op.cpp` and its `shape_infer` in
-   `src/core/shape_inference/include/tp_my_op_shape_inference.hpp`; list them in
+1. Declare it in a file of its own, `src/core/dev_api/openvino/op/collective_my_op.hpp`, with its source in
+   `src/core/src/op/collective_my_op.cpp` and its `shape_infer` in
+   `src/core/shape_inference/include/collective_my_op_shape_inference.hpp`; list them in
    `src/core/dev_api/dev_headers.cmake`, `src/core/src/sources.cmake` and
    `src/core/shape_inference/CMakeLists.txt`.
 2. Inherit `ov::op::util::MPCollectiveBase`, declare with
-   `OPENVINO_OP("TPMyOp", "ie_internal_opset", ov::op::util::MPCollectiveBase)` and export with
+   `OPENVINO_OP("CollectiveMyOp", "ie_internal_opset", ov::op::util::MPCollectiveBase)` and export with
    `OPENVINO_API`.
 3. Implement constructors, `validate_and_infer_types` (the base's, then `shape_infer`),
    `clone_with_new_inputs`, `visit_attributes` (the base's, then the op's own), each method under
@@ -621,7 +622,7 @@ both are inserted by `TPInsertCollectives`. To add a third:
 - The two plugins meet only in OpenVINO's own libraries, so each can be rebuilt on its own: at the
   private collective contract in
   `src/inference/dev_api/openvino/runtime/mp/collective_contract.hpp` and the
-  ops in `openvino/op/tp_all_reduce.hpp` and `openvino/op/tp_gather.hpp`. The communicator, the group state and
+  ops in `openvino/op/collective_all_reduce.hpp` and `openvino/op/collective_gather.hpp`. The communicator, the group state and
   the shared L0 context are internal to intel_gpu; its impls reach them
   through the network's `Channel`.
 

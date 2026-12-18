@@ -14,17 +14,17 @@ namespace ov::op::internal {
 /// concatenation of the inputs of all ranks along `axis`, in rank order.
 ///
 /// The other ranks' output has their input's shape and unspecified contents.
-class OPENVINO_API TPGather : public ov::op::util::MPCollectiveBase {
+class OPENVINO_API CollectiveGather : public ov::op::util::MPCollectiveBase {
 public:
-    OPENVINO_OP("TPGather", "ie_internal_opset", ov::op::util::MPCollectiveBase);
+    OPENVINO_OP("CollectiveGather", "ie_internal_opset", ov::op::util::MPCollectiveBase);
 
-    TPGather() = default;
-    TPGather(const Output<Node>& input,
-             uint32_t group_rank,
-             uint32_t group_size,
-             uint32_t group_id,
-             uint64_t collective_id,
-             int64_t axis);
+    CollectiveGather() = default;
+    CollectiveGather(const Output<Node>& input,
+                     uint32_t group_rank,
+                     uint32_t group_size,
+                     uint32_t group_id,
+                     uint64_t collective_id,
+                     int64_t axis);
 
     bool visit_attributes(AttributeVisitor& visitor) override;
     void validate_and_infer_types() override;

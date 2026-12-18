@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/op/tp_gather.hpp"
+#include "openvino/op/collective_gather.hpp"
 
 #include <gtest/gtest.h>
 
@@ -12,13 +12,13 @@ namespace ov::test {
 
 using ov::op::v0::Parameter;
 
-TEST(attributes, tp_gather) {
-    NodeBuilder::opset().insert<ov::op::internal::TPGather>();
+TEST(attributes, collective_gather) {
+    NodeBuilder::opset().insert<ov::op::internal::CollectiveGather>();
     const auto data = std::make_shared<Parameter>(element::f16, PartialShape{2, 8});
-    const auto op = std::make_shared<ov::op::internal::TPGather>(data, 0, 4, 1, 0xFEDCBA9876543210ULL, 0);
+    const auto op = std::make_shared<ov::op::internal::CollectiveGather>(data, 0, 4, 1, 0xFEDCBA9876543210ULL, 0);
 
     NodeBuilder builder(op, {data});
-    const auto g_op = as_type_ptr<ov::op::internal::TPGather>(builder.create());
+    const auto g_op = as_type_ptr<ov::op::internal::CollectiveGather>(builder.create());
     ASSERT_NE(g_op, nullptr);
 
     constexpr auto expected_attr_count = 5;

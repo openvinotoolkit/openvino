@@ -15,17 +15,17 @@ namespace ov::op::internal {
 enum class ReduceOp { SUM };
 
 /// \brief Element-wise reduction of the inputs of all ranks of the group; every rank gets the result.
-class OPENVINO_API TPAllReduce : public ov::op::util::MPCollectiveBase {
+class OPENVINO_API CollectiveAllReduce : public ov::op::util::MPCollectiveBase {
 public:
-    OPENVINO_OP("TPAllReduce", "ie_internal_opset", ov::op::util::MPCollectiveBase);
+    OPENVINO_OP("CollectiveAllReduce", "ie_internal_opset", ov::op::util::MPCollectiveBase);
 
-    TPAllReduce() = default;
-    TPAllReduce(const Output<Node>& input,
-                uint32_t group_rank,
-                uint32_t group_size,
-                uint32_t group_id,
-                uint64_t collective_id,
-                ReduceOp reduce_op);
+    CollectiveAllReduce() = default;
+    CollectiveAllReduce(const Output<Node>& input,
+                        uint32_t group_rank,
+                        uint32_t group_size,
+                        uint32_t group_id,
+                        uint64_t collective_id,
+                        ReduceOp reduce_op);
 
     bool visit_attributes(AttributeVisitor& visitor) override;
     void validate_and_infer_types() override;

@@ -465,7 +465,8 @@ private:
             if (role->collective == Collective::ALL_REDUCE) {
                 if (result.at(0).kind != State::PARTIAL)
                     fail(node,
-                         "a row-parallel projection must produce a Partial sum for its TPAllReduce, it produces " +
+                         "a row-parallel projection must produce a Partial sum for its CollectiveAllReduce, it "
+                         "produces " +
                              describe(result.at(0)));
                 result[0] = State{};
             } else if (role->collective == Collective::GATHER) {
@@ -552,7 +553,8 @@ private:
         std::string origin;
         for (size_t i = 0; i < in.size(); ++i) {
             if (in[i].kind == State::PARTIAL)
-                fail(node, "input " + std::to_string(i) + " is a Partial sum, which may only enter a TPAllReduce");
+                fail(node,
+                     "input " + std::to_string(i) + " is a Partial sum, which may only enter a CollectiveAllReduce");
             if (in[i].kind == State::SIZES)
                 fail(node,
                      "input " + std::to_string(i) + " holds rank-dependent sizes, which may only enter a shape input");
@@ -631,7 +633,7 @@ private:
         if (data.kind == State::REPLICATED)
             fail(node, "Replicated data reshaped with a rank-dependent target shape");
         if (data.kind == State::PARTIAL)
-            fail(node, "input 0 is a Partial sum, which may only enter a TPAllReduce");
+            fail(node, "input 0 is a Partial sum, which may only enter a CollectiveAllReduce");
         for (size_t i = 1; i < in.size(); ++i) {
             if (!is_reshape && in[i].kind != State::REPLICATED)
                 fail(node, "the axes input is not Replicated");

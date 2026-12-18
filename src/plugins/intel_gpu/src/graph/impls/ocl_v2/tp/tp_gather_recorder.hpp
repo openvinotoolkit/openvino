@@ -13,7 +13,7 @@
 
 namespace ov::intel_gpu::ocl {
 
-/// \brief The Level Zero gather of one TPGather on one rank: each rank's
+/// \brief The Level Zero gather of one CollectiveGather on one rank: each rank's
 /// `rows` x `slice_elems` matrix lands as a column band of the root's
 /// `rows` x (`slice_elems` * world_size) buffer. Only rank 0 is written -- the
 /// infer request reads outputs from rank 0 alone. Peers write their bands

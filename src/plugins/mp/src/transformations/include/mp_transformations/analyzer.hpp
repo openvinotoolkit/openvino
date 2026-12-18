@@ -98,7 +98,7 @@ protected:
 ///
 ///     Q, K, V proj   column-parallel by heads; or one QKV proj, split into the three along its
 ///                    features, every rank taking its heads of each
-///     O proj         row-parallel, then TPAllReduce
+///     O proj         row-parallel, then CollectiveAllReduce
 ///     Reshapes       the rank's heads (its features in front of O proj)
 ///     rt_info        num_k_heads / num_v_heads of the op: the rank's KV heads
 ///
@@ -137,7 +137,7 @@ public:
 ///        +- up --- [+ bias] -------+
 ///
 ///     gate, up    column-parallel along the intermediate dimension
-///     down        row-parallel, then TPAllReduce
+///     down        row-parallel, then CollectiveAllReduce
 ///
 /// The intermediate dimension is cut in whole quantization groups of all three weights. Projections
 /// another block claimed are left to it. Throws when the ranks do not divide the intermediate dimension.
@@ -157,7 +157,7 @@ public:
 ///
 ///     gate_up     column-parallel, every rank taking its share of either part
 ///     split       the rank's part sizes
-///     down        row-parallel, then TPAllReduce
+///     down        row-parallel, then CollectiveAllReduce
 ///
 /// Cut and checked as TPGatedMLPBlock.
 class TPFusedGateUpMLPBlock : public TPBlockPass {
@@ -172,7 +172,7 @@ public:
 ///     x - up - [+ bias] - act - down - y
 ///
 ///     up          column-parallel along the intermediate dimension
-///     down        row-parallel, then TPAllReduce
+///     down        row-parallel, then CollectiveAllReduce
 ///
 /// Cut and checked as TPGatedMLPBlock.
 class TPDenseMLPBlock : public TPBlockPass {
@@ -186,7 +186,7 @@ public:
 ///
 ///     x - lm_head - [Convert] - Result
 ///
-///     lm_head     column-parallel by vocabulary entries, then TPGather along the last axis
+///     lm_head     column-parallel by vocabulary entries, then CollectiveGather along the last axis
 ///
 /// Left whole, without an error, when it has a bias or a second reader, the ranks do not divide the
 /// vocabulary, or its weight cannot be cut at compile time. A weight shared with another reader (a tied

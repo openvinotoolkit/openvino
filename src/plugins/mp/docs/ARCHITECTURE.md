@@ -47,9 +47,10 @@ collective contract (`openvino/runtime/mp/collective_contract.hpp`).
 │    4. For each rank: clone the analyzed model,               │
 │       TPWeightShardingPass cuts the annotated constants and  │
 │       gives shape constants the rank's sizes,                │
-│       TPInsertCollectives inserts TPAllReduce after each     │
-│       row-parallel MatMul and a TPGather after the split     │
-│       vocabulary projection; annotations are stripped.       │
+│       TPInsertCollectives inserts CollectiveAllReduce after  │
+│       each row-parallel MatMul and a CollectiveGather after  │
+│       the split vocabulary projection; annotations are       │
+│       stripped.                                              │
 │    5. Compile each per-rank model with its rank context. The │
 │       GPU plugin binds the model to the context's            │
 │       communicator; the first binding collects the payloads  │
@@ -78,10 +79,10 @@ collective contract (`openvino/runtime/mp/collective_contract.hpp`).
 │    2. Hand every rank to its persistent worker thread; the   │
 │       calling thread waits for all of them.                  │
 │    3. Each rank's graph executes locally; whenever it hits a │
-│       TPAllReduce or TPGather node, the OCL impl in          │
-│       intel_gpu calls the network's MP channel, which hands  │
-│       the recorded collective to the model's own command     │
-│       queue.                                                 │
+│       CollectiveAllReduce or CollectiveGather node, the OCL  │
+│       impl in intel_gpu calls the network's MP channel,      │
+│       which hands the recorded collective to the model's own │
+│       command queue.                                         │
 │    4. All ranks return. Output tensors are rank 0's: getting │
 │       or setting one goes to rank 0's request.               │
 └──────────────────────────────────────────────────────────────┘
@@ -94,7 +95,7 @@ The code is split in five layers, each tested where it lives.
 | Layer                  | What                                                                                   | Where                                                                  | Tested by                                                        |
 |------------------------|----------------------------------------------------------------------------------------|------------------------------------------------------------------------|------------------------------------------------------------------|
 | MP transformations     | Block passes, verifier, rank passes                                                    | `src/plugins/mp/src/transformations/` (`openvino_mp_transformations`)  | `ov_mp_unit_tests`                                               |
-| Collective ops         | `TPAllReduce`, `TPGather` on the core base `ov::op::util::MPCollectiveBase`            | `src/core/dev_api/openvino/op/tp_*.hpp`, `src/core/src/op/tp_*.cpp`    | `ov_core_unit_tests` (`type_prop`, `attributes`)                 |
+| Collective ops         | `CollectiveAllReduce`, `CollectiveGather` on the core base `ov::op::util::MPCollectiveBase` | `src/core/dev_api/openvino/op/collective_*.hpp`, `src/core/src/op/collective_*.cpp` | `ov_core_unit_tests` (`type_prop`, `attributes`)                 |
 | Collective contract    | What an orchestrator and a device plugin agree on                                      | `src/inference/dev_api/openvino/runtime/mp/collective_contract.hpp`    | `ov_inference_unit_tests`, the shared `MPCollectiveContractTest` |
 | Device collectives     | A device plugin's communicator, group state, primitives, impls                         | intel_gpu, `src/runtime/ze/mp/`, `src/graph/impls/ocl_v2/tp/`          | `ov_gpu_unit_tests`, `ov_gpu_func_tests`                         |
 | MP plugin              | Compile and import, rank contexts, compiled model, infer request, cache                | `src/plugins/mp/src/`, public properties in `openvino/runtime/mp/properties.hpp` | `ov_mp_func_tests`                                               |
@@ -143,7 +144,7 @@ they fall out for free because Q/K/V are already head-sharded and the cache
 shape constants get patched to `local_kv_heads`.
 
 The vocabulary projection is sharded too, along the vocabulary axis, and its
-slices are collected into rank 0 by a `TPGather` rather than summed:
+slices are collected into rank 0 by a `CollectiveGather` rather than summed:
 each rank owns a distinct band of logits, so there is nothing to reduce.
 Only rank 0's buffer is written, because that is the only rank whose outputs the infer
 request reads. `MP_TP_DISABLE_LM_HEAD_SHARDING` (a release-internal option, environment only, part of
@@ -175,7 +176,7 @@ The AllReduce count is the lower bound for Megatron-style TP and cannot be reduc
  o_proj row-shard               o_proj row-shard
    │  partial sum (rank 0)        │  partial sum (rank 1)
    ▼                              ▼
-   └──────  TPAllReduce (sum) on device USM ──────┐
+   └──  CollectiveAllReduce (sum) on device USM ──┐
             via the GPU MP communicator           │
    ┌──────────────────────────────┬───────────────┘
    ▼                              ▼
@@ -187,7 +188,7 @@ The AllReduce count is the lower bound for Megatron-style TP and cannot be reduc
  down_proj row-shard            down_proj row-shard
    │  partial sum                 │  partial sum
    ▼                              ▼
-   └──────  TPAllReduce (sum) ────┘
+   └─  CollectiveAllReduce (sum) ─┘
    │                              │
  + residual                     + residual
    ▼                              ▼
@@ -228,7 +229,7 @@ that depends on OpenVINO core and the collective ops only. It runs in three stag
    tensor: Replicated, Split (per-rank ranges along one or more axes), Partial (the sum over
    ranks is the value) or rank-dependent sizes (a shape vector from `ShapeOf` of a split tensor
    or an annotated shape constant, tracked per element). Each op type has a rule; a row-parallel
-   role must produce a Partial sum, which becomes Replicated at its `TPAllReduce`; a model output
+   role must produce a Partial sum, which becomes Replicated at its `CollectiveAllReduce`; a model output
    must be Replicated. A Split, VariadicSplit or Slice along a split axis is proven by simulating
    every rank with its own lengths or bounds. Anything it cannot prove fails the compilation with
    the node, its type, the input shapes and states, and where each state came from.
@@ -309,7 +310,7 @@ During `infer()`:
 
 ```
 every rank runs on its RankWorker; the calling thread dispatches and waits
-    ↓ a rank's graph reaches a TPAllReduce or TPGather node
+    ↓ a rank's graph reaches a CollectiveAllReduce or CollectiveGather node
 intel_gpu impl → its recorder, over that network's MP Channel
     ↓ GroupState::begin_allreduce / begin_gather (call rendezvous)
     ↓ record if stale, splice into the model's own command list
@@ -579,7 +580,7 @@ gather staging and as without the handshake.
 
 The collectives live in intel_gpu and are built with it, with or without the
 MP plugin: two OCL primitives, `tp_allreduce` and `tp_gather`, implementing
-the in-graph `TPAllReduce` and `TPGather` ops, and the communicator under
+the in-graph `CollectiveAllReduce` and `CollectiveGather` ops, and the communicator under
 `src/runtime/ze/mp/`. Their impls and the communicator exist only on the Level
 Zero runtime (`OV_GPU_WITH_ZE_RT`), so only there can an MP context be created;
 the plugin and the graph
