@@ -127,7 +127,12 @@ opp::op::Predicate frequency_shape_predicate(pre_compute::RowShape row_shape) {
 // padding for partial-rotary models) would make the second half of each row wrong.
 bool is_duplicating_concat(const ov::Output<ov::Node>& output) {
     const auto* concat = output.get_node();
-    if (concat->get_input_size() != 2 || concat->input_value(0) != concat->input_value(1)) {
+    return concat->get_input_size() == 2 && concat->input_value(0) == concat->input_value(1);
+}
+
+// Host rows duplicate the frequencies along the row (last) axis.
+bool is_row_duplicating_concat(const ov::Output<ov::Node>& output) {
+    if (!is_duplicating_concat(output)) {
         return false;
     }
     const auto rank = output.get_partial_shape().rank();
@@ -228,9 +233,10 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2(RowShape r
     auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, order}, frequency_shape_predicate(row_shape));
     // Optional Concat between Transpose and Sin/Cos: present in LLama2-style RoPE
     // (torch.cat([freqs, freqs], dim=-1)), absent in GPT-style RoPE (inv_freq shape [1, n, 1]).
-    auto concat_2 =
-        opp::optional<ov::op::v0::Concat>({transpose->output(0), opp::any_input()},
-                                          opp::op::Predicate(is_duplicating_concat, "is_duplicating_concat"));
+    auto concat_2 = opp::optional<ov::op::v0::Concat>(
+        {transpose->output(0), opp::any_input()},
+        row_shape == RowShape::StaticHost ? opp::op::Predicate(is_row_duplicating_concat, "is_row_duplicating_concat")
+                                          : opp::op::Predicate(is_duplicating_concat, "is_duplicating_concat"));
     auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(row_shape));
     auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(row_shape));
 
@@ -313,7 +319,7 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi(RowShape
     auto concat_2 = opp::wrap_type<ov::op::v0::Concat>(
         {transpose, opp::any_input()},
         row_shape == RowShape::StaticHost
-            ? opp::op::Predicate(is_duplicating_concat, "is_duplicating_concat")
+            ? opp::op::Predicate(is_row_duplicating_concat, "is_row_duplicating_concat")
             : opp::op::Predicate(is_valid_longrope_frequency_concat, "is_valid_longrope_frequency_concat"));
     auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(row_shape));
     auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(row_shape));
@@ -403,7 +409,7 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5(Ro
     auto concat_2 = opp::wrap_type<ov::op::v0::Concat>(
         {transpose, opp::any_input()},
         row_shape == RowShape::StaticHost
-            ? opp::op::Predicate(is_duplicating_concat, "is_duplicating_concat")
+            ? opp::op::Predicate(is_row_duplicating_concat, "is_row_duplicating_concat")
             : opp::op::Predicate(is_valid_longrope_frequency_concat, "is_valid_longrope_frequency_concat"));
     auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(row_shape));
     auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(row_shape));
