@@ -14,6 +14,7 @@
 #include "../attention.hpp"
 #include "../compiled_model.hpp"
 #include "../host_flash_attention.hpp"
+#include "../import_properties.hpp"
 #include "../infer_request_utils.hpp"
 #include "../just_sync_infer_request.hpp"
 #include "../logging.hpp"
@@ -1578,11 +1579,12 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 for (size_t i = 0; i < num_models - 1; ++i) {
                     std::string model_str;
                     stream & model_str;
-                    std::stringstream ss(model_str);
                     mutable_pyramid->_compiled_models[i] =
-                        submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                       submodel_ctx->device,
-                                                                       submodel_ctx->import_config);
+                        ov::npuw::import_props::import_child_model(submodel_ctx->plugin,
+                                                                   model_str,
+                                                                   submodel_ctx->device,
+                                                                   submodel_ctx->import_config,
+                                                                   submodel_ctx->import_tracker);
                 }
                 if (submodel_ctx->compiled_model) {
                     mutable_pyramid->_compiled_models[num_models - 1] = submodel_ctx->compiled_model;
@@ -1619,11 +1621,12 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 NPUW_ASSERT(submodel_ctx != nullptr);
                 std::string model_str;
                 stream & model_str;
-                std::stringstream ss(model_str);
                 mutable_hfa->_compiled_tile_model =
-                    submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                   submodel_ctx->device,
-                                                                   submodel_ctx->import_config);
+                    ov::npuw::import_props::import_child_model(submodel_ctx->plugin,
+                                                               model_str,
+                                                               submodel_ctx->device,
+                                                               submodel_ctx->import_config,
+                                                               submodel_ctx->import_tracker);
                 LOG_DEBUG("Imported compiled tile model for host flash attention");
             }
         }
@@ -1639,11 +1642,12 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 NPUW_ASSERT(submodel_ctx != nullptr);
                 std::string model_str;
                 stream & model_str;
-                std::stringstream ss(model_str);
                 mutable_hfa->_compiled_masked_tile_model =
-                    submodel_ctx->plugin->get_core()->import_model(ss,
-                                                                   submodel_ctx->device,
-                                                                   submodel_ctx->import_config);
+                    ov::npuw::import_props::import_child_model(submodel_ctx->plugin,
+                                                               model_str,
+                                                               submodel_ctx->device,
+                                                               submodel_ctx->import_config,
+                                                               submodel_ctx->import_tracker);
             }
         }
         if (stream.input()) {
