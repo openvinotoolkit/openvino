@@ -4,6 +4,7 @@
 
 #include "plugin.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <numeric>
 #include <optional>
@@ -13,6 +14,7 @@
 #include "compiled_model.hpp"
 #include "hsm_format/batch_size_section.hpp"
 #include "hsm_format/compiler_version_section.hpp"
+#include "hsm_format/schedule_variants.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/common/icompiler_adapter.hpp"
@@ -42,6 +44,43 @@ constexpr std::string_view NO_BACKEND_MESSAGE = "No backend registered during mo
 constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the NPUW compiled model";
 constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model: ";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
+
+/**
+ * @brief Reads the tile count ("t=<n>") out of a compiler compatibility descriptor.
+ * @return The tile count, or 0 if the descriptor has none.
+ */
+size_t get_tile_count(std::string_view descriptor) {
+    size_t position = 0;
+    while (position < descriptor.size()) {
+        const size_t end = std::min(descriptor.find(';', position), descriptor.size());
+        const std::string_view attribute = descriptor.substr(position, end - position);
+        if (attribute.substr(0, 2) == "t=") {
+            try {
+                return std::stoul(std::string(attribute.substr(2)));
+            } catch (const std::exception&) {
+                return 0;
+            }
+        }
+        position = end + 1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Orders the graphs compiled for the device variants of a compilation target by preference: the ones using the
+ * most tiles first. Graphs whose tile count is unknown keep their relative order, after the others.
+ * @details A schedule compiled for N tiles needs a device with at least N tiles. Since import picks the first
+ * schedule variant the device supports, the device runs the schedule using the most tiles it has.
+ */
+void order_schedule_variants_by_preference(std::vector<std::shared_ptr<IGraph>>& graphs) {
+    const auto tile_count = [](const std::shared_ptr<IGraph>& graph) {
+        const std::optional<std::string_view> descriptor = graph->get_compatibility_descriptor();
+        return descriptor.has_value() ? get_tile_count(descriptor.value()) : 0;
+    };
+    std::stable_sort(graphs.begin(), graphs.end(), [&tile_count](const auto& lhs, const auto& rhs) {
+        return tile_count(lhs) > tile_count(rhs);
+    });
+}
 
 /**
  * @brief Just checks if there is any "WeightlessCacheAttribute" present in the model. In the negative case, an
@@ -449,7 +488,10 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         localConfig.update(ov::enable_weightless.name(), cacheModeOptimizeSize ? "YES" : "NO");
     }
 
-    std::shared_ptr<intel_npu::IGraph> graph;
+    // One graph per compilation target bundle, in the order of the bundles (a single graph without a compilation
+    // target). The first one is given to the CompiledModel, whose config holds the first bundle. With several graphs,
+    // the schedules of all of them are exported as schedule variants.
+    std::vector<std::shared_ptr<intel_npu::IGraph>> graphs;
 
     AdapterDescriptor adapterDesc;
     // Bypass the adapter's internal cache if requested explicitly or if the OV cache is enabled
@@ -458,13 +500,14 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     adapterDesc.secureCompile = localConfig.has(ov::cache_encryption_callbacks.name()) &&
                                 localConfig.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt != nullptr;
 
-    auto compileWithConfig = [&](auto&& modelToCompile, const auto& config) {
+    auto compileWithConfig = [&](const std::shared_ptr<ov::Model>& modelToCompile, const Config& config) {
         if (!localConfig.get<ENABLE_WEIGHTLESS>()) {
             return compiler->compile(modelToCompile, config, adapterDesc);
         }
 
         check_weightless_cache_attribute_occurrence(model);
-        return compiler->compileWS(std::move(modelToCompile), config, adapterDesc);
+        // The weightless graph keeps a reference to the model, as the source of its weights
+        return compiler->compileWS(std::shared_ptr<ov::Model>(modelToCompile), config, adapterDesc);
     };
 
     try {
@@ -506,10 +549,10 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
         // The compiler's answer depends on the config the model is compiled with (e.g. a single bundle for
         // HostCompile or THROUGHPUT), so the bundles are resolved from the final one. The first bundle is merged
-        // into the config the model is compiled with, and into the one of the returned CompiledModel.
+        // into the config of the returned CompiledModel too.
+        std::vector<std::string> compilationTargetBundles;
         if (hasCompilationTarget) {
-            const std::vector<std::string> compilationTargetBundles =
-                compiler->resolve_compilation_target_bundles(compilerConfig);
+            compilationTargetBundles = compiler->resolve_compilation_target_bundles(compilerConfig);
             // An unknown target already throws inside the resolution; an empty answer means the compiler cannot
             // resolve targets at all, so compiling the platform as-is would silently skip its device variants.
             OPENVINO_ASSERT(!compilationTargetBundles.empty(),
@@ -521,12 +564,26 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                          compilationTargetBundles.front().c_str(),
                          compilerConfig.toString().c_str());
             localConfig.mergeFromString(compilationTargetBundles.front());
-            compilerConfig.mergeFromString(compilationTargetBundles.front());
-            // TODO: only the first bundle is compiled for now. The ones of the other device variants of the platform
-            // are compiled and exported as schedule variants in a follow-up change.
         }
 
-        graph = compileWithConfig(std::move(modelToCompile), compilerConfig);
+        // All bundles are compiled from the same model. The model serializer of the compiler adapter modifies the model
+        // in place, but identically for every bundle (compatibility passes, runtime information), so it is not copied.
+        if (compilationTargetBundles.empty()) {
+            graphs.push_back(compileWithConfig(modelToCompile, compilerConfig));
+        }
+
+        // One schedule per device variant of the platform. A failure is fatal: a partial set would silently leave some
+        // devices of the platform without a schedule.
+        for (const std::string& bundle : compilationTargetBundles) {
+            Config bundleConfig = compilerConfig;
+            bundleConfig.mergeFromString(bundle);
+            graphs.push_back(compileWithConfig(modelToCompile, bundleConfig));
+
+            const std::optional<std::string_view> descriptor = graphs.back()->get_compatibility_descriptor();
+            _logger.info("Compiled compilation target bundle '%s', compatibility descriptor: '%s'",
+                         bundle.c_str(),
+                         descriptor.has_value() ? std::string(*descriptor).c_str() : "<none>");
+        }
     } catch (const std::exception& ex) {
         OPENVINO_THROW(ex.what());
     } catch (...) {
@@ -538,9 +595,11 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     std::optional<int64_t> batch = std::nullopt;
     if (originalBatch.has_value() && successfullyDebatched) {
         batch = originalBatch.value().is_static() ? originalBatch.value().get_length() : utils::DYNAMIC_BATCH_SIZE;
-        if (batch > 0 && graph->get_kind() != GraphKind::Dynamic) {
+        if (batch > 0 && graphs.front()->get_kind() != GraphKind::Dynamic) {
             // Initial batch setup for static cases
-            graph->set_batch_size(batch.value());
+            for (const std::shared_ptr<IGraph>& graph : graphs) {
+                graph->set_batch_size(batch.value());
+            }
         }
 
         hsmSectionsRegistry.register_section(std::make_shared<BatchSizeSection>(batch.value()));
@@ -555,12 +614,21 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     hsmSectionsRegistry.register_section(std::make_shared<CompilerVersionSection>(localConfig.get<COMPILER_VERSION>()));
 
+    if (graphs.size() > 1) {
+        // One schedule variant per device variant of the compilation target, linked by a schedule variants section.
+        // Import picks the first variant, in this order, that the device supports. Registering the schedules here
+        // prevents the compiled model from registering the ones of its own graph alone.
+        std::vector<std::shared_ptr<IGraph>> scheduleVariants = graphs;
+        order_schedule_variants_by_preference(scheduleVariants);
+        register_schedule_variants(hsmSectionsRegistry, scheduleVariants);
+    }
+
     std::shared_ptr<ov::ICompiledModel> compiledModel;
     try {
         compiledModel = std::make_shared<CompiledModel>(model,
                                                         shared_from_this(),
                                                         device,
-                                                        graph,
+                                                        graphs.front(),
                                                         std::move(hsmSectionsRegistry),
                                                         localConfig,
                                                         unknownProperties);
