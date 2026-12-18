@@ -157,6 +157,10 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
         if (!available_pred(*pred.first)) {
             return false;
         }
+        // propagate_constants replaces a computed constant by data, which keeps its own buffer: the concat would not read it
+        if (pred.first->is_constant()) {
+            return false;
+        }
         if (pred.first->is_output()) {
             return false;
         }
