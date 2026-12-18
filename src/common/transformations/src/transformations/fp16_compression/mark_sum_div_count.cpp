@@ -7,9 +7,12 @@
 #include <cmath>
 
 #include "itt.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
@@ -35,7 +38,23 @@ MarkSumDivCount::MarkSumDivCount() {
     // a count summed in f32, e.g. of an f32 0/1 mask: a count above 2048 is not exact in fp16
     auto count_sum = pattern::wrap_type<v1::ReduceSum>({pattern::any_input(), pattern::any_input()});
     auto count_convert = pattern::optional<v0::Convert>(pattern::any_input());
-    auto divide = pattern::wrap_type<v1::Divide>({sum, count_sum | count_convert});
+    // An optional guard against a zero count, bounded by constants: PyTorch clamp(min=1) -> Maximum, ONNX Clip <= 10
+    // -> Clamp, ONNX Clip-11 and TF clip_by_value -> Minimum(Maximum) (fused into Clamp only by MOC). Marking the
+    // guard alone would leave the count it reads in f16, so inside it the count is a ReduceSum or a real Convert (e.g.
+    // of an integer ReduceSum): optional<Convert>(any_input()) would match any node. A bound must be a Constant: a
+    // computed one would stay f16 and be the divisor whenever above the count. Maximum and Minimum are commutative,
+    // so both input orders match.
+    auto guarded_convert = pattern::wrap_type<v0::Convert>();
+    auto guarded_count = count_sum | guarded_convert;
+    auto lower = pattern::wrap_type<v0::Constant>();
+    auto lower_convert = pattern::optional<v0::Convert>(lower);
+    auto guard_max = pattern::wrap_type<v1::Maximum>({guarded_count, lower_convert});
+    auto upper = pattern::wrap_type<v0::Constant>();
+    auto upper_convert = pattern::optional<v0::Convert>(upper);
+    auto guard_min = pattern::wrap_type<v1::Minimum>({guard_max, upper_convert});
+    auto guard_clamp = pattern::wrap_type<v0::Clamp>({guarded_count});
+    auto divide =
+        pattern::wrap_type<v1::Divide>({sum, guard_min | guard_max | guard_clamp | count_sum | count_convert});
 
     // The type filter keeps float factors (1 / L) only: get_single_value also accepts integers, throws for types such
     // as boolean, u1 or f8, dereferences the first element (hence the empty check), and accepts only a Constant whose
@@ -55,7 +74,21 @@ MarkSumDivCount::MarkSumDivCount() {
 
     matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pm = m.get_pattern_map();
-        for (const auto& label : {sum, count_sum, count_convert, inv_length, inv_length_convert, divide, scale}) {
+        for (const auto& label : {sum,
+                                  count_sum,
+                                  count_convert,
+                                  guarded_convert,
+                                  lower,
+                                  lower_convert,
+                                  guard_max,
+                                  upper,
+                                  upper_convert,
+                                  guard_min,
+                                  guard_clamp,
+                                  inv_length,
+                                  inv_length_convert,
+                                  divide,
+                                  scale}) {
             if (pm.count(label))
                 disable_conversion(pm.at(label), element::f16);
         }

@@ -10,6 +10,7 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_sum.hpp"
@@ -33,9 +34,10 @@ size_t valid_tokens(size_t length) {
 
 std::string MeanPoolingF16Test::getTestCaseName(const testing::TestParamInfo<MeanPoolingF16Params>& obj) {
     const auto& [length, form, device] = obj.param;
-    const std::string mean = form == MeanPoolingForm::MASKED       ? "masked"
-                             : form == MeanPoolingForm::MASKED_F32 ? "masked_f32"
-                                                                   : "static";
+    const std::string mean = form == MeanPoolingForm::MASKED               ? "masked"
+                             : form == MeanPoolingForm::MASKED_F32         ? "masked_f32"
+                             : form == MeanPoolingForm::MASKED_F32_CLAMPED ? "masked_f32_clamped"
+                                                                           : "static";
     return "length=" + std::to_string(length) + "_mean=" + mean + "_device=" + device;
 }
 
@@ -64,7 +66,7 @@ void MeanPoolingF16Test::SetUp() {
 
     init_input_shapes(static_shapes_to_test_representation({{BATCH, length, HIDDEN}, {BATCH, length}}));
     auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
-    const bool f32_mask = form == MeanPoolingForm::MASKED_F32;
+    const bool f32_mask = form == MeanPoolingForm::MASKED_F32 || form == MeanPoolingForm::MASKED_F32_CLAMPED;
     auto mask =
         std::make_shared<ov::op::v0::Parameter>(f32_mask ? ov::element::f32 : ov::element::i64, inputDynamicShapes[1]);
 
@@ -79,6 +81,12 @@ void MeanPoolingF16Test::SetUp() {
     auto sum = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(hidden, expanded_mask),
                                                        sequence_axis,
                                                        false);
+    if (form == MeanPoolingForm::MASKED_F32_CLAMPED) {
+        // count.clamp(min=1): the count under the guard must keep f32 as well, an f16 count gives 2048 for 2049
+        count = std::make_shared<ov::op::v1::Maximum>(
+            count,
+            utils::make_constant(ov::element::f32, ov::Shape{}, std::vector<float>{1.f}));
+    }
     auto mean = std::make_shared<ov::op::v1::Divide>(sum, count);
     // the mean is the only Result: a count Result keeps its f16 precision as on master (2049 -> 2048, by design: only
     // the mean edge of the count is f32), which one abs_threshold for all Results can't accept; the unit test
@@ -97,7 +105,7 @@ void MeanPoolingF16Test::generate_inputs(const std::vector<ov::Shape>& targetInp
         return;  // static length: no mask
     }
     const auto& mask_shape = targetInputStaticShapes[1];
-    // the mask in the type of its Parameter: i64 (MASKED) or f32 (MASKED_F32)
+    // the mask in the type of its Parameter: i64 (MASKED) or f32 (MASKED_F32, MASKED_F32_CLAMPED)
     ov::Tensor mask(model_inputs[1].get_element_type(), mask_shape);
     const bool f32_mask = mask.get_element_type() == ov::element::f32;
     const auto length = mask_shape[1];

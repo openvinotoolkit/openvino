@@ -17,30 +17,35 @@ namespace pass {
  * the fp16 range although the mean does not. With a static length, ConvertDivideWithConstant turns the division into
  * a Multiply by c = 1 / L.
  *
- *        X       ReduceSum* | [Convert*]              X
- *        │                  │                         │
- *   ReduceSum*              │                    ReduceSum*    Constant* c [-> Convert*]
- *        └─────── Divide* ──┘                         └─── Multiply* ───┘
+ *        X        divisor                              X
+ *        │           │                                 │
+ *   ReduceSum*       │                            ReduceSum*    Constant* c [-> Convert*]
+ *        └─ Divide* ─┘                                 └─── Multiply* ───┘
+ *
+ *   divisor:  count | Maximum*(count, B) | Clamp*(count) | Minimum*(Maximum*(count, B), B) | any other (unmarked)
+ *   count:    ReduceSum* | Convert*
+ *   B:        Constant* [-> Convert*]
  *
  * - ReduceSum of the numerator: f32 only, as MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types skip
  *   models without f32: a marked sum of another type (bf16 on GPU, which also maps bf16 -> f16) would keep it with no
  *   Converts around it.
- * - Divide: any divisor matches; the divisor is marked only if it is a ReduceSum (e.g. the sum of an f32 0/1 mask) or
- *   a Convert.
+ * - Guard against a zero count: PyTorch clamp(min=1) -> Maximum, ONNX Clip <= 10 -> Clamp, ONNX Clip-11 and TF
+ *   clip_by_value -> Minimum(Maximum) (fused into Clamp only by MOC). Maximum and Minimum match in both input orders.
  * - Multiply: c is a floating-point single value with |c| < 1 (negative allowed: a negated mean); with |c| >= 1 the
  *   product overflows whenever the sum does.
  * - Numerator ReduceSum and the root: the overflow is in the sum, and the root reads it.
- * - The divisor, a ReduceSum or a Convert: unmarked, it would compute or output f16, where a count above 2048 is not
- *   exact.
+ * - The count and its guard with the bounds B: unmarked, they would compute or output f16, where a count above 2048 is
+ *   not exact; marking the guard alone leaves the count it reads in f16.
  * - Constant c (and its decompression Convert): 1 / L is subnormal in fp16 from L = 16385.
  *
  * The CPU and GPU plugins register it between MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types: after
  * the mark propagation of the model and of all its bodies, so the marks spread neither up the residual stream nor
  * down, and before the Converts are inserted around the marked nodes. Bodies are visited by the usual GraphRewrite
  * recursion.
- * Out of scope: a product before the sum that overflows by itself (non-0/1 weights: only the sum is kept); a shape op
- * between the sum and the root (no match) or between the divisor ReduceSum or Convert and the root (the divisor is not
- * marked).
+ * Out of scope (the divisor is not marked): a computed guard bound, as it would stay f16 and be the divisor whenever
+ * above the count; a shape op between a count ReduceSum and its guard, or between the count or its guard and the
+ * Divide. Also out of scope: a product before the sum that overflows by itself (non-0/1 weights: only the sum is
+ * kept); a shape op between the sum and the root (no match).
  */
 class TRANSFORMATIONS_API MarkSumDivCount : public ov::pass::MatcherPass {
 public:

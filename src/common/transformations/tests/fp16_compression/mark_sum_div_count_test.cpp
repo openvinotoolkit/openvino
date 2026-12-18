@@ -3,18 +3,23 @@
 //
 #include "transformations/fp16_compression/mark_sum_div_count.hpp"
 
+#include <functional>
+#include <limits>
 #include <map>
+#include <ostream>
 #include <string>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_sum.hpp"
@@ -124,6 +129,129 @@ std::shared_ptr<ov::Model> getSumTimesConstantModel(const ov::element::Type& typ
     }
     return std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{hidden});
 }
+
+// a divisor built from the f32 mask, and the nodes of the divisor the pass marks
+struct Divisor {
+    ov::Output<ov::Node> output;
+    ov::NodeVector marked;
+};
+using DivisorBuilder = std::function<Divisor(const std::shared_ptr<v0::Parameter>& mask)>;
+
+struct GuardedCountParams {
+    std::string name;
+    DivisorBuilder divisor;
+};
+
+void PrintTo(const GuardedCountParams& params, std::ostream* os) {
+    *os << params.name;
+}
+
+// sum(hidden * mask, 1) / divisor(mask) with an f32 mask. marked builds the reference: the sum, the marked nodes of the
+// divisor and the division keep fp32.
+std::shared_ptr<ov::Model> getGuardedCountModel(const DivisorBuilder& build_divisor, bool marked) {
+    auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, 8});
+    auto mask = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, 1});
+    auto masked = std::make_shared<v1::Multiply>(hidden, mask);
+    auto sum = std::make_shared<v1::ReduceSum>(masked, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), true);
+    auto divisor = build_divisor(mask);
+    auto mean = std::make_shared<v1::Divide>(sum, divisor.output);
+    if (marked) {
+        divisor.marked.insert(divisor.marked.end(), {sum, mean});
+        for (const auto& node : divisor.marked) {
+            ov::disable_conversion(node, ov::element::f16);
+        }
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{mean}, ov::ParameterVector{hidden, mask});
+}
+
+std::shared_ptr<ov::Node> makeCount(const ov::Output<ov::Node>& mask) {
+    return std::make_shared<v1::ReduceSum>(mask, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), true);
+}
+
+std::shared_ptr<ov::Node> makeOne() {
+    return v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
+}
+
+class MarkSumDivCountGuardedCountTest : public MarkSumDivCountTest,
+                                        public ::testing::WithParamInterface<GuardedCountParams> {
+public:
+    static std::string getTestCaseName(const ::testing::TestParamInfo<GuardedCountParams>& info) {
+        return info.param.name;
+    }
+};
+
+const std::vector<GuardedCountParams> guarded_count_params = {
+    // Maximum(1, count): the Constant first
+    {"MaximumConstantFirst",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         auto count = makeCount(mask);
+         auto one = makeOne();
+         auto guard = std::make_shared<v1::Maximum>(one, count);
+         return {guard, {count, one, guard}};
+     }},
+    // Clamp(count, 1, inf): the bounds are attributes, the count and the Clamp are marked
+    {"Clamp",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         auto count = makeCount(mask);
+         auto guard = std::make_shared<v0::Clamp>(count, 1.0, std::numeric_limits<double>::infinity());
+         return {guard, {count, guard}};
+     }},
+    // Minimum(FLT_MAX, Maximum(1, count)): ONNX Clip-11 without max before MOC
+    {"MinimumOfMaximum",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         auto count = makeCount(mask);
+         auto one = makeOne();
+         auto lower_guard = std::make_shared<v1::Maximum>(one, count);
+         auto upper = v0::Constant::create(ov::element::f32, ov::Shape{}, {std::numeric_limits<float>::max()});
+         auto guard = std::make_shared<v1::Minimum>(upper, lower_guard);
+         return {guard, {count, one, lower_guard, upper, guard}};
+     }},
+    // Maximum(Convert(ReduceSum_i64), 1): the Convert of the integer count is marked
+    {"ConvertedIntegerCount",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         auto count = makeCount(std::make_shared<v0::Convert>(mask, ov::element::i64));
+         auto count_converted = std::make_shared<v0::Convert>(count, ov::element::f32);
+         auto one = makeOne();
+         auto guard = std::make_shared<v1::Maximum>(count_converted, one);
+         return {guard, {count_converted, one, guard}};
+     }},
+    // Maximum(count, Convert(f16 Constant)): the compressed bound and its Convert are marked
+    {"CompressedBound",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         auto count = makeCount(mask);
+         auto one_f16 = v0::Constant::create(ov::element::f16, ov::Shape{}, {1.0f});
+         auto one = std::make_shared<v0::Convert>(one_f16, ov::element::f32);
+         auto guard = std::make_shared<v1::Maximum>(count, one);
+         return {guard, {count, one_f16, one, guard}};
+     }},
+    // Minimum(Maximum(count, 1), Convert(f16 Constant)): the compressed upper bound and its Convert are marked
+    {"CompressedUpperBound",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         auto count = makeCount(mask);
+         auto one = makeOne();
+         auto lower_guard = std::make_shared<v1::Maximum>(count, one);
+         auto upper_f16 = v0::Constant::create(ov::element::f16, ov::Shape{}, {65504.0f});
+         auto upper = std::make_shared<v0::Convert>(upper_f16, ov::element::f32);
+         auto guard = std::make_shared<v1::Minimum>(lower_guard, upper);
+         return {guard, {count, one, lower_guard, upper_f16, upper, guard}};
+     }},
+    // Minimum(Maximum(count, 1), Parameter): a computed upper bound, only the sum and the division are marked
+    {"ComputedUpperBoundIsNotMarked",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         auto lower_guard = std::make_shared<v1::Maximum>(makeCount(mask), makeOne());
+         return {std::make_shared<v1::Minimum>(lower_guard, mask), {}};
+     }},
+    // Maximum(Parameter, 1): not a count, only the sum and the division are marked
+    {"GuardedParameterIsNotCount",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         return {std::make_shared<v1::Maximum>(mask, makeOne()), {}};
+     }},
+    // Maximum(count, Parameter): a computed bound, only the sum and the division are marked
+    {"ComputedBoundIsNotMarked",
+     [](const std::shared_ptr<v0::Parameter>& mask) -> Divisor {
+         return {std::make_shared<v1::Maximum>(makeCount(mask), mask), {}};
+     }},
+};
 }  // namespace
 
 TEST_P(MarkSumDivCountMaskedMeanPoolingTest, CompareWithRefs) {
@@ -135,6 +263,16 @@ INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          MarkSumDivCountMaskedMeanPoolingTest,
                          ::testing::Values(ov::PartialShape{2, 16, 8}, ov::PartialShape{-1, -1, 8}),
                          MarkSumDivCountMaskedMeanPoolingTest::getTestCaseName);
+
+TEST_P(MarkSumDivCountGuardedCountTest, CompareWithRefs) {
+    model = getGuardedCountModel(GetParam().divisor, false);
+    model_ref = getGuardedCountModel(GetParam().divisor, true);
+}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         MarkSumDivCountGuardedCountTest,
+                         ::testing::ValuesIn(guarded_count_params),
+                         MarkSumDivCountGuardedCountTest::getTestCaseName);
 
 // the masked mean pooling of an f16 model: the sum is not f32, not marked
 TEST_F(MarkSumDivCountTest, F16MaskedMeanPoolingIsNotMarked) {
@@ -264,7 +402,8 @@ TEST_F(MarkSumDivCountTest, StaticLengthMultiplyCompressed) {
     model_ref = getModel(true);
 }
 
-// the count clamped with Maximum (count.clamp(min=1)): the sum and the division are marked, the clamped count is not
+// the count clamped with Maximum (count.clamp(min=1)): the sum, the count, the Maximum, its bound and the division are
+// marked
 TEST_F(MarkSumDivCountTest, MaximumClampedCount) {
     auto getModel = [](bool marked) {
         auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, 8});
@@ -274,11 +413,11 @@ TEST_F(MarkSumDivCountTest, MaximumClampedCount) {
             std::make_shared<v1::ReduceSum>(masked, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), false);
         auto count =
             std::make_shared<v1::ReduceSum>(mask, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), false);
-        auto count_clamped =
-            std::make_shared<v1::Maximum>(count, v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f}));
+        auto lower = v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
+        auto count_clamped = std::make_shared<v1::Maximum>(count, lower);
         auto mean = std::make_shared<v1::Divide>(sum, count_clamped);
         if (marked) {
-            for (const auto& node : ov::NodeVector{sum, mean}) {
+            for (const auto& node : ov::NodeVector{sum, count, lower, count_clamped, mean}) {
                 ov::disable_conversion(node, ov::element::f16);
             }
         }
