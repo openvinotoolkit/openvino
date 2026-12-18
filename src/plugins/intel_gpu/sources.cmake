@@ -170,6 +170,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_power_half_to_sqrt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_shapeof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_stridedslices_to_variadicsplit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/decompose_cum_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/decompose_one_hot_non_const_values.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/decompose_reduce_for_false_keepdims.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/decompose_reduce_scalar_output.cpp

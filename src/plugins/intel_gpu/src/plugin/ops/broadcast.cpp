@@ -54,6 +54,10 @@ static void CreateCommonBroadcastOp(ProgramBuilder& p, const std::shared_ptr<ov:
         auto targetShape = tensor_from_dims(inputShape);
 
         auto reshapePrim = cldnn::reshape(reshapeName, input, targetShape);
+        // Legacy reshape treats a zero-count tensor as unset and reads output_partial_shape instead.
+        if (ov::shape_size(inputShape) == 0) {
+            reshapePrim.output_partial_shape = ov::PartialShape(inputShape);
+        }
         p.add_primitive(*op, reshapePrim);
 
         input.pid = reshapeName;

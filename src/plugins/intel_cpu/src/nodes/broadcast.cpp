@@ -104,12 +104,17 @@ void Broadcast::getSupportedDescriptors() {
         const auto ndims = repeats.size();
 
         if (broadcastType == NUMPY) {
-            for (size_t i = 0LU; i < srcDims.size(); i++) {
-                repeats[ndims - 1LU - i] /= srcDims[srcDims.size() - 1LU - i];
+            for (size_t dim_idx = 0LU; dim_idx < srcDims.size(); dim_idx++) {
+                const auto src_dim = srcDims[srcDims.size() - 1LU - dim_idx];
+                if (src_dim != 0) {
+                    repeats[ndims - 1LU - dim_idx] /= src_dim;
+                }
             }
         } else if (broadcastType == EXPLICIT) {
-            for (size_t i = 0LU; i < axesMapping.size(); i++) {
-                repeats[axesMapping[i]] /= srcDims[i];
+            for (size_t dim_idx = 0LU; dim_idx < axesMapping.size(); dim_idx++) {
+                if (srcDims[dim_idx] != 0) {
+                    repeats[axesMapping[dim_idx]] /= srcDims[dim_idx];
+                }
             }
         }
         needPrepareParamsVar = true;
@@ -147,12 +152,17 @@ void Broadcast::prepareParams() {
     auto dstBlockedDims = getBlockedDims(getBaseMemDescAtOutputPort(0), getChildEdgeAt(0)->getMemory().getStaticDims());
 
     if (broadcastType == NUMPY) {
-        for (size_t i = 0LU; i < srcDims.size(); i++) {
-            repeats[ndims - 1LU - i] /= srcDims[srcDims.size() - 1LU - i];
+        for (size_t dim_idx = 0LU; dim_idx < srcDims.size(); dim_idx++) {
+            const auto src_dim = srcDims[srcDims.size() - 1LU - dim_idx];
+            if (src_dim != 0) {
+                repeats[ndims - 1LU - dim_idx] /= src_dim;
+            }
         }
     } else if (broadcastType == EXPLICIT) {
-        for (size_t i = 0; i < getInputShapeAtPort(AXES_MAPPING_IDX).getDims()[0]; i++) {
-            repeats[axesMapping[i]] /= srcDims[i];
+        for (size_t dim_idx = 0; dim_idx < getInputShapeAtPort(AXES_MAPPING_IDX).getDims()[0]; dim_idx++) {
+            if (srcDims[dim_idx] != 0) {
+                repeats[axesMapping[dim_idx]] /= srcDims[dim_idx];
+            }
         }
 
         VectorDims newSrcBlockedDims = VectorDims(dstBlockedDims.size(), 1);
@@ -198,11 +208,12 @@ bool Broadcast::needShapeInfer() const {
 }
 
 bool Broadcast::neverExecute() const {
-    return getSelectedPrimitiveDescriptor()->hasZeroInputDimsAtPort(0);
+    return getSelectedPrimitiveDescriptor()->hasZeroInputDimsAtPort(0) ||
+           getSelectedPrimitiveDescriptor()->hasZeroOutputDimsAtPort(0);
 }
 
 bool Broadcast::isExecutable() const {
-    return !isInputTensorAtPortEmpty(0);
+    return !isInputTensorAtPortEmpty(0) && !isOutputTensorAtPortEmpty(0);
 }
 
 void Broadcast::executeDynamicImpl(const dnnl::stream& strm) {
