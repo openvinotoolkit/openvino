@@ -161,8 +161,9 @@ layout fully_connected_inst::calc_output_layout(fully_connected_node const& node
 
     if (weights_pshape.size() != 2) {
         // Detect 3D weights being passed to oneDNN
-        if (supports_immad && desc->weights_rank == 3 && weights_pshape.size() == 4 &&
-            weights_layout.batch() > 1 && weights_layout.spatial(1) == feature) {
+        if (supports_immad && desc->weights_rank == 3 && one_of(weights_pshape.size(), {size_t{3}, size_t{4}}) &&
+            weights_pshape[0].get_length() > 1 &&
+            weights_pshape[desc->weights_transposed ? 2 : 1].get_length() == feature) {
             return calc_output_layouts<ov::PartialShape>(node, impl_param)[0];
         }
         weights_layout.set_partial_shape(reshape_to_2d(weights_pshape, feature));
@@ -232,13 +233,26 @@ std::vector<layout> fully_connected_inst::calc_output_layouts(fully_connected_no
 
     ov::op::v0::MatMul matmul_op;
     matmul_op.set_transpose_b(desc->weights_transposed);
+    bool allow_new_shape_infer = impl_param.get_program().is_new_shape_infer();
+    auto input_shape = input_layout.get<ShapeType>();
     auto weights_shape = weights_layout.get<ShapeType>();
     if (desc->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK) {
         const auto dims = ov::intel_gpu::op::fc_weight_dims(weights_layout.get_partial_shape(), desc->weights_layout);
         weights_shape = ShapeType{dims.N, dims.K};
+    } else if (!allow_new_shape_infer) {
+        // In legacy static shape inference, shapes with rank < 4 are padded with trailing 1s to bfyx rank 4.
+        // Trim those trailing 1s back to logical ranks before running MatMul shape inference.
+        auto trim_trailing_ones = [](ShapeType& shape, size_t target_rank) {
+            if (shape.size() > target_rank &&
+                std::all_of(shape.begin() + target_rank, shape.end(), [](const auto& d) { return d == 1; })) {
+                shape.resize(target_rank);
+            }
+        };
+        trim_trailing_ones(input_shape, desc->input_size);
+        trim_trailing_ones(weights_shape, desc->weights_rank);
     }
     std::vector<ShapeType> input_shapes = {
-        input_layout.get<ShapeType>(),
+        input_shape,
         weights_shape
     };
 
@@ -262,8 +276,13 @@ std::vector<layout> fully_connected_inst::calc_output_layouts(fully_connected_no
         output_shapes = shape_infer(&swiglu_op, input_shapes);
     }
 
+    if (!allow_new_shape_infer) {
+        while (output_shapes[0].size() < 4) {
+            output_shapes[0].push_back(1);
+        }
+    }
+
     bool is_static = input_layout.is_static() && weights_layout.is_static();
-    bool allow_new_shape_infer = impl_param.get_program().is_new_shape_infer();
     format::type output_format = is_static && !allow_new_shape_infer ? get_preferred_format(node, impl_param, output_type) :
                                               input_layout.format.value;
 
