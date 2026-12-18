@@ -455,7 +455,7 @@ every rank context of the group sits on it.
 Symptom: `record breakdown: records=N` climbs with the call count.
 
 A rank's recording survives while its signature (`TPAllReduceRecorder::Signature`, the fields in
-[ARCHITECTURE.md § Recordings](ARCHITECTURE.md#recordings)) holds. Each rank checks and
+[GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md § Recordings](GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md#recordings)) holds. Each rank checks and
 re-records only its own.
 
 - **Addresses shift every call.** intel_gpu reallocates network buffers between
@@ -525,7 +525,7 @@ In order of frequency:
 5. **A peer copy into another rank's model buffer.** Results differ between
    identical runs, rarely (a token flips near an argmax tie). Only the gather writes
    into another rank's buffer, behind the root's `ready` (see
-   [ARCHITECTURE.md § Gather](ARCHITECTURE.md#gather)); an allreduce writes peers'
+   [GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md § Gather](GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md#gather)); an allreduce writes peers'
    staging only. Check with 10+ processes x 5 iterations on four ranks and compare
    output hashes; a difference that disappears with `OV_GPU_MP_FORCE_SYNC_COLLECTIVE`
    points here.
@@ -646,4 +646,4 @@ remaining headroom:
    `record breakdown` prices it.
 
 Before optimizing anything here, take a `HOST` profile and check that the
-collective is actually the cost (see [USER_GUIDE.md § Is It Worth It](USER_GUIDE.md#is-it-worth-it)).
+collective is actually the cost.

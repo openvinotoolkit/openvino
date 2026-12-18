@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,71 +18,28 @@
 #include "openvino/runtime/compiled_model.hpp"
 #include "openvino/runtime/iattention_cache.hpp"
 #include "openvino/runtime/internal_properties.hpp"
+#include "unit_test_utils/mocks/openvino/runtime/mock_iattention_cache.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icompiled_model.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_iplugin.hpp"
 
 namespace {
 
 using ::testing::HasSubstr;
+using ::testing::Return;
+using ::testing::StrictMock;
+using ::testing::Throw;
+using Group = ov::AttentionCache::GroupInfo;
 
-/// One KEY_VALUE group over a block counter; records the calls.
-class FakeCache : public ov::IAttentionCache {
-public:
-    ~FakeCache() override {
-        if (on_destroyed)
-            on_destroyed();
-    }
-    std::vector<ov::AttentionCache::GroupInfo> get_groups() const override {
-        ov::AttentionCache::GroupInfo group;
-        group.kind = ov::AttentionCache::GroupInfo::Kind::KEY_VALUE;
-        group.tensors = {{"key_cache.0", 0, ov::element::u8, ov::PartialShape{-1, 8, 16, 64}},
-                         {"value_cache.0", 0, ov::element::u8, ov::PartialShape{-1, 8, 16, 64}}};
-        group.block_size = 16;
-        group.block_size_in_bytes = 2 * 8 * 16 * 64;
-        return {group};
-    }
-    size_t get_available_memory() const override {
-        return 1u << 20;
-    }
-    void allocate(size_t group, size_t num_blocks, bool zero) override {
-        check(group);
-        OPENVINO_ASSERT(blocks == 0, "already allocated");
-        blocks = num_blocks;
-        zeroed = zero;
-    }
-    void reallocate(size_t group, size_t num_blocks, bool zero) override {
-        check(group);
-        blocks = num_blocks;
-        zeroed = zero;
-    }
-    void deallocate(size_t group) override {
-        check(group);
-        blocks = 0;
-    }
-    size_t get_num_allocated_blocks(size_t group) const override {
-        check(group);
-        return blocks;
-    }
-    void copy_blocks(size_t group, const std::vector<std::pair<size_t, size_t>>& block_copies) override {
-        check(group);
-        copies = block_copies;
-    }
-    void zero_blocks(size_t group, const std::vector<size_t>& indices) override {
-        check(group);
-        zeroed_blocks = indices;
-    }
-
-    size_t blocks = 0;
-    bool zeroed = false;
-    std::vector<std::pair<size_t, size_t>> copies;
-    std::vector<size_t> zeroed_blocks;
-    std::function<void()> on_destroyed;
-
-private:
-    static void check(size_t group) {
-        OPENVINO_ASSERT(group == 0, "no cache group ", group);
-    }
-};
+/// One KEY_VALUE group of a key and a value tensor.
+Group key_value_group() {
+    Group group;
+    group.kind = Group::Kind::KEY_VALUE;
+    group.tensors = {{"key_cache.0", 0, ov::element::u8, ov::PartialShape{-1, 8, 16, 64}},
+                     {"value_cache.0", 0, ov::element::u8, ov::PartialShape{-1, 8, 16, 64}}};
+    group.block_size = 16;
+    group.block_size_in_bytes = 2 * 8 * 16 * 64;
+    return group;
+}
 
 /// Only the core creates an ov::CompiledModel: a test sets its implementation and library itself.
 struct CompiledModel_Impl {
@@ -132,34 +90,49 @@ ov::AttentionCache cache_of(std::shared_ptr<ov::IAttentionCache> impl, std::shar
 }
 
 TEST(AttentionCacheTest, ForwardsEveryCallToTheImplementation) {
-    auto impl = std::make_shared<FakeCache>();
+    auto impl = std::make_shared<StrictMock<ov::MockIAttentionCache>>();
+    const std::vector<std::pair<size_t, size_t>> copies{{1, 2}, {1, 3}};
+    const std::vector<size_t> zeroed{5, 6};
+    {
+        ::testing::InSequence in_order;
+        EXPECT_CALL(*impl, get_groups()).WillOnce(Return(std::vector<Group>{key_value_group()}));
+        EXPECT_CALL(*impl, get_available_memory()).WillOnce(Return(1u << 20));
+        EXPECT_CALL(*impl, allocate(0, 4, true));
+        EXPECT_CALL(*impl, reallocate(1, 9, false));
+        EXPECT_CALL(*impl, get_num_allocated_blocks(1)).WillOnce(Return(9));
+        EXPECT_CALL(*impl, copy_blocks(2, copies));
+        EXPECT_CALL(*impl, zero_blocks(3, zeroed));
+        EXPECT_CALL(*impl, deallocate(4));
+    }
     auto cache = cache_of(impl);
     ASSERT_TRUE(static_cast<bool>(cache));
 
     const auto groups = cache.get_groups();
     ASSERT_EQ(groups.size(), 1u);
-    EXPECT_EQ(groups[0].kind, ov::AttentionCache::GroupInfo::Kind::KEY_VALUE);
+    EXPECT_EQ(groups[0].kind, Group::Kind::KEY_VALUE);
     EXPECT_EQ(groups[0].tensors.at(1).name, "value_cache.0");
+    EXPECT_EQ(groups[0].block_size_in_bytes, key_value_group().block_size_in_bytes);
     EXPECT_EQ(cache.get_available_memory(), 1u << 20);
-
     cache.allocate(0, 4, true);
-    EXPECT_EQ(cache.get_num_allocated_blocks(0), 4u);
-    EXPECT_TRUE(impl->zeroed);
-    cache.reallocate(0, 9, false);
-    EXPECT_EQ(cache.get_num_allocated_blocks(0), 9u);
-    cache.copy_blocks(0, {{1, 2}, {1, 3}});
-    EXPECT_EQ(impl->copies, (std::vector<std::pair<size_t, size_t>>{{1, 2}, {1, 3}}));
-    cache.zero_blocks(0, {5, 6});
-    EXPECT_EQ(impl->zeroed_blocks, (std::vector<size_t>{5, 6}));
-    cache.deallocate(0);
-    EXPECT_EQ(cache.get_num_allocated_blocks(0), 0u);
+    cache.reallocate(1, 9, false);
+    EXPECT_EQ(cache.get_num_allocated_blocks(1), 9u);
+    cache.copy_blocks(2, copies);
+    cache.zero_blocks(3, zeroed);
+    cache.deallocate(4);
 }
 
+// Whatever the implementation throws reaches the caller as an ov::Exception.
 TEST(AttentionCacheTest, ReportsImplementationErrorsAsOvExceptions) {
-    auto cache = cache_of(std::make_shared<FakeCache>());
-    cache.allocate(0, 4, false);
+    auto impl = std::make_shared<StrictMock<ov::MockIAttentionCache>>();
+    EXPECT_CALL(*impl, allocate(0, 4, false)).WillOnce([](size_t, size_t, bool) {
+        OPENVINO_THROW("already allocated");
+    });
+    EXPECT_CALL(*impl, get_num_allocated_blocks(1)).WillOnce(Throw(std::runtime_error("no cache group 1")));
+    EXPECT_CALL(*impl, deallocate(0)).WillOnce(Throw(42));
+    auto cache = cache_of(impl);
     OV_EXPECT_THROW(cache.allocate(0, 4, false), ov::Exception, HasSubstr("already allocated"));
     OV_EXPECT_THROW(cache.get_num_allocated_blocks(1), ov::Exception, HasSubstr("no cache group 1"));
+    OV_EXPECT_THROW(cache.deallocate(0), ov::Exception, HasSubstr("Unexpected exception"));
 }
 
 TEST(AttentionCacheTest, AnEmptyObjectRefusesEveryCall) {
@@ -170,7 +143,9 @@ TEST(AttentionCacheTest, AnEmptyObjectRefusesEveryCall) {
 }
 
 TEST(AttentionCacheTest, FromTakesTheCacheThePluginLists) {
-    const auto cache = cache_of(std::make_shared<FakeCache>());
+    auto impl = std::make_shared<StrictMock<ov::MockIAttentionCache>>();
+    EXPECT_CALL(*impl, get_available_memory()).WillOnce(Return(1u << 20));
+    const auto cache = cache_of(impl);
     ASSERT_TRUE(static_cast<bool>(cache));
     EXPECT_EQ(cache.get_available_memory(), 1u << 20);
 }
@@ -196,10 +171,14 @@ TEST(AttentionCacheTest, FromRejectsAListedCacheWithoutAnImplementation) {
 // No device involved: the object keeps the implementation and the plugin's library once the compiled model is gone.
 TEST(AttentionCacheTest, WorksAfterItsCompiledModelIsGone) {
     bool library_released = false;
-    std::weak_ptr<FakeCache> weak_impl;
+    std::weak_ptr<ov::IAttentionCache> weak_impl;
     ov::AttentionCache cache;
     {
-        auto impl = std::make_shared<FakeCache>();
+        auto impl = std::make_shared<StrictMock<ov::MockIAttentionCache>>();
+        EXPECT_CALL(*impl, allocate(0, 4, true));
+        EXPECT_CALL(*impl, get_num_allocated_blocks(0)).WillOnce(Return(4));
+        EXPECT_CALL(*impl, get_groups()).WillOnce(Return(std::vector<Group>{key_value_group()}));
+        EXPECT_CALL(*impl, deallocate(0));
         weak_impl = impl;
         std::shared_ptr<void> library(&library_released, [&library_released](void*) {
             library_released = true;
@@ -224,10 +203,11 @@ TEST(AttentionCacheTest, WorksAfterItsCompiledModelIsGone) {
 TEST(AttentionCacheTest, ReleasesTheImplementationBeforeItsLibrary) {
     std::vector<std::string> released;
     const auto cache_from = [&released](const std::string& plugin) {
-        auto impl = std::make_shared<FakeCache>();
-        impl->on_destroyed = [&released, plugin] {
-            released.push_back(plugin + " implementation");
-        };
+        std::shared_ptr<ov::IAttentionCache> impl(new StrictMock<ov::MockIAttentionCache>(),
+                                                  [&released, plugin](ov::IAttentionCache* p) {
+                                                      delete p;
+                                                      released.push_back(plugin + " implementation");
+                                                  });
         std::shared_ptr<void> library(&released, [&released, plugin](void*) {
             released.push_back(plugin + " library");
         });

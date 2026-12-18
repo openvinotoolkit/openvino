@@ -342,8 +342,8 @@ TEST(CoreTests, check_if_virtual_device) {
     ASSERT_EQ(ov::is_virtual_device("MP"), true);
     ASSERT_EQ(ov::is_virtual_device("MP:DEVICE.x"), true);
     ASSERT_EQ(ov::is_virtual_device("MP:DEVICE.x,DEVICE.y"), true);
-    ASSERT_EQ(ov::is_virtual_device("TPU"), false);
-    ASSERT_EQ(ov::is_virtual_device("TPU.0"), false);
+    ASSERT_EQ(ov::is_virtual_device("MPU"), false);
+    ASSERT_EQ(ov::is_virtual_device("MPU.0"), false);
     ASSERT_EQ(ov::is_virtual_device("MP.0"), false);
     ASSERT_EQ(ov::is_virtual_device("DEVICE:MP"), false);
 }
@@ -556,8 +556,8 @@ TEST(CoreTests_parse_device_config, get_device_config) {
         ov::AnyMap{ov::cache_dir("cache"),
                    ov::device::priorities("DEVICE.0,DEVICE.1"),
                    ov::device::properties(ov::AnyMap{{"DEVICE", ov::AnyMap{ov::log::level(ov::log::Level::ERR)}}})});
-    // TPU is a hardware device: no priorities, core properties removed
-    check_parsed_config("TPU.0", ov::AnyMap{ov::cache_dir("cache")}, "TPU", ov::AnyMap{ov::device::id("0")});
+    // MPU is a hardware device: no priorities, core properties removed
+    check_parsed_config("MPU.0", ov::AnyMap{ov::cache_dir("cache")}, "MPU", ov::AnyMap{ov::device::id("0")});
 
     // invalid device name with characters after parenthesis except comma
     EXPECT_THROW(ov::parse_device_name_into_config("DEVICE(0)ov", ov::AnyMap{}), ov::Exception);

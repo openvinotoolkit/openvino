@@ -54,15 +54,8 @@ Level Zero context — no host round-trip and no copy through CPU memory.
   and the MLP's quantization groups (8 KV heads: 2, 4 or 8 GPUs). More ranks
   than KV heads only when the ranks divide by the KV heads and the query heads
   by the ranks (e.g. 2 KV heads and 32 query heads on 4 GPUs: two ranks share
-  each KV head).
-
-## Is It Worth It
-
-For small models the per-call dispatch and the cost of the replicated
-norms and softmax dominate, and tensor parallelism can be **slower** than a single GPU.
-The larger the model, the better the collectives amortize; the ceiling is the
-interconnect on the AllReduce critical path. Measure on your own model and
-hardware rather than assuming a break-even point.
+  each KV head), with every attention block sharing its KV heads over the same
+  number of ranks.
 
 ## Quick Start
 
@@ -132,7 +125,7 @@ What `compile_model` checks, in this order, before any rank model is compiled:
 | two device types (`MP:GPU.0,CPU`), another virtual device (`MP:HETERO:GPU.0,GPU.1`) | `[MP] all rank devices must have one device type, got <list>` |
 | no `MP_PARALLELISM` | `[MP] compile_model needs the kind of parallelism: set MP_PARALLELISM, ...` |
 | `MP_PARALLELISM` `PIPELINE` or `DATA` | `[MP] MP_PARALLELISM PIPELINE is not supported yet; supported: TENSOR` |
-| a model with linear-attention state | `[MP] does not support models with linear-attention state yet.` |
+| a model with paged linear-attention state (`PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`, `*_state_table.N` inputs) | `[MP] does not support models with linear-attention state yet: '<op or input>'` |
 | a device type without collectives (`MP:CPU,CPU`, `MP:AUTO,AUTO`) | `[MP] the CPU plugin does not support model-parallel collectives` |
 | a device type nobody registered (`MP:NPU.0,NPU.1` without an NPU plugin) | the core's `Device with "NPU" name is not registered` |
 | intel_gpu built on the OpenCL runtime (the default `GPU_RT_TYPE`) | the device plugin's reason: `communication backend L0_P2P needs the Level Zero runtime (GPU_RT_TYPE=ZE), this GPU plugin runs on OpenCL` |
@@ -165,7 +158,7 @@ a thrown error instead of a frozen process: the group is marked failed, all
 waiting ranks are released and each of them throws. A rank whose inference
 throws -- out of device memory, say -- does not leave the others to the
 timeout: it fails the group at once, and their errors carry its reason. The
-compiled model is not reusable afterwards, see [Limitations](#limitations).
+compiled model is not reusable afterwards, see [Current Limitations](#current-limitations).
 
 Raise the value for very large payloads on slow interconnects; lower it if you
 want a stuck rank reported sooner.
@@ -286,26 +279,39 @@ same object, or `None`.
 - Inference before `allocate()` (or after `deallocate()`) fails.
 - A failed `reallocate()` keeps the previous cache and its contents.
 
-## Limitations
+## Current Limitations
 
+These are limits of the current implementation, not of the design: later releases may lift them.
+
+- **Tensor parallelism only.** `PIPELINE` and `DATA` are named in the API but
+  rejected by `compile_model`.
+- **GPU ranks only.** The GPU plugin, built on the Level Zero runtime, is the
+  only device plugin that runs the collectives.
+- **One stream per device.** `ov::num_streams` must be 1: the ranks match their
+  collective calls by the rank model's stream.
 - **Architecture coverage.** The plugin recognizes attention and MLP blocks by
   their structure, then proves that the split computes what the model does. A
   block it recognizes only partly fails the compilation with a message naming
   the node (`[MP][TP] Sharding verification failed at node ...`) instead of producing
   wrong output. A weight fed from a live parameter rather than a constant (a LoRA
   adapter) is not supported.
+- **Top-level graph only.** Blocks inside a `Loop` or `If` body are not split:
+  they run whole on every rank.
 - **Quantized weights.** Weights of 8 bits and more (f32, f16, bf16, f8e4m3,
   f8e5m2, i8, u8) and 4-bit ones (u4, i4, nf4, f4e2m1) are split; a model with
   weights of 1, 2, 3 or 6 bits is rejected, naming the weight. A quantized
   weight is cut on quantization-group boundaries; when the split does not line
-  up with them, the compilation fails, naming the weight (see below).
+  up with them, or the weight's chain holds an operation the plugin cannot cut,
+  the compilation fails, naming the weight (see below). A vocabulary projection
+  stays whole instead.
 - **Single-process.** All ranks execute in the same process on plugin-owned
-  threads. Multi-process / multi-host configurations are out of scope.
+  threads. Multi-process and multi-host configurations are not supported yet.
 - **One MP request at a time per device.** MP requests of every MP model in
   the process that shares a device with another run one after another.
-- **No linear-attention models.** Models with linear-attention state (hybrid
-  models: `PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`, or
-  `*_state_table.*` inputs) are rejected at compile time.
+- **No paged linear-attention state.** A hybrid model converted for continuous batching
+  (`PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`, or `*_state_table.*` inputs)
+  is rejected at compile time: the plugin-managed cache does not hold its state tables yet. The
+  linear-attention layers themselves need no split; they would run whole on every rank.
 - **No KV-cache eviction.** A paged-attention model compiled for cache
   eviction (GenAI `SchedulerConfig::use_cache_eviction`) fails the compilation
   (`The block around it is not fully recognized by any TP block pass`).
@@ -431,7 +437,7 @@ For what each rank's collectives were doing, build with `-DENABLE_DEBUG_CAPS=ON`
 
 ## Pointers
 
-- Internal architecture and the device-side AllReduce pipeline:
-  [ARCHITECTURE.md](ARCHITECTURE.md).
+- Internal architecture: [ARCHITECTURE.md](ARCHITECTURE.md); the device-side AllReduce pipeline
+  of intel_gpu: [GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md](GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md).
 - Profiling, debugging recipes, environment variables, and how to add
   sharding patterns: [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md).
