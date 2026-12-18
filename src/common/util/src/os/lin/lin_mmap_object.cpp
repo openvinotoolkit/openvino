@@ -202,6 +202,10 @@ class MapHolder final : public MappedMemory {
             if (util::get_system_page_size() == 4096) {
                 std::ignore = madvise(m_address, m_length, enable ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
             }
+#else
+            // Avoid -Wunused-private-field (e.g. macOS)
+            std::ignore = m_address;
+            std::ignore = m_length;
 #endif
         }
 
