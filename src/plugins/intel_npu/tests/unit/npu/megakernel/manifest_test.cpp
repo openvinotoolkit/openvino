@@ -33,7 +33,6 @@ TEST(MegakernelManifest, ReadsTheFixture) {
     EXPECT_EQ(m.logitsRows, kVocab);
     EXPECT_EQ(m.nLayers(), kLayers);
     EXPECT_EQ(m.rowWords(), 5u);
-    EXPECT_EQ(m.prefillTokens(), kPrefillTokens);
 
     ASSERT_EQ(m.perLayer.size(), 2u);
     EXPECT_EQ(m.perLayer[0].name, "wq");

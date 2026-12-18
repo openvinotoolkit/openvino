@@ -62,6 +62,8 @@ public:
 
     // Throws when a step of `n` tokens cannot be asked for; changes nothing.
     void validate(std::size_t n) const;
+    // The most tokens one step takes: the prefill kernel's token buffer.
+    std::size_t maxStepTokens() const;
     // Asks for a step of `n` tokens at `pos`: adds the KV pages the step needs, writes the token buffer and the config
     // words, and returns the kernel to launch. `wantLogits`: the kernel writes the logits of the last token.
     std::size_t prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits);

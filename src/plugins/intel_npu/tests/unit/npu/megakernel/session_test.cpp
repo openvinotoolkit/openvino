@@ -56,6 +56,10 @@ protected:
 
 // ---- what the session builds
 
+TEST_F(MegakernelSession, AStepTakesAsManyTokensAsTheTokenBufferOfThePrefillKernel) {
+    EXPECT_EQ(session->maxStepTokens(), kPrefillTokens);
+}
+
 TEST_F(MegakernelSession, StartsAtPositionZero) {
     EXPECT_EQ(session->position(), 0u);
     EXPECT_TRUE(session->canRewindTo(0));

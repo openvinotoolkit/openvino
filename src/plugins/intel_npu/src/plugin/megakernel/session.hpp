@@ -37,6 +37,10 @@ public:
     bool canRewindTo(std::size_t pos) const {
         return pos == m_position || (m_contract->rewindable() && pos < m_position);
     }
+    // The most tokens one fill or eval takes.
+    std::size_t maxStepTokens() const {
+        return m_contract->maxStepTokens();
+    }
     void seek(std::size_t pos);
     // A new conversation: position 0, the KV pages zeroed.
     void reset();

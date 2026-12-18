@@ -126,8 +126,6 @@ struct Manifest {
     std::uint32_t rowWords() const {
         return headerWords + 2 * static_cast<std::uint32_t>(perLayer.size());
     }
-    // The tokens one prefill launch takes
-    std::uint32_t prefillTokens() const;
 };
 
 // Throws (naming the field) when the text is not a manifest this plugin can run.

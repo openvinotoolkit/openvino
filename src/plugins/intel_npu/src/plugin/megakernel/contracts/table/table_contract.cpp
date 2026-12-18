@@ -170,6 +170,11 @@ void TableContract::validate(std::size_t n) const {
     }
 }
 
+std::size_t TableContract::maxStepTokens() const {
+    const auto* ids = m_kernels[kPrefill].desc->ioBind("tokens");
+    return static_cast<std::size_t>(std::min<std::uint64_t>(ids->bytes / 4, m_package.manifest().maxSeq));
+}
+
 std::size_t TableContract::prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits) {
     if (m_kv) {
         m_kv->ensure(pos + n);

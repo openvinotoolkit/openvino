@@ -207,11 +207,6 @@ const ParamDesc* KernelDesc::ioBind(const std::string& bind) const {
     return nullptr;
 }
 
-std::uint32_t Manifest::prefillTokens() const {
-    const auto* ids = prefill.ioBind("tokens");
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(ids->bytes / 4, maxSeq));
-}
-
 Manifest parseManifest(const std::string& source) {
     value root = read("document", [&] {
         return value::parse(source);
