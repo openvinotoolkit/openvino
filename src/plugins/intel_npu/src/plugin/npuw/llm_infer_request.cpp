@@ -1572,6 +1572,11 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
                     ngram_embeddings->get_shape());
                 auto ngram_in_tensor =
                     m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::ngram_embeddings));
+                OPENVINO_ASSERT((ngram_embeddings->get_byte_size() == 0u) == (ngram_in_tensor->get_byte_size() == 0u),
+                                "ngram_embeddings zero-byte mismatch between input and prefill port. src_bytes=",
+                                ngram_embeddings->get_byte_size(),
+                                ", dst_bytes=",
+                                ngram_in_tensor->get_byte_size());
                 ov::npuw::util::fill_tensor_bytes(ngram_in_tensor, 0u);
                 ov::npuw::util::copy_per_layer_inputs_chunk_to_right(
                     ngram_embeddings,
