@@ -17,18 +17,21 @@ namespace pass {
  * the fp16 range although the mean does not. With a static length, ConvertDivideWithConstant turns the division into
  * a Multiply by c = 1 / L.
  *
- *        X           divisor                     X
- *        │              │                        │
- *   ReduceSum*     [Convert*]             ReduceSum*    Constant* c [-> Convert*]
- *        └──── Divide* ─┘                        └─── Multiply* ───┘
+ *        X       ReduceSum* | [Convert*]              X
+ *        │                  │                         │
+ *   ReduceSum*              │                    ReduceSum*    Constant* c [-> Convert*]
+ *        └─────── Divide* ──┘                         └─── Multiply* ───┘
  *
- * - ReduceSum: f32 only, as MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types skip models without f32:
- *   a marked sum of another type (bf16 on GPU, which also maps bf16 -> f16) would keep it with no Converts around it.
- * - Divide: any divisor matches; only a Convert of it is marked.
+ * - ReduceSum of the numerator: f32 only, as MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types skip
+ *   models without f32: a marked sum of another type (bf16 on GPU, which also maps bf16 -> f16) would keep it with no
+ *   Converts around it.
+ * - Divide: any divisor matches; the divisor is marked only if it is a ReduceSum (e.g. the sum of an f32 0/1 mask) or
+ *   a Convert.
  * - Multiply: c is a floating-point single value with |c| < 1 (negative allowed: a negated mean); with |c| >= 1 the
  *   product overflows whenever the sum does.
- * - ReduceSum and the root: the overflow is in the sum, and the root reads it.
- * - Convert of the divisor: unmarked, ConvertPrecision would make it output f16, where a count above 2048 is not exact.
+ * - Numerator ReduceSum and the root: the overflow is in the sum, and the root reads it.
+ * - The divisor, a ReduceSum or a Convert: unmarked, it would compute or output f16, where a count above 2048 is not
+ *   exact.
  * - Constant c (and its decompression Convert): 1 / L is subnormal in fp16 from L = 16385.
  *
  * The CPU and GPU plugins register it between MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types: after
@@ -36,7 +39,8 @@ namespace pass {
  * down, and before the Converts are inserted around the marked nodes. Bodies are visited by the usual GraphRewrite
  * recursion.
  * Out of scope: a product before the sum that overflows by itself (non-0/1 weights: only the sum is kept); a shape op
- * between the sum and the root (no match) or between the divisor Convert and the root (the Convert is not marked).
+ * between the sum and the root (no match) or between the divisor ReduceSum or Convert and the root (the divisor is not
+ * marked).
  */
 class TRANSFORMATIONS_API MarkSumDivCount : public ov::pass::MatcherPass {
 public:

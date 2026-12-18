@@ -11,7 +11,7 @@ namespace {
 INSTANTIATE_TEST_SUITE_P(smoke_MeanPoolingF16,
                          MeanPoolingF16Test,
                          ::testing::Combine(::testing::Values(2048, 4096),
-                                            ::testing::Values(MeanPoolingForm::MASKED, MeanPoolingForm::STATIC),
+                                            ::testing::Values(MeanPoolingForm::MASKED, MeanPoolingForm::MASKED_F32, MeanPoolingForm::STATIC),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          MeanPoolingF16Test::getTestCaseName);
 

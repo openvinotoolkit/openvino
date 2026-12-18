@@ -288,7 +288,7 @@ TEST_F(MarkSumDivCountTest, MaximumClampedCount) {
     model_ref = getModel(true);
 }
 
-// an input of dynamic rank and axes computed at run time: the sum and the division are marked
+// an input of dynamic rank and axes computed at run time: the sum, the f32 count and the division are marked
 TEST_F(MarkSumDivCountTest, DynamicRankRuntimeAxes) {
     auto getModel = [](bool marked) {
         auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape::dynamic());
@@ -298,7 +298,7 @@ TEST_F(MarkSumDivCountTest, DynamicRankRuntimeAxes) {
         auto count = std::make_shared<v1::ReduceSum>(mask, axes, true);
         auto mean = std::make_shared<v1::Divide>(sum, count);
         if (marked) {
-            for (const auto& node : ov::NodeVector{sum, mean}) {
+            for (const auto& node : ov::NodeVector{sum, count, mean}) {
                 ov::disable_conversion(node, ov::element::f16);
             }
         }
@@ -308,7 +308,7 @@ TEST_F(MarkSumDivCountTest, DynamicRankRuntimeAxes) {
     model_ref = getModel(true);
 }
 
-// the sum and the divisor are taken over different axes: the sum can still exceed the fp16 range, marked
+// the sum and the f32 count are taken over different axes: the sum can still exceed the fp16 range, all three marked
 TEST_F(MarkSumDivCountTest, DifferentAxes) {
     auto getModel = [](bool marked) {
         auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, 16, 8});
@@ -319,11 +319,61 @@ TEST_F(MarkSumDivCountTest, DifferentAxes) {
             std::make_shared<v1::ReduceSum>(mask, v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}), true);
         auto ratio = std::make_shared<v1::Divide>(sum, count);
         if (marked) {
-            for (const auto& node : ov::NodeVector{sum, ratio}) {
+            for (const auto& node : ov::NodeVector{sum, count, ratio}) {
                 ov::disable_conversion(node, ov::element::f16);
             }
         }
         return std::make_shared<ov::Model>(ov::OutputVector{ratio}, ov::ParameterVector{hidden, mask});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// sum(h * mask, 1) / mask.sum(1, keepdim=True) with an f32 0/1 mask: the sum, the f32 count and the division are marked
+TEST_F(MarkSumDivCountTest, F32MaskCountIsMarked) {
+    auto getModel = [](bool marked) {
+        auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, 8});
+        auto mask = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1});
+        auto mask_unsqueezed =
+            std::make_shared<v0::Unsqueeze>(mask, v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}));
+        auto masked = std::make_shared<v1::Multiply>(hidden, mask_unsqueezed);
+        auto sum =
+            std::make_shared<v1::ReduceSum>(masked, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), false);
+        auto count =
+            std::make_shared<v1::ReduceSum>(mask, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), true);
+        auto mean = std::make_shared<v1::Divide>(sum, count);
+        if (marked) {
+            for (const auto& node : ov::NodeVector{sum, count, mean}) {
+                ov::disable_conversion(node, ov::element::f16);
+            }
+        }
+        return std::make_shared<ov::Model>(ov::OutputVector{mean}, ov::ParameterVector{hidden, mask});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// the f32 count is also a model output and feeds an Add: the count is marked, the Add is not (the mark does not spread
+// to the other consumers)
+TEST_F(MarkSumDivCountTest, F32MaskCountWithOtherConsumers) {
+    auto getModel = [](bool marked) {
+        auto hidden = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, 8});
+        auto mask = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, 1});
+        auto masked = std::make_shared<v1::Multiply>(hidden, mask);
+        auto sum =
+            std::make_shared<v1::ReduceSum>(masked, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), false);
+        auto count =
+            std::make_shared<v1::ReduceSum>(mask, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), false);
+        auto mean = std::make_shared<v1::Divide>(sum, count);
+        auto count_plus_one =
+            std::make_shared<v1::Add>(count, v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f}));
+        if (marked) {
+            for (const auto& node : ov::NodeVector{sum, count, mean}) {
+                ov::disable_conversion(node, ov::element::f16);
+            }
+        }
+        return std::make_shared<ov::Model>(ov::OutputVector{mean, count, count_plus_one},
+                                           ov::ParameterVector{hidden, mask});
     };
     model = getModel(false);
     model_ref = getModel(true);

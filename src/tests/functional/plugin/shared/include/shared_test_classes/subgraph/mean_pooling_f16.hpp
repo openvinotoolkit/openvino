@@ -13,8 +13,9 @@
 namespace ov {
 namespace test {
 
-// MASKED: sum(hidden * mask, 1) / mask.sum(1); STATIC: sum(hidden, 1) * (1 / length), MOC's form of sum / length
-enum class MeanPoolingForm { MASKED, STATIC };
+// MASKED: sum(hidden * mask, 1) / mask.sum(1) with an i64 mask; MASKED_F32: the same with an f32 0/1 mask, whose count
+// is an f32 ReduceSum; STATIC: sum(hidden, 1) * (1 / length), MOC's form of sum / length
+enum class MeanPoolingForm { MASKED, MASKED_F32, STATIC };
 
 using MeanPoolingF16Params = std::tuple<size_t,           // sequence length
                                         MeanPoolingForm,  // mean form
