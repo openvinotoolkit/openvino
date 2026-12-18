@@ -28,6 +28,27 @@ std::vector<layout> gated_delta_net_inst::calc_output_layouts(const gated_delta_
     OPENVINO_ASSERT(all_inputs.size() == (replay ? 12 : 6), "Unexpected gated_delta_net input count");
     OPENVINO_ASSERT(!replay || num_outputs == 2, "GatedDeltaNet replay requires two outputs");
 
+    if (replay) {
+        const auto& value = impl_param.get_input_layout(2);
+        const auto& state = impl_param.get_input_layout(3);
+        const auto& value_shape = value.get_partial_shape();
+        const auto& batch = value_shape[0];
+        const auto& live = value_shape[1];
+        const auto& pending = impl_param.get_input_layout(6).get_partial_shape()[1];
+        const ov::Dimension nonempty(1, -1);
+        OPENVINO_ASSERT(batch.compatible(nonempty) && live.compatible(nonempty), "GatedDeltaNet replay requires a nonempty live batch");
+        for (size_t i = 0; i < 10; ++i) {
+            const auto& shape = impl_param.get_input_layout(i).get_partial_shape();
+            OPENVINO_ASSERT(shape[0].compatible(batch) && (i == 3 || shape[1].compatible(i < 6 ? live : pending)),
+                            "GatedDeltaNet replay input shape mismatch at input ",
+                            i);
+        }
+        const auto& counts = impl_param.get_input_layout(10).get_partial_shape();
+        OPENVINO_ASSERT(counts[0].compatible(batch), "GatedDeltaNet replay requires one count per sequence");
+        return {layout(value.get<ShapeType>(), impl_param.get_input_layout(0).data_type, value.format),
+                layout(state.get<ShapeType>(), state.data_type, state.format)};
+    }
+
     ov::op::internal::GatedDeltaNet op;
 
     std::vector<ShapeType> input_shapes = {
@@ -38,12 +59,7 @@ std::vector<layout> gated_delta_net_inst::calc_output_layouts(const gated_delta_
         impl_param.get_input_layout(4).get<ShapeType>(),
         impl_param.get_input_layout(5).get<ShapeType>(),
     };
-    if (replay) {
-        for (size_t i = input_shapes.size(); i < all_inputs.size(); ++i) {
-            input_shapes.push_back(impl_param.get_input_layout(i).get<ShapeType>());
-        }
-    }
-    auto output_shapes = replay ? ov::op::internal::shape_infer_replay(&op, input_shapes) : ov::op::internal::shape_infer(&op, input_shapes);
+    auto output_shapes = ov::op::internal::shape_infer(&op, input_shapes);
     OPENVINO_ASSERT(num_outputs <= output_shapes.size(),
                     "gated_delta_net shape infer produced fewer outputs than requested: ",
                     output_shapes.size(),
@@ -53,7 +69,7 @@ std::vector<layout> gated_delta_net_inst::calc_output_layouts(const gated_delta_
     const auto value_layout = impl_param.get_input_layout(2);
     const auto state_layout = impl_param.get_input_layout(3);
     std::vector<layout> output_layouts;
-    output_layouts.emplace_back(output_shapes[0], replay ? impl_param.get_input_layout(0).data_type : value_layout.data_type, value_layout.format);
+    output_layouts.emplace_back(output_shapes[0], value_layout.data_type, value_layout.format);
     if (num_outputs == 2) {
         output_layouts.emplace_back(output_shapes[1], state_layout.data_type, state_layout.format);
     }

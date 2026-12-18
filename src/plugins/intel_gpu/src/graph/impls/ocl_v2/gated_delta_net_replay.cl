@@ -119,7 +119,7 @@ KERNEL(gated_delta_net_replay)(OPTIONAL_SHAPE_INFO_ARG
                 output[OUTPUT_GET_INDEX(b,t,h,first_v + column)] = TO_OUTPUT_TYPE(result[column]);
         }
     }
-    if (!keep) STORE_STATE_VECTOR();
+    if (!keep || T == 0) STORE_STATE_VECTOR();
 #else
     if (lane != 0) return;
     float state[V_BLOCK_SIZE][K_HEAD_DIM];
@@ -157,7 +157,7 @@ KERNEL(gated_delta_net_replay)(OPTIONAL_SHAPE_INFO_ARG
             }
         }
     }
-    if (!keep)
+    if (!keep || T == 0)
         for (int column = 0; column < V_BLOCK_SIZE && first_v + column < V_HEAD_DIM; ++column)
             for (int ki = 0; ki < K_HEAD_DIM; ++ki)
                 STORE_STATE(ki, first_v + column, state[column][ki]);

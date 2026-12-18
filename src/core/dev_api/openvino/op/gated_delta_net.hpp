@@ -14,8 +14,6 @@ class OPENVINO_API GatedDeltaNet : public ov::op::Op {
 public:
     OPENVINO_OP("GatedDeltaNet");
 
-    enum class HeadMapping { GROUPED, INTERLEAVED };
-
     GatedDeltaNet() = default;
     /// \brief Constructs a GatedDeltaNet operation.
     ///
@@ -48,19 +46,6 @@ public:
                   const bool fuse_qk_l2norm = false,
                   const float q_l2_norm_eps = 1e-6F,
                   const float k_l2_norm_eps = 1e-6F);
-
-    /// \brief Constructs GDN with accepted-prefix replay.
-    /// The first six inputs are Q, K, V, state, gate and beta. The remaining inputs are pending K, V, gate and
-    /// beta, an i32 replay count per sequence and a scalar bool commit_live.
-    /// Live tensors have layout [B,T,H,D] with T >= 1. Pending tensors use [B,P,H,D], where P can be zero.
-    /// Replay counts are clamped to [0,P]. Gate width is 1 or Dk and beta width is 1.
-    /// State input and output have layout [B,Hv,Dv,Dk].
-    /// Q and K are normalized by the caller. GROUPED maps each Q/K head to consecutive V heads.
-    /// INTERLEAVED uses the V head index modulo the Q/K head count.
-    /// Outputs are attention for the current tokens and the state after replay. When commit_live is true,
-    /// the state output also includes the current tokens.
-    GatedDeltaNet(const ov::OutputVector& replay_args, HeadMapping head_mapping);
-
     void validate_and_infer_types() override;
     bool visit_attributes(AttributeVisitor& visitor) override;
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
@@ -73,16 +58,9 @@ public:
     float get_k_l2_norm_eps() const {
         return m_k_l2_norm_eps;
     }
-    bool has_replay() const {
-        return get_input_size() == 12;
-    }
-    bool get_grouped_heads() const {
-        return m_grouped_heads;
-    }
 
 private:
     bool m_fuse_qk_l2norm = false;
-    bool m_grouped_heads = true;
     float m_q_l2_norm_eps = 1e-6F;
     float m_k_l2_norm_eps = 1e-6F;
 };

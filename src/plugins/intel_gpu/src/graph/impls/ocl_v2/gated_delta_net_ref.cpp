@@ -250,9 +250,8 @@ bool GatedDeltaNetReplayImplManager::validate_impl(const program_node& node) con
     for (size_t i = 0; i < desc->input_size(); ++i) {
         const auto& layout = node.get_input_layout(i);
         const auto type = layout.data_type;
-        if (layout.format != format::bfyx || (i < 10 && !one_of(type, {ov::element::f16, ov::element::f32})) ||
-            (i == 10 && type != ov::element::i32) ||
-            (i == 11 && !one_of(type, {ov::element::boolean, ov::element::i8, ov::element::u8}))) {
+        if (layout.format != format::bfyx || (i < 10 && !one_of(type, {ov::element::f16, ov::element::f32})) || (i == 10 && type != ov::element::i32) ||
+            (i == 11 && type != ov::element::i32)) {
             return false;
         }
     }
