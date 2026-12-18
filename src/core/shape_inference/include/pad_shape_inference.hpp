@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include "dimension_util.hpp"
 #include "openvino/op/pad.hpp"
 #include "openvino/op/util/pad_base.hpp"
@@ -91,16 +93,17 @@ std::vector<TRShape> shape_infer(const util::PadBase* op,
                                               "of at least 2 at each "
                                               "spatial axis.");
                     }
+                    NODE_SHAPE_INFER_CHECK(op,
+                                           input_shapes,
+                                           pad_mode != op::PadMode::REFLECT ||
+                                               (std::cmp_less(begin_lb, dim_lb) && std::cmp_less(end_lb, dim_lb)),
+                                           "REFLECT padding mode requires that 'pads_begin[D]' and 'pads_end[D]' "
+                                           "must be not greater than 'data_shape[D] - 1'.");
                     NODE_SHAPE_INFER_CHECK(
                         op,
                         input_shapes,
-                        pad_mode != op::PadMode::REFLECT || (cmp::lt(begin_lb, dim_lb) && cmp::lt(end_lb, dim_lb)),
-                        "REFLECT padding mode requires that 'pads_begin[D]' and 'pads_end[D]' "
-                        "must be not greater than 'data_shape[D] - 1'.");
-                    NODE_SHAPE_INFER_CHECK(
-                        op,
-                        input_shapes,
-                        pad_mode != op::PadMode::SYMMETRIC || (cmp::le(begin_lb, dim_lb) && cmp::le(end_lb, dim_lb)),
+                        pad_mode != op::PadMode::SYMMETRIC ||
+                            (std::cmp_less_equal(begin_lb, dim_lb) && std::cmp_less_equal(end_lb, dim_lb)),
                         "SYMMETRIC padding mode requires that 'pads_begin[D]' and 'pads_end[D]' "
                         "must be not greater than 'data_shape[D]'.");
                 }
@@ -126,12 +129,12 @@ std::vector<TRShape> shape_infer(const util::PadBase* op,
             NODE_SHAPE_INFER_CHECK(op,
                                    input_shapes,
                                    pads_begin_rank.is_dynamic() || pads_begin_shape[0].is_dynamic() ||
-                                       cmp::le(pads_begin_shape[0].get_length(), arg_rank_len),
+                                       std::cmp_less_equal(pads_begin_shape[0].get_length(), arg_rank_len),
                                    "Number of elements of pads_begin must be >= 0 and <= arg rank");
             NODE_SHAPE_INFER_CHECK(op,
                                    input_shapes,
                                    pads_end_rank.is_dynamic() || pads_end_shape[0].is_dynamic() ||
-                                       cmp::le(pads_end_shape[0].get_length(), arg_rank_len),
+                                       std::cmp_less_equal(pads_end_shape[0].get_length(), arg_rank_len),
                                    "Number of elements of pads_end must be >= 0 and <= arg rank");
             output_shape.resize(arg_shape_rank.get_length());
         }

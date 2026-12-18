@@ -409,16 +409,33 @@ void ov::npuw::orc::ScopedWriteSection::close() {
     m_closed = true;
 }
 
-ov::npuw::orc::ScopedReadSection::ScopedReadSection(std::istream& stream) : m_stream(stream) {
+ov::npuw::orc::ScopedReadSection::ScopedReadSection(std::istream& stream)
+    : ScopedReadSection(stream, Stream::reader(stream).remaining()) {}
+
+ov::npuw::orc::ScopedReadSection::ScopedReadSection(std::istream& stream, const std::size_t available)
+    : m_stream(stream) {
+    if (available < header_size()) {
+        OPENVINO_THROW("ORC section header exceeds remaining parent payload");
+    }
     auto reader = Stream::reader(stream);
     reader & m_header;
-    const auto size = checked_size(m_header.size);
+    const auto size = ::checked_size(m_header.size);
     OPENVINO_ASSERT(size <= reader.remaining(), "ORC section size exceeds available stream data");
-    m_end = checked_tellg(stream, "section bounds") + checked_streamoff(size);
+    ::checked_size(size, available - static_cast<std::size_t>(header_size()));
+    const auto pos = checked_tellg(stream, "section bounds");
+    const auto offset = checked_streamoff(size);
+    if (pos > std::streampos(std::numeric_limits<std::streamoff>::max() - offset)) {
+        OPENVINO_THROW("ORC section size overflow");
+    }
+    m_end = pos + offset;
 }
 
 const ov::npuw::orc::SectionHeader& ov::npuw::orc::ScopedReadSection::header() const {
     return m_header;
+}
+
+ov::npuw::orc::Stream ov::npuw::orc::ScopedReadSection::reader() const {
+    return Stream::bounded_reader(m_stream, remaining());
 }
 
 bool ov::npuw::orc::ScopedReadSection::done() const {
