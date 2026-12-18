@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "normalize_interpolate_rank3.hpp"
+#include "convert_interpolate_3d_to_4d.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -42,7 +42,7 @@ std::vector<int64_t> interpolation_axes(const std::shared_ptr<Interpolate>& op) 
 
 bool can_normalize(const ov::Output<ov::Node>& output) {
     const auto op = ov::as_type_ptr<Interpolate>(output.get_node_shared_ptr());
-    OPENVINO_ASSERT(op, "NormalizeInterpolateRank3 expects Interpolate-4 or Interpolate-11");
+    OPENVINO_ASSERT(op, "ConvertInterpolate3DTo4D expects Interpolate-4 or Interpolate-11");
     const auto& shape = op->get_input_partial_shape(0);
     const auto& attrs = op->get_attrs();
     if (shape.rank() != 3 ||
@@ -88,7 +88,7 @@ bool can_normalize(const ov::Output<ov::Node>& output) {
 }
 }  // namespace
 
-NormalizeInterpolateRank3::NormalizeInterpolateRank3() {
+ConvertInterpolate3DTo4D::ConvertInterpolate3DTo4D() {
     const auto interpolate =
         ov::pass::pattern::wrap_type<ov::op::v4::Interpolate, ov::op::v11::Interpolate>(can_normalize,
                                                                                         {{"mode", std::string("linear_onnx")}, {"antialias", false}});
@@ -96,7 +96,7 @@ NormalizeInterpolateRank3::NormalizeInterpolateRank3() {
     ov::matcher_pass_callback callback = [this, interpolate](ov::pass::pattern::Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();
         const auto op = ov::as_type_ptr<Interpolate>(pattern_map.at(interpolate).get_node_shared_ptr());
-        OPENVINO_ASSERT(op, "NormalizeInterpolateRank3 expects Interpolate-4 or Interpolate-11");
+        OPENVINO_ASSERT(op, "ConvertInterpolate3DTo4D expects Interpolate-4 or Interpolate-11");
         if (transformation_callback(op)) {
             return false;
         }
@@ -104,7 +104,7 @@ NormalizeInterpolateRank3::NormalizeInterpolateRank3() {
         const auto axes = interpolation_axes(op);
         const auto last_index = std::distance(axes.begin(), std::find(axes.begin(), axes.end(), 2));
         const auto values = ov::as_type_ptr<Constant>(op->get_input_node_shared_ptr(values_port(op)));
-        OPENVINO_ASSERT(values, "NormalizeInterpolateRank3 expects constant active scales/sizes");
+        OPENVINO_ASSERT(values, "ConvertInterpolate3DTo4D expects constant active scales/sizes");
         const bool scales_mode = op->get_attrs().shape_calculation_mode == Interpolate::ShapeCalcMode::SCALES;
         // Double preserves every supported scale type; keep sizes in the integer domain.
         const auto spatial_values =
@@ -138,6 +138,6 @@ NormalizeInterpolateRank3::NormalizeInterpolateRank3() {
         return true;
     };
 
-    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(interpolate, "NormalizeInterpolateRank3"), callback);
+    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(interpolate, "ConvertInterpolate3DTo4D"), callback);
 }
 }  // namespace ov::intel_gpu

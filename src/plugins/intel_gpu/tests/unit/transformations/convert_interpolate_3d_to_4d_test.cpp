@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "plugin/transformations/normalize_interpolate_rank3.hpp"
+#include "plugin/transformations/convert_interpolate_3d_to_4d.hpp"
 
 #include <string>
 #include <utility>
@@ -251,34 +251,34 @@ std::vector<Config> callback_cases() {
     return {v4, v11};
 }
 
-class NormalizeInterpolateRank3Test : public TransformationTestsF, public testing::WithParamInterface<Config> {
+class ConvertInterpolate3DTo4DTest : public TransformationTestsF, public testing::WithParamInterface<Config> {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
         comparator.enable(FunctionsComparator::CONST_VALUES);
         comparator.enable(FunctionsComparator::ATTRIBUTES);
         comparator.enable(FunctionsComparator::TENSOR_NAMES);
-        manager.register_pass<ov::intel_gpu::NormalizeInterpolateRank3>();
+        manager.register_pass<ov::intel_gpu::ConvertInterpolate3DTo4D>();
     }
 };
 
-class NormalizeInterpolateRank3Positive : public NormalizeInterpolateRank3Test {};
-class NormalizeInterpolateRank3Negative : public NormalizeInterpolateRank3Test {};
-class NormalizeInterpolateRank3Callback : public NormalizeInterpolateRank3Test {};
+class ConvertInterpolate3DTo4DPositive : public ConvertInterpolate3DTo4DTest {};
+class ConvertInterpolate3DTo4DNegative : public ConvertInterpolate3DTo4DTest {};
+class ConvertInterpolate3DTo4DCallback : public ConvertInterpolate3DTo4DTest {};
 
-TEST_P(NormalizeInterpolateRank3Positive, NormalizesInterpolate) {
+TEST_P(ConvertInterpolate3DTo4DPositive, ConvertsInterpolate3DTo4D) {
     model = getModel(GetParam());
     model_ref = getModelRef(GetParam());
 }
 
-TEST_P(NormalizeInterpolateRank3Callback, HonorsTransformationCallback) {
+TEST_P(ConvertInterpolate3DTo4DCallback, HonorsTransformationCallback) {
     model = getModel(GetParam());
-    manager.get_pass_config()->set_callback<ov::intel_gpu::NormalizeInterpolateRank3>([](const std::shared_ptr<const ov::Node>&) {
+    manager.get_pass_config()->set_callback<ov::intel_gpu::ConvertInterpolate3DTo4D>([](const std::shared_ptr<const ov::Node>&) {
         return true;
     });
 }
 
-TEST_P(NormalizeInterpolateRank3Negative, LeavesUnsupportedCaseUnchanged) {
+TEST_P(ConvertInterpolate3DTo4DNegative, LeavesUnsupportedCaseUnchanged) {
     model = getModel(GetParam());
 }
 
@@ -286,7 +286,7 @@ const auto case_name = [](const testing::TestParamInfo<Config>& info) {
     return info.param.name;
 };
 
-INSTANTIATE_TEST_SUITE_P(smoke, NormalizeInterpolateRank3Positive, testing::ValuesIn(positive_cases()), case_name);
-INSTANTIATE_TEST_SUITE_P(smoke, NormalizeInterpolateRank3Negative, testing::ValuesIn(negative_cases()), case_name);
-INSTANTIATE_TEST_SUITE_P(smoke, NormalizeInterpolateRank3Callback, testing::ValuesIn(callback_cases()), case_name);
+INSTANTIATE_TEST_SUITE_P(smoke, ConvertInterpolate3DTo4DPositive, testing::ValuesIn(positive_cases()), case_name);
+INSTANTIATE_TEST_SUITE_P(smoke, ConvertInterpolate3DTo4DNegative, testing::ValuesIn(negative_cases()), case_name);
+INSTANTIATE_TEST_SUITE_P(smoke, ConvertInterpolate3DTo4DCallback, testing::ValuesIn(callback_cases()), case_name);
 }  // namespace
