@@ -605,6 +605,9 @@ void program::post_optimize_graph(bool is_internal) {
         get_processing_order().calculate_BFS_processing_order();
     }
 
+    // After the last processing order rewrite, before mark_state_init_subgraphs.
+    apply_opt_pass<order_runtime_concat_predecessors>();
+
     apply_opt_pass<mark_state_init_subgraphs>();
 }
 
