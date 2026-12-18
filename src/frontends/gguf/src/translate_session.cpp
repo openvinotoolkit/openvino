@@ -483,8 +483,7 @@ std::shared_ptr<Model> TranslateSession::finalize_model(std::shared_ptr<Model> r
     // optimization patterns and the overhead is negligible.
     size_t offset = 0;
     for (auto& node : resulting_model->get_ordered_ops()) {
-        if (auto cnst = ov::as_type_ptr<ov::op::v0::Constant>(node);
-            cnst && meets_weightless_cache_threshold(*cnst)) {
+        if (auto cnst = ov::as_type_ptr<ov::op::v0::Constant>(node); cnst && meets_weightless_cache_threshold(*cnst)) {
             auto& rt_info = cnst->get_rt_info();
             if (rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static()) == rt_info.end()) {
                 rt_info[ov::WeightlessCacheAttribute::get_type_info_static()] =

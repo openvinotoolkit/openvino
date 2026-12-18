@@ -7,10 +7,10 @@
 #include <gtest/gtest.h>
 
 #include "common_test_utils/common_utils.hpp"
-#include "openvino/core/type/element_type_info.hpp"
 #include "common_test_utils/data_utils.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_iterator.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 
 namespace ov::test {
 

@@ -906,7 +906,11 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
             size);
         adapter.set(buffer);
     } else {
-        OPENVINO_ASSERT(std::all_of(shape.begin(), shape.end(), [](int64_t dim) { return dim >= 0; }),
+        OPENVINO_ASSERT(std::all_of(shape.begin(),
+                                    shape.end(),
+                                    [](int64_t dim) {
+                                        return dim >= 0;
+                                    }),
                         node_type,
                         " requires a static shape");
         const auto expected_size = ov::util::get_memory_size_safe(el_type, ov::Shape(shape.begin(), shape.end()));
