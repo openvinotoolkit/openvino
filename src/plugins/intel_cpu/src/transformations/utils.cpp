@@ -4,11 +4,9 @@
 
 #include "utils.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,6 +37,9 @@
 #include "utils/general_utils.h"
 
 #if defined(OPENVINO_ARCH_ARM64)
+#    include <algorithm>
+#    include <limits>
+
 #    include "low_precision/weightable_layer_transformation.hpp"
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
 #    include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
