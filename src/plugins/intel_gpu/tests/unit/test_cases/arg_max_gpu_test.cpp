@@ -2,26 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <intel_gpu/primitives/arg_max_min.hpp>
+#include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/permute.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/mutable_data.hpp>
 #include <arg_max_min_inst.h>
+#include "arg_max_min/arg_max_min_kernel_axis.h"
+#include "arg_max_min/arg_max_min_kernel_topk_radix.h"
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "test_utils.h"
+
+#include "program_wrapper.h"
 
 #include <cmath>
 #include <cstring>
 #include <functional>
-#include <intel_gpu/primitives/arg_max_min.hpp>
-#include <intel_gpu/primitives/data.hpp>
-#include <intel_gpu/primitives/eltwise.hpp>
-#include <intel_gpu/primitives/input_layout.hpp>
-#include <intel_gpu/primitives/mutable_data.hpp>
-#include <intel_gpu/primitives/permute.hpp>
 #include <limits>
 #include <numeric>
-
-#include "arg_max_min/arg_max_min_kernel_axis.h"
-#include "arg_max_min/arg_max_min_kernel_topk_radix.h"
-#include "impls/ocl/kernel_selector_helper.h"
-#include "intel_gpu/runtime/internal_properties.hpp"
-#include "program_wrapper.h"
-#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -2365,8 +2364,16 @@ TEST(arg_max_gpu_topk_radix, chunk_config_follows_device_rows_and_k) {
 TEST(arg_max_gpu_topk_radix, bf16_static_empty_batch_is_not_selected) {
     constexpr uint32_t top_k = 16;
     kernel_selector::arg_max_min_params params;
-    params.inputs[0] = convert_data_tensor(layout{ov::PartialShape{0, 4096, 1, 1}, data_types::bf16, format::bfyx});
-    params.outputs[0] = convert_data_tensor(layout{ov::PartialShape{0, top_k, 1, 1}, data_types::bf16, format::bfyx});
+    params.inputs[0] = kernel_selector::DataTensor(
+        {kernel_selector::Tensor::Dim{1, 1}, kernel_selector::Tensor::Dim{1, 1}, kernel_selector::Tensor::Dim{4096, 1}, kernel_selector::Tensor::Dim{0, 4096}},
+        kernel_selector::Datatype::BF16,
+        kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor({kernel_selector::Tensor::Dim{1, 1},
+                                                     kernel_selector::Tensor::Dim{1, 1},
+                                                     kernel_selector::Tensor::Dim{top_k, 1},
+                                                     kernel_selector::Tensor::Dim{0, top_k}},
+                                                    kernel_selector::Datatype::BF16,
+                                                    kernel_selector::DataLayout::bfyx);
     params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::FEATURE;
     params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
     params.topK = top_k;
