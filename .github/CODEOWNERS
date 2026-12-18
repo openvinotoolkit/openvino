@@ -154,6 +154,7 @@
 /.claude/skills/code-review/ @openvinotoolkit/openvino-ci-maintainers
 /.claude/skills/code-review/references/frontend.md @openvinotoolkit/openvino-common-frontend-maintainers
 /.claude/skills/code-review/references/runtime.md @openvinotoolkit/openvino-ngraph-maintainers @openvinotoolkit/openvino-ie-transformations-maintainers
+/.claude/skills/code-review/references/operators.md @openvinotoolkit/openvino-operators
 /.claude/skills/code-review/references/cpp.md @openvinotoolkit/openvino-ngraph-maintainers @openvinotoolkit/openvino-ie-maintainers
 /.claude/skills/ov-public-api-review/ @openvinotoolkit/openvino-ngraph-maintainers @openvinotoolkit/openvino-ie-maintainers
 /.claude/skills/code-review/references/transformations.md @openvinotoolkit/openvino-ie-transformations-maintainers
