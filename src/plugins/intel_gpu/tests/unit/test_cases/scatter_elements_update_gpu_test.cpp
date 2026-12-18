@@ -1062,9 +1062,8 @@ TEST(scatter_elements_update_gpu_fp16, smoke_sum_feature_axis_fsv16_tail) {
     }
 }
 // An i8 output from a fused quantize must not shrink the int32 reduction scratch buffers.
-TEST(scatter_elements_update_gpu_fp32, smoke_sum_fused_quantize_i8_output) {
+static void run_sum_fused_quantize_i8_output(size_t n) {
     auto& engine = get_test_engine();
-    const size_t n = 300000;
     const ov::Shape shape{1, 1, 1, n};
     std::vector<float> data_values(n), update_values(n, 1.0f);
     std::vector<int32_t> index_values(n);
@@ -1101,14 +1100,27 @@ TEST(scatter_elements_update_gpu_fp32, smoke_sum_fused_quantize_i8_output) {
     auto config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
     network network(engine, topology, config);
+    auto& scatter_node = network.get_program()->get_node("scatter");
+    ASSERT_TRUE(scatter_node.has_fused_primitives());
+    ASSERT_EQ(scatter_node.get_output_layout().data_type, data_types::i8);
     network.set_input_data("data", data_mem);
     network.set_input_data("indices", indices);
     network.set_input_data("updates", updates);
     auto output = network.execute().at("output").get_memory();
 
     mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    ASSERT_EQ(result.size(), n);
     for (size_t i = 0; i < n; ++i) {
         ASSERT_EQ(result[i], data_values[i] + 1.0f) << "i=" << i;
+    }
+}
+
+TEST(scatter_elements_update_gpu_fp32, smoke_sum_fused_quantize_i8_output) {
+    // With 64 KiB of local memory the sizes select the local path, the size where the old 1-byte
+    // estimate still chose local memory but the int32 buffers do not fit, and the global path.
+    for (size_t n : {4000, 12000, 300000}) {
+        SCOPED_TRACE("n=" + std::to_string(n));
+        run_sum_fused_quantize_i8_output(n);
     }
 }
 
