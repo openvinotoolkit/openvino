@@ -2174,7 +2174,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             [[maybe_unused]] const int64_t dyn_quan_bisect = GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_bisect(), 0);    // 0 will be ignored from GPU_DEBUG_IF
             [[maybe_unused]] const int64_t dyn_quan_single = GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_single(), 0);    // 0 will be ignored from GPU_DEBUG_IF
 
-            pass_config->set_callback<ov::intel_gpu::DynamicQuantizeFullyConnected>([=](const_node_ptr& root) -> bool {
+            // Init-captures keep apply() within clang-tidy's statement limit
+            pass_config->set_callback<ov::intel_gpu::DynamicQuantizeFullyConnected>([=,
+                                                                                     arch = m_context->get_engine().get_device_info().arch,
+                                                                                     dynamic_quantization_threshold =
+                                                                                         config.get_dynamic_quantization_threshold()](
+                                                                                        const_node_ptr& root) -> bool {
                 GPU_DEBUG_IF(dyn_quan_bisect != std::numeric_limits<int64_t>::max() ||
                                 dyn_quan_single >= 0) {
                     static int64_t fc_count = 0;
@@ -2197,12 +2202,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         return true;
                     }
                 }
-                // u2 oneDNN kernel expects fp16 activations; disabled until i8 activation support is added
-                if (root->get_input_element_type(1) == ov::element::u2) {
-                    GPU_DEBUG_TRACE << root->get_friendly_name() << "  dyn_quan is turned off: u2 weights require fp16 activations" << std::endl;
-                    return true;
-                }
-
                 uint64_t adj_group_size = dynamic_quantization_group_size;
                 const bool is_wei_i8u8 = cldnn::one_of(root->get_input_element_type(1), {ov::element::i8, ov::element::u8});
                 if (ov::intel_gpu::DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8u8, use_gs128_for_int8_per_token, adj_group_size, use_gs128_for_linear_attention)) {
@@ -2224,6 +2223,15 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 if (innermost_size < 32 || (innermost_size % (simd * 2) != 0)) {
                     GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name() << " turned off: K " << innermost_size
                                                        << " is smaller than 32 or not aligned to simd*2 (" << simd * 2 << ")" << std::endl;
+                    return true;
+                }
+                if (root->get_input_element_type(1) == ov::element::u2 &&
+                    !ov::intel_gpu::DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(*fc,
+                                                                                                arch,
+                                                                                                adj_group_size,
+                                                                                                asymmetric_dyn_quant,
+                                                                                                dynamic_quantization_threshold)) {
+                    GPU_DEBUG_TRACE << root->get_friendly_name() << "  dyn_quan is turned off: no oneDNN int8-activation kernel for this u2 FC" << std::endl;
                     return true;
                 }
 
