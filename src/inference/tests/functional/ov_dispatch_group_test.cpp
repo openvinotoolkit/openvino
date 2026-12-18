@@ -87,7 +87,7 @@ protected:
     // A present file that is not a loadable library, removed in TearDown.
     std::filesystem::path unloadable_lib(const std::string& suffix) {
         auto path = ov::util::make_plugin_library_name(ov::util::make_path(ov::test::utils::getExecutableDirectory()),
-                                              "unloadable_dispatch_candidate_" + suffix + OV_BUILD_POSTFIX);
+                                                       "unloadable_dispatch_candidate_" + suffix + OV_BUILD_POSTFIX);
         std::ofstream(path) << "not a shared library";
         m_unloadable_libs.push_back(path);
         return path;
