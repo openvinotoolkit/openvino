@@ -22,6 +22,7 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/align_eltwise_input_ranks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/align_mixed_fp32_fp16_types_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/augru_cell_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/avg_pool_to_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/batch_to_space_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/binarize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/broadcast_elementwise_fusion_test.cpp
@@ -140,6 +141,7 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/space_to_batch_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/split_concat_pair_to_interpolate_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/split_squeeze_concat_fusion_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/stacked_weighted_sum_to_matmul_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/strided_slice_reshape_concat_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/strides_optimization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/subtract_fusion.cpp
