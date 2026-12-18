@@ -28,6 +28,7 @@ struct PagedGatedDeltaNetBase : public ImplementationManager {
 
         static constexpr std::array supported_real_types = {
             ov::element::f16,
+            ov::element::bf16,
             ov::element::f32,
         };
 
@@ -53,7 +54,7 @@ struct PagedGatedDeltaNetBase : public ImplementationManager {
         const auto& q_shape = node.get_input_layout(paged_gated_delta_net::QUERY).get_partial_shape();
         const auto& v_shape = node.get_input_layout(paged_gated_delta_net::VALUE).get_partial_shape();
         if (q_shape.rank().is_dynamic() || v_shape.rank().is_dynamic() || q_shape.rank().get_length() < 3 || v_shape.rank().get_length() < 3 ||
-            q_shape[2].is_dynamic() || v_shape[2].is_dynamic()) {
+            q_shape[1].is_dynamic() || v_shape[1].is_dynamic() || q_shape[2].is_dynamic() || v_shape[2].is_dynamic()) {
             return false;
         }
         return validate_internal(node);
@@ -69,6 +70,16 @@ struct PagedGatedDeltaNetRef : public PagedGatedDeltaNetBase {
     OV_GPU_PRIMITIVE_IMPL("ocl::paged_gated_delta_net::ref")
     explicit PagedGatedDeltaNetRef(shape_types shape_type, ValidateFunc vf = nullptr) : PagedGatedDeltaNetBase(shape_type, std::move(vf)) {}
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
+
+protected:
+    bool validate_internal(const program_node& node) const override {
+        for (size_t i = 0; i <= paged_gated_delta_net::BETA; i++) {
+            if (node.get_input_layout(i).data_type == ov::element::bf16) {
+                return false;
+            }
+        }
+        return node.get_output_layout(0).data_type != ov::element::bf16;
+    }
 };
 
 struct PagedGatedDeltaNetOpt : public PagedGatedDeltaNetBase {
@@ -81,19 +92,31 @@ protected:
         const auto& q_shape = node.get_input_layout(paged_gated_delta_net::QUERY).get_partial_shape();
         const auto& v_shape = node.get_input_layout(paged_gated_delta_net::VALUE).get_partial_shape();
 
+        const auto k_head_nums = q_shape[1].get_length();
+        const auto v_head_nums = v_shape[1].get_length();
         const auto k_head_dims = q_shape[2].get_length();
         const auto v_head_dims = v_shape[2].get_length();
-        if ((k_head_dims % 16) != 0 || (v_head_dims % 16) != 0) {
+        if (k_head_nums <= 0 || v_head_nums <= 0 || (v_head_nums % k_head_nums) != 0 || k_head_dims <= 0 || v_head_dims <= 0) {
+            return false;
+        }
+        if ((k_head_dims % 16) != 0) {
             return false;
         }
 
-        // The opt kernel puts the k axis (d-on-lanes) or the v axis
-        // (d_v-on-lanes) on the lanes, so the subgroup width has to divide
-        // k_head_dims and fit in v_head_dims. Shapes it cannot tile fall through
-        // to the ref path, which has no such requirement.
+        for (size_t idx : {paged_gated_delta_net::QUERY, paged_gated_delta_net::KEY, paged_gated_delta_net::VALUE}) {
+            const auto& pad = node.get_input_layout(idx).data_padding;
+            if (pad._dynamic_dims_mask[3] || pad._lower_size[3] != 0 || pad._upper_size[3] != 0) {
+                return false;
+            }
+        }
+
+        // Both opt and short kernels place the k axis across subgroup lanes
+        // (d-on-lanes) and predicate v rows against V_HEAD_DIM without diverging
+        // on workgroup barriers, so any positive v_head_dims is supported while
+        // k_head_dims is a multiple of 16 and subgroup_size.
         const auto& device_info = node.get_program().get_engine().get_device_info();
         const auto subgroup_size = static_cast<int64_t>(paged_gated_delta_net_jit::get_subgroup_size(device_info.arch));
-        return (k_head_dims % subgroup_size) == 0 && v_head_dims >= subgroup_size;
+        return (k_head_dims % subgroup_size) == 0;
     }
 };
 
