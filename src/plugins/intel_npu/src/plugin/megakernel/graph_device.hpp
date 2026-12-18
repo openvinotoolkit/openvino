@@ -11,12 +11,6 @@
 #include <string>
 #include <vector>
 
-// clang-format off
-// iplugin.hpp before icore.hpp: the two include each other and ov::ICore is declared on iplugin's path
-#include "openvino/runtime/iplugin.hpp"
-#include "openvino/runtime/icore.hpp"
-// clang-format on
-
 namespace intel_npu::megakernel {
 
 struct GraphSpec {
@@ -26,7 +20,6 @@ struct GraphSpec {
     std::uint64_t scratchBytes = 0;      // CMX each kernel is given (the <Scratch location="CMX"> of its XML)
     std::uint32_t compilerBarriers = 0;  // max-compiler-barriers=N for the NPU compiler; 0: the option is not passed
     bool usesDpu = true;
-    ov::ICore* core = nullptr;  // the plugin's core: graphs are compiled through it; a device that is not the NPU needs none
 };
 
 // One launch context of a kernel. Not shared between threads.

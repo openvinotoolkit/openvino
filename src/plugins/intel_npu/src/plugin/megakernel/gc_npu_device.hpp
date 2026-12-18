@@ -4,6 +4,11 @@
 
 #pragma once
 
+// clang-format off
+// iplugin.hpp before icore.hpp: the two include each other and ov::ICore is declared on iplugin's path
+#include "openvino/runtime/iplugin.hpp"
+#include "openvino/runtime/icore.hpp"
+// clang-format on
 #include "megakernel/graph_device.hpp"
 
 namespace intel_npu::megakernel {

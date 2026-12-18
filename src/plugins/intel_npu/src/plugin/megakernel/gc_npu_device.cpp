@@ -161,7 +161,10 @@ std::string slashes(std::string path) {
 
 // A one-op graph around the ELF, compiled by the NPU compiler into an ExternalKernel blob. The blob holds the kernel's
 // code, so the files the compiler reads are removed when this returns.
-ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec, const std::uint8_t* elf, std::size_t size) {
+ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec,
+                                            ov::ICore& core,
+                                            const std::uint8_t* elf,
+                                            std::size_t size) {
     TempDir dir;
     const auto elfPath = dir.path() / "kernel.elf";
     const auto xmlPath = dir.path() / "kernel.xml";
@@ -199,7 +202,7 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec, const std::ui
         properties["NPU_MAX_COMPILER_BARRIERS"] = std::to_string(spec.compilerBarriers);
     }
     try {
-        return spec.core->compile_model(model, "NPU", properties);
+        return core.compile_model(model, "NPU", properties);
     } catch (const std::exception& e) {
         if (spec.compilerBarriers != 0 && std::string(e.what()).find("NPU_MAX_COMPILER_BARRIERS") != std::string::npos) {
             OPENVINO_THROW("Megakernel: the NPU compiler does not accept max-compiler-barriers, which the kernel needs: use a "
@@ -218,15 +221,14 @@ namespace {
 
 class NpuDevice final : public GraphDevice {
 public:
-    explicit NpuDevice(GraphSpec spec) : m_spec(std::move(spec)) {
-        OPENVINO_ASSERT(!m_spec.deviceKey.empty() && m_spec.tiles != 0 && m_spec.shavesPerTile != 0 &&
-                            m_spec.core != nullptr,
+    explicit NpuDevice(GraphSpec spec, ov::ICore* core) : m_spec(std::move(spec)), m_core(core) {
+        OPENVINO_ASSERT(!m_spec.deviceKey.empty() && m_spec.tiles != 0 && m_spec.shavesPerTile != 0 && m_core != nullptr,
                         "Megakernel: the graph device spec is incomplete");
         OPENVINO_ASSERT(m_spec.tiles * m_spec.shavesPerTile <= npu::KernelRuntimeMemory::kMaxShaves,
                         "Megakernel: ",
                         m_spec.tiles * m_spec.shavesPerTile,
                         " SHAVEs are more than a kernel can address");
-        m_context = m_spec.core->get_default_context("NPU");
+        m_context = m_core->get_default_context("NPU");
         m_level0 = m_context->get_property().at(ov::intel_npu::l0_context.name()).as<void*>();
     }
 
@@ -283,6 +285,7 @@ private:
     };
 
     GraphSpec m_spec;
+    ov::ICore* m_core = nullptr;  // graphs are compiled through it
     ov::SoPtr<ov::IRemoteContext> m_context;
     void* m_level0 = nullptr;
     mutable std::mutex m_mutex;
@@ -334,7 +337,7 @@ std::shared_ptr<GraphKernel> NpuDevice::createKernel(const std::string& name, co
     return std::make_shared<NpuKernel>(*this,
                                        name,
                                        std::vector<std::uint8_t>(elf + offset, elf + offset + sectionSize),
-                                       compileKernel(m_spec, elf, size));
+                                       compileKernel(m_spec, *m_core, elf, size));
 }
 
 // ---- launch
@@ -408,9 +411,7 @@ std::unique_ptr<GraphLaunch> NpuKernel::createLaunch() {
 
 DeviceFactory gcNpuDeviceFactory(ov::ICore* core) {
     return [core](const GraphSpec& spec) -> std::unique_ptr<GraphDevice> {
-        GraphSpec withCore = spec;
-        withCore.core = core;
-        return std::make_unique<NpuDevice>(std::move(withCore));
+        return std::make_unique<NpuDevice>(spec, core);
     };
 }
 
