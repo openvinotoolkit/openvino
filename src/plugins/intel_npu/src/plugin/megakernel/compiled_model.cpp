@@ -76,7 +76,9 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 }
 
 ov::Any CompiledModel::get_property(const std::string& name) const {
-    // GenAI's StatefulLLMPipeline on NPU reads these: the device name must contain "NPU", the two lengths bound the KV cache
+    // NPUW_LLM_* are NPUW names that only GenAI's StatefulLLMPipeline reads on a device named "NPU" (the megakernel path
+    // does not use them); drop them once GenAI takes the KV capacity from a device-neutral property.
+    // The package has one capacity, maxSeq: 512 of it is reported as the response, the sum is what matters.
     constexpr std::uint32_t kMinResponse = 512;
     const std::uint32_t maxPrompt = static_cast<std::uint32_t>(m_package->manifest().maxSeq) - kMinResponse;
     if (name == ov::supported_properties.name()) {
