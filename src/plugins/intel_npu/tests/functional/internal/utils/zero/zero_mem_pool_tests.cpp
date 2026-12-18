@@ -132,6 +132,13 @@ TEST_P(ZeroMemPoolTests, AllocationExceedingMaxMemAllocSizeThrows) {
     constexpr uint64_t alignment = 4096;
     constexpr uint64_t padding = alignment;
 
+    // A driver can report 0 when its underlying RAM query failed, rather than a genuine zero-byte device limit.
+    // ZeroMem treats that as "no usable limit" and leaves availability to zeMemAllocHost, so there is no guard to
+    // exercise here.
+    if (maxAllocSize == 0) {
+        GTEST_SKIP() << "Driver reports no usable maxMemAllocSize (0), cannot exercise the oversized-allocation guard";
+    }
+
     // Some drivers report an effectively unbounded maxMemAllocSize (e.g. close to UINT64_MAX, meaning "no
     // enforced single-allocation cap"). Constructing an oversized request adds `padding` here, and ZeroMem's
     // constructor adds another `alignment - 1` while rounding up to a page boundary; guard against both

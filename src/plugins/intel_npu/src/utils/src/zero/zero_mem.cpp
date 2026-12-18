@@ -4,10 +4,32 @@
 
 #include "intel_npu/utils/zero/zero_mem.hpp"
 
+#include <limits>
+
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_mem_types.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
+
+namespace {
+// Rounds "bytes" up to the next multiple of "alignment". Must run before the driver-limit check below: computing
+// (bytes + alignment - 1) can overflow for a request close to SIZE_MAX, silently wrapping to a small value that
+// would then pass that check and reach the driver as the wrapped size instead of being rejected.
+size_t round_up_to_alignment(const size_t bytes, const size_t alignment) {
+    if (bytes == 0) {
+        return alignment;
+    }
+
+    OPENVINO_ASSERT(bytes <= std::numeric_limits<size_t>::max() - (alignment - 1),
+                    "Cannot allocate ",
+                    bytes,
+                    " bytes: rounding up to the ",
+                    alignment,
+                    "-byte alignment overflows");
+
+    return (bytes + alignment - 1) & ~(alignment - 1);
+}
+}  // namespace
 
 namespace intel_npu {
 
@@ -18,7 +40,7 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                  const AllocationInfo& info)
     : _init_structs(init_structs),
       _logger("ZeHostMem", Logger::global().level()),
-      _size(bytes == 0 ? alignment : (bytes + alignment - 1) & ~(alignment - 1)),
+      _size(round_up_to_alignment(bytes, alignment)),
       _purpose(info.purpose),
       _name(info.name),
       _alloc_type("host") {
