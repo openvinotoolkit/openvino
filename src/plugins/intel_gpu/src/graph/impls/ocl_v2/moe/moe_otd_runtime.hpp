@@ -16,6 +16,7 @@
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "intel_gpu/runtime/stream.hpp"
 #include "lru_cache.hpp"
+#include "openvino/util/memory.hpp"
 #include "openvino/util/parallel_io.hpp"
 #include "openvino/util/weight_file_reader.hpp"
 #include "openvino/util/weight_read_queue.hpp"
@@ -46,6 +47,9 @@ bool optimized_load();
 ov::util::WeightFileReader::Mode weight_io_mode();
 // MOE_OTD_READ_QUEUE=<concurrent reads>, 8 when unset; 0 reads on the calling thread
 size_t read_queue_depth();
+// MOE_OTD_STAGING=usm (unset) | host_ptr. host_ptr stages optimized loads in page-aligned host memory registered
+// with the GPU, so direct reads land in it without a copy and the upload reads it as a buffer.
+bool host_ptr_staging();
 // Experts whose reads the per-expert loop starts while an earlier one computes, in optimized mode
 constexpr size_t read_ahead_experts = 2;
 
@@ -111,6 +115,31 @@ public:
         }
         read(dst, size, file_offset);
         return {};
+    }
+
+    /// Room submit_in_place() of @p size bytes at @p file_offset may use.
+    size_t in_place_capacity(size_t size, size_t file_offset) {
+        ensure_open();
+        if (_queue) {
+            return _queue->in_place_capacity(file_offset, size);
+        }
+        return _reader ? _reader->in_place_capacity(file_offset, size) : size;
+    }
+
+    /// As submit(), but direct reads may land in place in @p buffer; the bytes start at the returned prefix.
+    ov::util::WeightReadQueue::InPlace submit_in_place(char* buffer, size_t size, size_t file_offset, bool urgent) {
+        ensure_open();
+        if (_queue) {
+            return _queue->submit_in_place(buffer,
+                                           size,
+                                           file_offset,
+                                           urgent ? ov::util::WeightReadQueue::Priority::URGENT : ov::util::WeightReadQueue::Priority::NORMAL);
+        }
+        if (_reader) {
+            return {{}, _reader->read_in_place(buffer, size, file_offset)};
+        }
+        read(buffer, size, file_offset);
+        return {{}, 0};
     }
 
 private:
@@ -179,10 +208,22 @@ public:
     /// Releases a reserved chunk; `upload`, when set, must complete before the chunk is reused.
     void release(size_t chunk, cldnn::event::ptr upload);
     uint8_t* data(size_t chunk);
+    /// The GPU memory of a host_ptr_staging() chunk.
+    const cldnn::memory& memory(size_t chunk);
 
 private:
     struct Chunk {
-        cldnn::memory::ptr memory;  // USM host, when the engine supports it
+        Chunk() = default;
+        Chunk(const Chunk&) = delete;
+        Chunk& operator=(const Chunk&) = delete;
+        ~Chunk() {
+            // The buffer is released before the host memory it uses
+            memory.reset();
+            ov::util::aligned_free(pinned);
+        }
+
+        cldnn::memory::ptr memory;  // USM host, when the engine supports it, or a buffer over `pinned`
+        uint8_t* pinned = nullptr;  // page-aligned host memory registered with the GPU, with host_ptr_staging()
         std::vector<uint8_t> host;
         cldnn::event::ptr upload;
         bool reserved = false;
@@ -221,6 +262,7 @@ private:
         size_t index;
         size_t chunk;
         std::vector<ov::util::WeightReadQueue::Handle> reads;
+        std::vector<size_t> offsets;  // where each file-backed slice starts in the chunk
     };
 
     Pending start(const std::vector<SlicedTensor>& tensors, size_t index, bool urgent);

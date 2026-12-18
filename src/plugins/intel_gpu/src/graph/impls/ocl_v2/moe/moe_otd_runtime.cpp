@@ -45,7 +45,7 @@ bool optimized_load() {
         }
         OPENVINO_ASSERT(std::strcmp(value, "optimized") == 0, "Unsupported MOE_OTD_LOAD value '", value, "'; expected default or optimized");
         GPU_DEBUG_INFO << "OTD load: optimized, weight I/O " << (weight_io_mode() == ov::util::WeightFileReader::Mode::DIRECT ? "direct" : "buffered")
-                       << ", read queue " << read_queue_depth() << std::endl;
+                       << ", read queue " << read_queue_depth() << ", staging " << (host_ptr_staging() ? "host_ptr" : "usm") << std::endl;
         return true;
     }();
     return optimized;
@@ -66,6 +66,18 @@ ov::util::WeightFileReader::Mode weight_io_mode() {
 size_t read_queue_depth() {
     static const size_t depth = env_size("MOE_OTD_READ_QUEUE", 8);
     return depth;
+}
+
+bool host_ptr_staging() {
+    static const bool host_ptr = [] {
+        const auto* value = std::getenv("MOE_OTD_STAGING");
+        if (value == nullptr || *value == '\0' || std::strcmp(value, "usm") == 0) {
+            return false;
+        }
+        OPENVINO_ASSERT(std::strcmp(value, "host_ptr") == 0, "Unsupported MOE_OTD_STAGING value '", value, "'; expected usm or host_ptr");
+        return true;
+    }();
+    return host_ptr;
 }
 
 void OtdPerfCounters::dump() const {
@@ -218,11 +230,21 @@ void fill_weights_memory(cldnn::stream& exec_stream,
 }
 
 namespace {
+// Room for a slice in a staging chunk; with host_ptr_staging() it fits the whole blocks an in-place read covers
+// and keeps the next slice aligned
+size_t staging_slot(size_t slice_size) {
+    if (!host_ptr_staging()) {
+        return slice_size;
+    }
+    constexpr size_t alignment = ov::util::WeightFileReader::direct_alignment;
+    return (slice_size + alignment - 1) / alignment * alignment + alignment;
+}
+
 size_t staging_bytes(const std::vector<SlicedTensor>& tensors) {
     size_t bytes = 0;
     for (const auto& tensor : tensors) {
         if (!tensor.source) {
-            bytes += tensor.slice_size;
+            bytes += staging_slot(tensor.slice_size);
         }
     }
     return bytes;
@@ -263,9 +285,10 @@ ExpertLoader::Pending ExpertLoader::start(const std::vector<SlicedTensor>& tenso
     if (!_pool) {
         _pool = StagingPool::shared(*tensors.front().slots->get_engine(), staging_bytes(tensors));
     }
-    Pending pending{index, _pool->reserve(), {}};
+    Pending pending{index, _pool->reserve(), {}, {}};
     try {
-        auto* dst = _pool->data(pending.chunk);
+        auto* const chunk = _pool->data(pending.chunk);
+        size_t place = 0;
         for (const auto& tensor : tensors) {
             if (tensor.source) {
                 continue;
@@ -281,8 +304,18 @@ ExpertLoader::Pending ExpertLoader::start(const std::vector<SlicedTensor>& tenso
                             file_size,
                             ", index=",
                             index);
-            pending.reads.push_back(_reader.submit(reinterpret_cast<char*>(dst), tensor.slice_size, offset, urgent));
-            dst += tensor.slice_size;
+            auto* dst = reinterpret_cast<char*>(chunk + place);
+            if (host_ptr_staging()) {
+                OPENVINO_ASSERT(_reader.in_place_capacity(tensor.slice_size, offset) <= staging_slot(tensor.slice_size),
+                                "In-place read exceeds its staging slot");
+                auto read = _reader.submit_in_place(dst, tensor.slice_size, offset, urgent);
+                pending.reads.push_back(std::move(read.handle));
+                pending.offsets.push_back(place + read.prefix);
+            } else {
+                pending.reads.push_back(_reader.submit(dst, tensor.slice_size, offset, urgent));
+                pending.offsets.push_back(place);
+            }
+            place += staging_slot(tensor.slice_size);
         }
     } catch (...) {
         std::deque<Pending> failed;
@@ -327,7 +360,7 @@ uint64_t ExpertLoader::load(cldnn::stream& stream, const std::vector<SlicedTenso
         }
         const auto t1 = std::chrono::steady_clock::now();
         read_wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-        size_t chunk_offset = 0;
+        size_t staged_slice = 0;
         cldnn::event::ptr upload;
         for (const auto& tensor : tensors) {
             const size_t dst_offset = slot * tensor.slice_size;
@@ -335,8 +368,14 @@ uint64_t ExpertLoader::load(cldnn::stream& stream, const std::vector<SlicedTenso
                 tensor.slots->copy_from(stream, *tensor.source, index * tensor.slice_size, dst_offset, tensor.slice_size, blocking);
                 continue;
             }
-            upload = tensor.slots->copy_from(stream, _pool->data(inflight.front().chunk) + chunk_offset, 0, dst_offset, tensor.slice_size, blocking);
-            chunk_offset += tensor.slice_size;
+            const auto& pending = inflight.front();
+            const size_t src_offset = pending.offsets[staged_slice++];
+            if (host_ptr_staging()) {
+                // Buffer to USM copies read the registered pages directly; a raw pointer to them would be staged again
+                upload = tensor.slots->copy_from(stream, _pool->memory(pending.chunk), src_offset, dst_offset, tensor.slice_size, blocking);
+            } else {
+                upload = tensor.slots->copy_from(stream, _pool->data(pending.chunk) + src_offset, 0, dst_offset, tensor.slice_size, blocking);
+            }
         }
         if (staged) {
             _pool->release(inflight.front().chunk, blocking ? nullptr : upload);
@@ -421,7 +460,14 @@ size_t StagingPool::reserve() {
         // Waiting for a reserved chunk could block on a reservation of a layer this thread runs later
         if (index == _chunks.size()) {
             auto chunk = std::make_unique<Chunk>();
-            if (_engine.supports_allocation(cldnn::allocation_type::usm_host)) {
+            if (host_ptr_staging()) {
+                constexpr size_t alignment = ov::util::WeightFileReader::direct_alignment;
+                const size_t bytes = (_chunk_bytes + alignment - 1) / alignment * alignment;
+                chunk->pinned = static_cast<uint8_t*>(ov::util::aligned_alloc(bytes, alignment));
+                OPENVINO_ASSERT(chunk->pinned, "Failed to allocate ", bytes, " bytes of staging memory");
+                const cldnn::layout layout({1, 1, 1, static_cast<ov::Dimension::value_type>(bytes)}, ov::element::u8, cldnn::format::bfyx);
+                chunk->memory = _engine.create_hostbuffer(chunk->pinned, bytes, cldnn::allocation_type::cl_mem, layout);
+            } else if (_engine.supports_allocation(cldnn::allocation_type::usm_host)) {
                 const cldnn::layout layout({1, 1, 1, static_cast<ov::Dimension::value_type>(_chunk_bytes)}, ov::element::u8, cldnn::format::bfyx);
                 chunk->memory = _engine.allocate_memory(layout, cldnn::allocation_type::usm_host, false);
             } else {
@@ -448,7 +494,15 @@ void StagingPool::release(size_t chunk, cldnn::event::ptr upload) {
 uint8_t* StagingPool::data(size_t chunk) {
     std::lock_guard<std::mutex> lock(_mutex);
     auto& entry = *_chunks[chunk];
+    if (entry.pinned) {
+        return entry.pinned;
+    }
     return entry.memory ? static_cast<uint8_t*>(entry.memory->buffer_ptr()) : entry.host.data();
+}
+
+const cldnn::memory& StagingPool::memory(size_t chunk) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return *_chunks[chunk]->memory;
 }
 
 }  // namespace ov::intel_gpu::ocl::moe_otd
