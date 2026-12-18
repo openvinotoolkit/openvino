@@ -25,6 +25,7 @@ DecoderParameters decoder_family_defaults(const std::string& arch, int layers, i
     p.architecture = arch;
     p.attention.rope_mode = arch_uses_neox_rope(arch) ? RopeMode::Neox : RopeMode::Normal;
     p.embedding_model = arch == "llama-embed";
+    p.classifier_head = arch == "qwen35";
     p.causal_attention = arch != "dflash";
     p.model_contract.genai.emplace();
     auto& genai = *p.model_contract.genai;
@@ -94,12 +95,14 @@ DecoderParameters decoder_family_defaults(const std::string& arch, int layers, i
                                              "qwen3next",
                                              "qwen3vlmoe",
                                              "qwen35moe",
+                                             "qwen4exp",
                                              "ernie4_5-moe",
                                              "mellum",
                                              "gemma4"});
+    p.experts.rescale_down_input = arch == "flint";
     if (is_one_of(arch, {"afmoe", "glm4moe"}))
         p.experts.routing = ExpertRouting::Sigmoid;
-    if (is_one_of(arch, {"qwen35", "qwen35moe", "qwen3next"})) {
+    if (is_one_of(arch, {"qwen35", "qwen35moe", "qwen3next", "qwen4exp"})) {
         p.hybrid.kind = RecurrentKind::GatedDeltaNet;
         p.attention.rope_mode = arch == "qwen3next" ? RopeMode::Neox : RopeMode::Interleaved;
         p.attention.interleaved_q_gate = true;
@@ -108,6 +111,8 @@ DecoderParameters decoder_family_defaults(const std::string& arch, int layers, i
         p.normalization.qk_norm = true;
         p.normalization.qk_full_width = false;
         p.model_contract.batchable_recurrent = true;
+        p.hybrid.sigmoid_output_gate = arch == "qwen4exp";
+        p.hybrid.l2_norm_eps_under_sqrt = arch == "qwen4exp";
     }
     if (is_one_of(arch, {"lfm2", "lfm2moe"})) {
         p.attention.sliding_on_attention_layers = true;
@@ -163,6 +168,22 @@ DecoderParameters resolve_decoder_parameters(const GgufMetadata& metadata,
         p.scales.logits = 1.0f / p.scales.logits;
     if (p.architecture == "lfm2moe")
         p.experts.weights_scale = 0.0f;
+    // llama.cpp Flint rotates sliding layers with the global base and scale.
+    if (p.architecture == "flint") {
+        p.attention.sliding_rope.freq_base = p.attention.rope.freq_base;
+        p.attention.sliding_rope.freq_scale = p.attention.rope.freq_scale;
+    }
+    // llama.cpp Mellum rotates sliding layers with plain RoPE, without YaRN, and does not read the
+    // YaRN log multiplier.
+    if (p.architecture == "mellum") {
+        p.attention.yarn_log_multiplier = 0.0f;
+        auto& sliding = p.attention.sliding_rope;
+        sliding.freq_scale = 1.0f;
+        sliding.ext_factor = 0.0f;
+        sliding.attn_factor = 1.0f;
+        sliding.beta_fast = 32.0f;
+        sliding.beta_slow = 1.0f;
+    }
     if (p.architecture == "dflash" && metadata.has(p.architecture + ".hidden_activation")) {
         const auto activation = metadata.get_str(p.architecture + ".hidden_activation");
         OPENVINO_ASSERT(

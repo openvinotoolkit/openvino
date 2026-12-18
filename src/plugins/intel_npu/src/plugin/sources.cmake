@@ -113,6 +113,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/device_routed_moe_transform.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/gather_to_2d_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/gather_to_2d_gather.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/llm_moe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/llm_moe.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation_utils.hpp
@@ -241,6 +243,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_split.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/vision_merger/vision_merger_compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/vision_merger/vision_merger_compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pyramid_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pyramid_attention.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/serialization.cpp

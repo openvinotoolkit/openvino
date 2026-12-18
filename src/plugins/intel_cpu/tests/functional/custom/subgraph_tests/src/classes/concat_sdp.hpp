@@ -32,6 +32,9 @@ namespace test {
  */
 // (inType, inputShapes, cacheCfg, hasShapeOf, head_num_q, head_num_kv)
 // cacheCfg carries KEY_CACHE_* / VALUE_CACHE_* / KV_CACHE_* properties; empty = default.
+// It may also carry TEMPLATE_SDPA_REFERENCE = true, which is not passed to the plugin: the reference is then the
+// model with direct SDPA on the template plugin, instead of the decomposed model on CPU.
+inline constexpr char TEMPLATE_SDPA_REFERENCE[] = "TEMPLATE_SDPA_REFERENCE";
 typedef std::tuple<ElementType,
                    std::vector<InputShape>,
                    ov::AnyMap,
@@ -51,10 +54,12 @@ protected:
     void run() override;
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
     // Compile+run all iters. Updates `compiledModel` so post-checks see last run.
-    std::vector<std::vector<ov::Tensor>>
-    run_test(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& cfg);
+    std::vector<std::vector<ov::Tensor>> run_test(const std::shared_ptr<ov::Model>& model,
+                                                  const ov::AnyMap& cfg,
+                                                  const std::string& device = ov::test::utils::DEVICE_CPU);
 
     ov::AnyMap m_cacheCfg;
+    bool m_templateReference = false;
     bool m_hasShapeOf = false;
     int64_t m_headNumQ = 8;
     int64_t m_headNumKV = 8;

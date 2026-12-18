@@ -4,11 +4,13 @@
 
 set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/caseless_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/cpu_convert_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/cpu_tensor_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/cpu_tensor_test_ext.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dnnl_memory_desc_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dnnl_memory_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dnnl_zero_dims_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/multi_app_thread_sync_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rt_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/weights_cache_test.cpp
@@ -28,6 +30,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/enable_ht_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/model_prefer_threads.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/scheduling_core_type_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/streams_info/caller_thread_streams_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/streams_e2e_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/streams_info_table_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/streams_rank_table_test.cpp
@@ -38,6 +41,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/decompose_integer_divide.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/decompose_rms_norm_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/disable_bf16_comp_cumsum_sin_gen_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/disable_bf16_comp_sin_cos_embedding_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/move_fc_reshape_to_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/optimize_sequence_transposes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/permute_slice_n_interpolation.cpp
@@ -60,7 +64,6 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/broadcast_shape_inference.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/bucketize_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/col2im_shape_inference_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/compare_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/concat_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/convolution_backprop_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/ctc_greedy_decoder_seq_len_shape_inference_test.cpp
@@ -194,6 +197,7 @@ set(CPU_UNIT_TESTS_X64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/softmax_kernel_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/xattention_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/eltwise_node_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/gathermatmul_dst_precision_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/kernels/x64/paged_page_table_check_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/kernels/x64/selective_ssm_jit_kernel_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/snippets_transformations/x64/brgemm_supported_precisions.cpp
@@ -223,6 +227,8 @@ set(CPU_UNIT_TESTS_ARM_SRCS
 )
 
 set(CPU_UNIT_TESTS_AARCH64_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/dnnl/convolution_sve_fp16_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/kernels/aarch64/jit_sdot_convolution_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/softmax_kernel_fp16_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/snippets_transformations/aarch64/snipptes_mark_skipped.cpp
     ${CMAKE_CURRENT_LIST_DIR}/snippets_transformations/aarch64/lowered/adjust_gemm_copy_b_loop_ports.cpp
@@ -286,6 +292,7 @@ if(ENABLE_UNITY_BUILD)
         ${CMAKE_CURRENT_LIST_DIR}/transformations/decompose_integer_divide.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/decompose_rms_norm_test.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/disable_bf16_comp_cumsum_sin_gen_test.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/transformations/disable_bf16_comp_sin_cos_embedding_test.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/move_fc_reshape_to_weights.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/optimize_sequence_transposes_test.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/permute_slice_n_interpolation.cpp

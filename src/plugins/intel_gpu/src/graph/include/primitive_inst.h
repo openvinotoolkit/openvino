@@ -61,6 +61,10 @@ struct BufferDescriptor {
     layout m_layout;
 };
 
+// Structural kind of one compiled oneDNN post-op slot, derived from the node-side fused_desc_onednn list so that an impl
+// can verify its compiled attrs really correspond to that list before trusting an index into it.
+enum class post_op_kind : uint8_t { eltwise, binary, prelu, sum, unsupported };
+
 /*
     Base class for all implementations.
 */
@@ -84,6 +88,14 @@ struct primitive_impl {
     // class typed_primitive_gpu_impl override this with return false;
     virtual bool is_cpu() const { return true; }
     virtual bool is_onednn() const { return false; }
+    // True only if this impl was compiled with a binary_mul_inplace post-op at oneDNN post-op slot `onednn_idx`, and the compiled
+    // post-op chain has exactly the structure `expected` (one entry per compiled slot). Fail-safe: any mismatch or out-of-range index
+    // answers false. Non-oneDNN impls never alias dst onto a post-op source.
+    virtual bool is_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        (void)expected;
+        (void)onednn_idx;
+        return false;
+    }
 
     // Recording captures GPU API calls made during execute()
     // Implementation supports replay only when captured calls remain valid and host side logic can be skipped.
@@ -200,6 +212,11 @@ struct ImplementationsFactory {
     std::vector<std::shared_ptr<primitive_impl>> m_dynamic_impls_cache;
 
     std::shared_ptr<primitive_impl> get_primitive_impl_for_params(primitive_inst& inst, const kernel_impl_params& params, bool use_async_compilation);
+    // First available impl of the given shape type that supports `params`; it is created from `create_params` if given.
+    std::unique_ptr<primitive_impl> find_impl(const program_node* node,
+                                              const kernel_impl_params& params,
+                                              shape_types shape_type,
+                                              const kernel_impl_params* create_params = nullptr) const;
     bool has(impl_types impl_type) const;
 };
 
@@ -258,6 +275,16 @@ public:
     const ExecutionConfig& get_config() const { return get_network().get_config(); }
 
     virtual event::ptr set_output_memory(memory::ptr mem, bool check = true, size_t idx = 0);
+    // Static oneDNN sum writer only. Index of the reused (outer) dependency recorded by the constructor, or -1.
+    int32_t get_reused_eltw_dep_idx() const { return _reused_eltw_dep_idx; }
+    // Re-points dst to the (possibly re-bound) output of the reused dependency. No-op unless dst is still the ctor-bound buffer.
+    void rebind_reused_eltw_output();
+    // May dst alias the reused (outer) dependency `idx` of the fused eltwise sum/prod? A sum is always allowed (its legality is decided by the
+    // frozen sum predicate); a prod needs the CURRENT impl to be a oneDNN impl whose compiled post-op at that slot is binary_mul_inplace.
+    bool reused_eltw_alias_allowed(int32_t idx) const;
+    // Binds dst to `mem` (a view of the reused dependency's buffer) and records that dst now aliases it.
+    void bind_output_as_reused_eltw_alias(memory::ptr mem);
+    bool output_aliases_reused_eltw() const { return _output_aliases_reused_eltw; }
     /**
     * Validates whether the provided memory object can be set for a primitive.
     * This function checks that:
@@ -281,6 +308,12 @@ public:
     const memory_restricter<uint32_t>& get_runtime_memory_dependencies() const { return _runtime_memory_dependencies; }
 
     const kernel_impl_params* get_impl_params() const { return _impl_params.get(); }
+    const ImplementationsFactory& get_impls_factory() const {
+        return *_impls_factory;
+    }
+    // A dynamic convolution/deconvolution with a static-only oneDNN impl, constant weights, no zero points and no fused f32
+    // constant: its static impl for a new shape can be created ahead of execution, see network::create_static_impls_ahead().
+    bool can_create_static_impl_ahead() const;
     // return pointer to const to prevent arbitrary 'execute' call -> use primitive_inst.execute() instead
     const primitive_impl* get_impl() const { return _impl.get(); }
     primitive_impl* get_impl() { return _impl.get(); }
@@ -422,6 +455,10 @@ protected:
     // this is a set of dependencies in terms of memory, if execution of this primitive requires data from another one,
     // it should be added to this set
     std::vector<std::pair<primitive_inst*, int32_t>> _deps;
+    // indices into _deps of the dependencies that can change between executions, i.e. all but the constant `data` ones (weights)
+    std::vector<size_t> _runtime_dep_idx;
+    // the layouts of the constant dependencies in the impl params are verified once, with the first update_shape()
+    bool _const_deps_checked = false;
 
     // List of dependant shape_of primitives for shape_of subgraphs
     std::vector<primitive_inst*> _dependant_shape_of_insts;
@@ -463,6 +500,10 @@ protected:
     bool _has_valid_input = true;  // by default all primitives has valid inputs, exception is input_layout (see input_layout_inst)
     bool _has_mutable_input = false;
     bool _mem_allocated = false;
+    int32_t _reused_eltw_dep_idx = -1;
+    bool _output_aliases_reused_eltw = false;   // _outputs[0] was bound as a view of the reused eltwise dependency (not owned)
+    bool _reused_eltw_rebind_pending = false;   // one-shot: consumed by rebind_reused_eltw_output()
+    void* _reused_eltw_ctor_dst_ptr = nullptr;  // raw pointer on purpose: must not keep the ctor-bound buffer alive
     bool _is_dynamic = false;
     primitive_type_id _type;
     primitive_id _id;
