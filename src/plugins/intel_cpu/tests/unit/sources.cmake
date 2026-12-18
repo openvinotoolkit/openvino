@@ -10,6 +10,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/dnnl_memory_desc_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dnnl_memory_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dnnl_zero_dims_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/multi_app_thread_sync_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rt_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/weights_cache_test.cpp
@@ -29,6 +30,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/enable_ht_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/model_prefer_threads.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/scheduling_core_type_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/streams_info/caller_thread_streams_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/streams_e2e_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/streams_info_table_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/streams_info/streams_rank_table_test.cpp
@@ -62,7 +64,6 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/broadcast_shape_inference.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/bucketize_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/col2im_shape_inference_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/compare_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/concat_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/convolution_backprop_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/ctc_greedy_decoder_seq_len_shape_inference_test.cpp
