@@ -196,13 +196,11 @@
             PGDN_READ_LANE(INPUT4_TYPE, G_KT, g, gp, 0);                       \
             unroll_for(int _g = 0; _g < K_LANE_ELEMS; ++_g) g[_g] = exp(g[_g]);  \
         } while (0)
-#    define G_TOKEN_STRIDE (V_HEAD_NUM * K_HEAD_DIM)
 #    define G_HEAD_OFFSET(h) ((long)(h) * K_HEAD_DIM)
 #else
 #    define PGDN_G_DECL(name) float name
 #    define PGDN_G_COPY(dst, src) dst = src
-#    define PGDN_G_READ(g) g = exp(PGDN_SDEC(G_KT, *gp))
-#    define G_TOKEN_STRIDE V_HEAD_NUM
+#    define PGDN_G_READ(g) g = exp(PGDN_GATE_VAL(*gp, h))
 #    define G_HEAD_OFFSET(h) ((long)(h))
 #endif
 
@@ -213,7 +211,7 @@
         FUNC_CALL(l2_normalize_qk)(q, k, scale_factor);                        \
         PGDN_V_READ(v, vp);                                                    \
         PGDN_G_READ(g);                                                        \
-        b = PGDN_SDEC(B_KT, *bp);                                              \
+        b = PGDN_BETA_VAL(*bp);                                              \
     } while (0)
 
 // Under d_v-on-lanes the dot products over the k axis run inside each lane, which
@@ -404,6 +402,10 @@ KERNEL(paged_gated_delta_net_opt)
  __global INPUT8_TYPE* block_indices_begins,
  __global INPUT9_TYPE* past_lens,
  __global INPUT10_TYPE* cache_interval,
+#if PGDN_FUSED_GATE
+ const __global INPUT11_TYPE* gate_bias,
+ const __global INPUT12_TYPE* gate_scale,
+#endif
  __global OUTPUT_TYPE* output,
  int num_sequences,
  int query_head_offset,
@@ -414,7 +416,11 @@ KERNEL(paged_gated_delta_net_opt)
  int k_token_stride,
  int k_head_stride,
  int v_token_stride,
- int v_head_stride) {
+ int v_head_stride,
+ int g_token_stride,
+ int g_offset,
+ int b_token_stride,
+ int b_offset) {
     const int v_tile = (int)get_group_id(0);
     const int h = (int)get_global_id(1);
     const int seq = (int)get_global_id(2);
@@ -480,8 +486,8 @@ KERNEL(paged_gated_delta_net_opt)
     const __global INPUT0_TYPE* qp = query + (long)token * q_token_stride + q_head_base;
     const __global INPUT1_TYPE* kp = key + (long)token * k_token_stride + k_head_base;
     const __global INPUT2_TYPE* vp = value + (long)token * v_token_stride + v_head_base + start_iv;
-    const __global INPUT4_TYPE* gp = gate + (long)token * G_TOKEN_STRIDE + G_HEAD_OFFSET(h);
-    const __global INPUT5_TYPE* bp = beta + (long)token * V_HEAD_NUM + h;
+    const __global INPUT4_TYPE* gp = gate + (long)token * g_token_stride + g_offset + G_HEAD_OFFSET(h);
+    const __global INPUT5_TYPE* bp = beta + (long)token * b_token_stride + b_offset + h;
     __global OUTPUT_TYPE* op = output + (long)(token * V_HEAD_NUM + h) * V_HEAD_DIM + start_iv;
 
 #if !PLAIN_TOKEN_LOOP
@@ -520,8 +526,8 @@ KERNEL(paged_gated_delta_net_opt)
             qp += q_token_stride;
             kp += k_token_stride;
             vp += v_token_stride;
-            gp += G_TOKEN_STRIDE;
-            bp += V_HEAD_NUM;
+            gp += g_token_stride;
+            bp += b_token_stride;
             op += V_HEAD_NUM * V_HEAD_DIM;
         }
 #else
@@ -551,8 +557,8 @@ KERNEL(paged_gated_delta_net_opt)
             const int qs = (seg < 2) ? q_token_stride : 0;
             const int ks = (seg < 2) ? k_token_stride : 0;
             const int vs = (seg < 2) ? v_token_stride : 0;
-            const int gs = (seg < 2) ? G_TOKEN_STRIDE : 0;
-            const int bs = (seg < 2) ? V_HEAD_NUM : 0;
+            const int gs = (seg < 2) ? g_token_stride : 0;
+            const int bs = (seg < 2) ? b_token_stride : 0;
             const int pq = (seg < 1) ? q_token_stride : 0;
             const int pk = (seg < 1) ? k_token_stride : 0;
             const int pv = (seg < 1) ? v_token_stride : 0;
