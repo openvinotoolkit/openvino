@@ -130,6 +130,7 @@ set(OV_CORE_TESTS_VISITORS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op/mod.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multinomial.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multiply.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/mvn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/negative.cpp

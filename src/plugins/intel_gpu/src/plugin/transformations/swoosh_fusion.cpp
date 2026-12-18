@@ -77,7 +77,7 @@ SwooshFusion::SwooshFusion() {
     auto root_rhs_m = wrap_type<ov::op::v1::Add>({bias_constant_m, body_m});
     auto root_m = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{root_lhs_m, root_rhs_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& matcher) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();
         const auto root = pattern_map.at(root_m).get_node_shared_ptr();
         if (transformation_callback(root)) {

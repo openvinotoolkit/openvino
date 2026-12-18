@@ -28,7 +28,7 @@ ov::pass::ReduceL2Decomposition::ReduceL2Decomposition() {
     // decomposes ReduceL2 operations into sqrt(ReduceSum(x * x))
     auto reduce_l2 = ov::pass::pattern::wrap_type<v4::ReduceL2>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto reduce_l2_node = ov::as_type_ptr<v4::ReduceL2>(pattern_to_output.at(reduce_l2).get_node_shared_ptr());
 

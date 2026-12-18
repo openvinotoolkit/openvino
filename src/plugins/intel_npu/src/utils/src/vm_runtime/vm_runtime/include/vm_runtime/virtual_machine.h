@@ -229,14 +229,6 @@ NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_call_with_results(npu_vm_engin
 /// @return NPU_VM_SUCCESS if the function executed and finalized successfully, or an appropriate error code otherwise
 /// @details The main inference function is expected to have the name 'main' and to have the same number and types of
 /// parameters as specified in the execution parameters (i.e. buffers)
-NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_infer(npu_vm_engine* engine, npu_vm_runtime_execute_params_t* params);
-
-/// Calls the main inference function with the specified execution parameters
-/// @param engine The engine instance
-/// @param params The execution parameters from the VM Runtime API, including input and output buffer information
-/// @return NPU_VM_SUCCESS if the function executed and finalized successfully, or an appropriate error code otherwise
-/// @details The main inference function is expected to have the name 'main' and to have the same number and types of
-/// parameters as specified in the execution parameters (i.e. buffers)
 NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_infer2(npu_vm_engine* engine,
                                                          npu_vm_runtime_execute_params2_t* params);
 

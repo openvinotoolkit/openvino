@@ -7,6 +7,7 @@
 #include "simulation/computation_builder.hpp"
 #include "simulation/executor.hpp"
 #include "simulation/layers_data.hpp"
+#include "simulation/mode_helpers.hpp"
 #include "utils/logger.hpp"
 #include "utils/utils.hpp"
 
@@ -127,7 +128,6 @@ void OutputDataVisitor::operator()(const std::string& path_str) {
         dump_path_vec = {path};
     }
     for (uint32_t i = 0; i < infer.output_layers.size(); ++i) {
-        const auto& layer = infer.output_layers[i];
         metas[i].set(Dump{dump_path_vec[i]});
     }
 }

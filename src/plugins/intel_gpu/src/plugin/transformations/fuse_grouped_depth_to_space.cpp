@@ -145,7 +145,7 @@ FuseGroupedDepthToSpace::FuseGroupedDepthToSpace() {
     auto transpose_m = wrap_type<ov::op::v1::Transpose>({factor_reshape_m, wrap_type<ov::op::v0::Constant>()}, consumers_count(1));
     auto output_reshape_m = wrap_type<ov::op::v1::Reshape>({transpose_m, any_input()});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto input = pattern_map.at(input_m);
         const auto gather = ov::as_type_ptr<ov::op::v8::Gather>(pattern_map.at(gather_m).get_node_shared_ptr());

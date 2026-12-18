@@ -148,9 +148,8 @@ void Broadcast::prepareParams() {
     repeats.assign(targetShape.begin(), targetShape.end());
     const auto ndims = repeats.size();
 
-    auto srcBlockedDims =
-        getParentEdgeAt(INPUT_DATA_IDX)->getMemory().getDescWithType<BlockedMemoryDesc>()->getBlockDims();
-    auto dstBlockedDims = getChildEdgeAt(0)->getMemory().getDescWithType<BlockedMemoryDesc>()->getBlockDims();
+    auto srcBlockedDims = getBlockedDims(getBaseMemDescAtInputPort(INPUT_DATA_IDX), srcDims);
+    auto dstBlockedDims = getBlockedDims(getBaseMemDescAtOutputPort(0), getChildEdgeAt(0)->getMemory().getStaticDims());
 
     if (broadcastType == NUMPY) {
         for (size_t dim_idx = 0LU; dim_idx < srcDims.size(); dim_idx++) {

@@ -16,25 +16,50 @@
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "infer_request_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "llm_compiled_model_utils.hpp"
 #include "llm_test_helpers.hpp"
+#include "model_builder_moe.hpp"
+#include "model_builder_weights.hpp"
+#include "moe_transformations/llm_moe.hpp"
 #include "moe_transformations/moe_topology.hpp"
 #include "npuw_transformations/insert_vocab_sub128.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/core/version.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/tile.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
+#include "openvino/pass/validate.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "ov_ops/gather_matmul_compressed.hpp"
+#include "ov_ops/moe_compressed.hpp"
 #include "serialization.hpp"
+#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
+#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "transformations/rt_info/decompression.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "whisper/prepare_whisper_model.hpp"
@@ -66,6 +91,104 @@ bool has_transposed_value_matmul(const std::shared_ptr<ov::Model>& model, std::s
         }
     }
     return false;
+}
+
+std::shared_ptr<ov::Model> build_shared_kv_llm_model(bool with_per_layer_inputs) {
+    auto cfg = ov::test::npuw::make_test_model_config_gqa();
+    cfg.use_inputs_embeds = true;
+    cfg.force_gqa_broadcast = true;
+    auto model = with_per_layer_inputs ? ov::test::npuw::build_per_layer_inputs_probe_model(cfg)
+                                       : ov::test::npuw::build_llm_test_model(cfg);
+    std::vector<std::shared_ptr<ov::op::v13::ScaledDotProductAttention>> attentions;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
+            attentions.push_back(sdpa);
+        }
+    }
+    OPENVINO_ASSERT(attentions.size() == 2);
+    for (const size_t port : {1u, 2u}) {
+        attentions[1]->input(port).replace_source_output(attentions[0]->input_value(port));
+    }
+    model->validate_nodes_and_infer_types();
+    return model;
+}
+
+std::vector<std::shared_ptr<ov::op::v1::Reshape>> past_kv_reshapes(const std::shared_ptr<ov::Model>& model) {
+    std::vector<std::shared_ptr<ov::op::v1::Reshape>> reshapes;
+    for (const auto& op : model->get_ops()) {
+        const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(op);
+        if (!reshape) {
+            continue;
+        }
+        auto source = reshape->get_input_node_shared_ptr(0);
+        if (ov::is_type<ov::op::v1::Broadcast>(source) || ov::is_type<ov::op::v3::Broadcast>(source)) {
+            source = source->get_input_node_shared_ptr(0);
+        }
+        if (ov::is_type<ov::op::v0::Unsqueeze>(source)) {
+            source = source->get_input_node_shared_ptr(0);
+        }
+        const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(source);
+        if (!concat || concat->get_input_size() < 2) {
+            continue;
+        }
+        bool has_past_kv = true;
+        for (size_t i = 0; i + 1 < concat->get_input_size(); ++i) {
+            auto input = concat->get_input_node_shared_ptr(i);
+            if (ov::is_type<ov::op::v0::Convert>(input)) {
+                input = input->get_input_node_shared_ptr(0);
+            }
+            const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(input);
+            has_past_kv &= param && (ov::npuw::util::isPastKeyParam(param->get_friendly_name()) ||
+                                     ov::npuw::util::isPastValueParam(param->get_friendly_name()));
+        }
+        if (has_past_kv) {
+            reshapes.push_back(reshape);
+        }
+    }
+    return reshapes;
+}
+
+std::map<std::string, size_t> op_histogram(const std::shared_ptr<ov::Model>& model) {
+    std::map<std::string, size_t> histogram;
+    for (const auto& op : model->get_ops()) {
+        ++histogram[op->get_type_name()];
+    }
+    return histogram;
+}
+
+template <class T>
+size_t count_nodes(const std::shared_ptr<ov::Model>& model) {
+    size_t count = 0;
+    for (const auto& op : model->get_ops()) {
+        if (ov::as_type_ptr<T>(op)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+size_t count_moe_nodes(const std::shared_ptr<ov::Model>& model) {
+    size_t count = 0;
+    for (const auto& op : model->get_ops()) {
+        if (ov::is_type<ov::op::internal::MOE>(op)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void lower_experts_to_compressed_gather_matmuls(const std::shared_ptr<ov::Model>& model) {
+    const std::vector<ov::element::Type> weights{ov::element::u4,
+                                                 ov::element::i4,
+                                                 ov::element::nf4,
+                                                 ov::element::u8,
+                                                 ov::element::i8};
+    const std::vector<ov::element::Type> activations{ov::element::f32, ov::element::f16};
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(weights);
+    manager.register_pass<ov::pass::Validate>();
+    manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(activations, weights);
+    manager.run_passes(model);
 }
 
 class ArchAwarePlugin final : public NullPlugin {
@@ -164,6 +287,66 @@ TEST(LLMMoEAutoRoutingTest, UsesDeviceOnlyForSupportedSingleTokenGraphs) {
     }
 }
 
+TEST(LLMMoEAutoRoutingTest, LnlDefaultsToDeviceOnlyForSingleTokenGenerate) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("4000", 4, (7 << 16) | 29);
+    auto core = attach_mock_core_with_npu_device(plugin);
+    for (const size_t tokens : {size_t{1}, size_t{8}}) {
+        SCOPED_TRACE(tokens);
+        ov::AnyMap props{{"NPUW_LLM", "YES"},
+                         {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                         {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                         {"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", std::to_string(tokens)}};
+        RecordingFactory recorder;
+        ov::npuw::LLMCompiledModel compiled(ov::test::npuw::build_qwen3_moe_llm_test_model(),
+                                            plugin,
+                                            props,
+                                            recorder.make_factory());
+        const auto* generate = recorder.find_contains("_kv");
+        const auto* prefill = recorder.find_suffix("_prefill");
+        ASSERT_NE(generate, nullptr);
+        ASSERT_NE(prefill, nullptr);
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(),
+                  tokens == 1 ? MoEHint::DEVICE_ROUTED : MoEHint::HOST_ROUTED);
+        EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), tokens == 1 ? "YES" : "NO");
+        EXPECT_EQ(prefill->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
+        const ov::npuw::moe::BatchedMoEPattern pattern;
+        const auto generate_ops = generate->model->get_ops();
+        EXPECT_EQ(std::any_of(generate_ops.begin(),
+                              generate_ops.end(),
+                              [&](const auto& op) {
+                                  return pattern.match(op).has_value();
+                              }),
+                  tokens != 1);
+    }
+}
+
+TEST(LLMMoEAutoRoutingTest, LnlRespectsExplicitGenerateRouting) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("4000", 4, (8 << 16) | 3);
+    auto core = attach_mock_core_with_npu_device(plugin);
+    for (const auto& test : {std::pair<const char*, MoEHint>{"HOST_ROUTED", MoEHint::HOST_ROUTED},
+                             {"DEVICE_ROUTED", MoEHint::DEVICE_ROUTED}}) {
+        SCOPED_TRACE(test.first);
+        ov::AnyMap props{{"NPUW_LLM", "YES"},
+                         {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                         {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                         {"NPUW_LLM_PREFILL_MOE_HINT", "HOST_ROUTED"},
+                         {"NPUW_LLM_GENERATE_MOE_HINT", test.first}};
+        RecordingFactory recorder;
+        ov::npuw::LLMCompiledModel compiled(ov::test::npuw::build_qwen3_moe_llm_test_model(),
+                                            plugin,
+                                            props,
+                                            recorder.make_factory());
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(), test.second);
+        const auto* generate = recorder.find_contains("_kv");
+        const auto* prefill = recorder.find_suffix("_prefill");
+        ASSERT_NE(generate, nullptr);
+        ASSERT_NE(prefill, nullptr);
+        EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(),
+                  test.second == MoEHint::DEVICE_ROUTED ? "YES" : "NO");
+        EXPECT_EQ(prefill->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
+    }
+}
+
 TEST(LLMMoEAutoRoutingTest, NameHintAloneDoesNotSelectDeviceRouting) {
     constexpr int64_t compiler_8_3 = (8 << 16) | 3;
     auto plugin = std::make_shared<ArchAwarePlugin>("5010", 3, compiler_8_3);
@@ -189,7 +372,13 @@ TEST(LLMMoEAutoRoutingTest, RetainsArchitectureAndCompilerEligibilityGates) {
                              Case{"6010", (7 << 16) | 28, false},
                              Case{"6010", (7 << 16) | 29, true},
                              Case{"NPU6010", (8 << 16) | 3, true},
-                             Case{"4000", (8 << 16) | 3, false}}) {
+                             Case{"4000", (7 << 16) | 28, false},
+                             Case{"4000", (7 << 16) | 29, true},
+                             Case{"4000", (8 << 16) | 3, true},
+                             Case{"NPU4000", (8 << 16) | 3, true},
+                             Case{"VPU4000", (8 << 16) | 3, true},
+                             Case{"3720", (8 << 16) | 3, false},
+                             Case{"5020", (8 << 16) | 3, false}}) {
         SCOPED_TRACE(test.arch + "/" + std::to_string(test.compiler));
         auto plugin = std::make_shared<ArchAwarePlugin>(test.arch, 3, test.compiler);
         auto core = attach_mock_core_with_npu_device(plugin);
@@ -201,6 +390,8 @@ TEST(LLMMoEAutoRoutingTest, RetainsArchitectureAndCompilerEligibilityGates) {
                                             recorder.make_factory());
         const auto* generate = recorder.find_contains("_kv");
         ASSERT_NE(generate, nullptr);
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(),
+                  test.device_routed ? MoEHint::DEVICE_ROUTED : MoEHint::HOST_ROUTED);
         EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), test.device_routed ? "YES" : "NO");
         const auto* prefill = recorder.find_suffix("_prefill");
         ASSERT_NE(prefill, nullptr);
@@ -254,8 +445,8 @@ TEST(LLMMoEAutoRoutingTest, DoesNotDuplicateExistingExpertTag) {
     }
 }
 
-TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
-    auto plugin = std::make_shared<ArchAwarePlugin>("5010", 3, (8 << 16) | 3);
+void expect_mixed_unsupported_blocks_keep_host(const std::string& arch) {
+    auto plugin = std::make_shared<ArchAwarePlugin>(arch, 3, (8 << 16) | 3);
     auto core = attach_mock_core_with_npu_device(plugin);
     auto model = ov::test::npuw::build_qwen3_moe_llm_test_model();
     const ov::npuw::moe::BatchedMoEPattern pattern;
@@ -298,6 +489,13 @@ TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
         if (call.friendly_name.find("_kv") != std::string::npos) {
             EXPECT_EQ(call.props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
         }
+    }
+}
+
+TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
+    for (const std::string arch : {"4000", "5010"}) {
+        SCOPED_TRACE(arch);
+        expect_mixed_unsupported_blocks_keep_host(arch);
     }
 }
 
@@ -381,6 +579,52 @@ protected:
 
     std::shared_ptr<ov::Model> build_moe_llm_model() const {
         return ov::test::npuw::build_moe_llm_test_model();
+    }
+
+    std::shared_ptr<ov::Model> build_qwen3_moe_llm_model() const {
+        return ov::test::npuw::build_qwen3_moe_llm_test_model();
+    }
+
+    std::shared_ptr<ov::Model> build_qwen3_moe_llm_model_with_scalar_i4_zero_point() const {
+        using namespace ov::test::npuw;
+
+        auto cfg = make_test_model_config();
+        cfg.num_experts = 8;
+        cfg.num_experts_per_tok = 2;
+
+        const CompressedWeight symmetric_i4{ov::element::i4, 0, DCOffPattern::SYMM_NO_ZP};
+        const WeightFn mixed_weights = [symmetric_i4](const std::string& name,
+                                                      const ov::Shape& shape,
+                                                      ov::element::Type precision) {
+            auto output = symmetric_i4(name, shape, precision);
+            if (name.find("model.layers.1.") == std::string::npos) {
+                return output;
+            }
+
+            std::shared_ptr<ov::op::v1::Multiply> decompress;
+            ov::traverse_nodes(ov::NodeVector{output.get_node_shared_ptr()}, [&decompress, &name](const auto& node) {
+                if (node->get_friendly_name() == name + "_decompress") {
+                    decompress = ov::as_type_ptr<ov::op::v1::Multiply>(node);
+                }
+            });
+            OPENVINO_ASSERT(decompress != nullptr, "Missing decompression node for ", name);
+
+            auto zero_point = ov::op::v0::Constant::create(ov::element::i4, ov::Shape{}, {0});
+            auto zero_point_convert = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f16);
+            auto subtract = std::make_shared<ov::op::v1::Subtract>(decompress->input_value(0), zero_point_convert);
+            decompress->input(0).replace_source_output(subtract->output(0));
+            return output;
+        };
+        cfg.moe_factory = [mixed_weights](size_t hidden_size,
+                                          size_t intermediate_size,
+                                          size_t num_experts,
+                                          size_t top_k,
+                                          ov::element::Type precision) {
+            return Qwen3MoEFFN(hidden_size, intermediate_size, num_experts, top_k, precision, mixed_weights);
+        };
+
+        ModelBuilder builder;
+        return builder.build_llm(cfg);
     }
 
     std::shared_ptr<ov::Model> build_whisper_decoder_model() const {
@@ -479,6 +723,212 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, SharedHeadDisabledBuildsPrefillAndGen
     EXPECT_EQ(recorder.count_suffix("_prefill"), 1u);
     EXPECT_EQ(recorder.find_suffix("_lm_head"), nullptr);
 }
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsKeepPublicAndGeneratePortsF32) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    for (const bool with_ple : {false, true}) {
+        SCOPED_TRACE(with_ple);
+        auto model = with_ple ? ov::test::npuw::build_per_layer_inputs_probe_model(cfg)
+                              : ov::test::npuw::build_llm_test_model(cfg);
+        RecordingFactory recorder;
+        auto compiled = create_compiled_model(model, {}, recorder);
+        const auto& prefill = require_call(recorder, "_prefill");
+        for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+            if (!with_ple && std::string(name) == "per_layer_inputs") {
+                continue;
+            }
+            SCOPED_TRACE(name);
+            const auto input = prefill.model->input(name);
+            EXPECT_EQ(input.get_element_type(), ov::element::f16);
+            ASSERT_FALSE(input.get_target_inputs().empty());
+            for (const auto& target : input.get_target_inputs()) {
+                const auto* convert = ov::as_type<ov::op::v0::Convert>(target.get_node());
+                ASSERT_NE(convert, nullptr);
+                EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+            }
+            const auto public_input = ov::npuw::util::find_port_by_name(compiled->inputs(), name);
+            ASSERT_TRUE(public_input.has_value());
+            EXPECT_EQ(public_input->get_element_type(), ov::element::f32);
+            EXPECT_EQ(model->input(name).get_element_type(), ov::element::f32);
+            ASSERT_GT(recorder.count_contains("_kv"), 0u);
+            for (const auto& call : recorder.calls()) {
+                if (call.friendly_name.find("_kv") != std::string::npos) {
+                    EXPECT_EQ(call.model->input(name).get_element_type(), ov::element::f32);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsConvertNamesAreStableAcrossCompiles) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    const auto model = ov::test::npuw::build_per_layer_inputs_probe_model(cfg);
+    std::array<std::vector<std::string>, 2> names_by_compile;
+    for (auto& names : names_by_compile) {
+        RecordingFactory recorder;
+        auto compiled =
+            create_compiled_model(model, {{"NPUW_F16IC", "YES"}, {"NPUW_ONLINE_PIPELINE", "REP"}}, recorder);
+        const auto& prefill = require_call(recorder, "_prefill");
+        for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+            SCOPED_TRACE(name);
+            const auto input = prefill.model->input(name);
+            ASSERT_EQ(input.get_element_type(), ov::element::f16);
+            const auto targets = input.get_target_inputs();
+            ASSERT_EQ(targets.size(), 1u);
+            const auto* convert = ov::as_type<ov::op::v0::Convert>(targets.begin()->get_node());
+            ASSERT_NE(convert, nullptr);
+            EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+            const std::string expected_name = std::string(name) + "/f16_to_f32";
+            EXPECT_EQ(convert->get_friendly_name(), expected_name);
+            const auto ops = prefill.model->get_ops();
+            EXPECT_EQ(std::count_if(ops.begin(),
+                                    ops.end(),
+                                    [&](const auto& op) {
+                                        return op->get_friendly_name() == expected_name;
+                                    }),
+                      1);
+            names.push_back(convert->get_friendly_name());
+        }
+    }
+    EXPECT_EQ(names_by_compile[0], names_by_compile[1]);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsRespectDisabledF16ICAndPipelineNone) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    const std::vector<ov::AnyMap> configs{
+        {{"NPUW_F16IC", false}},
+        {{"NPUW_F16IC", "NO"}},
+        {{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", false}}}},
+        {{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", "NO"}}}},
+        {{"NPUW_ONLINE_PIPELINE", "REP"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"}}}}};
+    for (size_t i = 0; i < configs.size(); ++i) {
+        SCOPED_TRACE(i);
+        RecordingFactory recorder;
+        auto compiled =
+            create_compiled_model(ov::test::npuw::build_per_layer_inputs_probe_model(cfg), configs[i], recorder);
+        const auto& prefill = require_call(recorder, "_prefill");
+        EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f32);
+        EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f32);
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsUseFinalStageOverride) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    RecordingFactory recorder;
+    auto compiled =
+        create_compiled_model(ov::test::npuw::build_per_layer_inputs_probe_model(cfg),
+                              {{"NPUW_F16IC", "NO"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", true}}}},
+                              recorder);
+    const auto& prefill = require_call(recorder, "_prefill");
+    EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f16);
+    EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f16);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsLeaveInputIdsUnchanged) {
+    RecordingFactory recorder;
+    auto compiled = create_compiled_model(build_llm_model(), {}, recorder);
+    EXPECT_EQ(require_call(recorder, "_prefill").model->input("input_ids").get_element_type(), ov::element::i64);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsSkipDanglingPerLayerInputs) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    auto model = ov::test::npuw::build_llm_test_model(cfg);
+    auto ple = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 0, 0});
+    ple->output(0).set_names({"per_layer_inputs"});
+    model->add_parameters({ple});
+    RecordingFactory recorder;
+    auto compiled = create_compiled_model(model, {}, recorder);
+    const auto& prefill = require_call(recorder, "_prefill");
+    EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f16);
+    EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f32);
+}
+
+class LLMCompiledModelPrefillF16InputsTest : public LLMCompiledModelFactoryOptionsTest,
+                                             public ::testing::WithParamInterface<bool> {};
+
+TEST_P(LLMCompiledModelPrefillF16InputsTest, PreserveDuplicatedSharedKVChains) {
+    const bool with_per_layer_inputs = GetParam();
+    const auto model = build_shared_kv_llm_model(with_per_layer_inputs);
+    ov::AnyMap props{{"NPUW_LLM_SHARED_HEAD", "NO"},
+                     {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                     {"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"},
+                     {"NPUW_LLM_PREFILL_ATTENTION_HINT", "PYRAMID"},
+                     {"NPUW_F16IC", "NO"}};
+    RecordingFactory f32_recorder;
+    auto f32_compiled = create_compiled_model(model, props, f32_recorder);
+    const auto& f32_prefill = require_call(f32_recorder, "_prefill").model;
+    props["NPUW_F16IC"] = "YES";
+    RecordingFactory f16_recorder;
+    auto f16_compiled = create_compiled_model(model, props, f16_recorder);
+    const auto& f16_prefill = require_call(f16_recorder, "_prefill").model;
+
+    const auto f32_chains = past_kv_reshapes(f32_prefill);
+    const auto f16_chains = past_kv_reshapes(f16_prefill);
+    ASSERT_EQ(f32_chains.size(), 4u);
+    EXPECT_EQ(f16_chains.size(), f32_chains.size());
+    for (const auto& prefill : {f32_prefill, f16_prefill}) {
+        for (const auto& reshape : past_kv_reshapes(prefill)) {
+            const auto targets = reshape->output(0).get_target_inputs();
+            EXPECT_EQ(std::count_if(targets.begin(),
+                                    targets.end(),
+                                    [](const auto& target) {
+                                        return ov::is_type<ov::op::v0::MatMul>(target.get_node()) ||
+                                               ov::is_type<ov::op::v13::ScaledDotProductAttention>(target.get_node());
+                                    }),
+                      1)
+                << reshape->get_friendly_name();
+        }
+    }
+
+    auto expected_histogram = op_histogram(f32_prefill);
+    expected_histogram["Convert"] += with_per_layer_inputs ? 2u : 1u;
+    EXPECT_EQ(op_histogram(f16_prefill), expected_histogram);
+
+    auto normalized = f16_prefill->clone();
+    for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+        if (!with_per_layer_inputs && std::string(name) == "per_layer_inputs") {
+            continue;
+        }
+        const auto input = normalized->input(name);
+        EXPECT_EQ(input.get_names(), f32_prefill->input(name).get_names());
+        ASSERT_EQ(input.get_element_type(), ov::element::f16);
+        auto param = ov::as_type_ptr<ov::op::v0::Parameter>(input.get_node_shared_ptr());
+        ASSERT_NE(param, nullptr);
+        const auto targets = input.get_target_inputs();
+        ASSERT_EQ(targets.size(), 1u);
+        auto convert = ov::as_type_ptr<ov::op::v0::Convert>(targets.begin()->get_node()->shared_from_this());
+        ASSERT_NE(convert, nullptr);
+        EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+        EXPECT_EQ(convert->get_friendly_name(), std::string(name) + "/f16_to_f32");
+        param->set_element_type(ov::element::f32);
+        param->validate_and_infer_types();
+        for (auto target : convert->output(0).get_target_inputs()) {
+            target.replace_source_output(param->output(0));
+        }
+    }
+    normalized->validate_nodes_and_infer_types();
+    const auto comparison = FunctionsComparator::no_default()
+                                .enable(FunctionsComparator::NODES)
+                                .enable(FunctionsComparator::PRECISIONS)
+                                .enable(FunctionsComparator::ATTRIBUTES)
+                                .enable(FunctionsComparator::CONST_VALUES)
+                                .enable(FunctionsComparator::CONSUMERS_COUNT)
+                                .enable(FunctionsComparator::TENSOR_NAMES)
+                                .compare(normalized, f32_prefill);
+    EXPECT_TRUE(comparison.valid) << comparison.message;
+}
+
+INSTANTIATE_TEST_SUITE_P(SharedKV,
+                         LLMCompiledModelPrefillF16InputsTest,
+                         ::testing::Values(false, true),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "InputsEmbedsAndPerLayerInputs" : "InputsEmbeds";
+                         });
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, SharedHeadEnabledBuildsPrefillGenerateAndHeadStages) {
     RecordingFactory recorder;
@@ -1086,6 +1536,370 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeModelKeepsHostRoutedStageIntegrati
     EXPECT_EQ(recorder.count_contains("_kv"), 1u);
 }
 
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintCollapsesExpertsIntoMoeCompressedOp) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_qwen3_moe_llm_model(),
+                                                     {{"NPUW_LLM_SHARED_HEAD", "NO"},
+                                                      {"NPUW_LLM_PREFILL_MOE_HINT", "FUSED"},
+                                                      {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"}},
+                                                     recorder));
+    ASSERT_NE(compiled, nullptr);
+
+    const auto& prefill = require_call(recorder, "_prefill");
+    const auto& generate = require_call_containing(recorder, "_kv");
+
+    for (const auto* call : {&prefill, &generate}) {
+        EXPECT_EQ(count_nodes<ov::op::v0::Tile>(call->model), 0u) << "Expert Tile should be fused away";
+        EXPECT_EQ(count_nodes<ov::op::v3::ScatterElementsUpdate>(call->model) +
+                      count_nodes<ov::op::v12::ScatterElementsUpdate>(call->model),
+                  0u)
+            << "Expert routing scatter should be fused away";
+        EXPECT_GE(count_moe_nodes(call->model), 1u) << "Expected at least one fused MOE(Compressed) op";
+        // FUSED carries no per-expert partitioning hints: the block is already a single opaque op.
+        expect_missing_prop(call->props, "NPUW_ONLINE_ISOLATE");
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedPreservesRoutingSlices) {
+    for (const bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse);
+        auto model = build_qwen3_moe_llm_model();
+        std::vector<std::shared_ptr<ov::op::v8::Slice>> slices;
+        for (const auto& node : model->get_ops()) {
+            if (node->get_friendly_name().find(".expert.router.scatter") == std::string::npos ||
+                !(ov::is_type<ov::op::v3::ScatterElementsUpdate>(node) ||
+                  ov::is_type<ov::op::v12::ScatterElementsUpdate>(node))) {
+                continue;
+            }
+            const auto start = reverse ? ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1})
+                                       : ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {0, 0});
+            ov::Output<ov::Node> stop;
+            if (reverse) {
+                stop =
+                    ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {std::numeric_limits<int64_t>::min()});
+            } else {
+                stop = std::make_shared<ov::op::v3::ShapeOf>(node->input_value(1), ov::element::i32);
+            }
+            const auto step = reverse ? ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1})
+                                      : ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {1, 1});
+            const auto axes = reverse ? ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})
+                                      : ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {0, 1});
+            auto slice = std::make_shared<ov::op::v8::Slice>(node->input_value(2), start, stop, step, axes);
+            node->input(2).replace_source_output(slice);
+            slices.push_back(slice);
+        }
+        ASSERT_FALSE(slices.empty());
+        model->validate_nodes_and_infer_types();
+        ASSERT_NO_THROW(ov::npuw::moe::apply_moe_fusion(model));
+
+        size_t matched = 0;
+        std::shared_ptr<ov::op::v1::StridedSlice> preserved;
+        for (const auto& node : model->get_ops()) {
+            const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(node);
+            if (moe == nullptr) {
+                continue;
+            }
+            const auto routing = ov::as_type_ptr<ov::op::v1::StridedSlice>(moe->input_value(1).get_node_shared_ptr());
+            ASSERT_NE(routing, nullptr);
+            const auto original = std::find_if(slices.begin(), slices.end(), [&](const auto& slice) {
+                return slice->get_friendly_name() == routing->get_friendly_name();
+            });
+            ASSERT_NE(original, slices.end());
+            EXPECT_EQ(routing->input_value(0), (*original)->input_value(0));
+            if (!reverse) {
+                EXPECT_EQ(routing->input_value(2), (*original)->input_value(2));
+            }
+            preserved = routing;
+            ++matched;
+        }
+        ASSERT_EQ(matched, slices.size());
+        ASSERT_NE(preserved, nullptr);
+
+        auto scores = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2});
+        ov::Output<ov::Node> stop = preserved->input_value(2);
+        if (!reverse) {
+            stop = std::make_shared<ov::op::v3::ShapeOf>(scores, ov::element::i32);
+        }
+        auto evaluate_slice =
+            preserved->clone_with_new_inputs({scores, preserved->input_value(1), stop, preserved->input_value(3)});
+        ov::Model evaluator(ov::OutputVector{evaluate_slice}, ov::ParameterVector{scores});
+        ov::Tensor input(ov::element::f32, ov::Shape{1, 2});
+        input.data<float>()[0] = 0.2f;
+        input.data<float>()[1] = 0.8f;
+        ov::TensorVector outputs{ov::Tensor(ov::element::f32, ov::Shape{1, 2})};
+        ASSERT_TRUE(evaluator.evaluate(outputs, {input}));
+        EXPECT_EQ(outputs[0].get_shape(), ov::Shape({1, 2}));
+        EXPECT_FLOAT_EQ(outputs[0].data<float>()[0], reverse ? 0.8f : 0.2f);
+        EXPECT_FLOAT_EQ(outputs[0].data<float>()[1], reverse ? 0.2f : 0.8f);
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsRoutingSliceWithDynamicAxes) {
+    auto model = build_qwen3_moe_llm_model();
+    auto axes = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1});
+    bool updated = false;
+    for (const auto& node : model->get_ops()) {
+        if (node->get_friendly_name().find(".expert.router.scatter") == std::string::npos ||
+            !(ov::is_type<ov::op::v3::ScatterElementsUpdate>(node) ||
+              ov::is_type<ov::op::v12::ScatterElementsUpdate>(node))) {
+            continue;
+        }
+        auto slice = std::make_shared<ov::op::v8::Slice>(
+            node->input_value(2),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {std::numeric_limits<int64_t>::max()}),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
+            axes);
+        node->input(2).replace_source_output(slice);
+        updated = true;
+        break;
+    }
+    ASSERT_TRUE(updated);
+    model->add_parameters({axes});
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::moe::apply_moe_fusion(model),
+                                  ov::Exception,
+                                  "cannot preserve routing Slice");
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsNonzeroThreeGemmBias) {
+    for (const float bias : {0.0f, 1.0f}) {
+        SCOPED_TRACE(bias);
+        auto model = build_qwen3_moe_llm_model();
+        lower_experts_to_compressed_gather_matmuls(model);
+        size_t updated = 0;
+        for (const auto& node : model->get_ops()) {
+            const auto gather = ov::as_type_ptr<ov::op::internal::GatherMatmulCompressed>(node);
+            if (gather == nullptr || gather->get_friendly_name().find(".expert.gate_matmul") == std::string::npos) {
+                continue;
+            }
+            gather->input(3).replace_source_output(
+                ov::op::v0::Constant::create(gather->get_output_element_type(0), ov::Shape{1}, {bias}));
+            ++updated;
+        }
+        ASSERT_GT(updated, 0u);
+        model->validate_nodes_and_infer_types();
+        if (bias == 0.0f) {
+            ASSERT_NO_THROW(ov::npuw::moe::apply_moe_fusion(model));
+            EXPECT_GT(count_nodes<ov::op::internal::MOECompressed>(model), 0u);
+        } else {
+            OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::moe::apply_moe_fusion(model), ov::Exception, "MoE hint FUSED");
+            EXPECT_GT(count_nodes<ov::op::internal::GatherMatmulCompressed>(model), 0u);
+        }
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsUnexpectedThreeGemmRoutingLayout) {
+    enum class Variant { Transpose, Unsqueeze, Reduction };
+    for (const auto variant : {Variant::Transpose, Variant::Unsqueeze, Variant::Reduction}) {
+        SCOPED_TRACE(static_cast<int>(variant));
+        auto model = build_qwen3_moe_llm_model();
+        lower_experts_to_compressed_gather_matmuls(model);
+        size_t updated = 0;
+        for (const auto& node : model->get_ops()) {
+            if (variant == Variant::Reduction) {
+                const auto reduce = ov::as_type_ptr<ov::op::v1::ReduceSum>(node);
+                if (reduce != nullptr && reduce->get_friendly_name().find(".expert.reduced") != std::string::npos) {
+                    reduce->input(1).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+                    ++updated;
+                }
+                continue;
+            }
+            const auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(node);
+            if (transpose == nullptr ||
+                transpose->get_friendly_name().find(".expert.router.transpose") == std::string::npos) {
+                continue;
+            }
+            if (variant == Variant::Transpose) {
+                transpose->input(1).replace_source_output(
+                    ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1}));
+                ++updated;
+            } else {
+                for (const auto& input : transpose->output(0).get_target_inputs()) {
+                    const auto unsqueeze = ov::as_type_ptr<ov::op::v0::Unsqueeze>(input.get_node()->shared_from_this());
+                    if (unsqueeze != nullptr) {
+                        unsqueeze->input(1).replace_source_output(
+                            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
+                        ++updated;
+                    }
+                }
+            }
+        }
+        ASSERT_GT(updated, 0u);
+        model->validate_nodes_and_infer_types();
+        OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::moe::apply_moe_fusion(model), ov::Exception, "MoE hint FUSED");
+        EXPECT_GT(count_nodes<ov::op::internal::GatherMatmulCompressed>(model), 0u);
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintIsIndependentPerStage) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_qwen3_moe_llm_model(),
+                                                     {{"NPUW_LLM_SHARED_HEAD", "NO"},
+                                                      {"NPUW_LLM_PREFILL_MOE_HINT", "FUSED"},
+                                                      {"NPUW_LLM_GENERATE_MOE_HINT", "HOST_ROUTED"}},
+                                                     recorder));
+    ASSERT_NE(compiled, nullptr);
+
+    const auto& prefill = require_call(recorder, "_prefill");
+    const auto& generate = require_call_containing(recorder, "_kv");
+
+    // PREFILL was fused: no decomposed expert scaffolding left.
+    EXPECT_EQ(count_nodes<ov::op::v0::Tile>(prefill.model), 0u);
+    EXPECT_GE(count_moe_nodes(prefill.model), 1u);
+    expect_missing_prop(prefill.props, "NPUW_ONLINE_ISOLATE");
+
+    // GENERATE stayed HOST_ROUTED: the decomposed block is untouched and isolated for the
+    // online partitioner instead.
+    EXPECT_GT(count_nodes<ov::op::v0::Tile>(generate.model), 0u);
+    EXPECT_EQ(count_moe_nodes(generate.model), 0u);
+    expect_prop(generate.props, "NPUW_ONLINE_ISOLATE", "MOE");
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsTwoGemmExperts) {
+    for (const char* stage_hint : {"NPUW_LLM_PREFILL_MOE_HINT", "NPUW_LLM_GENERATE_MOE_HINT"}) {
+        SCOPED_TRACE(stage_hint);
+        RecordingFactory recorder;
+        OV_EXPECT_THROW_HAS_SUBSTRING(create_compiled_model(build_moe_llm_model(),
+                                                            {{"NPUW_LLM_SHARED_HEAD", "NO"}, {stage_hint, "FUSED"}},
+                                                            recorder),
+                                      ov::Exception,
+                                      "three-GEMM");
+        EXPECT_TRUE(recorder.calls().empty());
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsMixedTwoAndThreeGemmExperts) {
+    using namespace ov::test::npuw;
+    auto cfg = make_test_model_config();
+    cfg.num_experts = 8;
+    cfg.num_experts_per_tok = 2;
+    cfg.moe_factory = [](size_t hidden, size_t intermediate, size_t experts, size_t topk, ov::element::Type precision) {
+        const Qwen3MoEFFN qwen(hidden, intermediate, experts, topk, precision);
+        const GPTOSSMoEFFN gpt(hidden, intermediate, experts, topk, precision);
+        return FFNFn{[qwen, gpt](const ov::Output<ov::Node>& input, const std::string& name) {
+            return name.find("layers.0.") != std::string::npos ? qwen(input, name) : gpt(input, name);
+        }};
+    };
+    for (const bool unsupported_activation : {false, true}) {
+        SCOPED_TRACE(unsupported_activation);
+        auto model = ModelBuilder{}.build_llm(cfg);
+        if (unsupported_activation) {
+            size_t updated = 0;
+            for (const auto& node : model->get_ops()) {
+                if (node->get_friendly_name().find(".expert.swish") == std::string::npos ||
+                    node->get_friendly_name().find("layers.0.") != std::string::npos) {
+                    continue;
+                }
+                auto replacement = std::make_shared<ov::op::v0::Relu>(node->input_value(0));
+                ov::replace_node(node, replacement);
+                ++updated;
+            }
+            ASSERT_GT(updated, 0u);
+            model->validate_nodes_and_infer_types();
+        }
+        OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::moe::apply_moe_fusion(model), ov::Exception, "three-GEMM");
+        if (unsupported_activation) {
+            EXPECT_GT(count_nodes<ov::op::internal::MOECompressed>(model), 0u);
+        }
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, FusedHintIgnoresLegacyNamesOnDenseModels) {
+    for (const char* name : {"dense.router", "dense.expert"}) {
+        for (const char* stage_hint : {"NPUW_LLM_PREFILL_MOE_HINT", "NPUW_LLM_GENERATE_MOE_HINT"}) {
+            SCOPED_TRACE(std::string(name) + " / " + stage_hint);
+            auto model = build_llm_model();
+            model->get_parameters()[0]->set_friendly_name(name);
+            RecordingFactory recorder;
+            ASSERT_NO_THROW(
+                create_compiled_model(model, {{"NPUW_LLM_SHARED_HEAD", "NO"}, {stage_hint, "FUSED"}}, recorder));
+            const auto& prefill = require_call(recorder, "_prefill");
+            const auto& generate = require_call_containing(recorder, "_kv");
+            EXPECT_EQ(count_moe_nodes(prefill.model), 0u);
+            EXPECT_EQ(count_moe_nodes(generate.model), 0u);
+            RecordingFactory baseline;
+            ASSERT_NO_THROW(create_compiled_model(build_llm_model(),
+                                                  {{"NPUW_LLM_SHARED_HEAD", "NO"}, {stage_hint, "FUSED"}},
+                                                  baseline));
+            const auto& baseline_generate = require_call_containing(baseline, "_kv");
+            EXPECT_EQ(prop_string(generate.props, "NPUW_UNFOLD_IREQS"),
+                      prop_string(baseline_generate.props, "NPUW_UNFOLD_IREQS"));
+        }
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintRejectsAccuracyCheck) {
+    for (const auto& stage : {std::pair{"NPUW_LLM_PREFILL_MOE_HINT", "NPUW_LLM_PREFILL_CONFIG"},
+                              std::pair{"NPUW_LLM_GENERATE_MOE_HINT", "NPUW_LLM_GENERATE_CONFIG"}}) {
+        SCOPED_TRACE(stage.first);
+        for (const auto& value :
+             {ov::Any("YES"), ov::Any("ON"), ov::Any("TRUE"), ov::Any("yes"), ov::Any("1"), ov::Any(true)}) {
+            RecordingFactory recorder;
+            ov::AnyMap props{{"NPUW_LLM_SHARED_HEAD", "NO"}, {"NPUW_ACC_CHECK", value}, {stage.first, "FUSED"}};
+            OV_EXPECT_THROW_HAS_SUBSTRING(create_compiled_model(build_qwen3_moe_llm_model(), props, recorder),
+                                          ov::Exception,
+                                          "NPUW_ACC_CHECK is not supported with MoE hint FUSED");
+            EXPECT_TRUE(recorder.calls().empty());
+        }
+        for (const auto& prefix : {std::string{}, std::string{"++"}}) {
+            RecordingFactory recorder;
+            ov::AnyMap props{{"NPUW_LLM_SHARED_HEAD", "NO"},
+                             {stage.first, "FUSED"},
+                             {prefix + stage.second, ov::AnyMap{{"NPUW_ACC_CHECK", "ON"}}}};
+            OV_EXPECT_THROW_HAS_SUBSTRING(create_compiled_model(build_qwen3_moe_llm_model(), props, recorder),
+                                          ov::Exception,
+                                          "NPUW_ACC_CHECK is not supported with MoE hint FUSED");
+            EXPECT_TRUE(recorder.calls().empty());
+        }
+
+        RecordingFactory recorder;
+        ov::AnyMap props{{"NPUW_LLM_SHARED_HEAD", "NO"},
+                         {"NPUW_ACC_CHECK", "YES"},
+                         {stage.first, "FUSED"},
+                         {std::string("++") + stage.second, ov::AnyMap{{"NPUW_ACC_CHECK", false}}}};
+
+        ASSERT_NO_THROW(create_compiled_model(build_qwen3_moe_llm_model(), props, recorder));
+        const auto& fused = std::string(stage.first) == "NPUW_LLM_PREFILL_MOE_HINT"
+                                ? require_call(recorder, "_prefill")
+                                : require_call_containing(recorder, "_kv");
+        const auto& other = std::string(stage.first) == "NPUW_LLM_PREFILL_MOE_HINT"
+                                ? require_call_containing(recorder, "_kv")
+                                : require_call(recorder, "_prefill");
+        EXPECT_FALSE(fused.props.at("NPUW_ACC_CHECK").as<bool>());
+        expect_prop(other.props, "NPUW_ACC_CHECK", "YES");
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintRejectsPartiallyLoweredBlocks) {
+    auto model = build_qwen3_moe_llm_model_with_scalar_i4_zero_point();
+    std::string error;
+    try {
+        ov::npuw::moe::apply_moe_fusion(model);
+        FAIL() << "Expected FUSED MoE lowering to reject the residual compressed GatherMatmul.";
+    } catch (const ov::Exception& ex) {
+        error = ex.what();
+    }
+
+    EXPECT_NE(error.find("residual GatherMatmulCompressed"), std::string::npos) << error;
+    EXPECT_GE(count_nodes<ov::op::internal::MOECompressed>(model), 1u);
+    EXPECT_GT(count_nodes<ov::op::internal::GatherMatmulCompressed>(model), 0u);
+
+    RecordingFactory recorder;
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        create_compiled_model(build_qwen3_moe_llm_model_with_scalar_i4_zero_point(),
+                              {{"NPUW_LLM_SHARED_HEAD", "NO"}, {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"}},
+                              recorder),
+        ov::Exception,
+        "MoE hint FUSED");
+    EXPECT_TRUE(recorder.calls().empty());
+}
+
 TEST_F(LLMCompiledModelFactoryOptionsTest, CacheRopeEnabledRoundsTripThroughCompiledModel) {
     RecordingFactory recorder;
     std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
@@ -1269,46 +2083,78 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperInt8DisablesWsStageOptions) {
     }
 }
 
+// u8 asymmetric weights with a per-channel zero point and scale, as in an INT4 IR.
+// The dequantization runs in the scale precision and is converted to f32 if the scale is not f32.
+struct U8AsymWeights {
+    std::shared_ptr<ov::op::v0::Constant> weight;
+    std::shared_ptr<ov::op::v0::Constant> zero_point;
+    std::shared_ptr<ov::op::v0::Constant> scale;
+
+    U8AsymWeights(const ov::Shape& shape, float scale_value, const ov::element::Type& scale_type = ov::element::f32) {
+        const ov::Shape channel_shape{shape[0], 1};
+        weight = ov::op::v0::Constant::create(ov::element::u8, shape, std::vector<uint8_t>(ov::shape_size(shape), 200));
+        zero_point = ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(shape[0], 128));
+        scale = ov::op::v0::Constant::create(scale_type, channel_shape, std::vector<float>(shape[0], scale_value));
+    }
+
+    // A new dequantization of these constants, as each reader has in a real IR.
+    ov::Output<ov::Node> dequantize() const {
+        const auto type = scale->get_element_type();
+        auto weight_converted = std::make_shared<ov::op::v0::Convert>(weight, type);
+        auto zero_point_converted = std::make_shared<ov::op::v0::Convert>(zero_point, type);
+        ov::mark_as_decompression(weight_converted);
+        ov::mark_as_decompression(zero_point_converted);
+        auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_converted, zero_point_converted);
+        ov::Output<ov::Node> scaled = std::make_shared<ov::op::v1::Multiply>(shifted, scale);
+        if (type != ov::element::f32) {
+            scaled = std::make_shared<ov::op::v0::Convert>(scaled, ov::element::f32);
+        }
+        return scaled;
+    }
+};
+
+std::shared_ptr<ov::Node> find_lm_head_matmul(const std::shared_ptr<ov::Model>& model, const std::string& head_name) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
 // Makes the embedding and the LM head of a synthetic model read one u8 asymmetric vocabulary, as in
-// an INT4 model with tied weights. As in a real IR, each reader
-// has its own dequantization over the same constants.
+// an INT4 model with tied weights.
 void share_u8_asym_vocabulary(const std::shared_ptr<ov::Model>& model,
                               const std::string& embedding_weight_name,
                               const std::string& head_name) {
     std::shared_ptr<ov::Node> embedding_weight;
-    std::shared_ptr<ov::Node> head;
     for (const auto& node : model->get_ordered_ops()) {
         if (node->get_friendly_name() == embedding_weight_name) {
             embedding_weight = node;
-        } else if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
-            head = node;
         }
     }
+    const auto head = find_lm_head_matmul(model, head_name);
     ASSERT_NE(embedding_weight, nullptr);
     ASSERT_NE(head, nullptr);
     const auto vocab_shape = embedding_weight->get_output_shape(0);
     ASSERT_EQ(head->get_input_shape(1), vocab_shape);
 
-    const ov::Shape channel_shape{vocab_shape[0], 1};
-    auto weight = ov::op::v0::Constant::create(ov::element::u8,
-                                               vocab_shape,
-                                               std::vector<uint8_t>(ov::shape_size(vocab_shape), 200));
-    auto zero_point =
-        ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(vocab_shape[0], 128));
-    auto scale =
-        ov::op::v0::Constant::create(ov::element::f32, channel_shape, std::vector<float>(vocab_shape[0], 0.01f));
-    auto dequantize = [&]() -> ov::Output<ov::Node> {
-        auto weight_f32 = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32);
-        auto zero_point_f32 = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f32);
-        ov::mark_as_decompression(weight_f32);
-        ov::mark_as_decompression(zero_point_f32);
-        auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_f32, zero_point_f32);
-        return std::make_shared<ov::op::v1::Multiply>(shifted, scale);
-    };
+    const U8AsymWeights vocabulary(vocab_shape, 0.01f);
     for (const auto& reader : embedding_weight->output(0).get_target_inputs()) {
-        reader.replace_source_output(dequantize());
+        reader.replace_source_output(vocabulary.dequantize());
     }
-    head->input(1).replace_source_output(dequantize());
+    head->input(1).replace_source_output(vocabulary.dequantize());
+}
+
+// Gives the LM head of a synthetic model its own u8 asymmetric weights, as in an INT4 model with untied
+// weights. The embedding is not changed.
+void make_untied_u8_asym_head(const std::shared_ptr<ov::Model>& model,
+                              const std::string& head_name,
+                              float scale,
+                              const ov::element::Type& scale_type) {
+    const auto head = find_lm_head_matmul(model, head_name);
+    ASSERT_NE(head, nullptr);
+    head->input(1).replace_source_output(U8AsymWeights(head->get_input_shape(1), scale, scale_type).dequantize());
 }
 
 std::size_t count_sub128_shifts(const std::shared_ptr<ov::Model>& model) {
@@ -1337,7 +2183,11 @@ protected:
         bool shared = false;
         ov::npuw::DetectVocabSharing(shared).run_on_model(model->clone());
         EXPECT_TRUE(shared) << "The test model must have a shared u8 asymmetric vocabulary";
+        return compile_and_count_shifts(model, props);
+    }
 
+    // Compiles the model and counts the Sub128 shifts in each stage.
+    Sub128Shifts compile_and_count_shifts(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& props) {
         RecordingFactory recorder;
         std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
         EXPECT_NO_THROW(compiled = create_compiled_model(model, props, recorder));
@@ -1434,9 +2284,10 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedWithoutSha
     }
 }
 
+// The LM head is still a weights-as-inputs closure, only the embedding is not shared.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedIfOneStageHasNoFunctions) {
     const auto shifts = compile_llm({{"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_FUNCALL_FOR_ALL", "NO"}}}});
-    EXPECT_EQ(shifts.lm_head, 0u);
+    EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
 }
@@ -1464,15 +2315,8 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsUsedWithNewCompil
     EXPECT_EQ(shifts.lm_head, 2u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedWithOldCompiler) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 2u);
-}
-
 // NPU37XX (MTL) lowers the asymmetric weights-as-inputs LM head to SHAVE-only DynamicDequantize even with a
-// new compiler, so the shared vocabulary is off there by default. An explicit YES is kept.
+// new compiler, so the LM head weights-as-inputs is off there.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxEvenWithNewCompiler) {
     m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
@@ -1482,11 +2326,17 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxE
     EXPECT_EQ(shifts.generate, 0u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedOnNpu37xx) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 2u);
+// An explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES does not skip the compiler and platform checks.
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsNotUsedWithOldCompilerOrOnNpu37xx) {
+    for (const auto& [platform, compiler] :
+         {std::pair{"5020", ONEAPI_MAKE_VERSION(8, 2)}, std::pair{"3720", ONEAPI_MAKE_VERSION(8, 6)}}) {
+        m_plugin = std::make_shared<ArchAwarePlugin>(platform, 1, compiler);
+        const auto core = attach_mock_core_with_npu_device(m_plugin);
+        const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
+        EXPECT_EQ(shifts.lm_head, 0u) << platform;
+        EXPECT_EQ(shifts.prefill, 0u) << platform;
+        EXPECT_EQ(shifts.generate, 0u) << platform;
+    }
 }
 
 // The compiler that matters is the one of the final LM head config, not the top-level one: the plugin
@@ -1571,9 +2421,9 @@ public:
 // The vocabulary is shared only with a separate LM head model (NPUW_LLM_SHARED_HEAD) and only if it is a
 // closure in every stage: NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in the prefill, generate and
 // LM head configs. Any of them turned off, for all stages or in one stage config, keeps the Sub128 shifts out
-// of every stage, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. Otherwise all three stages are
-// shifted: the LM head alone would keep the u8 embedding table next to the i8 one and save no memory.
-TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
+// of the prefill and generate models, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. The LM head is
+// not part of this all-or-none rule: it is shifted (weights-as-inputs) whenever its own config allows it.
+TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsEmbeddingInAllStagesOrNone) {
     const auto opts = options(GetParam());
     const auto yes_no = [](bool value) {
         return value ? "YES" : "NO";
@@ -1606,12 +2456,14 @@ TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
 
     ASSERT_EQ(shifts.lm_head_models, opts.shared_head ? 1u : 0u);
     ASSERT_GE(shifts.generate_models, 1u);
-    if (opts.shared_head && opts.fold && opts.funcall_for_all && opts.host_gather) {
-        EXPECT_EQ(shifts.lm_head, 2u);
+    const bool closure = opts.fold && opts.funcall_for_all && opts.host_gather;
+    const bool head_closure =
+        closure || opts.scope == VocabOptionScope::Prefill || opts.scope == VocabOptionScope::Generate;
+    EXPECT_EQ(shifts.lm_head, opts.shared_head && head_closure ? 2u : 0u);
+    if (opts.shared_head && closure) {
         EXPECT_EQ(shifts.prefill, 2u);
         EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
     } else {
-        EXPECT_EQ(shifts.lm_head, 0u);
         EXPECT_EQ(shifts.prefill, 0u);
         EXPECT_EQ(shifts.generate, 0u);
     }
@@ -1629,6 +2481,68 @@ INSTANTIATE_TEST_SUITE_P(StagesAndOptions,
                                             ::testing::Bool(),
                                             ::testing::Bool()),
                          LLMCompiledModelVocabGateOptionsTest::getTestCaseName);
+
+class LLMCompiledModelUntiedHeadWaiTest : public LLMCompiledModelSharedVocabularyTest {
+protected:
+    Sub128Shifts compile_untied(const ov::AnyMap& extra_props,
+                                float scale = 0.01f,
+                                const ov::element::Type& scale_type = ov::element::f16) {
+        auto model = build_llm_model();
+        make_untied_u8_asym_head(model, "lm_head", scale, scale_type);
+        ov::AnyMap props = {{"NPUW_LLM_SHARED_HEAD", "YES"}};
+        for (const auto& [key, value] : extra_props) {
+            props[key] = value;
+        }
+        return compile_and_count_shifts(model, props);
+    }
+};
+
+// EISW-246388: only the LM head model is shifted, the prefill and generate models keep their embedding.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, OnlyLmHeadIsShifted) {
+    const auto shifts = compile_untied({});
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 0u);
+    EXPECT_EQ(shifts.generate, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithSubnormalScale) {
+    EXPECT_EQ(compile_untied({}, 1e-6f).lm_head, 0u);
+}
+
+// Only an f16 scale is checked for subnormals: the same value in an f32 scale keeps the shift.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, F32ScaleIsNotCheckedForSubnormals) {
+    EXPECT_EQ(compile_untied({}, 1e-6f, ov::element::f32).lm_head, 2u);
+}
+
+// The smallest normal f16 scale (2^-14) keeps the shift, the next smaller value is a subnormal.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, SubnormalScaleBoundary) {
+    EXPECT_EQ(compile_untied({}, 6.103515625e-05f).lm_head, 2u);
+    EXPECT_EQ(compile_untied({}, static_cast<float>(ov::float16::from_bits(0x03ff))).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithoutHostGatherInHead) {
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_HOST_GATHER", "NO"}}}}).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedOnNpu37xx) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({}).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithOldCompiler) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({}).lm_head, 0u);
+}
+
+// A tied vocabulary that is not shared: only the LM head is shifted, the embedding stays u8.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, TiedVocabularyHeadIsShiftedAloneIfSharingIsOff) {
+    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 0u);
+    EXPECT_EQ(shifts.generate, 0u);
+}
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperPreparationAddsKvCacheInputsAndPresentOutputs) {
     auto model = build_whisper_decoder_model();

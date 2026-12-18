@@ -18,7 +18,6 @@
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/validate.hpp"
-#include "openvino/util/pp.hpp"
 
 namespace opp = ov::pass::pattern;
 
@@ -232,7 +231,7 @@ private:
             {softmax, opp::any_input(), opp::any_input(), opp::any_input(), opp::any_input()});
         auto matmul = opp::wrap_type<ov::op::v0::MatMul>({maybe_slice, concat});
 
-        auto callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        auto callback = [=, this](ov::pass::pattern::Matcher& m) {
             auto& node_to_output = m.get_pattern_value_map();
 
             auto matched_node_param = node_to_output.at(param).get_node_shared_ptr();
@@ -284,7 +283,7 @@ private:
             {softmax, opp::any_input(), opp::any_input(), opp::any_input(), opp::any_input()});
         auto matmul = opp::wrap_type<ov::op::v0::MatMul>({maybe_slice, reshape});
 
-        auto callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        auto callback = [=, this](ov::pass::pattern::Matcher& m) {
             auto& node_to_output = m.get_pattern_value_map();
 
             auto matched_node_param = node_to_output.at(param).get_node_shared_ptr();
@@ -376,7 +375,7 @@ public:
     explicit ScaledDotProductAttentionDecomposition(bool use_high_precision_on_add) {
         auto pattern_node = ov::pass::pattern::wrap_type<ov::op::v13::ScaledDotProductAttention>();
 
-        ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
             auto& pattern_to_output = m.get_pattern_value_map();
             auto node = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(
                 pattern_to_output.at(pattern_node).get_node_shared_ptr());
@@ -463,7 +462,12 @@ public:
                 auto triu = register_new_node<v1::GreaterEqual>(horizontal_range, vertical_range);
                 atten_mask = register_new_node<v1::Select>(triu, mask, zero_f);
             }
-            if (use_high_precision_on_add) {
+            // The dense QSA mask is a 0/-inf selection of a boolean mask, exact in f16: keeping it f32 doubles its
+            // traffic
+            const bool exact_bool_mask = node->get_rt_info().count("NPUW_QSA_DENSE_SDPA") != 0 &&
+                                         node->get_input_size() > 3 &&
+                                         node->input_value(3).get_element_type() == element::boolean;
+            if (use_high_precision_on_add && !exact_bool_mask) {
                 npuw::util::HighPrecisionAttr attr_hp;
                 attr_hp.compute_precision_type = ov::element::f32;
                 atten_mask.get_rt_info()[npuw::util::HighPrecisionAttr::get_type_info_static()] = attr_hp;
