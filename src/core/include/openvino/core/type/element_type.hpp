@@ -93,8 +93,7 @@ public:
     constexpr Type& operator=(const Type&) = default;
     std::string c_type_string() const;
     /// \brief Returns the size of the type in bytes.
-    /// \note For a GGUF storage type, this returns 1 for byte-addressed storage, not the size of a
-    /// logical value or packed block.
+    /// \note For a GGUF storage type, this returns the size of one packed block.
     size_t size() const;
     size_t hash() const;
     bool is_static() const;
@@ -108,6 +107,7 @@ public:
     bool is_integral_number() const;
     bool is_signed() const;
     bool is_quantized() const;
+    /// \brief Returns the bit width of the type, or of one packed block for a GGUF storage type.
     size_t bitwidth() const;
     // The name of this type, the enum name of this type
     std::string get_type_name() const;

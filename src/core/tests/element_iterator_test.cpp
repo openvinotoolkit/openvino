@@ -51,7 +51,8 @@ TEST(ElementIteratorTest, gguf_block_types_are_not_byte_types) {
         const auto block_elems = element::gguf_block_elem_count(type);
         const auto block_bytes = element::gguf_block_byte_size(type);
         ASSERT_GT(block_elems, 0);
-        EXPECT_EQ(type.bitwidth(), (block_bytes * 8 + block_elems - 1) / block_elems);
+        EXPECT_EQ(type.size(), block_bytes);
+        EXPECT_EQ(type.bitwidth(), block_bytes * 8);
     }
 }
 

@@ -42,9 +42,9 @@ aligned column selections can be recorded without unpacking the blocks. Unsuppor
 including unaligned column gathers, retain ordinary graph operations over the weight leaves.
 Supplied-decoder weights materialize individually using their existing conversion policy.
 
-For a packed GGUF element type, `bitwidth()` is the rounded-up average storage bits per logical
-value: `ceil(8 * block_bytes / block_elements)`, including the block metadata. It is not the
-quantization bit count or a scalar stride. `is_signed()` and `is_integral()` return `false`
+For a packed GGUF element type, `size()` and `bitwidth()` report the size of one complete
+packed block in bytes and bits, respectively, including the block metadata. Neither is a
+logical element stride. `is_signed()` and `is_integral()` return `false`
 because the element type describes opaque packed storage, not the numerical values obtained by
 dequantization. In C++, use untyped `Tensor::data()` with `Tensor::get_byte_size()` to access
 the raw bytes of a host tensor; `Tensor::data<uint8_t>()` requests the scalar `u8` type instead.

@@ -428,7 +428,8 @@ TEST_F(CustomIRTest, modified_serialization_deserialization) {
 
 TEST_F(CustomIRTest, gguf_block_constant_roundtrip_and_truncated_bin) {
     for (const auto& test_case : {std::make_tuple(element::ggufq4k, Shape{2, 256}, size_t{288}),
-                                  std::make_tuple(element::ggufq80, Shape{2, 32}, size_t{68})}) {
+                                  std::make_tuple(element::ggufq80, Shape{2, 32}, size_t{68}),
+                                  std::make_tuple(element::ggufq40, Shape{33}, size_t{36})}) {
         const auto& [type, shape, size] = test_case;
         SCOPED_TRACE(type.get_type_name());
         std::vector<uint8_t> bytes(size);

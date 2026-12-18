@@ -21,8 +21,8 @@ struct TypeInfo {
     const char* m_type_name;
     const char* const* m_aliases;
     size_t m_alias_count;
-    size_t m_block_elem_count;
-    size_t m_block_byte_size;
+    size_t m_block_elem_count = 0;
+    size_t m_block_byte_size = 0;
 
     bool has_name(const std::string& type) const {
         if (type == m_type_name) {

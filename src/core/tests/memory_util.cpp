@@ -32,6 +32,8 @@ constexpr auto max_dim = std::numeric_limits<size_t>::max();
 TEST(GGUFBlockMemory, q4_k_geometry_and_sizes) {
     const element::Type type("ggufq4k");
     EXPECT_EQ(type, element::ggufq4k);
+    EXPECT_EQ(element::Type("GGUFQ4K"), type);
+    EXPECT_EQ(element::Type("GGUF_Q4_K"), type);
     EXPECT_TRUE(element::is_gguf_block(type));
     EXPECT_FALSE(type.is_integral_number());
     EXPECT_EQ(element::gguf_block_elem_count(type), 256);
