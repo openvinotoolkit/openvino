@@ -14,6 +14,7 @@
 #include "openvino/core/meta_data.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/type.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
@@ -905,7 +906,7 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
             size);
         adapter.set(buffer);
     } else {
-        if (el_type.is_gguf_block()) {
+        if (element::is_gguf_block(el_type)) {
             OPENVINO_ASSERT(std::all_of(shape.begin(),
                                         shape.end(),
                                         [](int64_t dim) {

@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "openvino/core/shape.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "pyopenvino/core/common.hpp"
 
@@ -200,7 +201,7 @@ void regclass_graph_op_Constant(py::module m) {
                 }
                 // Otherwise always copy:
                 else {
-                    OPENVINO_ASSERT(!ov_type.is_gguf_block(),
+                    OPENVINO_ASSERT(!ov::element::is_gguf_block(ov_type),
                                     "GGUF block data is only available as packed uint8 bytes");
                     return Common::array_helpers::array_from_constant_copy(std::forward<ov::op::v0::Constant>(self),
                                                                            dst_dtype);

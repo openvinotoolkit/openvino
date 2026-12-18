@@ -16,6 +16,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -213,7 +214,8 @@ bool can_preserve(const GgufWeight& source) {
                             return extent == 0;
                         }) &&
            source.data.get_element_type() == ov::element::u8 && source.data.get_shape().size() == 1 &&
-           gguf_native_element_type(source.qtype).is_gguf_block() && quant_layout(source.qtype, source.source_name);
+           ov::element::is_gguf_block(gguf_native_element_type(source.qtype)) &&
+           quant_layout(source.qtype, source.source_name);
 }
 
 std::shared_ptr<ov::op::v0::Constant> native_constant(const GgufWeight& source) {

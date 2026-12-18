@@ -20,6 +20,7 @@
 #include "op_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/bitwise_and.hpp"
@@ -484,7 +485,8 @@ TEST(GGUFWeightNormalization, PreserveFileWeightsUsesRowViewsAndKeepsPackedU2Nat
     EXPECT_FALSE(pass::PreserveGGUFFileWeights().run_on_model(model));
     EXPECT_EQ(count_ops_of_type<GGUFConstant>(model), 0);
     EXPECT_EQ(count_ops_of_type<FileWeight>(model), 2);
-    EXPECT_TRUE(model->get_results().back()->get_input_node_shared_ptr(0)->get_input_element_type(0).is_gguf_block());
+    const auto packed_type = model->get_results().back()->get_input_node_shared_ptr(0)->get_input_element_type(0);
+    EXPECT_TRUE(ov::element::is_gguf_block(packed_type));
     EXPECT_EQ(count_ops_of_type<ov::op::v8::Gather>(model), 0);
     const auto weight = ov::as_type_ptr<FileWeight>(model->get_results().front()->get_input_node_shared_ptr(0));
     ASSERT_NE(weight, nullptr);

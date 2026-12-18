@@ -18,6 +18,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/core/validation_util.hpp"
@@ -1056,7 +1057,7 @@ void ov::op::internal::GGUFFileWeight::validate_and_infer_types() {
             this,
             bytes &&
                 ((bytes->get_element_type() == element::u8 && bytes->get_shape().size() == 1) ||
-                 (bytes->get_element_type().is_gguf_block() &&
+                 (element::is_gguf_block(bytes->get_element_type()) &&
                   bytes->get_element_type() == gguf::gguf_native_element_type(m_type) &&
                   bytes->get_shape().size() == m_shape.size() &&
                   (m_shape.size() == 2 ? bytes->get_shape().back() == m_shape.back() : bytes->get_shape() == m_shape))),

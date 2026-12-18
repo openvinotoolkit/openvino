@@ -35,9 +35,6 @@
 namespace ov {
 namespace element {
 /// \brief Enum to define possible element types
-/// \details The GGUF element types describe packed weight blocks, not scalar numeric types.
-/// Each block encodes multiple logical values and may include format-specific metadata.
-/// OpenVINO IR port precisions use the uppercase spelling of these names (for example, `GGUFQ4K`).
 /// \ingroup ov_element_cpp_api
 enum class Type_t {
     dynamic,      //!< Dynamic element type
@@ -97,7 +94,7 @@ public:
     std::string c_type_string() const;
     /// \brief Returns the size of the type in bytes.
     /// \note For a GGUF storage type, this returns 1 for byte-addressed storage, not the size of a
-    /// logical value or packed block. Use block_byte_size() and block_elem_count() for block geometry.
+    /// logical value or packed block.
     size_t size() const;
     size_t hash() const;
     bool is_static() const;
@@ -107,19 +104,11 @@ public:
     bool is_real() const;
     // TODO: We may want to revisit this definition when we do a more general cleanup of
     // element types:
-    bool is_integral() const {
-        return !is_real() && !is_gguf_block();
-    }
+    bool is_integral() const;
     bool is_integral_number() const;
     bool is_signed() const;
     bool is_quantized() const;
     size_t bitwidth() const;
-    /// \brief Returns the bytes in one GGUF packed block, including its format metadata, or 0 for other types.
-    size_t block_byte_size() const noexcept;
-    /// \brief Returns the number of logical values encoded in one GGUF block, or 0 for other types.
-    size_t block_elem_count() const noexcept;
-    /// \brief Checks whether this type describes GGUF packed block storage rather than scalar values.
-    bool is_gguf_block() const noexcept;
     // The name of this type, the enum name of this type
     std::string get_type_name() const;
     friend OPENVINO_API std::ostream& operator<<(std::ostream&, const Type&);
@@ -264,97 +253,6 @@ inline constexpr Type ggufq20(Type_t::ggufq20);      //!< GGUF Q2_0 storage type
 inline constexpr Type ggufpq20(Type_t::ggufpq20);    //!< GGUF PQ2_0 storage type
 inline constexpr Type ggufptq10(Type_t::ggufptq10);  //!< GGUF PTQ1_0 storage type
 /// @}
-
-/// \brief Returns the number of logical values encoded in one GGUF block.
-/// \param type The element type to inspect.
-/// \return The logical value count per block, or 0 for a non-GGUF type.
-/// \ingroup ov_element_cpp_api
-constexpr size_t gguf_block_elem_count(Type_t type) noexcept {
-    switch (type) {
-    case Type_t::ggufq20:
-        return 64;
-    case Type_t::ggufq10:
-    case Type_t::ggufpq20:
-    case Type_t::ggufptq10:
-        return 128;
-    case Type_t::ggufq2k:
-    case Type_t::ggufq8k:
-        return 256;
-    case Type_t::ggufq50:
-    case Type_t::ggufq51:
-    case Type_t::ggufq81:
-    case Type_t::ggufmxfp4:
-    case Type_t::ggufq40:
-    case Type_t::ggufq41:
-    case Type_t::ggufq80:
-        return 32;
-    case Type_t::ggufq4k:
-    case Type_t::ggufq5k:
-    case Type_t::ggufq6k:
-    case Type_t::ggufq3k:
-        return 256;
-    default:
-        return 0;
-    }
-}
-
-/// \brief Returns the storage size of one GGUF packed block, including its format metadata.
-/// \param type The element type to inspect.
-/// \return The byte count per block, or 0 for a non-GGUF type.
-/// \ingroup ov_element_cpp_api
-constexpr size_t gguf_block_byte_size(Type_t type) noexcept {
-    switch (type) {
-    case Type_t::ggufq2k:
-        return 84;
-    case Type_t::ggufq50:
-        return 22;
-    case Type_t::ggufq51:
-        return 24;
-    case Type_t::ggufq81:
-        return 36;
-    case Type_t::ggufq8k:
-        return 292;
-    case Type_t::ggufq10:
-    case Type_t::ggufq20:
-        return 18;
-    case Type_t::ggufpq20:
-        return 34;
-    case Type_t::ggufptq10:
-        return 28;
-    case Type_t::ggufmxfp4:
-        return 17;
-    case Type_t::ggufq40:
-        return 18;
-    case Type_t::ggufq41:
-        return 20;
-    case Type_t::ggufq80:
-        return 34;
-    case Type_t::ggufq3k:
-        return 110;
-    case Type_t::ggufq4k:
-        return 144;
-    case Type_t::ggufq5k:
-        return 176;
-    case Type_t::ggufq6k:
-        return 210;
-    default:
-        return 0;
-    }
-}
-
-/// \brief Checks whether an element type describes GGUF packed block storage.
-/// \param type The element type to inspect.
-/// \return True for GGUF block storage types, false otherwise.
-/// \ingroup ov_element_cpp_api
-constexpr bool is_gguf_block(Type_t type) noexcept {
-    return gguf_block_elem_count(type) != 0;
-}
-
-/// \overload
-/// \ingroup ov_element_cpp_api
-inline bool is_gguf_block(const Type& type) noexcept {
-    return is_gguf_block(static_cast<Type_t>(type));
-}
 
 template <class T>
 constexpr Type from() {

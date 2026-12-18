@@ -180,7 +180,7 @@ std::string Type::c_type_string() const {
 }
 
 size_t Type::size() const {
-    return is_gguf_block() ? 1 : (bitwidth() + 7) >> 3;
+    return is_gguf_block(m_type) ? 1 : (bitwidth() + 7) >> 3;
 }
 
 size_t Type::hash() const {
@@ -249,16 +249,8 @@ size_t Type::bitwidth() const {
     return get_type_info(m_type).m_bitwidth;
 }
 
-size_t Type::block_byte_size() const noexcept {
-    return gguf_block_byte_size(m_type);
-}
-
-size_t Type::block_elem_count() const noexcept {
-    return gguf_block_elem_count(m_type);
-}
-
-bool Type::is_gguf_block() const noexcept {
-    return element::is_gguf_block(m_type);
+bool Type::is_integral() const {
+    return !is_real() && !is_gguf_block(m_type);
 }
 }  // namespace ov::element
 

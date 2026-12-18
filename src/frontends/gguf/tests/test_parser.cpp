@@ -18,6 +18,7 @@
 #include "gguf_writer.hpp"
 #include "helper_ops/gguf_constant.hpp"
 #include "op_test_utils.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
@@ -151,9 +152,9 @@ TEST_F(GGUFParser, AllRecognizedBlockFormatsSurviveDefaultConversion) {
         SCOPED_TRACE(id);
         const auto type = static_cast<GgufTensorType>(id);
         const auto element = gguf_native_element_type(id);
-        ASSERT_TRUE(element.is_gguf_block());
-        ASSERT_EQ(element.block_elem_count(), layout.items_per_block);
-        ASSERT_EQ(element.block_byte_size(), layout.bytes_per_block);
+        ASSERT_TRUE(ov::element::is_gguf_block(element));
+        ASSERT_EQ(ov::element::gguf_block_elem_count(element), layout.items_per_block);
+        ASSERT_EQ(ov::element::gguf_block_byte_size(element), layout.bytes_per_block);
         const ov::Shape shape{1, layout.items_per_block};
         std::vector<uint8_t> bytes(layout.bytes_per_block);
         for (size_t index = 0; index < bytes.size(); ++index)

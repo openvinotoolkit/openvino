@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/core/type/nf4.hpp"
 

@@ -6,6 +6,7 @@
 
 #include "openvino/core/shape_util.hpp"
 #include "openvino/core/type/element_iterator.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/util/math_util.hpp"
 
 namespace ov::util {
@@ -34,7 +35,7 @@ size_t get_bit_elements_count(const element::Type& type, const size_t memory_siz
 size_t get_memory_size(const element::Type& type, const size_t n) {
     if (n == 0) {
         return n;
-    } else if (type.is_gguf_block()) {
+    } else if (element::is_gguf_block(type)) {
         const auto bytes = get_memory_size_safe(type, n);
         OPENVINO_ASSERT(bytes.has_value(), "GGUF memory size overflows size_t");
         return *bytes;
@@ -46,11 +47,12 @@ size_t get_memory_size(const element::Type& type, const size_t n) {
 }
 
 std::optional<size_t> get_memory_size_safe(const element::Type& type, const size_t n) {
-    if (type.is_gguf_block()) {
-        const auto block_elements = type.block_elem_count();
+    if (element::is_gguf_block(type)) {
+        const auto block_elements = element::gguf_block_elem_count(type);
         const auto blocks = n / block_elements + static_cast<size_t>(n % block_elements != 0);
+        const auto block_bytes = element::gguf_block_byte_size(type);
         size_t bytes;
-        return mul_overflow(blocks, type.block_byte_size(), bytes) ? std::nullopt : std::make_optional(bytes);
+        return mul_overflow(blocks, block_bytes, bytes) ? std::nullopt : std::make_optional(bytes);
     } else if (auto s = type.bitwidth(); s >= 8) {
         return mul_overflow<size_t>(s / 8, n, s) ? std::nullopt : std::make_optional(s);
     } else {
@@ -64,9 +66,11 @@ std::optional<size_t> get_memory_size_safe(const element::Type& type, const ov::
 }
 
 size_t get_elements_capacity(const element::Type& type, const size_t memory_size) {
-    if (type.is_gguf_block()) {
+    if (element::is_gguf_block(type)) {
         size_t elements;
-        OPENVINO_ASSERT(!mul_overflow(memory_size / type.block_byte_size(), type.block_elem_count(), elements),
+        OPENVINO_ASSERT(!mul_overflow(memory_size / element::gguf_block_byte_size(type),
+                                      element::gguf_block_elem_count(type),
+                                      elements),
                         "GGUF element capacity overflows size_t");
         return elements;
     } else if (type.bitwidth() == 0) {
@@ -80,7 +84,7 @@ size_t get_elements_capacity(const element::Type& type, const size_t memory_size
 }
 
 bool can_compute_byte_strides(const element::Type& type, const Shape& shape) {
-    if (type.is_gguf_block()) {
+    if (element::is_gguf_block(type)) {
         return false;
     }
     const auto bitwidth = type.bitwidth();
