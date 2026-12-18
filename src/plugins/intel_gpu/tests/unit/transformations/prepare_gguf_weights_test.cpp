@@ -156,7 +156,12 @@ TEST(PrepareGGUFWeights, ExecutionGateMatchesCurrentFcAndGatherSupport) {
     EXPECT_TRUE(can_execute_native_gguf_weights(*make_model(0, gguf::GGUF_TYPE_Q6_K), true, true));
     EXPECT_TRUE(can_execute_native_gguf_weights(
         *make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {Dimension(1, -1), 256}), true, true));
+    EXPECT_TRUE(can_execute_native_gguf_weights(
+        *make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {2, 1, 3, 256}), true, true));
     for (const auto& unsupported : {make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {-1, 256}),
+                                   make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {0, 1, 3, 256}),
+                                   make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {32768, 32768, 3, 256}),
+                                   make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {-1, 1, 3, 256}),
                                    make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 1, 256})}) {
         EXPECT_EQ(get_gguf_weight_eligibility(*unsupported), GgufWeightEligibility::NativeCandidate);
         EXPECT_FALSE(can_execute_native_gguf_weights(*unsupported, true, true));
@@ -413,7 +418,8 @@ TEST(PrepareGGUFWeights, NativeDynamicQ8FcUpdatesRowsAndMatchesCompatibility) {
 void check_native_k_quant_fc(element::Type weight_type,
                              decltype(gguf::GGUF_TYPE_Q4_K) gguf_type,
                              size_t block_bytes,
-                             bool dynamic = false) {
+                             bool dynamic = false,
+                             bool rank_four = false) {
     Core core;
     const auto devices = core.get_available_devices();
     if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
@@ -479,7 +485,8 @@ void check_native_k_quant_fc(element::Type weight_type,
 
     const auto packed = std::make_shared<Constant>(weight_type, weight_shape, bytes.data());
     const auto weight = std::make_shared<GGUFFileWeight>(packed, weight_shape, gguf_type, "k_quant.fc.weight");
-    const PartialShape activation_shape{dynamic ? Dimension(1, -1) : Dimension(3), width};
+    const auto activation_shape = rank_four ? PartialShape{2, 2, 3, width}
+                                            : PartialShape{dynamic ? Dimension(1, -1) : Dimension(3), width};
     const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, activation_shape);
     const auto projection = std::make_shared<ov::op::v0::MatMul>(activation, weight, false, true);
     const auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{activation});
@@ -488,9 +495,13 @@ void check_native_k_quant_fc(element::Type weight_type,
 
     auto request = core.compile_model(model, "GPU", ov::enable_profiling(true), ov::hint::inference_precision(element::f32))
                        .create_infer_request();
-    for (const auto rows : dynamic ? std::vector<size_t>{1, 5, 2} : std::vector<size_t>{3}) {
+    const auto input_shapes = rank_four ? std::vector<Shape>{{2, 2, 3, width}}
+                                        : (dynamic ? std::vector<Shape>{{1, width}, {5, width}, {2, width}}
+                                                   : std::vector<Shape>{{3, width}});
+    for (const auto& input_shape : input_shapes) {
+        const auto rows = shape_size(input_shape) / width;
         SCOPED_TRACE(rows);
-        Tensor input(element::f32, {rows, width});
+        Tensor input(element::f32, input_shape);
         auto* activation_values = input.data<float>();
         for (size_t index = 0; index < input.get_size(); ++index) {
             activation_values[index] = 0.25f * (static_cast<int>((5 * index + 3 * (index / width) + rows) % 23) - 11);
@@ -504,7 +515,9 @@ void check_native_k_quant_fc(element::Type weight_type,
         }));
         const auto output = request.get_output_tensor();
         ASSERT_EQ(output.get_element_type(), element::f32);
-        ASSERT_EQ(output.get_shape(), (Shape{rows, channels}));
+        auto output_shape = input_shape;
+        output_shape.back() = channels;
+        ASSERT_EQ(output.get_shape(), output_shape);
         const auto* values = output.data<const float>();
         for (size_t row = 0; row < rows; ++row) {
             for (size_t channel = 0; channel < channels; ++channel) {
@@ -520,6 +533,10 @@ void check_native_k_quant_fc(element::Type weight_type,
 
 TEST(PrepareGGUFWeights, NativeQ4KFcMatchesIndependentFp32Reference) {
     check_native_k_quant_fc(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144);
+}
+
+TEST(PrepareGGUFWeights, NativeRankFourQ4KFcRestoresOutputAndMatchesIndependentFp32Reference) {
+    check_native_k_quant_fc(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, false, true);
 }
 
 TEST(PrepareGGUFWeights, NativeQ5KFcMatchesIndependentFp32Reference) {
