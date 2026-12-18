@@ -2145,6 +2145,82 @@ TEST_F(gemm_gpu_tests, dynamic_onednn_validates_bias_beta) {
     EXPECT_FALSE(validate(true, 0.5f));
 }
 
+TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_bias) {
+    auto& engine = get_test_engine();
+
+    const data_types data_type = data_types::f16;
+    const layout input0_static{ov::PartialShape{2, 0}, data_type, format::bfyx};
+    const layout input1_static{ov::PartialShape{0, 3}, data_type, format::bfyx};
+    const layout input0_dynamic{ov::PartialShape{2, ov::Dimension(0, 4)}, data_type, format::bfyx};
+    const layout input1_dynamic{ov::PartialShape{ov::Dimension(0, 4), 3}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{3}, data_type, format::bfyx};
+
+    const auto run_case = [&](const layout& input0_layout, const layout& input1_layout, bool has_bias, float beta, const std::vector<float>& expected) {
+        topology topology;
+        topology.add(input_layout("input0", input0_layout));
+        topology.add(input_layout("input1", input1_layout));
+
+        std::vector<input_info> gemm_inputs{input_info("input0"), input_info("input1")};
+        if (has_bias) {
+            topology.add(input_layout("bias", bias_layout));
+            gemm_inputs.emplace_back("bias");
+        }
+        topology.add(gemm("gemm", gemm_inputs, data_type, false, false, 1.f, beta, 2, 2));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+        memory::ptr bias;
+        if (has_bias) {
+            bias = engine.allocate_memory(bias_layout);
+            set_values(bias, std::vector<ov::float16>{1.f, 2.f, 3.f});
+            network->set_input_data("bias", bias);
+        }
+
+        const auto check_output = [&](const std::vector<float>& values) {
+            auto outputs = network->execute();
+            auto output = outputs.at("gemm").get_memory();
+            mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+            ASSERT_EQ(output_ptr.size(), values.size());
+            for (size_t i = 0; i < values.size(); ++i)
+                EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), values[i]) << "at " << i;
+        };
+
+        if (input0_layout.is_dynamic()) {
+            const layout input0_nonempty{ov::PartialShape{2, 2}, data_type, format::bfyx};
+            const layout input1_nonempty{ov::PartialShape{2, 3}, data_type, format::bfyx};
+            auto input0 = engine.allocate_memory(input0_nonempty);
+            auto input1 = engine.allocate_memory(input1_nonempty);
+            set_values(input0, std::vector<ov::float16>(4, 0.f));
+            set_values(input1, std::vector<ov::float16>(6, 0.f));
+            network->set_input_data("input0", input0);
+            network->set_input_data("input1", input1);
+            check_output(expected);
+        }
+
+        const layout input0_actual{ov::PartialShape{2, 0}, data_type, format::bfyx};
+        const layout input1_actual{ov::PartialShape{0, 3}, data_type, format::bfyx};
+        auto input0 = engine.allocate_memory(input0_actual);
+        auto input1 = engine.allocate_memory(input1_actual);
+        network->set_input_data("input0", input0);
+        network->set_input_data("input1", input1);
+
+        check_output(expected);
+        auto impl = network->get_primitive("gemm")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        if (has_bias && beta != 0.0f) {
+            EXPECT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+        }
+    };
+
+    run_case(input0_static, input1_static, true, 1.f, {1.f, 2.f, 3.f, 1.f, 2.f, 3.f});
+    run_case(input0_dynamic, input1_dynamic, true, 1.f, {1.f, 2.f, 3.f, 1.f, 2.f, 3.f});
+    run_case(input0_dynamic, input1_dynamic, false, 0.f, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f});
+    run_case(input0_dynamic, input1_dynamic, true, 0.f, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f});
+}
+
 TEST_F(gemm_gpu_tests, dynamic_onednn_rejects_dynamic_input_padding) {
     auto& engine = get_test_engine();
     const auto& info = engine.get_device_info();

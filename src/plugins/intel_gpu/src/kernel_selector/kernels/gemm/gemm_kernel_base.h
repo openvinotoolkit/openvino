@@ -26,6 +26,7 @@ struct gemm_params : public base_params {
     int64_t input1_reshape_axes = 0;
     int64_t input0_broadcast_val = 0;
     int64_t input1_broadcast_val = 0;
+    bool zero_k_may_be_empty = false;
     DataTensor beam_table;
     bool indirect_input0 = false;
     bool indirect_input1 = false;
@@ -62,6 +63,7 @@ protected:
     size_t GetOuputSize(const std::vector<int64_t>& output_order, const kernel_selector::DataTensor &output, char target_dim) const;
     std::vector<int64_t> ConvTo8dims(const std::vector<int64_t>& order_idx) const;
     std::vector<std::string> GetTransposedDims(const std::vector<int64_t>& order_idx, bool is_tiled_opt = false) const;
+    static bool ShouldSkipKernelExecution(const gemm_params& params);
 
     // Fused ops
     virtual JitConstants GetFusedPrimitivesJitConstants(const gemm_params& params, const DispatchData& dispatchData) const;

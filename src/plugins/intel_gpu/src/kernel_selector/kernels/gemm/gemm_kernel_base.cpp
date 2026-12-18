@@ -10,6 +10,12 @@
 
 namespace kernel_selector {
 
+bool GemmKernelBase::ShouldSkipKernelExecution(const gemm_params& params) {
+    const bool has_bias = params.inputs.size() == 4 || (params.inputs.size() == 3 && !params.indirect_input0 && !params.indirect_input1);
+    const bool zero_k_with_bias = has_bias && params.beta != 0.0f && params.outputs[0].LogicalSize() != 0 && params.inputs[2].LogicalSize() != 0;
+    return KernelData::SkipKernelExecution(params) && !zero_k_with_bias;
+}
+
 size_t GemmKernelBase::GetOuputSize(const std::vector<int64_t>& output_order, const kernel_selector::DataTensor& output, char target_dim) const {
     OPENVINO_ASSERT(target_dim == 'X' || target_dim == 'Y');
 
@@ -282,7 +288,7 @@ void GemmKernelBase::GetUpdateDispatchDataFunc(KernelData& kd) const {
         OPENVINO_ASSERT(kd.kernels.size() == 1, "[GPU] Invalid kernels size for update dispatch data func");
         kd.kernels[0].params.workGroups.global = dispatchData.gws;
         kd.kernels[0].params.workGroups.local = dispatchData.lws;
-        kd.kernels[0].skip_execution = KernelData::SkipKernelExecution(prim_params);
+        kd.kernels[0].skip_execution = ShouldSkipKernelExecution(prim_params);
     };
 }
 
@@ -295,6 +301,7 @@ KernelsData GemmKernelBase::GetCommonKernelsData(const Params& params) const {
 
     auto dispatchData = SetDefault(prim_params);
     KernelData k_data = KernelData::Default<gemm_params>(params);
+    k_data.kernels[0].skip_execution = ShouldSkipKernelExecution(prim_params);
     GetUpdateDispatchDataFunc(k_data);
     auto cldnn_jit = GetJitConstants(prim_params);
     auto entry_point = GetEntryPoint(kernelName, prim_params.layerID, params);
