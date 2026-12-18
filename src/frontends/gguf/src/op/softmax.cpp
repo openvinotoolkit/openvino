@@ -23,6 +23,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/tile.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -102,8 +103,14 @@ OutputVector translate_soft_max(const NodeContext& context) {
     float scale = context.get_attribute<float>("scale", 1.0f);
     float max_bias = context.get_attribute<float>("max_bias", 0.0f);
 
-    auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
-    ov::Output<ov::Node> scaled_input = std::make_shared<ov::op::v1::Multiply>(input0, scale_node);
+    // The MoE router omits the unit-scale Multiply: plugin router fusions that run before constant
+    // folding match Softmax(MatMul).
+    ov::Output<ov::Node> scaled_input = input0;
+    if (scale != 1.0f || !context.get_attribute<bool>("omit_unit_scale", false)) {
+        auto scale_node =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
+        scaled_input = std::make_shared<ov::op::v1::Multiply>(input0, scale_node);
+    }
 
     // Disambiguate a 2nd input: it is either the additive mask or (gpt-oss) the attention sinks.
     const bool second_input_is_sinks =
@@ -141,6 +148,30 @@ OutputVector translate_soft_max(const NodeContext& context) {
     auto output_type = input0.get_element_type();
     if (mask_node_sliced.get_element_type() != output_type) {
         mask_node_sliced = std::make_shared<ov::op::v0::Convert>(mask_node_sliced, output_type);
+    }
+
+    // ggml repeats the mask over the head and stream dims (i02 % ne12, i03 % ne13); numpy broadcasting
+    // covers only size 1.
+    const auto& mask_ps = mask_node_sliced.get_partial_shape();
+    if (mask_ps.rank().is_static() && mask_ps.rank().get_length() == 4 && in_ps.rank().is_static() &&
+        in_ps.rank().get_length() == 4) {
+        std::vector<int64_t> repeats{1, 1, 1, 1};
+        bool need_tile = false;
+        for (size_t i = 0; i < 2; ++i) {
+            if (mask_ps[i].is_static() && in_ps[i].is_static()) {
+                const int64_t m = mask_ps[i].get_length();
+                const int64_t a = in_ps[i].get_length();
+                if (m > 1 && a != m && a % m == 0) {
+                    repeats[i] = a / m;
+                    need_tile = true;
+                }
+            }
+        }
+        if (need_tile) {
+            mask_node_sliced =
+                std::make_shared<ov::op::v0::Tile>(mask_node_sliced,
+                                                   ov::op::v0::Constant::create(ov::element::i64, {4}, repeats));
+        }
     }
 
     ov::Output<ov::Node> biased_input = scaled_input;

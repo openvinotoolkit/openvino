@@ -353,11 +353,15 @@ void ov::npuw::IBaseInferRequest::unpack_closure(std::size_t idx, RqPtr request)
 
     auto& desc_closure = comp_model_desc.closure.get().closure;
 
+    // Quantization metadata is optional, but when present it is indexed by closure index
+    NPUW_ASSERT(comp_model_desc.scales.empty() || comp_model_desc.scales.size() == desc_closure.size());
+    NPUW_ASSERT(comp_model_desc.zerops.size() == comp_model_desc.scales.size());
+
     for (std::size_t cidx = 0u; cidx < desc_closure.size(); cidx++) {
         auto& closure = desc_closure[cidx];
-        const auto closure_param_id = comp_model_desc.param_base + cidx;
+        const auto closure_param_id = comp_model_desc.get_closure_param_id(cidx);
 
-        if (m_npuw_model->is_gather_closure(idx, cidx)) {
+        if (m_npuw_model->is_host_write_gather_closure(idx, cidx)) {
             // No need to set/copy the host_gather's closure tensor int
             // the subrequest - it is just a dummy. host_gather writes
             // to the right buffer directly.
@@ -383,7 +387,7 @@ void ov::npuw::IBaseInferRequest::unpack_closure(std::size_t idx, RqPtr request)
     ov::parallel_for(closure_copy_required.size(), [&](std::size_t j) {
         auto cidx = closure_copy_required[j];
         auto& closure = desc_closure[cidx];
-        const auto closure_param_id = comp_model_desc.param_base + cidx;
+        const auto closure_param_id = comp_model_desc.get_closure_param_id(cidx);
         auto& iport = func_desc.compiled_model->inputs()[closure_param_id];
         auto clparam = request->get_tensor(iport);
         ov::get_tensor_impl(closure)->copy_to(clparam._ptr);
@@ -399,7 +403,7 @@ void ov::npuw::IBaseInferRequest::unpack_closure(std::size_t idx, RqPtr request)
         // FIXME: zerops are stored with absolute indexing, this needs to be aligned
         auto& closure = desc_closure[cidx];
 
-        const auto closure_param_id = comp_model_desc.param_base + cidx;
+        const auto closure_param_id = comp_model_desc.get_closure_param_id(cidx);
         auto& iport = func_desc.compiled_model->inputs()[closure_param_id];
         auto clparam = request->get_tensor(iport);
 
@@ -500,6 +504,11 @@ void ov::npuw::IBaseInferRequest::bind_global_params(std::size_t idx, RqPtr requ
 
     // Run host-side gather, if required
     if (comp_model_desc.host_gather.dst_idx != -1) {
+        const auto param_base_idx = static_cast<int64_t>(comp_model_desc.param_base);
+        NPUW_ASSERT(comp_model_desc.host_gather.src_idx >= param_base_idx &&
+                    comp_model_desc.host_gather.src_idx - param_base_idx <
+                        static_cast<int64_t>(comp_model_desc.closure.get().closure.size()));
+
         const auto& gport = comp_model_desc.compiled_model->inputs()[comp_model_desc.host_gather.dst_idx];
         const auto gather = request->get_tensor(gport);
 
@@ -530,8 +539,11 @@ void ov::npuw::IBaseInferRequest::alloc_quant_gather_tensors(std::size_t idx) {
         const auto& wport = comp_model_desc.compiled_model->inputs()[quant_unpack_gather.src_w_idx];
 
         auto ids_shape = lport.get_shape();
+        // The lookup/token-ids input must be rank-2/batch-1/i64 (ov::npuw::util::gather()'s own contract)
+        NPUW_ASSERT(lport.get_element_type() == ov::element::i64 && ids_shape.size() == 2 && ids_shape[0] == 1);
 
         auto get_gathered_shape = [&ids_shape](const ov::Shape& shape) {
+            NPUW_ASSERT(shape.size() == 2 || shape.size() == 3);
             return ov::Shape{1, ids_shape[1], shape.size() == 3 ? shape[1] * shape[2] : shape[1]};
         };
 

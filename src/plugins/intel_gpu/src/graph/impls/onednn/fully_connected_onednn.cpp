@@ -101,8 +101,11 @@ static layout expand_matmul_weights_layout(layout weights_layout, const layout& 
 struct fully_connected_onednn : typed_primitive_onednn_impl<fully_connected> {
     using parent = typed_primitive_onednn_impl<fully_connected>;
     using parent::parent;
-    static constexpr int COMMON = 0;
-    static constexpr int PER_OC = 2;
+
+    // static_sbzp when prepare_quantization replaced a floating-point zero point by zp * scale
+    static dnnl::quantization_mode get_weights_quantization_mode(const fully_connected& prim) {
+        return prim.decompression_zero_point_after_scale ? dnnl::quantization_mode::static_sbzp : dnnl::quantization_mode::static_sazp;
+    }
 
     DECLARE_OBJECT_TYPE_SERIALIZATION(cldnn::onednn::fully_connected_onednn)
 
@@ -365,15 +368,11 @@ public:
 
         const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
         auto prim = impl_params->typed_desc<fully_connected>();
-        const auto weight_rank = get_compressed_weights_rank(impl_params->get_input_layout(1));
-        const bool has_batch_dim = weight_rank > 2;
-
-        auto shift_size = std::max<size_t>(prim->input_size - 2, 0);
         const auto& arg = impl_params->get_program().get_node(impl_params->desc->id).as<fully_connected>();
         int idx = !arg.bias_term() ? 1 : 2;
-        int per_oc = PER_OC << shift_size;
         int grouped = (1 << prim->input_size) - 1;
 
+        const auto qmode = get_weights_quantization_mode(*prim);
         bool has_decompression_scale = prim->decompression_scale.is_valid();
         if (has_decompression_scale) {
             ib >> _ds_group_size;
@@ -381,15 +380,9 @@ public:
 
             auto decompression_scale_idx = ++idx;
             auto scale_layout = arg.get_dependency(decompression_scale_idx).get_output_layout();
-            const auto weights_layout_for_scale = arg.get_dependency(1).get_output_layout();
-            const auto ngroups = get_ngroups(weights_layout_for_scale, scale_layout, prim->weights_transposed);
-            if (scale_layout.count() == 1) {
-                _attrs->set_scales(DNNL_ARG_WEIGHTS, COMMON, dnnl::memory::dims{}, _ds_data_type);
-            } else if (ngroups == 1 && !has_batch_dim) {
-                _attrs->set_scales(DNNL_ARG_WEIGHTS, per_oc, dnnl::memory::dims{}, _ds_data_type);
-            } else {
-                _attrs->set_scales(DNNL_ARG_WEIGHTS, grouped, {_ds_group_size, 1}, _ds_data_type);
-            }
+            const auto params = get_fc_decompression_params(*prim, impl_params->get_input_layout(1), scale_layout,
+                                                            prim->transpose_b_scale, arg.get_program().is_new_shape_infer());
+            _attrs->set_scales(DNNL_ARG_WEIGHTS, params.mask, params.groups(), _ds_data_type, false, qmode);
         }
 
         bool has_decompression_zp = prim->decompression_zero_point.is_valid() || prim->decompression_zero_point_scalar.has_value();
@@ -399,17 +392,9 @@ public:
                 auto decompression_zp_idx = ++idx;
                 auto dzp_layout = arg.get_dependency(decompression_zp_idx).get_output_layout();
 
-                if (dzp_layout.count() == 1) {
-                    _attrs->set_zero_points(DNNL_ARG_WEIGHTS, COMMON, dnnl::memory::dims{}, _dzp_data_type);
-                } else {
-                    const auto weights_layout_for_zp = arg.get_dependency(1).get_output_layout();
-                    const auto [ngroups, zero_point_group_size] = get_scale_groups(weights_layout_for_zp, dzp_layout, prim->weights_transposed);
-                    if (ngroups == 1 && !has_batch_dim) {
-                        _attrs->set_zero_points(DNNL_ARG_WEIGHTS, per_oc, dnnl::memory::dims{}, _dzp_data_type);
-                    } else {
-                        _attrs->set_zero_points(DNNL_ARG_WEIGHTS, grouped, {zero_point_group_size, 1}, _dzp_data_type);
-                    }
-                }
+                const auto params = get_fc_decompression_params(*prim, impl_params->get_input_layout(1), dzp_layout,
+                                                                prim->transpose_b_zp, arg.get_program().is_new_shape_infer());
+                _attrs->set_zero_points(DNNL_ARG_WEIGHTS, params.mask, params.groups(), _dzp_data_type, false, qmode);
             }
             // Note: scalar ZP (decompression_zero_point_scalar) requires no dependency node,
             // so skip get_dependency(). The scalar value is used during inference directly.
@@ -478,32 +463,21 @@ public:
             }
 
             auto weights_layout = impl_params.get_input_layout(1);
-            const auto weight_rank = get_compressed_weights_rank(weights_layout);
+            const auto weight_rank = prim->weights_rank;
             OPENVINO_ASSERT(weight_rank <= 3, "Currently only weights with equal to or less than 3D is supported");
-            const bool has_batch_dim = weight_rank > 2;
-            auto shift_size = std::max<size_t>(prim->input_size - 2, 0);
-            int per_oc = PER_OC << shift_size;
             int grouped = (1 << prim->input_size) - 1;
+            const auto qmode = get_weights_quantization_mode(*prim);
 
             if (prim->decompression_scale.is_valid()) {
                 auto decompression_scale_idx = ++idx;
                 auto scale_layout = arg.get_dependency(decompression_scale_idx).get_output_layout();
                 ds_data_type = convert_data_type(scale_layout.data_type);
-                const auto [ngroups, scale_group_size] = get_scale_groups(weights_layout, scale_layout, prim->weights_transposed);
-                group_size = static_cast<int>(scale_group_size);
-                OPENVINO_ASSERT(is_supported_scale_group(ngroups, group_size),
+                const auto params = get_fc_decompression_params(*prim, weights_layout, scale_layout,
+                                                                prim->transpose_b_scale, arg.get_program().is_new_shape_infer());
+                group_size = static_cast<int>(params.group_size);
+                OPENVINO_ASSERT(is_supported_scale_group(params.group_count, group_size),
                     "[GPU] group_size should be aligned to 16 if it is not a single scale group or the group_size is not one.");
-                if (scale_layout.count() == 1) {
-                    attr->set_scales(DNNL_ARG_WEIGHTS, COMMON, dnnl::memory::dims{}, ds_data_type);
-                } else if (ngroups == 1 && !has_batch_dim) {
-                    attr->set_scales(DNNL_ARG_WEIGHTS, per_oc, dnnl::memory::dims{}, ds_data_type);
-                } else {
-                    // should use {K, 1} for the group size + per tensor mask for 3d
-                    // Example:
-                    // input[32, 6, 2088], W_t[32, 5760, 2088], scale[32, 1, 5760]
-                    // set scale group as [32, 2088, 1]
-                    attr->set_scales(DNNL_ARG_WEIGHTS, grouped, {group_size, 1}, ds_data_type);
-                }
+                attr->set_scales(DNNL_ARG_WEIGHTS, params.mask, params.groups(), ds_data_type, false, qmode);
             }
 
             if (prim->decompression_zero_point.is_valid()) {
@@ -511,21 +485,9 @@ public:
                 auto dzp_layout = arg.get_dependency(decompression_zp_idx).get_output_layout();
                 dzp_data_type = convert_data_type(dzp_layout.data_type);
 
-                if (dzp_layout.count() == 1) {
-                    attr->set_zero_points(DNNL_ARG_WEIGHTS, COMMON, dnnl::memory::dims{}, dzp_data_type);
-                } else {
-                    auto dzp_shape = dzp_layout.get_partial_shape();
-                    auto dzp_rank = std::count_if(dzp_shape.begin(), dzp_shape.end(), [](ov::Dimension d) { return d.get_length() > 1; });
-                    dzp_rank = std::max(static_cast<int64_t>(2), dzp_rank);
-
-                    const auto [ngroups, zero_point_group_size] = get_scale_groups(weights_layout, dzp_layout, prim->weights_transposed);
-                    if (ngroups == 1 && dzp_rank <= 2 && !has_batch_dim) {
-                        attr->set_zero_points(DNNL_ARG_WEIGHTS, per_oc, dnnl::memory::dims{}, dzp_data_type);
-                    } else {
-                        // should use {K, 1} for the group size + per tensor mask for 3d
-                        attr->set_zero_points(DNNL_ARG_WEIGHTS, grouped, {zero_point_group_size, 1}, dzp_data_type);
-                    }
-                }
+                const auto params = get_fc_decompression_params(*prim, weights_layout, dzp_layout,
+                                                                prim->transpose_b_zp, arg.get_program().is_new_shape_infer());
+                attr->set_zero_points(DNNL_ARG_WEIGHTS, params.mask, params.groups(), dzp_data_type, false, qmode);
             }
 
             if (is_dyn_quan_input && prim->dynamic_quantized_activation) {

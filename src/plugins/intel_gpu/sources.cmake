@@ -8,6 +8,8 @@ set(GPU_PLUGIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/compiled_model.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/custom_layer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/graph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/hsm_reader_handler.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/hsm_writer_handler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/multi_tensor_variable_state.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/plugin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/program_builder.cpp
@@ -66,6 +68,7 @@ set(GPU_PLUGIN_OPS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/grn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/group_normalization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/grouped_matmul.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/histc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/identity.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/interpolate.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/istft.cpp
@@ -77,6 +80,7 @@ set(GPU_PLUGIN_OPS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/matrix_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/mlir_op.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe_scatter_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe_offload_constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe_router_fused.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/msda.cpp
@@ -163,6 +167,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_paged_sparse_attn_inputs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_pooling_to_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_power_half_to_sqrt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_shapeof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_stridedslices_to_variadicsplit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/decompose_one_hot_non_const_values.cpp
@@ -171,12 +176,15 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_cumsum_sin_gen.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_gated_residual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_gaussian_topk.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_l2_norm_rms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_rms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_sin_gen.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/dynamic_quantize_fully_connected.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/dynamic_same_padding_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/einsum_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/expand_broadcast_reshape_sdpa_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/sdpa_boolean_mask_to_additive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_convert_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_horizontal_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_per_layer_scaling.cpp
@@ -187,9 +195,11 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_avg_down.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_grouped_depth_to_space.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_hadamard_fc.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_scatter_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_router.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_router_scale.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_shared_expert.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_paged_gdn_gates.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_rms_rope.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_rope_input_deinterleave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/group_query_attention_decomposition.cpp
@@ -236,7 +246,9 @@ set(GPU_PLUGIN_TRANSFORMATIONS_OP_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/kv_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/lora_subgraph_fused.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/mlir_op.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/moe_scatter_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/moe_router_fused.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/paged_gated_delta_net_gated.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/placeholder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/read_value.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/sdpa.cpp
