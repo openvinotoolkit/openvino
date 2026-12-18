@@ -7,7 +7,11 @@ function(style_apply_file INPUT_FILE)
         OUTPUT_VARIABLE STYLE_CHECK_RESULT)
 endfunction()
 
-file(STRINGS "${INPUT_FILES_LIST}" INPUT_FILES ENCODING UTF-8)
+ if(DEFINED INPUT_FILES_LIST)
+    file(STRINGS "${INPUT_FILES_LIST}" INPUT_FILES ENCODING UTF-8)
+ elseif(DEFINED INPUT_FILES)
+    message(DEPRECATION "Passing INPUT_FILES directly is deprecated; use INPUT_FILES_LIST instead.")
+ endif()
 
 foreach(source_file IN LISTS INPUT_FILES)
     set(exclude FALSE)
