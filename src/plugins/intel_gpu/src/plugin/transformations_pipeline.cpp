@@ -1040,8 +1040,6 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
 
     if (activations_scale_factor > 0.F && infer_precision == ov::element::f16) {
         manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
-        // The GPU RMS kernels accumulate in FP32, so the scale-downs kept in front of RMS norms of f16 values are not needed.
-        manager.register_pass<ov::intel_gpu::FuseScalarMultiplyIntoRMS>();
     }
 
     manager.run_passes(func);
@@ -2010,6 +2008,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         ov::pass::Manager manager("GPU:PostLPT");
         manager.set_per_pass_validation(false);
 
+        // The OCL RMS kernels accumulate in FP32, so the scale-downs that ActivationsScaling keeps in front of RMS norms of
+        // f16 values are not needed. The fold runs after transformMLIR, whose MLIR RMS computes in the input type and needs them.
+        if (infer_precision == ov::element::f16 && config.get_activations_scale_factor() > 0.F) {
+            manager.register_pass<ov::intel_gpu::FuseScalarMultiplyIntoRMS>();
+        }
         manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
