@@ -2,9 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cmath>
+
 #include "activation.hpp"
 #include "gtest/gtest.h"
 #include "internal_properties.hpp"
+#include "openvino/core/type/float4_e2m1.hpp"
+#include "openvino/core/type/float8_e4m3.hpp"
+#include "openvino/core/type/float8_e5m2.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "common_test_utils/node_builders/activation.hpp"
 #include "shared_test_classes/single_op/activation.hpp"
@@ -201,6 +207,63 @@ void ActivationLayerCPUTest::SetUp() {
     if (netPrecision == ov::element::bf16 && outPrecision == ov::element::f32) {
         abs_threshold = 6e-2;
     }
+    if ((activationType == utils::ActivationTypes::Cos || activationType == utils::ActivationTypes::Sin) &&
+        (netPrecision == ov::element::f16 || netPrecision == ov::element::bf16 ||
+         netPrecision == ov::element::f8e4m3 || netPrecision == ov::element::f8e5m2 ||
+         netPrecision == ov::element::f4e2m1) &&
+        inPrecision == netPrecision && outPrecision == ov::element::f32) {
+        // FP32 inference must still round the Math output before the final conversion to f32.
+        checkMathRounding = true;
+        configuration[ov::hint::inference_precision.name()] = ov::element::f32;
+        // Use a small f32 tolerance (~1e-6, far below 0.5 ULP of f16/bf16/f8/f4) rather than 0
+        // so minor libm differences in cosf/sinf do not cause spurious failures while still catching unrounded f32.
+        abs_threshold = 1e-6;
+        rel_threshold = 1e-6;
+    }
+}
+
+std::vector<ov::Tensor> ActivationLayerCPUTest::calculate_refs() {
+    if (checkMathRounding && (netPrecision == ov::element::f8e4m3 || netPrecision == ov::element::f8e5m2 ||
+                              netPrecision == ov::element::f4e2m1)) {
+        // Template interpreter does not implement Cos/Sin evaluate for fp8/fp4; compute the rounded reference directly.
+        const auto& in = inputs.begin()->second;
+        const auto count = in.get_size();
+        ov::Tensor out(ov::element::f32, in.get_shape());
+        auto* out_data = out.data<float>();
+        for (size_t i = 0; i < count; ++i) {
+            float x = 0.0f;
+            if (netPrecision == ov::element::f8e4m3) {
+                x = static_cast<float>(in.data<const ov::float8_e4m3>()[i]);
+            } else if (netPrecision == ov::element::f8e5m2) {
+                x = static_cast<float>(in.data<const ov::float8_e5m2>()[i]);
+            } else {
+                const uint8_t byte = static_cast<const uint8_t*>(in.data())[i / 2];
+                const uint8_t bits = (i % 2 == 0) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
+                x = static_cast<float>(ov::float4_e2m1::from_bits(bits));
+            }
+            const float y = activationType == utils::ActivationTypes::Cos ? std::cos(x) : std::sin(x);
+            if (netPrecision == ov::element::f8e4m3) {
+                out_data[i] = static_cast<float>(ov::float8_e4m3(y));
+            } else if (netPrecision == ov::element::f8e5m2) {
+                out_data[i] = static_cast<float>(ov::float8_e5m2(y));
+            } else {
+                out_data[i] = static_cast<float>(ov::float4_e2m1(y));
+            }
+        }
+        return {out};
+    }
+    auto outputs = SubgraphBaseTest::calculate_refs();
+    if (checkMathRounding) {
+        // The shared reference promotes f16/bf16 to f32; restore the model's output rounding explicitly.
+        for (auto& output : outputs) {
+            auto* data = output.data<float>();
+            for (size_t i = 0; i < output.get_size(); ++i) {
+                data[i] = netPrecision == ov::element::f16 ? static_cast<float>(ov::float16(data[i]))
+                                                           : static_cast<float>(ov::bfloat16(data[i]));
+            }
+        }
+    }
+    return outputs;
 }
 
 std::string ActivationLayerCPUTest::getPrimitiveType(const utils::ActivationTypes& activation_type,

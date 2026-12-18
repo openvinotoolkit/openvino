@@ -110,8 +110,8 @@ ov::matcher_pass_callback CvtReduceBase::convert_reduce_to_reshape() {
         const auto input_shape = input.get_shape();
         const auto reduce_shape = reduce->output(0).get_shape();
 
-        // convert redundant reduce to reshape if the input shape is supported by reshape
-        if (is_redundant(input_shape, reduce_shape) && input_shape.size() < 6) {
+        // convert redundant reduce to reshape: reduced axes have extent 1, so the reduce only drops or keeps them
+        if (is_redundant(input_shape, reduce_shape)) {
             const auto reshape_shape = reduce->output(0).get_shape();
             auto reshape = std::make_shared<ov::op::v1::Reshape>(
                 input,

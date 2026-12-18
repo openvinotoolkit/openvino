@@ -292,6 +292,7 @@ REGISTER_FACTORY(v16, SegmentMax);
 // ------------------------------ Supported v17 ops ----------------------------- //
 REGISTER_FACTORY(v17, ErfInv);
 REGISTER_FACTORY(v17, GroupedMatMul);
+REGISTER_FACTORY(v17, Histc);
 REGISTER_FACTORY(v17, SparseAttention);
 
 // --------------------------- Supported internal ops --------------------------- //
@@ -320,6 +321,7 @@ REGISTER_FACTORY(internal, DynamicQuantize);
 REGISTER_FACTORY(internal, PagedAttentionExtension);
 REGISTER_FACTORY(internal, PA_KV_Reorder);
 REGISTER_FACTORY(internal, PagedGatedDeltaNet);
+REGISTER_FACTORY(internal, PagedGatedDeltaNetGated);
 REGISTER_FACTORY(internal, PagedSelectiveSSM);
 REGISTER_FACTORY(internal, LoraSubgraph);
 REGISTER_FACTORY(internal, LoraSubgraphFused);
@@ -327,6 +329,7 @@ REGISTER_FACTORY(internal, MSDA);
 REGISTER_FACTORY(internal, VLSDPA);
 REGISTER_FACTORY(internal, MOECompressed);
 REGISTER_FACTORY(internal, MoERouterFused);
+REGISTER_FACTORY(internal, MoEScatterReduce);
 REGISTER_FACTORY(internal, GatedDeltaNet);
 REGISTER_FACTORY(internal, SelectiveSSM);
 REGISTER_FACTORY(internal, PagedCausalConv1D);

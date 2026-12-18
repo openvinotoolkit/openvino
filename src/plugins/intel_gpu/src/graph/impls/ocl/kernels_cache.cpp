@@ -32,6 +32,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <exception>
 #include <sstream>
 #include <fstream>
 #include <set>

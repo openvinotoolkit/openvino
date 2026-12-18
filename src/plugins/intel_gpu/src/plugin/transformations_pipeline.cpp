@@ -16,6 +16,8 @@
 #include <vector>
 #include <type_traits>
 
+#include "common_utils/device_queries.hpp"
+#include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
@@ -53,6 +55,7 @@
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
+#include "openvino/op/histc.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/multiply.hpp"
@@ -68,13 +71,16 @@
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "scaled_dot_product_attention_shape_inference.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
+#include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
@@ -91,6 +97,8 @@
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
+#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
+#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -113,6 +121,7 @@
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
+#include "plugin/transformations/fuse_paged_gdn_gates.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
@@ -140,9 +149,12 @@
 #include "plugin/transformations/sdpa_transpose_fusion.hpp"
 #include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
 #include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
+#include "plugin/transformations/sdpa_boolean_mask_to_additive.hpp"
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
+#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
+#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
@@ -185,8 +197,10 @@
 #include "transformations/convert_shapeof.hpp"
 #include "transformations/decompose_reduce_for_false_keepdims.hpp"
 #include "transformations/einsum_decomposition.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/normalize_l2_decomposition.hpp"
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
@@ -473,10 +487,54 @@ static bool should_decompose_sdpa_for_memory_size(size_t max_size,
     return false;
 }
 
-namespace cldnn {
-extern bool query_microkernels_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config);
-extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
-}  // namespace cldnn
+// A static rank-3 SDPA that stays fused on sdpa_ocl instead of the decomposed Gemm + Softmax + Gemm: the DPAS kernel on, an
+// sdpa_ocl_plain_3d_ok() device, f16, non-causal, no mask or one f16 mask of rank >= 2 that leaves the output shape as Q / K / V
+// give it, at most a positive constant scalar scale, one equal static head size that sdpa_ocl_plain_3d_head_ok() accepts.
+// Anything else keeps should_decompose_sdpa_for_memory_size()
+// (docs/sdpa_ocl.md, "Rank-3 plain SDPA").
+static bool is_fused_sdpa_ocl_3d_faster(const cldnn::device_info& info,
+                                        bool dpas_kernel_enabled,
+                                        const std::shared_ptr<const ov::op::v13::ScaledDotProductAttention>& sdpa) {
+    if (!dpas_kernel_enabled || !cldnn::paged_attention::sdpa_ocl_plain_3d_ok(info) || sdpa->get_causal()) {
+        return false;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (sdpa->get_input_element_type(i) != ov::element::f16) {
+            return false;
+        }
+    }
+    const auto inputs = sdpa->get_input_size();
+    if (inputs > 5) {
+        return false;
+    }
+    if (inputs >= 4 && (sdpa->get_input_element_type(3) != ov::element::f16 || sdpa->get_input_partial_shape(3).rank().is_dynamic() ||
+                        sdpa->get_input_partial_shape(3).size() < 2)) {
+        return false;
+    }
+    // A scale is a constant scalar (a jit constant of the kernel); a runtime scale input is another kernel path. sdpa_ocl
+    // needs it positive (SDPAOpt::dpas_sdpa_op_supported()), so any other one keeps the decomposition.
+    if (inputs == 5) {
+        const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->get_input_node_shared_ptr(4));
+        if (!scale || ov::shape_size(scale->get_shape()) != 1 || !(scale->cast_vector<float>()[0] > 0.0F)) {
+            return false;
+        }
+    }
+    const auto& q = sdpa->get_input_partial_shape(0);
+    const auto& k = sdpa->get_input_partial_shape(1);
+    const auto& v = sdpa->get_input_partial_shape(2);
+    if (q.size() != 3 || k.size() != 3 || v.size() != 3 || q[2].is_dynamic() || k[2].is_dynamic() || v[2].is_dynamic()) {
+        return false;
+    }
+    // The GPU shape inference (ov::intel_gpu::op::shape_infer()) leaves the mask out and the kernel takes its queries from Q, so a
+    // mask that broadcasts the output past Q / K / V (more queries or a larger batch) keeps the decomposition.
+    if (inputs >= 4 && ov::op::v13::shape_infer(sdpa.get(), std::vector<ov::PartialShape>{q, k, v})[0] != sdpa->get_output_partial_shape(0)) {
+        return false;
+    }
+    // Only the verified heads: an unaligned head or one outside the DPAS tilings may be refused by sdpa_ocl, and the op
+    // would then run sdpa_opt instead of the decomposition.
+    const auto head_size = q[2].get_length();
+    return head_size == k[2].get_length() && head_size == v[2].get_length() && cldnn::paged_attention::sdpa_ocl_plain_3d_head_ok(head_size);
+}
 
 namespace ov::intel_gpu {
 
@@ -736,7 +794,8 @@ bool TransformationsPipeline::fuse_type_to_convert(const std::shared_ptr<ov::Nod
         // Thus an Abs, Ceil and Clamp nodes should be added before the Convert node for this scenario.
         ov::pass::NodeRegistry reg;
         const auto& in_prec = convert->get_input_element_type(0);
-        auto parent_node = convert->input_value(0).get_node_shared_ptr();
+        // Keep the producer port: input may be a non-default output (e.g. TopK indices).
+        ov::Output<ov::Node> parent_node = convert->input_value(0);
         auto item = precisions.find(in_prec);
         if (item != precisions.end()) {
             // Add convert node for unsupported precision, such as FP64 or INT64
@@ -967,6 +1026,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
         manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
         // The fusion keeps the scales / zero points in the operation layout [N, G]; the kernels read [G, N].
         manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
+        manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
     }
 
     // This Validate is needed for proper data type propagation after applying IncreasePositionIdsPrecision pass
@@ -986,6 +1046,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     manager.run_passes(func);
 }
 
+// NOLINTNEXTLINE(readability-function-size): a long, linear list of pass registrations is acceptable here
 void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
@@ -1069,9 +1130,20 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         for (auto& node : func->get_ops()) {
             ov::enable_constant_folding(node);
             ov::disable_keep_const_precision(node);
+            // Histc counts above 2048 are not exact in f16 and overflow above 65504.
+            if (ov::is_type<ov::op::v17::Histc>(node)) {
+                ov::disable_conversion(node, ov::element::f16);
+            }
         }
 
         manager.register_pass<ov::pass::TransposeMatMul>();
+
+        // Without immad or oneDNN, GroupedMatMul has no native implementation and is decomposed into MatMuls.
+        // 2Dx3D ones with splittable compressed weights are decomposed here, before MarkDequantization, so that each expert
+        // keeps compressed weights; the rest are decomposed later by register_grouped_matmul_decomposition(), as before.
+        if ((!device_info.supports_immad || !config.get_use_onednn()) && !config.get_enable_mlir()) {
+            manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(/*only_compressed_split=*/true);
+        }
 
         manager.register_pass<ov::pass::MarkDequantization>(
             std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2},
@@ -1089,11 +1161,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Also gated on inference precision: GatherMatmul and fused MoE kernels support only f16 activations.
         const bool f16_activations_possible = infer_precision == ov::element::f16 || infer_precision == ov::element::dynamic;
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
-            const std::vector<ov::element::Type> supported_compressed_weights_types{ov::element::u4,
-                                                                                    ov::element::i4,
-                                                                                    ov::element::i8,
-                                                                                    ov::element::u8,
-                                                                                    ov::element::u3};
+            // The weight types the fused MoE primitive takes
+            const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
             manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
                 supported_compressed_weights_types);
 
@@ -1119,7 +1188,19 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
+            manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
         }
+#ifdef OV_GPU_MLIR_BACKEND_LINKED
+        else if (config.get_enable_mlir() && f16_activations_possible) {
+            // Without oneDNN, GroupedMatMulCompressed is executed by MLIR.
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+                ov::intel_gpu::mlir::get_grouped_matmul_compressed_supported_weights_types());
+            pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>([](const std::shared_ptr<const ov::Node>& node) {
+                // MLIR impl only supports 2Dx3D GroupedMatMul
+                return node->get_input_partial_shape(0).rank() != 2;
+            });
+        }
+#endif  // OV_GPU_MLIR_BACKEND_LINKED
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 
@@ -1158,6 +1239,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         type_to_fuse_map empty_fuse_map = {};
 
+        // Normalize Power(x, 0.5) to Sqrt(x) so MVNFusion and RMSFusion match decomposed norms exported with Power(0.5).
+        manager.register_pass<ov::intel_gpu::ConvertPowerHalfToSqrt>();
+
         // fuse softmax, MVN patterns, so that they will not be marked as precision sensitive in ConvertPrecision
         manager.register_pass<ov::pass::SoftmaxFusion>();
         manager.register_pass<ov::pass::MVNFusion>();
@@ -1186,13 +1270,26 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             return !is_decompression_multiply(node, device_info.supports_immad);
         });
 
-        pass_config->set_callback<ov::pass::RMSFusionMatcher>([OV_CAPTURE_CPY_AND_THIS](const_node_ptr& root) -> bool {
-            if (!root->get_input_partial_shape(0).is_static()) {
+        pass_config->set_callback<ov::pass::RMSFusionMatcher>([=, this](const_node_ptr& root) -> bool {
+            // GPU RMS supports only up to 5D (bfyx / bfzyx) layouts; reject dynamic-rank, scalar, or >5D output shapes.
+            const auto& out_shape = root->get_output_partial_shape(0);
+            if (out_shape.rank().is_dynamic() || out_shape.size() == 0 || out_shape.size() > 5) {
+                return true;
+            }
+            const auto& in0_shape = root->get_input_partial_shape(0);
+            if (!in0_shape.is_static()) {
                 return false;
             }
-            const auto& gamma_shape = root->get_input_partial_shape(0).to_shape();
-            const int32_t vec_size = 8;
-            return static_cast<int32_t>((gamma_shape.back() / vec_size)) > static_cast<int32_t>(device_info.max_work_group_size);
+            const auto& gamma_shape = in0_shape.to_shape();
+            constexpr uint64_t vec_size = 8;
+            if (gamma_shape.empty()) {
+                const auto& last_dim = out_shape[out_shape.size() - 1];
+                if (!last_dim.is_static()) {
+                    return false;
+                }
+                return static_cast<uint64_t>(last_dim.get_length()) / vec_size > device_info.max_work_group_size;
+            }
+            return static_cast<uint64_t>(gamma_shape.back()) / vec_size > device_info.max_work_group_size;
         });
         // Last-axis GPU RMS kernels use the same gamma for every normalization row.
         manager.register_pass<ov::pass::RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
@@ -1205,6 +1302,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<DisableFP16CompForQwenImageGatedResidualPattern>();
         }
         manager.register_pass<DisableFP16ComForGPTOSSROPEPattern>();
+        manager.register_pass<DisableFP16CompForGaussianTopK>();
         manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
         manager.register_pass<DisableFP16CompCumSumSinGen>();
         // HiFiGAN matches a strict suffix of the CumSumSinGen chain — skip
@@ -1212,6 +1310,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         pass_config->set_callback<DisableFP16ComSinGenPatternForHiFiGAN>(
             [](const_node_ptr& node) -> bool { return ov::is_conversion_disabled(node, ov::element::f16); });
         manager.register_pass<DisableFP16ComSinGenPatternForHiFiGAN>();
+        // Fuses L2 norms and keeps the last-axis RMS in FP32 as MarkDivWithEps keeps the decomposed norm, except q/k
+        // norms, which run in f16. After FoldRMSTransposes (rebuilds an RMS without the mark) and the Gemma3 marker
+        // (would also mark an RMSFusion RMS feeding the residual of a fused L2 norm).
+        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
+        manager.register_pass<ov::intel_gpu::DisableFP16CompForL2NormRMS>();
         const bool keep_precision_sensitive_in_fp32_1 = true;
         const bool convert_input_output_precision = false;
         const bool store_original_precision_as_rt_attribute = true;
@@ -1225,6 +1328,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // (the intact op requires fp32 scales; it is decomposed later in CommonOptimizations).
         manager.register_pass<ov::intel_gpu::KeepGQAKVScalePrecision>();
         manager.register_pass<ov::intel_gpu::EliminateEmptySelectiveSSM>();
+
+        // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
+        // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
+        const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
+        if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
+            manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+            manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
+        }
 
         manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                           empty_fuse_map,
@@ -1241,6 +1352,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Fuse dynamic padding before CommonOptimizations decomposes its shape arithmetic.
         manager.register_pass<ov::intel_gpu::DynamicSamePaddingFusion>();
         manager.register_pass<ov::intel_gpu::FuseGroupedDepthToSpace>();
+        // CommonOptimizations decomposes an SDPA with a boolean mask: the kernels take an additive mask.
+        // Give them one so the node stays fused.
+        if (config.get_enable_sdpa_optimization()) {
+            manager.register_pass<ov::intel_gpu::SDPABooleanMaskToAdditive>();
+        }
         manager.register_pass<ov::pass::CommonOptimizations>();
         pass_config->disable<ov::pass::GroupQueryAttentionDecomposition>();
         // After CommonOptimizations: ShapeOf consumers of static branches are folded and do not block batching
@@ -1304,14 +1420,16 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 }
             }
 
-            // KVCache layout with default attention -
-            // k: [num_blocks, num_kv_heads, head_size, block_size(16)]
+            // KVCache layout with default attention (token-major K on every device and for every kind of page,
+            // paged_attention.hpp) -
+            // k: [num_blocks, num_kv_heads, block_size(16), head_size]
             // v: [num_blocks, num_kv_heads, block_size(16), head_size]
             // KVCache layout with XAttention -
             // k: [num_blocks, num_kv_heads, block_size(256), head_size]
             // v: [num_blocks, num_kv_heads, block_size(256), head_size]
-            ov::pass::ConvertPagedAttnInputs::KVCacheConfig kv_cache_config;
             const auto key_cache_quant_mode = config.get_key_cache_quant_mode();
+
+            ov::pass::ConvertPagedAttnInputs::KVCacheConfig kv_cache_config;
             auto kv_cache_precision = config.get_kv_cache_precision();
             // Plain PA already falls back to compressed KV cache for BY_TOKEN on GPU.
             // XAttention builds its dedicated KV layout in this pass, so normalize the
@@ -1327,7 +1445,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 kv_cache_config.keyCacheDimOrder = {0, 1, 2, 3};  //  default dim order of [num_blocks, num_kv_heads, block_size, head_size]
             } else {
                 kv_cache_config.keyCacheBlockSize = cldnn::paged_attention::block_size;
-                kv_cache_config.keyCacheDimOrder = {0, 1, 3, 2};
+                kv_cache_config.keyCacheDimOrder = {0, 1, 2, 3};
             }
             kv_cache_config.keyCacheQuantBychannel = (key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL);
             kv_cache_config.keyCacheGroupSize = (key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL) ? 16 : 0;
@@ -1357,8 +1475,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                             block_size);
                             block_size += (block_size / kv_sub_block_size) * infer_precision.size() * 2;
                         } else if (precision == ov::element::i4 || precision == ov::element::u4) {
-                            // INT4 BY_CHANNEL with {0,1,3,2}: block_size is innermost dim (packed)
-                            // Pack 16 u4 tokens → 8 bytes, plus scale/zp = 4 bytes → 12 bytes per column
+                            // INT4 BY_CHANNEL: a channel's 16 u4 tokens take 8 bytes, plus its scale/zp (4 bytes in f16):
+                            // the page is [16 tokens][head_size / 2] bytes, then the per-channel pairs (paged_attention.hpp)
                             block_size = block_size / 2 + infer_precision.size() * 2;
                         }
                     } else {
@@ -1406,6 +1524,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
 
             auto sdpa = ov::as_type_ptr<const ov::op::v13::ScaledDotProductAttention>(node);
+
+            // The SDPA kernels take an integer key or value only as a compressed KV cache, which
+            // carries scale operands this op does not have. Decompose instead, which converts it
+            // to the query's type as the op specification defines.
+            if (ov::op::util::sdpa_has_integer_kv(*sdpa)) {
+                return false;
+            }
+
             // TODO: sdpa_opt is not supporting sink_input for 1st token case yet
             constexpr size_t sink_idx = cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::SINK;
             if (sdpa->get_input_size() > sink_idx && !device_info.supports_immad) {
@@ -1422,7 +1548,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 return false;
             }
 
-            // - The attn mask type of SDPA should be fp16 or bf16
+            // - SDPABooleanMaskToAdditive normally rewrites a boolean mask to the additive form before this runs;
+            //   a boolean mask that still reaches here is decomposed, since the kernels read the mask as 16-bit floats.
             if (!sdpa->get_causal() && sdpa->get_input_size() >= 4 && sdpa->get_input_element_type(3) == ov::element::boolean) {
                 return false;
             }
@@ -1438,18 +1565,22 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 return false;
             }
 
-            // sdpa_opt will be selected for 3d-tensor sdpa.
+            // sdpa_opt will be selected for 3d-tensor sdpa, except where it stays fused on sdpa_ocl (is_fused_sdpa_ocl_3d_faster()).
             // sdpa_opt has performance issue on GPUs with XMX. If memory size allows, it is preferrable to decompose sdpa.
             // If intermediate buffer is expected to be very large, we need to use sdpa_opt to be functional.
             const auto max_size = m_context->get_engine().get_max_memory_size();
-            if (device_info.supports_immad && should_decompose_sdpa_for_memory_size(max_size, sdpa)) {
+            if (device_info.supports_immad && !is_fused_sdpa_ocl_3d_faster(device_info, config.get_enable_sdpa_micro(), sdpa) &&
+                should_decompose_sdpa_for_memory_size(max_size, sdpa)) {
                 GPU_DEBUG_TRACE << " Expect sdpa_usage with systolic-arry architectures. mem size is decomposable. Q*K size : query " << query_ps
                                 << " key " << key_ps << " dt " << sdpa->get_element_type().size() << std::endl;
                  return false;
-             }
+            }
 
             const auto head_size = static_cast<uint64_t>(query_ps[query_ps.size() - 1].get_length());
-            if (device_info.supports_immad && cldnn::query_microkernels_supported(m_context->get_engine(), config) && head_size <= 256) {
+            // The DPAS SDPA kernel serves the op: sdpa_ocl on its lane (no oneDNN microkernel support needed). Other XMX
+            // devices (xe_hp, unknown arch) take the rules below. The 256 limit is not sdpa_ocl's (it serves heads up to
+            // 512); raising it would change which models keep SDPA fused.
+            if (device_info.supports_immad && cldnn::paged_attention::sdpa_ocl_selected(device_info) && head_size <= 256) {
                 return true;
             }
 
@@ -1886,7 +2017,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.set_per_pass_validation(false);
 
         manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
-        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
         manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(device_info.supports_immad);
@@ -1995,6 +2125,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
 
         manager.register_pass<ov::intel_gpu::ConvertConvolutionToInternal>();
+        manager.register_pass<ov::intel_gpu::FusePagedGatedDeltaNetGates>();
 
         // This pass should be done after asymmetric quantization matching as it can move zp subtraction upper in the graph
         manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMovPerChannel>();
