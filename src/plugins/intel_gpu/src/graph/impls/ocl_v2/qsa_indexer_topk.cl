@@ -8,7 +8,7 @@
 // A work-group of QSA_TOPK_WG subgroups jointly selects the top-k blocks of one token row: score descending, block
 // id ascending as tie-break, written in ASCENDING block order. The k-th largest order-preserving uint key is found by
 // an (NT + 1)-ary count search: each probe counts the keys >= NT evenly spaced thresholds in one pass over the row and
-// one barrier (per-subgroup partials are double-buffered in SLM and reduced redundantly by every work-item), so 32 key
+// one barrier (per-subgroup partials are double-buffered in SLM and reduced redundantly by every subgroup), so 32 key
 // bits take ceil(32 / log2(NT + 1)) probes. The keys of the row live in registers (QSA_TOPK_REG_KEYS per lane); a row
 // that does not fit rescans global memory on every probe, with the same result. Subgroup s owns the contiguous block
 // range [s*chunk, (s+1)*chunk) and lane l of it the contiguous run of chunk/SG keys starting at l * chunk/SG, so every
@@ -183,11 +183,15 @@ KERNEL(qsa_indexer_topk)(const __global float* block_scores,            // [row_
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
+        // lane t adds the partials of subgroups t, t + SG, ..., then the subgroup reduces them
         uint8 tot = (uint8)(0);
-        for (uint t = 0; t < WGN; t++) {
+        for (uint t = lane; t < WGN; t += QSA_SG) {
             tot += vload8(0, &slm_cnt[slot][t][0]);
         }
-        const uint tc[8] = {tot.s0, tot.s1, tot.s2, tot.s3, tot.s4, tot.s5, tot.s6, tot.s7};
+        uint tc[8] = {tot.s0, tot.s1, tot.s2, tot.s3, tot.s4, tot.s5, tot.s6, tot.s7};
+        unroll_for (uint i = 0; i < QSA_NT; i++) {
+            tc[i] = sub_group_reduce_add(tc[i]);
+        }
         uint nlo = lo, nhi = hi;
         bool below = false;
         unroll_for (uint i = 0; i < QSA_NT; i++) {
