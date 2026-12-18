@@ -95,6 +95,12 @@ public:
     }
 };
 
+class CacheTestExecutor : public ov::threading::ITaskExecutor {
+public:
+    MOCK_METHOD(void, run, (ov::threading::Task), (override));
+    MOCK_METHOD(void, run_and_wait, (const std::vector<ov::threading::Task>&), (override));
+};
+
 std::vector<std::shared_ptr<kernel_string>> make_sources(size_t count) {
     std::vector<std::shared_ptr<kernel_string>> sources;
     for (size_t i = 0; i < count; ++i) {
@@ -170,6 +176,26 @@ TEST(kernels_cache_lifecycle, failed_initialization_is_retried_and_reset_reuses_
     EXPECT_EQ(cache.compile(params, make_sources(1)).at(params).size(), 1u);
     cache.reset();
     EXPECT_EQ(cache.compile(params, make_sources(1)).at(params).size(), 1u);
+}
+
+TEST(kernels_cache_lifecycle, builder_initialization_failure_prevents_batch_dispatch) {
+    StrictMock<CacheTestEngine> engine;
+    auto executor = std::make_shared<StrictMock<CacheTestExecutor>>();
+    EXPECT_CALL(engine, create_kernel_builder())
+        .Times(1).WillOnce(Throw(std::runtime_error("builder creation failed")));
+    EXPECT_CALL(*executor, run(_)).Times(0);
+    EXPECT_CALL(*executor, run_and_wait(_)).Times(0);
+
+    kernels_cache cache(engine, ExecutionConfig{}, 0, executor);
+    kernel_impl_params params;
+    cache.add_kernels_source(params, make_sources(8));
+    try {
+        cache.build_all();
+        FAIL() << "Expected builder initialization to fail";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "builder creation failed");
+    }
+    EXPECT_THROW(cache.get_kernels(params), ov::Exception);
 }
 
 TEST(kernels_cache_lifecycle, parallel_failures_rethrow_first_batch) {

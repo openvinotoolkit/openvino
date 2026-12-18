@@ -3,6 +3,7 @@
 //
 
 #include "kernels_cache.hpp"
+#include <algorithm>
 #include <regex>
 
 #ifdef ENABLE_CM_FOR_GPU
@@ -460,6 +461,11 @@ void kernels_cache::build_all() {
     {
         std::lock_guard<std::mutex> lock(_mutex);
         get_program_source(_kernels_code, &batches);
+    }
+
+    // Fail before dispatching any batches if the builder cannot be initialized.
+    if (std::any_of(batches.begin(), batches.end(), [](const batch_program& batch) { return batch.kernels_counter != 0; })) {
+        get_builder();
     }
 
     // build_batch crashes randomly when threaded while running from a Microsoft Store app
