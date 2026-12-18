@@ -169,8 +169,14 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
             stateAt[layer][column] = allocate(c.bytes);
             if (c.paged) {
                 paged = &c;
+                continue;
+            }
+            m_flatStates.emplace_back(stateAt[layer][column], c.bytes);
+            const auto ring = m.kvRing.find(c.name);
+            if (ring == m.kvRing.end()) {
+                m_flatStateWithoutRing = true;
             } else {
-                m_flatStates.emplace_back(stateAt[layer][column], c.bytes);
+                m_rings.emplace(ring->first, ring->second);
             }
         }
     }
@@ -229,30 +235,16 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
 }
 
 bool TableContract::stateHolds(std::size_t pos, std::size_t ringHigh) const {
-    const auto& m = m_package.manifest();
-    for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
-        if (m.kvSource[layer] != layer) {
-            continue;  // the state is its source's
-        }
-        for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
-            const auto& c = m.perLayer[column];
-            if (c.kind != PerLayerKind::State || c.paged) {
-                continue;
-            }
-            const auto ring = m.kvRing.find(c.name);
-            if (ring == m.kvRing.end()) {
-                return false;
-            }
-            if (pos == 0) {
-                continue;  // nothing before position 0 is read
-            }
-            const std::uint64_t low = pos > ring->second.window ? pos - ring->second.window : 0;
-            if (low + ring->second.length < ringHigh) {
-                return false;
-            }
-        }
+    if (m_flatStateWithoutRing) {
+        return false;
     }
-    return true;
+    if (pos == 0) {
+        return true;  // nothing before position 0 is read
+    }
+    return std::all_of(m_rings.begin(), m_rings.end(), [&](const auto& ring) {
+        const std::uint64_t low = pos > ring.second.window ? pos - ring.second.window : 0;
+        return low + ring.second.length >= ringHigh;
+    });
 }
 
 bool TableContract::prefillKvOnly() const {

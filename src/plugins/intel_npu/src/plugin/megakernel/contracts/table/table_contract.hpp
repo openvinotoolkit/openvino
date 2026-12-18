@@ -89,8 +89,10 @@ private:
     std::unique_ptr<PageDirectory> m_directory;                 // how the kernels find the pages of m_kv
     std::unique_ptr<KvPool> m_kv;                               // null when the model has no paged state
     std::vector<std::pair<void*, std::uint64_t>> m_flatStates;  // the states that are not paged: memory and bytes
-    void* m_ones = nullptr;                                     // f16 1.0, for the kernels' `ones` parameters
-    std::map<std::string, void*> m_io;  // the session's buffers the host reads or writes: tokens, logits
+    bool m_flatStateWithoutRing = false;    // a state that is not paged and is no ring: it cannot be rewound
+    std::map<std::string, KvRing> m_rings;  // the states that are rings, by column name
+    void* m_ones = nullptr;                 // f16 1.0, for the kernels' `ones` parameters
+    std::map<std::string, void*> m_io;      // the session's buffers the host reads or writes: tokens, logits
     std::vector<BoundKernel> m_kernels;
 };
 
