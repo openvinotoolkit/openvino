@@ -52,6 +52,8 @@
 // to access and change C pooling primitive desc internal padding field
 
 #if defined(OPENVINO_ARCH_X86_64)
+#    include <cpu/x64/cpu_isa_traits.hpp>
+
 #    include "utils/precision_support.h"
 #endif
 
@@ -635,11 +637,40 @@ bool Pooling::canFuse(const NodePtr& node) const {
         return false;
     }
 #if defined(OPENVINO_ARCH_X86_64)
-    // Workaround: on x64 without AVX2, oneDNN falls back to ref_pooling, whose ker_avg applies quantization
-    // post-ops once and ref_post_ops applies them a second time (thirdparty/onednn/src/cpu/ref_pooling.cpp).
+    // Workaround: oneDNN's ref_pooling applies quantization post-ops twice for average pooling (ker_avg and
+    // ref_post_ops in thirdparty/onednn/src/cpu/ref_pooling.cpp). Keep FakeQuantize separate whenever x64
+    // falls back to ref_pooling:
+    // 1. Below AVX2 (no AVX2/AVX-512 JIT pooling available).
+    // 2. On AVX2-only (without AVX-512) for i8/u8 AvgPool whose min(in, out) element count is smaller than
+    //    one AVX2 vector (32 / dst_type_size), where jit_uni_i8i8_pooling<avx2> rejects safe_load_n_store.
     // Remove this guard once oneDNN's ref_pooling no longer double-applies quantization post-ops.
-    if (getAlgorithm() == Algorithm::PoolingAvg && !hasAvx2Support()) {
-        return false;
+    if (getAlgorithm() == Algorithm::PoolingAvg) {
+        if (!hasAvx2Support()) {
+            return false;
+        }
+        if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core) &&
+            any_of(getOriginalInputPrecisionAtPort(0), ov::element::i8, ov::element::u8)) {
+            const auto& inShapeForSel = getInputShapeAtPort(0);
+            const auto& outShapeForSel = getOutputShapeAtPort(0);
+            if (inShapeForSel.isDynamic() || outShapeForSel.isDynamic()) {
+                return false;
+            }
+            const auto& inDims = inShapeForSel.getStaticDims();
+            const auto& outDims = outShapeForSel.getStaticDims();
+            if (inDims.size() == outDims.size() && inDims.size() >= 3) {
+                size_t minElems = inDims[0] * inDims[1];
+                for (size_t i = 2; i < inDims.size(); ++i) {
+                    minElems *= std::min(inDims[i], outDims[i]);
+                }
+                const auto dstPrc = node->getOriginalOutputPrecisionAtPort(0);
+                const auto effectiveDstSize =
+                    any_of(dstPrc, ov::element::bf16, ov::element::f16) ? sizeof(float) : dstPrc.size();
+                constexpr size_t avx2Vlen = 32;
+                if (effectiveDstSize > 0 && minElems < avx2Vlen / effectiveDstSize) {
+                    return false;
+                }
+            }
+        }
     }
 #endif
 #if defined(OV_CPU_WITH_ACL)
