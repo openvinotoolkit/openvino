@@ -143,6 +143,11 @@ bool SDPABase::has_per_channel_compressed_kv(const kernel_impl_params& params) {
     if (!desc->is_kv_compressed) {
         return false;
     }
+    // Scales combined with zero points ([.., 2] pairs) are per token: DynamicQuantize combines them over a grouped dim
+    // only. At a KV length of 1 their [B, H, 1, 2] tensor would pass the shape check below.
+    if (desc->quantization_attributes.output_storage_type != ov::op::internal::DynamicQuantize::OutputStorageType::Planar) {
+        return false;
+    }
     // The attribute decides when it says so (the scale shapes may be dynamic at build time): a head dim that is not
     // grouped means a scale per channel. Per-token compression always groups it.
     const auto& group_sizes = desc->quantization_attributes.group_sizes;

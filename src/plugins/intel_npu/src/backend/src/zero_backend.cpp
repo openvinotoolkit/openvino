@@ -45,7 +45,7 @@ bool ZeroEngineBackend::isCommandQueueQosExtSupported() const {
     return _initStruct->isCommandQueueQosSupported();
 }
 
-const std::shared_ptr<IDevice> ZeroEngineBackend::getDevice() const {
+const std::shared_ptr<IEngineDevice> ZeroEngineBackend::getDevice() const {
     if (_devices.empty()) {
         _logger.debug("ZeroEngineBackend - getDevice() returning empty list");
         return {};
@@ -55,7 +55,7 @@ const std::shared_ptr<IDevice> ZeroEngineBackend::getDevice() const {
     }
 }
 
-const std::shared_ptr<IDevice> ZeroEngineBackend::getDevice(const std::string& name) const {
+const std::shared_ptr<IEngineDevice> ZeroEngineBackend::getDevice(const std::string& name) const {
     // sanity check. are we off-device?
     // return empty device for off-device compilation case
     if (_devices.empty()) {

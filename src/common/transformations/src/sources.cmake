@@ -11,6 +11,7 @@ set(COMMON_OPTIMIZATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/add_fake_quantize_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/align_eltwise_input_ranks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/augru_cell_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/avg_pool_to_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/batch_to_space_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/binarize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/broadcast_elementwise_fusion.cpp
@@ -120,6 +121,7 @@ set(COMMON_OPTIMIZATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/space_to_batch_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/split_concat_pair_to_interpolate_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/split_squeeze_concat_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/stacked_weighted_sum_to_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/strided_slice_reshape_concat_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/strides_optimization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/subtract_fusion.cpp
