@@ -256,8 +256,7 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTen
         auto& stored_tensor = device_bank.storage.at(uid);
 
         // A shared weight is not allocated nor copied: its view over the shared source is the stored tensor.
-        // The view does not own its source: the owner of the shared sources outlives the bank (every compiled model
-        // using this bank holds it, the owner is destroyed after them).
+        // The view owns its source: the source lives as long as the bank keeps the view.
         if (auto weight_ctx = lt.get_weight_sharing_ctx()) {
             stored_tensor.tensor = lt.eval();
             {

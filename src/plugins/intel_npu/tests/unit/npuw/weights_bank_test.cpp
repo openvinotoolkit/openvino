@@ -21,6 +21,7 @@
 #include "fake_npu_remote_context.hpp"
 #include "lazy_tensor.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -163,8 +164,10 @@ private:
 
 // A mapped model mutated by SHARED_WEIGHTS like LLMCompiledModel does: a page-aligned mapped constant (shared as it
 // is), an unaligned mapped constant and a heap constant (both copied into shared sources).
+// in_weights_file: the constants have a weightless cache attribute (their offset in the weights file), as the
+// constants of a model read from IR.
 struct SharedWeightsModel {
-    explicit SharedWeightsModel(size_t page_size) : file(4 * page_size) {
+    explicit SharedWeightsModel(size_t page_size, bool in_weights_file = true) : file(4 * page_size) {
         // 3D: the Concat transformation (util::concat) works on 3D tensors
         const ov::Shape shape{1, 1, page_size};
         auto aligned = file.make_constant(shape, page_size);
@@ -173,6 +176,14 @@ struct SharedWeightsModel {
         aligned->set_friendly_name("aligned");
         unaligned->set_friendly_name("unaligned");
         heap->set_friendly_name("heap");
+        if (in_weights_file) {
+            for (const auto& [constant, offset] : {std::make_pair(aligned, page_size),
+                                                   std::make_pair(unaligned, 2 * page_size + 2),
+                                                   std::make_pair(heap, size_t{0})}) {
+                constant->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+                    ov::WeightlessCacheAttribute(constant->get_byte_size(), offset, constant->get_element_type());
+            }
+        }
 
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, shape);
         auto add1 = std::make_shared<ov::op::v1::Add>(input, aligned);
@@ -188,10 +199,6 @@ struct SharedWeightsModel {
 
         shared_weights =
             ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(model, std::string("NPU,GPU"));
-        // As LLMCompiledModel: keep the mapping alive, the context holds it weakly
-        for (const auto& [source_id, source] : shared_weights.context->m_cache_sources) {
-            mapped_sources.emplace(source_id, source.m_weights.lock());
-        }
     }
 
     std::shared_ptr<ov::op::v0::Constant> constant(const std::string& name) const {
@@ -212,8 +219,16 @@ struct SharedWeightsModel {
     std::shared_ptr<ov::Model> model;
     std::map<std::string, std::vector<uint8_t>> expected_data;
     ov::intel_npu::transformations::SharedWeightsResult shared_weights;
-    std::unordered_map<ov::weight_sharing::DataID, ov::weight_sharing::WeightBuffer> mapped_sources;
 };
+
+// The source buffer of each shared constant of the model, observed weakly
+std::map<std::string, std::weak_ptr<ov::AlignedBuffer>> observe_sources(const SharedWeightsModel& shared) {
+    std::map<std::string, std::weak_ptr<ov::AlignedBuffer>> sources;
+    for (const auto& name : {"aligned", "unaligned", "heap"}) {
+        sources[name] = ov::weight_sharing::Extension::get_constant_source_buffer(*shared.constant(name));
+    }
+    return sources;
+}
 
 const std::vector<std::string> shared_constant_names{"aligned", "unaligned", "heap"};
 
@@ -502,9 +517,64 @@ TEST(SharedWeightLazyTensorTest, SharedConstEvaluatesToViewOverItsSource) {
             EXPECT_EQ(weight_ctx->m_runtime_sources.count(source_id), 1u);
         }
 
-        // REQUIREMENT: a shared Const stays evaluable after detach (the owner keeps the sources alive)
+        // REQUIREMENT: a shared Const stays evaluable after detach while its source is alive
         lt.detach();
         EXPECT_EQ(lt.eval().data(), constant->get_data_ptr());
+    }
+}
+
+TEST(SharedWeightLazyTensorTest, SharedConstViewOwnsItsSource) {
+    using ov::npuw::weights::LazyTensor;
+
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    auto shared = std::make_unique<SharedWeightsModel>(page_size);
+    const auto expected_data = shared->expected_data;
+    auto sources = observe_sources(*shared);
+
+    std::map<std::string, ov::Tensor> views;
+    for (const auto& name : shared_constant_names) {
+        LazyTensor lt(shared->constant(name), shared->shared_weights.context);
+        views[name] = lt.eval();
+        lt.detach();
+    }
+    // The model, the copies and the mapping helper are gone: only the views remain
+    shared.reset();
+
+    for (const auto& name : shared_constant_names) {
+        SCOPED_TRACE(name);
+        // REQUIREMENT: a view keeps its source alive and valid
+        EXPECT_FALSE(sources.at(name).expired());
+        EXPECT_EQ(read_u8(views.at(name)), expected_data.at(name));
+    }
+    views.clear();
+    for (const auto& name : shared_constant_names) {
+        SCOPED_TRACE(name);
+        // REQUIREMENT: the source is released with its last view
+        EXPECT_TRUE(sources.at(name).expired());
+    }
+}
+
+TEST(SharedWeightLazyTensorTest, SharedConstNotInWeightsFileKeepsSourceForExport) {
+    using ov::npuw::weights::LazyTensor;
+
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    for (const bool in_weights_file : {true, false}) {
+        SCOPED_TRACE(in_weights_file ? "in weights file" : "not in weights file");
+        auto shared = std::make_unique<SharedWeightsModel>(page_size, in_weights_file);
+        const auto expected = shared->expected_data.at("heap");
+        const auto sources = observe_sources(*shared);
+        LazyTensor lt(shared->constant("heap"), shared->shared_weights.context);
+        shared.reset();
+        lt.detach();
+
+        if (in_weights_file) {
+            // REQUIREMENT: a constant with an offset in the weights file needs no data for export: released
+            EXPECT_TRUE(sources.at("heap").expired());
+        } else {
+            // REQUIREMENT: a constant not in the weights file keeps its source for export (instead of a copy)
+            ASSERT_FALSE(sources.at("heap").expired());
+            EXPECT_EQ(read_u8(lt.eval()), expected);
+        }
     }
 }
 
@@ -585,6 +655,51 @@ TEST_P(WeightsBankTest, SharedConstantsAreAdoptedWithoutAllocation) {
         EXPECT_EQ(bank_context->m_runtime_sources.size(), 2u + uids.size());
         EXPECT_EQ(stat_after.created_host_tensors - stat_before.created_host_tensors, uids.size());
     }
+}
+
+TEST_P(WeightsBankTest, CopiesAreReleasedWhenNoBankTensorViewsThem) {
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    auto shared = std::make_unique<SharedWeightsModel>(page_size);
+    const auto context = shared->shared_weights.context;
+    const auto expected_data = shared->expected_data;
+    const auto sources = observe_sources(*shared);
+    TestBank bank_instance(m_core, device, "release-bank", std::make_shared<ov::weight_sharing::Context>());
+
+    // "heap" is stored as it is, "aligned" and "unaligned" only through a transformation
+    const auto heap_uid = bank_instance.registerLT(LazyTensor(shared->constant("heap"), context), device);
+    const auto concat_uid = bank_instance.registerLT(LazyTensor({LazyTensor(shared->constant("aligned"), context),
+                                                                 LazyTensor(shared->constant("unaligned"), context)},
+                                                                0),
+                                                     device);
+    // As after the construction of LLMCompiledModel: the models and the copies are released, the registered
+    // LazyTensors hold their constants until they are evaluated
+    shared.reset();
+    for (const auto& [name, source] : sources) {
+        EXPECT_FALSE(source.expired()) << name;
+    }
+
+    bank_instance.evaluate_and_allocate();
+
+    // REQUIREMENT: a shared source used only through a transformation is released once the transformation is evaluated
+    EXPECT_TRUE(sources.at("aligned").expired());
+    EXPECT_TRUE(sources.at("unaligned").expired());
+    if (device == "CPU") {
+        // REQUIREMENT: a shared source stored as it is lives as long as the bank keeps its view
+        EXPECT_FALSE(sources.at("heap").expired());
+    } else {
+        // The device bank stores a copy in the device memory: the shared source is released
+        EXPECT_TRUE(sources.at("heap").expired());
+    }
+
+    EXPECT_EQ(read_u8(bank_instance.get(heap_uid, device)), expected_data.at("heap"));
+    auto expected_concat = expected_data.at("aligned");
+    expected_concat.insert(expected_concat.end(),
+                           expected_data.at("unaligned").begin(),
+                           expected_data.at("unaligned").end());
+    EXPECT_EQ(read_u8(bank_instance.get(concat_uid, device)), expected_concat);
 }
 
 TEST_P(WeightsBankTest, SharedWeightContextIsMergedIntoBankContext) {
