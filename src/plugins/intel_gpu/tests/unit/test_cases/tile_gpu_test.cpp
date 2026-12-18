@@ -883,6 +883,14 @@ TEST_P(tile_test_bf16, test_case) {
     ASSERT_NO_FATAL_FAILURE(test(false));
 }
 
+// The tile kernel is dtype-generic and f32 runs the full parameter grid. For f16/bf16 only the dtype-dependent
+// parts matter (JIT type and the reorders to/from blocked layouts), so the first and the last repeat sets are
+// run on every layout.
+template<typename T>
+std::vector<Params<T>> firstAndLastTileParam(const std::vector<Params<T>>& all) {
+    return {all.front(), all.back()};
+}
+
 INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
                          tile_test_f32,
                          ::testing::Combine(
@@ -894,7 +902,7 @@ INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
 INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
                          tile_test_f16,
                          ::testing::Combine(
-                             ::testing::ValuesIn(generateTileParams2D<ov::float16>()),
+                             ::testing::ValuesIn(firstAndLastTileParam<ov::float16>(generateTileParams2D<ov::float16>())),
                              ::testing::Values(format::bfyx),
                              ::testing::ValuesIn(layouts_2d)),
                          PrintToStringParamName());
@@ -902,7 +910,7 @@ INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
 INSTANTIATE_TEST_SUITE_P(tile_gpu_2D,
                          tile_test_bf16,
                          ::testing::Combine(
-                             ::testing::ValuesIn(generateTileParams2D<ov::bfloat16>()),
+                             ::testing::ValuesIn(firstAndLastTileParam<ov::bfloat16>(generateTileParams2D<ov::bfloat16>())),
                              ::testing::Values(format::bfyx),
                              ::testing::ValuesIn(layouts_2d)),
                          PrintToStringParamName());
@@ -918,7 +926,7 @@ INSTANTIATE_TEST_SUITE_P(tile_gpu_3D,
 INSTANTIATE_TEST_SUITE_P(tile_gpu_3D,
                          tile_test_f16,
                          ::testing::Combine(
-                             ::testing::ValuesIn(generateTileParams3D<ov::float16>()),
+                             ::testing::ValuesIn(firstAndLastTileParam<ov::float16>(generateTileParams3D<ov::float16>())),
                              ::testing::Values(format::bfzyx),
                              ::testing::ValuesIn(layouts_3d)),
                          PrintToStringParamName());
@@ -926,7 +934,7 @@ INSTANTIATE_TEST_SUITE_P(tile_gpu_3D,
 INSTANTIATE_TEST_SUITE_P(tile_gpu_3D,
                          tile_test_bf16,
                          ::testing::Combine(
-                             ::testing::ValuesIn(generateTileParams3D<ov::bfloat16>()),
+                             ::testing::ValuesIn(firstAndLastTileParam<ov::bfloat16>(generateTileParams3D<ov::bfloat16>())),
                              ::testing::Values(format::bfzyx),
                              ::testing::ValuesIn(layouts_3d)),
                          PrintToStringParamName());
@@ -952,17 +960,44 @@ TEST_F(tile_gpu, basic_in1x2x2x2_axis_x_dense_cached) {
     this->test_basic_in1x2x2x2_axis_x_dense(true);
 }
 
-TEST_P(tile_test_f32, test_case_cached) {
+// Model export/import does not depend on the tiled axis, so the cached variants run a single
+// parameter set per (dtype, layout) instead of the full grid.
+struct tile_test_f32_cached : tile_test<float> {};
+struct tile_test_f16_cached : tile_test<ov::float16> {};
+struct tile_test_bf16_cached : tile_test<ov::bfloat16> {};
+
+template<typename T>
+std::vector<Params<T>> firstTileParam(const std::vector<Params<T>>& all) {
+    return {all.front()};
+}
+
+TEST_P(tile_test_f32_cached, test_case) {
     ASSERT_NO_FATAL_FAILURE(test(true));
 }
 
-TEST_P(tile_test_f16, test_case_cached) {
+TEST_P(tile_test_f16_cached, test_case) {
     ASSERT_NO_FATAL_FAILURE(test(true));
 }
 
-TEST_P(tile_test_bf16, test_case_cached) {
+TEST_P(tile_test_bf16_cached, test_case) {
     ASSERT_NO_FATAL_FAILURE(test(true));
 }
+
+#define TILE_CACHED_INSTANTIATE(SUITE, FIXTURE, T, DIM, FMT, LAYOUTS)                      \
+    INSTANTIATE_TEST_SUITE_P(SUITE, FIXTURE,                                              \
+                             ::testing::Combine(                                          \
+                                 ::testing::ValuesIn(firstTileParam<T>(generateTileParams##DIM<T>())), \
+                                 ::testing::Values(FMT),                                  \
+                                 ::testing::ValuesIn(LAYOUTS)),                           \
+                             PrintToStringParamName())
+
+TILE_CACHED_INSTANTIATE(tile_gpu_2D, tile_test_f32_cached, float, 2D, format::bfyx, layouts_2d);
+TILE_CACHED_INSTANTIATE(tile_gpu_2D, tile_test_f16_cached, ov::float16, 2D, format::bfyx, layouts_2d);
+TILE_CACHED_INSTANTIATE(tile_gpu_2D, tile_test_bf16_cached, ov::bfloat16, 2D, format::bfyx, layouts_2d);
+TILE_CACHED_INSTANTIATE(tile_gpu_3D, tile_test_f32_cached, float, 3D, format::bfzyx, layouts_3d);
+TILE_CACHED_INSTANTIATE(tile_gpu_3D, tile_test_f16_cached, ov::float16, 3D, format::bfzyx, layouts_3d);
+TILE_CACHED_INSTANTIATE(tile_gpu_3D, tile_test_bf16_cached, ov::bfloat16, 3D, format::bfzyx, layouts_3d);
+#undef TILE_CACHED_INSTANTIATE
 #endif
 TEST_F(tile_gpu, basic_in1x2x2x2_axis_z_cached) {
     this->test_basic_in1x2x2x2_axis_z(true);

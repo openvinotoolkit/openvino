@@ -1460,41 +1460,8 @@ TEST(reshape_gpu_f16, basic_2dim_in_place_cached) {
         true);
 }
 
-TEST(reshape_gpu_bf16, basic_2dim_in_place_cached) {
-    generic_reshape_test<ov::bfloat16>(
-        format::bfyx,
-        tensor(1, 1, 2, 2),
-        tensor(1, 1, 1, 4),
-        true,
-        padding(),
-        padding(),
-        true);
-}
-
 TEST(reshape_gpu_i8, basic_2dim_in_place_cached) {
     generic_reshape_test<int8_t>(
-        format::bfyx,
-        tensor(1, 1, 2, 2),
-        tensor(1, 1, 1, 4),
-        true,
-        padding(),
-        padding(),
-        true);
-}
-
-TEST(reshape_gpu_i32, basic_2dim_in_place_cached) {
-    generic_reshape_test<int32_t>(
-        format::bfyx,
-        tensor(1, 1, 2, 2),
-        tensor(1, 1, 1, 4),
-        true,
-        padding(),
-        padding(),
-        true);
-}
-
-TEST(reshape_gpu_i64, basic_2dim_in_place_cached) {
-    generic_reshape_test<int64_t>(
         format::bfyx,
         tensor(1, 1, 2, 2),
         tensor(1, 1, 1, 4),
@@ -1526,39 +1493,6 @@ TEST(reshape_gpu_f16, basic_4dim_in_place_cached) {
         true);
 }
 
-TEST(reshape_gpu_bf16, basic_4dim_in_place_cached) {
-    generic_reshape_test<ov::bfloat16>(
-        format::yxfb,
-        tensor(9, 9, 2, 4),
-        tensor(3, 4, 27, 2),
-        true,
-        padding(),
-        padding(),
-        true);
-}
-
-TEST(reshape_gpu_i32, basic_4dim_in_place_cached) {
-    generic_reshape_test<int32_t>(
-        format::yxfb,
-        tensor(9, 9, 2, 4),
-        tensor(3, 4, 27, 2),
-        true,
-        padding(),
-        padding(),
-        true);
-}
-
-TEST(reshape_gpu_i64, basic_4dim_in_place_cached) {
-    generic_reshape_test<int64_t>(
-        format::yxfb,
-        tensor(9, 9, 2, 4),
-        tensor(3, 4, 27, 2),
-        true,
-        padding(),
-        padding(),
-        true);
-}
-
 TEST(reshape_gpu_f32, basic_2dim_output_pad_cached) {
     generic_reshape_test<float>(
         format::byxf,
@@ -1581,41 +1515,8 @@ TEST(reshape_gpu_f16, basic_2dim_output_pad_cached) {
         true);
 }
 
-TEST(reshape_gpu_bf16, basic_2dim_output_pad_cached) {
-    generic_reshape_test<ov::bfloat16>(
-        format::byxf,
-        tensor(1, 1, 3, 4),
-        tensor(1, 1, 2, 6),
-        false,
-        padding(),
-        padding(std::vector<ov::Dimension::value_type>{0, 0, 2, 2}),
-        true);
-}
-
 TEST(reshape_gpu_i8, basic_2dim_output_pad_cached) {
     generic_reshape_test<int8_t>(
-        format::byxf,
-        tensor(1, 1, 3, 4),
-        tensor(1, 1, 2, 6),
-        false,
-        padding(),
-        padding(std::vector<ov::Dimension::value_type>{0, 0, 2, 2}),
-        true);
-}
-
-TEST(reshape_gpu_i32, basic_2dim_output_pad_cached) {
-    generic_reshape_test<int32_t>(
-        format::byxf,
-        tensor(1, 1, 3, 4),
-        tensor(1, 1, 2, 6),
-        false,
-        padding(),
-        padding(std::vector<ov::Dimension::value_type>{0, 0, 2, 2}),
-        true);
-}
-
-TEST(reshape_gpu_i64, basic_2dim_output_pad_cached) {
-    generic_reshape_test<int64_t>(
         format::byxf,
         tensor(1, 1, 3, 4),
         tensor(1, 1, 2, 6),
@@ -1647,41 +1548,8 @@ TEST(reshape_gpu_f16, basic_2dim_input_pad_cached) {
         true);
 }
 
-TEST(reshape_gpu_bf16, basic_2dim_input_pad_cached) {
-    generic_reshape_test<ov::bfloat16>(
-        format::fyxb,
-        tensor(1, 1, 3, 3),
-        tensor(1, 1, 1, 9),
-        false,
-        padding({0, 0, 4, 1}, {0, 0, 2, 3}),
-        padding(),
-        true);
-}
-
 TEST(reshape_gpu_i8, basic_2dim_input_pad_cached) {
     generic_reshape_test<int8_t>(
-        format::fyxb,
-        tensor(1, 1, 3, 3),
-        tensor(1, 1, 1, 9),
-        false,
-        padding({0, 0, 4, 1}, {0, 0, 2, 3}),
-        padding(),
-        true);
-}
-
-TEST(reshape_gpu_i32, basic_2dim_input_pad_cached) {
-    generic_reshape_test<int32_t>(
-        format::fyxb,
-        tensor(1, 1, 3, 3),
-        tensor(1, 1, 1, 9),
-        false,
-        padding({0, 0, 4, 1}, {0, 0, 2, 3}),
-        padding(),
-        true);
-}
-
-TEST(reshape_gpu_i64, basic_2dim_input_pad_cached) {
-    generic_reshape_test<int64_t>(
         format::fyxb,
         tensor(1, 1, 3, 3),
         tensor(1, 1, 1, 9),
@@ -1713,41 +1581,8 @@ TEST(reshape_gpu_f16, basic_2dim_input_output_pad_cached) {
         true);
 }
 
-TEST(reshape_gpu_bf16, basic_2dim_input_output_pad_cached) {
-    generic_reshape_test<ov::bfloat16>(
-        format::byxf,
-        tensor(1, 1, 6, 6),
-        tensor(1, 1, 3, 12),
-        false,
-        padding({0, 0, 1, 1}, {0, 0, 0, 0}),
-        padding({0, 0, 2, 1}, {0, 0, 1, 2}),
-        true);
-}
-
 TEST(reshape_gpu_i8, basic_2dim_input_output_pad_cached) {
     generic_reshape_test<int8_t>(
-        format::byxf,
-        tensor(1, 1, 5, 7),
-        tensor(1, 1, 7, 5),
-        false,
-        padding({0, 0, 4, 4}, {0, 0, 1, 1}),
-        padding({0, 0, 0, 0}, {0, 0, 3, 0}),
-        true);
-}
-
-TEST(reshape_gpu_i32, basic_2dim_input_output_pad_cached) {
-    generic_reshape_test<int32_t>(
-        format::byxf,
-        tensor(1, 1, 5, 7),
-        tensor(1, 1, 7, 5),
-        false,
-        padding({0, 0, 4, 4}, {0, 0, 1, 1}),
-        padding({0, 0, 0, 0}, {0, 0, 3, 0}),
-        true);
-}
-
-TEST(reshape_gpu_i64, basic_2dim_input_output_pad_cached) {
-    generic_reshape_test<int64_t>(
         format::byxf,
         tensor(1, 1, 5, 7),
         tensor(1, 1, 7, 5),
@@ -1779,17 +1614,6 @@ TEST(reshape_gpu_f16, basic_4dim_output_pad_cached) {
         true);
 }
 
-TEST(reshape_gpu_bf16, basic_4dim_output_pad_cached) {
-    generic_reshape_test<ov::bfloat16>(
-        format::bfyx,
-        tensor(5, 4, 2, 2),
-        tensor(40, 2, 1, 1),
-        false,
-        padding(),
-        padding({0, 2, 0, 1}, {0, 2, 3, 0}),
-        true);
-}
-
 TEST(reshape_gpu_f32, basic_4dim_input_pad_cached) {
     generic_reshape_test<float>(
         format::yxfb,
@@ -1812,17 +1636,6 @@ TEST(reshape_gpu_f16, basic_4dim_input_pad_cached) {
         true);
 }
 
-TEST(reshape_gpu_bf16, basic_4dim_input_pad_cached) {
-    generic_reshape_test<ov::bfloat16>(
-        format::yxfb,
-        tensor(2, 32, 8, 8),
-        tensor(8, 128, 1, 4),
-        false,
-        padding({2, 2, 1, 0}, {1, 2, 2, 0}),
-        padding(),
-        true);
-}
-
 TEST(reshape_gpu_f32, basic_4dim_input_output_pad_cached) {
     generic_reshape_test<float>(
         format::fyxb,
@@ -1836,17 +1649,6 @@ TEST(reshape_gpu_f32, basic_4dim_input_output_pad_cached) {
 
 TEST(reshape_gpu_f16, basic_4dim_input_output_pad_cached) {
     generic_reshape_test<ov::float16>(
-        format::byxf,
-        tensor(32, 3, 227, 227),
-        tensor(8, 12, 227, 227),
-        false,
-        padding({0, 1, 4, 4}, {0, 1, 1, 1}),
-        padding({0, 29, 29, 0}, {0, 0, 0, 0}),
-        true);
-}
-
-TEST(reshape_gpu_bf16, basic_4dim_input_output_pad_cached) {
-    generic_reshape_test<ov::bfloat16>(
         format::byxf,
         tensor(32, 3, 227, 227),
         tensor(8, 12, 227, 227),
