@@ -262,7 +262,7 @@ public:
         }
     }
 
-    tensor(format fmt, const std::vector<value_type>& sizes, value_type default_size = 1)
+    tensor(const format& fmt, const std::vector<value_type>& sizes, value_type default_size = 1)
         : tensor(default_size) {
         const auto& in_order = fmt.order();
         const auto& out_order = fmt.internal_order();
@@ -427,14 +427,20 @@ public:
     }
 
     /// @brief Returns a vector of tensors values, ordered regarding to @p format.
-    std::vector<value_type> sizes(cldnn::format fmt) const {
+    std::vector<value_type> sizes(const cldnn::format& fmt) const {
         const auto& output_order = fmt.order();
         const auto& internal_order = fmt.internal_order();
-        std::vector<value_type> sizes(output_order.size(), 0);
+        const size_t n = output_order.size();
 
-        for (size_t i = 0; i < sizes.size(); ++i) {
-            auto c = output_order[i];
-            auto pos = internal_order.find(c);
+        // Fast path: same channel order, so it is a plain copy (single allocation, no zero-fill)
+        if (n <= internal_order.size() && internal_order.compare(0, n, output_order) == 0) {
+            return std::vector<value_type>(_sizes, _sizes + n);
+        }
+
+        std::vector<value_type> sizes(n);
+        for (size_t i = 0; i < n; ++i) {
+            const char c = output_order[i];
+            const auto pos = internal_order.find(c);
             if (pos == std::string::npos) {
                 throw std::domain_error(std::string("Unknown coord type: ") + c);
             }
@@ -447,11 +453,7 @@ public:
 
     /// @brief Returns a vector of tensors values, ordered batch, feature, spatial_x, spatial_y.
     std::vector<value_type> sizes() const {
-        std::vector<value_type> sizes(sizeof(_sizes) / sizeof(_sizes[0]), 0);
-        for (size_t i = 0; i < sizes.size(); ++i) {
-            sizes[i] = _sizes[i];
-        }
-        return sizes;
+        return std::vector<value_type>(std::begin(_sizes), std::end(_sizes));
     }
 
     /// @brief Returns tensor elements count calculated as multiplication of all elements.
@@ -483,7 +485,7 @@ public:
        cout << endl;
        * @endcode
      */
-    tensor transform(cldnn::format new_fmt, value_type default_size) const {
+    tensor transform(const cldnn::format& new_fmt, value_type default_size) const {
         cldnn::format default_fmt = cldnn::format::bfvuwzyx;
         const auto& val_order = default_fmt.internal_order();
         const auto& new_order = new_fmt.internal_order();
