@@ -29,6 +29,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
@@ -312,6 +313,23 @@ std::optional<size_t> ov::npuw::util::find_single_dynamic_axis(const ov::Partial
 
 bool ov::npuw::util::is_supported_kv_cache_capacity_axis(size_t axis, size_t rank) {
     return rank == 4 && (axis == 2 || axis == 3);
+}
+
+bool ov::npuw::util::reset_gqa_present_kv_to_auto(const std::shared_ptr<ov::Model>& model) {
+    using ov::op::internal::GroupQueryAttention;
+    using ov::op::internal::GroupQueryAttentionPresentKV;
+    bool changed = false;
+    for (const auto& op : model->get_ops()) {
+        const auto gqa = ov::as_type_ptr<GroupQueryAttention>(op);
+        if (gqa && gqa->get_present_kv() != GroupQueryAttentionPresentKV::AUTO) {
+            gqa->set_present_kv(GroupQueryAttentionPresentKV::AUTO);
+            changed = true;
+        }
+    }
+    if (changed) {
+        model->validate_nodes_and_infer_types();
+    }
+    return changed;
 }
 
 bool ov::npuw::util::is_supported_position_ids_input(const ov::Output<const ov::Node>& p) {

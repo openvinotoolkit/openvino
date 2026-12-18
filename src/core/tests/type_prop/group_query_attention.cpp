@@ -828,8 +828,63 @@ TEST(type_prop, group_query_attention_fixed_capacity_with_dynamic_batch) {
     args[3] = std::make_shared<Parameter>(element::f32, PartialShape{-1, 2, 5, 8});
     args[4] = std::make_shared<Parameter>(element::f32, PartialShape{-1, 2, 5, 8});
     const auto op = std::make_shared<op::internal::GroupQueryAttention>(args, 6, 2, 1.0f, false, false);
-    EXPECT_TRUE(op->has_fixed_kv_capacity());
+    EXPECT_TRUE(op->has_static_kv_inputs());
     EXPECT_EQ(op->get_output_partial_shape(1), (PartialShape{-1, 2, 5, 8}));
+}
+
+TEST(type_prop, group_query_attention_present_kv_modes_on_fixed_capacity) {
+    // Static past of 5 rows + 4 new rows: AUTO keeps the capacity, GROWING appends, RUNTIME is bounded by both.
+    using op::internal::GroupQueryAttention;
+    using op::internal::GroupQueryAttentionPresentKV;
+    using op::v0::Parameter;
+    auto args = make_valid_gqa_args();
+    args[3] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, 5, 8});
+    args[4] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, 5, 8});
+    const auto make = [&](const OutputVector& inputs, GroupQueryAttentionPresentKV present_kv) {
+        return std::make_shared<GroupQueryAttention>(inputs,
+                                                     6,
+                                                     2,
+                                                     1.0f,
+                                                     false,
+                                                     false,
+                                                     0,
+                                                     op::internal::GroupQueryAttentionQuantType::NONE,
+                                                     op::internal::GroupQueryAttentionQuantType::NONE,
+                                                     -1,
+                                                     false,
+                                                     false,
+                                                     true,
+                                                     0.0f,
+                                                     1e-6f,
+                                                     op::internal::GroupQueryAttentionQKOutput::NONE,
+                                                     present_kv);
+    };
+    EXPECT_EQ(make(args, GroupQueryAttentionPresentKV::AUTO)->get_output_partial_shape(1), (PartialShape{1, 2, 5, 8}));
+    const auto growing = make(args, GroupQueryAttentionPresentKV::GROWING);
+    EXPECT_EQ(growing->get_present_kv(), GroupQueryAttentionPresentKV::GROWING);
+    EXPECT_EQ(growing->get_output_partial_shape(1), (PartialShape{1, 2, 9, 8}));
+    EXPECT_EQ(growing->get_output_partial_shape(2), (PartialShape{1, 2, 9, 8}));
+    EXPECT_EQ(make(args, GroupQueryAttentionPresentKV::RUNTIME)->get_output_partial_shape(1),
+              (PartialShape{1, 2, {5, 9}, 8}));
+
+    // A plugin can override the mode on an existing op.
+    growing->set_present_kv(GroupQueryAttentionPresentKV::AUTO);
+    growing->validate_and_infer_types();
+    EXPECT_EQ(growing->get_output_partial_shape(1), (PartialShape{1, 2, 5, 8}));
+
+    // A non-AUTO mode is rejected where the past is not a preallocated buffer.
+    auto dynamic_past = args;
+    dynamic_past[3] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, 8});
+    dynamic_past[4] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, 8});
+    OV_EXPECT_THROW(std::ignore = make(dynamic_past, GroupQueryAttentionPresentKV::GROWING),
+                    NodeValidationFailure,
+                    HasSubstr("requires a static non-windowed past"));
+
+    auto no_total = args;
+    no_total[6] = op::v0::Constant::create(element::dynamic, Shape{0}, {});
+    OV_EXPECT_THROW(std::ignore = make(no_total, GroupQueryAttentionPresentKV::RUNTIME),
+                    ov::NodeValidationFailure,
+                    HasSubstr("runtime-sized present requires total_sequence_length"));
 }
 
 TEST(type_prop, group_query_attention_growing_cache_has_no_fixed_capacity) {
@@ -838,11 +893,11 @@ TEST(type_prop, group_query_attention_growing_cache_has_no_fixed_capacity) {
     dynamic_past[3] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, 8});
     dynamic_past[4] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, 8});
     EXPECT_FALSE(std::make_shared<op::internal::GroupQueryAttention>(dynamic_past, 6, 2, 1.0f, false, false)
-                     ->has_fixed_kv_capacity());
+                     ->has_static_kv_inputs());
     auto dynamic_step = make_valid_gqa_args();
     dynamic_step[0] = std::make_shared<Parameter>(element::f32, PartialShape{1, 6, -1, 8});
     EXPECT_FALSE(std::make_shared<op::internal::GroupQueryAttention>(dynamic_step, 6, 2, 1.0f, false, false)
-                     ->has_fixed_kv_capacity());
+                     ->has_static_kv_inputs());
 }
 
 TEST(type_prop, group_query_attention_seqlens_k_must_match_batch) {
@@ -919,7 +974,7 @@ TEST(type_prop, group_query_attention_query_seqlens_fixed_capacity_grows_to_tota
     grows[4] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, 8, 8});
     grows[6] = Constant::create(element::i32, Shape{}, {12});
     const auto grown = std::make_shared<op::internal::GroupQueryAttention>(grows, 6, 2, 1.0f, false, false);
-    EXPECT_TRUE(grown->has_fixed_kv_capacity());
+    EXPECT_TRUE(grown->has_static_kv_inputs());
     EXPECT_EQ(grown->get_output_partial_shape(1), (PartialShape{1, 2, 12, 8}));
 
     auto fits = grows;
