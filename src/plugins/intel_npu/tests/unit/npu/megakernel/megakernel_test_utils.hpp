@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-#include "megakernel/graph_launcher.hpp"
+#include "megakernel/graph_device.hpp"
 #include "megakernel/package.hpp"
 #include "megakernel/session.hpp"
 #include "openvino/core/except.hpp"

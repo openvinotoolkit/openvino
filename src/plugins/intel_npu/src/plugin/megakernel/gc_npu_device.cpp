@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "megakernel/graph_launcher.hpp"
+// The NPU as a GraphDevice. It launches only kernels linked with the Generic Compute kernel wrapper: the control block,
+// the runtime memory and the .arg.data windows below are that wrapper's ABI (kernel_wrapper_defines.hpp).
+
+#include "megakernel/graph_device.hpp"
 
 #include <algorithm>
 #include <cstring>

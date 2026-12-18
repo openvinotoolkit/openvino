@@ -12,7 +12,7 @@
 
 #include "megakernel/contracts/table/kv_directory.hpp"
 #include "megakernel/contracts/table/table_contract.hpp"
-#include "megakernel/graph_launcher.hpp"
+#include "megakernel/graph_device.hpp"
 #include "megakernel/kv_pool.hpp"
 #include "megakernel/package.hpp"
 

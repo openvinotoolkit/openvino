@@ -13,7 +13,7 @@
 #include <string>
 #include <utility>
 
-#include "megakernel/graph_launcher.hpp"
+#include "megakernel/graph_device.hpp"
 #include "megakernel/manifest.hpp"
 
 namespace intel_npu::megakernel {

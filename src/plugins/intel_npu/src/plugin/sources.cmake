@@ -39,8 +39,8 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_directory.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/graph_launcher.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/graph_launcher.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/gc_npu_device.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/graph_device.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/json.hpp
