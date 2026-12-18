@@ -477,6 +477,17 @@ bool GemmKernelTiledOpt::Validate(const Params& params) const {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
+    if (has_bias && gmm_params.beta != 0.0f) {
+        const auto bias_x = gmm_params.inputs[2].X();
+        const auto bias_y = gmm_params.inputs[2].Y();
+        const auto output_x = gmm_params.outputs[0].X();
+        const auto output_y = gmm_params.outputs[0].Y();
+        if (bias_x.is_dynamic || bias_y.is_dynamic || output_x.is_dynamic || output_y.is_dynamic || bias_x.v != output_x.v ||
+            bias_y.v != output_y.v) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+    }
+
     if (gmm_params.outputs[0].PitchesDifferFromLogicalDims()) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }

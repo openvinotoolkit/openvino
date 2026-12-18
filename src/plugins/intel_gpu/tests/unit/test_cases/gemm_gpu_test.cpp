@@ -2717,6 +2717,51 @@ TEST_F(gemm_gpu_tests, dynamic_gemm_batched_vector_with_bias) {
     run_case(false, true);
 }
 
+TEST_F(gemm_gpu_tests, gemm_auto_selection_broadcast_bias_uses_reference_kernel) {
+    auto& engine = get_test_engine();
+    const data_types data_type = data_types::f32;
+    const layout matrix_layout{ov::PartialShape{2, 2}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{2}, data_type, format::bfyx};
+    topology topology(input_layout("input0", matrix_layout),
+                      input_layout("input1", matrix_layout),
+                      input_layout("bias", bias_layout),
+                      gemm("gemm",
+                           {input_info("input0"), input_info("input1"), input_info("bias")},
+                           data_type,
+                           false,
+                           false,
+                           1.f,
+                           1.f,
+                           2,
+                           2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    auto input0 = engine.allocate_memory(matrix_layout);
+    auto input1 = engine.allocate_memory(matrix_layout);
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(input0, std::vector<float>{0.f, 0.f, 0.f, 0.f});
+    set_values(input1, std::vector<float>{0.f, 0.f, 0.f, 0.f});
+    set_values(bias, std::vector<float>{10.f, 20.f});
+    network.set_input_data("input0", input0);
+    network.set_input_data("input1", input1);
+    network.set_input_data("bias", bias);
+
+    const auto impl = network.get_primitive("gemm")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_EQ(impl->get_kernel_name(), "gemm_ref");
+
+    const auto outputs = network.execute();
+    const auto output = outputs.at("gemm").get_memory();
+    mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{10.f, 20.f, 10.f, 20.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(output_ptr[i], expected[i]) << "at " << i;
+    }
+}
+
 TEST_F(gemm_gpu_tests, transpose_matmul_dynamic_2d_f16) {
     this->test_transpose_matmul_f16(2, true, false, /*BMKN*/{19, 37, 23, 29}, /*input0_order*/{1, 0}, /*input1_order*/{1, 0});
 }
