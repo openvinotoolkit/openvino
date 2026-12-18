@@ -46,25 +46,23 @@ std::shared_ptr<ov::Model> getModel(const Config& config) {
     ov::ParameterVector parameters{data};
     const bool scales_mode = config.attrs.shape_calculation_mode == Interpolate::ShapeCalcMode::SCALES;
     const auto value_type = config.value_type.is_static() ? config.value_type : (scales_mode ? ov::element::f32 : ov::element::i64);
-    ov::Output<ov::Node> shape_values = Constant::create(value_type, {config.values.size()}, config.values);
+    ov::Output<ov::Node> shape_values;
     if (config.runtime_values) {
         auto parameter = std::make_shared<ov::op::v0::Parameter>(value_type, ov::Shape{config.values.size()});
-        parameter->output(0).set_names({"resize_values"});
         parameters.push_back(parameter);
         shape_values = parameter;
+    } else {
+        shape_values = Constant::create(value_type, {config.values.size()}, config.values);
     }
-    auto normalized_axes = config.axes;
-    for (auto& axis : normalized_axes) {
-        if (axis < 0) {
-            axis += 3;
-        }
-    }
-    ov::Output<ov::Node> axes_input = Constant::create(ov::element::i64, {normalized_axes.size()}, normalized_axes);
+    const bool negative_last_axis = config.axes == std::vector<int64_t>{-1};
+    const auto axes_for_construction = negative_last_axis ? std::vector<int64_t>{2} : config.axes;
+    ov::Output<ov::Node> axes_input;
     if (config.runtime_axes) {
         auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{config.axes.size()});
-        parameter->output(0).set_names({"resize_axes"});
         parameters.push_back(parameter);
         axes_input = parameter;
+    } else {
+        axes_input = Constant::create(ov::element::i64, {axes_for_construction.size()}, axes_for_construction);
     }
     shape_values.get_tensor().set_names({"resize_values"});
     axes_input.get_tensor().set_names({"resize_axes"});
@@ -81,7 +79,8 @@ std::shared_ptr<ov::Model> getModel(const Config& config) {
         output = config.implicit_axes ? std::make_shared<ov::op::v4::Interpolate>(data, sizes, scales, config.attrs)
                                       : std::make_shared<ov::op::v4::Interpolate>(data, sizes, scales, axes_input, config.attrs);
     }
-    if (normalized_axes != config.axes) {
+    if (negative_last_axis) {
+        // Interpolate validation rejects -1, so restore it after constructing with the equivalent rank-3 axis.
         auto axes = Constant::create(ov::element::i64, {config.axes.size()}, config.axes);
         axes->output(0).set_names({"resize_axes"});
         output->set_argument(config.v11 ? 2 : 3, axes);
@@ -145,6 +144,19 @@ std::vector<Config> positive_cases() {
         sizes.values = {16160};
         sizes.expected_values = {1, 16160};
         cases.push_back(sizes);
+        auto full_axis_sizes = last_axis;
+        full_axis_sizes.name = std::string(prefix) + "FullAxisSizes";
+        full_axis_sizes.attrs.shape_calculation_mode = Interpolate::ShapeCalcMode::SIZES;
+        full_axis_sizes.axes = {0, 1, 2};
+        full_axis_sizes.values = {2, 18, 16160};
+        full_axis_sizes.expected_values = {1, 16160};
+        cases.push_back(full_axis_sizes);
+        auto dynamic_batch = last_axis;
+        dynamic_batch.name = std::string(prefix) + "DynamicBatchFullAxisScales";
+        dynamic_batch.shape = {-1, 18, 101};
+        dynamic_batch.axes = {0, 1, 2};
+        dynamic_batch.values = {1, 1, 160};
+        cases.push_back(dynamic_batch);
         if (v11)
             continue;
         all_axes.name = "V4_PermutedAllAxes";
@@ -221,7 +233,7 @@ std::vector<Config> negative_cases() {
     add("ResizedChannel", config);
     config = base;
     config.axes = {1};
-    add("NotLastAxis", config);
+    add("V4_NotLastAxis", config);
     config.v11 = true;
     add("V11_NotLastAxis", config);
     config = base;
