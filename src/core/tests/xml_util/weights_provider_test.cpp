@@ -80,13 +80,19 @@ TEST(WeightsProviderTest, buffer_provider_region_shares_memory_with_source) {
 TEST(WeightsProviderTest, buffer_provider_region_keeps_source_alive) {
     auto buffer = make_aligned_buffer(16);
     std::weak_ptr<ov::AlignedBuffer> weak_buffer = buffer;
-    ov::util::BufferWeightsProvider provider(buffer);
-    const auto region = provider.make_region(0, 16);
+    std::shared_ptr<ov::util::IMutableBuffer> region;
+    {
+        ov::util::BufferWeightsProvider provider(buffer);
+        region = provider.make_region(0, 16);
+    }
 
     buffer.reset();
 
     EXPECT_FALSE(weak_buffer.expired());
     EXPECT_EQ(region->data_as<uint8_t>()[15], 15);
+
+    region.reset();
+    EXPECT_TRUE(weak_buffer.expired());
 }
 
 TEST(WeightsProviderTest, buffer_provider_region_out_of_range_throws) {
