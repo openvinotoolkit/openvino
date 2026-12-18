@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-18-04-25-35-290-50214465183",
+  "timestamp": "2026-12-18T04:25:35Z",
+  "run_id": "50214465183",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50214465183",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41203",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41203",
+  "author": "davidsnam-intel",
+  "category": "Network",
+  "title": "iGPU RoPE Tests checkout fails with curl 16 Error in the HTTP2 framing layer",
+  "signature": "RPC failed; curl 16 Error in the HTTP2 framing layer|Network",
+  "signature_hash": "a34cf8b1555a33e4",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "iGPU RoPE Tests / GPU_RoPE",
+      "conclusion": "failure",
+      "symptom": "'Fetch actions' checkout (ababushk/checkout) failed on all 3 git fetch attempts with curl 16 HTTP2 framing errors; the downstream upload step found no test report"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because GPU_RoPE failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-18T03:42:37.9559924Z ##[error]error: RPC failed; curl 16 Error in the HTTP2 framing layer",
+    "2026-12-18T03:42:37.9563681Z ##[error]fatal: expected 'packfile'",
+    "2026-12-18T03:42:37.9564213Z The process '/usr/bin/git' failed with exit code 128",
+    "2026-12-18T03:42:37.9564416Z Waiting 16 seconds before trying again",
+    "2026-12-18T03:44:11.6031231Z ##[error]The process '/usr/bin/git' failed with exit code 128",
+    "2026-12-18T03:44:11.6369438Z ##[group]Run actions/upload-artifact ... if-no-files-found: error"
+  ],
+  "root_cause": "Transient network failure between the self-hosted runner ov-dmz-06 and github.com during the shallow git fetch (protocol v2, --filter=blob:none --depth=1) of the merge-queue commit 3b7fdc2a06f360b09009422651013d17d1b2172f. The HTTP/2 connection was cut mid-packfile (curl 16), so git received no packfile on each of the three attempts made by the checkout action. Because the checkout step failed, the test steps never ran, and the upload step then failed with if-no-files-found: error. The changed code (src/common/transformations, PR 41203) is not implicated. The same signature was seen once before (2026-07-07, run 28868848906) and is already covered by the rerunner list (errors_to_look_for.json, ticket 177549).",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed GPU_RoPE job; the failure is network-only and no test executed",
+    "If it recurs on the same runner (ov-dmz-06), check the runner's proxy and HTTP/2 path to github.com",
+    "Keep the existing rerunner entry 'Error in the HTTP2 framing layer' (ticket 177549); no new rerun pattern is needed"
+  ],
+  "prevention_strategies": "Keep the checkout retry in ababushk/checkout. A longer backoff or an HTTP/1.1 fallback for the fetch could reduce flakiness on the iGPU runners. Do not add new rerunner strings here, because a matching entry already exists.",
+  "historical_context": "Pattern a34cf8b1555a33e4 was first seen 2026-07-07 (run 28868848906, PR 36754) with the same error and the same job. The rerunner list already covers this string (ticket 177549). The related curl 56 variants are tracked in patterns 2b01e13eb8c2761f and 11195d7784997a2f."
+}

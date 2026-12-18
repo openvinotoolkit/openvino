@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 700,
+  "total": 701,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7579,6 +7579,17 @@
       "category": "Network",
       "signature_hash": "7dbc5073b882c6d3",
       "pr_number": "41257"
+    },
+    {
+      "investigation_id": "2026-12-18-04-25-35-290-50214465183",
+      "run_id": "50214465183",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50214465183",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-18T04:25:35Z",
+      "title": "iGPU RoPE Tests checkout fails with curl 16 Error in the HTTP2 framing layer",
+      "category": "Network",
+      "signature_hash": "a34cf8b1555a33e4",
+      "pr_number": "41203"
     }
   ]
 }

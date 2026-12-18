@@ -4,17 +4,19 @@
   "signature_hash": "a34cf8b1555a33e4",
   "title": "iGPU RoPE Tests checkout fails with curl 16 Error in the HTTP2 framing layer",
   "category": "Network",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-07-07T14:37:38Z",
-  "last_seen": "2026-07-07T14:37:38Z",
+  "last_seen": "2026-12-18T04:25:35Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50214465183",
     "https://github.com/openvinotoolkit/openvino/actions/runs/28868848906"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41203",
     "https://github.com/openvinotoolkit/openvino/pull/36754"
   ],
   "recent_timestamps": [
-    "2026-07-07T14:37:38Z"
+    "2026-12-18T04:25:35Z"
   ],
   "rerun_search_string": "RPC failed; curl 16 Error in the HTTP2 framing layer"
 }
