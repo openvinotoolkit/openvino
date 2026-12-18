@@ -41,6 +41,8 @@
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "ov_ops/fully_connected.hpp"
+#include "ov_ops/gather_matmul_compressed.hpp"
+#include "ov_ops/grouped_matmul_compressed.hpp"
 #include "snippets/op/subgraph.hpp"
 #include "transformations/cpu_opset/x64/op/llm_mlp.hpp"
 #include "transformations/cpu_opset/x64/op/qkv_proj.hpp"
@@ -504,6 +506,81 @@ TEST(ConstantEvictionTest, GraphKeepsGatheredEmbeddings) {
 }
 
 #if defined(OPENVINO_ARCH_X86_64)
+#if defined(OV_CPU_WITH_DNNL)
+class ExpertWeightEvictionTest : public testing::TestWithParam<bool> {};
+
+TEST_P(ExpertWeightEvictionTest, EvictsOnlyPackedMainWeightsAtCompileTime) {
+    const bool grouped = GetParam();
+    constexpr size_t groups = 4;
+    constexpr size_t channels = 256;
+    constexpr size_t features = 128;
+    constexpr size_t groupBytes = channels * features;
+    constexpr size_t weightBytes = groups * groupBytes;
+    constexpr size_t scaleCount = groups * channels;
+    constexpr size_t scaleBytes = scaleCount * sizeof(float);
+    const Weights weights(weightBytes + scaleBytes + scaleCount);
+
+    auto* mapped = weights.mapping->data();
+    for (size_t group = 0; group < groups; ++group) {
+        std::fill_n(mapped + group * groupBytes, groupBytes, static_cast<std::byte>(group + 2));
+    }
+    std::fill_n(reinterpret_cast<float*>(mapped + weightBytes), scaleCount, 1.f);
+    std::fill_n(mapped + weightBytes + scaleBytes, scaleCount, std::byte{1});
+
+    const auto data = std::make_shared<ov::op::v0::Parameter>(
+        ov::element::f32, grouped ? ov::Shape{2, features} : ov::Shape{1, 2, features});
+    const auto route = std::make_shared<ov::op::v0::Parameter>(
+        ov::element::i32, grouped ? ov::Shape{groups} : ov::Shape{2, 1});
+    const auto mainWeights = weights.constant(0, {groups, channels, features});
+    const auto scales = weights.constant(weightBytes, {groups, channels, 1}, ov::element::f32);
+    const auto zeroPoints = weights.constant(weightBytes + scaleBytes, {groups, channels, 1});
+    std::shared_ptr<ov::Node> op;
+    if (grouped) {
+        op = std::make_shared<ov::op::internal::GroupedMatMulCompressed>(data, mainWeights, route, scales, zeroPoints);
+    } else {
+        const auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0});
+        op = std::make_shared<ov::op::internal::GatherMatmulCompressed>(data, mainWeights, route, bias, scales, zeroPoints);
+    }
+    const auto graph = createGraph(std::make_shared<ov::Model>(ov::OutputVector{op}, ov::ParameterVector{data, route}));
+    const Evictions expected{{0, weightBytes}};
+    ASSERT_EQ(weights.requests(), expected);
+
+    const auto input = graph->getInputNodeByIndex(0)->getChildEdgeAt(0)->getMemoryPtr();
+    std::fill_n(input->getDataAs<float>(), 2 * features, 1.f);
+    const auto routing = graph->getInputNodeByIndex(1)->getChildEdgeAt(0)->getMemoryPtr();
+    const auto infer = [&](int32_t firstGroup) {
+        auto* routes = routing->getDataAs<int32_t>();
+        if (grouped) {
+            for (size_t group = 0; group < groups; ++group) {
+                routes[group] = std::clamp(static_cast<int32_t>(group) - firstGroup + 1, 0, 2);
+            }
+        } else {
+            routes[0] = firstGroup;
+            routes[1] = firstGroup + 1;
+        }
+        graph->Infer();
+        const auto output = graph->getOutputNodeByIndex(0)->getParentEdgeAt(0)->getMemoryPtr();
+        const auto* values = output->getDataAs<float>();
+        for (size_t row = 0; row < 2; ++row) {
+            const auto expectedValue = static_cast<float>(features * (firstGroup + row + 1));
+            for (size_t channel = 0; channel < channels; ++channel) {
+                ASSERT_FLOAT_EQ(values[row * channels + channel], expectedValue);
+            }
+        }
+        EXPECT_EQ(weights.requests(), expected);
+    };
+    infer(0);
+    infer(1);
+}
+
+INSTANTIATE_TEST_SUITE_P(OneDnn,
+                         ExpertWeightEvictionTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "GroupedMatMul" : "GatherMatmul";
+                         });
+#endif
+
 // The fused Relu rules out the MLAS executor, which packs the weights outside the private cache of the node.
 std::shared_ptr<ov::Model> modelWithFullyConnected(const Weights& weights,
                                                    const ov::Output<ov::Node>& input,

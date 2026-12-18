@@ -36,6 +36,7 @@ public:
     void execute(const dnnl::stream& strm) override;
     void executeDynamicImpl(const dnnl::stream& strm) override;
     void prepareParams() override;
+    bool isInputReleased(size_t port) const override;
 
     bool isExecutable() const override;
 
