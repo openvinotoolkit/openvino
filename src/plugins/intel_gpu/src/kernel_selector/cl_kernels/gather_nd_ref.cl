@@ -239,8 +239,8 @@ KERNEL(gather_nd_ref)(
 
             output[dst_idx] = FUSED_OPS_RESULT;
         #else
-            output[dst_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
-        #endif
+        output[dst_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
+#endif
     }
 }
 
