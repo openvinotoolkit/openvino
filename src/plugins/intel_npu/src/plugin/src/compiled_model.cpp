@@ -107,6 +107,13 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
         _graph->initialize(localConfig);
     }
 
+    const bool compiledForTarget =
+        localConfig.has<COMPILATION_TARGET>() && !localConfig.get<COMPILATION_TARGET>().empty();
+    OPENVINO_ASSERT(!compiledForTarget || (_graph != nullptr && _graph->init_completed()),
+                    "The model was compiled for offline compilation target '",
+                    compiledForTarget ? localConfig.get<COMPILATION_TARGET>() : std::string{},
+                    "', which is never loaded onto the attached device. Export it and import it to run it: import "
+                    "picks the schedule variant that fits the device.");
     OPENVINO_ASSERT(_graph != nullptr && _graph->init_completed(),
                     "Graph is unavailable or failed to initialize. The driver may be missing or too old to run "
                     "inference for this blob.");
