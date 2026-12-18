@@ -4,12 +4,15 @@
 
 #pragma once
 
+#include <oneapi/dnnl/dnnl_types.h>
+
 #include <cstddef>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "cpu_memory.h"
 #include "cpu_types.h"
@@ -36,6 +39,9 @@ struct InnerProductKey {
     VectorDims zp_shape;
     dnnl::memory::data_type zp_dt = dnnl::memory::data_type::f32;
     size_t src_dyn_quant_group_size = 0;
+    // One-core mode: the primitive is built for a single thread and takes its scratchpad from the caller, so
+    // several callers can run it at the same time on different threads (see exec_single_thread()).
+    bool single_thread = false;
 
     [[nodiscard]] size_t hash() const;
     bool operator==(const InnerProductKey& rhs) const;
@@ -62,6 +68,37 @@ public:
 
     void exec(void* src, void* dst, void* weight, void* bias = nullptr, void* scale = nullptr, void* zp = nullptr);
 
+    // The arguments of one exec_single_thread() caller, built once by make_single_thread_args() with empty data
+    // handles. `memory` owns the oneDNN memory objects. `c_args` holds the same objects in the form that
+    // dnnl_primitive_execute() takes, so exec_single_thread() only sets the data handles and allocates nothing
+    // (the C++ primitive::execute() builds a new argument vector on every call).
+    struct Args {
+        std::unordered_map<int, dnnl::memory> memory;
+        std::vector<dnnl_exec_arg_t> c_args;
+    };
+
+    // Arguments for a one-core inner product (key.single_thread): source, destination, weights, and the bias,
+    // scales, zero points and scratchpad when the primitive has them.
+    [[nodiscard]] Args make_single_thread_args() const;
+
+    // Size of the scratchpad that a one-core inner product needs. Zero for a full-machine inner product.
+    [[nodiscard]] size_t scratchpad_size() const {
+        return m_scratch_md.get_size();
+    }
+
+    // Runs a one-core inner product on the calling thread. Several threads may run the same object at the same
+    // time when each one passes its own args (from make_single_thread_args()), its own stream (from
+    // get_single_thread_stream()) and its own scratchpad of scratchpad_size() bytes.
+    void exec_single_thread(const dnnl::stream& stream,
+                            Args& args,
+                            void* src,
+                            void* dst,
+                            void* weight,
+                            void* bias,
+                            void* scale,
+                            void* zp,
+                            void* scratch) const;
+
     [[nodiscard]] dnnl::memory::desc get_weights_md() const {
         return m_wei_md;
     }
@@ -86,13 +123,16 @@ private:
                                                            dnnl::memory& scale,
                                                            dnnl::memory& zp);
 
+    dnnl::engine m_eng;
     dnnl::stream m_stream;
     dnnl::primitive m_prim;
     dnnl::memory::desc m_input_md;
     dnnl::memory::desc m_output_md;
     dnnl::memory::desc m_wei_md;
+    dnnl::memory::desc m_bias_md;
     dnnl::memory::desc m_scale_md;
     dnnl::memory::desc m_zp_md;
+    dnnl::memory::desc m_scratch_md;
     dnnl::primitive_attr m_attr;
     std::unordered_map<int, dnnl::memory> m_args;
     impl_desc_type m_impl_type = impl_desc_type::unknown;

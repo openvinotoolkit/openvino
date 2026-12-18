@@ -7,12 +7,17 @@
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
+
+#include "openvino/core/parallel.hpp"
 #if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
+#    include <oneapi/dnnl/dnnl_threadpool.h>
+
 #    include <oneapi/dnnl/dnnl_threadpool.hpp>
 
 #    include "cpu_parallel.hpp"
-#    include "openvino/core/parallel.hpp"
 #    include "openvino/runtime/intel_cpu/properties.hpp"
+#else
+#    include "openvino/core/except.hpp"
 #endif
 
 namespace ov::intel_cpu {
@@ -27,6 +32,32 @@ dnnl::stream make_stream(const dnnl::engine& engine, const std::shared_ptr<Threa
     auto stream = dnnl::stream(engine);
 #endif
     return stream;
+}
+
+dnnl::stream get_single_thread_stream(const dnnl::engine& engine) {
+#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
+    // The pool has no state, so all single-thread streams share one pool.
+    static SingleThreadPool g_single_thread_pool;
+    return dnnl::threadpool_interop::make_stream(engine, &g_single_thread_pool);
+#else
+    (void)engine;
+    OPENVINO_THROW("A single-thread stream needs the oneDNN threadpool runtime");
+#endif
+}
+
+ScopedOneDnnMaxConcurrency::ScopedOneDnnMaxConcurrency(int max_concurrency) {
+#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
+    dnnl_threadpool_interop_get_max_concurrency(&m_prev_concurrency);
+    dnnl_threadpool_interop_set_max_concurrency(max_concurrency);
+#else
+    (void)max_concurrency;
+#endif
+}
+
+ScopedOneDnnMaxConcurrency::~ScopedOneDnnMaxConcurrency() {
+#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
+    dnnl_threadpool_interop_set_max_concurrency(m_prev_concurrency);
+#endif
 }
 
 }  // namespace ov::intel_cpu
