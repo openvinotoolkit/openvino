@@ -78,6 +78,8 @@
 #include "openvino/pass/visualize_tree.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/common_optimizations/disable_shapeof_constant_folding.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/rt_info/original_precision_attribute.hpp"
@@ -1221,6 +1223,8 @@ TEST(TransformationTests, ConvertPrecision_skip_precision_sensitive) {
         type_to_fuse_map empty_type_to_fuse_map = {};
         bool keep_precision_sensitive_in_fp32 = true;
         manager.register_pass<pass::InitNodeInfo>();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       empty_type_to_fuse_map,
                                                       keep_precision_sensitive_in_fp32);
@@ -1281,6 +1285,8 @@ TEST(TransformationTests, ConvertPrecision_check_marking_does_not_leak_in_trivia
         type_to_fuse_map empty_type_to_fuse_map = {};
         bool keep_precision_sensitive_in_fp32 = true;
         manager.register_pass<pass::InitNodeInfo>();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       empty_type_to_fuse_map,
                                                       keep_precision_sensitive_in_fp32);
@@ -1324,6 +1330,8 @@ TEST(TransformationTests, ConvertPrecision_whole_shape_subgraph_is_marked_1) {
         type_to_fuse_map empty_type_to_fuse_map = {};
         bool keep_precision_sensitive_in_fp32 = true;
         manager.register_pass<pass::InitNodeInfo>();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       empty_type_to_fuse_map,
                                                       keep_precision_sensitive_in_fp32);
@@ -1381,6 +1389,8 @@ TEST(TransformationTests, ConvertPrecision_whole_shape_subgraph_is_marked_2) {
         type_to_fuse_map empty_type_to_fuse_map = {};
         bool keep_precision_sensitive_in_fp32 = true;
         manager.register_pass<pass::InitNodeInfo>();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       empty_type_to_fuse_map,
                                                       keep_precision_sensitive_in_fp32);
@@ -1464,6 +1474,8 @@ TEST(TransformationTests, ConvertPrecision_whole_shape_subgraph_is_marked_3) {
         type_to_fuse_map empty_type_to_fuse_map = {};
         bool keep_precision_sensitive_in_fp32 = true;
         manager.register_pass<pass::InitNodeInfo>();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       empty_type_to_fuse_map,
                                                       keep_precision_sensitive_in_fp32);
@@ -1881,6 +1893,8 @@ TEST(TransformationTests, ConvertPrecision_ConstantConversion_U1ToU4) {
 TEST(TransformationTests, ConvertPrecision_keep_precission_sensitive_fp32_with_exp) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     {
         auto input_1 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3, 224, 224});
         auto exp_1 = make_shared<opset10::Exp>(input_1);
@@ -1927,6 +1941,8 @@ TEST(TransformationTests, ConvertPrecision_keep_precission_sensitive_fp32_with_e
 TEST(TransformationTests, ConvertPrecision_keep_precission_sensitive_fp32_with_reducemean) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     {
         auto input_1 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3, 224, 224});
         auto exp_1 = make_shared<opset10::Exp>(input_1);
@@ -1975,6 +1991,8 @@ TEST(TransformationTests, ConvertPrecision_reducesum_without_exp) {
     // no nodes should be marked and no Converts should be added
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
 
     {
         auto input_1 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3, 224, 224});
@@ -2017,6 +2035,8 @@ TEST(TransformationTests, ConvertPrecision_reducesum_without_exp) {
 TEST(TransformationTests, ConvertPrecision_keep_precission_sensitive_fp32_t2t_subgraph) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     // subgraph from t2t-vit-7
     {
         auto input_1 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3136, 32});
@@ -2136,6 +2156,8 @@ TEST(TransformationTests, ConvertPrecision_keep_precission_sensitive_fp32_t2t_su
 TEST(TransformationTests, ConvertPrecision_DivisionByZeroMinimalPattern) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
 
     const float eps_value = 1.0e-12f;
     {
@@ -2231,6 +2253,8 @@ static std::shared_ptr<ov::Model> make_else_body(bool ref) {
 TEST(TransformationTests, Convert_Precision_If_Body) {
     shared_ptr<Model> main_model, main_model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     {
         auto then_body = make_then_body(false);
         auto then_param = then_body->get_parameters()[0];
@@ -2290,6 +2314,8 @@ TEST(TransformationTests, Convert_Precision_If_Body) {
 TEST(TransformationTests, ConvertPrecision_PowWithNegativeExponent) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     const float eps_value = 1.0e-12f;
     {
         auto input_1 = std::make_shared<opset10::Parameter>(element::f32, PartialShape::dynamic(3));
@@ -2334,6 +2360,8 @@ TEST(TransformationTests, ConvertPrecision_PowWithNegativeExponent) {
 TEST(TransformationTests, ConvertPrecision_exp_through_unsqueeze) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     {
         auto input_1 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3, 224, 224});
         auto exp_1 = make_shared<opset10::Exp>(input_1);
@@ -2387,6 +2415,8 @@ TEST(TransformationTests, ConvertPrecision_exp_through_unsqueeze) {
 TEST(TransformationTests, ConvertPrecision_disable_for_quantized_nodes_1) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     {
         auto input_1 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3, 224, 224});
         auto input_2 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3, 224, 224});
@@ -2442,6 +2472,8 @@ TEST(TransformationTests, ConvertPrecision_disable_for_quantized_nodes_1) {
 TEST(TransformationTests, ConvertPrecision_disable_for_quantized_nodes_2) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     {
         auto input_1 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3, 224, 224});
         auto input_2 = make_shared<opset10::Parameter>(element::f32, Shape{1, 3, 224, 224});
@@ -2859,6 +2891,8 @@ TEST(TransformationTests, ConvertPrecisionExplicitConvertsMultiSubgraphs) {
 TEST(TransformationTests, align_mixed_fp16_fp32_with_parameter_for_shape_1) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     {
         auto input_1 = make_shared<v0::Parameter>(element::f32, Shape{1, 3, 224, 224});
         auto shape_input = make_shared<v0::Parameter>(element::f32, Shape{2});
@@ -2902,6 +2936,8 @@ TEST(TransformationTests, align_mixed_fp16_fp32_with_parameter_for_shape_1) {
 TEST(TransformationTests, align_mixed_fp16_fp32_with_parameter_for_shape_2) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     {
         auto input_1 = make_shared<v0::Parameter>(element::f32, Shape{1, 3, 224, 224});
         auto shape_input = make_shared<v0::Parameter>(element::f32, Shape{2});
@@ -2949,6 +2985,8 @@ TEST(TransformationTests, align_mixed_fp16_fp32_with_parameter_for_shape_2) {
 TEST(TransformationTests, ConvertPrecision_assign_read_value_preserve_orig_types) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
 
     {
         auto variable = std::make_shared<op_util::Variable>(
@@ -3004,6 +3042,8 @@ TEST(TransformationTests, ConvertPrecision_assign_read_value_preserve_orig_types
 TEST(TransformationTests, ConvertPrecision_assign_read_value_change_variable_type) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
 
     {
         auto variable = std::make_shared<op_util::Variable>(
@@ -3052,6 +3092,8 @@ TEST(TransformationTests, ConvertPrecision_assign_read_value_change_variable_typ
 TEST(TransformationTests, ConvertPrecision_assign_read_value_preserve_orig_types_as_rt_attribute) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
 
     {
         auto variable = std::make_shared<op_util::Variable>(

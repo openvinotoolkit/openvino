@@ -327,7 +327,9 @@ void remove_redundant_reorders::run(program& p) {
         if (dep_node.get_preferred_impl_type() == impl_types::onednn && !no_output_optimization) {
             for (auto& fused_op : dep_node.get_fused_primitives()) {
                 if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1) {
-                    auto fusing_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(dep_node, fused_op);
+                    // guard_superset: the early guard must answer "may be sum" (the concat-slot and view checks only narrow the exact predicate). In the post
+                    // phase this is the live value, not "frozen || live"; aligning that is left to a follow-up change.
+                    auto fusing_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(dep_node, fused_op, onednn_eltwise_fusing_helpers::add_fusing_query::guard_superset);
                     if (fusing_type == add_fusing_type::sum) {
                         no_output_optimization |= true;
                         break;
