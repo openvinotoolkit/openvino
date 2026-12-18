@@ -1038,17 +1038,38 @@ void network::release_user_output_memory(const primitive_id& id) {
     }
     const auto bound = std::move(bound_it->second);
     _bound_user_output_memory.erase(bound_it);
+    _output_remote_mem_ptrs.erase(id);
+    invalidate_recording();
 
-    auto chain_it = _remote_output_chains.find(id);
-    if (chain_it != _remote_output_chains.end()) {
+    auto& eng = get_engine();
+    std::unordered_set<primitive_inst*> visited;
+    std::stack<primitive_inst*> pending;
+    pending.push(find_primitive(id).get());
+    if (auto chain_it = _remote_output_chains.find(id); chain_it != _remote_output_chains.end()) {
         for (auto* prim : chain_it->second) {
-            // Only dynamic primitives re-acquire a cleared output; inputs keep their own binding.
-            if (!prim->is_dynamic() || prim->is_input() || prim->has_inner_networks()) {
-                continue;
+            pending.push(prim);
+        }
+    }
+    while (!pending.empty()) {
+        auto* prim = pending.top();
+        pending.pop();
+        if (!visited.insert(prim).second) {
+            continue;
+        }
+        // Check dependencies before clearing so producers that borrowed the bound memory
+        // (including runtime-skippable nodes outside _remote_output_chains) are also cleared.
+        for (const auto& dep : prim->dependencies()) {
+            auto* dep_prim = const_cast<primitive_inst*>(dep.first);
+            if (dep_prim->output_memory_ptr() && eng.is_the_same_buffer(*dep_prim->output_memory_ptr(), *bound)) {
+                pending.push(dep_prim);
             }
-            if (prim->output_memory_ptr() && get_engine().is_the_same_buffer(*prim->output_memory_ptr(), *bound)) {
-                prim->clear_output_memory();
-            }
+        }
+        // Only dynamic primitives re-acquire a cleared output; inputs keep their own binding.
+        if (!prim->is_dynamic() || prim->is_input() || prim->has_inner_networks()) {
+            continue;
+        }
+        if (prim->output_memory_ptr() && eng.is_the_same_buffer(*prim->output_memory_ptr(), *bound)) {
+            prim->clear_output_memory();
         }
     }
     // Also covers a producer that borrowed the bound memory in realloc_outputs().

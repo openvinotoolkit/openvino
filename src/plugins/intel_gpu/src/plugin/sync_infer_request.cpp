@@ -1351,7 +1351,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_output(size_t output_id
             }
         }
     } else if (is_generic_remote) {
-        // A generic remote output cannot reuse a previous dynamic binding.
+        // Generic remote outputs cannot reuse a previous dynamic binding.
         m_plugin_outputs.erase(output_idx);
     }
 
@@ -1360,8 +1360,6 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_output(size_t output_id
         network->unregister_output_memory_block(internal_name);
 
         if (!is_remote_tensor_impl && !is_generic_remote) {
-            const bool had_caller_owned_output_buffer =
-                m_plugin_outputs.count(output_idx) > 0 && m_plugin_outputs[output_idx].owner == TensorOwner::USER;
             auto& engine = m_graph->get_engine();
             // Caller output memory is only bound directly on iGPU; elsewhere the graph never writes into it.
             const bool is_igpu = engine.get_device_info().dev_type == cldnn::device_type::integrated_gpu;
@@ -1372,33 +1370,6 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_output(size_t output_id
                 is_igpu && !convert_needed && !overlap_unsupported && user_tensor->is_continuous() &&
                 engine.detect_usm_allocation_type(user_tensor->data()) == cldnn::allocation_type::usm_host &&
                 can_use_usm_host(engine, total_output_bytes);
-            const bool need_lockable_mem = network->does_node_need_lockable_output(internal_name);
-            auto create_plugin_output = [&]() -> TensorWrapper {
-                auto tensor_shape = user_tensor->get_shape();
-                auto actual_memory_shape = predict_shape(internal_name,
-                                                         cldnn::layout(tensor_shape,
-                                                                       device_tensor_et,
-                                                                       cldnn::format::get_default_format(tensor_shape.size())),
-                                                         *m_shape_predictor);
-                // Check if an existing plugin output can be reused, otherwise create a new one.
-                auto existing = m_plugin_outputs.find(output_idx);
-                if (existing != m_plugin_outputs.end() && existing->second.owner == TensorOwner::PLUGIN) {
-                    auto existing_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(existing->second.ptr);
-                    auto required_layout = cldnn::layout(actual_memory_shape,
-                                                         device_tensor_et,
-                                                         cldnn::format::get_default_format(actual_memory_shape.size()));
-                    if (existing_tensor && existing_tensor->get_element_type() == device_tensor_et &&
-                        existing_tensor->get_original_memory()->get_layout().format == required_layout.format &&
-                        existing_tensor->get_original_memory()->count() >= ov::shape_size(actual_memory_shape) &&
-                        existing_tensor->get_original_memory()->size() >= required_layout.bytes_count() &&
-                        ((!need_lockable_mem && !convert_needed) ||
-                         existing_tensor->get_original_memory()->get_allocation_type() != cldnn::allocation_type::usm_device)) {
-                        existing_tensor->set_shape(actual_memory_shape);
-                        return existing->second;
-                    }
-                }
-                return {create_device_tensor(actual_memory_shape, device_tensor_et, need_lockable_mem || convert_needed), TensorOwner::PLUGIN};
-            };
             if (can_share_user_usm_host) {
                 // Bind the caller's full recorded capacity: wait() may have shrunk the tensor's logical shape.
                 const ov::Shape capacity_shape{user_tensor_wrapper.actual_size * 8 / device_tensor_et.bitwidth()};
@@ -1413,11 +1384,12 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_output(size_t output_id
                     may_bind_caller_output(internal_name, user_tensor->data())) {
                     m_plugin_outputs[output_idx] = std::move(candidate);
                 } else {
-                    m_plugin_outputs[output_idx] = create_plugin_output();
+                    // Fall back to dynamic graph-managed output memory, copied out in wait().
+                    m_plugin_outputs.erase(output_idx);
                 }
-            } else if (overlap_unsupported || had_caller_owned_output_buffer) {
-                // Unsafe input overlap, or a stale caller binding to drop: use plugin-owned memory, copied out in wait().
-                m_plugin_outputs[output_idx] = create_plugin_output();
+            } else {
+                // Drop any previously bound caller buffer so the dynamic graph manages and resizes its own output memory.
+                m_plugin_outputs.erase(output_idx);
             }
         }
     }
@@ -1426,7 +1398,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_output(size_t output_id
     if (m_plugin_outputs.find(output_idx) == m_plugin_outputs.end()) {
         // Requests on one stream share the network: drop a caller buffer bound by another request.
         if (is_dynamic) {
-             network->release_user_output_memory(internal_name);
+            network->release_user_output_memory(internal_name);
         }
         // For dynamic PLUGIN-owned outputs with an OutputMemoryBlock, register the block
         // into the network so that realloc_outputs() can use it for zero-copy output.
@@ -1443,7 +1415,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_output(size_t output_id
     // A dynamic output binds the full allocation: its logical shape follows each run, writers reinterpret it anyway.
     auto output_memory = is_dynamic ? output_tensor->get_original_memory() : output_tensor->get_memory();
     GPU_DEBUG_TRACE_DETAIL << internal_name << " with index " << output_idx << " prepare output: " << output_memory->buffer_ptr() << std::endl;
-    return network->set_output_memory(internal_name, output_memory, is_dynamic && (is_remote_tensor_impl || user_tensor));
+    return network->set_output_memory(internal_name, output_memory, is_dynamic);
 }
 
 void SyncInferRequest::init_mappings() {
