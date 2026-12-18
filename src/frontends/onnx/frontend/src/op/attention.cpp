@@ -311,8 +311,12 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
     const auto& compute_type = Q.get_element_type();
     CHECK_VALID_NODE(node, compute_type != ov::element::dynamic, "Q input type must be static, got: ", compute_type);
 
-    // SDPA has no softmax precision override; any differing explicit precision needs the manual path.
-    const bool needs_softmax_cast = softmax_precision.is_static() && softmax_precision != compute_type;
+    // SDPA has no softmax precision override, so a differing explicit precision needs the manual path. Fused SDPA
+    // kernels already run the softmax of f16/bf16 inputs in f32, so FLOAT keeps them on the fusable SDPA path.
+    const bool f32_softmax_of_half_inputs = softmax_precision == ov::element::f32 &&
+                                            (compute_type == ov::element::f16 || compute_type == ov::element::bf16);
+    const bool needs_softmax_cast =
+        softmax_precision.is_static() && softmax_precision != compute_type && !f32_softmax_of_half_inputs;
     const bool use_manual_path = softcap > 0.0f || qk_matmul_output_mode >= 0 || has_nonpad || needs_softmax_cast;
 
     // Build the additive attention mask (-inf for disallowed positions).

@@ -10247,8 +10247,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_do
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_float_f16_dynamic_head) {
-    // f16 Y-only model on the manual path: the unscaled Q.K (64 * 32 * 32 = 65536) overflows f16, while the
-    // scaled score (8192) does not, so the scale must be applied before the MatMul.
+    // f16 model on the manual path (mode-3 output): the unscaled Q.K (64 * 32 * 32 = 65536) overflows f16, while
+    // the scaled score (8192) does not, so the scale must be applied before the MatMul.
     auto model = convert_model("attention_opset23_softmax_precision_float_f16_dynamic_head.onnx");
     auto test_case = test::TestCase(model, s_device);
     const Shape shape{1, 1, 1, 64};
@@ -10256,6 +10256,25 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_fl
     test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(32.f)));  // K
     test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(1.f)));   // V
     test_case.add_expected_output<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(1.f)));
+    test_case.add_expected_output<ov::float16>(Shape{1, 1, 1, 1}, {ov::float16(1.f)});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_float_f16_sdpa) {
+    // Y-only f16 inputs with softmax_precision=FLOAT keep the fusable SDPA: its kernels run the softmax in f32.
+    auto model = convert_model("attention_opset23_softmax_precision_float_f16_sdpa.onnx");
+    EXPECT_EQ(count_ops_of_type<op::v13::ScaledDotProductAttention>(model), 1);
+    EXPECT_EQ(count_ops_of_type<op::v8::Softmax>(model), 0);
+
+    auto test_case = test::TestCase(model, s_device);
+    const Shape shape{1, 1, 1, 4};
+    test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(4, ov::float16(1.f)));  // Q
+    test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(4, ov::float16(1.f)));  // K
+    test_case.add_input<ov::float16>(shape, {ov::float16(1.f), ov::float16(2.f), ov::float16(3.f), ov::float16(4.f)});
+    // A single key gets probability 1, so Y equals V.
+    test_case.add_expected_output<ov::float16>(
+        shape,
+        {ov::float16(1.f), ov::float16(2.f), ov::float16(3.f), ov::float16(4.f)});
     test_case.run();
 }
 
