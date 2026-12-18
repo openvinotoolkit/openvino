@@ -25,7 +25,6 @@ const char* ov_property_key_num_streams = "NUM_STREAMS";
 const char* ov_property_key_inference_num_threads = "INFERENCE_NUM_THREADS";
 const char* ov_property_key_hint_performance_mode = "PERFORMANCE_HINT";
 const char* ov_property_key_hint_enable_cpu_pinning = "ENABLE_CPU_PINNING";
-const char* ov_property_key_hint_enable_cpu_numa_binding = "ENABLE_CPU_NUMA_BINDING";
 const char* ov_property_key_hint_enable_cpu_reservation = "ENABLE_CPU_RESERVATION";
 const char* ov_property_key_hint_scheduling_core_type = "SCHEDULING_CORE_TYPE";
 const char* ov_property_key_hint_enable_hyper_threading = "ENABLE_HYPER_THREADING";

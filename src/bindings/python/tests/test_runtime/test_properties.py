@@ -318,16 +318,6 @@ def test_properties_ro(ov_property_ro, expected_value):
             ((hints.PerformanceMode.LATENCY, hints.PerformanceMode.LATENCY),),
         ),
         (
-            hints.enable_cpu_numa_binding,
-            "ENABLE_CPU_NUMA_BINDING",
-            (
-                (True, True),
-                (False, False),
-                (1, True),
-                (0, False),
-            ),
-        ),
-        (
             hints.enable_cpu_pinning,
             "ENABLE_CPU_PINNING",
             (

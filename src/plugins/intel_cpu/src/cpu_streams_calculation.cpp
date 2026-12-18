@@ -1461,7 +1461,7 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
                                                            std::move(streams_info_table),
                                                            {},
                                                            false,
-                                                           config.enableCpuNumaBinding};
+                                                           config.changedCpuPinning ? config.enableCpuPinning : true};
     return proc_type_table;
 }
 

@@ -161,13 +161,6 @@ OPENVINO_C_VAR(const char*)
 ov_property_key_hint_enable_cpu_pinning;
 
 /**
- * @brief Read-write property, it is high-level OpenVINO hint for disabling binding CPU inference streams to NUMA nodes
- * @ingroup ov_property_c_api
- */
-OPENVINO_C_VAR(const char*)
-ov_property_key_hint_enable_cpu_numa_binding;
-
-/**
  * @brief Read-write property, it is high-level OpenVINO hint for using hyper threading processors during CPU inference
  * @ingroup ov_property_c_api
  */
