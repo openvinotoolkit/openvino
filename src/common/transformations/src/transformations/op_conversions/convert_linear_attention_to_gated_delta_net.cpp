@@ -15,7 +15,6 @@
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/linear_attention.hpp"
-#include "openvino/op/multiply.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 
@@ -99,7 +98,7 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
 
     matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto node = ov::as_type_ptr<LA>(m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
-        if (!node || transformation_callback(node)) {
+        if (transformation_callback(node)) {
             return false;
         }
         const auto type = node->get_output_element_type(idx(LAOut::OUTPUT));

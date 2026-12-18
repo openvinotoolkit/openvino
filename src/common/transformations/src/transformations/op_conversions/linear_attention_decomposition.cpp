@@ -61,7 +61,7 @@ ov::pass::LinearAttentionDecomposition::LinearAttentionDecomposition() {
 
     matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto node = ov::as_type_ptr<LA>(m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
-        if (!node || transformation_callback(node)) {
+        if (transformation_callback(node)) {
             return false;
         }
         ov::pass::NodeRegistry reg;
