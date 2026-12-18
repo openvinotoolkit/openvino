@@ -1,8 +1,9 @@
 # CPU Plugin Transformations
 
 Guidelines for the CPU transformation pipeline (`transformation_pipeline.cpp`), the CPU
-opset passes (`cpu_opset/`), the graph optimizer (`graph_optimizer.*`), and common passes
-that are registered for the CPU plugin. For writing passes in general, see
+opset passes (`cpu_opset/`), and common passes that are registered for the CPU plugin. They
+all work on `ov::Model`. The graph optimizer (`graph_optimizer.*`) works on the CPU graph
+and is not covered here. For writing passes in general, see
 [writing_transformations.md](../../../../common/transformations/docs/writing_transformations.md)
 and the `ov-write-transformations` and `ov-transformation-tests` skills.
 
@@ -68,7 +69,7 @@ and the `ov-write-transformations` and `ov-transformation-tests` skills.
   scales. If the op is built without checking the stored layout, a validation exception can
   escape the callback and abort `compile_model`.
 
-## Matchers and the graph optimizer
+## Matchers
 
 - A matcher callback that builds a new op returns false for every match that the op's
   validation would reject. An exception from `validate_and_infer_types` aborts `compile_model`
@@ -79,9 +80,6 @@ and the `ov-write-transformations` and `ov-transformation-tests` skills.
 - Use the pattern API, not `gen_pattern`, outside tests. A comment on a pattern constraint
   (for example `consumers_count(1)`) gives the real reason, often a rule in a later pass or in
   the graph optimizer.
-- `CPU_GRAPH_OPTIMIZER_SCOPE` can't tell template instances apart. Put it in non-template
-  wrappers, split the template into match and rewrite helpers, and give file-local helpers
-  internal linkage.
 - Fusions set the rt_info marks that later passes or the graph optimizer rely on, and the
   transformation test checks those marks in the reference model. For example,
   `DisableInitSubgraphFusing` on the KV `ReadValue` is read by `MoveReadValueInputsToSubgraph`.

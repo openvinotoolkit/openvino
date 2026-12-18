@@ -220,9 +220,10 @@ fp16.
 
 ### Shapes
 
-- A node that uses `InternalDynShapeInferFactory` sets its output shapes in
-  `executeDynamicImpl()`. The default `isExecutable()` returns false when an input is
-  empty, and then `executeDynamicImpl()` is not called. If a dynamic node must still run when an input is empty, override
+- A node that uses `InternalDynShapeInferFactory` sets its output shapes while it runs
+  (see [Shape inference factories](#shape-inference-factories)). The default
+  `isExecutable()` returns false when an input is empty, and then `executeDynamicImpl()` is
+  not called. If a dynamic node must still run when an input is empty, override
   `isExecutable()` to return true for dynamic nodes, as `NonMaxSuppression`, `MatrixNms`,
   and `MulticlassNms` do (`isDynamicNode() || Node::isExecutable()`). A node that does this
   must handle zero-sized inputs in `execute()`.

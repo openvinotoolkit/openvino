@@ -11,13 +11,12 @@ revision and say so.
 | --- | --- |
 | Nodes (`src/nodes/*.{h,cpp}`), `nodes_factory.cpp`, `cpu_types.*`, `shape_inference/`, executors (`nodes/executors/`), type mappings | [nodes/README.md](../../../../src/plugins/intel_cpu/src/nodes/README.md), [executors/README.md](../../../../src/plugins/intel_cpu/src/nodes/executors/README.md) |
 | Kernels (`nodes/kernels/`), SIMD helpers, `cross_compiled_file` sources, emitters, `cpu_parallel.*` | [simd/README.md](../../../../src/plugins/intel_cpu/src/nodes/kernels/simd/README.md), [executors/README.md](../../../../src/plugins/intel_cpu/src/nodes/executors/README.md), [max_isa.md](../../../../src/plugins/intel_cpu/docs/debug_capabilities/max_isa.md), [selective_build.md](../../../../src/plugins/intel_cpu/docs/selective_build.md) |
-| CPU transformations and graph optimizer (`src/transformations/`, `graph_optimizer.*`) | [transformations/README.md](../../../../src/plugins/intel_cpu/src/transformations/README.md), [transformations.md](transformations.md), and the `ov-write-transformations` / `ov-transformation-tests` skills |
+| CPU transformations (`src/transformations/`), the passes that run on `ov::Model` | [transformations/README.md](../../../../src/plugins/intel_cpu/src/transformations/README.md), [transformations.md](transformations.md), and the `ov-write-transformations` / `ov-transformation-tests` skills |
 | CPU tests (`src/plugins/intel_cpu/tests/`) | [tests/README.md](../../../../src/plugins/intel_cpu/tests/README.md) |
 | `CMakeLists.txt`, `sources.cmake` under the CPU plugin | [cmake.md](cmake.md) |
 
-Precision and ISA behavior is defined by the code, not by a document: read `config.cpp`,
-`utils/precision_support.cpp`, and `src/inference/src/system_conf.cpp` at the reviewed
-revision. For a new internal op, also review the core op (`src/core/`), its shape inference,
+Check precision and ISA behavior against `config.cpp`, `utils/precision_support.cpp`, and
+`src/inference/src/system_conf.cpp` at the reviewed revision. For a new internal op, also review the core op (`src/core/`), its shape inference,
 and its fusion with [runtime.md](runtime.md) and [transformations.md](transformations.md).
 
 ## Procedure
@@ -30,7 +29,7 @@ behavior".
   AVX-512 BF16/FP16, AMX) × **precision** (f32, bf16, f16, compressed or quantized
   weights, KV cache). Each reachable cell must run a correct kernel or be rejected before
   `compile_model` reports success; don't infer one cell from a similar one, and cover
-  every cell with a test.
+  each reachable cell with a test or a verified shared invariant.
 - **Leave tooling-enforced style to tooling.** clang-tidy runs on pull requests
   (`.github/workflows/clang_tidy.yml`, target `openvino_intel_cpu_plugin`) with
   `src/plugins/intel_cpu/src/.clang-tidy`; don't assume it checks `tests/`. Disabled

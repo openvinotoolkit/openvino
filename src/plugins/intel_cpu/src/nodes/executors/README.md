@@ -430,8 +430,8 @@ layouts. For convolution-specific post-op and zero-point mechanisms see
 - In JIT code, read and write memory with precision conversion or tails through
   `jit_load_emitter` and `jit_store_emitter`: use one emitter instance per distinct element
   count, and set `is_fill=true` with a neutral `fill_value` when tail lanes feed reductions.
-  Don't hand-roll bf16/f16 to f32 bit manipulation, scalar tails, or
-  `clear_inactive_lanes`-style handling, except for values that stay in registers (for
+  Don't hand-roll bf16/f16 to f32 bit manipulation, scalar tails, or masking of
+  inactive tail lanes, except for values that stay in registers (for
   example a scaled state). Merge "full vector" and "tail" branches that differ only in the
   element count.
 - Write JIT code as one `load -> compute -> store` workflow with the ISA differences
