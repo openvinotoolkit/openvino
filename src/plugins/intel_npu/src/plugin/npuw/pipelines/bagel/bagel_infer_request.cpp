@@ -142,9 +142,11 @@ ov::npuw::BagelInferRequest::Variant& ov::npuw::BagelInferRequest::create_varian
             continue;
         }
         // Some outputs were dropped from the variant, so the rest is matched by name
-        const auto& name = m_compiled_model->outputs()[i].get_any_name();
+        const auto& names = m_compiled_model->outputs()[i].get_names();
         const auto it = std::find_if(inner.begin(), inner.end(), [&](const ov::Output<const ov::Node>& p) {
-            return p.get_names().count(name) > 0;
+            return std::any_of(names.begin(), names.end(), [&](const std::string& name) {
+                return p.get_names().count(name) > 0;
+            });
         });
         variant.outputs.push_back(it == inner.end() ? std::nullopt : std::optional(*it));
     }
@@ -256,13 +258,17 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
                     call.kv + call.seq,
                     "], got ",
                     mask->get_shape());
+    OPENVINO_ASSERT(ov::npuw::bagel::mask_in_range(mask->data<const float>(), call.seq, call.kv + call.seq),
+                    "NPUW_BAGEL: attention_mask contains NaN, +inf, or finite biases whose per-row spread exceeds ",
+                    -kMaskedOut);
     if (call.gen > 0) {
         OPENVINO_ASSERT(input("x_t")->get_shape()[0] == call.gen && input("vae_position_ids")->get_size() == call.gen,
                         "NPUW_BAGEL: x_t and vae_position_ids must have one row per gen_index entry");
     }
     for (const auto& item : m_input_idx) {
         if (item.first.rfind("past_key_values.", 0) == 0) {
-            OPENVINO_ASSERT(input(item.first)->get_shape()[2] == call.kv,
+            const auto tensor = ov::ISyncInferRequest::get_tensor(m_compiled_model->inputs()[item.second]);
+            OPENVINO_ASSERT(tensor->get_shape()[2] == call.kv,
                             "NPUW_BAGEL: all past_key_values inputs must have length ",
                             call.kv);
         }
@@ -288,10 +294,9 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     call.kv_padded = m_compiled_model->kv_bucket(std::max<std::size_t>(call.kv, 1));
     const auto S = call.seq, Sb = call.seq_padded, P = call.kv, Pb = call.kv_padded;
 
-    // Generation variants fold the mask into the attention whenever the real mask entries fit without clamping;
-    // padded KV slots have zeroed keys/values, so -kFoldedMaskBiasLimit suppresses them cleanly in softmax
-    const bool fold =
-        m_compiled_model->folds_mask(n_gen) && ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
+    // Fold only without KV padding: zeroed padded keys/values still participate in softmax.
+    const bool fold = P == Pb && m_compiled_model->folds_mask(n_gen) &&
+                      ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
     const BagelCompiledModel::LMKey key{Sb, n_gen, Pb, fold};
     // Release the oldest live request before compiling a new variant so an evicted compiled model
     // is not kept alive during compilation
@@ -329,8 +334,8 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         for (std::size_t r = 0; r < S; ++r) {
             const auto* s = src + r * src_cols;
             auto* d = dst + r * dst_cols;
-            // A folded variant is only given masks that need no change, the others get rows shifted to a maximum
-            // of 0 so that clamping to the fp16 range keeps the differences between large finite biases
+            // A folded variant is only given masks that need no change; the others get finite rows shifted to a
+            // maximum of 0 without clamping (unsupported spreads are rejected above) and -inf mapped to kMaskedOut
             const auto shift = fold ? 0.0f : ov::npuw::bagel::mask_row_shift(s, src_cols);
             std::transform(s, s + P, d, [shift](float v) {
                 return ov::npuw::bagel::to_variant_bias(v, shift);
@@ -378,7 +383,7 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         if (P > 0) {
             auto past_tensor = input(name);
             copy_seq_block(past_tensor, 0, in_past, 0, P);
-            m_last_past.emplace(name, std::move(past_tensor));
+            m_last_past.emplace(name, in_past);
         }
         zero_seq_block(in_past, P, Pb - P);
     }

@@ -341,7 +341,8 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
                                            {"NPUW_FUNCALL_FOR_ALL", "YES"},
                                            {"NPUW_FUNCALL_ASYNC", "YES"},
                                            {"NPUW_WEIGHTS_BANK", ov::npuw::util::generate_random_string()}}
-                              : ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"}};
+                              : ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"},
+                                           {"NPUW_WEIGHTS_BANK", ov::npuw::util::generate_random_string()}};
     if (m_mode == Mode::LANGUAGE_MODEL) {
         // Same choice as NPUW_LLM: with compiler DQ the i4 weights stay in the graph. DCOFF moves the
         // scale to the host and unpacks every folded layer's weights to f16 on each function call.

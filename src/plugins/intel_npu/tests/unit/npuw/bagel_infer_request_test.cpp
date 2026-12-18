@@ -240,7 +240,7 @@ std::vector<float> expected_mask(const Tensor& src,
         const auto* row = in.data() + r * (P + S);
         const auto shift = fold ? 0.0f : ov::npuw::bagel::mask_row_shift(row, P + S);
         for (std::size_t c = 0; c < P + S; ++c) {
-            dst[r * cols + (c < P ? c : Pb + c - P)] = std::max(row[c] - shift, kMaskedOut);
+            dst[r * cols + (c < P ? c : Pb + c - P)] = ov::npuw::bagel::to_variant_bias(row[c], shift);
         }
     }
     for (std::size_t r = S; r < Sb; ++r) {
@@ -336,9 +336,9 @@ TEST_F(BagelInferRequestTest, AttentionMaskIsRemappedToThePaddedLayout) {
         std::size_t seq, kv, gen, padded_seq, padded_kv;
         bool fold;
     };
-    // Several generation tokens get the mask folded (including with padded KV slots, masked with
-    // -kFoldedMaskBiasLimit). A dummy token keeps the variant with the mask input
-    for (const auto& c : {Case{2, 3, 0, 4, 4, false}, Case{3, 6, 2, 3, 8, true}, Case{4, 4, 2, 4, 4, true}}) {
+    // Several generation tokens get the mask folded only when KV fills its bucket (P == Pb); calls with KV
+    // padding or a dummy token keep the variant with the mask input
+    for (const auto& c : {Case{2, 3, 0, 4, 4, false}, Case{3, 6, 2, 3, 8, false}, Case{4, 4, 2, 4, 4, true}}) {
         const auto inputs = make_lm_inputs(c.seq, c.kv, c.gen);
         run(inputs);
         EXPECT_EQ(variant_input<float>("attention_mask"),
@@ -350,20 +350,38 @@ TEST_F(BagelInferRequestTest, AttentionMaskIsRemappedToThePaddedLayout) {
 TEST_F(BagelInferRequestTest, LargeFiniteBiasesKeepTheirDifferences) {
     auto inputs = make_lm_inputs(2, 3, 0);
     auto* mask = inputs.at("attention_mask")->data<float>();
-    const std::vector<float> row{-70000.f, -70001.f, -80000.f, -std::numeric_limits<float>::infinity(), -1e30f};
+    const std::vector<float> row{-70000.f, -70001.f, -80000.f, -std::numeric_limits<float>::infinity(), -135504.f};
     for (std::size_t r = 0; r < 2; ++r) {
         std::copy(row.begin(), row.end(), mask + r * row.size());
     }
     run(inputs);
 
-    // Rows are shifted to a maximum of 0 before they are limited to the fp16 range, so -70000 and -70001 stay
-    // one apart, and masked-out entries stay masked out
+    // Rows are shifted to a maximum of 0 without clamping finite entries, so -70000 and -70001 stay one apart,
+    // an exact 65504 spread hits kMaskedOut, and -inf stays masked out
     const auto inner = variant_input<float>("attention_mask");  // 4 rows of 3 past slots, 1 padded, 4 new
     EXPECT_EQ(inner[0], 0.f);
     EXPECT_EQ(inner[1], -1.f);
     EXPECT_EQ(inner[2], -10000.f);
     EXPECT_EQ(inner[4], kMaskedOut);  // the first new column holds -inf, the padded KV slot is in front of it
+    EXPECT_EQ(inner[5], kMaskedOut);  // -135504 - (-70000) == -65504
     EXPECT_EQ(inner, expected_mask(inputs.at("attention_mask"), 2, 3, 4, 4, false));
+}
+
+TEST_F(BagelInferRequestTest, UnsupportedAttentionMaskRangesAreRejectedBeforeAnyVariantRuns) {
+    const auto inf = std::numeric_limits<float>::infinity();
+    for (const auto& bad_row : {std::vector<float>{-70000.f, -135505.f, -inf, -inf, -inf},
+                                std::vector<float>{0.f, -1e30f, -inf, -inf, -inf},
+                                std::vector<float>{0.f, inf, -inf, -inf, -inf},
+                                std::vector<float>{0.f, std::nanf(""), -inf, -inf, -inf}}) {
+        auto inputs = make_lm_inputs(2, 3, 0);
+        auto* mask = inputs.at("attention_mask")->data<float>();
+        for (std::size_t r = 0; r < 2; ++r) {
+            std::copy(bad_row.begin(), bad_row.end(), mask + r * bad_row.size());
+        }
+        EXPECT_THROW(run(inputs), ov::Exception);
+    }
+    EXPECT_TRUE(m_record->compiled.empty());
+    EXPECT_TRUE(m_record->calls.empty());
 }
 
 TEST_F(BagelInferRequestTest, MaskIsFoldedOnlyWhenThatKeepsItsMeaning) {
@@ -382,10 +400,10 @@ TEST_F(BagelInferRequestTest, MaskIsFoldedOnlyWhenThatKeepsItsMeaning) {
     run(different_rows);
     EXPECT_EQ(m_record->compiled.size(), 2u);  // the same variant as before
 
-    run(make_lm_inputs(3, 6, 2));  // KV padding with equal foldable rows: folded variant with -kFoldedMaskBiasLimit pad
+    run(make_lm_inputs(3, 6, 2));  // KV padding (P=6 < Pb=8): keeps the variant with the mask input
     EXPECT_EQ(m_record->compiled.size(), 3u);
     EXPECT_EQ(variant_input<float>("attention_mask"),
-              expected_mask(make_lm_inputs(3, 6, 2).at("attention_mask"), 3, 6, 3, 8, true));
+              expected_mask(make_lm_inputs(3, 6, 2).at("attention_mask"), 3, 6, 3, 8, false));
 
     // The call that folds is given the mask unchanged, the others the shifted one
     run(make_lm_inputs(4, 4, 2));

@@ -614,6 +614,62 @@ TEST_F(BagelMaskFoldingTest, LargeFiniteBiasesKeepTheirDifferencesInTheMaskInput
     }
 }
 
+// Score/bias-cancellation regression: when finite biases in a row span more than 65504, shifting to a maximum
+// of 0 and clamping to kMaskedOut (-65504) would silently alter the probabilities against a large attention score.
+// With mask [-70000, -135505], scores [0, 65504], and values [0, 1], the true output is ~0.26894, whereas clamping
+// produces 0.5; the unsupported range must be rejected rather than clamped.
+TEST_F(BagelMaskFoldingTest, RejectsFiniteBiasSpreadExceedingFp16Range) {
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto score_of_key_1_is_65504 = [](const std::string& name, std::size_t i) {
+        const auto key = (i / 4) % 8;
+        if (name == "q") {
+            return i % 4 == 0 ? 1.f : 0.f;
+        }
+        if (name == "k") {
+            return key == 1 && i % 4 == 0 ? 131008.f : 0.f;  // q.k / sqrt(4) = 65504
+        }
+        return key == 1 ? 1.f : 0.f;  // v
+    };
+
+    const std::vector<float> mask_row{-70000.f, -135505.f, -inf, -inf, -inf, -inf, -inf, -inf};
+    const auto mask = repeat_rows(mask_row, 4);
+    EXPECT_FALSE(bagel::mask_can_be_folded(mask.data(), 4, mask_row.size()));
+    EXPECT_FALSE(bagel::mask_in_range(mask.data(), 4, mask_row.size()));
+
+    const auto shift = bagel::mask_row_shift(mask_row.data(), mask_row.size());
+    EXPECT_EQ(shift, -70000.f);
+    EXPECT_THROW(bagel::to_variant_bias(mask_row[1], shift), ov::Exception);
+
+    // Reference f32 attention output is exp(-1) / (1 + exp(-1)) ~= 0.26894
+    for (const auto value : run_with_mask_input(mask_row, score_of_key_1_is_65504)) {
+        EXPECT_NEAR(value, 0.26894f, 1e-3f);
+    }
+    // Clamping the shifted bias to kMaskedOut (-65504) would cancel the 65504 score and turn the output into 0.5
+    std::vector<float> clamped_row;
+    clamped_row.reserve(mask_row.size());
+    for (const auto v : mask_row) {
+        clamped_row.push_back(std::max(v - shift, bagel::kMaskedOut));
+    }
+    for (const auto value : run_with_mask_input(clamped_row, score_of_key_1_is_65504)) {
+        EXPECT_NEAR(value, 0.5f, 1e-3f);
+    }
+
+    // Spread of exactly 65504 fits without clamping and preserves the exact output
+    const std::vector<float> boundary_row{-70000.f, -135504.f, -inf, -inf, -inf, -inf, -inf, -inf};
+    const auto boundary_mask = repeat_rows(boundary_row, 4);
+    EXPECT_TRUE(bagel::mask_in_range(boundary_mask.data(), 4, boundary_row.size()));
+    std::vector<float> shifted_boundary;
+    shifted_boundary.reserve(boundary_row.size());
+    for (const auto v : boundary_row) {
+        shifted_boundary.push_back(bagel::to_variant_bias(v, shift));
+    }
+    EXPECT_EQ(shifted_boundary[0], 0.f);
+    EXPECT_EQ(shifted_boundary[1], bagel::kMaskedOut);
+    for (const auto value : run_with_mask_input(shifted_boundary, score_of_key_1_is_65504)) {
+        EXPECT_NEAR(value, 0.5f, 1e-3f);
+    }
+}
+
 TEST(BagelMaskFolding, ShiftsRowsToAMaximumOfZeroWithoutMovingMaskedOutEntries) {
     const auto inf = std::numeric_limits<float>::infinity();
     const std::vector<float> row{-5.f, 3.f, -inf, 1.f};
@@ -624,9 +680,13 @@ TEST(BagelMaskFolding, ShiftsRowsToAMaximumOfZeroWithoutMovingMaskedOutEntries) 
     EXPECT_EQ(bagel::to_variant_bias(row[1], shift), 0.f);
     EXPECT_EQ(bagel::to_variant_bias(row[2], shift), bagel::kMaskedOut);  // masked out stays masked out
     EXPECT_EQ(bagel::to_variant_bias(row[3], shift), -2.f);
+    EXPECT_THROW(bagel::to_variant_bias(-70000.f, shift), ov::Exception);
+    EXPECT_THROW(bagel::to_variant_bias(inf, shift), ov::Exception);
+    EXPECT_THROW(bagel::to_variant_bias(std::nanf(""), shift), ov::Exception);
 
     const std::vector<float> all_masked_out{-inf, -inf};
     EXPECT_EQ(bagel::mask_row_shift(all_masked_out.data(), all_masked_out.size()), 0.f);
+    EXPECT_TRUE(bagel::mask_in_range(all_masked_out.data(), 1, all_masked_out.size()));
 }
 
 TEST(BagelMaskFolding, OnlyAdmitsEqualRowsOfBiasesThatNeedNoClamping) {
