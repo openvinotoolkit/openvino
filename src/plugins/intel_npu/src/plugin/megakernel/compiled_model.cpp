@@ -15,10 +15,10 @@ namespace intel_npu::megakernel {
 
 namespace {
 
-// The ports of the stateful-LLM contract (input_ids and attention_mask i64, logits); returns the logits' vocabulary
-// size when the port states it, else 0. Other ports of a real GenAI IR (position_ids, beam_idx) are allowed and
-// ignored.
-std::size_t checkPorts(const ov::Model& model) {
+// The ports of the stateful-LLM contract (input_ids or, for a package that takes embeddings, inputs_embeds, and
+// attention_mask i64; logits); returns the logits' vocabulary size when the port states it, else 0. Other ports of a real
+// GenAI IR (position_ids, beam_idx) are allowed and ignored.
+std::size_t checkPorts(const ov::Model& model, std::uint32_t embedWidth) {
     auto named = [](const std::vector<ov::Output<const ov::Node>>& ports,
                     const char* name) -> const ov::Output<const ov::Node>* {
         for (const auto& p : ports) {
@@ -31,6 +31,9 @@ std::size_t checkPorts(const ov::Model& model) {
     const auto ins = model.inputs();
     const auto outs = model.outputs();
     for (const char* n : {"input_ids", "attention_mask"}) {
+        if (embedWidth != 0 && std::string(n) == "input_ids") {
+            continue;
+        }
         const auto* port = named(ins, n);
         OPENVINO_ASSERT(port, "Megakernel: the model has no input named ", n, " (it is not a stateful LLM)");
         OPENVINO_ASSERT(
@@ -40,6 +43,21 @@ std::size_t checkPorts(const ov::Model& model) {
             " is ",
             port->get_element_type(),
             ", the megakernel path takes i64");
+    }
+    if (embedWidth != 0) {
+        const auto* embeds = named(ins, "inputs_embeds");
+        OPENVINO_ASSERT(embeds,
+                        "Megakernel: the package takes embeddings but the model has no input named inputs_embeds");
+        const auto shape = embeds->get_partial_shape();
+        OPENVINO_ASSERT(shape.rank().is_dynamic() || shape.rank().get_length() == 3,
+                        "Megakernel: inputs_embeds must be [batch, tokens, hidden]");
+        if (shape.rank().is_static() && shape[2].is_static()) {
+            OPENVINO_ASSERT(shape[2].get_length() == static_cast<std::int64_t>(embedWidth),
+                            "Megakernel: inputs_embeds has ",
+                            shape[2].get_length(),
+                            " elements per token, the package takes ",
+                            embedWidth);
+        }
     }
     const auto* logits = named(outs, "logits");
     OPENVINO_ASSERT(logits, "Megakernel: the model has no output named logits (it is not a stateful LLM)");
@@ -74,7 +92,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
         npuDeviceFactory(core.get(), turbo != properties.end() && turbo->second.as<bool>()));
 
     const auto& manifest = m_package->manifest();
-    const std::size_t portVocab = checkPorts(*model);
+    const std::size_t portVocab = checkPorts(*model, manifest.embedWidth);
     OPENVINO_ASSERT(portVocab == 0 || portVocab == manifest.vocab,
                     "Megakernel: the model's logits have ",
                     portVocab,

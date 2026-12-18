@@ -28,6 +28,25 @@ namespace intel_npu::megakernel {
 
 using Allocate = std::function<void*(std::uint64_t bytes)>;  // zeroed device memory
 
+// What a step is asked to run on: token ids, or (Manifest::embedWidth > 0) the f16 bits of one embedding row of that
+// width per token.
+struct StepInput {
+    StepInput(const std::uint32_t* ids) : tokens(ids) {}
+    static StepInput embeddings(const std::uint16_t* rows) {
+        StepInput input(nullptr);
+        input.embeds = rows;
+        return input;
+    }
+    // The input from its token `first` on; `width`: the elements of an embedding row.
+    StepInput from(std::size_t first, std::size_t width) const {
+        StepInput input(tokens ? tokens + first : nullptr);
+        input.embeds = embeds ? embeds + first * width : nullptr;
+        return input;
+    }
+    const std::uint32_t* tokens = nullptr;
+    const std::uint16_t* embeds = nullptr;
+};
+
 // A kernel with its parameters wired: the config block, the parameters in manifest order, the status area last.
 struct BoundKernel {
     const KernelDesc* desc = nullptr;
@@ -65,11 +84,11 @@ public:
 
     // Throws when a step of `n` tokens cannot be asked for; changes nothing.
     void validate(std::size_t n) const;
-    // The most tokens one step takes: the prefill kernel's token buffer.
+    // The most tokens one step takes: the prefill kernel's token or embeddings buffer.
     std::size_t maxStepTokens() const;
-    // Asks for a step of `n` tokens at `pos`: adds the KV pages the step needs, writes the token buffer and the config
-    // words, and returns the kernel to launch. `wantLogits`: the kernel writes the logits of the last token.
-    std::size_t prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits);
+    // Asks for a step of `n` tokens at `pos`: adds the KV pages the step needs, writes the token or embeddings buffer and
+    // the config words, and returns the kernel to launch. `wantLogits`: the kernel writes the logits of the last token.
+    std::size_t prepare(const StepInput& input, std::size_t n, std::size_t pos, bool wantLogits);
     // Before the launch of a kernel: every SHAVE's status is marked as not written.
     void armStatus(std::size_t kernel);
     // After the launch: throws when a SHAVE did not report success.

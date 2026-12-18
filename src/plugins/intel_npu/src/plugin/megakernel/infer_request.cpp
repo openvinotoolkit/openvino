@@ -5,10 +5,20 @@
 #include "megakernel/infer_request.hpp"
 
 #include <algorithm>
+#include <cstring>
 
+#include "openvino/core/type/float16.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 
 namespace intel_npu::megakernel {
+
+namespace {
+
+// The inputs of a language model that carries pictures (a VLM): the kernels take text, so a request that has them set
+// is refused instead of run as if it had not.
+constexpr const char* kPictureInputs[] = {"visual_pos_masks", "deepstack_visual_embeds"};
+
+}  // namespace
 
 InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiledModel)
     : ov::ISyncInferRequest(compiledModel),
@@ -36,11 +46,11 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiledM
     }));
 }
 
-void InferRequest::run(Session& session, const std::int64_t* ids, std::size_t n, std::size_t pos0, float* logits) {
-    std::vector<std::uint32_t> tokens(n);
-    std::transform(ids, ids + n, tokens.begin(), [](std::int64_t id) {
-        return static_cast<std::uint32_t>(id);
-    });
+void InferRequest::run(Session& session,
+                       const std::function<StepInput(std::size_t first, std::size_t count)>& input,
+                       std::size_t n,
+                       std::size_t pos0,
+                       float* logits) {
     const std::size_t length = session.position();
     if (pos0 != length) {
         OPENVINO_ASSERT(pos0 < length && session.canRewindTo(pos0),
@@ -54,32 +64,111 @@ void InferRequest::run(Session& session, const std::int64_t* ids, std::size_t n,
     const auto chunk = session.maxStepTokens();
     std::size_t done = 0;
     while (n - done > chunk) {  // a prompt longer than one prefill launch: the earlier chunks only fill the caches
-        session.fill(tokens.data() + done, chunk, pos0 + done);
+        session.fill(input(done, chunk), chunk, pos0 + done);
         done += chunk;
     }
-    session.eval(tokens.data() + done, n - done, pos0 + done, logits);
+    session.eval(input(done, n - done), n - done, pos0 + done, logits);
+}
+
+void InferRequest::checkTextPositions(std::size_t pos0, std::size_t n) const {
+    for (const char* name : kPictureInputs) {
+        const auto tensor = findTensor(get_inputs(), name);
+        OPENVINO_ASSERT(!tensor || tensor->get_size() == 0,
+                        "Megakernel: ",
+                        name,
+                        " is set: a request with pictures is not supported, only text");
+    }
+    const auto positions = findTensor(get_inputs(), "position_ids");
+    if (!positions || positions->get_size() == 0) {
+        return;
+    }
+    // Text has one position per token in every row (a multimodal rotary embedding has several rows, equal for text),
+    // counted from the first token of the request: anything else is a picture's layout, which the kernels do not have.
+    OPENVINO_ASSERT(positions->get_element_type() == ov::element::i64, "Megakernel: position_ids must be i64");
+    const std::size_t rows = positions->get_size() / n;
+    OPENVINO_ASSERT(positions->get_size() == rows * n, "Megakernel: position_ids does not have one position per token");
+    const auto* data = positions->data<const std::int64_t>();
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t i = 0; i < n; ++i) {
+            OPENVINO_ASSERT(data[row * n + i] == static_cast<std::int64_t>(pos0 + i),
+                            "Megakernel: position_ids are not the consecutive positions of text (a request with "
+                            "pictures is not supported)");
+        }
+    }
 }
 
 void InferRequest::infer() {
     auto& session = *m_session;
     const auto& manifest = session.manifest();
-    const auto ids = tensorNamed(get_inputs(), "input_ids");
+    const bool embeds = manifest.embedWidth != 0;
+    const auto input = tensorNamed(get_inputs(), embeds ? "inputs_embeds" : "input_ids");
     const auto mask = tensorNamed(get_inputs(), "attention_mask");
-    const auto& ish = ids->get_shape();
+    const auto& ish = input->get_shape();
     const auto& msh = mask->get_shape();
-    OPENVINO_ASSERT(ish.size() == 2 && ish[0] == 1, "Megakernel: input_ids must be [1, S] (batch 1)");
+    if (embeds) {
+        OPENVINO_ASSERT(ish.size() == 3 && ish[0] == 1 && ish[2] == manifest.embedWidth,
+                        "Megakernel: inputs_embeds must be [1, S, ",
+                        manifest.embedWidth,
+                        "] (batch 1)");
+        OPENVINO_ASSERT(input->get_element_type() == ov::element::f32 || input->get_element_type() == ov::element::f16,
+                        "Megakernel: inputs_embeds must be f32 or f16");
+    } else {
+        OPENVINO_ASSERT(ish.size() == 2 && ish[0] == 1, "Megakernel: input_ids must be [1, S] (batch 1)");
+        OPENVINO_ASSERT(input->get_element_type() == ov::element::i64, "Megakernel: input_ids must be i64");
+    }
     OPENVINO_ASSERT(msh.size() == 2 && msh[0] == 1 && msh[1] >= ish[1],
                     "Megakernel: attention_mask must be [1, past + S]");
-    OPENVINO_ASSERT(ids->get_element_type() == ov::element::i64, "Megakernel: input_ids must be i64");
     const std::size_t n = ish[1], pos0 = msh[1] - n;
-    OPENVINO_ASSERT(n != 0, "Megakernel: input_ids is empty");
+    OPENVINO_ASSERT(n != 0, "Megakernel: the input is empty");
+    if (embeds) {
+        checkTextPositions(pos0, n);
+    }
 
     if (pos0 == 0) {
         session.reset();
     }
     const auto out = tensorNamed(get_outputs(), "logits");
     out->set_shape(ov::Shape{1, 1, manifest.vocab});
-    run(session, static_cast<const std::int64_t*>(ids->data()), n, pos0, static_cast<float*>(out->data()));
+    auto* logits = static_cast<float*>(out->data());
+
+    if (!embeds) {
+        const auto* ids = static_cast<const std::int64_t*>(input->data());
+        std::vector<std::uint32_t> tokens(n);
+        std::transform(ids, ids + n, tokens.begin(), [](std::int64_t id) {
+            return static_cast<std::uint32_t>(id);
+        });
+        run(
+            session,
+            [&tokens](std::size_t first, std::size_t) {
+                return StepInput(tokens.data() + first);
+            },
+            n,
+            pos0,
+            logits);
+        return;
+    }
+    const std::size_t width = manifest.embedWidth;
+    const bool half = input->get_element_type() == ov::element::f16;
+    std::vector<std::uint16_t> rows;  // the f16 bits of the rows of one launch
+    run(
+        session,
+        [&](std::size_t first, std::size_t count) {
+            rows.resize(count * width);
+            if (half) {
+                std::memcpy(rows.data(),
+                            static_cast<const std::uint16_t*>(input->data()) + first * width,
+                            rows.size() * sizeof(std::uint16_t));
+            } else {
+                const auto* src = static_cast<const float*>(input->data()) + first * width;
+                std::transform(src, src + rows.size(), rows.begin(), [](float v) {
+                    return ov::float16(v).to_bits();
+                });
+            }
+            return StepInput::embeddings(rows.data());
+        },
+        n,
+        pos0,
+        logits);
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
@@ -90,14 +179,21 @@ std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
     return out;
 }
 
-ov::SoPtr<ov::ITensor> InferRequest::tensorNamed(const std::vector<ov::Output<const ov::Node>>& ports,
-                                                 const char* name) const {
+ov::SoPtr<ov::ITensor> InferRequest::findTensor(const std::vector<ov::Output<const ov::Node>>& ports,
+                                                const char* name) const {
     for (const auto& p : ports) {
         if (p.get_names().count(name)) {
             return get_tensor(p);
         }
     }
-    OPENVINO_THROW("Megakernel: the model has no port named ", name);
+    return {};
+}
+
+ov::SoPtr<ov::ITensor> InferRequest::tensorNamed(const std::vector<ov::Output<const ov::Node>>& ports,
+                                                 const char* name) const {
+    auto tensor = findTensor(ports, name);
+    OPENVINO_ASSERT(tensor, "Megakernel: the model has no port named ", name);
+    return tensor;
 }
 
 }  // namespace intel_npu::megakernel

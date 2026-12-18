@@ -67,11 +67,12 @@ void Session::reset() {
     m_ringHigh = 0;
 }
 
-void Session::check(const std::uint32_t* tokens, std::size_t n, std::size_t pos) const {
+void Session::check(const StepInput& input, std::size_t n, std::size_t pos) const {
     const auto& m = manifest();
     OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(),
                     "Megakernel: the session is poisoned by an earlier device error; create a new request");
-    OPENVINO_ASSERT(tokens != nullptr && n != 0, "Megakernel: no tokens");
+    OPENVINO_ASSERT((m.embedWidth != 0 ? input.embeds != nullptr : input.tokens != nullptr) && n != 0,
+                    "Megakernel: no tokens");
     OPENVINO_ASSERT(pos == m_position && pos <= m.maxSeq && n <= m.maxSeq - pos,
                     "Megakernel: position ",
                     pos,
@@ -82,30 +83,30 @@ void Session::check(const std::uint32_t* tokens, std::size_t n, std::size_t pos)
                     " and at most ",
                     m.maxSeq,
                     " positions");
-    for (std::size_t i = 0; i < n; ++i) {
-        OPENVINO_ASSERT(tokens[i] < m.vocab, "Megakernel: token ", tokens[i], " is outside the vocabulary");
+    for (std::size_t i = 0; m.embedWidth == 0 && i < n; ++i) {
+        OPENVINO_ASSERT(input.tokens[i] < m.vocab, "Megakernel: token ", input.tokens[i], " is outside the vocabulary");
     }
     m_contract->validate(n);
 }
 
-void Session::fill(const std::uint32_t* tokens, std::size_t n, std::size_t pos) {
-    check(tokens, n, pos);
-    evaluate(tokens, n, pos, nullptr);
+void Session::fill(const StepInput& input, std::size_t n, std::size_t pos) {
+    check(input, n, pos);
+    evaluate(input, n, pos, nullptr);
 }
 
-void Session::eval(const std::uint32_t* tokens, std::size_t n, std::size_t pos, float* logits) {
-    check(tokens, n, pos);
+void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits) {
+    check(input, n, pos);
     OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");
     if (n > 1 && m_contract->prefillKvOnly()) {
-        evaluate(tokens, n - 1, pos, nullptr);
-        evaluate(tokens + n - 1, 1, pos + n - 1, logits);
+        evaluate(input, n - 1, pos, nullptr);
+        evaluate(input.from(n - 1, manifest().embedWidth), 1, pos + n - 1, logits);
         return;
     }
-    evaluate(tokens, n, pos, logits);
+    evaluate(input, n, pos, logits);
 }
 
-void Session::evaluate(const std::uint32_t* tokens, std::size_t n, std::size_t pos, float* logits) {
-    const std::size_t kernel = m_contract->prepare(tokens, n, pos, logits != nullptr);
+void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits) {
+    const std::size_t kernel = m_contract->prepare(input, n, pos, logits != nullptr);
     m_ringHigh = std::max(m_ringHigh, pos + n);  // before the launch: a failed launch may have written too
     run(kernel);
     if (logits) {

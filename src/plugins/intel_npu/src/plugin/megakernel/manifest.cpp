@@ -195,6 +195,10 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
                 if (d.dtype != "u32" || d.bytes % 4 != 0) {
                     bad(pf, "tokens must be u32");
                 }
+            } else if (d.bind == "embeds") {
+                if (d.dtype != "f16" || d.bytes % 2 != 0) {
+                    bad(pf, "embeds must be f16");
+                }
             } else if (d.bind == "token_out") {
                 if (d.dtype != "u32" || d.bytes < 4) {
                     bad(pf, "token_out must be u32");
@@ -558,14 +562,31 @@ Manifest parseManifest(const std::string& source) {
     }
     m.decode = parseKernel(key(kernels, "decode", "kernels"), "kernels.decode", m);
     m.prefill = parseKernel(key(kernels, "prefill", "kernels"), "kernels.prefill", m);
-    if (m.decode.configBind("token") == nullptr) {
-        bad("kernels.decode.config", "needs a token bind");
+    const auto* decodeEmbeds = m.decode.ioBind("embeds");
+    const auto* prefillEmbeds = m.prefill.ioBind("embeds");
+    if ((decodeEmbeds != nullptr) != (prefillEmbeds != nullptr)) {
+        bad("kernels", "the decode and the prefill kernel must both take embeddings, or both take token ids");
+    }
+    if (decodeEmbeds != nullptr) {
+        if (m.decode.ioBind("tokens") != nullptr || m.prefill.ioBind("tokens") != nullptr ||
+            m.decode.configBind("token") != nullptr) {
+            bad("kernels", "a kernel takes embeddings or token ids, not both");
+        }
+        // the decode buffer is one row; the prefill buffer is the most rows one launch takes
+        if (decodeEmbeds->bytes > (1u << 20) || prefillEmbeds->bytes % decodeEmbeds->bytes != 0) {
+            bad("kernels.prefill.params", "the embeds buffer must be a whole number of rows of the decode kernel's");
+        }
+        m.embedWidth = static_cast<std::uint32_t>(decodeEmbeds->bytes / 2);
+    } else {
+        if (m.decode.configBind("token") == nullptr) {
+            bad("kernels.decode.config", "needs a token bind");
+        }
+        if (m.prefill.ioBind("tokens") == nullptr) {
+            bad("kernels.prefill.params", "needs a tokens io");
+        }
     }
     if (m.prefill.configBind("n_tokens") == nullptr) {
         bad("kernels.prefill.config", "needs an n_tokens bind");
-    }
-    if (m.prefill.ioBind("tokens") == nullptr) {
-        bad("kernels.prefill.params", "needs a tokens io");
     }
     if (m.decode.name == m.prefill.name) {
         bad("kernels", "decode and prefill must be distinct kernels");
@@ -590,7 +611,7 @@ Manifest parseManifest(const std::string& source) {
                     bad("kernels." + k->name + "." + p.name, "global size differs between kernels");
                 }
             }
-            if (p.role == ParamRole::Io) {
+            if (p.role == ParamRole::Io && p.bind != "embeds") {  // the embeds buffer of decode is one row of prefill's
                 const auto* same = other->ioBind(p.bind);
                 if (same != nullptr && same->bytes != p.bytes) {
                     bad("kernels." + k->name + "." + p.name, "io size differs between kernels");

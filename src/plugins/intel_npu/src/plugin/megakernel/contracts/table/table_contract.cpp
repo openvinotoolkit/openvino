@@ -270,24 +270,41 @@ void TableContract::validate(std::size_t n) const {
                         kernel.desc->name,
                         " kernel");
     }
+    if (const auto* embeds = kernel.desc->ioBind("embeds")) {
+        OPENVINO_ASSERT(n * m_package.manifest().embedWidth * 2 <= embeds->bytes,
+                        "Megakernel: ",
+                        n,
+                        " tokens exceed the embeddings buffer of the ",
+                        kernel.desc->name,
+                        " kernel");
+    }
 }
 
 std::size_t TableContract::maxStepTokens() const {
-    const auto* ids = m_kernels[kPrefill].desc->ioBind("tokens");
-    return static_cast<std::size_t>(std::min<std::uint64_t>(ids->bytes / 4, m_package.manifest().maxSeq));
+    const auto& m = m_package.manifest();
+    const auto& prefill = *m_kernels[kPrefill].desc;
+    const std::uint64_t capacity =
+        m.embedWidth != 0 ? prefill.ioBind("embeds")->bytes / (std::uint64_t(m.embedWidth) * 2)
+                          : prefill.ioBind("tokens")->bytes / 4;
+    return static_cast<std::size_t>(std::min<std::uint64_t>(capacity, m.maxSeq));
 }
 
-std::size_t TableContract::prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits) {
+std::size_t TableContract::prepare(const StepInput& input, std::size_t n, std::size_t pos, bool wantLogits) {
     if (m_kv) {
         m_kv->ensure(pos + n);
     }
     const std::size_t index = kernelFor(n);
     const BoundKernel& kernel = m_kernels[index];
     if (kernel.desc->ioBind("tokens")) {
-        std::memcpy(m_io.at("tokens"), tokens, n * sizeof(*tokens));
+        std::memcpy(m_io.at("tokens"), input.tokens, n * sizeof(*input.tokens));
+    }
+    if (kernel.desc->ioBind("embeds")) {
+        std::memcpy(m_io.at("embeds"), input.embeds, n * m_package.manifest().embedWidth * sizeof(*input.embeds));
     }
     kernel.set("position", static_cast<std::uint32_t>(pos));
-    kernel.set("token", tokens[0]);
+    if (input.tokens) {
+        kernel.set("token", input.tokens[0]);
+    }
     kernel.set("n_tokens", static_cast<std::uint32_t>(n));
     kernel.set("want_logits", wantLogits ? 1u : 0u);
     return index;

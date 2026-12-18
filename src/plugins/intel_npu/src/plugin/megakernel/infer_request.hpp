@@ -42,8 +42,18 @@ public:
 
 private:
     ov::SoPtr<ov::ITensor> tensorNamed(const std::vector<ov::Output<const ov::Node>>& ports, const char* name) const;
-    // Evaluates `ids` at `pos0` and writes the last token's logits (vocab floats) to `logits`.
-    static void run(Session& session, const std::int64_t* ids, std::size_t n, std::size_t pos0, float* logits);
+    // The tensor of the port named `name`; empty when the model has none.
+    ov::SoPtr<ov::ITensor> findTensor(const std::vector<ov::Output<const ov::Node>>& ports, const char* name) const;
+    // Throws unless the request is text from position `pos0`: no picture inputs, and position_ids (when the model has
+    // them) the consecutive positions pos0 .. pos0 + n - 1 in every row.
+    void checkTextPositions(std::size_t pos0, std::size_t n) const;
+    // Evaluates the `n` tokens at `pos0`, whose input `input(first, count)` gives for the launch of tokens
+    // [first, first + count), and writes the last token's logits (vocab floats) to `logits`.
+    static void run(Session& session,
+                    const std::function<StepInput(std::size_t first, std::size_t count)>& input,
+                    std::size_t n,
+                    std::size_t pos0,
+                    float* logits);
 
     std::shared_ptr<const CompiledModel> m_compiledModel;
     std::shared_ptr<Session> m_session;

@@ -34,7 +34,7 @@ struct ConfigField {
 
 struct ParamDesc {
     std::string name;
-    std::string bind;  // io only: tokens | logits | token_out
+    std::string bind;  // io only: tokens | embeds | logits | token_out
     std::string dtype;
     ParamRole role = ParamRole::Scratch;
     std::uint64_t bytes = 0;
@@ -122,6 +122,9 @@ struct Manifest {
     std::uint32_t maxSeq = 0;
     std::uint32_t maxTokens = 0;
     std::uint32_t logitsRows = 0;
+    // > 0: the kernels take the embeddings of the tokens (io embeds: f16 rows of this many elements, built by the host)
+    // instead of token ids; 0: they take ids
+    std::uint32_t embedWidth = 0;
     std::uint32_t headerWords = 0;
     // pipeline: the prefill kernel only fills the caches (the last token of a step goes through decode), the logits are
     // soft-capped (cap * tanh(x / cap); 0: not), and the state columns that are rings, by name

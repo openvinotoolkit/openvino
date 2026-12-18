@@ -47,15 +47,15 @@ public:
     void reset();
 
     // `n` tokens at `pos`, which must be the position of the session; the state only, no logits.
-    void fill(const std::uint32_t* tokens, std::size_t n, std::size_t pos);
+    void fill(const StepInput& input, std::size_t n, std::size_t pos);
     // The same, and the logits of the last token (vocab floats) in `logits`. A package whose prefill kernel only fills
     // the state takes the last token through decode.
-    void eval(const std::uint32_t* tokens, std::size_t n, std::size_t pos, float* logits);
+    void eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits);
 
 private:
     void* allocate(std::uint64_t bytes);
-    void check(const std::uint32_t* tokens, std::size_t n, std::size_t pos) const;
-    void evaluate(const std::uint32_t* tokens, std::size_t n, std::size_t pos, float* logits);
+    void check(const StepInput& input, std::size_t n, std::size_t pos) const;
+    void evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits);
     void run(std::size_t kernel);
 
     std::shared_ptr<Package> m_package;
