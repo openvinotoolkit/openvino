@@ -1455,7 +1455,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         } else if (precision == ov::element::i4 || precision == ov::element::u4) {
                             head_size = align_to(head_size / 2, 16);
                             // INT4 per-token quantization: always need scale + zp per token row
-                            head_size += activation_type.size() * 2;  // fp16 scale + fp16 zp = 4 bytes
+                            head_size += activation_type.size() * 2;  // one scale + one zp, each in the activation type
                         }
                     }
                 },

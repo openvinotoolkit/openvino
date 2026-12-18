@@ -54,18 +54,15 @@ static void CreatePA_KV_ReorderOp(ProgramBuilder& p, const std::shared_ptr<ov::o
     // ConvertPagedAttnInputs rewrites to i8/u8 for RemoteTensor compatibility even when the
     // underlying cache layout is packed u4.
     const auto cache_type = config.get_kv_cache_precision();
-    // The scale/zp of a compressed cache are stored in the activation type the kernels see. In ACCURACY mode the inference
-    // precision is dynamic, so take that type from the paged ops of the final model, as the ConvertPagedAttnInputs callbacks do.
-    auto infer_precision = config.get_inference_precision();
-    if (infer_precision == ov::element::dynamic) {
-        if (const auto model = p.get_model()) {
-            infer_precision = get_paged_ops_activation_type(*model);
-        }
-    }
-    OPENVINO_ASSERT(infer_precision.is_static() || !is_compressed_cache_type(cache_type),
-                    "[GPU] pa_kv_reorder: can't resolve the activation type for the scale/zp of a compressed KV cache (",
+    // The reorder kernel copies the scale/zp pairs of a compressed cache as f16 (ocl_v2/pa_kv_reorder.cpp sets UNCOMPRESSED to
+    // f16). The reorder graph has no paged ops to take the activation type from, so any other inference precision (f32, or the
+    // dynamic one of ACCURACY mode) is rejected instead of copying the pairs with the wrong size.
+    const auto infer_precision = config.get_inference_precision();
+    OPENVINO_ASSERT(!is_compressed_cache_type(cache_type) || infer_precision == ov::element::f16,
+                    "[GPU] pa_kv_reorder: a compressed KV cache (",
                     cache_type,
-                    "): the inference precision is dynamic and the model has no paged op to take it from");
+                    ") needs f16 scale/zp, but the inference precision is ",
+                    infer_precision);
     const auto key_cache_quant_mode = config.get_key_cache_quant_mode();
 
     prim.cache_dt = cldnn::element_type_to_data_type(cache_type);

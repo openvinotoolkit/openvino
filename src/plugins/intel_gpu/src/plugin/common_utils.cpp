@@ -500,6 +500,7 @@ std::vector<cldnn::optional_data_type> get_output_data_types(const ov::Node* op,
 }
 
 ov::element::Type get_paged_ops_activation_type(const ov::Model& model) {
+    ov::element::Type activation_type = ov::element::dynamic;
     for (const auto& op : model.get_ordered_ops()) {
         ov::element::Type type = ov::element::dynamic;
         if (ov::is_type<ov::op::PagedAttentionExtension>(op)) {
@@ -510,10 +511,17 @@ ov::element::Type get_paged_ops_activation_type(const ov::Model& model) {
             type = op->get_input_element_type(3);  // x
         }
         if (type.is_static()) {
-            return type;
+            OPENVINO_ASSERT(activation_type.is_dynamic() || activation_type == type,
+                            "[GPU] The paged ops of a model must share one activation type: ",
+                            op->get_friendly_name(),
+                            " has ",
+                            type,
+                            ", an earlier paged op has ",
+                            activation_type);
+            activation_type = type;
         }
     }
-    return ov::element::dynamic;
+    return activation_type;
 }
 
 }  // namespace ov::intel_gpu

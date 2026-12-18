@@ -45,13 +45,13 @@ namespace v0 = ov::op::v0;
 
 namespace {
 
-std::shared_ptr<ov::Model> create_xattention_paged_attention_model(bool xattention = true, ov::element::Type activation_type = element::f16) {
+std::shared_ptr<ov::Model> create_xattention_paged_attention_model() {
     constexpr int64_t num_heads = 2;
     constexpr int64_t head_size = 64;
 
-    auto query = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
-    auto key = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
-    auto value = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
+    auto query = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
+    auto key = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
+    auto value = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
     // TransformationsPipeline materializes XAttention KV cache as a 4D tensor:
     // [num_blocks, num_kv_heads, block_size, adjusted_head_size].
     auto key_cache = std::make_shared<v0::Parameter>(element::dynamic, PartialShape::dynamic(4));
@@ -69,11 +69,7 @@ std::shared_ptr<ov::Model> create_xattention_paged_attention_model(bool xattenti
     auto rotation_deltas = v0::Constant::create(element::i32, Shape{0, 1}, {});
     auto rotation_trig_lut = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, head_size});
     auto xattention_threshold = v0::Constant::create(element::f32, Shape{1}, {0.0f});
-    std::shared_ptr<ov::Node> xattention_block_size = std::make_shared<v0::Parameter>(element::i32, Shape{});
-    if (!xattention) {
-        // Only a Parameter named "xattention_block_size" enables XAttention in TransformationsPipeline.
-        xattention_block_size = v0::Constant::create(element::i32, Shape{}, {0});
-    }
+    auto xattention_block_size = std::make_shared<v0::Parameter>(element::i32, Shape{});
     auto xattention_stride = v0::Constant::create(element::i32, Shape{}, {16});
     auto sinks = v0::Constant::create(element::f16, Shape{0, 0, 0, 0}, {});
     auto adaptive_rkv_start_size = v0::Constant::create(element::i32, Shape{}, {0});
@@ -121,26 +117,21 @@ std::shared_ptr<ov::Model> create_xattention_paged_attention_model(bool xattenti
     pa->get_rt_info()["num_v_heads"] = num_heads;
     pa->get_rt_info()["v_head_size"] = head_size;
 
-    ParameterVector parameters{query, key, value, key_cache, value_cache, rotation_trig_lut};
-    if (xattention) {
-        parameters.push_back(ov::as_type_ptr<v0::Parameter>(xattention_block_size));
-    }
-    auto model = std::make_shared<Model>(OutputVector{pa}, parameters);
-    if (xattention) {
-        model->set_rt_info("f16", "runtime_options", ov::hint::kv_cache_precision.name());
-    }
+    auto model =
+        std::make_shared<Model>(OutputVector{pa}, ParameterVector{query, key, value, key_cache, value_cache, rotation_trig_lut, xattention_block_size});
+    model->set_rt_info("f16", "runtime_options", ov::hint::kv_cache_precision.name());
     return model;
 }
 
 // A plain (non-XAttention) PagedAttention model: 2 query heads over 2 KV heads, head size 64.
 // with_alibi / with_qq_bias add the inputs (the K cache layout does not depend on them).
-std::shared_ptr<ov::Model> create_paged_attention_model(bool with_alibi, bool with_qq_bias) {
+std::shared_ptr<ov::Model> create_paged_attention_model(bool with_alibi, bool with_qq_bias, ov::element::Type activation_type = element::f16) {
     constexpr int64_t num_heads = 2;
     constexpr int64_t head_size = 64;
 
-    auto query = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
-    auto key = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
-    auto value = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
+    auto query = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
+    auto key = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
+    auto value = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
     auto key_cache = std::make_shared<v0::Parameter>(element::dynamic, PartialShape::dynamic(4));
     auto value_cache = std::make_shared<v0::Parameter>(element::dynamic, PartialShape::dynamic(4));
     auto past_lens = std::make_shared<v0::Parameter>(element::i32, PartialShape{-1});
@@ -444,7 +435,7 @@ TEST_P(PagedAttentionAccuracyKvCacheTest, CompressedCacheReservesScaleZp) {
     const auto& [kv_precision, activation_type, key_block_size, value_head_size] = GetParam();
     auto& engine = get_test_engine();
     auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
-    auto model = create_xattention_paged_attention_model(false, activation_type);
+    auto model = create_paged_attention_model(false, false, activation_type);
 
     auto config = get_test_default_config(engine);
     config.set_user_property({ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::kv_cache_precision(kv_precision)});
@@ -505,16 +496,28 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          PagedStateTableAccuracyTest,
                          testing::Combine(testing::Values(StateOp::CONV, StateOp::GDN, StateOp::SSM), testing::Values(ov::element::f16, ov::element::f32)));
 
-// pa_kv_reorder and the ConvertPagedAttnInputs callbacks take the activation type of a model from its paged ops.
+// The ConvertPagedAttnInputs callbacks take the activation type of a model from its paged ops.
 TEST(PagedOpsActivationTypeTest, FollowsTheActivationInputOfThePagedOp) {
     for (const auto type : {ov::element::f16, ov::element::f32, ov::element::bf16}) {
-        EXPECT_EQ(ov::intel_gpu::get_paged_ops_activation_type(*create_xattention_paged_attention_model(false, type)), type);
+        EXPECT_EQ(ov::intel_gpu::get_paged_ops_activation_type(*create_paged_attention_model(false, false, type)), type);
         for (const auto op : {StateOp::CONV, StateOp::GDN, StateOp::SSM}) {
             std::shared_ptr<v0::Parameter> state_table;
             const auto model = create_state_op_model(op, type, state_table);
             EXPECT_EQ(ov::intel_gpu::get_paged_ops_activation_type(*model), type);
         }
     }
+}
+
+TEST(PagedOpsActivationTypeTest, RejectsPagedOpsWithDifferentActivationTypes) {
+    std::shared_ptr<v0::Parameter> state_table;
+    const auto pa_model = create_paged_attention_model(false, false, ov::element::f16);
+    const auto state_model = create_state_op_model(StateOp::SSM, ov::element::f32, state_table);
+    ParameterVector parameters = pa_model->get_parameters();
+    const auto state_parameters = state_model->get_parameters();
+    parameters.insert(parameters.end(), state_parameters.begin(), state_parameters.end());
+    const auto mixed =
+        std::make_shared<Model>(OutputVector{pa_model->get_results()[0]->input_value(0), state_model->get_results()[0]->input_value(0)}, parameters);
+    OV_EXPECT_THROW(ov::intel_gpu::get_paged_ops_activation_type(*mixed), ov::Exception, testing::HasSubstr("must share one activation type"));
 }
 
 TEST(PagedOpsActivationTypeTest, IsDynamicWithoutPagedOps) {

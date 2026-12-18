@@ -516,7 +516,7 @@ JitConstants make_uint4_kv_cache_jit_constants(const kernel_impl_params& params)
     const auto& kv_dt = params.input_layouts[PagedAttentionInputIdx::KEY].data_type;
 
     if (data_type_traits::is_i4_u4(kv_cache_dt)) {
-        const auto scales_zp_size = get_element_size(kv_dt) * 2;  // fp16 scale + fp16 zp = 4 bytes
+        const auto scales_zp_size = get_element_size(kv_dt) * 2;  // one scale + one zp, each in the key type
         jit.make("IS_INT4_COMPRESSED", true);
         // A 4-bit K cache is BY_CHANNEL only (PagedAttentionOpt::validate_impl() refuses the rest): a page of k_head_size x
         // (block_size / 2 + comp) bytes, [block_size tokens][k_head_size / 2] then the per-channel pairs (paged_attention.hpp).

@@ -44,7 +44,7 @@ std::vector<layout> paged_attention_inst::calc_output_layouts(paged_attention_no
                                 impl_param.get_input_layout(key_cache_idx).data_type == ov::element::u8 ||
                                 data_type_traits::is_i4_u4(key_cache_dt);
     auto expected_block_size = desc->get_block_size();
-    // The kernels store the per-token scale and zp in the type of the key input (one pair is 2 elements of it).
+    // The kernels store each scale and zp in the type of the key input (one pair is 2 elements of it).
     const size_t scales_zp_size = ov::element::Type(impl_param.get_input_layout(cldnn::paged_attention::PagedAttentionInputIdx::KEY).data_type).size() * 2;
     // INT4 and INT8 BY_CHANNEL grow the block dim (dim[2] of the token-major page) by the per-channel (scale, zp) rows.
     const bool is_int4 = data_type_traits::is_i4_u4(key_cache_dt);
