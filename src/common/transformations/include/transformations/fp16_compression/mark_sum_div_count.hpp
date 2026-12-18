@@ -22,8 +22,8 @@ namespace pass {
  *   ReduceSum*     [Convert*]             ReduceSum*    Constant* c [-> Convert*]
  *        └──── Divide* ─┘                        └─── Multiply* ───┘
  *
- * - ReduceSum: f32 only: ConvertPrecision f32 -> f16 changes only f32, a mark on another type would only make
- *   AlignMixedFP32FP16Types insert no-op Converts.
+ * - ReduceSum: f32 only, as MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types skip models without f32:
+ *   a marked sum of another type (bf16 on GPU, which also maps bf16 -> f16) would keep it with no Converts around it.
  * - Divide: any divisor matches; only a Convert of it is marked.
  * - Multiply: c is a floating-point single value with |c| < 1 (negative allowed: a negated mean); with |c| >= 1 the
  *   product overflows whenever the sum does.

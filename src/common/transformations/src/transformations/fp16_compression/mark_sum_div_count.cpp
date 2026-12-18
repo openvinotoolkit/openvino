@@ -28,8 +28,8 @@ namespace ov::pass {
 MarkSumDivCount::MarkSumDivCount() {
     MATCHER_SCOPE(MarkSumDivCount);
 
-    // ConvertPrecision f32 -> f16 changes only f32: a mark on another type would only make AlignMixedFP32FP16Types
-    // insert no-op Converts
+    // f32 only, as the marking container and AlignMixedFP32FP16Types skip models without f32: a marked bf16 sum
+    // (GPU also maps bf16 -> f16) would keep bf16 with no Converts around it
     auto sum = pattern::wrap_type<v1::ReduceSum>({pattern::any_input(), pattern::any_input()},
                                                  pattern::type_matches(element::f32));
     auto count_convert = pattern::optional<v0::Convert>(pattern::any_input());
