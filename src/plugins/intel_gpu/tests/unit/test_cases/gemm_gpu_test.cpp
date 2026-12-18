@@ -2217,9 +2217,16 @@ TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_bias) {
     const layout input1_static{ov::PartialShape{0, 3}, data_type, format::bfyx};
     const layout input0_dynamic{ov::PartialShape{2, ov::Dimension(0, 4)}, data_type, format::bfyx};
     const layout input1_dynamic{ov::PartialShape{ov::Dimension(0, 4), 3}, data_type, format::bfyx};
+    const layout input0_transposed_dynamic{ov::PartialShape{ov::Dimension(0, 4), 2}, data_type, format::bfyx};
+    const layout input1_transposed_dynamic{ov::PartialShape{3, ov::Dimension(0, 4)}, data_type, format::bfyx};
     const layout bias_layout{ov::PartialShape{3}, data_type, format::bfyx};
 
-    const auto run_case = [&](const layout& input0_layout, const layout& input1_layout, bool has_bias, float beta, const std::vector<float>& expected) {
+    const auto run_case = [&](const layout& input0_layout,
+                              const layout& input1_layout,
+                              bool has_bias,
+                              float beta,
+                              const std::vector<float>& expected,
+                              bool transpose_inputs = false) {
         topology topology;
         topology.add(input_layout("input0", input0_layout));
         topology.add(input_layout("input1", input1_layout));
@@ -2229,7 +2236,12 @@ TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_bias) {
             topology.add(input_layout("bias", bias_layout));
             gemm_inputs.emplace_back("bias");
         }
-        topology.add(gemm("gemm", gemm_inputs, data_type, false, false, 1.f, beta, 2, 2));
+        if (transpose_inputs) {
+            const std::vector<int64_t> transpose_order{1, 0};
+            topology.add(gemm("gemm", gemm_inputs, data_type, transpose_order, transpose_order, {}, 1.f, beta));
+        } else {
+            topology.add(gemm("gemm", gemm_inputs, data_type, false, false, 1.f, beta, 2, 2));
+        }
 
         auto config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
@@ -2254,7 +2266,9 @@ TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_bias) {
 
         if (input0_layout.is_dynamic()) {
             const layout input0_nonempty{ov::PartialShape{2, 2}, data_type, format::bfyx};
-            const layout input1_nonempty{ov::PartialShape{2, 3}, data_type, format::bfyx};
+            const layout input1_nonempty{transpose_inputs ? ov::PartialShape{3, 2} : ov::PartialShape{2, 3},
+                                         data_type,
+                                         format::bfyx};
             auto input0 = engine.allocate_memory(input0_nonempty);
             auto input1 = engine.allocate_memory(input1_nonempty);
             set_values(input0, std::vector<ov::float16>(4, 0.f));
@@ -2264,8 +2278,8 @@ TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_bias) {
             check_output(expected);
         }
 
-        const layout input0_actual{ov::PartialShape{2, 0}, data_type, format::bfyx};
-        const layout input1_actual{ov::PartialShape{0, 3}, data_type, format::bfyx};
+        const layout input0_actual{transpose_inputs ? ov::PartialShape{0, 2} : ov::PartialShape{2, 0}, data_type, format::bfyx};
+        const layout input1_actual{transpose_inputs ? ov::PartialShape{3, 0} : ov::PartialShape{0, 3}, data_type, format::bfyx};
         auto input0 = engine.allocate_memory(input0_actual);
         auto input1 = engine.allocate_memory(input1_actual);
         network->set_input_data("input0", input0);
@@ -2283,6 +2297,18 @@ TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_bias) {
     run_case(input0_dynamic, input1_dynamic, true, 1.f, {1.f, 2.f, 3.f, 1.f, 2.f, 3.f});
     run_case(input0_dynamic, input1_dynamic, false, 0.f, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f});
     run_case(input0_dynamic, input1_dynamic, true, 0.f, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f});
+    run_case(input0_transposed_dynamic,
+             input1_transposed_dynamic,
+             true,
+             1.f,
+             {1.f, 2.f, 3.f, 1.f, 2.f, 3.f},
+             true);
+    run_case(layout{ov::PartialShape{0, 2}, data_type, format::bfyx},
+             layout{ov::PartialShape{3, 0}, data_type, format::bfyx},
+             true,
+             1.f,
+             {1.f, 2.f, 3.f, 1.f, 2.f, 3.f},
+             true);
 }
 
 TEST_F(gemm_gpu_tests, dynamic_onednn_rejects_dynamic_input_padding) {

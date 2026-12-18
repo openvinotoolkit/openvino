@@ -38,6 +38,42 @@ public:
                                                        const bool allow_new_shape_infer);
     static layout transform_output_layout(const std::shared_ptr<const gemm> primitive, const std::vector<layout>& input_layouts, const layout& output_layout);
 
+    static bool zero_reduction_may_be_empty(const ov::PartialShape& input0_shape,
+                                            const ov::PartialShape& input1_shape,
+                                            const std::vector<int64_t>& input0_order,
+                                            const std::vector<int64_t>& input1_order) {
+        const auto reduction_dim_may_be_empty = [](const ov::PartialShape& input_shape,
+                                                   const std::vector<int64_t>& input_order,
+                                                   bool first_input) {
+            if (!input_shape.rank().is_static() || input_shape.rank().get_length() == 0 || input_order.size() > input_shape.size()) {
+                return true;
+            }
+
+            const auto rank = input_shape.size();
+            if (rank == 1) {
+                return input_shape[0].get_min_length() == 0;
+            }
+
+            const auto rank_diff = rank - input_order.size();
+            const auto reduction_axis = rank - (first_input ? 1 : 2);
+            if (reduction_axis < rank_diff) {
+                return input_shape[reduction_axis].get_min_length() == 0;
+            }
+
+            const auto order_axis = reduction_axis - rank_diff;
+            if (order_axis >= input_order.size() || input_order[order_axis] < 0 ||
+                static_cast<size_t>(input_order[order_axis]) >= input_order.size()) {
+                return true;
+            }
+
+            const auto source_axis = rank_diff + static_cast<size_t>(input_order[order_axis]);
+            return input_shape[source_axis].get_min_length() == 0;
+        };
+
+        return reduction_dim_may_be_empty(input0_shape, input0_order, true) ||
+               reduction_dim_may_be_empty(input1_shape, input1_order, false);
+    }
+
     static bool is_fusable_permute_input_order_onednn(const std::vector<size_t>& permute_order, format& fmt) {
         const std::vector<format> gemm_in_format_white_list = {format::bfyx,
                                                                format::bfxy,

@@ -207,9 +207,10 @@ public:
 
         auto input0_pshape = impl_param.input_layouts[0].get_partial_shape();
         auto input1_pshape = impl_param.input_layouts[1].get_partial_shape();
-        params.zero_k_may_be_empty = !input0_pshape.rank().is_static() || !input1_pshape.rank().is_static() || input0_pshape.size() < 2 ||
-                                     input1_pshape.size() < 2 || input0_pshape[input0_pshape.size() - 1].get_min_length() == 0 ||
-                                     input1_pshape[input1_pshape.size() - 2].get_min_length() == 0;
+        params.zero_k_may_be_empty = gemm_inst::zero_reduction_may_be_empty(input0_pshape,
+                                                                            input1_pshape,
+                                                                            primitive->input0_transpose_order,
+                                                                            primitive->input1_transpose_order);
         const auto is_broadcastable = input0_pshape.rank().is_static() && input1_pshape.rank().is_static() && input0_pshape.size() > 1 &&
                                       input1_pshape.size() > 1 && (primitive->input_rank == primitive->weight_rank);
         if (is_broadcastable) {

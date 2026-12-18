@@ -80,12 +80,10 @@ struct GemmImplementationManager : public ImplementationManager {
         }
 
         if (has_bias && gemm_prim->beta != 0.0f) {
-            std::vector<layout> input_layouts{node.get_input_layout(0), node.get_input_layout(1), node.get_input_layout(2)};
-            input_layouts = gemm_inst::transform_input_layouts(gemm_prim, input_layouts, node.get_program().is_new_shape_infer());
-            const auto& input0_shape = input_layouts[0].get_partial_shape();
-            const auto& input1_shape = input_layouts[1].get_partial_shape();
-            if (!input0_shape.rank().is_static() || !input1_shape.rank().is_static() || input0_shape.size() < 2 || input1_shape.size() < 2 ||
-                input0_shape[input0_shape.size() - 1].get_min_length() == 0 || input1_shape[input1_shape.size() - 2].get_min_length() == 0) {
+            if (gemm_inst::zero_reduction_may_be_empty(node.get_input_layout(0).get_partial_shape(),
+                                                       node.get_input_layout(1).get_partial_shape(),
+                                                       gemm_prim->input0_transpose_order,
+                                                       gemm_prim->input1_transpose_order)) {
                 return false;
             }
         }
