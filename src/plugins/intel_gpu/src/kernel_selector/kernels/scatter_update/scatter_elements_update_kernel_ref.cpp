@@ -48,6 +48,12 @@ static bool is_dynamic_global_memory_kernel(size_t index) {
     return ((index == static_cast<size_t>(DynamicKernelStage::STAGE1_GLOBAL)) || (index == static_cast<size_t>(DynamicKernelStage::STAGE2_GLOBAL)));
 }
 
+// count_k tracks the updates per output element: MEAN divides by it, and without use_init_val it marks
+// the positions that must keep the original data.
+static bool has_count_buffer(const scatter_elements_update_params& params) {
+    return params.mode == ScatterUpdateReduction::MEAN || !params.use_init_val;
+}
+
 static bool is_global_memory(const scatter_elements_update_params& params) {
     return (params.outputs[0].PhysicalSizeInBytes() * 4 > params.engineInfo.maxLocalMemSize);
 }
@@ -259,7 +265,7 @@ void ScatterElementsUpdateKernelRef::GetUpdateDispatchDataFunc(KernelData& kd) c
         if (prim_params.mode != ScatterUpdateReduction::NONE) {
             kd.internalBuffers.clear();
             kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);
-            if (prim_params.mode == ScatterUpdateReduction::MEAN) {
+            if (has_count_buffer(prim_params)) {
                 kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);
             }
 
@@ -315,8 +321,8 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
     if (!params.is_shape_agnostic && newParams.mode != ScatterUpdateReduction::NONE) {
         kd.internalBuffers.clear();
         kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // fixed point output
-        if (newParams.mode == ScatterUpdateReduction::MEAN) {
-            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // count for mean
+        if (has_count_buffer(newParams)) {
+            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // count of updates
         }
 
         if (!use_local_memory_for_static_shape) {
@@ -385,8 +391,8 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
             // store output in fixed point
             kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, buf_idx++});
 
-            // count_k buffer for mean (available for all ITERs including ITER=0)
-            if (newParams.mode == ScatterUpdateReduction::MEAN) {
+            // count_k buffer (available for all ITERs including ITER=0)
+            if (has_count_buffer(newParams)) {
                 kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, buf_idx++});
             }
 

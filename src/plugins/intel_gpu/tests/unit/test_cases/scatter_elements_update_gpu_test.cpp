@@ -996,3 +996,50 @@ TEST(scatter_elements_update_gpu_fp32, smoke_sum_large_values_overflow_guard_dyn
 
     ASSERT_NEAR(output_ptr[0], 3e7f, 1.0f);
 }
+
+// Without use_init_val, duplicate targets reduced by different work groups must not reset each other's
+// contributions, and positions without updates must keep the original data. The first shape selects the
+// local memory path and the second one the global memory path.
+TEST(scatter_elements_update_gpu_fp32, smoke_reduction_no_init_val_duplicates_across_work_groups) {
+    using Reduction = ScatterElementsUpdateOp::Reduction;
+    auto& engine = get_test_engine();
+    for (const auto& shape : {ov::Shape{1, 15, 1, 260}, ov::Shape{1, 1, 1, 20000}}) {
+        const size_t size_x = shape[3];
+        std::vector<float> data_values(ov::shape_size(shape));
+        std::vector<float> update_values(data_values.size());
+        std::vector<int32_t> index_values(data_values.size());
+        for (size_t i = 0; i < data_values.size(); ++i) {
+            data_values[i] = static_cast<float>(static_cast<int>(i % 7) - 3);
+            update_values[i] = static_cast<float>(static_cast<int>(i % 5) - 2);
+            // Every fifth x position receives five updates from x positions far apart.
+            index_values[i] = static_cast<int32_t>((i % size_x) * 5 % size_x);
+        }
+        for (auto mode : {Reduction::SUM, Reduction::PROD, Reduction::MIN, Reduction::MAX, Reduction::MEAN}) {
+            SCOPED_TRACE("shape=" + shape.to_string() + " mode=" + std::to_string(static_cast<int>(mode)));
+            std::vector<float> expected(data_values.size());
+            ov::reference::scatter_elem_update(data_values.data(), index_values.data(), update_values.data(), 3, expected.data(), shape, shape, mode, false);
+
+            auto data = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+            auto indices = engine.allocate_memory({ov::PartialShape(shape), data_types::i32, format::bfyx});
+            auto updates = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+            set_values(data, data_values);
+            set_values(indices, index_values);
+            set_values(updates, update_values);
+
+            topology topology(input_layout("data", data->get_layout()),
+                              input_layout("indices", indices->get_layout()),
+                              input_layout("updates", updates->get_layout()),
+                              scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 3, mode, false));
+            network network(engine, topology, get_test_default_config(engine));
+            network.set_input_data("data", data);
+            network.set_input_data("indices", indices);
+            network.set_input_data("updates", updates);
+            auto output = network.execute().at("scatter").get_memory();
+            mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+            ASSERT_EQ(result.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                ASSERT_NEAR(result[i], expected[i], 1e-3f) << "i=" << i;
+            }
+        }
+    }
+}
