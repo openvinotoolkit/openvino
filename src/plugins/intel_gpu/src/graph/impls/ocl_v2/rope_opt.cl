@@ -153,6 +153,35 @@
                                      input1[14], input2[14], input1[15], input2[15]); \
          outputv = CONVERT_BFLOAT16_AS_USHORT(_bf16p2, 16); } while (0)
 
+#ifdef ENABLE_IO_COPY
+// Copies the unrotated tail channels [ROTARY_NDIMS, HEAD_SIZE) of one head. The ROPE_TAIL_WORKERS work items that share
+// the same (b, h, p) take VEC_SIZE-wide chunks of the tail round-robin; a trailing partial chunk is copied element-wise.
+#define ROPE_TAIL_LEN     (HEAD_SIZE - ROTARY_NDIMS)
+#define ROPE_TAIL_WORKERS (HALF_ROTARY_NDIMS / VEC_SIZE)
+#if VEC_SIZE > 1 && !defined(IO_COPY_CONVERT)
+#define ROPE_COPY_TAIL(lane, in_base, out_base)                                                                      \
+    for (uint _tc = (lane) * VEC_SIZE; _tc + VEC_SIZE <= ROPE_TAIL_LEN; _tc += ROPE_TAIL_WORKERS * VEC_SIZE) {       \
+        CAT(vstore, VEC_SIZE)(CAT(vload, VEC_SIZE)(0, input + (in_base) + ROTARY_NDIMS + _tc), 0,                    \
+                              output + (out_base) + ROTARY_NDIMS + _tc);                                             \
+    }                                                                                                                \
+    for (uint _ti = ROPE_TAIL_LEN / VEC_SIZE * VEC_SIZE + (lane); _ti < ROPE_TAIL_LEN; _ti += ROPE_TAIL_WORKERS) {   \
+        output[(out_base) + ROTARY_NDIMS + _ti] = input[(in_base) + ROTARY_NDIMS + _ti];                             \
+    }
+#else
+#ifdef IO_COPY_CONVERT
+#define ROPE_TAIL_ELEMENT(src) TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(src))
+#else
+#define ROPE_TAIL_ELEMENT(src) (src)
+#endif
+#define ROPE_COPY_TAIL(lane, in_base, out_base)                                                                      \
+    for (uint _ti = (lane); _ti < ROPE_TAIL_LEN; _ti += ROPE_TAIL_WORKERS) {                                         \
+        output[(out_base) + ROTARY_NDIMS + _ti] = ROPE_TAIL_ELEMENT(input[(in_base) + ROTARY_NDIMS + _ti]);          \
+    }
+#endif
+#else
+#define ROPE_COPY_TAIL(lane, in_base, out_base)
+#endif
+
 #ifdef CHATGLM
 KERNEL(rope_opt)(
     OPTIONAL_SHAPE_INFO_ARG const __global INPUT0_TYPE* input,
@@ -383,6 +412,8 @@ KERNEL(rope_opt)(
     *(OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = out2;
     #endif
 #endif
+
+    ROPE_COPY_TAIL(r / VEC_SIZE, input_idx, output_idx)
 }
 #endif
 
@@ -486,6 +517,12 @@ uint cos_sin_p = p;
 #ifdef INPUT_INTERLEAVED
 #   error "rope_opt.cl - FUSE_RMS_NORM does not support INPUT_INTERLEAVED"
 #endif
+#if INPUT0_IS_BF16 || OUTPUT_IS_BF16 || INPUT3_IS_BF16
+#   error "rope_opt.cl - FUSE_RMS_NORM does not support bf16"
+#endif
+#if VEC_SIZE == 1
+#   error "rope_opt.cl - FUSE_RMS_NORM requires VEC_SIZE > 1"
+#endif
 #ifndef RMS_SUB_GROUP_SIZE
     __local float rms_partial[RMS_WORKERS];
 #endif
@@ -538,9 +575,15 @@ uint cos_sin_p = p;
     UNPACK_FLOAT_VEC_2(in2, packed1, packed2);
     #endif
 #else
+#if (HEAD_SIZE % VEC_SIZE) == 0
     INPUT_VEC_TYPE in1 = *(INPUT_VEC_TYPE*)(input + input_idx + r);
     INPUT_VEC_TYPE in2 = *(INPUT_VEC_TYPE*)(input + input_idx + HALF_ROTARY_NDIMS + r);
+#else
+    INPUT_VEC_TYPE in1 = CAT(vload, VEC_SIZE)(0, input + input_idx + r);
+    INPUT_VEC_TYPE in2 = CAT(vload, VEC_SIZE)(0, input + input_idx + HALF_ROTARY_NDIMS + r);
+#endif
 #ifdef FUSE_RMS_NORM
+    float rms_scale;
     {
         // Mirror rms_gpu_bfyx_opt.cl arithmetic so the fused path matches the standalone RMSNorm.
         float partial = 0.0f;
@@ -548,6 +591,18 @@ uint cos_sin_p = p;
             partial += native_powr(convert_float(in1[i]), 2);
             partial += native_powr(convert_float(in2[i]), 2);
         }
+#ifdef ENABLE_IO_COPY
+        const uint tail_lane = r / VEC_SIZE;
+        for (uint _tc = tail_lane * VEC_SIZE; _tc + VEC_SIZE <= ROPE_TAIL_LEN; _tc += ROPE_TAIL_WORKERS * VEC_SIZE) {
+            INPUT_VEC_TYPE tail_v = CAT(vload, VEC_SIZE)(0, input + input_idx + ROTARY_NDIMS + _tc);
+            unroll_for (uint i = 0; i < VEC_SIZE; ++i) {
+                partial += native_powr(convert_float(tail_v[i]), 2);
+            }
+        }
+        for (uint _ti = ROPE_TAIL_LEN / VEC_SIZE * VEC_SIZE + tail_lane; _ti < ROPE_TAIL_LEN; _ti += ROPE_TAIL_WORKERS) {
+            partial += native_powr(convert_float(input[input_idx + ROTARY_NDIMS + _ti]), 2);
+        }
+#endif
         float total = 0.0f;
 #ifdef RMS_SUB_GROUP_SIZE
         // The workgroup [1, n1, n2 * RMS_WORKERS] can hold several heads along dimensions 1 and 2, and the lane of a
@@ -565,11 +620,11 @@ uint cos_sin_p = p;
             total += rms_partial[i];
         }
 #endif
-        const float scale = native_powr(sqrt(total / (float)ROTARY_NDIMS + RMS_EPSILON), -1);
+        rms_scale = native_powr(sqrt(total / (float)HEAD_SIZE + RMS_EPSILON), -1);
 
         unroll_for (uint i = 0; i < VEC_SIZE; ++i) {
-            in1[i] = (INPUT0_TYPE)(scale * convert_float(in1[i]) * convert_float(gamma[r + i]));
-            in2[i] = (INPUT0_TYPE)(scale * convert_float(in2[i]) *
+            in1[i] = (INPUT0_TYPE)(rms_scale * convert_float(in1[i]) * convert_float(gamma[r + i]));
+            in2[i] = (INPUT0_TYPE)(rms_scale * convert_float(in2[i]) *
                                    convert_float(gamma[HALF_ROTARY_NDIMS + r + i]));
         }
     }
@@ -593,17 +648,52 @@ uint cos_sin_p = p;
     MAKE_VECTOR_TYPE(float, VEC_SIZE) out1 = dcos1 * din1 - dsin1 * din2;
     MAKE_VECTOR_TYPE(float, VEC_SIZE) out2 = dcos2 * din2 + dsin2 * din1;
 
+    #if (HEAD_SIZE % VEC_SIZE) == 0
     *(INPUT_VEC_TYPE*)(output + output_idx + r) = CONVERT_BFLOAT16_AS_USHORT(out1, VEC_SIZE);
     *(INPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = CONVERT_BFLOAT16_AS_USHORT(out2, VEC_SIZE);
+    #else
+    CAT(vstore, VEC_SIZE)(CONVERT_BFLOAT16_AS_USHORT(out1, VEC_SIZE), 0, output + output_idx + r);
+    CAT(vstore, VEC_SIZE)(CONVERT_BFLOAT16_AS_USHORT(out2, VEC_SIZE), 0, output + output_idx + HALF_ROTARY_NDIMS + r);
+    #endif
     #else
     OUTPUT_VEC_TYPE out1 = cos1 * in1 - sin1 * in2;
     OUTPUT_VEC_TYPE out2 = cos2 * in2 + sin2 * in1;
 
+    #if (HEAD_SIZE % VEC_SIZE) == 0
     *(OUTPUT_VEC_TYPE*)(output + output_idx + r) = out1;
     *(OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = out2;
+    #else
+    CAT(vstore, VEC_SIZE)(out1, 0, output + output_idx + r);
+    CAT(vstore, VEC_SIZE)(out2, 0, output + output_idx + HALF_ROTARY_NDIMS + r);
     #endif
+    #endif
+
+#if defined(FUSE_RMS_NORM) && defined(ENABLE_IO_COPY)
+    {
+        // Re-read the tail (hot in L1) to avoid GRF spills on wide tails (e.g., ROPE_TAIL_LEN = 192).
+        // Use whole-vector SSA conversion rather than element-wise writes into an uninitialized vector
+        // inside the loop (which triggers an off-by-one iteration miscompilation in IGC 2.10.8).
+        const uint tail_lane = r / VEC_SIZE;
+        for (uint _tc = tail_lane * VEC_SIZE; _tc + VEC_SIZE <= ROPE_TAIL_LEN; _tc += ROPE_TAIL_WORKERS * VEC_SIZE) {
+            MAKE_VECTOR_TYPE(float, VEC_SIZE) tail_in =
+                CAT(convert_float, VEC_SIZE)(CAT(vload, VEC_SIZE)(0, input + input_idx + ROTARY_NDIMS + _tc));
+            MAKE_VECTOR_TYPE(float, VEC_SIZE) tail_gamma =
+                CAT(convert_float, VEC_SIZE)(CAT(vload, VEC_SIZE)(0, gamma + ROTARY_NDIMS + _tc));
+            OUTPUT_VEC_TYPE tail_out = CAT(CAT(convert_, OUTPUT_TYPE), VEC_SIZE)(rms_scale * tail_in * tail_gamma);
+            CAT(vstore, VEC_SIZE)(tail_out, 0, output + output_idx + ROTARY_NDIMS + _tc);
+        }
+        for (uint _ti = ROPE_TAIL_LEN / VEC_SIZE * VEC_SIZE + tail_lane; _ti < ROPE_TAIL_LEN; _ti += ROPE_TAIL_WORKERS) {
+            output[output_idx + ROTARY_NDIMS + _ti] =
+                TO_OUTPUT_TYPE(rms_scale * convert_float(input[input_idx + ROTARY_NDIMS + _ti]) *
+                               convert_float(gamma[ROTARY_NDIMS + _ti]));
+        }
+    }
+#endif
 #endif
 
+#ifndef FUSE_RMS_NORM
+    ROPE_COPY_TAIL(r / VEC_SIZE, input_idx, output_idx)
+#endif
 }
 #endif
 
@@ -718,6 +808,8 @@ KERNEL(rope_opt)(
     *(half16*)(output + output_idx + r + VEC_SIZE) = outputv2;
     #endif
 #endif
+
+    ROPE_COPY_TAIL(r / (2 * VEC_SIZE), input_idx, output_idx)
 }
 #endif
 

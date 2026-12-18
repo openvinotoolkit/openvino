@@ -3,15 +3,24 @@
 //
 #include "rope_opt.hpp"
 
+#include <array>
+
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/rope.hpp"
 #include "primitive_ocl_base.hpp"
+#include "rope_inst.h"
 #include "utils/jitter.hpp"
 #include "utils/kernel_generator.hpp"
 
 namespace ov::intel_gpu::ocl {
 namespace {
+
+bool is_supported_fused_rms_config(const ov::op::internal::RoPE::Config& cfg) {
+    return !cfg.is_qwen && !cfg.is_chatglm && !cfg.is_ltx_video && !cfg.is_interleaved && !cfg.input_interleaved &&
+           !cfg.output_trans0213 && !cfg.support_2d_rope && !cfg.support_3d_rope && cfg.slice_start == 0 &&
+           cfg.slice_stop == 0 && cfg.gather_position_arg_id == 0;
+}
 
 size_t get_vec_size(const RuntimeParams& params) {
     const auto& input = params.get_input_layout(0);
@@ -41,7 +50,8 @@ size_t get_vec_size(const RuntimeParams& params) {
     }
 
     if (desc->config.is_qwen) {
-        auto count = desc->config.head_cnt * std::max(desc->config.rotary_ndims / 2UL, desc->config.head_size - desc->config.rotary_ndims);
+        // One work item per VEC_SIZE rotated pairs of a head; the same items copy the unrotated tail.
+        auto count = desc->config.head_cnt * (desc->config.rotary_ndims / 2UL);
         if (count % vec_size != 0) {
             vec_size = 1;
         }
@@ -50,16 +60,48 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
+// RotateHalf and RotateInterleaved take the head width from the data: fusions such as RoPEFusionGPTNEOX set
+// config.head_size to rotary_ndims, and RoPEFusionIOSlicing keeps it while widening the input to the whole head.
+size_t get_head_size(const RuntimeParams& params) {
+    const auto desc = params.typed_desc<rope>();
+    const auto& config = desc->config;
+    if (config.is_qwen || config.is_chatglm || config.is_ltx_video) {
+        return config.head_size;
+    }
+    const auto& out_shape = params.get_output_layout(0).get_partial_shape();
+    if (out_shape.rank().is_static() && out_shape.size() > 0 && out_shape[out_shape.size() - 1].is_static()) {
+        return static_cast<size_t>(out_shape[out_shape.size() - 1].get_length());
+    }
+    if (desc->fuse_rms_norm && params.input_layouts.size() >= 4) {
+        const auto& gamma_shape = params.get_input_layout(3).get_partial_shape();
+        if (gamma_shape.is_static()) {
+            return ov::shape_size(gamma_shape.to_shape());
+        }
+    }
+    return config.head_size;
+}
+
 // Heads of at most this many work items reduce the fused RMSNorm with sub-group shuffles and can share a workgroup;
 // larger heads take one workgroup each and reduce in local memory (see rope_opt.cl).
 constexpr size_t rms_sub_group_size = 16;
 
 // The fused RMSNorm reduction relies on the non-reversed GWS layout, which is only used when VEC_SIZE > 1.
 bool fused_rms_enabled(const RuntimeParams& params) {
-    if (!params.typed_desc<rope>()->fuse_rms_norm) {
+    const auto desc = params.typed_desc<rope>();
+    if (!desc->fuse_rms_norm) {
         return false;
     }
+    const auto& cfg = desc->config;
+    OPENVINO_ASSERT(is_supported_fused_rms_config(cfg), "[GPU] rope: fused RMSNorm is only supported for RotateHalf RoPE");
     OPENVINO_ASSERT(get_vec_size(params) > 1, "[GPU] rope: a fused RMSNorm needs the vectorized RoPE kernel");
+    const size_t head_size = get_head_size(params);
+    OPENVINO_ASSERT(cfg.rotary_ndims > 0 && head_size >= cfg.rotary_ndims,
+                    "[GPU] rope: fused RMSNorm requires head_size >= rotary_ndims > 0");
+    if (params.input_layouts.size() >= 4) {
+        const auto& gamma_shape = params.get_input_layout(3).get_partial_shape();
+        OPENVINO_ASSERT(!gamma_shape.is_static() || ov::shape_size(gamma_shape.to_shape()) == head_size,
+                        "[GPU] rope: fused RMSNorm gamma element count must match head_size");
+    }
     return true;
 }
 
@@ -73,14 +115,18 @@ protected:
         auto desc = params.typed_desc<rope>();
 
         auto in_l = params.input_layouts[0];
-        jit.make("HEAD_SIZE", desc->config.head_size);
+        const auto head_size = get_head_size(params);
+        jit.make("HEAD_SIZE", head_size);
         jit.make("ROTARY_NDIMS", desc->config.rotary_ndims);
         jit.make("HALF_ROTARY_NDIMS", desc->config.rotary_ndims / 2);
         jit.make("COS_SIN_TABLE_OFFSET", (desc->config.cos_sin_ndims == (desc->config.rotary_ndims / 2)) ? 0 : desc->config.rotary_ndims / 2);
         jit.make("HEAD_COUNT", desc->config.head_cnt);
 
-        if (desc->config.head_size > desc->config.rotary_ndims) {
+        if (head_size > desc->config.rotary_ndims) {
             jit.make("ENABLE_IO_COPY", true);
+            if (params.get_input_layout(0).data_type != params.get_output_layout(0).data_type) {
+                jit.make("IO_COPY_CONVERT", true);
+            }
         }
 
         if (desc->gather_rank > 0) {
@@ -188,7 +234,7 @@ protected:
                 if (cfg.is_qwen) {
                     auto b = extract_channel(ChannelName::BATCH, in_l);
                     auto f = extract_channel(ChannelName::FEATURE, in_l);
-                    wgs.global = {b, f, cfg.head_cnt * std::max(cfg.rotary_ndims / 2UL, cfg.head_size - cfg.rotary_ndims) / vec_size};
+                    wgs.global = {b, f, cfg.head_cnt * (cfg.rotary_ndims / 2UL) / vec_size};
                 } else if (cfg.is_chatglm) {
                     auto b = extract_channel(ChannelName::BATCH, in_l);
                     auto f = extract_channel(ChannelName::FEATURE, in_l);
@@ -293,6 +339,71 @@ public:
 std::unique_ptr<primitive_impl> RopeOpt::create_impl(const program_node& node, const RuntimeParams& params) const {
     assert(node.is_type<rope>());
     return std::make_unique<RopeOptImpl>(node, params);
+}
+
+bool RopeOpt::validate_impl(const program_node& node) const {
+    static constexpr std::array supported_fmts = {
+        format::bfyx,
+    };
+
+    static constexpr std::array supported_types = {
+        ov::element::f32,
+        ov::element::f16,
+        ov::element::bf16,
+    };
+
+    const auto& in0_layout = node.get_input_layout(0);
+    const auto& out_layout = node.get_output_layout(0);
+    if (!one_of(in0_layout.format, supported_fmts) || !one_of(out_layout.format, supported_fmts)) {
+        return false;
+    }
+
+    if (!one_of(in0_layout.data_type, supported_types) || !one_of(out_layout.data_type, supported_types)) {
+        return false;
+    }
+
+    const auto& desc = node.as<rope>().get_primitive();
+    if (desc->fuse_rms_norm) {
+        const auto& cfg = desc->config;
+        if (!is_supported_fused_rms_config(cfg) || cfg.rotary_ndims == 0 ||
+            in0_layout.data_type == ov::element::bf16 || out_layout.data_type != in0_layout.data_type ||
+            node.get_dependencies().size() < 4) {
+            return false;
+        }
+        const auto& cos_layout = node.get_input_layout(1);
+        const auto& sin_layout = node.get_input_layout(2);
+        const auto& gamma_layout = node.get_input_layout(3);
+        if (cos_layout.data_type != in0_layout.data_type || sin_layout.data_type != in0_layout.data_type ||
+            !one_of(gamma_layout.format, supported_fmts) || static_cast<bool>(gamma_layout.data_padding) ||
+            gamma_layout.data_type == ov::element::bf16 || !one_of(gamma_layout.data_type, supported_types)) {
+            return false;
+        }
+        const size_t vec_size = in0_layout.data_type == ov::element::f16 ? 16 : 8;
+        if (cfg.rotary_ndims % (2 * vec_size) != 0) {
+            return false;
+        }
+        const size_t rms_workers = cfg.rotary_ndims / (2 * vec_size);
+        const auto max_wgs = static_cast<size_t>(node.get_program().get_engine().get_device_info().max_work_group_size);
+        if (rms_workers > max_wgs) {
+            return false;
+        }
+        const auto& out_shape = out_layout.get_partial_shape();
+        const auto& gamma_shape = gamma_layout.get_partial_shape();
+        size_t head_size = cfg.head_size;
+        if (out_shape.rank().is_static() && out_shape.size() > 0 && out_shape[out_shape.size() - 1].is_static()) {
+            head_size = static_cast<size_t>(out_shape[out_shape.size() - 1].get_length());
+            if (gamma_shape.is_static() && ov::shape_size(gamma_shape.to_shape()) != head_size) {
+                return false;
+            }
+        } else if (gamma_shape.is_static()) {
+            head_size = ov::shape_size(gamma_shape.to_shape());
+        }
+        if (head_size < cfg.rotary_ndims) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 }  // namespace ov::intel_gpu::ocl

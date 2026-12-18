@@ -49,6 +49,7 @@
 #include "ov_ops/rms.hpp"
 #include "ov_ops/rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
+#include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -990,9 +991,6 @@ const std::vector<QueryOptions> query_cases = [] {
     o.rope_length = 0;
     cases.push_back(o);
     o.rope_length = -1;
-    o.name = "split_rope_dynamic_rope_length";
-    o.split_rope = true;
-    cases.push_back(o);
     o = QueryOptions{"zero_batch_dynamic_rope_length"};
     o.rope_batch = 0;
     o.rope_rows_target = {0, 1, -1, rotary_dim};
@@ -1028,68 +1026,8 @@ const std::vector<QueryOptions> query_cases = [] {
     o.rope_rows_target = {1, -1, 1, rotary_dim};
     o.absorb_norm = o.absorb_rope = false;
     cases.push_back(o);
-    o = QueryOptions{"split_rope"};
-    o.split_rope = true;
-    cases.push_back(o);
-    // Other consumers keep the split RoPE and its Concat.
-    o.name = "split_rope_extra_consumers";
-    o.extra_consumers = true;
-    cases.push_back(o);
-    // GPU form: TransposeToReshape turns the single-token transposes into Reshapes, the output one merged away.
-    o = QueryOptions{"split_rope_single_token_head_first"};
-    o.split_rope = true;
-    o.rope_length = 1;
-    o.single_token_head_first = true;
-    cases.push_back(o);
-    // A split RoPE that is not absorbed stays split.
-    o = QueryOptions{"split_rope_distinct_cos"};
-    o.split_rope = true;
-    o.distinct_cos = true;
-    o.absorb_norm = o.absorb_rope = false;
-    cases.push_back(o);
-    o = QueryOptions{"split_rope_slices"};
-    o.split_rope = true;
-    o.split_rope_type = SplitRoPEType::Slice;
-    o.concat_axis = 3;
-    cases.push_back(o);
-    o.name = "split_rope_strided_slices";
-    o.split_rope_type = SplitRoPEType::StridedSlice;
-    o.concat_axis = -1;
-    cases.push_back(o);
-    o.name = "split_rope_different_tail_input";
-    o.split_rope_type = SplitRoPEType::Slice;
-    o.different_tail_input = true;
-    o.absorb_norm = o.absorb_rope = false;
-    cases.push_back(o);
-    o = QueryOptions{"split_rope_mismatched_rotary_dim"};
-    o.split_rope = true;
-    o.split_rope_ndims = rotary_dim + 2;
-    o.with_norm = o.absorb_norm = o.absorb_rope = false;
-    cases.push_back(o);
-    o.name = "split_rope_slice_mismatched_rotary_dim";
-    o.split_rope_type = SplitRoPEType::Slice;
-    cases.push_back(o);
-    o.name = "split_rope_strided_slice_mismatched_rotary_dim";
-    o.split_rope_type = SplitRoPEType::StridedSlice;
-    cases.push_back(o);
-    o = QueryOptions{"split_rope_scalar_cos"};
-    o.split_rope = true;
-    o.scalar_rope_cos = true;
-    o.with_norm = o.absorb_norm = o.absorb_rope = false;
-    cases.push_back(o);
     o = QueryOptions{"canonical_rope_scalar_cos"};
     o.scalar_rope_cos = true;
-    o.with_norm = o.absorb_norm = o.absorb_rope = false;
-    cases.push_back(o);
-    o = QueryOptions{"split_rope_non_last_concat_axis"};
-    o.split_rope = true;
-    o.concat_axis = 2;
-    o.absorb_norm = o.absorb_rope = false;
-    cases.push_back(o);
-    o = QueryOptions{"split_rope_input_trans0213"};
-    o.split_rope = true;
-    o.split_rope_input_trans0213 = true;
-    o.query_length = query_heads;
     o.with_norm = o.absorb_norm = o.absorb_rope = false;
     cases.push_back(o);
     o = QueryOptions{"canonical_rope_input_transpose"};
@@ -1110,71 +1048,6 @@ INSTANTIATE_TEST_SUITE_P(PagedQSAIndexerFusion,
                          [](const testing::TestParamInfo<QueryOptions>& info) {
                              return info.param.name;
                          });
-
-TEST_F(TransformationTestsF, FuseDenseQSAIndexerQuerySplitRoPEDynamicRows) {
-    QueryOptions options;
-    options.rope_batch = 1;
-    options.rope_rows_target = {1, 1, -1, rotary_dim};
-    options.split_rope = true;
-    model = getQueryModel<op_internal::QSAIndexer>(options);
-    model_ref = getQueryModelRef<op_internal::QSAIndexer>(options);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-    comparator.enable(FunctionsComparator::CONST_VALUES);
-    manager.register_pass<pass::FuseQSAIndexerQuery>();
-}
-
-TEST_F(TransformationTestsF, FuseQSAIndexerQueryPartialRoPE) {
-    QueryOptions options;
-    options.split_rope = true;
-    model = getQueryModel<op_internal::QSAIndexer>(options);
-    model_ref = getQueryModelRef<op_internal::QSAIndexer>(options);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-    comparator.enable(FunctionsComparator::CONST_VALUES);
-    manager.register_pass<pass::FuseQSAIndexerQuery>();
-}
-
-TEST_F(TransformationTestsF, FuseQSAIndexerQueryRejectsNonEquivalentMultiTokenReshape) {
-    QueryOptions options{"split_rope_non_equivalent_multi_token_reshape"};
-    options.split_rope = true;
-    options.single_token_head_first = true;
-    options.with_norm = false;
-    options.absorb_norm = false;
-    auto graph = make_query_graph<op_internal::PagedQSAIndexer>(options);
-    model = graph.model;
-
-    const auto query = ov::as_type_ptr<v0::Parameter>(graph.raw_query.get_node_shared_ptr());
-    ASSERT_NE(query, nullptr);
-    query->set_partial_shape({-1, 2, query_heads, head_size});
-
-    const auto concat = ov::as_type_ptr<v0::Concat>(graph.rotated.get_node_shared_ptr());
-    ASSERT_NE(concat, nullptr);
-    const auto rope = ov::as_type_ptr<op_internal::RoPE>(concat->get_input_node_shared_ptr(0));
-    ASSERT_NE(rope, nullptr);
-    const auto split = ov::as_type_ptr<v1::VariadicSplit>(rope->get_input_node_shared_ptr(0));
-    ASSERT_NE(split, nullptr);
-    const auto input_reshape = ov::as_type_ptr<v1::Reshape>(split->get_input_node_shared_ptr(0));
-    ASSERT_NE(input_reshape, nullptr);
-    input_reshape->input(1).replace_source_output(i64({0, query_heads, 2, head_size}));
-    input_reshape->validate_and_infer_types();
-
-    for (const auto input : {PagedQSAIndexerInputIdx::ROPE_COS, PagedQSAIndexerInputIdx::ROPE_SIN}) {
-        const auto rows_reshape = ov::as_type_ptr<v1::Reshape>(graph.inputs[input].get_node_shared_ptr());
-        ASSERT_NE(rows_reshape, nullptr);
-        const auto rows = ov::as_type_ptr<v0::Parameter>(rows_reshape->get_input_node_shared_ptr(0));
-        ASSERT_NE(rows, nullptr);
-        rows->set_partial_shape({-1, 2, rotary_dim});
-    }
-    graph.model->validate_nodes_and_infer_types();
-
-    auto config = graph.indexer->get_config();
-    config.query_norm = options.indexer_query_norm;
-    config.query_rope = options.indexer_query_rope;
-    replace_query_indexer(graph, options, graph.query, config);
-    model = graph.model;
-    model->validate_nodes_and_infer_types();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-    manager.register_pass<pass::FuseQSAIndexerQuery>();
-}
 
 class FusePagedQSAIndexerQueryNonLastSplitAxisTest : public TransformationTestsF,
                                                      public testing::WithParamInterface<int64_t> {};
@@ -1205,6 +1078,109 @@ TEST_P(FusePagedQSAIndexerQueryNonLastSplitAxisTest, DoesNotFuse) {
 INSTANTIATE_TEST_SUITE_P(PagedQSAIndexerFusion,
                          FusePagedQSAIndexerQueryNonLastSplitAxisTest,
                          testing::Values<int64_t>(-1, 4));
+
+// A partial query RoPE (rotary_ndims < head_size) is canonicalized by RoPEFusionIOSlicing, which the GPU pipeline runs
+// before FuseQSAIndexerQuery, so FuseQSAIndexerQuery only has to absorb the resulting single RoPE.
+struct PartialRoPECase {
+    QueryOptions options;
+    bool absorbed;
+};
+
+class FuseQSAIndexerQueryPartialRoPETest : public testing::TestWithParam<PartialRoPECase> {
+protected:
+    template <class Indexer>
+    static void check(const PartialRoPECase& c) {
+        const auto model = getQueryModel<Indexer>(c.options);
+        pass::Manager manager;
+        manager.set_per_pass_validation(false);
+        manager.register_pass<pass::RoPEFusion>(true);
+        manager.register_pass<pass::FuseQSAIndexerQuery>();
+        // The GPU pipeline configuration.
+        manager.get_pass_config()->disable<pass::RoPEFusionGPTJ>();
+        manager.get_pass_config()->disable<pass::RoPEShareCosSin>();
+        manager.run_passes(model);
+
+        std::shared_ptr<Indexer> indexer;
+        size_t ropes = 0;
+        size_t splits = 0;
+        for (const auto& node : model->get_ops()) {
+            if (auto candidate = ov::as_type_ptr<Indexer>(node)) {
+                indexer = candidate;
+            }
+            ropes += ov::is_type<op_internal::RoPE>(node);
+            splits += ov::is_type<v1::VariadicSplit>(node) || ov::is_type<v1::StridedSlice>(node);
+        }
+        ASSERT_NE(indexer, nullptr);
+        EXPECT_EQ(indexer->get_config().query_rope, c.absorbed);
+        if (c.absorbed) {
+            // The split and its tail Concat are folded into the RoPE, and the RoPE stays only for other consumers.
+            EXPECT_EQ(splits, 0u);
+            EXPECT_EQ(ropes, c.options.extra_consumers ? 1u : 0u);
+        }
+    }
+};
+
+TEST_P(FuseQSAIndexerQueryPartialRoPETest, AbsorbsCanonicalizedRoPE) {
+    check<op_internal::PagedQSAIndexer>(GetParam());
+    if (!GetParam().options.single_token_head_first) {
+        check<op_internal::QSAIndexer>(GetParam());
+    }
+}
+
+const std::vector<PartialRoPECase> partial_rope_cases = [] {
+    std::vector<PartialRoPECase> cases;
+    QueryOptions o{"variadic_split"};
+    o.split_rope = true;
+    cases.push_back({o, true});
+    o = QueryOptions{"dynamic_rope_length"};
+    o.split_rope = true;
+    o.rope_batch = 1;
+    o.rope_rows_target = {1, 1, -1, rotary_dim};
+    cases.push_back({o, true});
+    o = QueryOptions{"strided_slices"};
+    o.split_rope = true;
+    o.split_rope_type = SplitRoPEType::StridedSlice;
+    cases.push_back({o, true});
+    // GPU form: TransposeToReshape turns the single-token transposes into Reshapes.
+    o = QueryOptions{"single_token_head_first"};
+    o.split_rope = true;
+    o.rope_length = 1;
+    o.single_token_head_first = true;
+    cases.push_back({o, true});
+    // Other consumers use the canonicalized RoPE, which passes the unrotated tail through.
+    o = QueryOptions{"extra_consumers"};
+    o.split_rope = true;
+    o.extra_consumers = true;
+    cases.push_back({o, true});
+    o = QueryOptions{"input_trans0213"};
+    o.split_rope = true;
+    o.split_rope_input_trans0213 = true;
+    o.query_length = query_heads;
+    o.with_norm = false;
+    cases.push_back({o, true});
+    o = QueryOptions{"mismatched_rotary_dim"};
+    o.split_rope = true;
+    o.split_rope_ndims = rotary_dim + 2;
+    o.with_norm = false;
+    cases.push_back({o, false});
+    o = QueryOptions{"distinct_cos"};
+    o.split_rope = true;
+    o.distinct_cos = true;
+    cases.push_back({o, false});
+    o = QueryOptions{"scalar_cos"};
+    o.split_rope = true;
+    o.scalar_rope_cos = true;
+    o.with_norm = false;
+    cases.push_back({o, false});
+    return cases;
+}();
+
+INSTANTIATE_TEST_SUITE_P(PagedQSAIndexerFusion,
+                         FuseQSAIndexerQueryPartialRoPETest,
+                         testing::ValuesIn(partial_rope_cases),
+                         [](const testing::TestParamInfo<PartialRoPECase>& info) {
+                             return info.param.options.name;
+                         });
 
 TEST_F(TransformationTestsF, FuseQSAIndexerQueryWithDynamicHeadFirstReshapeTarget) {
     QueryOptions options;
@@ -1537,30 +1513,6 @@ TEST(FuseQSAIndexerQuery, SpecializationsSharePassConfigTypes) {
     using PagedNorm = pass::FuseQSAIndexerQueryNorm<op_internal::PagedQSAIndexer>;
     EXPECT_EQ(DenseRoPE::get_type_info_static(), PagedRoPE::get_type_info_static());
     EXPECT_EQ(DenseNorm::get_type_info_static(), PagedNorm::get_type_info_static());
-}
-
-TEST_F(TransformationTestsF, FuseQSAIndexerPartialRoPEHonorsRoPEPassConfig) {
-    QueryOptions options{"split_rope_pass_config"};
-    options.split_rope = true;
-    model = getQueryModel(options);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-    manager.register_pass<pass::FuseQSAIndexerQuery>();
-    manager.get_pass_config()->disable<pass::FuseQSAIndexerQueryRoPE<op_internal::PagedQSAIndexer>>();
-}
-
-TEST_F(TransformationTestsF, FuseQSAIndexerPartialRoPEHonorsRoPECallback) {
-    QueryOptions options{"split_rope_callback"};
-    options.split_rope = true;
-    options.with_norm = options.absorb_norm = false;
-    model = combine_query_models(getQueryModel(options), getQueryModel<op_internal::QSAIndexer>(options));
-    model_ref = combine_query_models(getQueryModel(options), getQueryModelRef<op_internal::QSAIndexer>(options));
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-    comparator.enable(FunctionsComparator::CONST_VALUES);
-    manager.register_pass<pass::FuseQSAIndexerQuery>();
-    manager.get_pass_config()->set_callback<pass::FuseQSAIndexerQueryRoPE<op_internal::PagedQSAIndexer>>(
-        [](const std::shared_ptr<const Node>& node) {
-            return ov::is_type<op_internal::PagedQSAIndexer>(node);
-        });
 }
 
 template <class Broadcast = op::v3::Broadcast>
