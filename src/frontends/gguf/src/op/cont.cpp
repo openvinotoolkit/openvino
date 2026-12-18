@@ -76,4 +76,18 @@ OutputVector translate_cont(const NodeContext& context) {
     return rename_outputs_with_suffix({std::move(res)}, context.get_name());
 }
 
+// GGML_OP_DUP: a plain copy (same shape and type) is the identity on the materialized tensor.
+OutputVector translate_dup(const NodeContext& context) {
+    num_inputs_check(context, 1, 1);
+    auto input = context.get_input(0);
+    const auto output_shape = context.get_output_shape();
+    FRONT_END_OP_CONVERSION_CHECK(
+        output_shape.rank().is_dynamic() || input.get_partial_shape().compatible(output_shape),
+        "DUP supports only a same-shape copy: input ",
+        input.get_partial_shape(),
+        " != output ",
+        output_shape);
+    return {input};
+}
+
 }  // namespace ov::frontend::gguf::op

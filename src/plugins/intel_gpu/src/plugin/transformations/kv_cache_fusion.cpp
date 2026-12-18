@@ -46,7 +46,10 @@ namespace ov::intel_gpu {
 KVCacheFusionMatcher::KVCacheFusionMatcher() {
     using namespace ov::pass::pattern;
 
-    auto past = wrap_type<ov::op::v6::ReadValue>();
+    // kv_cache has no i32 implementation, so integer states such as cache positions stay unfused.
+    auto past = wrap_type<ov::op::v6::ReadValue>([](const ov::Output<ov::Node>& output) {
+        return output.get_element_type().is_real();
+    });
     auto convert_past = wrap_type<ov::op::v0::Convert>({past});
     auto gather_input = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{past, convert_past});
     auto beam_idx = wrap_type<ov::op::v0::Parameter>();
@@ -69,7 +72,7 @@ KVCacheFusionMatcher::KVCacheFusionMatcher() {
     auto present_input = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{concat, convert_present});
     auto present = wrap_type<ov::op::v6::Assign>({present_input});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }
@@ -273,7 +276,7 @@ QSAIndexerBlockCacheFusionMatcher::QSAIndexerBlockCacheFusionMatcher() {
     auto present_input = optional<ov::op::v0::Convert>({sliced}, consumers_count(1));
     auto present = wrap_type<ov::op::v6::Assign>({present_input});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto past_node = ov::as_type_ptr<ov::op::v6::ReadValue>(pattern_map.at(past).get_node_shared_ptr());
         const auto present_node = ov::as_type_ptr<ov::op::v6::Assign>(m.get_match_root());

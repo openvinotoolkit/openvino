@@ -18,7 +18,6 @@
 #include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "ov_ops/gather_matmul.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "transformations/op_conversions/convert_fc_to_compressed.hpp"
@@ -28,7 +27,7 @@ ov::pass::ConvertGatherMatmulToGatherMatmulCompressed::ConvertGatherMatmulToGath
     const std::vector<ov::element::Type>& supported_activation_types,
     const std::vector<ov::element::Type>& supported_weights_types,
     const SupportsPredicate& supports_config,
-    bool convert_u4zp_to_u8) {
+    const ov::element::TypeVector& convert_zp_types_to_u8) {
     using namespace ov::pass::pattern;
     using ov::op::internal::GatherMatmul;
     using ov::op::internal::GatherMatmulCompressed;
@@ -40,7 +39,7 @@ ov::pass::ConvertGatherMatmulToGatherMatmulCompressed::ConvertGatherMatmulToGath
     auto bias = any_input();
     auto gather_matmul = wrap_type<GatherMatmul>({activation, weights_block, indices, bias});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto bgm = ov::as_type_ptr<GatherMatmul>(pattern_map.at(gather_matmul).get_node_shared_ptr());
         if (!bgm || transformation_callback(bgm)) {
@@ -55,13 +54,14 @@ ov::pass::ConvertGatherMatmulToGatherMatmulCompressed::ConvertGatherMatmulToGath
 
         ov::NodeVector result_nodes;
         const auto [bgm_input_b, bgm_input_scale, bgm_input_zp] =
-            ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(weights_block,
-                                                                                                  pattern_map,
-                                                                                                  convert_u4zp_to_u8,
-                                                                                                  has_transpose,
-                                                                                                  grouped,
-                                                                                                  batched_weights,
-                                                                                                  result_nodes);
+            ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
+                weights_block,
+                pattern_map,
+                convert_zp_types_to_u8,
+                has_transpose,
+                grouped,
+                batched_weights,
+                result_nodes);
 
         auto new_bgm = std::make_shared<GatherMatmulCompressed>(pattern_map.at(activation),
                                                                 bgm_input_b,
@@ -72,11 +72,10 @@ ov::pass::ConvertGatherMatmulToGatherMatmulCompressed::ConvertGatherMatmulToGath
 
         const size_t IC = *(weights_shape.rbegin());
         const size_t OC = *(weights_shape.rbegin() + 1);
-        size_t G = 1;
-        if (grouped) {
-            G = has_transpose ? *(scale_shape.rbegin() + 2) : *(scale_shape.rbegin() + 1);
-        }
-        if (supports_config && !supports_config(new_bgm, IC, OC, G)) {
+        const size_t group_size = ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::get_ic_group_size(
+            IC,
+            bgm_input_scale->get_output_shape(0));
+        if (supports_config && !supports_config(new_bgm, IC, OC, group_size)) {
             return false;
         }
 

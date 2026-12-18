@@ -10,9 +10,11 @@
 
 #include "builder/api/metadata_store.hpp"
 #include "builder/arch/dspark_builder.hpp"
+#include "builder/arch/inkling_builder.hpp"
 #include "builder/arch/lfm_builder.hpp"
 #include "builder/arch/mamba_builder.hpp"
 #include "builder/arch/mmproj_builder.hpp"
+#include "builder/arch/qwen4exp_builder.hpp"
 #include "openvino/core/except.hpp"
 
 namespace ov::frontend::gguf {
@@ -59,6 +61,7 @@ const ArchitectureEntry architectures[] = {
     {"ernie4_5-moe", RopeMode::Normal},
     {"exaone-moe", RopeMode::Neox},
     {"exaone4", RopeMode::Neox},
+    {"flint", RopeMode::Neox},
     {"gemma", RopeMode::Neox},
     {"gemma2", RopeMode::Neox},
     {"gemma3", RopeMode::Neox},
@@ -67,6 +70,8 @@ const ArchitectureEntry architectures[] = {
     {"gpt-oss", RopeMode::Neox},
     {"hunyuan-dense", RopeMode::Neox},
     {"hunyuan-moe", RopeMode::Neox},
+    {"inkling2", make_inkling_builder},
+    {"inkling2_loop", make_inkling_builder},
     {"jais2", RopeMode::Neox},
     {"lfm2", make_lfm_builder},
     {"lfm2.audio_vocoder",
@@ -97,7 +102,9 @@ const ArchitectureEntry architectures[] = {
     {"qwen3vl", RopeMode::Interleaved},
     {"qwen3vlmoe", RopeMode::Interleaved},
     {"qwen3moe", RopeMode::Neox},
+    {"qwen4exp", make_qwen4exp_builder},
     {"smollm3", RopeMode::Normal},
+    {"spark2_5", RopeMode::Neox},
 };
 }  // namespace
 

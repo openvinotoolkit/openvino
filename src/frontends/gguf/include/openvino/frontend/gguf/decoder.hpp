@@ -60,6 +60,7 @@ struct ModelContract {
     std::vector<std::string> sequence_outputs;
     std::map<std::string, ModelComponentGroup> component_groups;
     std::optional<bool> supports_genai_adaptation;
+    std::vector<std::string> sequence_inputs;
 };
 
 // Typed RoPE configuration, replacing the raw gguf `op_params`/`rope_params` int32 array
@@ -88,6 +89,8 @@ struct RopeConfig {
     // Per-axis frequency counts for temporal, height, width and extra positions.
     // An all-zero value retains the legacy interleaved three-axis assignment.
     std::array<int32_t, 4> sections{};
+    // YaRN correction-dimension rounding (ggml rope op_params[3] == 0); false keeps fractional dims.
+    bool truncate = true;
 };
 
 // Decoder interface consumed by the gguf frontend translators.
