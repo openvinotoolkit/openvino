@@ -4,6 +4,7 @@
 
 #include "gated_delta_net_ref.hpp"
 
+#include <algorithm>
 #include <limits>
 
 #include "intel_gpu/primitives/gated_delta_net.hpp"
@@ -255,13 +256,11 @@ bool GatedDeltaNetReplayImplManager::validate_impl(const program_node& node) con
             return false;
         }
     }
-    for (const auto input : {0, 1, 2, 4}) {
+    const auto shape_inputs = {0, 1, 2, 4};
+    return std::ranges::all_of(shape_inputs, [&node](size_t input) {
         const auto& shape = node.get_input_layout(input).get_partial_shape();
-        if (shape.rank() != 4 || shape[2].is_dynamic() || shape[3].is_dynamic() || shape[2].get_length() <= 0 || shape[3].get_length() <= 0) {
-            return false;
-        }
-    }
-    return true;
+        return shape.rank() == 4 && shape[2].is_static() && shape[3].is_static() && shape[2].get_length() > 0 && shape[3].get_length() > 0;
+    });
 }
 
 std::unique_ptr<primitive_impl> GatedDeltaNetReplayImplManager::create_impl(const program_node& node, const RuntimeParams& params) const {

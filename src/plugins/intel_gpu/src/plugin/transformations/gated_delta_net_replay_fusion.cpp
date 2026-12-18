@@ -52,7 +52,7 @@ Output<Node> squeeze_input(const Output<Node>& value) {
 
 bool only_consumer(const Output<Node>& value, const std::shared_ptr<Node>& node, size_t index) {
     const auto consumers = value.get_target_inputs();
-    return consumers.size() == 1 && consumers.count(node->input(index));
+    return consumers.size() == 1 && consumers.contains(node->input(index));
 }
 
 // Check that the mask covers exactly [0, P), with one replay count per state row.
@@ -103,7 +103,7 @@ Output<Node> unmask(const Output<Node>& value, Output<Node>& mask) {
         return {};
     }
     const auto zero = as_type_ptr<v0::Constant>(select->get_input_node_shared_ptr(2));
-    if (!zero || zero->get_element_type() != element::f32 || !zero->get_shape().empty() || zero->get_data_ptr<float>()[0] != 0.f) {
+    if (!zero || zero->get_element_type() != element::f32 || !zero->get_shape().empty() || zero->get_data_ptr<float>()[0] != 0.F) {
         return {};
     }
     const auto broadcast = as_type_ptr<v3::Broadcast>(select->get_input_node_shared_ptr(0));
@@ -112,7 +112,7 @@ Output<Node> unmask(const Output<Node>& value, Output<Node>& mask) {
     }
     const auto data = select->input_value(1);
     const auto shape = as_type_ptr<v3::ShapeOf>(broadcast->get_input_node_shared_ptr(1));
-    if (!shape || shape->input_value(0) != data || (mask.get_node() && mask != broadcast->input_value(0))) {
+    if (!shape || shape->input_value(0) != data || (mask.get_node() != nullptr && mask != broadcast->input_value(0))) {
         return {};
     }
     mask = broadcast->input_value(0);
@@ -177,7 +177,7 @@ GatedDeltaNetReplayFusion::GatedDeltaNetReplayFusion() {
             return false;
         }
         const auto state_users = replay->output(1).get_target_inputs();
-        if (state_users.size() != 2 || !state_users.count(live->input(3)) || !state_users.count(select->input(2))) {
+        if (state_users.size() != 2 || !state_users.contains(live->input(3)) || !state_users.contains(select->input(2))) {
             return false;
         }
 
@@ -203,7 +203,7 @@ GatedDeltaNetReplayFusion::GatedDeltaNetReplayFusion() {
         const auto beta = squeeze_input(live->input_value(5));
 
         const auto& k_shape = k.get_partial_shape();
-        if (!pk.get_node() || k_shape.rank() != 4 || k_shape[2].is_dynamic() || k_shape[3].is_dynamic() || k_shape[2].get_length() <= 0 ||
+        if (pk.get_node() == nullptr || k_shape.rank() != 4 || k_shape[2].is_dynamic() || k_shape[3].is_dynamic() || k_shape[2].get_length() <= 0 ||
             k_shape[3].get_length() <= 0 || hv % k_shape[2].get_length() != 0) {
             return false;
         }
