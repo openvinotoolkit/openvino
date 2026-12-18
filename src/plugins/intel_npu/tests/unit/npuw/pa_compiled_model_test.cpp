@@ -60,14 +60,14 @@ TEST(PAVariantConfig, PartitionsThePAOpsOffNPU) {
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED"), "pa");
     EXPECT_EQ(str(config, "NPUW_FOLD"), "YES");
-    EXPECT_EQ(config.count("NPUW_ONLINE_NO_FOLD"), 0u);
+    EXPECT_EQ(str(config, "NPUW_ONLINE_NO_FOLD"), "pa");
     EXPECT_EQ(str(config, "NPUW_WEIGHTS_BANK"), "bank0");
     EXPECT_EQ(str(config, "NPU_COMPILATION_MODE_PARAMS"),
               "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
 }
 
-// A GPU takes f32 links, and every PA block as it is, with its settings as Constants.
-TEST(PAVariantConfig, SendsThePAOpsToTheGPUWithF32LinksUnfolded) {
+// A GPU takes f32 links.
+TEST(PAVariantConfig, SendsThePAOpsToTheGPUWithF32Links) {
     const auto config = PACompiledModel::make_variant_config({}, "GPU", "bank0", std::nullopt);
 
     EXPECT_EQ(str(config, "NPUW_DEVICES"), "NPU,GPU");

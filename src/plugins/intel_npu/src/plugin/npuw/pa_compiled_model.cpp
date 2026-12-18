@@ -347,16 +347,17 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
     auto config = util::get_default_common_config(npudesc);
     config.erase(std::string(::intel_npu::NPUW_SLICE_OUT::key()));
     config[std::string(::intel_npu::NPUW_DEVICES::key())] = "NPU," + pa_device;
+    // Every PA block is compiled as it is. Folded, a block would take the
+    // settings that differ between layers as inputs, and a model with sliding
+    // window attention (Gemma-3) computes the window in some layers and has a
+    // Constant in the others. A GPU also builds a PA op only with Constant
+    // settings. PA blocks hold no weights, so the copies are cheap.
+    config[std::string(::intel_npu::NPUW_ONLINE_NO_FOLD::key())] = std::string("pa");
     if (is_gpu(pa_device)) {
         // GPU workaround. At f16 the GPU drops the convert F16IC puts on an
         // f16 input and adds a residual in place into the input buffer, which
         // crashes. With f32 links there is no such input.
         config[std::string(::intel_npu::NPUW_F16IC::key())] = std::string("NO");
-        // A GPU builds a PA op only with its settings (scale, sliding window,
-        // ALiBi slopes) as Constants. A folded PA block would take the ones
-        // that differ between layers, or are not tiny, as inputs, so every PA
-        // block is compiled as it is.
-        config[std::string(::intel_npu::NPUW_ONLINE_NO_FOLD::key())] = std::string("pa");
     }
     config[std::string(::intel_npu::NPUW_ONLINE_PIPELINE::key())] = std::string("REP");
     config[std::string(::intel_npu::NPUW_ONLINE_ISOLATE::key())] = std::string("Op:PagedAttentionExtension/pa");
