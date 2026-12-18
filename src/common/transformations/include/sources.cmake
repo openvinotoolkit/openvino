@@ -381,7 +381,6 @@ set(UTILS_HEADERS
     # ENABLE_DEBUG_CAPS is ON
     $<$<BOOL:${ENABLE_DEBUG_CAPS}>:${CMAKE_CURRENT_LIST_DIR}/transformations/utils/extract_subgraph.hpp>
     ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gen_pattern.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/match_repeated_branches.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/print_model.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/utils.hpp
 )

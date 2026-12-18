@@ -4,18 +4,28 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <vector>
+
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rtti.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/op.hpp"
+#include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/pass/backward_graph_rewrite.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/pattern/op/any.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
+#include "openvino/pass/pattern/op/repeat_branches.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
 
 using namespace ::testing;
 using namespace std;
@@ -267,6 +277,113 @@ TEST(GraphRewriteTest, TypeBasedMatcherPassOrder2) {
     anchor.run_on_model(f);
 
     ASSERT_EQ(count_ops_of_type<op::v0::Tanh>(f), 1);
+}
+
+namespace {
+struct RepeatBranchesPassState {
+    size_t callback_count = 0;
+    size_t branch_count = 0;
+    std::vector<size_t> group_sizes;
+    OutputVector anchors;
+    OutputVector weights;
+    std::shared_ptr<Node> data_pattern;
+    std::shared_ptr<Node> weight_pattern;
+};
+
+class RepeatBranchesMatcherPass : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("RepeatBranchesMatcherPass");
+
+    explicit RepeatBranchesMatcherPass(const std::shared_ptr<RepeatBranchesPassState>& state) {
+        const auto data_m = pattern::any_input();
+        const auto weight_m = pattern::wrap_const();
+        state->data_pattern = data_m;
+        state->weight_pattern = weight_m;
+        const auto multiply_m = pattern::wrap_type<op::v1::Multiply>({data_m, weight_m});
+        const auto axis_m = pattern::any_input();
+        const auto sum_m = pattern::wrap_type<op::v1::ReduceSum>({multiply_m, axis_m});
+        const auto group_m = pattern::repeat_branches(sum_m, data_m);
+
+        auto matcher = std::make_shared<pattern::Matcher>(group_m, "RepeatBranchesMatcherPass");
+        register_matcher(matcher, [state, sum_m, multiply_m, axis_m](pattern::Matcher& m) {
+            ++state->callback_count;
+            const auto& matches = m.get_pattern_value_maps();
+            state->branch_count = matches.size();
+            state->group_sizes.push_back(matches.size());
+            for (const auto& match : matches) {
+                state->anchors.push_back(match.at(state->data_pattern));
+                state->weights.push_back(match.at(state->weight_pattern));
+                ov::replace_node(match.at(sum_m).get_node_shared_ptr(),
+                                 std::make_shared<op::v1::ReduceMean>(match.at(multiply_m), match.at(axis_m)));
+            }
+            return true;
+        });
+    }
+};
+}  // namespace
+
+TEST(GraphRewriteTest, RepeatBranchesPatternGroupsAndRewritesBranches) {
+    const auto data = std::make_shared<op::v0::Parameter>(element::f32, Shape{2});
+    const auto other = std::make_shared<op::v0::Parameter>(element::f32, Shape{2});
+    const auto axis = op::v0::Constant::create(element::i64, Shape{}, {0});
+    const auto w0 = op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
+    const auto w1 = op::v0::Constant::create(element::f32, Shape{2}, {3.f, 4.f});
+    const auto w2 = op::v0::Constant::create(element::f32, Shape{2}, {5.f, 6.f});
+    const auto make_sum = [&](const Output<Node>& input, const std::shared_ptr<Node>& weight) {
+        return std::make_shared<op::v1::ReduceSum>(std::make_shared<op::v1::Multiply>(input, weight), axis);
+    };
+    const auto model =
+        std::make_shared<Model>(OutputVector{make_sum(data, w0), make_sum(data, w1), make_sum(other, w2)},
+                                ParameterVector{data, other});
+
+    auto state = std::make_shared<RepeatBranchesPassState>();
+    pass::Manager manager;
+    manager.register_pass<pass::GraphRewrite>()->add_matcher<RepeatBranchesMatcherPass>(state);
+    EXPECT_TRUE(manager.run_passes(model));
+
+    EXPECT_EQ(state->callback_count, 1);
+    EXPECT_EQ(state->group_sizes, std::vector<size_t>{2});
+    EXPECT_EQ(state->branch_count, 2);
+    ASSERT_EQ(state->anchors.size(), 2);
+    EXPECT_EQ(state->anchors[0], data);
+    EXPECT_EQ(state->anchors[1], data);
+    ASSERT_EQ(state->weights.size(), 2);
+    EXPECT_NE(state->weights[0], state->weights[1]);
+
+    size_t reduce_sums = 0;
+    size_t reduce_means = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        reduce_sums += ov::is_type<op::v1::ReduceSum>(node);
+        reduce_means += ov::is_type<op::v1::ReduceMean>(node);
+    }
+    EXPECT_EQ(reduce_sums, 1);
+    EXPECT_EQ(reduce_means, 2);
+}
+
+TEST(PatternTest, RepeatBranchesUsesExactAnchorOutput) {
+    const auto data = std::make_shared<op::v0::Parameter>(element::f32, Shape{4});
+    const auto axis = op::v0::Constant::create(element::i64, Shape{}, {0});
+    const auto split = std::make_shared<op::v1::Split>(data, axis, 2);
+    const auto weights = op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
+    const auto mul0 = std::make_shared<op::v1::Multiply>(split->output(0), weights);
+    const auto mul1 = std::make_shared<op::v1::Multiply>(split->output(0), weights);
+    const auto mul2 = std::make_shared<op::v1::Multiply>(split->output(1), weights);
+    const auto model = std::make_shared<Model>(OutputVector{mul0, mul1, mul2}, ParameterVector{data});
+
+    const auto data_m = pattern::wrap_type<op::v1::Split>();
+    const auto multiply_m = pattern::wrap_type<op::v1::Multiply>({data_m, pattern::wrap_const()});
+    const auto group_m = pattern::repeat_branches(multiply_m, data_m);
+
+    const auto first_port_root = std::min(mul0->output(0), mul1->output(0));
+    pattern::Matcher matcher(group_m, "RepeatBranchesOutputPort0");
+    ASSERT_TRUE(matcher.match(first_port_root));
+    const auto& matches = matcher.get_pattern_value_maps();
+    ASSERT_EQ(matches.size(), 2);
+    EXPECT_EQ(matches[0].at(data_m), split->output(0));
+    EXPECT_EQ(matches[1].at(data_m), split->output(0));
+
+    pattern::Matcher other_port_matcher(group_m, "RepeatBranchesOutputPort1");
+    EXPECT_FALSE(other_port_matcher.match(mul2->output(0)));
 }
 
 TEST(PassConfigTest, Test1) {
