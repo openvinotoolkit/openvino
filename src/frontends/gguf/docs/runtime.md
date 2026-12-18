@@ -250,13 +250,17 @@ These core `ov::op::internal` operations can remain in the converted model:
 | Operation | Emitted for | Alternative |
 |---|---|---|
 | `SelectiveSSM` | `SSM_SCAN`, Mamba 2 scalar decay | None |
-| `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate | `Loop` reference path for per-key gating or `force_ref`; not available with `split_outputs` |
+| `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate, or per-key gate when the key and value head sizes match | `Loop` reference path for a per-key gate with unequal head sizes, or `force_ref`; not available with `split_outputs` |
 | `GatherMatmul` | `MUL_MAT_ID`, eligible constant expert weights | Generic Gather/MatMul for other weights |
 | `QSAIndexer` | Qwen Sparse Attention block selection (`qwen4exp`) | None |
 | `NGramHashFunction` | Hashed n-gram embedding rows (`qwen4exp`) | None |
 
 See [`ssm_scan.cpp`](../src/op/ssm_scan.cpp), [`gated_delta_net.cpp`](../src/op/gated_delta_net.cpp)
 and [`mul_mat_id.cpp`](../src/op/mul_mat_id.cpp) for exact selection conditions.
+
+A per-key gate with matching head sizes now emits `GatedDeltaNet`. A fresh `ov::Core` cannot
+reload that internal operation from standard IR. For packed outputs, a decoder can set
+`force_ref` to retain the public `Loop` representation.
 
 Block-sparse attention emits `QSAIndexer` directly, with the index query RMSNorm and RoPE inside
 the operation, and the public opset17 `SparseAttention`
