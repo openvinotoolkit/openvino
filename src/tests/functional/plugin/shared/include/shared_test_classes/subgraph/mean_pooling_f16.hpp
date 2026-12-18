@@ -6,19 +6,24 @@
 
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
 namespace ov {
 namespace test {
 
-using MeanPoolingF16Params = std::tuple<size_t,       // sequence length
-                                        std::string>  // device
+// MASKED: sum(hidden * mask, 1) / mask.sum(1); STATIC: sum(hidden, 1) * (1 / length), MOC's form of sum / length
+enum class MeanPoolingForm { MASKED, STATIC };
+
+using MeanPoolingF16Params = std::tuple<size_t,           // sequence length
+                                        MeanPoolingForm,  // mean form
+                                        std::string>      // device
     ;
 
-// Masked mean pooling without eps, sum(hidden * mask, 1) / mask.sum(1), as in HF ModernBERT and wav2vec2 heads,
-// inferred with f16 inference precision. The sum over a long sequence exceeds the f16 range although the mean does
-// not, and a count above 2048 may not be exact in f16: both must be computed and divided in f32.
+// Masked mean pooling without eps, sum(hidden * mask, 1) / mask.sum(1), as in HF ModernBERT and wav2vec2 heads, or
+// mean over a static length, inferred with f16 inference precision. The sum over a long sequence exceeds the f16 range
+// although the mean does not, and a count above 2048 may not be exact in f16: both must be computed and divided in f32.
 class MeanPoolingF16Test : public testing::WithParamInterface<MeanPoolingF16Params>, public SubgraphBaseStaticTest {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<MeanPoolingF16Params>& obj);
