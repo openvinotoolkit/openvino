@@ -39,6 +39,7 @@ struct Params {
     int32_t initial_batch;
     std::vector<int64_t> qkv_order;
     size_t context_size = 7;
+    bool boolean_mask = false;
 };
 
 class SDPAWithKVCacheTest : public ::testing::Test, public ::testing::WithParamInterface<Params> {
@@ -82,6 +83,7 @@ public:
         const bool with_mask = p.with_mask;
         const bool with_scale = p.with_scale;
         const bool compressed = p.compressed;
+        const bool boolean_mask = p.boolean_mask;
 
         auto model = ov::test::utils::make_llm_kv_cache_sdpa_pattern(ov::Dimension::dynamic(),
                                                                      n_heads,
@@ -94,7 +96,8 @@ public:
                                                                      with_scale,
                                                                      stateful,
                                                                      p.with_rearrange,
-                                                                     p.num_groups);
+                                                                     p.num_groups,
+                                                                     boolean_mask);
         auto ref_model = ov::test::utils::make_llm_kv_cache_sdpa_pattern(ov::Dimension::dynamic(),
                                                                          n_heads,
                                                                          k_features,
@@ -106,13 +109,20 @@ public:
                                                                          with_scale,
                                                                          !stateful,
                                                                          p.with_rearrange,
-                                                                         p.num_groups);
+                                                                         p.num_groups,
+                                                                         boolean_mask);
 
         ov::pass::Manager manager;
         manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
         manager.run_passes(ref_model);
 
         auto compiled_model = core->compile_model(model, ov::test::utils::DEVICE_GPU, properties);
+
+        if (p.boolean_mask) {
+            // A decomposed SDPA shows up as Gemm + SoftMax.
+            ov::test::CheckNumberOfNodesWithType(compiled_model, "scaled_dot_product_attention", 1);
+            ov::test::CheckNumberOfNodesWithTypes(compiled_model, {"Gemm", "SoftMax"}, 0);
+        }
 
         auto in_q = model->get_parameters().at(0);
         auto in_k_new_token = model->get_parameters().at(1);
@@ -358,6 +368,8 @@ public:
         result << "compressed=" << p.compressed << "";
         result << "k_head=" << p.k_head_size << "";
         result << "v_head=" << p.v_head_size << "";
+        if (p.boolean_mask)
+            result << "_bool_mask=1";
         return result.str();
     }
 };
@@ -437,6 +449,14 @@ std::vector<Params> get_test_params() {
 
     // Compressed beam search (batch > 1 exercises indirect sdpa_opt path on IMMAD)
     p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 2, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+
+    // Boolean mask: the SDPA must stay fused.
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::f16, 10, 1, 64, 64, 1, {0, 1, 2, 3}, 7, true});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {0, 2, 1, 3}, 7, true});
+    p.push_back({!with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {0, 2, 1, 3}, 7, true});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 10, 1, 64, 64, 1, {0, 1, 2, 3}, 7, true});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 2, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {0, 2, 1, 3}, 7, true});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 1, 2, 3}, 7, true});
 
     // BF16 mirrors of the f16 coverage above (exercises sdpa_ocl.cl on its lane and sdpa_opt.cl for bf16).
     p.push_back({with_rearrange, !with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 1, 64, 64, 1, {0, 1, 2, 3}});

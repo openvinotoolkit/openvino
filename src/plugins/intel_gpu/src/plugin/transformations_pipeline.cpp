@@ -98,6 +98,7 @@
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/convert_power_half_to_sqrt.hpp"
+#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -120,6 +121,7 @@
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
+#include "plugin/transformations/fuse_paged_gdn_gates.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
@@ -147,10 +149,12 @@
 #include "plugin/transformations/sdpa_transpose_fusion.hpp"
 #include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
 #include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
+#include "plugin/transformations/sdpa_boolean_mask_to_additive.hpp"
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
 #include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
+#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
@@ -458,6 +462,7 @@ bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
     }
     return false;
 }
+
 }  // namespace
 
 static bool should_decompose_sdpa_for_memory_size(size_t max_size,
@@ -1042,6 +1047,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     manager.run_passes(func);
 }
 
+// NOLINTNEXTLINE(readability-function-size): a long, linear list of pass registrations is acceptable here
 void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
@@ -1169,8 +1175,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
             manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
                                                                                  supported_activation_types);
+            // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights.
+            // Keep other scalar zero points on the decompressed GatherMatmul path.
+            // oneDNN has no u3 zero points, so the pass converts them to u8.
+            auto supports_gather_compression = [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
+                const auto zp = op->input_value(5);
+                return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
+            };
             manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
-                                                                                         supported_compressed_weights_types);
+                                                                                         supported_compressed_weights_types,
+                                                                                         supports_gather_compression,
+                                                                                         ov::element::TypeVector{ov::element::u3});
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
             if (!config.get_moe_disable_fusion()) {
@@ -1183,6 +1198,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
+            manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
         else if (config.get_enable_mlir() && f16_activations_possible) {
@@ -1304,6 +1320,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         pass_config->set_callback<DisableFP16ComSinGenPatternForHiFiGAN>(
             [](const_node_ptr& node) -> bool { return ov::is_conversion_disabled(node, ov::element::f16); });
         manager.register_pass<DisableFP16ComSinGenPatternForHiFiGAN>();
+        // Fuses L2 norms and keeps the last-axis RMS in FP32 as MarkDivWithEps keeps the decomposed norm, except q/k
+        // norms, which run in f16. After FoldRMSTransposes (rebuilds an RMS without the mark) and the Gemma3 marker
+        // (would also mark an RMSFusion RMS feeding the residual of a fused L2 norm).
+        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
+        manager.register_pass<ov::intel_gpu::DisableFP16CompForL2NormRMS>();
         const bool keep_precision_sensitive_in_fp32_1 = true;
         const bool convert_input_output_precision = false;
         const bool store_original_precision_as_rt_attribute = true;
@@ -1341,6 +1362,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Fuse dynamic padding before CommonOptimizations decomposes its shape arithmetic.
         manager.register_pass<ov::intel_gpu::DynamicSamePaddingFusion>();
         manager.register_pass<ov::intel_gpu::FuseGroupedDepthToSpace>();
+        // CommonOptimizations decomposes an SDPA with a boolean mask: the kernels take an additive mask.
+        // Give them one so the node stays fused.
+        if (config.get_enable_sdpa_optimization()) {
+            manager.register_pass<ov::intel_gpu::SDPABooleanMaskToAdditive>();
+        }
         manager.register_pass<ov::pass::CommonOptimizations>();
         pass_config->disable<ov::pass::GroupQueryAttentionDecomposition>();
         // After CommonOptimizations: ShapeOf consumers of static branches are folded and do not block batching
@@ -1532,7 +1558,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 return false;
             }
 
-            // - The attn mask type of SDPA should be fp16 or bf16
+            // - SDPABooleanMaskToAdditive normally rewrites a boolean mask to the additive form before this runs;
+            //   a boolean mask that still reaches here is decomposed, since the kernels read the mask as 16-bit floats.
             if (!sdpa->get_causal() && sdpa->get_input_size() >= 4 && sdpa->get_input_element_type(3) == ov::element::boolean) {
                 return false;
             }
@@ -2000,7 +2027,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.set_per_pass_validation(false);
 
         manager.register_pass<ov::pass::ConvertWeightCompressedConv1x1ToMatmul>();
-        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
         manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(device_info.supports_immad);
@@ -2109,6 +2135,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
 
         manager.register_pass<ov::intel_gpu::ConvertConvolutionToInternal>();
+        manager.register_pass<ov::intel_gpu::FusePagedGatedDeltaNetGates>();
 
         // This pass should be done after asymmetric quantization matching as it can move zp subtraction upper in the graph
         manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMovPerChannel>();

@@ -6,6 +6,7 @@
 #include "include/batch_headers/sub_group_block_read.cl"
 #include "include/batch_headers/sub_group_block_write.cl"
 #include "include/batch_headers/sub_group_shuffle.cl"
+#include "paged_gated_delta_net_type_utils.cl"
 
 #ifndef FUSE_QK_L2NORM
 #    define FUSE_QK_L2NORM 0
@@ -38,6 +39,10 @@ KERNEL(paged_gated_delta_net_ref)
  __global INPUT8_TYPE* block_indices_begins,
  __global INPUT9_TYPE* past_lens,
  __global INPUT10_TYPE* cache_interval,
+#if PGDN_FUSED_GATE
+ const __global INPUT11_TYPE* gate_bias,
+ const __global INPUT12_TYPE* gate_scale,
+#endif
  __global OUTPUT_TYPE* output,
  int num_sequences,
  int query_head_offset,
@@ -48,7 +53,11 @@ KERNEL(paged_gated_delta_net_ref)
  int k_token_stride,
  int k_head_stride,
  int v_token_stride,
- int v_head_stride) {
+ int v_head_stride,
+ int g_token_stride,
+ int g_offset,
+ int b_token_stride,
+ int b_offset) {
     const int seq = get_global_id(0);
     const int h = get_global_id(1);
     const int v_block = get_group_id(2);
@@ -100,9 +109,10 @@ KERNEL(paged_gated_delta_net_ref)
         int q_base = token * q_token_stride + q_head_base;
         int k_base = token * k_token_stride + k_head_base;
         int v_base = token * v_token_stride + v_head_base;
-        int g_idx = token * V_HEAD_NUM + h;
+        int g_idx = token * g_token_stride + g_offset + h;
+        int b_idx = token * b_token_stride + b_offset + h;
 
-        for (; token < chunk_end; token++, q_base += q_token_stride, k_base += k_token_stride, v_base += v_token_stride, g_idx += V_HEAD_NUM) {
+        for (; token < chunk_end; token++, q_base += q_token_stride, k_base += k_token_stride, v_base += v_token_stride, g_idx += g_token_stride, b_idx += b_token_stride) {
             float q_sum_local = 0.0f;
             float k_sum_local = 0.0f;
             for (int ks = 0; ks < K_SLICE_SIZE; ks++) {
@@ -134,8 +144,8 @@ KERNEL(paged_gated_delta_net_ref)
                 k_norm[ks] *= k_scale;
             }
 
-            const float b_g = exp(convert_float(gate[g_idx]));
-            const float b_beta = convert_float(beta[g_idx]);
+            const float b_g = exp(PGDN_GATE_VAL(gate[g_idx], h));
+            const float b_beta = PGDN_BETA_VAL(beta[b_idx]);
 
 #pragma unroll
             for (int v_idx = 0; v_idx < V_BLOCK_SIZE; v_idx++) {
