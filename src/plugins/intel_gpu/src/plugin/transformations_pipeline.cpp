@@ -1298,7 +1298,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
         manager.register_pass<DisableFP16ComForGPTOSSROPEPattern>();
         manager.register_pass<DisableFP16CompForGaussianTopK>();
-        manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
         manager.register_pass<DisableFP16CompCumSumSinGen>();
         // HiFiGAN matches a strict suffix of the CumSumSinGen chain — skip
         // when the same Sin was already marked above.
@@ -1329,6 +1328,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
         if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
             manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+            // After the propagation, so its marks stay on the phase and the Sin/Cos tables.
+            manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
             manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
         }
 
@@ -1337,7 +1338,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                           keep_precision_sensitive_in_fp32_1,
                                                           convert_input_output_precision,
                                                           store_original_precision_as_rt_attribute);
-        manager.register_pass<RestoreFP32SinCosForFP32Consumers>();
 
         // The one_hot primitive takes on/off as compile time values,
         // so OneHot ops fed by a runtime scalar are turned into a boolean mask + Select.

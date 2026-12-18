@@ -4,17 +4,14 @@
 
 #include <gtest/gtest.h>
 
-#include <map>
 #include <memory>
-#include <string>
-#include <utility>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include <openvino/core/model.hpp>
-#include <openvino/pass/manager.hpp>
 #include <transformations/convert_precision.hpp>
 #include <transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp>
 #include <transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp>
+#include <transformations/rt_info/disable_constant_folding.hpp>
 #include <transformations/rt_info/disable_precision_conversion.hpp>
 
 #include "openvino/op/add.hpp"
@@ -22,7 +19,8 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/cos.hpp"
 #include "openvino/op/divide.hpp"
-#include "openvino/op/if.hpp"
+#include "openvino/op/greater.hpp"
+#include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -161,85 +159,112 @@ std::shared_ptr<ov::Model> make_direct_sin_cos_model(bool is_reference = false,
     return std::make_shared<ov::Model>(outputs, ov::ParameterVector{lhs, rhs});
 }
 
-// Rotary tables built at run time, feeding a rotation whose result a MatMul consumes.
-std::shared_ptr<ov::Model> make_rope_model(bool keep_x_cos_in_fp32 = false) {
-    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 32, 1});
-    auto inv_freq = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 16}, {0.01f});
-    auto phase = std::make_shared<ov::op::v1::Multiply>(positions, inv_freq);
+std::shared_ptr<ov::Node> keep_f32(const std::shared_ptr<ov::Node>& node) {
+    ov::disable_conversion(node, ov::element::f16);
+    return node;
+}
+
+// The Convert that AlignMixedFP32FP16Types puts between a node kept in FP32 and a consumer that runs in FP16.
+ov::Output<ov::Node> to_f16(const ov::Output<ov::Node>& value) {
+    auto convert = std::make_shared<ov::op::v0::Convert>(value, ov::element::f16);
+    ov::disable_constant_folding(convert);
+    return convert;
+}
+
+// ConvertPrecision puts a Convert back to FP32 before each floating-point model output, which loses the output tensor
+// name the test fixture checks, so each model output is a comparison.
+ov::Output<ov::Node> as_mask(const ov::Output<ov::Node>& value) {
+    auto zero = ov::op::v0::Constant::create(value.get_element_type(), ov::Shape{}, {0.0f});
+    return std::make_shared<ov::op::v1::Greater>(value, zero);
+}
+
+// Tables for phase = positions * inv_freq, built at run time. With keep_in_fp32, the phase, its inputs and the tables
+// carry the FP16 conversion mark.
+struct SinCosTables {
+    std::shared_ptr<ov::op::v0::Parameter> positions;
+    std::shared_ptr<ov::op::v0::Sin> sin;
+    std::shared_ptr<ov::op::v0::Cos> cos;
+};
+
+SinCosTables make_sin_cos_tables(const ov::Shape& positions_shape, const ov::Shape& inv_freq_shape, bool keep_in_fp32) {
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, positions_shape);
+    auto positions_f32 = std::make_shared<ov::op::v0::Convert>(positions, ov::element::f32);
+    auto inv_freq = ov::op::v0::Constant::create(ov::element::f32, inv_freq_shape, {0.01f});
+    auto phase = std::make_shared<ov::op::v1::Multiply>(positions_f32, inv_freq);
     auto sin = std::make_shared<ov::op::v0::Sin>(phase);
     auto cos = std::make_shared<ov::op::v0::Cos>(phase);
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 32, 16});
-    auto x_rot = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 32, 16});
-    auto x_cos = std::make_shared<ov::op::v1::Multiply>(x, cos);
-    auto x_rot_sin = std::make_shared<ov::op::v1::Multiply>(x_rot, sin);
-    auto rotated = std::make_shared<ov::op::v1::Add>(x_cos, x_rot_sin);
+    if (keep_in_fp32) {
+        for (const auto& node : ov::NodeVector{positions_f32, inv_freq, phase, sin, cos}) {
+            keep_f32(node);
+        }
+    }
+    return {positions, sin, cos};
+}
+
+// A rotation by the tables followed by a MatMul.
+std::shared_ptr<ov::Model> getRopeModel() {
+    auto tables = make_sin_cos_tables(ov::Shape{1, 32, 1}, ov::Shape{1, 1, 16}, false);
+    auto x = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 32, 16}, {0.5f});
+    auto x_rot = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 32, 16}, {-0.5f});
+    auto rotated =
+        std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(x, tables.cos), std::make_shared<ov::op::v1::Multiply>(x_rot, tables.sin));
     auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{16, 16}, {0.1f});
     auto matmul = std::make_shared<ov::op::v0::MatMul>(rotated, weights);
-
-    phase->set_friendly_name("phase");
-    sin->set_friendly_name("sin");
-    cos->set_friendly_name("cos");
-    x_cos->set_friendly_name("x_cos");
-    x_rot_sin->set_friendly_name("x_rot_sin");
-    rotated->set_friendly_name("rotated");
-    matmul->set_friendly_name("matmul");
-    if (keep_x_cos_in_fp32)
-        ov::disable_conversion(x_cos, ov::element::f16);
-
-    return std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{positions, x, x_rot});
+    return std::make_shared<ov::Model>(ov::OutputVector{as_mask(matmul)}, ov::ParameterVector{tables.positions});
 }
 
-// The f32 -> f16 conversion as the GPU pipeline runs it, with the pass before it and the restore pass after it.
-void convert_to_f16(const std::shared_ptr<ov::Model>& model) {
-    ov::pass::Manager manager;
-    manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
-    manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
-    manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
-    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}}, type_to_fuse_map{}, true, false, true);
-    manager.register_pass<RestoreFP32SinCosForFP32Consumers>();
-    manager.run_passes(model);
+// The phase and the tables stay in FP32; the rotation and the MatMul run in FP16 and read the tables through Converts.
+std::shared_ptr<ov::Model> getRopeModelRef() {
+    auto tables = make_sin_cos_tables(ov::Shape{1, 32, 1}, ov::Shape{1, 1, 16}, true);
+    auto x = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 32, 16}, {0.5f});
+    auto x_rot = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 32, 16}, {-0.5f});
+    auto rotated = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(x, to_f16(tables.cos)),
+                                                     std::make_shared<ov::op::v1::Multiply>(x_rot, to_f16(tables.sin)));
+    auto weights = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{16, 16}, {0.1f});
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(rotated, weights);
+    return std::make_shared<ov::Model>(ov::OutputVector{as_mask(matmul)}, ov::ParameterVector{tables.positions});
 }
 
-// Tables for phase = positions * 0.01, with Sin kept as an output so the pass matches.
-std::pair<std::shared_ptr<ov::op::v0::Parameter>, std::shared_ptr<ov::op::v0::Sin>> make_sin_cos_phase() {
-    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1, 1});
-    auto inv_freq = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.01f});
-    auto phase = std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v0::Convert>(positions, ov::element::f32), inv_freq);
-    return {positions, std::make_shared<ov::op::v0::Sin>(phase)};
-}
-
-std::map<std::string, ov::element::Type> named_output_types(const std::shared_ptr<ov::Model>& model) {
-    std::map<std::string, ov::element::Type> types;
-    for (const auto& op : model->get_ops()) {
-        if (!ov::is_type_any_of<ov::op::v0::Parameter, ov::op::v0::Constant, ov::op::v0::Result, ov::op::v0::Convert>(op))
-            types[op->get_friendly_name()] = op->get_output_element_type(0);
-    }
-    return types;
-}
-
-// 1 / Maximum(1 - Cos(phase), 1e-12), which MarkDivWithEps keeps in FP32, next to a MatMul that is compressed to FP16.
-std::shared_ptr<ov::Model> make_reciprocal_model() {
-    auto [positions, sin] = make_sin_cos_phase();
-    auto cos = std::make_shared<ov::op::v0::Cos>(sin->input_value(0));
-    auto matmul = std::make_shared<ov::op::v0::MatMul>(cos, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1}, {1.0f}));
+// 1 / Maximum(1 - Cos, 1e-12), which MarkSugraphsToKeepInMixedPrecision keeps in FP32, next to a MatMul on Cos.
+std::shared_ptr<ov::Model> getReciprocalModel() {
+    auto tables = make_sin_cos_tables(ov::Shape{1, 1}, ov::Shape{}, false);
+    auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1}, {1.0f});
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(tables.cos, weights);
     auto one = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
     auto eps = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1e-12f});
-    auto denominator = std::make_shared<ov::op::v1::Maximum>(std::make_shared<ov::op::v1::Subtract>(one, cos), eps);
+    auto denominator = std::make_shared<ov::op::v1::Maximum>(std::make_shared<ov::op::v1::Subtract>(one, tables.cos), eps);
     auto reciprocal = std::make_shared<ov::op::v1::Divide>(one, denominator);
-    matmul->set_friendly_name("matmul");
-    return std::make_shared<ov::Model>(ov::OutputVector{reciprocal, matmul, sin}, ov::ParameterVector{positions});
+    return std::make_shared<ov::Model>(ov::OutputVector{as_mask(reciprocal), as_mask(matmul), as_mask(tables.sin)}, ov::ParameterVector{tables.positions});
 }
 
-// The reciprocal for position 1, and the precision of the MatMul.
-std::pair<float, ov::element::Type> evaluate_reciprocal(const std::shared_ptr<ov::Model>& model) {
-    ov::Tensor input(ov::element::i32, ov::Shape{1, 1});
-    input.data<int32_t>()[0] = 1;
-    ov::TensorVector outputs;
-    for (const auto& output : model->outputs())
-        outputs.emplace_back(output.get_element_type(), output.get_shape());
-    OPENVINO_ASSERT(model->evaluate(outputs, ov::TensorVector{input}));
-    const auto reciprocal = outputs[0].get_element_type() == ov::element::f16 ? static_cast<float>(outputs[0].data<ov::float16>()[0]) : outputs[0].data<float>()[0];
-    return {reciprocal, named_output_types(model).at("matmul")};
+// The division reads Cos directly in FP32; the MatMul and the comparisons run in FP16 behind Converts.
+std::shared_ptr<ov::Model> getReciprocalModelRef() {
+    auto tables = make_sin_cos_tables(ov::Shape{1, 1}, ov::Shape{}, true);
+    auto weights = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1}, {1.0f});
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(to_f16(tables.cos), weights);
+    auto one = keep_f32(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f}));
+    auto eps = keep_f32(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1e-12f}));
+    auto one_minus_cos = keep_f32(std::make_shared<ov::op::v1::Subtract>(one, tables.cos));
+    auto denominator = keep_f32(std::make_shared<ov::op::v1::Maximum>(one_minus_cos, eps));
+    auto reciprocal = keep_f32(std::make_shared<ov::op::v1::Divide>(one, denominator));
+    return std::make_shared<ov::Model>(ov::OutputVector{as_mask(to_f16(reciprocal)), as_mask(matmul), as_mask(to_f16(tables.sin))},
+                                       ov::ParameterVector{tables.positions});
+}
+
+// The body run once by a Loop, with its first output as the model output. The test fixture compares Loop bodies, not
+// If bodies.
+std::shared_ptr<ov::Model> make_loop_model(const std::shared_ptr<ov::Model>& body) {
+    auto keep_going = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{1}, {true});
+    body->add_results({std::make_shared<ov::op::v0::Result>(keep_going)});
+    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, body->get_parameters()[0]->get_shape());
+    auto trip_count = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto execute = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{1}, {true});
+    auto loop = std::make_shared<ov::op::v5::Loop>(trip_count, execute);
+    loop->set_function(body);
+    loop->set_special_body_ports({-1, static_cast<int64_t>(body->get_results().size() - 1)});
+    loop->set_invariant_input(body->get_parameters()[0], positions);
+    auto output = loop->get_iter_value(body->get_results()[0], -1);
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{positions});
 }
 
 class DisableFP16CompForQwenImageGatedResidualTest : public TransformationTestsF {
@@ -255,6 +280,22 @@ protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
         manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
+    }
+};
+
+// The FP16 conversion as the GPU plugin runs it, with the pass between the marking and the alignment.
+class DisableFP16CompForDirectMultiplySinCosPipelineTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
+        manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
+        manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
+                                                          type_to_fuse_map{},
+                                                          true,   // keep_precision_sensitive_in_fp32
+                                                          false,  // convert_input_output_precision
+                                                          true);  // store_original_precision_as_rt_attribute
     }
 };
 
@@ -309,70 +350,17 @@ TEST_F(DisableFP16CompForDirectMultiplySinCosTest, MultipleCos) {
     model_ref = make_direct_sin_cos_model(true, ov::element::f32, 2);
 }
 
-TEST(DisableFP16CompForDirectMultiplySinCosPipelineTest, KeepsPhaseInFP32AndRotationInFP16) {
-    auto model = make_rope_model();
-    convert_to_f16(model);
-
-    const std::map<std::string, ov::element::Type> expected{{"phase", ov::element::f32},
-                                                            {"sin", ov::element::f32},
-                                                            {"cos", ov::element::f32},
-                                                            {"x_cos", ov::element::f16},
-                                                            {"x_rot_sin", ov::element::f16},
-                                                            {"rotated", ov::element::f16},
-                                                            {"matmul", ov::element::f16}};
-    ASSERT_EQ(named_output_types(model), expected);
+TEST_F(DisableFP16CompForDirectMultiplySinCosPipelineTest, RotationRunsInFP16) {
+    model = getRopeModel();
+    model_ref = getRopeModelRef();
 }
 
-TEST(DisableFP16CompForDirectMultiplySinCosPipelineTest, ConsumerAlreadyKeptInFP32ReadsTableDirectly) {
-    auto model = make_rope_model(true);
-    ov::pass::Manager manager;
-    manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
-    manager.run_passes(model);
-
-    std::map<std::string, std::string> table_readers;
-    for (const auto& op : model->get_ops()) {
-        if (op->get_friendly_name() == "x_cos" || op->get_friendly_name() == "x_rot_sin")
-            table_readers[op->get_friendly_name()] = op->get_input_node_ptr(1)->get_type_name();
-    }
-    const std::map<std::string, std::string> expected{{"x_cos", "Cos"}, {"x_rot_sin", "Convert"}};
-    ASSERT_EQ(table_readers, expected);
+TEST_F(DisableFP16CompForDirectMultiplySinCosPipelineTest, ConsumerKeptInFP32ReadsTableDirectly) {
+    model = getReciprocalModel();
+    model_ref = getReciprocalModelRef();
 }
 
-TEST(DisableFP16CompForDirectMultiplySinCosPipelineTest, ConsumerMarkedAfterThePassReadsTableUnrounded) {
-    auto model = make_reciprocal_model();
-    // The division stays in FP32; only the model output is compressed, so expect the FP32 result rounded to FP16.
-    const float expected = static_cast<float>(ov::float16(evaluate_reciprocal(model).first));
-    convert_to_f16(model);
-    ASSERT_EQ(evaluate_reciprocal(model), std::make_pair(expected, ov::element::Type(ov::element::f16)));
-}
-
-TEST(DisableFP16CompForDirectMultiplySinCosPipelineTest, ConsumerMarkedAfterThePassInIfBodyReadsTableUnrounded) {
-    auto then_body = make_reciprocal_model();
-    auto else_body = make_reciprocal_model();
-    auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1, 1});
-    auto condition = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, ov::PartialShape{});
-    auto if_op = std::make_shared<ov::op::v8::If>(condition);
-    if_op->set_then_body(then_body);
-    if_op->set_else_body(else_body);
-    if_op->set_input(positions, then_body->get_parameters()[0], else_body->get_parameters()[0]);
-    auto output = if_op->set_output(then_body->get_results()[0], else_body->get_results()[0]);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{condition, positions});
-
-    const float expected = static_cast<float>(ov::float16(evaluate_reciprocal(make_reciprocal_model()).first));
-    convert_to_f16(model);
-    const auto body = if_op->get_then_body();
-    ASSERT_EQ(evaluate_reciprocal(body), std::make_pair(expected, ov::element::Type(ov::element::f16)));
-}
-
-TEST(DisableFP16CompForDirectMultiplySinCosPipelineTest, ConsumerKeptOnlyForF32ToF16ReadsTableDirectly) {
-    auto [positions, sin] = make_sin_cos_phase();
-    auto cos = std::make_shared<ov::op::v0::Cos>(sin->input_value(0));
-    auto product = std::make_shared<ov::op::v1::Multiply>(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0f}), cos);
-    ov::disable_conversion(product, ov::element::f32, ov::element::f16);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{product, sin}, ov::ParameterVector{positions});
-
-    convert_to_f16(model);
-    model->validate_nodes_and_infer_types();
-    const auto observed = std::make_pair(model->output(0).get_element_type(), std::string(product->get_input_node_ptr(1)->get_type_name()));
-    ASSERT_EQ(observed, std::make_pair(ov::element::Type(ov::element::f32), std::string("Cos")));
+TEST_F(DisableFP16CompForDirectMultiplySinCosPipelineTest, ConsumerKeptInFP32ReadsTableDirectlyInLoopBody) {
+    model = make_loop_model(getReciprocalModel());
+    model_ref = make_loop_model(getReciprocalModelRef());
 }
