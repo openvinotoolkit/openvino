@@ -8,9 +8,11 @@ Skills are available through `.agents/skills/` (a symlink to `.claude/skills/`)
 and should be loaded when their description matches the task. Component-specific
 documentation and local README files take precedence over general assumptions.
 For code reviews, start with `.agents/skills/code-review/SKILL.md` and then
-load the component references selected by its path-routing table. Ownership
-and automatic maintainer review requests are defined separately in
-`.github/CODEOWNERS`.
+load the component references selected by its path-routing table. Always load
+and follow `.agents/skills/code-review/references/delivery.md` exactly: the review report
+must be the final message, must end with the review summary table, and nothing
+may be emitted after it. Ownership and automatic maintainer review requests are
+defined separately in `.github/CODEOWNERS`.
 
 ## Repository practices
 
@@ -27,6 +29,12 @@ and automatic maintainer review requests are defined separately in
   behavior that changes semantics.
 - Update directly related documentation and tests for user-visible or
   behavioral changes.
+- Problems that appear only in LTO builds, such as the GCC 15
+  `-Wstringop-overflow` false positive from inserting a temporary
+  `std::string` into an `std::unordered_set`/`std::unordered_map`, are covered
+  by `.agents/skills/ov-lto-issues/SKILL.md` and
+  `.github/instructions/lto-issues.instructions.md`: fix production code in
+  code, suppress only false positives per test target.
 
 ## Validation
 

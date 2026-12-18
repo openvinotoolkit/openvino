@@ -255,8 +255,10 @@ def scaled_dot_product_attention(
     """Return a node which implements Scaled Dot Product Attention.
 
     :param query: Query tensor of shape [N, ..., L, E] and floating-point datatype.
-    :param key: Key tensor of shape [N, ..., S, E] and floating-point datatype.
-    :param value: Value tensor of shape [N, ..., S, Ev] and floating-point datatype.
+    :param key: Key tensor of shape [N, ..., S, E] and floating-point datatype, or i8, u8, i4 or u4,
+                whose values are converted to the query's datatype.
+    :param value: Value tensor of shape [N, ..., S, Ev] and floating-point datatype, or i8, u8, i4
+                  or u4, whose values are converted to the query's datatype.
     :param attention_mask: Optional attention mask tensor of shape [N, ..., L, S] or scalar float type zero value.
                            Refer to the operation specification for a complete description.
     :param scale: Optional alternative scale, a floating-point type scalar.
@@ -301,7 +303,7 @@ def constant(
     :param value: One of: array of values or scalar to initialize node with.
     :param dtype: The data type of provided data.
                   If dtype does not match, data will be converted.
-                  Note: disables sharing of the memory when convertion occurs.
+                  Note: disables sharing of the memory when conversion occurs.
     :param name: Optional name for output node.
     :param shared_memory: keyword-only argument.
                           If `True`, this Constant's memory is being shared with a host,

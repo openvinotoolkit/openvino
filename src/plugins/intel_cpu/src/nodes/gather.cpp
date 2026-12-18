@@ -288,7 +288,7 @@ void Gather::initSupportedPrimitiveDescriptors() {
 }
 
 void Gather::createPrimitive() {
-    if (isInPlace()) {
+    if (neverExecute()) {
         return;
     }
     // Static zero-sized tensors need no kernel (execute() only zero-fills), and the JIT setup divides by those sizes.

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -23,6 +24,7 @@
 // clang-format on
 #include "common_test_utils/all_close.hpp"
 #include "common_test_utils/file_utils.hpp"
+#include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/ndarray.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_case.hpp"
@@ -33,11 +35,21 @@
 #include "gtest/gtest.h"
 #include "onnx_utils.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/elu.hpp"
+#include "openvino/op/less.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
+#include "openvino/op/random_uniform.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/pass/constant_folding.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/util/file_util.hpp"
 
 using namespace ov;
 using namespace ov::frontend::onnx::tests;
@@ -322,6 +334,37 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_expand_model_with_initializers) {
     auto test_case = ov::test::TestCase(model, s_device);
     test_case.add_expected_output<float>({0.5, 1.0, 1.5, 2.0});
     test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_celu_with_initializers_constant_folding) {
+    const auto model = convert_model("transformations/celu_with_initializers.onnx");
+    ov::pass::ConstantFolding().run_on_model(model);
+
+    const auto folded = ov::as_type_ptr<op::v0::Constant>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(folded, nullptr);
+    EXPECT_EQ(folded->cast_vector<float>(), (std::vector<float>{0.5f, 1.0f, 1.5f, 2.0f}));
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_celu_float16_with_initializers_constant_folding) {
+    const auto model = convert_model("transformations/celu_float16_with_initializers_opset28.onnx");
+    ov::pass::ConstantFolding().run_on_model(model);
+
+    const auto folded = ov::as_type_ptr<op::v0::Constant>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(folded, nullptr);
+    EXPECT_EQ(folded->get_element_type(), element::f16);
+    // ONNX 1.23 reference for x = {-3, -0.5, 0.5, 3}, alpha = 2.
+    EXPECT_EQ(folded->cast_vector<float>(), (std::vector<float>{-1.5537109375f, -0.4423828125f, 0.5f, 3.0f}));
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_celu_bfloat16_large_alpha_constant_folding) {
+    const auto model = convert_model("transformations/celu_bfloat16_large_alpha_with_initializers_opset28.onnx");
+    ov::pass::ConstantFolding().run_on_model(model);
+
+    const auto folded = ov::as_type_ptr<op::v0::Constant>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(folded, nullptr);
+    EXPECT_EQ(folded->get_element_type(), element::bf16);
+    // ONNX 1.23 reference for x = {-1, 0.5}, alpha = 2^30; exp(x / alpha) - 1 would give 0 for x = -1.
+    EXPECT_EQ(folded->cast_vector<float>(), (std::vector<float>{-1.0f, 0.5f}));
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_col2im_default) {
@@ -3425,6 +3468,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_activation_celu) {
                                      -FLT_MAX}};
 
     const auto inf = std::numeric_limits<float>::infinity();
+    // CPU flushes the -FLT_MIN / 16 result to zero and GPU Elu computes exp(x) - 1, which rounds to zero.
+    const float denorm_result = (s_device == "CPU" || s_device == "GPU") ? 0.0f : -7.346839692639297e-40f;
     std::vector<float> output{-3.194527864456177f,
                               0.0f,
                               1.f,
@@ -3435,7 +3480,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_activation_celu) {
                               -inf,
                               1.175494350822288e-38f,
                               7.346839692639297e-40f,
-                              0.0f,
+                              denorm_result,
                               inf,
                               -inf};
 
@@ -4966,6 +5011,99 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_roi_align_f32) {
     test_case.run_with_tolerance_as_fp(1.0e-4f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_roi_align_default_sampling) {
+    // ONNX RoiAlign (opset 10) spec default of sampling_ratio is 0 (adaptive sampling grid); a
+    // missing attribute must not be filled with 1 (fixed 1-point grid). Reference = onnxruntime.
+    const auto model = convert_model("roi_align_default_sampling.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 4, 4},
+                               {0.374540f,
+                                0.950714f,
+                                0.731994f,
+                                0.598658f,
+                                0.156019f,
+                                0.155995f,
+                                0.058084f,
+                                0.866176f,
+                                0.601115f,
+                                0.708073f,
+                                0.020584f,
+                                0.969910f,
+                                0.832443f,
+                                0.212339f,
+                                0.181825f,
+                                0.183405f});
+    test_case.add_input<float>(Shape{4, 4},
+                               {0.f, 0.f, 3.f, 3.f, 0.f, 1.f, 2.f, 3.f, 1.f, 0.f, 3.f, 2.f, 1.f, 1.f, 2.f, 2.f});
+    test_case.add_input<int64_t>(Shape{4}, {0, 0, 0, 0});
+    test_case.add_expected_output<float>(Shape{4, 1, 2, 2},
+                                         {0.369716f,
+                                          0.440470f,
+                                          0.530485f,
+                                          0.302502f,
+                                          0.405300f,
+                                          0.235684f,
+                                          0.588492f,
+                                          0.280705f,
+                                          0.474197f,
+                                          0.563728f,
+                                          0.235684f,
+                                          0.478689f,
+                                          0.232688f,
+                                          0.110035f,
+                                          0.435030f,
+                                          0.164983f});
+    test_case.run_with_tolerance_as_fp(1.0e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_roi_align_default_sampling_16) {
+    // Same as above for the opset-16 translator, which is a separate code path and additionally
+    // relies on the RoiAlign-16 default of coordinate_transformation_mode = "half_pixel".
+    // Reference = onnxruntime.
+    const auto model = convert_model("roi_align_default_sampling_16.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 4, 4},
+                               {0.374540f,
+                                0.950714f,
+                                0.731994f,
+                                0.598658f,
+                                0.156019f,
+                                0.155995f,
+                                0.058084f,
+                                0.866176f,
+                                0.601115f,
+                                0.708073f,
+                                0.020584f,
+                                0.969910f,
+                                0.832443f,
+                                0.212339f,
+                                0.181825f,
+                                0.183405f});
+    test_case.add_input<float>(Shape{4, 4},
+                               {0.f, 0.f, 3.f, 3.f, 0.f, 0.f, 3.5f, 3.5f, 0.5f, 0.5f, 3.f, 3.f, 0.f, 1.f, 3.f, 2.f});
+    test_case.add_input<int64_t>(Shape{4}, {0, 0, 0, 0});
+    test_case.add_expected_output<float>(Shape{4, 1, 2, 2},
+                                         {0.430037f,
+                                          0.588003f,
+                                          0.485257f,
+                                          0.239685f,
+                                          0.424741f,
+                                          0.554789f,
+                                          0.550218f,
+                                          0.321771f,
+                                          0.372996f,
+                                          0.384790f,
+                                          0.535058f,
+                                          0.230379f,
+                                          0.255657f,
+                                          0.302393f,
+                                          0.275643f,
+                                          0.178080f});
+    test_case.run_with_tolerance_as_fp(1.0e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_roialign16_avg_out_half_pixel) {
     const auto model = convert_model("roialign16_avg_out_half_pixel.onnx");
 
@@ -6113,6 +6251,216 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_random_normal_like) {
     }
 
     test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_decomposition) {
+    const auto model = convert_model("bernoulli_seed_dynamic.onnx");
+
+    const auto input = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{Dimension::dynamic()});
+    const auto shape = std::make_shared<op::v3::ShapeOf>(input);
+    const auto low = op::v0::Constant::create(element::f32, Shape{}, {0.0f});
+    const auto high = op::v0::Constant::create(element::f32, Shape{}, {1.0f});
+    // ONNX float seed is passed bit-wise as op_seed.
+    const float onnx_seed = 1.5f;
+    uint32_t op_seed = 0;
+    std::memcpy(&op_seed, &onnx_seed, sizeof(op_seed));
+    const auto samples = std::make_shared<op::v8::RandomUniform>(shape, low, high, element::f32, 0, op_seed);
+    const auto mask = std::make_shared<op::v1::Less>(samples, input);
+    const auto output = std::make_shared<op::v1::ConvertLike>(mask, input);
+    const auto model_ref = std::make_shared<Model>(OutputVector{output}, ParameterVector{input});
+
+    const auto res = FunctionsComparator::with_default()
+                         .enable(FunctionsComparator::ATTRIBUTES)
+                         .enable(FunctionsComparator::CONST_VALUES)
+                         .disable(FunctionsComparator::TENSOR_NAMES)(model, model_ref);
+    ASSERT_TRUE(res.valid) << res.message;
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_degenerate_probabilities) {
+    const auto model = convert_model("bernoulli.onnx");
+    EXPECT_EQ(model->get_output_element_type(0), element::f32);
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape({2, 4}));
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 4}, {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f});
+    test_case.add_expected_output<float>(Shape{2, 4}, {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_f16) {
+    ov::frontend::FrontEnd::Ptr front_end;
+    auto input_model = load_model("bernoulli.onnx", &front_end);
+    input_model->set_element_type(input_model->get_place_by_tensor_name("x"), element::f16);
+    const auto model = front_end->convert(input_model);
+    EXPECT_EQ(model->get_output_element_type(0), element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{2, 4}, {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f});
+    test_case.add_expected_output<ov::float16>(Shape{2, 4}, {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_double_opset22) {
+    const auto model = convert_model("bernoulli_double_opset22.onnx");
+    EXPECT_EQ(model->get_output_element_type(0), element::f64);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<double>(Shape{6}, {1.0, 0.0, 1.0, 1.0, 0.0, 0.0});
+    test_case.add_expected_output<double>(Shape{6}, {1.0, 0.0, 1.0, 1.0, 0.0, 0.0});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_bf16_opset22) {
+    ov::frontend::FrontEnd::Ptr front_end;
+    auto input_model = load_model("bernoulli_double_opset22.onnx", &front_end);
+    input_model->set_element_type(input_model->get_place_by_tensor_name("x"), element::bf16);
+    const auto model = front_end->convert(input_model);
+    EXPECT_EQ(model->get_output_element_type(0), element::bf16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::bfloat16>(Shape{6}, {1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f});
+    test_case.add_expected_output<ov::bfloat16>(Shape{6}, {1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f});
+    test_case.run();
+}
+
+// Mirrors ov::test::TestCase: TEMPLATE is not registered in ov::Core by default.
+static ov::Core create_core_with_template_plugin() {
+    ov::Core core;
+    try {
+        core.register_plugin(
+            ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
+                                               std::string("openvino_template_plugin") + OV_BUILD_POSTFIX),
+            "TEMPLATE");
+    } catch (...) {
+    }
+    return core;
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_bf16_precision) {
+    constexpr size_t half = 20000;
+    std::vector<ov::bfloat16> probabilities(half, ov::bfloat16(1.0f / 256.0f));
+    probabilities.resize(2 * half, ov::bfloat16(1.0f));
+
+    auto core = create_core_with_template_plugin();
+    const auto infer = [&](const std::shared_ptr<Model>& model) {
+        auto request = core.compile_model(model, s_device).create_infer_request();
+        request.set_input_tensor(Tensor(element::bf16, Shape{probabilities.size()}, probabilities.data()));
+        request.infer();
+        const auto& output = request.get_output_tensor();
+        return std::vector<ov::bfloat16>(output.data<ov::bfloat16>(), output.data<ov::bfloat16>() + output.get_size());
+    };
+    const auto check_result = [&](const std::vector<ov::bfloat16>& result) {
+        ASSERT_EQ(result.size(), probabilities.size());
+        EXPECT_TRUE(std::all_of(result.begin() + half, result.end(), [](ov::bfloat16 value) {
+            return value == ov::bfloat16(1.0f);
+        }));
+        const auto low_probability_mean = std::accumulate(result.begin(),
+                                                          result.begin() + half,
+                                                          0.0f,
+                                                          [](float sum, ov::bfloat16 value) {
+                                                              return sum + static_cast<float>(value);
+                                                          }) /
+                                          half;
+        EXPECT_NEAR(low_probability_mean, 1.0f / 256.0f, 0.001f);
+    };
+
+    ov::frontend::FrontEnd::Ptr front_end;
+    auto input_model = load_model("bernoulli_seed_dynamic.onnx", &front_end);
+    input_model->set_element_type(input_model->get_place_by_tensor_name("x"), element::bf16);
+    check_result(infer(front_end->convert(input_model)));
+
+    const auto dynamic_model = convert_model("bernoulli_unknown_input_type.onnx");
+    dynamic_model->get_parameters().at(0)->set_element_type(element::bf16);
+    dynamic_model->validate_nodes_and_infer_types();
+    check_result(infer(dynamic_model));
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_dtype_int32) {
+    const auto model = convert_model("bernoulli_dtype_int32.onnx");
+    EXPECT_EQ(model->get_output_element_type(0), element::i32);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f});
+    test_case.add_expected_output<int32_t>(Shape{6}, {0, 1, 1, 0, 1, 0});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_dtype_bool) {
+    const auto model = convert_model("bernoulli_dtype_bool.onnx");
+    EXPECT_EQ(model->get_output_element_type(0), element::boolean);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f});
+    test_case.add_expected_output<bool>(Shape{6}, {1, 1, 0, 0, 1, 0});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_unknown_input_type) {
+    const auto model = convert_model("bernoulli_unknown_input_type.onnx");
+    EXPECT_TRUE(model->get_output_element_type(0).is_dynamic());
+
+    model->get_parameters().at(0)->set_element_type(element::f32);
+    model->validate_nodes_and_infer_types();
+    EXPECT_EQ(model->get_output_element_type(0), element::f32);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f});
+    test_case.add_expected_output<float>(Shape{6}, {0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_seed_dynamic_shape) {
+    const auto model = convert_model("bernoulli_seed_dynamic.onnx");
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape{Dimension::dynamic()});
+
+    // The first half is sampled with p = 0.25 and the second half with p = 0.75.
+    constexpr size_t half = 5000;
+    std::vector<float> probabilities(half, 0.25f);
+    probabilities.resize(2 * half, 0.75f);
+
+    auto core = create_core_with_template_plugin();
+    const auto infer = [&]() {
+        auto request = core.compile_model(model, s_device).create_infer_request();
+        request.set_input_tensor(ov::Tensor(element::f32, Shape{probabilities.size()}, probabilities.data()));
+        request.infer();
+        const auto& output = request.get_output_tensor();
+        EXPECT_EQ(output.get_shape(), Shape{probabilities.size()});
+        return std::vector<float>(output.data<float>(), output.data<float>() + output.get_size());
+    };
+
+    const auto result = infer();
+    ASSERT_EQ(result.size(), probabilities.size());
+    EXPECT_EQ(result, infer()) << "The same seed must produce the same samples";
+    EXPECT_TRUE(std::all_of(result.begin(), result.end(), [](float v) {
+        return v == 0.0f || v == 1.0f;
+    }));
+
+    const auto low_p_mean = std::accumulate(result.begin(), result.begin() + half, 0.0f) / half;
+    const auto high_p_mean = std::accumulate(result.begin() + half, result.end(), 0.0f) / half;
+    EXPECT_NEAR(low_p_mean, 0.25f, 0.03f);
+    EXPECT_NEAR(high_p_mean, 0.75f, 0.03f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_explicit_zero_seed) {
+    const std::vector<float> probabilities(1000, 0.5f);
+    auto core = create_core_with_template_plugin();
+    const auto convert_and_infer = [&]() {
+        const auto model = convert_model("bernoulli_seed_zero.onnx");
+        EXPECT_EQ(count_ops_of_type<op::v8::RandomUniform>(model), 1);
+        for (const auto& op : model->get_ordered_ops()) {
+            if (const auto random_uniform = ov::as_type_ptr<op::v8::RandomUniform>(op)) {
+                EXPECT_NE(random_uniform->get_global_seed(), 0u);
+                EXPECT_EQ(random_uniform->get_op_seed(), 0u);
+            }
+        }
+        auto request = core.compile_model(model, s_device).create_infer_request();
+        request.set_input_tensor(Tensor(element::f32, Shape{probabilities.size()}, probabilities.data()));
+        request.infer();
+        const auto& output = request.get_output_tensor();
+        return std::vector<float>(output.data<float>(), output.data<float>() + output.get_size());
+    };
+
+    EXPECT_EQ(convert_and_infer(), convert_and_infer()) << "An explicit zero seed must be deterministic";
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_aten_embedding_bag_packed_sum_2fin) {
@@ -7907,6 +8255,168 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float_alpha) {
     test_case.run();
 }
 
+// Celu-28 allows f16/bf16/f64 inputs; alpha and the helper constants must follow the input type.
+// Expected values are produced by the ONNX 1.23 reference implementation (and match ONNX Runtime for f16/f64).
+static void check_celu_element_type(const std::shared_ptr<ov::Model>& model, const element::Type& type) {
+    EXPECT_EQ(model->get_output_element_type(0), type);
+    EXPECT_EQ(count_ops_of_type<op::v0::Elu>(model), 1);
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_FALSE(ov::is_type<op::v0::Convert>(node)) << *node;
+        if (ov::is_type<op::v0::Constant>(node)) {
+            EXPECT_EQ(node->get_output_element_type(0), type) << *node;
+        }
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float16_alpha_opset28) {
+    auto model = convert_model("celu_float16_alpha_opset28.onnx");
+    check_celu_element_type(model, element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{8}, {-8.f, -3.f, -1.f, -0.5f, 0.f, 0.5f, 3.f, 1000.f});
+    test_case.add_expected_output<ov::float16>(
+        Shape{8},
+        {-1.962890625f, -1.5537109375f, -0.787109375f, -0.4423828125f, 0.f, 0.5f, 3.f, 1000.f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float16_opset28) {
+    auto model = convert_model("celu_float16_opset28.onnx");
+    check_celu_element_type(model, element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{8}, {-65504.f, -4.f, -1.f, -0.25f, 0.f, 0.25f, 1.f, 65504.f});
+    test_case.add_expected_output<ov::float16>(
+        Shape{8},
+        {-1.f, -0.9814453125f, -0.63232421875f, -0.22119140625f, 0.f, 0.25f, 1.f, 65504.f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_alpha_opset28) {
+    auto model = convert_model("celu_bfloat16_alpha_opset28.onnx");
+    check_celu_element_type(model, element::bf16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::bfloat16>(Shape{8}, {-8.f, -3.f, -1.f, -0.5f, 0.f, 0.5f, 3.f, 1000.f});
+    test_case.add_expected_output<ov::bfloat16>(
+        Shape{8},
+        {-1.9609375f, -1.5546875f, -0.78515625f, -0.443359375f, 0.f, 0.5f, 3.f, 1000.f});
+
+    // Backends rounding each op to bf16 may differ from the reference by one bf16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - BFLOAT_MANTISSA_BITS + 1);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_opset28) {
+    auto model = convert_model("celu_bfloat16_opset28.onnx");
+    check_celu_element_type(model, element::bf16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::bfloat16>(Shape{8}, {-1000.f, -4.f, -1.f, -0.25f, 0.f, 0.25f, 1.f, 1000.f});
+    test_case.add_expected_output<ov::bfloat16>(
+        Shape{8},
+        {-1.f, -0.98046875f, -0.6328125f, -0.2216796875f, 0.f, 0.25f, 1.f, 1000.f});
+
+    // Backends rounding each op to bf16 may differ from the reference by one bf16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - BFLOAT_MANTISSA_BITS + 1);
+}
+
+static float celu_alpha_value(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<op::v1::Divide>(node)) {
+            const auto alpha = ov::as_type_ptr<op::v0::Constant>(node->get_input_node_shared_ptr(1));
+            OPENVINO_ASSERT(alpha, "Celu alpha is not a Constant");
+            return alpha->cast_vector<float>().at(0);
+        }
+    }
+    OPENVINO_THROW("Celu decomposition has no Divide");
+}
+
+// alpha must follow CastLike: f16 65505 rounds to 65504 instead of failing the Constant range check.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float16_alpha_overflow_opset28) {
+    auto model = convert_model("celu_float16_alpha_overflow_opset28.onnx");
+    check_celu_element_type(model, element::f16);
+    EXPECT_EQ(celu_alpha_value(model), 65504.f);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{2}, {-65504.f, 1.f});
+    test_case.add_expected_output<ov::float16>(Shape{2}, {-41408.f, 1.f});
+
+    // Backends rounding each op to f16 may differ from the reference by one f16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - std::numeric_limits<ov::float16>::digits);
+}
+
+// alpha must follow CastLike: bf16(1.006) rounds to nearest even 1.0078125, not 1.0.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_alpha_rounding_opset28) {
+    auto model = convert_model("celu_bfloat16_alpha_rounding_opset28.onnx");
+    check_celu_element_type(model, element::bf16);
+    EXPECT_EQ(celu_alpha_value(model), 1.0078125f);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::bfloat16>(Shape{3}, {-1000.f, -1.f, 1.f});
+    test_case.add_expected_output<ov::bfloat16>(Shape{3}, {-1.0078125f, -0.6328125f, 1.f});
+
+    // Backends rounding each op to bf16 may differ from the reference by one bf16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - BFLOAT_MANTISSA_BITS + 1);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_alpha_opset28) {
+    auto model = convert_model("celu_double_alpha_opset28.onnx");
+    check_celu_element_type(model, element::f64);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<double>(Shape{8}, {-3.0, -1.0, -0.25, -0.01, 0.0, 0.25, 1.0, 3.0});
+    test_case.add_expected_output<double>(
+        Shape{8},
+        {-0.4987606239116668, -0.43233235838169365, -0.19673467014368332, -0.00990066334662235, 0.0, 0.25, 1.0, 3.0});
+
+    // CPU computes f64 in f32 precision.
+    test_case.run(34);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_opset28) {
+    auto model = convert_model("celu_double_opset28.onnx");
+    check_celu_element_type(model, element::f64);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<double>(Shape{8}, {-3.0, -1.0, -0.25, -0.01, 0.0, 0.25, 1.0, 3.0});
+    test_case.add_expected_output<double>(
+        Shape{8},
+        {-0.950212931632136, -0.6321205588285577, -0.22119921692859512, -0.009950166250831947, 0.0, 0.25, 1.0, 3.0});
+
+    // CPU computes f64 in f32 precision.
+    test_case.run(34);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_negative_alpha_opset28) {
+    auto model = convert_model("celu_negative_alpha_opset28.onnx");
+    EXPECT_EQ(count_ops_of_type<op::v0::Elu>(model), 1);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {-3.f, -1.f, -0.5f, 0.f, 0.5f, 3.f});
+    test_case.add_expected_output<float>(
+        Shape{6},
+        {-6.963377952575684f, -1.2974424362182617f, -0.5680508613586426f, 0.f, 0.5f, 3.f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float16_negative_alpha_opset28) {
+    auto model = convert_model("celu_float16_negative_alpha_opset28.onnx");
+    check_celu_element_type(model, element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    // Near-zero inputs would collapse to 0 with exp(x / alpha) - 1 rounded to f16.
+    test_case.add_input<ov::float16>(Shape{8}, {-8.f, -3.f, -1.f, -0.0078125f, -0.000244140625f, 0.f, 0.5f, 3.f});
+    test_case.add_expected_output<ov::float16>(
+        Shape{8},
+        {-107.1875f, -6.96484375f, -1.2978515625f, -0.0078277587890625f, -0.000244140625f, 0.f, 0.5f, 3.f});
+
+    // Backends rounding each op to f16 may differ from the reference by one f16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - std::numeric_limits<ov::float16>::digits);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gelu_float) {
     auto model = convert_model("gelu_float.onnx");
 
@@ -8311,6 +8821,32 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_bitshift_uint32_y) {
          1.0393754f,  2.0902128f,  -0.4672897f,  1.8636966f,   1.2390026f,  -0.38409668f, -0.29675618f, -2.113882f,
          -1.2571493f, 0.19212584f, -0.48622572f, 1.3817313f,   0.2130472f,  0.12426434f,  0.18794645f,  -1.4493794f,
          0.38522267f, 0.55802476f, -1.0083855f,  0.12431115f,  -1.9025584f, -1.1199955f,  -0.97456354f, 0.5826947f});
+
+    test_case.run();
+}
+
+/// @brief Testing ONNX BitShift with direction="LEFT" on uint8 inputs
+/// Verifies that overflowed values wrap around (modulo 2^8) as required by the ONNX
+/// specification instead of being saturated to the maximum value of the type.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_bitshift_left_uint8) {
+    const auto model = convert_model("bitshift_left_uint8.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    test_case.add_input<uint8_t>(Shape{5}, {0, 1, 16, 128, 255});
+    test_case.add_input<uint8_t>(Shape{5}, {0, 1, 2, 3, 7});
+    test_case.add_expected_output<uint8_t>(Shape{5}, {0, 2, 64, 0, 128});
+
+    test_case.run();
+}
+
+/// @brief Testing ONNX BitShift with direction="RIGHT" on uint8 inputs
+OPENVINO_TEST(${BACKEND_NAME}, onnx_bitshift_right_uint8) {
+    const auto model = convert_model("bitshift_right_uint8.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    test_case.add_input<uint8_t>(Shape{5}, {0, 2, 64, 128, 255});
+    test_case.add_input<uint8_t>(Shape{5}, {0, 1, 2, 7, 4});
+    test_case.add_expected_output<uint8_t>(Shape{5}, {0, 1, 16, 1, 15});
 
     test_case.run();
 }
@@ -9622,6 +10158,30 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_swish_opset24_beta_input) {
     auto test_case = ov::test::TestCase(model, s_device);
     test_case.add_input<float>(Shape{3}, {-0.5f, 0.0f, 0.5f});
     test_case.add_expected_output<float>(Shape{3}, {-0.2036667f, 0.0f, 0.2963333f});
+
+    test_case.run_with_tolerance_as_fp(2.0e-5f);
+}
+
+// Standard ONNX opset-28 SwiGLU: Y = Swish_alpha(A) * B. The translator maps the gate activation to
+// ov::op::v4::Swish and multiplies it by the value input.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_swiglu_opset28) {
+    auto model = convert_model("swiglu_opset28.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {-4.0f, -1.0f, -0.5f, 0.0f, 0.5f, 4.0f});
+    test_case.add_input<float>(Shape{6}, {2.0f, -3.0f, 0.5f, 7.0f, -1.5f, 0.25f});
+    test_case.add_expected_output<float>(Shape{6}, {-0.14389f, 0.806824f, -0.094385f, 0.0f, -0.466844f, 0.982014f});
+
+    test_case.run_with_tolerance_as_fp(2.0e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_swiglu_opset28_alpha) {
+    auto model = convert_model("swiglu_opset28_alpha.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {-4.0f, -1.0f, -0.5f, 0.0f, 0.5f, 4.0f});
+    test_case.add_input<float>(Shape{6}, {2.0f, -3.0f, 0.5f, 7.0f, -1.5f, 0.25f});
+    test_case.add_expected_output<float>(Shape{6}, {-0.0089f, 0.463396f, -0.074858f, 0.0f, -0.525425f, 0.998887f});
 
     test_case.run_with_tolerance_as_fp(2.0e-5f);
 }

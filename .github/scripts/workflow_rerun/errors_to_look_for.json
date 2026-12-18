@@ -110,6 +110,11 @@
         "category": "Network"
     },
     {
+        "error_text": "Hash Sum mismatch",
+        "ticket": 200747,
+        "category": "Network"
+    },
+    {
         "error_text": "lost communication with the server",
         "ticket": 160816,
         "category": "Infrastructure"
@@ -456,6 +461,11 @@
     },
     {
         "error_text": "httpx.ConnectError: [Errno -2] Name or service not known",
+        "ticket": 9999999,
+        "category": "Network"
+    },
+    {
+        "error_text": "Unable to connect to archive.ubuntu.com:80",
         "ticket": 9999999,
         "category": "Network"
     }
