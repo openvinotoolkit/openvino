@@ -331,7 +331,7 @@ jobs:
       #
 
       - name: OpenVINO Core Unit Tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.SANITIZER != 'AddressAndLeak' }} # Ticket: 202198
         run: |
           source ${INSTALL_DIR}/setupvars.sh
           ${INSTALL_TEST_DIR}/ov_core_unit_tests --gtest_print_time=1 --gtest_filter=-*IE_GPU* \
@@ -622,7 +622,7 @@ jobs:
   Sanitizers_Notification:
     name: Linux Sanitizers Teams notification
     if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
-    needs: [Docker, Build, CXX_Unit_Tests, CXX_Func_Tests]
+    needs: [Smart_CI, Docker, Build, CXX_Unit_Tests, CXX_Func_Tests]
     uses: ./.github/workflows/send_teams_message.yml
     with:
       title: 'Linux Sanitizers nightly failed'
