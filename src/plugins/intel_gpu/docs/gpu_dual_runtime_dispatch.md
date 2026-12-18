@@ -5,9 +5,7 @@ at compile time by `GPU_RT_TYPE`. It can also be built in a **COMBINED** mode th
 **both** runtime libraries side by side under the single public device name `GPU` and picks
 the right one **per physical device at runtime**.
 
-This is an opt-in build. **The default build is unchanged**: without `-DGPU_RT_TYPE`, the
-plugin is built single-runtime OpenCL as before, producing one library
-`openvino_intel_gpu_plugin`.
+Starting with OpenVINO 2027.0 **COMBINED** is the new default build. In order to build the plugin with single runtime `-DGPU_RT_TYPE=OCL|ZE|SYCL` option must be provided.
 
 ## How to build
 
@@ -17,7 +15,7 @@ cmake --build . --config Release
 ```
 
 `COMBINED` requires `BUILD_SHARED_LIBS=ON` (it ships two plugin libraries via `plugins.xml`);
-a static build with `COMBINED` fails fast at configure time. Building it produces two
+a static build fallbacks to `OCL` single runtime build or fails fast at configure time if `COMBINED` was specified explicitly. Building it produces two
 libraries:
 
 - `openvino_intel_gpu_plugin_ocl` — the OpenCL (OCL) build (listed first);
