@@ -12,11 +12,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <list>
-#include <map>
 #include <memory>
-#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "openvino/core/any.hpp"
@@ -107,11 +105,11 @@ public:
     /// @brief Blocks the group holds now; 0 before allocate() and after deallocate().
     size_t get_num_allocated_blocks(size_t group) const;
 
-    /// @brief Copies blocks within a group: source block -> destination blocks.
-    void copy_blocks(size_t group, const std::map<size_t, std::list<size_t>>& block_copy_map);
+    /// @brief Copies blocks within a group, one {source, destination} pair per copy.
+    void copy_blocks(size_t group, const std::vector<std::pair<size_t, size_t>>& block_copies);
 
-    /// @brief Zeroes the listed blocks of a group.
-    void zero_blocks(size_t group, const std::set<size_t>& block_indices);
+    /// @brief Zeroes the listed blocks of a group; order and repeats do not matter.
+    void zero_blocks(size_t group, const std::vector<size_t>& block_indices);
 
 private:
     /// The value of the compiled-model property ov::internal::attention_cache (dev API).

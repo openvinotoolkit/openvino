@@ -282,16 +282,14 @@ void CacheController::deallocate(size_t group) {
     m_num_blocks = 0;
 }
 
-void CacheController::copy_blocks(size_t group, const std::map<size_t, std::list<size_t>>& block_copy_map) {
+void CacheController::copy_blocks(size_t group, const std::vector<std::pair<size_t, size_t>>& block_copies) {
     check_group(group);
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (block_copy_map.empty())
+    if (block_copies.empty())
         return;
     OPENVINO_ASSERT(m_num_blocks > 0, "[MP] copy_blocks before the cache was allocated");
-    const bool in_range = std::all_of(block_copy_map.begin(), block_copy_map.end(), [&](const auto& copy) {
-        return copy.first < m_num_blocks && std::all_of(copy.second.begin(), copy.second.end(), [&](size_t block) {
-                   return block < m_num_blocks;
-               });
+    const bool in_range = std::all_of(block_copies.begin(), block_copies.end(), [&](const auto& copy) {
+        return copy.first < m_num_blocks && copy.second < m_num_blocks;
     });
     OPENVINO_ASSERT(in_range, "[MP] copy_blocks names a block outside the allocated cache");
     for (const auto& rank_tensors : m_tensors) {
@@ -299,29 +297,29 @@ void CacheController::copy_blocks(size_t group, const std::map<size_t, std::list
             const size_t block_bytes = tensor->get_strides().front();
             const auto block_shape = with_blocks(tensor->get_shape(), 1);
             auto& remote = as_remote(tensor);
-            for (const auto& [source, destinations] : block_copy_map) {
-                for (const auto destination : destinations)
-                    remote.copy_to(tensor._ptr, source * block_bytes, destination * block_bytes, block_shape);
-            }
+            for (const auto& [source, destination] : block_copies)
+                remote.copy_to(tensor._ptr, source * block_bytes, destination * block_bytes, block_shape);
         }
     }
 }
 
-void CacheController::zero_blocks(size_t group, const std::set<size_t>& block_indices) {
+void CacheController::zero_blocks(size_t group, const std::vector<size_t>& block_indices) {
     check_group(group);
     std::lock_guard<std::mutex> lock(m_mutex);
     if (block_indices.empty())
         return;
     OPENVINO_ASSERT(m_num_blocks > 0, "[MP] zero_blocks before the cache was allocated");
-    OPENVINO_ASSERT(*block_indices.rbegin() < m_num_blocks,
-                    "[MP] zero_blocks names a block outside the allocated cache");
+    auto blocks = block_indices;
+    std::sort(blocks.begin(), blocks.end());
+    blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+    OPENVINO_ASSERT(blocks.back() < m_num_blocks, "[MP] zero_blocks names a block outside the allocated cache");
     for (const auto& rank_tensors : m_tensors) {
         for (const auto& tensor : rank_tensors) {
             // Runs of consecutive blocks in one copy each.
-            for (auto it = block_indices.begin(); it != block_indices.end();) {
+            for (auto it = blocks.begin(); it != blocks.end();) {
                 const size_t first = *it;
                 size_t count = 1;
-                while (++it != block_indices.end() && *it == first + count)
+                while (++it != blocks.end() && *it == first + count)
                     ++count;
                 zero(tensor, first, count);
             }

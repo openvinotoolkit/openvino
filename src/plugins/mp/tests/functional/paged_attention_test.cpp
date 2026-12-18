@@ -465,9 +465,9 @@ TEST_F(TPPagedAttentionTest, CopiedBlocksHoldTheSameKeysAndValues) {
     prefill(reference, config, block_size);
     prefill(parallel, config, block_size);
 
-    std::map<size_t, std::list<size_t>> copies;
+    std::vector<std::pair<size_t, size_t>> copies;
     for (size_t block = 0; block < blocks; ++block)
-        copies[block] = {blocks + 1 + block};
+        copies.emplace_back(block, blocks + 1 + block);
     cache.copy_blocks(kv_group, copies);
 
     ov::test::utils::compare(decode(reference, config, block_range(0, blocks)),
@@ -475,8 +475,8 @@ TEST_F(TPPagedAttentionTest, CopiedBlocksHoldTheSameKeysAndValues) {
                              1e-2,
                              1e-2);
 
-    EXPECT_THROW(cache.copy_blocks(kv_group, {{2 * blocks + 1, {0}}}), ov::Exception);
-    EXPECT_THROW(cache.copy_blocks(kv_group, {{0, {2 * blocks + 1}}}), ov::Exception);
+    EXPECT_THROW(cache.copy_blocks(kv_group, {{2 * blocks + 1, 0}}), ov::Exception);
+    EXPECT_THROW(cache.copy_blocks(kv_group, {{0, 2 * blocks + 1}}), ov::Exception);
 }
 
 TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {

@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
@@ -61,19 +62,19 @@ public:
         check(group);
         return blocks;
     }
-    void copy_blocks(size_t group, const std::map<size_t, std::list<size_t>>& map) override {
+    void copy_blocks(size_t group, const std::vector<std::pair<size_t, size_t>>& block_copies) override {
         check(group);
-        copies = map;
+        copies = block_copies;
     }
-    void zero_blocks(size_t group, const std::set<size_t>& indices) override {
+    void zero_blocks(size_t group, const std::vector<size_t>& indices) override {
         check(group);
         zeroed_blocks = indices;
     }
 
     size_t blocks = 0;
     bool zeroed = false;
-    std::map<size_t, std::list<size_t>> copies;
-    std::set<size_t> zeroed_blocks;
+    std::vector<std::pair<size_t, size_t>> copies;
+    std::vector<size_t> zeroed_blocks;
     std::function<void()> on_destroyed;
 
 private:
@@ -146,10 +147,10 @@ TEST(AttentionCacheTest, ForwardsEveryCallToTheImplementation) {
     EXPECT_TRUE(impl->zeroed);
     cache.reallocate(0, 9, false);
     EXPECT_EQ(cache.get_num_allocated_blocks(0), 9u);
-    cache.copy_blocks(0, {{1, {2, 3}}});
-    EXPECT_EQ(impl->copies, (std::map<size_t, std::list<size_t>>{{1, {2, 3}}}));
+    cache.copy_blocks(0, {{1, 2}, {1, 3}});
+    EXPECT_EQ(impl->copies, (std::vector<std::pair<size_t, size_t>>{{1, 2}, {1, 3}}));
     cache.zero_blocks(0, {5, 6});
-    EXPECT_EQ(impl->zeroed_blocks, (std::set<size_t>{5, 6}));
+    EXPECT_EQ(impl->zeroed_blocks, (std::vector<size_t>{5, 6}));
     cache.deallocate(0);
     EXPECT_EQ(cache.get_num_allocated_blocks(0), 0u);
 }

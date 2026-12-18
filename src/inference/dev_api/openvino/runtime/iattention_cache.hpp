@@ -28,8 +28,8 @@ public:
     virtual void reallocate(size_t group, size_t num_blocks, bool zero_initialize_new_blocks) = 0;
     virtual void deallocate(size_t group) = 0;
     virtual size_t get_num_allocated_blocks(size_t group) const = 0;
-    virtual void copy_blocks(size_t group, const std::map<size_t, std::list<size_t>>& block_copy_map) = 0;
-    virtual void zero_blocks(size_t group, const std::set<size_t>& block_indices) = 0;
+    virtual void copy_blocks(size_t group, const std::vector<std::pair<size_t, size_t>>& block_copies) = 0;
+    virtual void zero_blocks(size_t group, const std::vector<size_t>& block_indices) = 0;
 };
 
 }  // namespace ov

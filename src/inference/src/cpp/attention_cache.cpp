@@ -83,11 +83,11 @@ size_t AttentionCache::get_num_allocated_blocks(size_t group) const {
     OV_ATTENTION_CACHE_CALL(return _impl->get_num_allocated_blocks(group));
 }
 
-void AttentionCache::copy_blocks(size_t group, const std::map<size_t, std::list<size_t>>& block_copy_map) {
-    OV_ATTENTION_CACHE_CALL(_impl->copy_blocks(group, block_copy_map));
+void AttentionCache::copy_blocks(size_t group, const std::vector<std::pair<size_t, size_t>>& block_copies) {
+    OV_ATTENTION_CACHE_CALL(_impl->copy_blocks(group, block_copies));
 }
 
-void AttentionCache::zero_blocks(size_t group, const std::set<size_t>& block_indices) {
+void AttentionCache::zero_blocks(size_t group, const std::vector<size_t>& block_indices) {
     OV_ATTENTION_CACHE_CALL(_impl->zero_blocks(group, block_indices));
 }
 

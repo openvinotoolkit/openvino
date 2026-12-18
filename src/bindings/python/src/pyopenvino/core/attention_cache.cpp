@@ -140,15 +140,15 @@ void regclass_AttentionCache(py::module m) {
     cls.def("copy_blocks",
             &ov::AttentionCache::copy_blocks,
             py::arg("group"),
-            py::arg("block_copy_map"),
+            py::arg("block_copies"),
             py::call_guard<py::gil_scoped_release>(),
             R"(
-            Copies blocks within a group, each source block to its destination blocks.
+            Copies blocks within a group, one (source, destination) pair per copy.
 
             :param group: Index of the group in get_groups().
             :type group: int
-            :param block_copy_map: Source block index to its destination block indices.
-            :type block_copy_map: dict[int, list[int]]
+            :param block_copies: Source and destination block indices of each copy.
+            :type block_copies: list[tuple[int, int]]
             :raises RuntimeError: If the group is unknown or holds no blocks, or a block index is out of range.
         )");
 
@@ -158,12 +158,12 @@ void regclass_AttentionCache(py::module m) {
             py::arg("block_indices"),
             py::call_guard<py::gil_scoped_release>(),
             R"(
-            Zeroes the listed blocks of a group.
+            Zeroes the listed blocks of a group; order and repeats do not matter.
 
             :param group: Index of the group in get_groups().
             :type group: int
             :param block_indices: Indices of the blocks to zero.
-            :type block_indices: set[int]
+            :type block_indices: list[int]
             :raises RuntimeError: If the group is unknown or holds no blocks, or a block index is out of range.
         )");
 }

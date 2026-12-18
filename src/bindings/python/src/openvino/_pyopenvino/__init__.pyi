@@ -236,14 +236,14 @@ class AttentionCache:
                     :type zero_initialize: bool
                     :raises RuntimeError: If the group is unknown or already holds blocks, or the devices cannot allocate them.
         """
-    def copy_blocks(self, group: typing.SupportsInt | typing.SupportsIndex, block_copy_map: collections.abc.Mapping[typing.SupportsInt | typing.SupportsIndex, collections.abc.Sequence[typing.SupportsInt | typing.SupportsIndex]]) -> None:
+    def copy_blocks(self, group: typing.SupportsInt | typing.SupportsIndex, block_copies: collections.abc.Sequence[tuple[typing.SupportsInt | typing.SupportsIndex, typing.SupportsInt | typing.SupportsIndex]]) -> None:
         """
-                    Copies blocks within a group, each source block to its destination blocks.
+                    Copies blocks within a group, one (source, destination) pair per copy.
 
                     :param group: Index of the group in get_groups().
                     :type group: int
-                    :param block_copy_map: Source block index to its destination block indices.
-                    :type block_copy_map: dict[int, list[int]]
+                    :param block_copies: Source and destination block indices of each copy.
+                    :type block_copies: list[tuple[int, int]]
                     :raises RuntimeError: If the group is unknown or holds no blocks, or a block index is out of range.
         """
     def deallocate(self, group: typing.SupportsInt | typing.SupportsIndex) -> None:
@@ -286,14 +286,14 @@ class AttentionCache:
                     :raises RuntimeError: If the group is unknown or holds no blocks, or the devices cannot allocate the new
                         storage; the previous storage and its contents stay then.
         """
-    def zero_blocks(self, group: typing.SupportsInt | typing.SupportsIndex, block_indices: collections.abc.Set[typing.SupportsInt | typing.SupportsIndex]) -> None:
+    def zero_blocks(self, group: typing.SupportsInt | typing.SupportsIndex, block_indices: collections.abc.Sequence[typing.SupportsInt | typing.SupportsIndex]) -> None:
         """
-                    Zeroes the listed blocks of a group.
+                    Zeroes the listed blocks of a group; order and repeats do not matter.
 
                     :param group: Index of the group in get_groups().
                     :type group: int
                     :param block_indices: Indices of the blocks to zero.
-                    :type block_indices: set[int]
+                    :type block_indices: list[int]
                     :raises RuntimeError: If the group is unknown or holds no blocks, or a block index is out of range.
         """
 class AttributeVisitor:

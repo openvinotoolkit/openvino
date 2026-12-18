@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "openvino/runtime/iasync_infer_request.hpp"
@@ -40,8 +41,8 @@ public:
     void reallocate(size_t group, size_t num_blocks, bool zero_initialize_new_blocks) override;
     void deallocate(size_t group) override;
     size_t get_num_allocated_blocks(size_t group) const override;
-    void copy_blocks(size_t group, const std::map<size_t, std::list<size_t>>& block_copy_map) override;
-    void zero_blocks(size_t group, const std::set<size_t>& block_indices) override;
+    void copy_blocks(size_t group, const std::vector<std::pair<size_t, size_t>>& block_copies) override;
+    void zero_blocks(size_t group, const std::vector<size_t>& block_indices) override;
 
     /// Binds the cache, if any, to a new infer request's rank requests and keeps doing so until unregistered.
     uint64_t register_request(const std::vector<ov::SoPtr<ov::IAsyncInferRequest>>& rank_requests);
