@@ -147,6 +147,8 @@ void LLMContinuousKVCacheStrategy::on_generate_variant_switch(const std::shared_
 // so the next generate step sees the updated context.
 void LLMContinuousKVCacheStrategy::on_generate_step_done(uint32_t input_tokens_len) {
     const bool v_transposed = m_req.m_npuw_llm_compiled_model->m_kvcache_desc.v_tensors_transposed_gen;
+    LOG_INFO("[KVDBG] strategy on_generate_step_done: model=Model0 this=" << &m_req << " input=" << input_tokens_len
+                                                                          << " v_transposed=" << (v_transposed ? 1 : 0));
     m_req.update_kvcache_for(m_req.m_kvcache_request,
                              m_req.m_kvcache_in_ports,
                              m_req.m_kvcache_out_ports,

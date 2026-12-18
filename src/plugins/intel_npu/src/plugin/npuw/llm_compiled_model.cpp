@@ -655,6 +655,24 @@ std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_gener
         m_kvcache_sizes = {total_kv_size};
     }
 
+    // The largest (last) variant has no bigger variant to switch to, so its physical KV buffer
+    // must itself provide room for a full burst write. ReshapeToStatic reserves the trailing
+    // max_generation_token_len slots of kv_size as the "present" window, leaving only
+    // (kv_size - max_generation_token_len) physical slots for past tokens. For speculative
+    // decoding (max_generation_token_len > 1), the draft model keeps proposing a full
+    // max_generation_token_len-sized batch for validation even when only a few tokens of the
+    // requested response length remain, so num_stored_tokens can legitimately overshoot
+    // total_size by up to (max_generation_token_len - 1) tokens before the next step's trim
+    // (triggered by the external pipeline's sampling result) rolls it back down. Pad the last
+    // variant's physical size by two full generation windows: one to restore the past buffer up
+    // to total_size (as for single-token decoding), and one more to absorb that speculative
+    // overshoot without throwing. The extra tokens are never user-visible: they get trimmed away
+    // again by trim_kvcache_for_speculative_decoding() / Eagle3Extension once the real acceptance
+    // count is known.
+    if (max_generation_token_len > 1) {
+        m_kvcache_sizes.back() += 2 * max_generation_token_len;
+    }
+
     // Create generate model variants
     LOG_INFO("Creating " << m_kvcache_sizes.size() << " generate model variants...");
     std::vector<std::shared_ptr<ov::Model>> generate_model_variants;
@@ -663,7 +681,11 @@ std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_gener
     for (size_t i = 0; i < m_kvcache_sizes.size(); ++i) {
         const uint32_t kv_size = m_kvcache_sizes[i];
 
-        auto generate_variant = (kv_size == total_kv_size) ? generate_model : generate_model->clone();
+        // Only the last variant may legitimately reuse `generate_model` in place; comparing by
+        // index (rather than by value against total_kv_size) stays correct even though the last
+        // variant's padded kv_size no longer equals total_kv_size above.
+        const bool is_last_variant = (i + 1 == m_kvcache_sizes.size());
+        auto generate_variant = is_last_variant ? generate_model : generate_model->clone();
         LOG_DEBUG("Variant " << (i + 1) << "/" << m_kvcache_sizes.size() << " (size=" << kv_size
                              << "): reshaping to static");
 
