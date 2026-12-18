@@ -192,6 +192,58 @@ TEST(GGUFOps, GatedDeltaNetSplitOutputsIRRoundTrip) {
     expect_near(outputs[1], {3, 5, 7, 9});
 }
 
+TEST(GGUFOps, GatedDeltaNetF16SplitIRRoundTrip) {
+    using namespace ov_gguf_test;
+    const auto f16 = ov::element::f16;
+    const ov::Shape seq{1, 1, 1, 2}, scalar{1, 1, 1, 1}, state{1, 1, 2, 2};
+    for (const auto state_type : {f16, ov::element::f32}) {
+        SCOPED_TRACE(state_type.get_type_name());
+        const auto builder = SingleOpBuilder()
+                                 .op("GGML_OP_GATED_DELTA_NET")
+                                 .input("q", f16, seq)
+                                 .input("k", f16, seq)
+                                 .input("v", f16, seq)
+                                 .input("g", f16, scalar)
+                                 .input("beta", f16, scalar)
+                                 .input("state", state_type, state)
+                                 .attr<bool>("split_outputs", true)
+                                 .output("attention", f16, seq)
+                                 .extra_output("new_state");
+        const auto fused = builder.build();
+        const auto model = builder.build_with_extensions({ov::frontend::gguf::make_gated_delta_net_decomposition()});
+        const auto loaded = reload_ir_model(model);
+        ASSERT_EQ(loaded->outputs().size(), 2u);
+        EXPECT_EQ(loaded->get_output_element_type(0), fused->get_output_element_type(0));
+        EXPECT_EQ(loaded->get_output_element_type(1), fused->get_output_element_type(1));
+
+        // The untouched row detects accidental narrowing of an f32 state to the query precision.
+        const float preserved = state_type == f16 ? 3.f : 3.000244140625f;
+        const auto make_state = state_type == f16 ? make_f16_tensor : make_f32_tensor;
+        const std::map<std::string, ov::Tensor> data{{"q", make_f16_tensor(seq, {1, 0})},
+                                                     {"k", make_f16_tensor(seq, {1, 0})},
+                                                     {"v", make_f16_tensor(seq, {5, 8})},
+                                                     {"g", make_f16_tensor(scalar, {0})},
+                                                     {"beta", make_f16_tensor(scalar, {0.5f})},
+                                                     {"state", make_state(state, {1, 2, preserved, 4})}};
+        ov::TensorVector inputs;
+        for (const auto& input : loaded->inputs())
+            inputs.push_back(data.at(input.get_any_name()));
+        ov::TensorVector outputs{ov::Tensor(f16, seq), ov::Tensor(state_type, state)};
+        ASSERT_TRUE(loaded->evaluate(outputs, inputs));
+        ASSERT_EQ(outputs[0].get_shape(), seq);
+        const auto* attention = outputs[0].data<const ov::float16>();
+        EXPECT_EQ(attention[0], ov::float16(3.f / std::sqrt(2.f)));
+        EXPECT_EQ(attention[1], ov::float16(5.f / std::sqrt(2.f)));
+        ASSERT_EQ(outputs[1].get_shape(), state);
+        const std::vector<float> expected{3, 5, preserved, 4};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const float actual = state_type == f16 ? static_cast<float>(outputs[1].data<const ov::float16>()[i])
+                                                   : outputs[1].data<const float>()[i];
+            EXPECT_EQ(actual, expected[i]) << "state index " << i;
+        }
+    }
+}
+
 TEST(GGUFOps, GatedDeltaNetPackedIRRoundTrip) {
     using namespace ov_gguf_test;
     const auto f32 = ov::element::f32;

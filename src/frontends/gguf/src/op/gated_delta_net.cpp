@@ -353,6 +353,21 @@ static std::pair<Output<Node>, Output<Node>> gdn_scan(const NodeContext& context
     const float scale = 1.0f / std::sqrt((float)S_v);
     const bool gqa_grouped = context.get_attribute<bool>("gqa_grouped", false);
 
+    // Loop binds its body parameters to the incoming types one at a time. Keep normalization,
+    // masking and the entire recurrence in f32, then restore the fused op's two output types.
+    const auto convert = [](const Output<Node>& value, const element::Type& type) -> Output<Node> {
+        if (value.get_element_type() == type)
+            return value;
+        return std::make_shared<ov::op::v0::Convert>(value, type);
+    };
+    const auto attention_type = q.get_element_type();
+    q = convert(q, element::f32);
+    k = convert(k, element::f32);
+    v = convert(v, element::f32);
+    g = convert(g, element::f32);
+    beta = convert(beta, element::f32);
+    const auto initial_state = convert(state, element::f32);
+
     // The q/k L2 normalization when the builder asked the fused op to normalize them.
     if (context.get_attribute<bool>("fuse_qk_l2norm", false)) {
         const float eps = context.get_attribute<float>("qk_l2_norm_eps", 1e-6f);
@@ -425,7 +440,7 @@ static std::pair<Output<Node>, Output<Node>> gdn_scan(const NodeContext& context
     auto beta_m = merge_bh(beta_t, 1);
 
     auto state_shape = ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{B * H_v, S_v, S_v});
-    auto state_m = std::make_shared<ov::op::v1::Reshape>(state, state_shape, false);
+    auto state_m = std::make_shared<ov::op::v1::Reshape>(initial_state, state_shape, false);
     Output<Node> replay_count_m;
     if (replay_count.get_node_shared_ptr()) {
         const auto replay_shape = replay_count.get_partial_shape();
@@ -538,7 +553,7 @@ static std::pair<Output<Node>, Output<Node>> gdn_scan(const NodeContext& context
 
     auto state_4d_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{B, H_v, S_v, S_v});
     auto state_4d = std::make_shared<ov::op::v1::Reshape>(final_state_out, state_4d_shape, false);
-    return {attn_perm, state_4d};
+    return {convert(attn_perm, attention_type), convert(state_4d, state.get_element_type())};
 }
 
 }  // namespace ov::frontend::gguf::op
