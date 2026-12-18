@@ -1044,6 +1044,11 @@ TEST(gather_nd_gpu_bf16, d2342_i2312_ir4_batch2) {
         // These values exceed the FP16 range, so an FP16 detour would not preserve them.
         data[i] = ov::bfloat16(131072.f + 1024.f * static_cast<float>(i));
     }
+    // The first three index tuples select a signaling NaN, negative zero, and a subnormal.
+    data[3] = ov::bfloat16::from_bits(0x7f81);
+    data[8] = ov::bfloat16::from_bits(0x8000);
+    data[23] = ov::bfloat16::from_bits(0x0001);
+
     set_values(input0, data);
 
     // Each (b, f) row has a 4x2 matrix; select element (y, x).

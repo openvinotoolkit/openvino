@@ -127,6 +127,9 @@ JitConstants GatherNDKernelRef::GetJitConstants(const gather_nd_params& params) 
     jit.AddConstant(MakeJitConstant("WI_SLICE_SIZE", GetSliceSize(params)));
     jit.AddConstant(MakeJitConstant("INDICES_LAST_DIM", GetIndicesLastDim(params)));
 
+    const bool copy_values = params.activations.empty() && params.inputs[0].GetDType() == params.outputs[0].GetDType();
+    jit.AddConstant(MakeJitConstant("GATHER_ND_COPY_VALUES", copy_values));
+
     if (!params.fused_ops.empty()) {
         FusedOpsConfiguration conf = {"", GetDefaultOrder(params.outputs[0].GetDims().size()), "val", params.inputs[0].GetDType()};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf}));

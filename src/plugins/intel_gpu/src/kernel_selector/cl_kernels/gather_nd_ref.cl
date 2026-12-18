@@ -238,7 +238,9 @@ KERNEL(gather_nd_ref)(
             #endif
 
             output[dst_idx] = FUSED_OPS_RESULT;
-        #else
+#elif GATHER_ND_COPY_VALUES
+        output[dst_idx] = val;
+#else
         output[dst_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
 #endif
     }
