@@ -8,6 +8,7 @@
 #include <cctype>
 #include <charconv>
 #include <climits>
+#include <cmath>
 #include <intel_npu/config/config.hpp>
 #include <iomanip>
 #include <openvino/core/parallel.hpp>
@@ -28,6 +29,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
@@ -311,6 +313,23 @@ std::optional<size_t> ov::npuw::util::find_single_dynamic_axis(const ov::Partial
 
 bool ov::npuw::util::is_supported_kv_cache_capacity_axis(size_t axis, size_t rank) {
     return rank == 4 && (axis == 2 || axis == 3);
+}
+
+bool ov::npuw::util::reset_gqa_present_kv_to_auto(const std::shared_ptr<ov::Model>& model) {
+    using ov::op::internal::GroupQueryAttention;
+    using ov::op::internal::GroupQueryAttentionPresentKV;
+    bool changed = false;
+    for (const auto& op : model->get_ops()) {
+        const auto gqa = ov::as_type_ptr<GroupQueryAttention>(op);
+        if (gqa && gqa->get_present_kv() != GroupQueryAttentionPresentKV::AUTO) {
+            gqa->set_present_kv(GroupQueryAttentionPresentKV::AUTO);
+            changed = true;
+        }
+    }
+    if (changed) {
+        model->validate_nodes_and_infer_types();
+    }
+    return changed;
 }
 
 bool ov::npuw::util::is_supported_position_ids_input(const ov::Output<const ov::Node>& p) {
@@ -1646,4 +1665,18 @@ std::shared_ptr<ov::op::v0::Parameter> ov::npuw::util::find_mask_parameter(const
         return std::static_pointer_cast<ov::op::v0::Parameter>(mask_in_node);
     }
     return nullptr;
+}
+
+bool ov::npuw::util::has_f16_subnormal(const std::shared_ptr<ov::op::v0::Constant>& constant) {
+    if (!constant || constant->get_element_type() != ov::element::f16) {
+        return false;
+    }
+    // The smallest positive normal f16 value, 2^-14.
+    // NB: std::numeric_limits<ov::float16>::min() is 2^-15, a subnormal.
+    const float f16_min_normal = ov::float16::from_bits(0x0400);
+    const auto values = constant->cast_vector<float>();
+    return std::any_of(values.begin(), values.end(), [f16_min_normal](float value) {
+        const float magnitude = std::fabs(value);
+        return magnitude != 0.0f && magnitude < f16_min_normal;
+    });
 }

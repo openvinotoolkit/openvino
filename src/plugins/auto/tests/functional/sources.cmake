@@ -17,6 +17,7 @@ set(OV_AUTO_FUNC_TESTS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/behavior/life_time_batch_enabled_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/property_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/remote_tensor_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/behavior/unloadable_candidate_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/wait_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/core_integration.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/exec_network_base.cpp
