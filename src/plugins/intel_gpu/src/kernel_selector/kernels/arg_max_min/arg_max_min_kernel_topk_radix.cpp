@@ -182,9 +182,8 @@ bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
-    const size_t sort_size = GetSortSize(params);
-
-    if (sort_size < 2) {
+    // Static empty rows must not reach chunk sizing; dynamic shapes may still use zero placeholders.
+    if (GetSortSize(params) < 2 || (!params.has_dynamic_tensors() && GetOperationNumber(params) == 0)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
