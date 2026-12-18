@@ -1044,71 +1044,130 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
 // On a fresh infer request (no pipeline yet), an output tensor sized only for the model's smallest declared
 // output must be rejected before the pipeline is constructed, when paired with the largest declared input (whose
 // predicted output does not fit). A subsequent retry with a correctly sized output tensor must then succeed and
-// construct the pipeline for the first time.
+// construct the pipeline for the first time. Exercises a Priority change via set_property() at two points, in
+// both shared and non-shared queue modes:
+//   1. Between the rejected attempt and the retry, while the pipeline still does not exist. In non-shared mode
+//      the new priority is applied directly to the graph's own long-lived command queue
+//      (DynamicGraph::set_model_priority()) rather than picked up later by DynamicPipeline::push(), so it must
+//      already be in effect once the not-yet-created pipeline is finally constructed on the retry. get_property()
+//      is used to confirm this, since it is the only observable effect common to both queue modes at this point.
+//   2. After the retry, once the pipeline (and its command queue) exist. For the shared common queue, the change
+//      is instead picked up by DynamicPipeline::push()'s descriptor diff and logged explicitly via
+//      update_runtime_config(), which this test asserts on directly; for the non-shared, graph-owned queue it is
+//      still applied synchronously via zeCommandQueueSetPriorityExt with no push()-side log, so get_property() plus
+//      a successful inference remain the only available confirmation there.
 TEST_P(InferWithHostCompileTests, UndersizedOutputRejectedBeforePipelineCreationThenRetrySucceeds) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
     if (hasOnlyDynamicBatch(selectedModelName)) {
         GTEST_SKIP() << "Model only has a dynamic batch dimension; batch=1 small/max input shapes are identical. "
                           "This test requires a model with at least one non-batch dimension that is dynamic.";
     }
-    auto model = createModelByName(selectedModelName);
-    ScopedLogCapture logCapture;
 
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
-    auto setupResult = prepareRuntimeCompareContext(model);
-    if (setupResult.status == RuntimeCompareStatus::fail) {
-        FAIL() << setupResult.message;
+    for (bool sharedQueue : {true, false}) {
+        ov::AnyMap cfg = configuration;
+        cfg[ov::intel_npu::shared_common_queue.name()] = sharedQueue;
+        cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
+
+        auto model = createModelByName(selectedModelName);
+        ScopedLogCapture logCapture;
+
+        core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+        RuntimeCompareSetupResult setupResult;
+        {
+            auto savedCfg = configuration;
+            configuration = cfg;
+            setupResult = prepareRuntimeCompareContext(model);
+            configuration = savedCfg;
+        }
+        if (setupResult.status == RuntimeCompareStatus::fail) {
+            FAIL() << "shared=" << sharedQueue << ": " << setupResult.message;
+        }
+        if (setupResult.status == RuntimeCompareStatus::skip) {
+            GTEST_SKIP() << setupResult.message;
+        }
+        auto& ctx = setupResult.context;
+        const std::string tag = sharedQueue ? "shared" : "nonshared";
+
+        // Largest declared input, paired with an output tensor sized only for the smallest declared output: the
+        // shape predicted for the large input does not fit, so inference must reject it up front.
+        const ov::Shape largeShape = makeInputShape(model, 1, true);
+        const ov::Shape smallShape = makeInputShape(model, 1, false);
+        ov::Tensor largeInTensor =
+            ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), largeShape, 100, 0);
+        ov::Tensor undersizedOutput =
+            ov::test::utils::create_and_fill_tensor(model->output().get_element_type(),
+                                                    makeOutputShape(selectedModelName, smallShape),
+                                                    100,
+                                                    0);
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_input_tensor(0, largeInTensor));
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), undersizedOutput));
+        ASSERT_ANY_THROW(ctx.reqDynamic.infer());
+
+        const std::string rejectionLog = logCapture.str();
+        EXPECT_NE(rejectionLog.find("can not run inference"), std::string::npos)
+            << tag
+            << ": Expected the rejection to be reported by check_tensor_and_predicted_shapes's undersized user "
+               "output tensor error, not just any debug line from that function:\n"
+            << rejectionLog;
+        EXPECT_EQ(rejectionLog.find("setup_pipeline - started"), std::string::npos)
+            << tag << ": Pipeline must not be constructed before the undersized output tensor is rejected:\n"
+            << rejectionLog;
+        EXPECT_EQ(rejectionLog.find("create_pipeline_impl - constructing pipeline"), std::string::npos)
+            << tag << ": Pipeline must not be constructed before the undersized output tensor is rejected:\n"
+            << rejectionLog;
+
+        // Raise the Priority between the rejected attempt and the retry, while the pipeline still does not exist.
+        // get_property() must reflect the change immediately, regardless of queue mode.
+        OV_ASSERT_NO_THROW(
+            ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::HIGH}}));
+        ASSERT_EQ(ctx.compiledModel.get_property(ov::hint::model_priority.name()).as<ov::hint::Priority>(),
+                 ov::hint::Priority::HIGH)
+            << tag << ": set_property(model_priority) must be reflected back by get_property before the retry";
+
+        // Retry with a correctly sized output tensor: the same large input must now infer successfully, constructing
+        // the pipeline for the first time on this retry, already at the raised priority.
+        logCapture.clear();
+        ov::Tensor validOutput = ov::test::utils::create_and_fill_tensor(model->output().get_element_type(),
+                                                                         makeOutputShape(selectedModelName, largeShape),
+                                                                         100,
+                                                                         0);
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), validOutput));
+        OV_ASSERT_NO_THROW(
+            setInputInferAndCompare(model,
+                                   ctx.reqDynamic,
+                                   ctx.reqReference,
+                                   largeInTensor,
+                                   tag + "_UndersizedOutputRejectedBeforePipelineCreationThenRetrySucceeds_retry"));
+
+        const std::string retryLog = logCapture.str();
+        EXPECT_NE(retryLog.find("create_pipeline_impl - constructing pipeline"), std::string::npos)
+            << tag << ": Expected the retry to construct the pipeline for the first time:\n"
+            << retryLog;
+
+        // The pipeline (and its command queue) now exist. A further Priority change must be picked up by the next
+        // push(): for the shared common queue, DynamicPipeline::update_runtime_config() diffs the descriptor and
+        // logs the change explicitly; for the non-shared, graph-owned queue, the change is instead applied directly
+        // via zeCommandQueueSetPriorityExt inside DynamicGraph::set_model_priority(), with no corresponding push()
+        // diff, so a successful (non-throwing) inference together with get_property() is the available
+        // confirmation there.
+        logCapture.clear();
+        OV_ASSERT_NO_THROW(
+            ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::MEDIUM}}));
+        ASSERT_EQ(ctx.compiledModel.get_property(ov::hint::model_priority.name()).as<ov::hint::Priority>(),
+                 ov::hint::Priority::MEDIUM)
+            << tag << ": set_property(model_priority) must be reflected back by get_property after the pipeline "
+                      "already exists";
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_priority_after_retry"));
+
+        if (sharedQueue) {
+            const std::string postRetryLog = logCapture.str();
+            EXPECT_NE(postRetryLog.find("update_runtime_config - priority changed"), std::string::npos)
+                << tag
+                << ": Expected the shared-queue priority change applied after the pipeline exists to be picked up "
+                   "by the next push():\n"
+                << postRetryLog;
+        }
     }
-    if (setupResult.status == RuntimeCompareStatus::skip) {
-        GTEST_SKIP() << setupResult.message;
-    }
-    auto& ctx = setupResult.context;
-
-    // Largest declared input, paired with an output tensor sized only for the smallest declared output: the
-    // shape predicted for the large input does not fit, so inference must reject it up front.
-    const ov::Shape largeShape = makeInputShape(model, 1, true);
-    const ov::Shape smallShape = makeInputShape(model, 1, false);
-    ov::Tensor largeInTensor =
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), largeShape, 100, 0);
-    ov::Tensor undersizedOutput =
-        ov::test::utils::create_and_fill_tensor(model->output().get_element_type(),
-                                                makeOutputShape(selectedModelName, smallShape),
-                                                100,
-                                                0);
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_input_tensor(0, largeInTensor));
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), undersizedOutput));
-    ASSERT_ANY_THROW(ctx.reqDynamic.infer());
-
-    const std::string rejectionLog = logCapture.str();
-    EXPECT_NE(rejectionLog.find("can not run inference"), std::string::npos)
-        << "Expected the rejection to be reported by check_tensor_and_predicted_shapes's undersized user output "
-           "tensor error, not just any debug line from that function:\n"
-        << rejectionLog;
-    EXPECT_EQ(rejectionLog.find("setup_pipeline - started"), std::string::npos)
-        << "Pipeline must not be constructed before the undersized output tensor is rejected:\n"
-        << rejectionLog;
-    EXPECT_EQ(rejectionLog.find("create_pipeline_impl - constructing pipeline"), std::string::npos)
-        << "Pipeline must not be constructed before the undersized output tensor is rejected:\n"
-        << rejectionLog;
-
-    // Retry with a correctly sized output tensor: the same large input must now infer successfully, constructing
-    // the pipeline for the first time on this retry.
-    logCapture.clear();
-    ov::Tensor validOutput = ov::test::utils::create_and_fill_tensor(model->output().get_element_type(),
-                                                                     makeOutputShape(selectedModelName, largeShape),
-                                                                     100,
-                                                                     0);
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), validOutput));
-    OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
-                                               ctx.reqDynamic,
-                                               ctx.reqReference,
-                                               largeInTensor,
-                                               "UndersizedOutputRejectedBeforePipelineCreationThenRetrySucceeds_retry"));
-
-    const std::string retryLog = logCapture.str();
-    EXPECT_NE(retryLog.find("create_pipeline_impl - constructing pipeline"), std::string::npos)
-        << "Expected the retry to construct the pipeline for the first time:\n"
-        << retryLog;
 }
 
 // ── V2: compiledModel.set_property(workload_type) → workload change ───────────
