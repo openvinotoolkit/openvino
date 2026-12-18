@@ -141,6 +141,7 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/space_to_batch_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/split_concat_pair_to_interpolate_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/split_squeeze_concat_fusion_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/stacked_weighted_sum_to_matmul_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/strided_slice_reshape_concat_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/strides_optimization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/subtract_fusion.cpp
@@ -190,6 +191,7 @@ set(OP_CONVERSIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gated_residual_to_compressed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_0d_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_downgrade_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_matmul_to_compressed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_to_compressed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_upgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_grouped_matmul_to_compressed_test.cpp
