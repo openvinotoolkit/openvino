@@ -135,6 +135,9 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
     const int64_t local_window_size = node->get_local_window_size();
     using GQAInputs = ov::op::internal::GroupQueryAttentionInputs;
     const auto total_seq_len = node->input_value(static_cast<size_t>(GQAInputs::TOTAL_SEQUENCE_LENGTH));
+    // ONNX fixed capacity: a static non-windowed past with static length being the same with present length, KV should never grow.
+    const bool fixed_capacity =
+        !sliding_window && !query_seqlens && node->get_present_kv() == ov::op::internal::GroupQueryAttentionPresentKV::AUTO && node->has_static_kv_inputs();
     const auto make_stateless_kv = [&](const ov::Output<ov::Node>& past, const ov::Output<ov::Node>& current, int64_t concat_axis) {
         if (query_seqlens) {
             return register_new_node<op::StatelessKV>(past,
@@ -158,7 +161,7 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
                                                   local_window_size,
                                                   sliding_window,
                                                   true,
-                                                  op::StatelessKV::GrowthBehavior::ONNX);
+                                                  fixed_capacity ? op::StatelessKV::GrowthBehavior::FIXED : op::StatelessKV::GrowthBehavior::ONNX);
     };
 
     const auto value_transpose_order = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, transpose_v_order));

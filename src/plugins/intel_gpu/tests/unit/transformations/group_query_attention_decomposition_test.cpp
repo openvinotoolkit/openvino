@@ -277,7 +277,10 @@ void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shar
         return std::nullopt;
     };
 
+    const bool fixed_capacity = cfg.static_past_cache && !cfg.query_seqlens && !cfg.sliding_window_cache;
+    const auto expected_growth = fixed_capacity ? ov::intel_gpu::op::StatelessKV::GrowthBehavior::FIXED : ov::intel_gpu::op::StatelessKV::GrowthBehavior::ONNX;
     for (const auto& stateless_kv : statelesskvs) {
+        EXPECT_EQ(stateless_kv->get_growth_behavior(), expected_growth);
         EXPECT_EQ(stateless_kv->get_sliding_window_cache(), cfg.sliding_window_cache);
         EXPECT_EQ(stateless_kv->get_window_size(), cfg.local_window_size);
         const auto sdpa_index = find_sdpa_index(stateless_kv->output(1).get_target_inputs(), find_sdpa_index);
@@ -460,6 +463,43 @@ TEST(GQADecompositionTest, static_input_uses_stateless_kv) {
     GQAConfig cfg;
     cfg.static_past_cache = true;
     expect_stateless_kv_cache_connections(cfg);
+}
+
+TEST(GQADecompositionTest, static_input_uses_fixed_growth) {
+    using GrowthBehavior = ov::intel_gpu::op::StatelessKV::GrowthBehavior;
+    GQAConfig cfg;
+    cfg.static_past_cache = true;
+    const auto model = decompose_gqa_model(cfg);
+
+    size_t count = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto stateless_kv = ov::as_type_ptr<ov::intel_gpu::op::StatelessKV>(node)) {
+            ++count;
+            EXPECT_EQ(stateless_kv->get_growth_behavior(), GrowthBehavior::FIXED);
+            EXPECT_EQ(stateless_kv->get_output_partial_shape(0)[2], ov::Dimension(128));
+        }
+    }
+    EXPECT_EQ(count, 2u);
+}
+
+TEST(GQADecompositionTest, non_fixed_capacity_uses_onnx_growth) {
+    using GrowthBehavior = ov::intel_gpu::op::StatelessKV::GrowthBehavior;
+    GQAConfig dynamic_past;
+    GQAConfig padded_query;
+    padded_query.static_past_cache = true;
+    padded_query.query_seqlens = true;
+    padded_query.sequence_length = 4;
+
+    for (const auto& cfg : {dynamic_past, padded_query}) {
+        size_t count = 0;
+        for (const auto& node : decompose_gqa_model(cfg)->get_ordered_ops()) {
+            if (const auto stateless_kv = ov::as_type_ptr<ov::intel_gpu::op::StatelessKV>(node)) {
+                ++count;
+                EXPECT_EQ(stateless_kv->get_growth_behavior(), GrowthBehavior::ONNX);
+            }
+        }
+        EXPECT_EQ(count, 2u);
+    }
 }
 
 TEST(GQADecompositionTest, qk_output_uses_full_stateless_kv) {

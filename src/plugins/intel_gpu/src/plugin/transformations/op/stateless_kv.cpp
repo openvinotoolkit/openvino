@@ -162,7 +162,7 @@ void StatelessKV::validate_and_infer_types() {
     const bool fixed_growth = m_growth_behavior == GrowthBehavior::FIXED;
     if (fixed_growth) {
         const bool has_query_seqlens = input_count == 5;
-        OPENVINO_ASSERT(!has_query_seqlens && input_shape.is_static() && append_shape.is_static() && input_shape[concat_axis].get_length() > 0,
+        OPENVINO_ASSERT(!has_query_seqlens && input_shape[concat_axis].is_static() && input_shape[concat_axis].get_length() > 0,
                         "[GPU] stateless_kv FIXED growth behavior on incompatible inputs: has_query_seqlens=",
                         has_query_seqlens,
                         " past_shape=",
@@ -180,7 +180,7 @@ void StatelessKV::validate_and_infer_types() {
     std::vector<ov::PartialShape> input_shapes = {input_shape, append_shape};
 
     auto shapes = shape_infer(this, input_shapes);
-    OPENVINO_ASSERT(!fixed_growth || shapes[0].is_static(), "[GPU] stateless_kv FIXED growth behavior requires a static present shape");
+    OPENVINO_ASSERT(!fixed_growth || shapes[0][concat_axis].is_static(), "[GPU] stateless_kv FIXED growth behavior requires a static present length");
 
     set_output_type(0, input_type, shapes[0]);
     set_output_type(1, input_type, shapes[1]);
@@ -257,6 +257,7 @@ std::vector<ov::PartialShape> shape_infer(const StatelessKV* op, const std::vect
                             *capacity_target,
                             " over ",
                             past_dim);
+            // present shape copies from past so already keep static length the same
         } else if (past_dim.is_static() && capacity_target) {
             const auto capacity = std::max(past_dim.get_length(), *capacity_target);
             OPENVINO_ASSERT(!padded_seq_len || *padded_seq_len <= capacity,

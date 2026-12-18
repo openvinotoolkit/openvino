@@ -170,6 +170,11 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
                            << (present_seq_len <= past_dim.get_length() ? "update" : "concat") << std::endl;
     OPENVINO_ASSERT(new_token_size >= new_seq_len && new_seq_len >= 0, "[GPU] new_seq_len shouldn't exceed new_token_data range");
     OPENVINO_ASSERT(past_seq_len >= 0, "[GPU] cur_seq_length shouldn't exceed present_seq_length");
+    OPENVINO_ASSERT(desc.growth_behavior != stateless_kv::GrowthBehavior::FIXED || present_seq_len <= past_dim.get_length(),
+                    "[GPU] stateless_kv FIXED growth behavior: present length ",
+                    present_seq_len,
+                    " exceeds past capacity ",
+                    past_dim.get_length());
 
     stateless_kv_runtime_state state;
     state.past_seq_len = past_seq_len;

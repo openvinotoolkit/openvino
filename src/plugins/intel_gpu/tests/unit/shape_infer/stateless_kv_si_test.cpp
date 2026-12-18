@@ -124,6 +124,27 @@ INSTANTIATE_TEST_SUITE_P(
         },
         {
             {
+                layout{ov::PartialShape{-1, 2, 16, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{-1, 2, 1, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+            },
+            2,
+            true,
+            {
+                layout{ov::PartialShape{-1, 2, 16, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{-1, 2, -1, 4}, data_types::f16, format::bfyx, padding{{}, {}, padding::DynamicDimsMask{"0100"}}},
+            },
+            -1,
+            -1,
+            false,
+            false,
+            -1,
+            -1,
+            false,
+            GrowthBehavior::FIXED,
+        },
+        {
+            {
                 layout{ov::PartialShape{-1, 2, -1, 4}, data_types::f32, format::bfyx},
                 layout{ov::PartialShape{-1, 2, 1, 4}, data_types::f32, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
@@ -582,7 +603,7 @@ INSTANTIATE_TEST_SUITE_P(
             -1,
             -1,
             false,
-            GrowthBehavior::FIXED,  // to match current OV's GQA behavior
+            GrowthBehavior::FIXED,
         },
         {
             {
@@ -639,6 +660,50 @@ INSTANTIATE_TEST_SUITE_P(
             false,
             2,
             14,
+        },
+        {
+            {
+                layout{ov::PartialShape{1, 2, 16, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 1, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+                layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+            },
+            2,
+            true,
+            {
+                layout{ov::PartialShape{1, 2, 16, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, -1, 4}, data_types::f16, format::bfyx, padding{{}, {}, padding::DynamicDimsMask{"0100"}}},
+            },  // static input shapes with constant totalseqlen, sdpa output must stay dynamic to make statelesskv dynamic.
+            -1,
+            -1,
+            false,
+            false,
+            -1,
+            10,
+            true,
+            GrowthBehavior::FIXED,
+        },
+        {
+            {
+                layout{ov::PartialShape{1, 2, 16, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 1, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+                layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+            },
+            2,
+            true,
+            {
+                layout{ov::PartialShape{1, 2, -1, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, -1, 4}, data_types::f16, format::bfyx, padding{{}, {}, padding::DynamicDimsMask{"0100"}}},
+            },
+            -1,
+            -1,
+            false,
+            false,
+            -1,
+            10,
+            true,
+            GrowthBehavior::ONNX,
         },
     }));
 
