@@ -6,24 +6,12 @@
 
 #include <cstddef>
 
+#include "gated_delta_net_jit_utils.hpp"
 #include "intel_gpu/runtime/device_info.hpp"
 
 namespace ov::intel_gpu::ocl::paged_gated_delta_net_jit {
 
-inline size_t get_subgroup_size(cldnn::gpu_arch arch) {
-    switch (arch) {
-    case cldnn::gpu_arch::gen9:
-    case cldnn::gpu_arch::gen11:
-    case cldnn::gpu_arch::xe_lp:
-    case cldnn::gpu_arch::xe_hp:
-    case cldnn::gpu_arch::xe_hpg:
-        return 8;
-    case cldnn::gpu_arch::xe2:
-    case cldnn::gpu_arch::xe3:
-    default:
-        return 16;
-    }
-}
+using gated_delta_net_jit::get_subgroup_size;
 
 // The 256-register mode exists from Xe-HP on. Earlier parts run with 128.
 inline bool supports_large_grf(cldnn::gpu_arch arch) {

@@ -500,7 +500,10 @@ void PagedGatedDeltaNetLayerTest::compare(const std::vector<ov::Tensor>& expecte
         rel_threshold = 1e-5f;
     }
     ov::test::utils::compare(expected[0], actual[0], abs_threshold, rel_threshold);
-    ov::test::utils::compare(expected[1], actual[1], abs_threshold, rel_threshold);
+    // An f16 recurrent state is rounded to f16 after every token, while the reference keeps it in f32 within a call, so
+    // allow one f16 ulp relative to the value (2^-10) on the state
+    const float state_rel_threshold = data_type == ov::element::f16 ? 1e-3f : rel_threshold;
+    ov::test::utils::compare(expected[1], actual[1], abs_threshold, state_rel_threshold);
 }
 
 }  // namespace ov::test

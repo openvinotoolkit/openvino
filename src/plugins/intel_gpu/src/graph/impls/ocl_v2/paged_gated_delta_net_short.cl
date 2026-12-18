@@ -295,6 +295,20 @@ KERNEL(paged_gated_delta_net_short)
                     output[out_offset] = PGDN_SENC(O_KT, out_val);
                 }
             }
+#if ROUND_STATE
+            // Match the state store between chained decode calls. Apply the limit
+            // per subsequence, even when the batch contains longer sequences.
+            if (token_end - token_begin <= MAX_ROUND_STATE_TOKENS && token + 1 < token_end) {
+                for (int vi = 0; vi < V_BLOCK_SIZE; ++vi)
+                    for (int kc = 0; kc < K_VEC_COUNT; ++kc)
+#    if K_VEC_SIZE == 1
+                        state[vi][kc] = FUNC(pgdn_round_state)(state[vi][kc]);
+#    else
+                        for (int j = 0; j < K_VEC_SIZE; ++j)
+                            state[vi][kc][j] = FUNC(pgdn_round_state)(state[vi][kc][j]);
+#    endif
+            }
+#endif
         }
 #if PGDN_FUSED_GATE
         }
