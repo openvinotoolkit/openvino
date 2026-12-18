@@ -86,27 +86,54 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
 
     const auto& past_layout = impl_param.get_input_layout(0);
     const auto past_shape = past_layout.get_partial_shape();
+    if (past_shape.rank().is_dynamic()) {
+        return std::nullopt;
+    }
     const auto past_sequence_axis = ov::util::normalize(desc.concat_axis, past_shape.size());
     OPENVINO_ASSERT(past_sequence_axis >= 0);
     const auto& past_dim = past_shape[static_cast<size_t>(past_sequence_axis)];
-    OPENVINO_ASSERT(past_dim.is_static());
+    if (past_dim.is_dynamic()) {
+        return std::nullopt;
+    }
 
     const auto& current_layout = impl_param.get_input_layout(1);
     const auto current_shape = current_layout.get_partial_shape();
+    if (current_shape.rank().is_dynamic()) {
+        return std::nullopt;
+    }
     const auto current_sequence_axis = ov::util::normalize(desc.concat_axis, current_shape.size());
     OPENVINO_ASSERT(current_sequence_axis >= 0);
     const auto& current_dim = current_shape[static_cast<size_t>(current_sequence_axis)];
-    OPENVINO_ASSERT(current_dim.is_static());
+    if (current_dim.is_dynamic()) {
+        return std::nullopt;
+    }
 
     const int64_t new_token_size = current_dim.get_length();
     int64_t new_seq_len = new_token_size;
     if (desc.has_cur_len()) {
         const auto cur_len_mem_it = impl_param.memory_deps.find(3);
-        OPENVINO_ASSERT(cur_len_mem_it != impl_param.memory_deps.end());
-
+        if (cur_len_mem_it == impl_param.memory_deps.end()) {
+            return std::nullopt;
+        }
         const auto cur_len_opt = read_len_value(cur_len_mem_it->second, impl_param);
-        OPENVINO_ASSERT(cur_len_opt.has_value());
+        if (!cur_len_opt) {
+            return std::nullopt;
+        }
         new_seq_len = *cur_len_opt;
+    }
+
+    int64_t min_present_len = 0;
+    if (desc.has_min_present_len) {
+        const auto min_present_len_mem_it = impl_param.memory_deps.find(3);
+        if (min_present_len_mem_it == impl_param.memory_deps.end()) {
+            return std::nullopt;
+        }
+        const auto min_present_len_opt = read_len_value(min_present_len_mem_it->second, impl_param);
+        if (!min_present_len_opt) {
+            return std::nullopt;
+        }
+        min_present_len = *min_present_len_opt;
+        OPENVINO_ASSERT(min_present_len >= 0, "[GPU] stateless_kv min_present_len must be non-negative");
     }
 
     int64_t past_seq_len = 0;
@@ -118,11 +145,21 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
         past_seq_len = seq_len;
         present_seq_len = past_seq_len + new_seq_len;
     }
+    const auto past_capacity = past_dim.get_length();
+    const auto required_present_len = std::max(present_seq_len, min_present_len);
     GPU_DEBUG_TRACE_DETAIL << desc.id << " : " << (desc.is_seq_len_present_len ? "present" : "past") << "_len[" << seq_len << "] new_size[" << new_token_size
-                           << "] new_len[" << new_seq_len << "] past_tensor[" << past_dim.get_length() << "] "
-                           << (present_seq_len <= past_dim.get_length() ? "update" : "concat") << std::endl;
+                           << "] new_len[" << new_seq_len << "] min_present[" << min_present_len << "] past_tensor[" << past_capacity << "] "
+                           << (required_present_len <= past_capacity ? "update" : "concat") << std::endl;
     OPENVINO_ASSERT(new_token_size >= new_seq_len && new_seq_len >= 0, "[GPU] new_seq_len shouldn't exceed new_token_data range");
     OPENVINO_ASSERT(past_seq_len >= 0, "[GPU] cur_seq_length shouldn't exceed present_seq_length");
+    if (desc.has_min_present_len) {
+        OPENVINO_ASSERT(min_present_len >= new_seq_len, "[GPU] stateless_kv min_present_len must be at least new_seq_len");
+        OPENVINO_ASSERT(min_present_len <= past_capacity || min_present_len - new_seq_len == past_capacity,
+                        "[GPU] stateless_kv min_present_len must fit past capacity or equal past_capacity + new_seq_len");
+        OPENVINO_ASSERT(present_seq_len <= std::max(past_capacity, min_present_len),
+                        "[GPU] stateless_kv live rows must fit max(past_capacity, min_present_len)");
+        OPENVINO_ASSERT(past_seq_len <= past_capacity, "[GPU] stateless_kv past_seq_len must not exceed past capacity");
+    }
 
     stateless_kv_runtime_state state;
     state.past_seq_len = past_seq_len;
@@ -130,6 +167,7 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
     state.new_token_size = new_token_size;
     state.new_seq_len = new_seq_len;
     state.padded_seq_len = past_seq_len + new_token_size;
+    state.min_present_len = min_present_len;
 
     if (desc.window_size > 0) {
         OPENVINO_ASSERT(!desc.has_pos_idx, "[GPU] stateless_kv doesn't support window_size together with pos_idx");
@@ -221,11 +259,15 @@ std::vector<layout> stateless_kv_inst::calc_output_layouts(const stateless_kv_no
     op.set_is_seq_len_present_len(desc->is_seq_len_present_len);
     op.set_window_size(desc->window_size);
     op.set_sliding_window_cache(desc->sliding_window_cache);
+    op.set_has_min_present_len(desc->has_min_present_len);
     const auto runtime_state = stateless_kv_inst::compute_runtime_state(impl_param, *desc);
     if (runtime_state) {
         op.set_update_offset(runtime_state->get_new_in_present_offset());
         op.set_is_capacity_overflow(runtime_state->is_capacity_overflow());
         op.set_past_seq_len(runtime_state->past_seq_len);
+        if (desc->has_min_present_len) {
+            op.set_min_present_len(runtime_state->min_present_len);
+        }
     }
 
     auto output_shapes = shape_infer(&op, input_shapes);
@@ -261,6 +303,7 @@ std::string stateless_kv_inst::to_string(const stateless_kv_node& node) {
     stateless_kv_info.add("is present len", node.get_primitive()->is_seq_len_present_len);
     stateless_kv_info.add("window size", node.get_primitive()->window_size);
     stateless_kv_info.add("sliding window cache", node.get_primitive()->sliding_window_cache);
+    stateless_kv_info.add("has min present len", node.get_primitive()->has_min_present_len);
     node_info->add("stateless_kv info", stateless_kv_info);
     std::stringstream primitive_description;
     node_info->dump(primitive_description);
@@ -272,6 +315,7 @@ void stateless_kv_inst::update_output_memory() {
         build_deps();
     }
 
+    m_is_inplace = false;
     if (input_memory_ptr() == nullptr || _outputs.empty()) {
         return;
     }
