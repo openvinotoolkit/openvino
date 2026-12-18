@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-18-10-40-40-990-50262628897",
+  "timestamp": "2026-12-18T10:40:40Z",
+  "run_id": "50262628897",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50262628897",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41195",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41195",
+  "author": "pavenalex03",
+  "category": "Code Issue",
+  "title": "CPU functional tests worker crash (exit 3221225477) in NormalizeL2 bf16 test on Windows",
+  "signature": "process of log exited with code 3221225477 during test|Code Issue",
+  "signature_hash": "23eb12a647ebe41e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Parallel ov_cpu_func_tests.exe smoke run: worker log_7 exited with 0xC0000005 (3221225477) during smoke_Dynamic_4D/NormalizeL2LayerCPUTest bf16 case; 14378 tests not run; run declared unsuccessful"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails only because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "ERROR:test_parallel_runner:Process of log_7.log exited with code 3221225477 during test: smoke_Dynamic_4D/NormalizeL2LayerCPUTest.CompareWithRefs/IS=[?.5.?.?]_TS=(1.5.5.8)_(1.5.5.8)_(3.5.8.8)_(1.5.5.8)_Prc=bf16_axes=(3.1.2)_eps=0.0001_epsMode=add__inFmts=nhwc_outFmts=nhwc_Fused=Multiply(PerTensor)",
+    "ERROR:test_parallel_runner:Number of tests started in C:\\actions-runner\\_work\\openvino\\openvino\\install\\tests\\temp\\log_7.log: 6482. Expected: 20860",
+    "ERROR:test_parallel_runner:Not run test test counter is: 14378",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The CPU functional test binary ov_cpu_func_tests.exe ran inside one of 8 parallel worker processes. That worker terminated with STATUS_ACCESS_VIOLATION (0xC0000005, decimal 3221225477) while executing smoke_Dynamic_4D/NormalizeL2LayerCPUTest, bf16 input with dynamic shapes. The parallel runner then recorded 6482 of 20860 expected tests as started and 14378 as not run, and failed the job. The job log does not include the faulting module, stack or dump, so the crash mechanism is not confirmed. PR 41195 changes only NPU single-image-test tool files and cannot change the CPU plugin test binary. The bf16 branch in src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/normalize.cpp depends on with_cpu_x86_avx512_core(), so the runner ISA is a candidate factor, but it was not captured in the log. Intermittency is not demonstrated, so the failure is not classified as transient and no rerun candidate is proposed.",
+  "reproduction_steps": "On a Windows x64 host with the CPU functional tests built: run ov_cpu_func_tests.exe --gtest_filter=\"smoke_Dynamic_4D/NormalizeL2LayerCPUTest.CompareWithRefs/*bf16*\" first. If it does not crash, run the parallel smoke set with layer_tests_summary/run_parallel.py (8 workers, --split_unit=suite, --gtest_filter=*smoke*) as in the CI job, and collect the crash dump for the worker that exits with 3221225477.",
+  "recommended_actions": [
+    "Check whether the NormalizeL2 bf16 dynamic-shape case crashes on master; if it does, open a CPU plugin bug for that path",
+    "Download the test-results-functional-cpu artifact from run 50262628897 and identify the crashing test and faulting module in install/tests/logs for log_7",
+    "Check the ISA of the aks-win-8-cores-16gb runners (with_cpu_x86_avx512_core) against the bf16 branch in normalize.cpp",
+    "Make the parallel runner print the faulting test name and exit code in the job log so the next occurrence is attributable without the artifact",
+    "Do not exclude the test without a tracked ticket; keep the merge-queue decision for PR 41195 separate from the crash fix"
+  ],
+  "prevention_strategies": "Record the faulting test and ISA capability in the parallel runner summary. If the crash is confirmed to be ISA-specific, gate the bf16 NormalizeL2 dynamic-shape cases on the required ISA. Keep PR-scoped decisions separate from CPU-only crash triage.",
+  "historical_context": "Pattern 16d4ac149e87a952 (suite count mismatch after a worker returned 3221225477) is the same worker-crash family with a different primary error line: run 48573782686 (PR 40982) and run 31349537487 (unrelated ARM64 PR). Other 3221225477 access-violation families are tracked as Flaky Test: benchmark_app 058ea9d678d180f9, 51203fa3d66f0e88, 2fe5fca9503d7326, d94e7bf016670e8e; NPU model-hub killed-with-signal 00df33024e43569d, bd9158503c84555c. This signature (23eb12a647ebe41e) had no prior occurrences and is classified separately on its own evidence."
+}

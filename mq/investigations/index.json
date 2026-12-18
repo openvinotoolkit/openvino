@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 701,
+  "total": 702,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7590,6 +7590,17 @@
       "category": "Network",
       "signature_hash": "a34cf8b1555a33e4",
       "pr_number": "41203"
+    },
+    {
+      "investigation_id": "2026-12-18-10-40-40-990-50262628897",
+      "run_id": "50262628897",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50262628897",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-18T10:40:40Z",
+      "title": "CPU functional tests worker crash (exit 3221225477) in NormalizeL2 bf16 test on Windows",
+      "category": "Code Issue",
+      "signature_hash": "23eb12a647ebe41e",
+      "pr_number": "41195"
     }
   ]
 }
