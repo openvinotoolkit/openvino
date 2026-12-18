@@ -20,6 +20,7 @@ constexpr std::string_view IO_LAYOUTS_SECTION_NAME = "IO_LAYOUTS";
 constexpr std::string_view BATCH_SIZE_SECTION_NAME = "BATCH_SIZE";
 constexpr std::string_view ENCRYPTED_SCHEDULES_FLAG_SECTION_NAME = "ENCRYPTED_SCHEDULES_FLAG";
 constexpr std::string_view COMPILER_VERSION_SECTION_NAME = "COMPILER_VERSION";
+constexpr std::string_view SCHEDULE_VARIANTS_SECTION_NAME = "SCHEDULE_VARIANTS";
 
 }  // namespace
 
@@ -61,6 +62,8 @@ std::string SectionType::to_string() const {
         return ENCRYPTED_SCHEDULES_FLAG_SECTION_NAME.data();
     case SectionTypeCode::COMPILER_VERSION:
         return COMPILER_VERSION_SECTION_NAME.data();
+    case SectionTypeCode::SCHEDULE_VARIANTS:
+        return SCHEDULE_VARIANTS_SECTION_NAME.data();
     default:
         return "UNKNOWN";
     }
@@ -93,6 +96,9 @@ SectionType SectionType::from_string(const std::string_view type) {
     }
     if (type_upper == COMPILER_VERSION_SECTION_NAME) {
         return SectionTypeCode::COMPILER_VERSION;
+    }
+    if (type_upper == SCHEDULE_VARIANTS_SECTION_NAME) {
+        return SectionTypeCode::SCHEDULE_VARIANTS;
     }
 
     OPENVINO_ASSERT(!utils::has_only_digits(type), "A section type name cannot be made exclusively out of digits");

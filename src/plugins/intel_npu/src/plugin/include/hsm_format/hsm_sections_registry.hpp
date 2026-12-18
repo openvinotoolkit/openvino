@@ -47,6 +47,15 @@ public:
                                const std::optional<SectionID>& registered_id = std::nullopt);
 
     /**
+     * @brief Removes a registered section from the writing queue.
+     * @details Meant for the import path, to drop the sections that were parsed but cannot be used by the imported
+     * model, e.g. the remaining schedules of a schedule variant the device does not support. The ID of the removed
+     * section is not handed out again.
+     * @throws ov::Exception if no section is registered under the given ID.
+     */
+    void remove_section(const SectionID& id);
+
+    /**
      * @brief Retrieve a registered section by ID.
      * @return The requested section if found, else "nullptr"
      */

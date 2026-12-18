@@ -6,6 +6,7 @@
 
 #include <inttypes.h>
 
+#include "hsm_format/schedule_variants.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/compat_string_parser.hpp"
 #include "intel_npu/utils/tensor_decryption.hpp"
@@ -26,6 +27,10 @@ constexpr size_t NUMBER_OF_INITS_SIZE = sizeof(uint16_t);
 constexpr size_t MINIMUM_INIT_SCHEDULES_SECTION_SIZE = NUMBER_OF_INITS_SIZE;
 
 const ov::runtime::hsm::SectionAlignment PAGE_ALIGNED_BEGINNING{ov::util::min_page_alignment, 1};
+
+ov::util::MemoryView as_memory_view(const ov::Tensor& tensor) {
+    return {reinterpret_cast<const std::byte*>(tensor.data()), tensor.get_byte_size()};
+}
 
 }  // namespace
 
@@ -52,21 +57,34 @@ ELFMainScheduleSection::ELFMainScheduleSection(
       m_logger("ELFMainScheduleSection", Logger::global().level()) {}
 
 std::vector<std::shared_ptr<CREToken>> ELFMainScheduleSection::get_cre_tokens(
-    const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
-    /*all_registered_sections*/) const {
+    const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const {
     OPENVINO_ASSERT(get_id().has_value());
+
+    const std::shared_ptr<ScheduleVariantsSection> variants_section =
+        find_schedule_variants_section(all_registered_sections);
+    if (variants_section != nullptr && variants_section->has_main_schedule(get_id().value())) {
+        // Written by the schedule variants section, along with the requirements of the other variants
+        return {};
+    }
+
     m_logger.debug("Returned ELF_MAIN_SCHEDULE_%u for CRE registration", get_id().value().get_value());
     return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
 }
 
 void ELFMainScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "ELFMainScheduleSection::encode");
-    const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule);
-    OPENVINO_ASSERT(graph, INVALID_STATE_MESSAGE);
+    const auto export_schedule = [this](const ov::runtime::hsm::SectionSink& schedule_sink) {
+        if (const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule)) {
+            (*graph)->export_main_blob(schedule_sink);
+            return;
+        }
+        m_logger.debug("Writing the imported schedule as is");
+        schedule_sink(as_memory_view(std::get<ov::Tensor>(m_graph_or_schedule)));
+    };
 
     if (!m_encryption_callback) {
         m_logger.debug("Writing the schedule without encrypting it");
-        (*graph)->export_main_blob(sink);
+        export_schedule(sink);
         return;
     }
 
@@ -76,7 +94,7 @@ void ELFMainScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) c
         std::string tmp_plain_payload;
         {
             std::stringstream tmp_stream;
-            (*graph)->export_main_blob([&tmp_stream](ov::util::MemoryView data) {
+            export_schedule([&tmp_stream](ov::util::MemoryView data) {
                 tmp_stream.write(reinterpret_cast<const char*>(data.data()), data.size());
                 OPENVINO_ASSERT(tmp_stream, "Stream invalidated during blob writing");
             });                                    // +1x blob size
@@ -110,6 +128,16 @@ void ELFMainScheduleSection::decrypt(const std::function<std::string(const std::
 
     m_logger.debug("Decrypting the schedule");
     utils::decrypt_payload(*schedule, decryption_callback, m_logger);
+}
+
+void ELFMainScheduleSection::retain_schedule_owner(const std::shared_ptr<void>& owner) {
+    auto* schedule = std::get_if<ov::Tensor>(&m_graph_or_schedule);
+    OPENVINO_ASSERT(schedule, INVALID_STATE_MESSAGE);
+    *schedule = ov::Tensor(*schedule, owner);
+}
+
+void ELFMainScheduleSection::set_individual_runtime_requirements(const std::optional<std::string>& requirements) {
+    m_individual_runtime_requirements = requirements;
 }
 
 std::optional<std::shared_ptr<ISection>> ELFMainScheduleSection::decode(const ov::runtime::hsm::Section& section) {
@@ -149,7 +177,10 @@ std::optional<std::shared_ptr<ISection>> ELFMainScheduleSection::decode(const ov
 
 std::optional<std::string> ELFMainScheduleSection::get_individual_runtime_requirements() const {
     const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule);
-    OPENVINO_ASSERT(graph, INVALID_STATE_MESSAGE);
+    if (graph == nullptr) {
+        // An imported schedule that has not been handed over to a graph
+        return m_individual_runtime_requirements;
+    }
     std::optional<std::string_view> requirements = (*graph)->get_compatibility_descriptor();
     return requirements.has_value() ? std::make_optional(compat::LIST_START_DELIMITER +
                                                          std::string(requirements.value()) + compat::LIST_END_DELIMITER)
@@ -186,16 +217,29 @@ std::vector<std::shared_ptr<CREToken>> ELFInitSchedulesSection::get_cre_tokens(
 void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "ELFInitSchedulesSection::encode");
     const auto* weightless_graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedules);
-    OPENVINO_ASSERT(weightless_graph, INVALID_STATE_MESSAGE);
+    // Imported schedules that have not been handed over to a graph are written as they are
+    const auto* imported_schedules = std::get_if<std::vector<ov::Tensor>>(&m_graph_or_schedules);
+    const auto export_schedules = [&](const ov::runtime::hsm::SectionSink& schedules_sink) {
+        if (weightless_graph != nullptr) {
+            return (*weightless_graph)->export_init_blobs(schedules_sink);
+        }
+        std::vector<uint64_t> sizes;
+        for (const ov::Tensor& schedule : *imported_schedules) {
+            schedules_sink(as_memory_view(schedule));
+            sizes.push_back(schedule.get_byte_size());
+        }
+        return sizes;
+    };
 
-    const size_t number_of_inits_before_cast = (*weightless_graph)->get_number_of_inits();
+    const size_t number_of_inits_before_cast =
+        weightless_graph != nullptr ? (*weightless_graph)->get_number_of_inits() : imported_schedules->size();
     OPENVINO_ASSERT(number_of_inits_before_cast <= std::numeric_limits<uint16_t>::max());
     const auto number_of_inits = static_cast<uint16_t>(number_of_inits_before_cast);
     m_logger.debug("Writting %u init schedules", number_of_inits);
 
     std::vector<uint64_t> init_sizes;
     if (!m_encryption_callback) {
-        init_sizes = (*weightless_graph)->export_init_blobs(sink);
+        init_sizes = export_schedules(sink);
     } else {
         // Encrypt and write every compiler schedule
         std::string encrypted_payload;
@@ -203,7 +247,7 @@ void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) 
             std::string tmp_plain_payload;
             {
                 std::stringstream tmp_stream;
-                init_sizes = (*weightless_graph)->export_init_blobs([&tmp_stream](ov::util::MemoryView data) {
+                init_sizes = export_schedules([&tmp_stream](ov::util::MemoryView data) {
                     tmp_stream.write(reinterpret_cast<const char*>(data.data()), data.size());
                     OPENVINO_ASSERT(tmp_stream, "Stream invalidated during blob writing");
                 });
@@ -254,6 +298,14 @@ void ELFInitSchedulesSection::decrypt(const std::function<std::string(const std:
 
     for (ov::Tensor& schedule : *schedules) {
         utils::decrypt_payload(schedule, decryption_callback, m_logger);
+    }
+}
+
+void ELFInitSchedulesSection::retain_schedules_owner(const std::shared_ptr<void>& owner) {
+    auto* schedules = std::get_if<std::vector<ov::Tensor>>(&m_graph_or_schedules);
+    OPENVINO_ASSERT(schedules, INVALID_STATE_MESSAGE);
+    for (ov::Tensor& schedule : *schedules) {
+        schedule = ov::Tensor(schedule, owner);
     }
 }
 

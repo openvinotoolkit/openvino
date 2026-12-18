@@ -34,6 +34,7 @@ enum class SectionTypeCode : uint32_t {
     BATCH_SIZE = ov::runtime::hsm::core_tag_id_range_end + 6,
     ENCRYPTED_SCHEDULES_FLAG = ov::runtime::hsm::core_tag_id_range_end + 7,
     COMPILER_VERSION = ov::runtime::hsm::core_tag_id_range_end + 8,
+    SCHEDULE_VARIANTS = ov::runtime::hsm::core_tag_id_range_end + 9,
 };
 
 /**

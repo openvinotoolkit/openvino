@@ -41,15 +41,20 @@ public:
      * @details The plugin importer needs to know how to handle ELF schedules to properly work with the content of this
      * section. Each schedule has individual requirements that need to be interpreted by the compiler, thus the need to
      * add the id token as well.
-     * @return The section type and id as CRE tokens
+     *
+     * If the schedule belongs to one of several schedule variants, the @ref ScheduleVariantsSection writes the
+     * requirements of all variants instead.
+     * @return The section type and id as CRE tokens, or nothing if the schedule belongs to a schedule variant
      */
     std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
 
     /**
-     * @brief Exports the schedule being held by the graph, either in plain format or encrypted.
+     * @brief Exports the schedule, either in plain format or encrypted.
      * @details The compiler schedule has both boundaries page aligned. The starting padding region is placed by the
-     * OV HSM writer. The tailing one is added in this method.
+     * OV HSM writer. The tailing one is added by the graph holding the schedule. An imported schedule that has not been
+     * handed over to a graph (e.g. a schedule variant the device does not run) already contains its tailing padding,
+     * and is written as is.
      * @note The compiler schedule is encrypted before writing only if an encryption callback is available.
      */
     void encode(const ov::runtime::hsm::SectionSink& sink) const override;
@@ -88,6 +93,19 @@ public:
     void decrypt(const std::function<std::string(const std::string&)>& decryption_callback);
 
     /**
+     * @brief Keeps the given object alive as long as the schedule held as a tensor, e.g. the tensor the compiled model
+     * was imported from, into which the schedule is a view.
+     * @throws ov::Exception if in its current state the object holds a "graph", not a tensor.
+     */
+    void retain_schedule_owner(const std::shared_ptr<void>& owner);
+
+    /**
+     * @brief Sets the compiler requirements of a schedule held as a tensor, as found in the imported compiled model.
+     * @details Used instead of the requirements of the graph if the schedule is never handed over to a graph.
+     */
+    void set_individual_runtime_requirements(const std::optional<std::string>& requirements);
+
+    /**
      * @brief Extracts the compiler requirements for the current schedule
      */
     std::optional<std::string> get_individual_runtime_requirements() const override;
@@ -97,6 +115,10 @@ private:
      * @brief Where the compiler schedule is found. Either the graph or the current class handles ownership.
      */
     std::variant<std::shared_ptr<IGraph>, ov::Tensor> m_graph_or_schedule;
+    /**
+     * @brief The compiler requirements of a schedule held as a tensor, see @ref set_individual_runtime_requirements.
+     */
+    std::optional<std::string> m_individual_runtime_requirements;
     /**
      * @brief Used to encrypt the schedule before writing it if available.
      * @note Encryption will happen only if this attribute is not null.
@@ -143,12 +165,12 @@ public:
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
 
     /**
-     * @brief Exports the schedules being held by the graph, either in plain format or encrypted. The following format
-     * is used:
+     * @brief Exports the schedules, either in plain format or encrypted. The following format is used:
      * <padding><schedule 1 content><padding> ... <schedule n content><padding>
      * <schedule 1 size> ... <schedule n size> <number of schedules>
      * @details Each padding region ensures the i-th compiler schedule has both boundaries page aligned. The starting
-     * padding region is placed by the OV HSM writer.
+     * padding region is placed by the OV HSM writer. Imported schedules that have not been handed over to a graph
+     * (e.g. a schedule variant the device does not run) already contain their padding, and are written as they are.
      * @note The compiler schedules are encrypted before writing only if an encryption callback is available.
      */
     void encode(const ov::runtime::hsm::SectionSink& sink) const override;
@@ -190,6 +212,13 @@ public:
      * first place.
      */
     void decrypt(const std::function<std::string(const std::string&)>& decryption_callback);
+
+    /**
+     * @brief Keeps the given object alive as long as the schedules held as tensors, e.g. the tensor the compiled model
+     * was imported from, into which the schedules are views.
+     * @throws ov::Exception if in its current state the object holds a "graph", not tensors.
+     */
+    void retain_schedules_owner(const std::shared_ptr<void>& owner);
 
 private:
     /**

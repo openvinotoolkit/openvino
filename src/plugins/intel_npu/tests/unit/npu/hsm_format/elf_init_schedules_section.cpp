@@ -131,11 +131,38 @@ TEST_F(ELFInitSchedulesSectionTest, CompatibilityReqsSubexpression) {
     ASSERT_EQ(*std::dynamic_pointer_cast<SectionID>(requirements.at(1)).get(), SECOND_REGISTERED_SECTION_ID);
 }
 
-TEST_F(ELFInitSchedulesSectionTest, InvalidStateWrite) {
+/**
+ * @brief The init schedules of a schedule variant that is not imported are held as tensors, and exported again as they
+ * are, encrypted if requested. Their sizes and their number follow them.
+ */
+TEST_F(ELFInitSchedulesSectionTest, ImportedSchedulesWrite) {
     const std::shared_ptr<ELFInitSchedulesSection> section = create_section_using_dummy_content();
-    std::ostringstream stream;
-    // Invalid state. The attribute should have been a graph
-    OV_EXPECT_THROW(section->encode(create_generic_section_sink(stream)), ov::Exception, _);
+    const auto expected_payload = [](const std::function<std::string(const std::string&)>& transform) {
+        std::string payload;
+        std::vector<uint64_t> sizes;
+        for (const std::string_view schedule : COMPILER_SCHEDULES_CONTENT) {
+            const std::string transformed = transform(std::string(schedule));
+            payload += transformed;
+            sizes.push_back(transformed.size());
+        }
+        for (const uint64_t size : sizes) {
+            payload += std::string(reinterpret_cast<const char*>(&size), sizeof(size));
+        }
+        payload += std::string(reinterpret_cast<const char*>(&TWO_INIT_SCHEDULES_SERIALIZED_VALUE),
+                               sizeof(TWO_INIT_SCHEDULES_SERIALIZED_VALUE));
+        return payload;
+    };
+
+    std::ostringstream plain_stream;
+    OV_ASSERT_NO_THROW(section->encode(create_generic_section_sink(plain_stream)));
+    ASSERT_EQ(plain_stream.str(), expected_payload([](const std::string& schedule) {
+                  return schedule;
+              }));
+
+    section->set_encryption_callback(ov::util::codec_xor);
+    std::ostringstream encrypted_stream;
+    OV_ASSERT_NO_THROW(section->encode(create_generic_section_sink(encrypted_stream)));
+    ASSERT_EQ(encrypted_stream.str(), expected_payload(ov::util::codec_xor));
 }
 
 TEST_F(ELFInitSchedulesSectionTest, DecryptThrowsIfMissingCallback) {
