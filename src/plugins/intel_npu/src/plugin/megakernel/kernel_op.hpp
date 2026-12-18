@@ -13,9 +13,9 @@ namespace intel_npu::megakernel {
 // The type name is the <CustomLayer name> of the kernel's XML and the op's unique id for the NPU compiler.
 inline constexpr const char* kKernelOpName = "PrebuiltKernel";
 
-// The op a prebuilt kernel is launched through: one u8 input (the kernel's control block), one u8 output of the input's
-// shape. It has no attributes on purpose: the compiler appends every scalar attribute to the kernel parameters before
-// the tile and SHAVE counts and the DMA release descriptors, which the kernel wrapper reads at fixed offsets.
+// The op a prebuilt kernel is launched through: one u8 input (the launch list), one u8 output of the input's shape (a
+// fence). It has no attributes on purpose: the compiler appends every scalar attribute to the kernel parameters before
+// the tile and SHAVE counts and the DMA release descriptors, which the kernel's entry reads at fixed offsets.
 class PrebuiltKernel : public ov::op::Op {
 public:
     // OPENVINO_OP(kKernelOpName) with the precomputed hash of the type info cleared. The NPU compiler beside the

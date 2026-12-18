@@ -24,7 +24,6 @@ auto compiled = core.compile_model(model, "NPU", props);
 | | |
 |---|---|
 | `ENABLE_INTEL_NPU_MEGAKERNEL` | Builds `src/plugin/megakernel/` into the plugin. Default `OFF`. |
-| `NPU_KERNEL_WRAPPER_INCLUDE` | Directory with `kernel_wrapper_defines.hpp`, the header of the kernel wrapper that the kernels are linked with. Required when the option is on. |
 | NPU compiler | One that accepts the private property `NPU_MAX_COMPILER_BARRIERS` (see [Launch](#launch)). |
 
 ## Architecture
@@ -53,7 +52,7 @@ flowchart TB
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
 | `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
 | `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
-| `GraphDevice`, `GraphKernel`, `GraphLaunch` | `graph_device.hpp` | The device as the path uses it. The NPU implementation is in `gc_npu_device.*` (it launches kernels linked with the Generic Compute kernel wrapper); everything above it runs on any implementation (the unit tests use one on the host). |
+| `GraphDevice`, `GraphKernel`, `GraphLaunch` | `graph_device.hpp` | The device as the path uses it. The NPU implementation is in `npu_device.*` (it launches kernels built for the launch ABI `compiler_list_v1`); everything above it runs on any implementation (the unit tests use one on the host). |
 | `Manifest` | `manifest.*` | A strict `model.json` reader (nlohmann/json): whatever the plugin cannot run is refused by the field's name. |
 | `PrebuiltKernel` | `kernel_op.hpp` | The one-op graph around a kernel that the NPU compiler compiles. |
 
@@ -129,9 +128,7 @@ state from the session). Every other parameter is a named buffer.
 ## Launch
 
 Each kernel is compiled **once**, by the NPU compiler, into a one-op graph around the prebuilt ELF (an `ExternalKernel`:
-`PREBUILT`, DMA, tiling `REPEATED`, a CMX scratch of `cmx_budget_bytes`). A launch fills the kernel wrapper's control
-block and runtime memory (parameters as device addresses, the kernel's argument data per SHAVE) and runs the infer request
-of that graph.
+`PREBUILT`, DMA, tiling `REPEATED`, a CMX scratch of `cmx_budget_bytes`). The kernel's launch ABI is `compiler_list_v1` (`launch_abi.hpp`; the DSL's `runtime/contract/launch_abi.hpp`): the graph has one input, the **launch list** (a count and the device address of every parameter: the config block, the layer table, the weights, the shared scratch, the token buffer, the logits, the status area), and one output, a fence the kernel does not touch; the kernel's entry builds its parameters from the list. A graph tensor of an `ExternalKernel` is reached by DMA only (measured on PTL 5010: a SHAVE that loads from or stores to the address the compiler gives for one faults), so the buffers the kernel reads and writes directly cannot be graph tensors. A launch writes the list and runs the infer request of that graph. An ELF carries the string `npudsl-launch-abi:compiler_list_v1`; one without it is refused.
 
 - **Barriers.** The kernels program hardware barriers themselves, so the compiler has to leave them alone. The plugin
   passes the private property `NPU_MAX_COMPILER_BARRIERS=N` to the compiler, where `N` is `target.first_kernel_barrier`
@@ -186,8 +183,7 @@ models.
 
 - Only the contract of the layer table exists. Another kernel contract needs its own part of the manifest and its own
   class beside `TableContract`; the manifest still holds the types of the layer table.
-- The kernel wrapper's control block and runtime memory are the launch interface between the plugin and the kernels. The
-  plugin includes the wrapper's header from outside this repository (`NPU_KERNEL_WRAPPER_INCLUDE`); a launch interface
-  that the package or the plugin states itself is the way to remove that dependency.
+- The weights, the KV pages and the shared scratch are still reached by device addresses (the launch list and the layer
+  table), not as graph tensors: the compiler does not know them, and a tensor above 2 GB is not tried yet.
 - The format string `npudsl-model` is that of the package exporter, which lives in another repository.
 - Needs an NPU compiler with `NPU_MAX_COMPILER_BARRIERS`; the compilers released so far do not have it.

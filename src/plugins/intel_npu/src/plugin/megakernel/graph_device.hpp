@@ -39,7 +39,7 @@ public:
 };
 
 // The device as the megakernels use it: memory the device can address, and kernels. The NPU is one implementation
-// (gc_npu_device.hpp); the Package, Session and the kernel contract know only this interface.
+// (npu_device.hpp); the Package, Session and the kernel contract know only this interface.
 class GraphDevice {
 public:
     virtual ~GraphDevice() = default;

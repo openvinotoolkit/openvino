@@ -14,7 +14,7 @@
 namespace intel_npu::megakernel {
 
 // The NPU: each kernel is compiled once into a one-op ExternalKernel graph by the NPU compiler, through `core`, and
-// launched through the Generic Compute kernel wrapper.
-DeviceFactory gcNpuDeviceFactory(ov::ICore* core);
+// launched with a list of device addresses (launch ABI compiler_list_v1, launch_abi.hpp).
+DeviceFactory npuDeviceFactory(ov::ICore* core);
 
 }  // namespace intel_npu::megakernel
