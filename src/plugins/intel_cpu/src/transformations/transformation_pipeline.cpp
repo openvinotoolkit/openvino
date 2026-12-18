@@ -21,6 +21,7 @@
 #include "low_precision/qdq_stripping.hpp"
 #include "low_precision/quantization_details.hpp"
 #include "nodes/fullyconnected.h"
+#include "nodes/gather.h"
 #include "nodes/rms_norm.h"
 #include "openvino/core/descriptor/tensor.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -503,11 +504,7 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     const bool useLpt = !defaultPrecisions.empty();
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager,
                              ov::pass::CompressedGatherTransformation,
-                             std::vector<ov::element::Type>{ov::element::u8,
-                                                            ov::element::i8,
-                                                            ov::element::u4,
-                                                            ov::element::i4,
-                                                            ov::element::u3});
+                             ov::intel_cpu::node::Gather::getSupportedCompressedWeightsTypes());
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::MarkShapeOfSubgraphs);
     // We need to fuse Transpose to MatMul to have a simpler callback for the next transformation
     CPU_REGISTER_PASS_X64(decompression_handling_manager, ov::pass::TransposeMatMul);

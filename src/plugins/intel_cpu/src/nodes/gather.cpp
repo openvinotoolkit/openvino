@@ -40,6 +40,7 @@
 #include "ov_ops/gather_compressed.hpp"
 #include "selective_build.h"
 #include "shape_inference/custom/gather.hpp"
+#include "utils/bit_util.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 #include "utils/ngraph_utils.hpp"
@@ -53,6 +54,10 @@
 using namespace dnnl::impl::cpu;
 
 namespace ov::intel_cpu::node {
+
+ov::element::TypeVector Gather::getSupportedCompressedWeightsTypes() {
+    return {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3};
+}
 
 bool Gather::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept {
     try {
@@ -192,13 +197,8 @@ void Gather::initSupportedPrimitiveDescriptors() {
         }
     }
     if (compressed) {
-        // gatherCompressed support input precision (u3/u4/i4/u8/i8) to output precision (f16/bf16/f32).
-        if (none_of(dataPrecision,
-                    ov::element::u8,
-                    ov::element::u4,
-                    ov::element::i8,
-                    ov::element::i4,
-                    ov::element::u3)) {
+        // gatherCompressed decompresses getSupportedCompressedWeightsTypes() to output precision (f16/bf16/f32).
+        if (!contains(getSupportedCompressedWeightsTypes(), dataPrecision)) {
             dataPrecision = ov::element::f32;
         }
 
@@ -761,9 +761,7 @@ void Gather::execCompressedLowBit() {
         } else {
             for (size_t i = 0; i < betweenBatchAndAxisSize; i++) {
                 size_t dstIdx = c2 + specIdxAndAfterAxSize * i;
-                for (size_t p = 0; p < afterAxisSize; p++) {
-                    dstData[dstIdx] = 0;
-                }
+                std::fill_n(dstData + dstIdx, afterAxisSize, OUT_TYPE{0});
             }
         }
     });
@@ -846,9 +844,7 @@ void Gather::execCompressed8Bit() {
         } else {
             for (size_t i = 0; i < betweenBatchAndAxisSize; i++) {
                 size_t dstIdx = c2 + specIdxAndAfterAxSize * i;
-                for (size_t p = 0; p < afterAxisSize; p++) {
-                    dstData[dstIdx] = 0;
-                }
+                std::fill_n(dstData + dstIdx, afterAxisSize, OUT_TYPE{0});
             }
         }
     });
@@ -877,16 +873,8 @@ int8_t Gather::get_u4(const uint8_t* src, size_t idx) {
     return static_cast<int8_t>(val & 0xF);
 }
 
-// u3 is tightly packed LSB first
 int8_t Gather::get_u3(const uint8_t* src, size_t idx) {
-    const size_t bit = idx * 3;
-    const size_t shift = bit & 7;
-    const uint8_t* byte = src + (bit >> 3);
-    uint32_t bits = byte[0];
-    if (shift > 5) {
-        bits |= static_cast<uint32_t>(byte[1]) << 8;
-    }
-    return static_cast<int8_t>((bits >> shift) & 0x7);
+    return static_cast<int8_t>(ov::util::bit::get_u3(src, idx));
 }
 
 struct ExecCompressedContext {
@@ -929,7 +917,10 @@ private:
         case ov::element::u3:
             return ctx.node->execCompressedLowBit<OUT_PRECISION, Gather::get_u3>();
         default:
-            break;
+            OPENVINO_THROW("Gather node with name '",
+                           ctx.node->getName(),
+                           "' has unsupported compressed data precision: ",
+                           ctx.inType);
         }
     }
 };
