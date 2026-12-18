@@ -495,6 +495,7 @@ Manifest parseManifest(const std::string& source) {
         }
     }
 
+    std::set<std::string> unusedStages;  // kernels of pipeline.prefill_full: in the package, not run by the plugin
     if (root.contains("pipeline")) {
         const auto& pipeline = root.at("pipeline");
         for (const auto& item : object(pipeline, "pipeline").items()) {
@@ -503,6 +504,12 @@ Manifest parseManifest(const std::string& source) {
             if (name == "type") {
                 if (text(item.value(), pf) != "llm") {
                     bad(pf, "only llm is supported");
+                }
+            } else if (name == "prefill_full") {
+                // another way in for a long prompt, run by stage kernels of its own: the plugin does not use it, and
+                // does not read the stages
+                for (const auto& stage : array(key(item.value(), "stages", pf), pf + ".stages")) {
+                    unusedStages.insert(text(stage, pf + ".stages"));
                 }
             } else if (name == "prefill_kv_only") {
                 if (!item.value().is_boolean()) {
@@ -536,14 +543,16 @@ Manifest parseManifest(const std::string& source) {
                     m.kvRing[ring.key()] = r;
                 }
             } else {
-                bad(pf, "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap and kv_ring are)");
+                bad(pf,
+                    "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap, kv_ring and prefill_full "
+                    "are)");
             }
         }
     }
 
     const auto& kernels = key(root, "kernels", "kernels");
     for (const auto& item : object(kernels, "kernels").items()) {
-        if (item.key() != "decode" && item.key() != "prefill") {
+        if (item.key() != "decode" && item.key() != "prefill" && unusedStages.count(item.key()) == 0) {
             bad("kernels." + item.key(), "only decode and prefill kernels are supported");
         }
     }

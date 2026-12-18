@@ -266,6 +266,32 @@ TEST(MegakernelManifestKinds, AStateThatIsNotPagedIsRead) {
     EXPECT_FALSE(m.perLayer[1].paged);
 }
 
+TEST(MegakernelManifestKinds, TheStagesOfAnOptionalFullPrefillAreInThePackageAndNotRun) {
+    const auto withStages = replaceFirst(
+        replaceFirst(kindsFixtureJson(),
+                     R"("prefill_kv_only":true,)",
+                     R"("prefill_kv_only":true,"prefill_full":{"stages":["pf_a","pf_b"],"max_tokens":4},)"),
+        R"("kernels":{)",
+        R"("kernels":{"pf_a":{"name":"x"},"pf_b":{},)");
+    const Manifest m = parseManifest(withStages);
+    EXPECT_EQ(m.decode.name, "decode");
+    EXPECT_EQ(m.prefill.name, "prefill");
+    // a kernel that no pipeline option names is still refused
+    const auto other = replaceFirst(kindsFixtureJson(), R"("kernels":{)", R"("kernels":{"other":{},)");
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(other);
+                }),
+                HasSubstr("kernels.other"));
+    // the stages have to be listed
+    const auto noStages = replaceFirst(kindsFixtureJson(),
+                                       R"("prefill_kv_only":true,)",
+                                       R"("prefill_kv_only":true,"prefill_full":{"max_tokens":4},)");
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(noStages);
+                }),
+                HasSubstr("pipeline.prefill_full"));
+}
+
 struct KindsRefused {
     const char* what;
     const char* from;
