@@ -29,7 +29,8 @@ protected:
         std::unordered_map<int, dnnl::memory> args;
 
         const bool is_dynamic = this->is_dynamic();
-        const bool gemm_with_bias = instance.inputs_memory_count() == 3;
+        const bool gemm_with_bias = instance.inputs_memory_count() == 3 &&
+                                    instance.get_typed_desc<gemm>()->beta != 0.0f;
 
         dnnl::memory::desc in0_md = _pd.src_desc();
         dnnl::memory::desc in1_md = _pd.weights_desc(0);
@@ -178,7 +179,7 @@ protected:
         auto out_l = impl_params.get_output_layout();
 
         std::vector<layout> in_layouts { impl_params.get_input_layout(0), impl_params.get_input_layout(1) };
-        if (gemm_with_bias) {
+        if (prim->dependencies().size() == 3) {
             in_layouts.emplace_back(impl_params.get_input_layout(2));
         }
         in_layouts = gemm_inst::transform_input_layouts(prim, in_layouts, impl_params.get_program().is_new_shape_infer());
@@ -351,7 +352,7 @@ protected:
                                                                                        const dnnl::primitive_attr& attr = dnnl::primitive_attr()) {
         auto& engine = impl_params.prog->get_engine();
         auto prim = impl_params.typed_desc<gemm>();
-        auto gemm_with_bias = prim->dependencies().size() == 3;
+        const bool gemm_with_bias = prim->dependencies().size() == 3 && prim->beta != 0.0f;
 
         dnnl::memory::data_type in0_dt;
         dnnl::memory::data_type in1_dt;
@@ -399,7 +400,7 @@ public:
 
         const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ob.getKernelImplParams());
         auto prim = impl_params->typed_desc<gemm>();
-        bool gemm_with_bias = prim->dependencies().size() == 3;
+        const bool gemm_with_bias = prim->dependencies().size() == 3 && prim->beta != 0.0f;
 
         ob << gemm_with_bias;
 
