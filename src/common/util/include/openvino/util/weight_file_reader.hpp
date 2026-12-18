@@ -28,7 +28,7 @@ class WeightFileReader {
 public:
     enum class Mode {
         BUFFERED,  ///< Reads through the OS page cache.
-        DIRECT     ///< Bypasses the page cache (Linux O_DIRECT); requires filesystem support.
+        DIRECT     ///< Bypasses the page cache (O_DIRECT, macOS F_NOCACHE, Windows FILE_FLAG_NO_BUFFERING).
     };
 
     /** @brief Default O_DIRECT alignment of the file offset, length and staging buffer. */

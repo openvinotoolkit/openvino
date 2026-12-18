@@ -16,6 +16,7 @@
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "intel_gpu/runtime/stream.hpp"
 #include "lru_cache.hpp"
+#include "openvino/util/log.hpp"
 #include "openvino/util/memory.hpp"
 #include "openvino/util/parallel_io.hpp"
 #include "openvino/util/weight_file_reader.hpp"
@@ -149,18 +150,33 @@ private:
                 std::streamoff file_size = 0;
                 ov::util::get_file_handle_and_size(_weights_path, 0, _shared_handle, file_size);
                 _file_size = static_cast<size_t>(file_size);
-            } else if (const auto depth = read_queue_depth()) {
-                ov::util::WeightReadQueue::Options options;
-                options.mode = weight_io_mode();
-                options.max_inflight = depth;
-                _queue = ov::util::WeightReadQueue::shared(_weights_path, options);
-                _file_size = _queue->size();
             } else {
-                _reader = std::make_unique<ov::util::WeightFileReader>(_weights_path, weight_io_mode());
-                _file_size = _reader->size();
+                try {
+                    open_reader(weight_io_mode());
+                } catch (const std::runtime_error& error) {
+                    if (weight_io_mode() != ov::util::WeightFileReader::Mode::DIRECT) {
+                        throw;
+                    }
+                    // Same bytes through the page cache, e.g. on filesystems without direct I/O such as tmpfs
+                    OPENVINO_WARN("[GPU] MoE offload reads ", _weights_path, " buffered: ", error.what());
+                    open_reader(ov::util::WeightFileReader::Mode::BUFFERED);
+                }
             }
             _opened = true;
         });
+    }
+
+    void open_reader(ov::util::WeightFileReader::Mode mode) {
+        if (const auto depth = read_queue_depth()) {
+            ov::util::WeightReadQueue::Options options;
+            options.mode = mode;
+            options.max_inflight = depth;
+            _queue = ov::util::WeightReadQueue::shared(_weights_path, options);
+            _file_size = _queue->size();
+        } else {
+            _reader = std::make_unique<ov::util::WeightFileReader>(_weights_path, mode);
+            _file_size = _reader->size();
+        }
     }
 
     std::filesystem::path _weights_path;

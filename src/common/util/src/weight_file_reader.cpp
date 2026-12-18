@@ -4,30 +4,38 @@
 
 #include "openvino/util/weight_file_reader.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
+#include "openvino/util/memory.hpp"
 #include "openvino/util/parallel_io.hpp"
 
-#ifdef __linux__
+#ifdef _WIN32
+// clang-format off
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+// clang-format on
+#else
 #    include <fcntl.h>
-#    include <sys/stat.h>
 #    include <unistd.h>
 #endif
 
 namespace ov::util {
 namespace {
 
-#ifdef __linux__
 struct AlignedFree {
     void operator()(char* ptr) const noexcept {
-        std::free(ptr);
+        aligned_free(ptr);
     }
 };
 
@@ -36,43 +44,124 @@ char* direct_staging(size_t bytes) {
     thread_local std::unique_ptr<char, AlignedFree> buffer;
     thread_local size_t capacity = 0;
     if (capacity < bytes) {
-        void* raw = nullptr;
-        if (::posix_memalign(&raw, WeightFileReader::direct_alignment, bytes) != 0) {
+        auto* raw = static_cast<char*>(aligned_alloc(bytes, WeightFileReader::direct_alignment));
+        if (raw == nullptr) {
             throw std::bad_alloc();
         }
-        buffer.reset(static_cast<char*>(raw));
+        buffer.reset(raw);
         capacity = bytes;
     }
     return buffer.get();
 }
+
+std::string last_error() {
+#ifdef _WIN32
+    return "error " + std::to_string(GetLastError());
+#else
+    return std::strerror(errno);
 #endif
+}
+
+FileHandle open_for_mode(const std::filesystem::path& path, WeightFileReader::Mode mode) {
+#ifdef _WIN32
+    // Overlapped, so that threads sharing the handle read concurrently instead of one after another
+    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
+    if (mode == WeightFileReader::Mode::DIRECT) {
+        flags |= FILE_FLAG_NO_BUFFERING;
+    }
+    return CreateFileW(path.native().c_str(),
+                       GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       nullptr,
+                       OPEN_EXISTING,
+                       flags,
+                       nullptr);
+#elif defined(O_DIRECT) || defined(F_NOCACHE)
+    return open_file(path, mode == WeightFileReader::Mode::DIRECT ? FileMode::READ | FileMode::DIRECT : FileMode::READ);
+#else
+    if (mode == WeightFileReader::Mode::DIRECT) {
+        errno = ENOTSUP;
+        return invalid_handle;
+    }
+    return open_file(path, FileMode::READ);
+#endif
+}
+
+// Reads up to `bytes` at `offset`, returning how many arrived (0 at the end of the file), or nothing if
+// `dst` is memory the kernel cannot DMA into, such as USM host memory of a GPU driver.
+std::optional<size_t> read_some(FileHandle handle,
+                                char* dst,
+                                size_t bytes,
+                                size_t offset,
+                                const std::filesystem::path& path) {
+#ifdef _WIN32
+    struct Event {
+        HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ~Event() {
+            if (handle != nullptr) {
+                CloseHandle(handle);
+            }
+        }
+    };
+    thread_local Event event;
+    if (event.handle == nullptr) {
+        throw std::runtime_error("Cannot create a read completion event: " + last_error());
+    }
+    // Stays a multiple of direct_alignment, as unbuffered reads need
+    constexpr size_t max_request = size_t{1} << 30;
+    OVERLAPPED overlapped = {};
+    overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+    overlapped.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
+    overlapped.hEvent = event.handle;
+    DWORD count = 0;
+    const auto request = static_cast<DWORD>(std::min(bytes, max_request));
+    if ((!ReadFile(handle, dst, request, nullptr, &overlapped) && GetLastError() != ERROR_IO_PENDING) ||
+        !GetOverlappedResult(handle, &overlapped, &count, TRUE)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_HANDLE_EOF) {
+            return 0;
+        }
+        if (error == ERROR_INVALID_USER_BUFFER || error == ERROR_NOACCESS) {
+            return std::nullopt;
+        }
+        throw std::runtime_error("Read failed at offset " + std::to_string(offset) + " of " + path_to_string(path) +
+                                 ": error " + std::to_string(error));
+    }
+    return static_cast<size_t>(count);
+#else
+    for (;;) {
+        const ssize_t count = ::pread(handle, dst, bytes, static_cast<off_t>(offset));
+        if (count >= 0) {
+            return static_cast<size_t>(count);
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EFAULT) {
+            return std::nullopt;
+        }
+        throw std::runtime_error("Read failed at offset " + std::to_string(offset) + " of " + path_to_string(path) +
+                                 ": " + std::strerror(errno));
+    }
+#endif
+}
 
 }  // namespace
 
 WeightFileReader::WeightFileReader(const std::filesystem::path& path, Mode mode) : m_path(path), m_mode(mode) {
-    if (mode == Mode::BUFFERED) {
-        std::streamoff size = 0;
-        get_file_handle_and_size(path, 0, m_handle, size);
-        m_size = static_cast<size_t>(size);
-        return;
+    m_handle = open_for_mode(path, mode);
+    if (m_handle == invalid_handle) {
+        throw std::runtime_error(std::string("Cannot open file ") +
+                                 (mode == Mode::DIRECT ? "for direct reads: " : "for reading: ") +
+                                 path_to_string(path) + ": " + last_error());
     }
-#ifdef __linux__
-    m_handle = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-    if (m_handle == -1) {
-        throw std::runtime_error("Cannot open file with O_DIRECT: " + path_to_string(path) + ": " +
-                                 std::strerror(errno));
-    }
-    struct stat info = {};
-    if (::fstat(m_handle, &info) != 0) {
-        const int error = errno;
-        ::close(m_handle);
+    std::error_code error;
+    m_size = static_cast<size_t>(std::filesystem::file_size(path, error));
+    if (error) {
+        close_file_handle(m_handle);
         m_handle = invalid_handle;
-        throw std::runtime_error("Cannot stat file: " + path_to_string(path) + ": " + std::strerror(error));
+        throw std::runtime_error("Cannot get the size of " + path_to_string(path) + ": " + error.message());
     }
-    m_size = static_cast<size_t>(info.st_size);
-#else
-    throw std::runtime_error("Direct weight file reads are not supported on this platform: " + path_to_string(path));
-#endif
 }
 
 WeightFileReader::~WeightFileReader() {
@@ -87,43 +176,35 @@ void WeightFileReader::read(void* dst, size_t bytes, size_t offset) const {
     if (bytes == 0) {
         return;
     }
-    if (m_mode == Mode::BUFFERED) {
-        if (!positional_read(m_handle, static_cast<char*>(dst), bytes, offset)) {
-            throw std::runtime_error("Failed to read " + std::to_string(bytes) + " bytes at offset " +
-                                     std::to_string(offset) + " from " + path_to_string(m_path));
-        }
-        return;
-    }
-#ifdef __linux__
-    const auto aligned = [](size_t value) {
-        return value % direct_alignment == 0;
-    };
-    // Reads until `needed` bytes are in, asking for whole blocks up to `span`.
-    // Returns false if `buffer` is memory the kernel cannot DMA into, e.g. USM host memory of a GPU driver.
-    const auto read_blocks = [this](char* buffer, size_t needed, size_t span, size_t aligned_offset) {
+    // Reads until `needed` bytes are in, asking for up to `span`; false if `buffer` cannot be a DMA target
+    const auto read_blocks = [this](char* buffer, size_t needed, size_t span, size_t start) {
         size_t done = 0;
         while (done < needed) {
-            const ssize_t count =
-                ::pread(m_handle, buffer + done, span - done, static_cast<off_t>(aligned_offset + done));
-            if (count < 0 && errno == EINTR) {
-                continue;
-            }
-            if (count < 0 && errno == EFAULT) {
+            const auto count = read_some(m_handle, buffer + done, span - done, start + done, m_path);
+            if (!count) {
                 return false;
             }
-            if (count <= 0) {
-                throw std::runtime_error("Direct read failed at offset " + std::to_string(aligned_offset + done) +
-                                         " of " + path_to_string(m_path) +
-                                         (count < 0 ? std::string(": ") + std::strerror(errno) : ": short read"));
+            if (*count == 0) {
+                throw std::runtime_error("Short read at offset " + std::to_string(start + done) + " of " +
+                                         path_to_string(m_path));
             }
-            done += static_cast<size_t>(count);
-            // A partial block before the end would leave the next O_DIRECT request unaligned
-            if (done < needed && done % direct_alignment != 0) {
+            done += *count;
+            // A partial block before the end would leave the next direct request unaligned
+            if (m_mode == Mode::DIRECT && done < needed && done % direct_alignment != 0) {
                 throw std::runtime_error("Direct read returned an unaligned partial block from " +
                                          path_to_string(m_path));
             }
         }
         return true;
+    };
+    if (m_mode == Mode::BUFFERED) {
+        if (!read_blocks(static_cast<char*>(dst), bytes, bytes, offset)) {
+            throw std::runtime_error("Read into an inaccessible buffer from " + path_to_string(m_path));
+        }
+        return;
+    }
+    const auto aligned = [](size_t value) {
+        return value % direct_alignment == 0;
     };
     if (aligned(offset) && aligned(bytes) && aligned(reinterpret_cast<uintptr_t>(dst)) &&
         read_blocks(static_cast<char*>(dst), bytes, bytes, offset)) {
@@ -135,11 +216,9 @@ void WeightFileReader::read(void* dst, size_t bytes, size_t offset) const {
     const size_t span = (needed + direct_alignment - 1) / direct_alignment * direct_alignment;
     char* staging = direct_staging(span);
     if (!read_blocks(staging, needed, span, aligned_offset)) {
-        throw std::runtime_error("Direct read into the staging buffer failed: " + path_to_string(m_path) + ": " +
-                                 std::strerror(EFAULT));
+        throw std::runtime_error("Direct read into the staging buffer failed: " + path_to_string(m_path));
     }
     std::memcpy(dst, staging + prefix, bytes);
-#endif
 }
 
 WeightFileReader::Range WeightFileReader::widened(size_t offset, size_t bytes, const void* buffer) const noexcept {
