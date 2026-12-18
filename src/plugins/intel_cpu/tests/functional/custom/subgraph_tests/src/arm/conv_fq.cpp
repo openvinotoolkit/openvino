@@ -776,7 +776,7 @@ TEST_P(ConvAndFQSdotOc1LptWeightFQ, CompareWithRefs) {
 }
 
 const QuantizationParams sdotOc1LptUniformZpParams{{{-0.32F}, {2.23F}, {-0.32F}, {2.23F}},
-                                                   {{-12.8F}, {12.7F}, {-12.8F}, {12.7F}},
+                                                   {{-16.F}, {15.875F}, {-16.F}, {15.875F}},
                                                    {},
                                                    element::u8,
                                                    false,
