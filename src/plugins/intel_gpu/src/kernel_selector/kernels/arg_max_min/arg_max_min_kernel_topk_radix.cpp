@@ -147,6 +147,7 @@ void SetInternalBuffers(const arg_max_min_params& params, const ChunkConfig& con
 ParamsKey ArgMaxMinKernelTopKRadix::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
+    k.EnableInputDataType(Datatype::BF16);
     k.EnableInputDataType(Datatype::F32);
     k.EnableAllOutputDataType();
     k.EnableInputLayout(DataLayout::bfyx);
@@ -176,13 +177,13 @@ bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
     const auto& params = static_cast<const arg_max_min_params&>(p);
 
     // Radix approach relies on bit manipulation of the IEEE-754 representation
-    if (params.inputs[0].GetDType() != Datatype::F16 && params.inputs[0].GetDType() != Datatype::F32) {
+    const auto input_type = params.inputs[0].GetDType();
+    if (input_type != Datatype::F16 && input_type != Datatype::BF16 && input_type != Datatype::F32) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
-    const size_t sort_size = GetSortSize(params);
-
-    if (sort_size < 2) {
+    // Static empty rows must not reach chunk sizing; dynamic shapes may still use zero placeholders.
+    if (GetSortSize(params) < 2 || (!params.has_dynamic_tensors() && GetOperationNumber(params) == 0)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -249,7 +250,7 @@ JitConstants ArgMaxMinKernelTopKRadix::GetJitConstants(const arg_max_min_params&
     jit.AddConstant(MakeJitConstant("NUM_BUCKETS", kNumBuckets));
     jit.AddConstant(MakeJitConstant("BUCKET_GROUP_SIZE", kBucketGroupSize));
     jit.AddConstant(MakeJitConstant("TIE_GROUP_SIZE", kTieGroupSize));
-    jit.AddConstant(MakeJitConstant("SORTABLE_BITS", params.inputs[0].GetDType() == Datatype::F16 ? 16 : 32));
+    jit.AddConstant(MakeJitConstant("SORTABLE_BITS", params.inputs[0].GetDType() == Datatype::F32 ? 32 : 16));
 
     // PADDED_K: next power of 2 >= TOP_K (for bitonic sort)
     size_t padded_k = 1;
@@ -329,7 +330,11 @@ KernelsPriority ArgMaxMinKernelTopKRadix::GetKernelsPriority(const Params& p) co
     // For small sort sizes, and for k=1 (pure argmax/argmin) below 1024 values,
     // the axis kernel's simple reduction is more efficient — especially when there
     // are many independent operations that amplify per-WG overhead.
-    if (sort_size < 256 || (params.topK == 1 && sort_size < 1024)) {
+    // BF16 is excluded from the k=1 rule: the axis kernel scans BF16 rows linearly for k=1,
+    // so radix is already faster from 128 values.
+    const bool bf16 = params.inputs[0].GetDType() == Datatype::BF16;
+    const size_t min_radix_sort_size = (bf16 && params.topK == 1) ? 128 : 256;
+    if (sort_size < min_radix_sort_size || (params.topK == 1 && sort_size < 1024 && !bf16)) {
         return FORCE_PRIORITY_5;
     }
 
