@@ -47,6 +47,7 @@
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/runtime/trace_model_info_utils.hpp"
 #include "openvino/util/env_util.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/mmap_object.hpp"
@@ -138,6 +139,8 @@ private:
 };
 
 void set_gpu_user_properties(ExecutionConfig& config, ov::AnyMap properties) {
+    // Not an execution option: the plugin applies the model name to the compiled model itself.
+    properties.erase(ov::trace_model_info.name());
     // Keep the transition switch writable without accepting other internal options.
     if (auto hsm = properties.extract(ov::intel_gpu::export_hsm_format.name()); !hsm.empty()) {
         config.set_user_property({{hsm.key(), hsm.mapped()}}, OptionVisibility::RELEASE_INTERNAL);
@@ -366,9 +369,13 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     ExecutionConfig config = m_configs_map.at(device_id);
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
+    const auto model_name = ov::util::get_trace_model_name(user_config);
     set_gpu_user_properties(config, std::move(user_config));
 
     auto transformed_model = clone_and_transform_model(model, config, context);
+    if (model_name) {
+        transformed_model->set_friendly_name(*model_name);
+    }
 
     config.finalize(context.get(), transformed_model.get());
 
@@ -398,9 +405,13 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     ExecutionConfig config = m_configs_map.at(device_id);
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
+    const auto model_name = ov::util::get_trace_model_name(user_config);
     set_gpu_user_properties(config, std::move(user_config));
 
     auto transformed_model = clone_and_transform_model(model, config, context_impl);
+    if (model_name) {
+        transformed_model->set_friendly_name(*model_name);
+    }
 
     config.finalize(context_impl.get(), transformed_model.get());
 
@@ -565,6 +576,7 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
 
     config_properties.erase(ov::hint::compiled_blob.name());
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
+    const auto model_name = ov::util::get_trace_model_name(config_properties);
     ExecutionConfig config = configs.at(device_id);
     set_gpu_user_properties(config, std::move(config_properties));
 
@@ -649,7 +661,8 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
                                            context_impl,
                                            config,
                                            loaded_from_cache,
-                                           weight_sharing_context);
+                                           weight_sharing_context,
+                                           model_name);
 }
 }  // namespace
 
@@ -713,6 +726,9 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
     }
     if (name == ov::internal::caching_properties) {
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
+    }
+    if (name == ov::trace_model_info) {
+        return {};  // write-only
     }
 
     ov::AnyMap actual_runtime_info;
@@ -1030,6 +1046,7 @@ std::vector<ov::PropertyName> Plugin::get_supported_properties() {
         ov::PropertyName{ov::cache_encryption_callbacks.name(), PropertyMutability::WO},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::model.name(), PropertyMutability::WO},
+        ov::PropertyName{ov::trace_model_info.name(), PropertyMutability::WO},
         ov::PropertyName{ov::intel_gpu::offload_ratio.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::config_file.name(), PropertyMutability::RW},
     };

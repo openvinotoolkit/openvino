@@ -170,7 +170,7 @@ protected:
      *
      * @param name New model name
      */
-    virtual void set_model_name(std::string_view name);
+    void set_model_name(std::string_view name);
 
     /**
      * @brief Method creates infer request implementation

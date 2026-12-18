@@ -128,6 +128,8 @@ Configuration::Configuration(const ov::AnyMap& config, const Configuration& defa
             cache_mode = value.as<CacheMode>();
         } else if (ov::template_plugin::export_hsm_format == key) {
             export_hsm_format = value.as<bool>();
+        } else if (ov::trace_model_info == key) {
+            // applied to the model by the plugin
         } else if (throwOnUnsupported) {
             OPENVINO_THROW("Property was not found: ", key);
         }
@@ -179,6 +181,8 @@ ov::Any Configuration::Get(const std::string& name) const {
         return 4096;  // page size in bytes
     } else if (name == ov::template_plugin::export_hsm_format || name == ov::internal::emit_hsm_format) {
         return export_hsm_format;
+    } else if (name == ov::trace_model_info) {
+        return {};  // write-only
     } else {
         OPENVINO_THROW("Property was not found: ", name);
     }

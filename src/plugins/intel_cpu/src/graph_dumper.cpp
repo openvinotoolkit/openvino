@@ -283,8 +283,8 @@ void serialize(const Graph& graph) {
     //   modelA (any stream) -> exec_0_A.xml
     //   modelB (any stream) -> exec_1_B.xml
     static std::unordered_map<std::string, size_t> numPerModel;
-    auto modelName = graph.GetFullName();
-    formatNodeName(modelName);  // a model id like 'org/model' must not create directories or escape the path
+    auto modelName = graph.GetName();
+    formatNodeName(modelName);  // a model name like 'org/model' must not create directories or escape the path
     const auto idx = numPerModel.emplace(modelName, numPerModel.size()).first->second;
     const auto fileName = p.stem().string() + "_" + std::to_string(idx) + "_" + modelName + ext.string();
     const auto filePath = p.parent_path() / fileName;
@@ -370,8 +370,8 @@ void summary_perf(const Graph& graph) {
     }
 
     std::cout << "======= ENABLE_DEBUG_CAPS:OV_CPU_SUMMARY_PERF ======" << '\n';
-    std::cout << "Summary of " << graph.GetFullName() << " @"
-              << std::hash<uint64_t>{}(reinterpret_cast<uint64_t>(&graph)) << '\n';
+    std::cout << "Summary of " << graph.GetName() << " @" << std::hash<uint64_t>{}(reinterpret_cast<uint64_t>(&graph))
+              << '\n';
     std::cout << "     Total(us): " << total << '\n';
     std::cout << " Total_avg(us): " << static_cast<uint64_t>(total_avg) << '\n';
     {

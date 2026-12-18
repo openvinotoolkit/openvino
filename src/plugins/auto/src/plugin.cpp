@@ -319,6 +319,8 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
         return decltype(ov::internal::supported_properties)::value_type{};
     } else if (name == ov::device::full_name) {
         return decltype(ov::device::full_name)::value_type {get_device_name()};
+    } else if (name == ov::trace_model_info) {
+        return {};  // write-only
     } else if (name == ov::device::capabilities.name()) {
         if (arguments.count(ov::device::priorities.name())) {
             // By default, all devices are assumed to support caching ability when Core checks caching ability for AUTO.

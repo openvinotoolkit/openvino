@@ -56,6 +56,7 @@
 #include "openvino/runtime/threading/cpu_message.hpp"
 #include "openvino/runtime/threading/executor_manager.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
+#include "openvino/runtime/trace_model_info_utils.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "sigstack_manager.h"
@@ -373,6 +374,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     const auto& config = orig_config;
     const std::shared_ptr<ov::Model> cloned_model = model->clone();
+    if (const auto model_name = ov::util::get_trace_model_name(config)) {
+        cloned_model->set_friendly_name(*model_name);
+    }
     Config::ModelType modelType = getModelType(model);
     DEBUG_LOG(PrintableModel(*cloned_model, "org_"));
 
@@ -558,6 +562,10 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         return decltype(ov::weights_path)::value_type(std::string(""));
     }
 
+    if (name == ov::trace_model_info) {
+        return {};  // write-only
+    }
+
     if (name == ov::enable_weightless) {
         return decltype(ov::enable_weightless)::value_type{engConfig.enableWeightless};
     }
@@ -622,7 +630,8 @@ ov::Any Plugin::get_ro_property(const std::string& name, [[maybe_unused]] const 
                                                    RW_property(ov::value_cache_group_size.name()),
                                                    RW_property(ov::enable_weightless.name())};
 
-        std::vector<ov::PropertyName> wo_properties{WO_property(ov::weights_path.name())};
+        std::vector<ov::PropertyName> wo_properties{WO_property(ov::weights_path.name()),
+                                                    WO_property(ov::trace_model_info.name())};
 
         std::vector<ov::PropertyName> supportedProperties;
         supportedProperties.reserve(roProperties.size() + rwProperties.size() + wo_properties.size());
@@ -926,6 +935,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::deserialize_model(ModelDeserializerB
                                                               const ov::AnyMap& config) const {
     std::shared_ptr<ov::Model> model;
     deserializer >> model;
+    if (const auto model_name = ov::util::get_trace_model_name(config)) {
+        model->set_friendly_name(*model_name);
+    }
 
     auto _config = config;
     Config conf = engConfig;

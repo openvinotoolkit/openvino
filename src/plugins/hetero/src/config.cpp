@@ -6,6 +6,7 @@
 
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/trace_model_info_utils.hpp"
 #include "properties.hpp"
 
 using namespace ov::hetero;
@@ -14,6 +15,8 @@ Configuration::Configuration() {}
 
 Configuration::Configuration(const ov::AnyMap& config, const Configuration& defaultCfg, bool throwOnUnsupported) {
     *this = defaultCfg;
+    // The model name applies only to the current compile or import call.
+    model_name.reset();
 
     for (const auto& it : config) {
         const auto& key = it.first;
@@ -45,6 +48,8 @@ Configuration::Configuration(const ov::AnyMap& config, const Configuration& defa
                                ov::hetero::export_hsm_format.name(),
                                ". Expected only true/false.");
             }
+        } else if (ov::trace_model_info == key) {
+            model_name = ov::util::get_trace_model_name(ov::AnyMap{{key, value}});
         } else {
             if (throwOnUnsupported)
                 OPENVINO_THROW("Property was not found: ", key);
@@ -60,6 +65,8 @@ ov::Any Configuration::get(const std::string& name) const {
         return {modelDistributionPolicy};
     } else if (name == ov::hetero::export_hsm_format) {
         return {export_hsm_format};
+    } else if (name == ov::trace_model_info) {
+        return {};  // write-only
     } else {
         OPENVINO_THROW("Property was not found: ", name);
     }

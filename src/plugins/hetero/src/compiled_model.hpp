@@ -67,7 +67,7 @@ private:
     void export_container(std::ostream& model_stream) const;
     void import_container(const ov::runtime::hsm::Reader& reader, const HsmBlobSource& source);
 
-    ov::AnyMap get_load_config(const std::string& device) const;
+    ov::AnyMap get_load_config(const std::string& device, size_t submodel_index) const;
 
     Configuration m_cfg;
     const bool m_loaded_from_cache;

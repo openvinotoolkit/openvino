@@ -5,6 +5,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
 
 #include "openvino/runtime/properties.hpp"
@@ -41,6 +42,8 @@ struct Configuration {
     EncryptionCallbacks encryption_callbacks;
 
     bool export_hsm_format = false;
+
+    std::optional<std::string> model_name;
 
     ov::AnyMap device_properties;
 };

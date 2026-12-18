@@ -22,7 +22,8 @@ namespace autobatch_plugin {
 std::vector<ov::PropertyName> supported_configKeys = {
     ov::PropertyName{ov::device::priorities.name(), ov::PropertyMutability::RW},
     ov::PropertyName{ov::auto_batch_timeout.name(), ov::PropertyMutability::RW},
-    ov::PropertyName{ov::enable_profiling.name(), ov::PropertyMutability::RW}};
+    ov::PropertyName{ov::enable_profiling.name(), ov::PropertyMutability::RW},
+    ov::PropertyName{ov::trace_model_info.name(), ov::PropertyMutability::WO}};
 
 inline ov::AnyMap merge_properties(ov::AnyMap config, const ov::AnyMap& user_config) {
     for (auto&& kvp : user_config) {

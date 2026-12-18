@@ -44,6 +44,7 @@ TEST_F(OVClassConfigTestCPU, smoke_PluginAllSupportedPropertiesAreAvailable) {
         RO_property(ov::compatibility_check.name()),
         // Write only
         WO_property(ov::weights_path.name()),
+        WO_property(ov::trace_model_info.name()),
         // read write
         RW_property(ov::num_streams.name()),
         RW_property(ov::inference_num_threads.name()),

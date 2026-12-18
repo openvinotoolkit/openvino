@@ -17,6 +17,7 @@
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/runtime/trace_model_info_utils.hpp"
 #include "openvino/util/common_util.hpp"
 #include "openvino/util/file_util.hpp"
 #include "remote_context.hpp"
@@ -88,6 +89,14 @@ bool consume_cache_import_hints(ov::AnyMap& properties) {
     }
     properties.erase(ov::hint::compiled_blob.name());
     return loaded_from_cache;
+}
+
+// Sets the model name from ov::trace_model_info as the model friendly name.
+std::shared_ptr<ov::Model> apply_model_name(std::shared_ptr<ov::Model> model, const ov::AnyMap& properties) {
+    if (const auto model_name = ov::util::get_trace_model_name(properties)) {
+        model->set_friendly_name(*model_name);
+    }
+    return model;
 }
 
 std::shared_ptr<ov::Model> get_ov_model_from_blob(const ov::template_plugin::Plugin& plugin,
@@ -286,7 +295,7 @@ std::shared_ptr<ov::ICompiledModel> ov::template_plugin::Plugin::compile_model(
     fullConfig.threads_per_stream = streamsExecutorConfig.get_threads_per_stream();
 
     return std::make_shared<CompiledModel>(
-        model->clone(),
+        apply_model_name(model->clone(), properties),
         shared_from_this(),
         context,
         fullConfig.exclusive_async_requests
@@ -345,7 +354,7 @@ std::shared_ptr<ov::ICompiledModel> ov::template_plugin::Plugin::import_model(
 
     const auto task_executor = get_executor_manager()->get_idle_cpu_streams_executor(
         ov::threading::IStreamsExecutor::Config::make_default_multi_threaded(config.streams_executor_config));
-    return std::make_shared<CompiledModel>(ov_model,
+    return std::make_shared<CompiledModel>(apply_model_name(ov_model, properties),
                                            shared_from_this(),
                                            context,
                                            task_executor,
@@ -378,7 +387,7 @@ std::shared_ptr<ov::ICompiledModel> ov::template_plugin::Plugin::import_model(
         const auto executor = get_executor_manager()->get_idle_cpu_streams_executor(
             ov::threading::IStreamsExecutor::Config::make_default_multi_threaded(
                 imported_config.streams_executor_config));
-        return std::make_shared<CompiledModel>(imported_model,
+        return std::make_shared<CompiledModel>(apply_model_name(imported_model, properties),
                                                shared_from_this(),
                                                context,
                                                executor,
@@ -486,6 +495,7 @@ ov::Any ov::template_plugin::Plugin::get_property(const std::string& name, const
             ov::inference_num_threads,
             ov::weights_path,
             ov::cache_mode,
+            ov::trace_model_info,
         };
         return rw_properties;
     };

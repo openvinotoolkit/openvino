@@ -139,6 +139,9 @@ std::shared_ptr<ov::ICompiledModel> ov::hetero::Plugin::compile_model(const std:
         t_clone_start = clock::now();
     }
     auto cloned_model = model->clone();
+    if (config.model_name) {
+        cloned_model->set_friendly_name(*config.model_name);
+    }
     if (perf_logging_enabled) {
         t_clone_end = clock::now();
     }
@@ -597,7 +600,9 @@ ov::Any ov::hetero::Plugin::get_property(const std::string& name, const ov::AnyM
         return ro_properties;
     };
     const auto& default_rw_properties = []() {
-        std::vector<ov::PropertyName> rw_properties{ov::device::priorities, ov::hint::model_distribution_policy};
+        std::vector<ov::PropertyName> rw_properties{ov::device::priorities,
+                                                    ov::hint::model_distribution_policy,
+                                                    ov::trace_model_info};
         return rw_properties;
     };
 

@@ -284,6 +284,20 @@ TEST_F(HeteroTests, import_single_plugins) {
     EXPECT_EQ(input_tensor.get_element_type(), model->input().get_element_type());
 }
 
+TEST_F(HeteroTests, import_ignores_model_id_set_on_plugin) {
+    std::stringstream model_stream;
+    auto model = create_model_with_reshape();
+    model->set_friendly_name("blob_name");
+    core.compile_model(model, ov::test::utils::DEVICE_HETERO, ov::device::priorities("MOCK0"))
+        .export_model(model_stream);
+
+    core.set_property(ov::test::utils::DEVICE_HETERO,
+                      ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "plugin_level_id"}}));
+    auto compiled_model = core.import_model(model_stream, ov::test::utils::DEVICE_HETERO, {});
+
+    EXPECT_EQ("blob_name", compiled_model.get_property(ov::model_name));
+}
+
 TEST_F(HeteroLegacyBlobTests, export_single_plugin_uses_framed_payload) {
     auto model = create_model_with_reshape();
     const auto compiled_model =

@@ -262,6 +262,18 @@ static constexpr Property<std::vector<std::string>, PropertyMutability::RO> avai
 static constexpr Property<std::string, PropertyMutability::RO> model_name{"NETWORK_NAME"};
 
 /**
+ * @brief Write-only property to pass trace information of a model to compile_model and import_model.
+ *
+ * Supported key:
+ *  - "model_name": model name reported by ov::model_name and used in profiling markers.
+ *    It takes priority over the friendly name of the model and over the name stored in a compiled blob.
+ *    The name is used for tracing only and does not affect the cache identity.
+ * @ingroup ov_runtime_cpp_prop_api
+ */
+static constexpr Property<std::map<std::string, std::string>, PropertyMutability::WO> trace_model_info{
+    "TRACE_MODEL_INFO"};
+
+/**
  * @brief Read-only property to get an unsigned integer value of optimal number of compiled model infer requests.
  * @ingroup ov_runtime_cpp_prop_api
  */

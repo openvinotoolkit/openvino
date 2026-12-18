@@ -496,7 +496,7 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
                 OPENVINO_THROW("Wrong value for property key ", ov::cache_mode.name());
             }
         } else if (key == ov::hint::model.name() || key == ov::internal::caching_with_mmap.name() ||
-                   key == ov::weights_path.name()) {
+                   key == ov::weights_path.name() || key == ov::trace_model_info.name()) {
             // do nothing
         } else if (key == ov::intel_cpu::enable_sage_attn.name()) {
             try {

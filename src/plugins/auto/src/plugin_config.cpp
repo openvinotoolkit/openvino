@@ -35,7 +35,9 @@ void PluginConfig::set_default() {
         // RO for register only
         std::make_tuple(ov::device::full_name),
         std::make_tuple(ov::device::capabilities),
-        std::make_tuple(ov::supported_properties));
+        std::make_tuple(ov::supported_properties),
+        // Passed through to the devices as a secondary property.
+        std::make_tuple(ov::trace_model_info));
 }
 void PluginConfig::register_property_impl(const ov::AnyMap::value_type& property, ov::PropertyMutability mutability, BaseValidator::Ptr validator) {
     property_validators[property.first] = validator;

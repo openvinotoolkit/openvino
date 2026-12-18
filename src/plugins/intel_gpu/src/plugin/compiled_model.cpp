@@ -141,7 +141,8 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                              RemoteContextImpl::Ptr context,
                              const ExecutionConfig& config,
                              const bool loaded_from_cache,
-                             ov::internal::WeightSharingCtxPtr weightSharingContext)
+                             ov::internal::WeightSharingCtxPtr weightSharingContext,
+                             const std::optional<std::string>& model_name)
     : ov::ICompiledModel(nullptr,
                          plugin,
                          context,
@@ -184,9 +185,9 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
     }
 
     {
-        std::string model_name;
-        ib >> model_name;
-        set_model_name(model_name);
+        std::string blob_model_name;
+        ib >> blob_model_name;
+        set_model_name(model_name.value_or(blob_model_name));
     }
 
     {

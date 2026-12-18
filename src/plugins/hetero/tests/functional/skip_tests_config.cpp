@@ -29,6 +29,8 @@ const std::vector<std::regex>& disabled_test_patterns() {
 #endif
         // model import is not supported
         std::regex(R"(.*OVCompiledModelBaseTest.import_from_.*)"),
+        // GPU runs f32 models in f16 by default; the output (~4.8e8) overflows to inf
+        std::regex(R"(.*nightly_GPU_DynBatchHetero.*netPRC=f32.*)"),
     };
 
     return patterns;

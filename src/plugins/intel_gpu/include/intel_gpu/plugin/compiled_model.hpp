@@ -6,6 +6,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -34,7 +35,8 @@ public:
                   RemoteContextImpl::Ptr context,
                   const ExecutionConfig& config,
                   bool loaded_from_cache,
-                  ov::internal::WeightSharingCtxPtr weightSharingContext = nullptr);
+                  ov::internal::WeightSharingCtxPtr weightSharingContext = nullptr,
+                  const std::optional<std::string>& model_name = std::nullopt);
     ~CompiledModel() override {
         auto streams_executor = std::dynamic_pointer_cast<ov::threading::IStreamsExecutor>(get_task_executor());
         streams_executor->cpu_reset();

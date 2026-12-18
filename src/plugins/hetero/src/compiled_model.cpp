@@ -26,6 +26,7 @@
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/runtime/trace_model_info_utils.hpp"
 #include "openvino/util/common_util.hpp"
 #include "openvino/util/container_util.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
@@ -421,7 +422,7 @@ ov::hetero::CompiledModel::CompiledModel(std::istream& model,
     using namespace ov::util::pugixml;
 
     pugi::xml_node heteroNode = heteroXmlDoc.document_element();
-    set_model_name(get_str_attr(heteroNode, "name"));
+    set_model_name(m_cfg.model_name.value_or(get_str_attr(heteroNode, "name")));
     const auto version_attr = heteroNode.attribute(HETERO_BLOB_FORMAT_VERSION_ATTR);
     std::uint32_t blob_format_version = 1;
     if (version_attr) {
@@ -446,7 +447,7 @@ ov::hetero::CompiledModel::CompiledModel(std::istream& model,
     pugi::xml_node subnetworksNode = heteroNode.child("compiled_submodels");
     FOREACH_CHILD(subnetworkNode, subnetworksNode, "compiled_submodel") {
         auto device = get_str_attr(subnetworkNode, "device");
-        auto loadConfig = get_load_config(device);
+        auto loadConfig = get_load_config(device, m_compiled_submodels.size());
 
         ov::SoPtr<ov::ICompiledModel> compiled_model;
         std::shared_ptr<ov::Model> ov_model;
@@ -511,10 +512,16 @@ ov::hetero::CompiledModel::CompiledModel(const ov::Tensor& model,
     import_container(*reader, HsmBlobSource{nullptr, {}, model});
 }
 
-ov::AnyMap ov::hetero::CompiledModel::get_load_config(const std::string& device) const {
+ov::AnyMap ov::hetero::CompiledModel::get_load_config(const std::string& device, size_t submodel_index) const {
     auto meta_devices = get_hetero_plugin()->get_properties_per_device(device, m_cfg.get_device_properties());
     assert(meta_devices.size() == 1);
-    return meta_devices[device];
+    auto load_config = meta_devices[device];
+    const auto core = get_hetero_plugin()->get_core();
+    if (ov::util::contains(core->get_property(device, ov::supported_properties), ov::trace_model_info)) {
+        ov::util::set_trace_model_name(load_config,
+                                       std::string(get_model_name()) + "_" + std::to_string(submodel_index));
+    }
+    return load_config;
 }
 
 void ov::hetero::CompiledModel::import_container(const ov::runtime::hsm::Reader& reader, const HsmBlobSource& source) {
@@ -533,7 +540,7 @@ void ov::hetero::CompiledModel::import_container(const ov::runtime::hsm::Reader&
         hetero_xml_doc.load_string(read_hsm_string(handler.metadata().section).c_str()).status == pugi::status_ok,
         "Failed to read Hetero device xml header");
     const auto hetero_node = hetero_xml_doc.document_element();
-    set_model_name(get_str_attr(hetero_node, "name"));
+    set_model_name(m_cfg.model_name.value_or(get_str_attr(hetero_node, "name")));
     m_cfg = hetero_read_config(hetero_node, m_cfg);
 
     std::vector<std::string> devices;
@@ -551,7 +558,7 @@ void ov::hetero::CompiledModel::import_container(const ov::runtime::hsm::Reader&
     for (size_t i = 0; i < devices.size(); ++i) {
         const auto& device = devices[i];
         const auto& sections = handler.submodel(i);
-        const auto load_config = get_load_config(device);
+        const auto load_config = get_load_config(device, i);
 
         ov::SoPtr<ov::ICompiledModel> compiled_model;
         std::shared_ptr<ov::Model> ov_model;

@@ -933,6 +933,41 @@ TEST_P(CachingTest, TestNoCacheMetric_hasCacheDirConfig_inline) {
     }
 }
 
+/// \brief ov::trace_model_info is not passed to a plugin which does not list it
+TEST_P(CachingTest, TraceModelInfoIsDroppedForPluginWithoutSupport) {
+    m_checkConfigCb = [](const ov::AnyMap& config) {
+        EXPECT_EQ(config.count(ov::trace_model_info.name()), 0);
+    };
+    EXPECT_CALL(*mockPlugin, compile_model(_, _, _)).Times(m_remoteContext ? 1 : 0);
+    EXPECT_CALL(*mockPlugin, compile_model(A<const std::shared_ptr<const ov::Model>&>(), _))
+        .Times(!m_remoteContext ? 1 : 0);
+    EXPECT_CALL(*mockPlugin, OnCompileModelFromFile()).Times(m_type == TestLoadType::EModelName ? 1 : 0);
+    OV_ASSERT_NO_THROW(testLoad([&](ov::Core& core) {
+        m_testFunctionWithCfg(core, {ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "id"}})});
+    }));
+}
+
+/// \brief ov::trace_model_info is passed to a plugin which lists it
+TEST_P(CachingTest, TraceModelInfoIsKeptForPluginWithSupport) {
+    m_checkConfigCb = [](const ov::AnyMap& config) {
+        EXPECT_EQ(config.count(ov::trace_model_info.name()), 1);
+    };
+    EXPECT_CALL(*mockPlugin, get_property(ov::supported_properties.name(), _))
+        .Times(AtLeast(1))
+        .WillRepeatedly(
+            Return(std::vector<ov::PropertyName>{ov::supported_properties.name(), ov::trace_model_info.name()}));
+    EXPECT_CALL(*mockPlugin, get_property(ov::internal::supported_properties.name(), _))
+        .Times(AtLeast(1))
+        .WillRepeatedly(Return(std::vector<ov::PropertyName>{}));
+    EXPECT_CALL(*mockPlugin, compile_model(_, _, _)).Times(m_remoteContext ? 1 : 0);
+    EXPECT_CALL(*mockPlugin, compile_model(A<const std::shared_ptr<const ov::Model>&>(), _))
+        .Times(!m_remoteContext ? 1 : 0);
+    EXPECT_CALL(*mockPlugin, OnCompileModelFromFile()).Times(m_type == TestLoadType::EModelName ? 1 : 0);
+    OV_ASSERT_NO_THROW(testLoad([&](ov::Core& core) {
+        m_testFunctionWithCfg(core, {ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "id"}})});
+    }));
+}
+
 /// \brief core.set_property(<cachedir>, "deviceName") is propagated to plugin's set_property if device supports
 /// CACHE_DIR
 TEST_P(CachingTest, TestNoCacheMetric_hasCacheDirConfig_by_device_name) {

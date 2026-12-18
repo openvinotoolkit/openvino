@@ -136,6 +136,16 @@ TEST_F(TestPropertiesGPU, NoRTInfo) {
     OV_ASSERT_NO_THROW(scale = compiled_model.get_property(ov::hint::activations_scale_factor));
 }
 
+TEST_F(TestPropertiesGPU, TraceModelInfoAcceptedBySetPropertyAndQueryModel) {
+    ov::Core core;
+    const auto trace_info = ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "query_id"}});
+
+    OV_ASSERT_NO_THROW(core.query_model(model, ov::test::utils::DEVICE_GPU, trace_info));
+    OV_ASSERT_NO_THROW(core.set_property(ov::test::utils::DEVICE_GPU, trace_info));
+    EXPECT_EQ(model->get_friendly_name(),
+              core.compile_model(model, ov::test::utils::DEVICE_GPU).get_property(ov::model_name));
+}
+
 TEST_F(TestPropertiesGPU, AutoDynamicQuantizationGroupSizePreservedOnImport) {
     ov::Core core;
     auto compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU);
