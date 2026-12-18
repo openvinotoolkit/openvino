@@ -53,6 +53,8 @@ class Image:
             cache_cmd += f"--cache-from type=registry,ref={self.ref()}-cache "
             if self.base_tag:
                 cache_cmd += f"--cache-from type=registry,ref={self.base_ref()}-cache "
+        else:
+            cache_cmd += "--no-cache "
 
         if export_cache:
             cache_cmd += f"--cache-to type=registry,ref={self.ref()}-cache,"

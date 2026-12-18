@@ -138,7 +138,7 @@ jobs:
     name: Build (LLVM + Graph Compiler + OpenVINO)
     needs: [ Docker, Smart_CI ]
     if: "!needs.smart_ci.outputs.skip_workflow && fromJSON(needs.smart_ci.outputs.affected_components).GPU"
-    timeout-minutes: 120
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash
@@ -154,8 +154,6 @@ jobs:
     env:
       CMAKE_BUILD_TYPE: 'Release'
       CMAKE_GENERATOR: 'Ninja'
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      CMAKE_C_COMPILER_LAUNCHER: sccache
       SCCACHE_IGNORE_SERVER_IO_ERROR: 1
       SCCACHE_SERVER_PORT: 35555
       SCCACHE_ERROR_LOG: ${{ github.workspace }}/sccache_log.txt

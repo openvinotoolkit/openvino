@@ -31,11 +31,10 @@ env:
   LLAMA_CPP_REF: 6a5d9e51049432dca225955a34489ba381e6fab5
   INSTALL_DIR: ${{ github.workspace }}/install
   SCCACHE_DIR: ${{ github.workspace }}/.sccache
-
 jobs:
   GGUF_LlamaCpp_Validation:
     name: Build llama.cpp and run its tests against the GGUF frontend
-    timeout-minutes: 60
+    timeout-minutes: 240
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
@@ -82,8 +81,6 @@ jobs:
           source ${{ env.INSTALL_DIR }}/setupvars.sh
           cmake -G Ninja -S llama.cpp -B llama.cpp/build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DLLAMA_USE_PREBUILT_UI=OFF \
             -DGGML_OPENVINO=ON
 
