@@ -4,10 +4,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
+#include <map>
 #include <string>
 #include <tuple>
 
+#include "openvino/runtime/properties.hpp"
 #include "plugin_config.hpp"
 
 using ov::auto_plugin::PerfCurveTableValidator;
@@ -55,3 +58,13 @@ const std::vector<PerfCurveValidatorParams> perfCurveValidatorConfigs = {
 INSTANTIATE_TEST_SUITE_P(smoke_Auto_PerfCurveTableValidator,
                          PerfCurveTableValidatorTest,
                          ::testing::ValuesIn(perfCurveValidatorConfigs));
+
+TEST(AutoPluginConfigTest, TraceModelInfoIsListedAndAcceptedByPluginSetProperty) {
+    ov::auto_plugin::PluginConfig config;
+    const auto supported = config.supported_properties();
+    EXPECT_NE(std::find(supported.begin(), supported.end(), ov::PropertyName{ov::trace_model_info.name()}),
+              supported.end());
+    EXPECT_NO_THROW(config.set_property(
+        ov::AnyMap{ov::trace_model_info(std::map<std::string, std::string>{{"model_name", "name"}})}));
+    EXPECT_FALSE(config.is_set_by_user(ov::trace_model_info.name()));
+}

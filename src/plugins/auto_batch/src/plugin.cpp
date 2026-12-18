@@ -76,6 +76,9 @@ ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_pr
 }
 
 ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& arguments) const {
+    if (name == ov::trace_model_info.name()) {
+        return {};  // write-only
+    }
     if (supported_configKeys.end() != std::find(supported_configKeys.begin(), supported_configKeys.end(), name)) {
         auto it = m_plugin_config.find(name);
         if (it == m_plugin_config.end()) {

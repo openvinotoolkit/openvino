@@ -54,6 +54,9 @@ void PluginConfig::set_property(const ov::AnyMap& properties) {
     for (auto& kv : properties) {
         auto& name = kv.first;
         auto& val = kv.second;
+        if (name == ov::trace_model_info.name()) {
+            continue;  // applied per compile and import call only
+        }
         if (is_supported(kv.first)) {
             OPENVINO_ASSERT(property_validators.at(name)->is_valid(val),
                     "Invalid value for property ", name,  ": ", val.as<std::string>());
