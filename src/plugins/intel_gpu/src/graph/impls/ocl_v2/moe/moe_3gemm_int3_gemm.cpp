@@ -24,13 +24,13 @@ namespace ov::intel_gpu::ocl {
 bool MoE3GemmInt3Gemm::is_supported(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const auto& info = params.get_device_info();
-    if (info.arch < gpu_arch::xe2 || !info.supports_immad || !config.has_zp || !MoE3GemmDynQuan::is_supported(params)) {
+    if (info.arch < gpu_arch::xe2 || !info.supports_immad || !MoE3GemmDynQuan::is_supported(params)) {
         return false;
     }
     // Gate and up share one kernel configuration, so up has to match gate
     for (size_t matrix = 0; matrix < 3; ++matrix) {
         const auto desc = get_int3_matrix_desc(params, matrix);
-        if (desc.weight_group_size == 0 || !same_int3_layout(desc, get_int3_matrix_desc(params, matrix == 1 ? 0 : matrix))) {
+        if (desc.weight_group_size == 0 || !desc.has_zp() || !same_int3_layout(desc, get_int3_matrix_desc(params, matrix == 1 ? 0 : matrix))) {
             return false;
         }
     }

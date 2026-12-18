@@ -22,6 +22,7 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/align_eltwise_input_ranks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/align_mixed_fp32_fp16_types_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/augru_cell_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/avg_pool_to_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/batch_to_space_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/binarize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/broadcast_elementwise_fusion_test.cpp

@@ -703,6 +703,10 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.emplace_back(std::regex(R"(.*ConvertCPULayerTest.*f16.*)"));
         }
 #endif
+        if (!ov::intel_cpu::hasHardwareSupport(ov::element::f16)) {
+            // activations scaling applies to f16 inference only
+            patterns.emplace_back(std::regex(R"(.*ActivationsScaling.*)"));
+        }
 #ifdef SNIPPETS_LIBXSMM_TPP
         if (!ov::with_cpu_x86_avx512_core_amx()) {
             // Issue: 165178
