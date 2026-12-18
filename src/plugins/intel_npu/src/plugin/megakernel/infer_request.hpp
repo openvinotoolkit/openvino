@@ -57,6 +57,7 @@ private:
 
     std::shared_ptr<const CompiledModel> m_compiledModel;
     std::shared_ptr<Session> m_session;
+    std::vector<float> m_padded;  // the logits of a package with a padded vocabulary
     std::vector<std::shared_ptr<State>> m_states;
 };
 

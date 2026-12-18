@@ -128,8 +128,19 @@ void InferRequest::infer() {
         session.reset();
     }
     const auto out = tensorNamed(get_outputs(), "logits");
-    out->set_shape(ov::Shape{1, 1, manifest.vocab});
-    auto* logits = static_cast<float*>(out->data());
+    const std::size_t modelVocab = m_compiledModel->modelVocab();
+    const std::size_t vocab = modelVocab != 0 ? modelVocab : manifest.vocab;
+    out->set_shape(ov::Shape{1, 1, vocab});
+    // the package's padded rows past the model's vocabulary are computed into a buffer of their own and dropped
+    if (vocab != manifest.vocab) {
+        m_padded.resize(manifest.vocab);
+    }
+    auto* logits = vocab != manifest.vocab ? m_padded.data() : static_cast<float*>(out->data());
+    const auto trim = [&] {
+        if (vocab != manifest.vocab) {
+            std::copy_n(m_padded.data(), vocab, static_cast<float*>(out->data()));
+        }
+    };
 
     if (!embeds) {
         const auto* ids = static_cast<const std::int64_t*>(input->data());
@@ -145,6 +156,7 @@ void InferRequest::infer() {
             n,
             pos0,
             logits);
+        trim();
         return;
     }
     const std::size_t width = manifest.embedWidth;
@@ -169,6 +181,7 @@ void InferRequest::infer() {
         n,
         pos0,
         logits);
+    trim();
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
