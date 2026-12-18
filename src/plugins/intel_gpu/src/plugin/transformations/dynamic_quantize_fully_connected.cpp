@@ -181,7 +181,8 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
 
 // oneDNN has int8-activation kernels for u2 weights on Xe2 and Xe3, measured faster than f16 on both.
 // A u2 FC takes int8 activations only where oneDNN runs it (fully_connected_onednn.hpp): symmetric per-token quantization,
-// NK weights, and scales and zero points in groups along K whose size is a multiple of 32 (the K of one s8 DPAS). The other
+// NK weights with 16-byte aligned rows (K a multiple of 64), scales per channel or grouped and zero points absent or grouped,
+// in groups along K whose size is a multiple of 32 (the K of one s8 DPAS). The other
 // u2 FC impls (TernOCL, CM, the reference OCL kernel) need f16 activations. Statically shaped small batches (a separate decode
 // model) keep f16 too, as the runtime threshold (dynamic_quantize.cpp) applies to dynamic shapes only.
 bool DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(const op::FullyConnectedCompressed& fc,
@@ -199,6 +200,10 @@ bool DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(const op::Fully
     }
     const auto n = weights[0].get_length();
     const auto k = weights[1].get_length();
+    // The u2 x s8 kernels need 16-byte aligned weight rows
+    if (k % 64 != 0) {
+        return false;
+    }
     // Groups along K of a [N, G] (transposed) or [G, N] scale or zero point, 0 for any other shape
     const auto groups_of = [&](size_t idx, bool transposed) -> int64_t {
         const auto& param = fc.get_input_partial_shape(idx);

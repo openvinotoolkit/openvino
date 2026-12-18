@@ -293,7 +293,7 @@ std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> make_u2_fc(const ov
                                                                         size_t zp_group_size = 64,  // 0: no zero point
                                                                         bool transpose_b_scale = true,
                                                                         bool transpose_b = true) {
-    constexpr size_t K = 1024;
+    const auto K = static_cast<size_t>(input_shape[input_shape.size() - 1].get_length());
     constexpr size_t N = 256;
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, input_shape);
     auto weights = std::make_shared<ov::op::v0::Constant>(ov::element::u2, transpose_b ? ov::Shape{N, K} : ov::Shape{K, N});
@@ -371,6 +371,10 @@ TEST(DynamicQuantizeFullyConnectedU2, Int8ActivationsRules) {
     EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 64, false)));
     EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 1024, 64, false)));
     EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 64, true, false)));
+    // Weight rows of K = 1088 are 16-byte aligned, of K = 1056 only 8-byte aligned
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1088}, 64, 0)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1056}, 32, 0)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1056}, 1056, 0)));
     // Static small batches keep f16: at most max(threshold, 192) rows
     EXPECT_FALSE(takes_int8(make_u2_fc({1, 192, 1024})));
     EXPECT_TRUE(takes_int8(make_u2_fc({1, 193, 1024})));
