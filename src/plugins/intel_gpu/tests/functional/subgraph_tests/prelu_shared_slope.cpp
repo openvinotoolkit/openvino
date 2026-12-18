@@ -54,6 +54,10 @@ protected:
         }
         const auto prelu_first = std::make_shared<ov::op::v0::PRelu>(params[0], slope);
         const auto prelu_second = std::make_shared<ov::op::v0::PRelu>(params[1], slope);
+        // The ID of the second PRelu, "prelu:stage_slope", is the ID the first PRelu would give its slope if slope IDs only added
+        // a suffix to the PRelu ID; the plugin rejects two different primitives with one ID.
+        prelu_first->set_friendly_name("stage");
+        prelu_second->set_friendly_name("stage_slope");
         const auto outputs = reverse_outputs ? ov::OutputVector{prelu_second, prelu_first} : ov::OutputVector{prelu_first, prelu_second};
         function = std::make_shared<ov::Model>(outputs, params, "PReluSharedSlope");
     }
