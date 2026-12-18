@@ -6,10 +6,11 @@
 // memory and into GPU USM host memory (skipped without a GPU).
 // The tests are disabled because they measure performance; run them with
 //   ov_inference_unit_tests --gtest_also_run_disabled_tests --gtest_filter='*WeightReadQueueBandwidth*'
-// They read a synthetic weights file by default. OV_WEIGHT_QUEUE_BENCH_FILE and OV_WEIGHT_QUEUE_BENCH_LAYOUT select a
-// real weights file and its expert layout, one CSV line per MoE layer:
-//   layer,experts,gate_offset,gate_bytes,up_offset,up_bytes,down_offset,down_bytes
-// where *_offset is the file offset of expert 0 of that tensor and *_bytes the size of one expert's slice.
+// They read a synthetic weights file by default. OV_WEIGHT_QUEUE_BENCH_MODEL=<openvino_model.xml> reads the weights
+// file of a real MoE model instead, with the expert layout taken from the Const layers of the IR. The layers named
+// like the regex in OV_WEIGHT_QUEUE_BENCH_EXPERT_NAMES are the expert tensors; its first group is the layer index
+// and its second the tensor, gate, up or down. The default matches
+// "...layers.<N>.mlp.experts.[ov_]<gate|up|down>_proj".
 
 #include <gtest/gtest.h>
 
@@ -23,10 +24,12 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -64,6 +67,7 @@ using Step = std::vector<Range>;
 struct Destination {
     std::string name;
     char* data;
+    size_t bytes;
 };
 
 // The synthetic file is shaped like an int4 MoE model with 512 KiB expert slices
@@ -77,14 +81,18 @@ const std::vector<size_t> queue_depths = {4, 8, 16};
 constexpr size_t routed_experts = 16;
 const std::vector<size_t> verified_tokens = {2, 3, 4};
 
-// KV cache offloaded to disk in blocks of 16 tokens of K or V, plus 4 rows of scale and zero point per head channel
+// KV cache offloaded to disk as in the slot file of openvino.genai PR #4680: one slot per block of 16 tokens holds
+// a 64 byte header and the block of every layer, [L0 K][L0 V][L1 K][L1 V]..., in a 4 KiB aligned stride.
+// A K or V block is 16 tokens plus 4 rows of scale and zero point per head channel.
 constexpr size_t kv_layers = 32;
 constexpr size_t kv_heads = 8;
 constexpr size_t kv_head_size = 256;
 constexpr size_t kv_block_tokens = 16;
 constexpr size_t kv_tokens = 4096;
-// Block pool slots per needed block, to place the blocks of the sequence at random slots
-constexpr size_t kv_pool_factor = 4;
+constexpr size_t kv_header_bytes = 64;
+constexpr size_t kv_slot_alignment = 4096;
+// Restores measured per precision; the slot file holds the slots of all of them
+constexpr size_t kv_restores = 4;
 
 struct KvPrecision {
     std::string name;
@@ -92,8 +100,12 @@ struct KvPrecision {
 };
 const std::vector<KvPrecision> kv_precisions = {{"int8", 8}, {"int4", 4}};
 
-constexpr size_t kv_block_bytes(size_t bits) {
-    return (kv_block_tokens * bits / 8 + 4) * kv_heads * kv_head_size;
+constexpr size_t kv_payload_bytes(size_t bits) {
+    return kv_layers * 2 * (kv_block_tokens * bits / 8 + 4) * kv_heads * kv_head_size;
+}
+
+constexpr size_t kv_slot_stride(size_t bits) {
+    return (kv_header_bytes + kv_payload_bytes(bits) + kv_slot_alignment - 1) / kv_slot_alignment * kv_slot_alignment;
 }
 
 char pattern(size_t index) {
@@ -117,25 +129,64 @@ std::filesystem::path temp_file(const std::string& name) {
            (name + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
 }
 
-std::vector<MoeLayer> read_layout(const std::string& path) {
-    std::ifstream input(path);
-    if (!input) {
-        throw std::runtime_error("Cannot open expert layout " + path);
+// Value of attribute `name` in the XML start tag `tag`
+std::string attribute(const std::string& tag, const std::string& name) {
+    const std::string key = " " + name + "=\"";
+    const auto begin = tag.find(key);
+    if (begin == std::string::npos) {
+        return {};
     }
-    std::vector<MoeLayer> layers;
-    for (std::string line; std::getline(input, line);) {
-        if (line.empty() || line[0] == '#') {
+    const auto value = begin + key.size();
+    return tag.substr(value, tag.find('"', value) - value);
+}
+
+// The expert tensors of every MoE layer of an IR, from the offset, size and shape of their Const layers
+std::vector<MoeLayer> read_layout(const std::filesystem::path& xml, const std::string& expert_names) {
+    std::ifstream input(xml);
+    if (!input) {
+        throw std::runtime_error("Cannot open model " + xml.string());
+    }
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::regex names(expert_names);
+    const std::map<std::string, size_t> tensors = {{"gate", 0}, {"up", 1}, {"down", 2}};
+    std::map<size_t, MoeLayer> found;
+    std::map<size_t, size_t> counts;
+    for (auto at = text.find("<layer "); at != std::string::npos; at = text.find("<layer ", at + 1)) {
+        const std::string layer = text.substr(at, text.find('>', at) - at);
+        std::smatch match;
+        const std::string name = attribute(layer, "name");
+        if (attribute(layer, "type") != "Const" || !std::regex_search(name, match, names) || match.size() < 3) {
             continue;
         }
-        std::vector<size_t> values;
-        std::stringstream fields(line);
-        for (std::string field; std::getline(fields, field, ',');) {
-            values.push_back(std::stoull(field));
+        const auto tensor = tensors.find(match[2].str());
+        if (tensor == tensors.end()) {
+            throw std::runtime_error("Expert tensor " + name + " is not gate, up or down");
         }
-        if (values.size() != 8) {
-            throw std::runtime_error("Bad expert layout line: " + line);
+        const auto data_at = text.find("<data ", at);
+        const std::string data = text.substr(data_at, text.find('>', data_at) - data_at);
+        const size_t experts = std::stoull(attribute(data, "shape"));
+        const size_t bytes = std::stoull(attribute(data, "size"));
+        if (experts == 0 || bytes % experts != 0) {
+            throw std::runtime_error("Expert tensor " + name + " does not hold whole experts");
         }
-        layers.push_back({values[1], {values[2], values[4], values[6]}, {values[3], values[5], values[7]}});
+        auto& moe = found[std::stoull(match[1].str())];
+        if (moe.experts != 0 && moe.experts != experts) {
+            throw std::runtime_error("Expert tensors of " + name + "'s layer disagree on the expert count");
+        }
+        moe.experts = experts;
+        moe.offset[tensor->second] = std::stoull(attribute(data, "offset"));
+        moe.bytes[tensor->second] = bytes / experts;
+        ++counts[std::stoull(match[1].str())];
+    }
+    std::vector<MoeLayer> layers;
+    for (const auto& [index, moe] : found) {
+        if (counts[index] != 3) {
+            throw std::runtime_error("MoE layer " + std::to_string(index) + " lacks a gate, up or down tensor");
+        }
+        layers.push_back(moe);
+    }
+    if (layers.empty()) {
+        throw std::runtime_error("No expert tensors named like " + expert_names + " in " + xml.string());
     }
     return layers;
 }
@@ -181,12 +232,17 @@ Step expert_ranges(const MoeLayer& layer, const std::vector<size_t>& experts) {
 class WeightReadQueueBandwidth : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
-        const auto* file = std::getenv("OV_WEIGHT_QUEUE_BENCH_FILE");
-        const auto* layout = std::getenv("OV_WEIGHT_QUEUE_BENCH_LAYOUT");
-        if (file && layout) {
-            s_path = file;
-            s_layers = read_layout(layout);
+        if (const auto* model = std::getenv("OV_WEIGHT_QUEUE_BENCH_MODEL")) {
+            const auto* names = std::getenv("OV_WEIGHT_QUEUE_BENCH_EXPERT_NAMES");
+            s_layers =
+                read_layout(model, names ? names : R"(layers\.(\d+)\.mlp\.experts\.(?:ov_)?(gate|up|down)_proj$)");
+            s_path = std::filesystem::path(model).replace_extension(".bin");
             s_synthetic = false;
+            const auto& first = s_layers.front();
+            std::cout << "model layout: " << s_layers.size() << " MoE layers of " << first.experts
+                      << " experts, gate/up/down slices of " << first.bytes[0] << "/" << first.bytes[1] << "/"
+                      << first.bytes[2] << " bytes, first layer at offsets " << first.offset[0] << "/"
+                      << first.offset[1] << "/" << first.offset[2] << std::endl;
             return;
         }
         // No test is running in SetUpTestSuite, so the name can't come from generateTestFilePrefix()
@@ -211,17 +267,44 @@ protected:
         }
     }
 
-    // Normal memory, and GPU USM host memory when a GPU is available
+    // Normal memory, and GPU USM host memory when a GPU is available, both aligned for direct reads
     void make_destinations(size_t bytes) {
-        m_ram.assign(bytes, 0);
-        m_destinations = {{"ram", m_ram.data()}};
+        constexpr size_t alignment = WeightFileReader::direct_alignment;
+        m_ram.assign(bytes + alignment, 0);
+        const auto address = reinterpret_cast<uintptr_t>(m_ram.data());
+        m_destinations = {{"ram", m_ram.data() + (alignment - address % alignment) % alignment, bytes}};
         try {
             auto context = m_core.get_default_context("GPU");
             m_usm_host = context.create_host_tensor(ov::element::u8, ov::Shape{bytes});
-            m_destinations.push_back({"usm_host", static_cast<char*>(m_usm_host.data())});
+            m_destinations.push_back({"usm_host", static_cast<char*>(m_usm_host.data()), bytes});
         } catch (const std::exception& error) {
             std::cout << "usm_host: skipped, no GPU host tensor (" << std::string(error.what()).substr(0, 120) << ")"
                       << std::endl;
+        }
+    }
+
+    // Each range of `step` at a direct_alignment aligned place with room for an in-place read of it
+    template <class Capacity>
+    static std::vector<size_t> in_place_layout(const Step& step, const Capacity& capacity) {
+        constexpr size_t alignment = WeightFileReader::direct_alignment;
+        std::vector<size_t> places;
+        size_t at = 0;
+        for (const auto& range : step) {
+            places.push_back(at);
+            at += (capacity(range.offset, range.bytes) + alignment - 1) / alignment * alignment;
+        }
+        return places;
+    }
+
+    // Moves the bytes read in place to the back to back layout verify() expects
+    static void compact(const Step& step,
+                        const std::vector<size_t>& places,
+                        const std::vector<size_t>& prefixes,
+                        char* dst) {
+        size_t at = 0;
+        for (size_t i = 0; i < step.size(); ++i) {
+            std::memmove(dst + at, dst + places[i] + prefixes[i], step[i].bytes);
+            at += step[i].bytes;
         }
     }
 
@@ -259,13 +342,15 @@ protected:
         }
     }
 
-    // Times `read_step` once per step; reports the median step time and the bandwidth over all steps
+    // Times `read_step` once per step; reports the median step time and the bandwidth over all steps.
+    // `settle`, untimed, brings the bytes read into the layout verify() expects.
     static void measure(const std::filesystem::path& path,
                         const std::string& label,
                         bool cold,
                         const std::vector<Step>& steps,
                         const Destination& destination,
-                        const std::function<void(const Step&, char*)>& read_step) {
+                        const std::function<void(const Step&, char*)>& read_step,
+                        const std::function<void(const Step&, char*)>& settle = nullptr) {
         if (!cold) {
             preload(path, steps);
         }
@@ -276,10 +361,13 @@ protected:
             if (cold) {
                 evict_from_page_cache(path);
             }
-            std::memset(destination.data, 0, step_bytes(step));
+            std::memset(destination.data, 0, destination.bytes);
             const auto start = std::chrono::steady_clock::now();
             read_step(step, destination.data);
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (settle) {
+                settle(step, destination.data);
+            }
             verify(path, step, destination.data);
             if (::testing::Test::HasFatalFailure()) {
                 return;
@@ -295,6 +383,7 @@ protected:
     }
 
     // Runs `steps` inline and through queues of every depth, into every destination, in each mode and cache state.
+    // In DIRECT mode it also reads every range widened to whole blocks, into place without a staging copy.
     // `per_expert` waits for each expert's three slices before submitting the next expert's.
     void compare(const std::string& scenario,
                  const std::vector<Step>& steps,
@@ -302,7 +391,8 @@ protected:
                  const std::filesystem::path& path = s_path) {
         size_t max_bytes = 0;
         for (const auto& step : steps) {
-            max_bytes = std::max(max_bytes, step_bytes(step));
+            // Room for every range to be widened by up to a block on each side
+            max_bytes = std::max(max_bytes, step_bytes(step) + step.size() * 2 * WeightFileReader::direct_alignment);
         }
         make_destinations(max_bytes);
         for (const auto mode : {WeightFileReader::Mode::BUFFERED, WeightFileReader::Mode::DIRECT}) {
@@ -352,6 +442,61 @@ protected:
                                         }
                                     }
                                 });
+                    }
+                    if (mode != WeightFileReader::Mode::DIRECT) {
+                        continue;
+                    }
+                    std::vector<size_t> places, prefixes;
+                    const auto settle = [&](const Step& step, char* dst) {
+                        compact(step, places, prefixes, dst);
+                    };
+                    measure(
+                        path,
+                        prefix + "inline in place",
+                        cold,
+                        steps,
+                        destination,
+                        [&](const Step& step, char* dst) {
+                            places = in_place_layout(step, [&](size_t offset, size_t bytes) {
+                                return reader->in_place_capacity(offset, bytes);
+                            });
+                            prefixes.resize(step.size());
+                            for (size_t i = 0; i < step.size(); ++i) {
+                                prefixes[i] = reader->read_in_place(dst + places[i], step[i].bytes, step[i].offset);
+                            }
+                        },
+                        settle);
+                    for (const size_t depth : queue_depths) {
+                        WeightReadQueue queue(path, {mode, depth});
+                        measure(
+                            path,
+                            prefix + "queue " + std::to_string(depth) + " in place",
+                            cold,
+                            steps,
+                            destination,
+                            [&](const Step& step, char* dst) {
+                                places = in_place_layout(step, [&](size_t offset, size_t bytes) {
+                                    return queue.in_place_capacity(offset, bytes);
+                                });
+                                prefixes.resize(step.size());
+                                const size_t group = per_expert ? 3 : step.size();
+                                std::vector<WeightReadQueue::Handle> handles;
+                                for (size_t first = 0; first < step.size(); first += group) {
+                                    handles.clear();
+                                    for (size_t i = first; i < std::min(step.size(), first + group); ++i) {
+                                        auto read = queue.submit_in_place(dst + places[i],
+                                                                          step[i].bytes,
+                                                                          step[i].offset,
+                                                                          WeightReadQueue::Priority::URGENT);
+                                        prefixes[i] = read.prefix;
+                                        handles.push_back(std::move(read.handle));
+                                    }
+                                    for (const auto& handle : handles) {
+                                        handle.wait();
+                                    }
+                                }
+                            },
+                            settle);
                     }
                 }
             }
@@ -446,31 +591,18 @@ TEST_F(WeightReadQueueBandwidth, DISABLED_SpeculativeVerify) {
     }
 }
 
-// KV cache load: every step loads the K and V blocks of one layer for the whole sequence from a synthetic block pool.
-// "contiguous": the sequence's blocks are adjacent in the pool, read one block at a time.
-// "scattered": the blocks are at random pool slots, as in a paged cache.
-// "coalesced": the contiguous blocks of K and of V are each read as one request.
-//
-// Measured on a 6 GiB/s NVMe (fio peak), 4096 tokens, 8 heads of 256, 40 KiB int8 / 24 KiB int4 blocks,
-// GiB/s from the SSD into USM host memory as inline / queue 8 / queue 16:
-//                        buffered cold       direct
-//   int8 contiguous      1.59/2.12/2.57      1.38/3.64/5.40
-//   int8 scattered       0.50/2.77/3.23      0.57/3.32/4.61
-//   int8 coalesced       2.86/4.59/4.58      5.00/5.80/5.33
-//   int4 contiguous      1.61/1.55/2.06      1.11/2.61/4.45
-//   int4 scattered       0.39/2.23/2.69      0.44/2.46/3.84
-//   int4 coalesced       2.58/4.59/4.34      4.91/5.17/4.97
-// All 32 layers from the SSD take about 105 ms (int8) / 71 ms (int4) coalesced, 135 / 97 ms scattered.
-// With 8 heads of 32 (5 KiB blocks, not 4 KiB aligned) every per-block layout stays below 1.3 GiB/s.
-// So KV offloaded to disk should be placed and read as follows:
-// - each layer's K and its V in their own contiguous runs, or in 4 KiB aligned extents of 16 or more blocks;
-// - adjacent blocks merged into one request;
-// - read with direct I/O, through a queue 16 deep when blocks are read one at a time.
+// KV cache load: every step restores the 4096 token prefix of one sequence, all its slots, from a synthetic slot file.
+// "fresh": the prefix was written into a new store, so its slots are consecutive.
+// "reused": the store evicted blocks to make room, so the prefix is at random slots.
+// "header+payload": a slot is read as the PR's store does, its header and then its payload.
+// "slot": a slot is read as one request, header and payload together.
+// The PR's store reads the slots of a restore one after another with buffered I/O: "inline" of "buffered".
 TEST_F(WeightReadQueueBandwidth, DISABLED_KvCacheLoad) {
     constexpr size_t blocks = kv_tokens / kv_block_tokens;
-    constexpr size_t slots = blocks * kv_pool_factor;
+    constexpr size_t slots = blocks * kv_restores;
     for (const auto& precision : kv_precisions) {
-        const size_t block_bytes = kv_block_bytes(precision.bits);
+        const size_t payload = kv_payload_bytes(precision.bits);
+        const size_t stride = kv_slot_stride(precision.bits);
         const auto path = temp_file("kv_cache_" + precision.name);
         struct RemoveFile {
             std::filesystem::path path;
@@ -479,34 +611,36 @@ TEST_F(WeightReadQueueBandwidth, DISABLED_KvCacheLoad) {
                 std::filesystem::remove(path, error);
             }
         } remove_file{path};
-        write_pattern_file(path, kv_layers * 2 * slots * block_bytes);
-        std::cout << "kv " << precision.name << ": " << kv_layers << " layers, " << blocks << " blocks of "
-                  << block_bytes << " bytes for K and for V per layer (" << 2 * blocks * block_bytes / 1024
-                  << " KiB per layer)" << "; median layer time and bandwidth over all layers" << std::endl;
-        const auto slot_offset = [&](size_t layer, size_t kv, size_t slot) {
-            return ((layer * 2 + kv) * slots + slot) * block_bytes;
-        };
+        write_pattern_file(path, slots * stride);
+        std::cout << "kv " << precision.name << ": " << blocks << " slots of " << kv_header_bytes << " + " << payload
+                  << " bytes (stride " << stride << ") per restore of " << kv_tokens << " tokens, " << kv_layers
+                  << " layers; median restore time and bandwidth over " << kv_restores << " restores" << std::endl;
         std::mt19937 rng(static_cast<unsigned>(precision.bits));
-        std::vector<Step> contiguous, scattered, coalesced;
-        for (size_t layer = 0; layer < kv_layers; ++layer) {
-            Step adjacent, random, merged;
-            for (size_t kv = 0; kv < 2; ++kv) {
-                std::vector<size_t> order(slots);
-                std::iota(order.begin(), order.end(), 0);
-                std::shuffle(order.begin(), order.end(), rng);
-                for (size_t block = 0; block < blocks; ++block) {
-                    adjacent.push_back({slot_offset(layer, kv, block), block_bytes});
-                    random.push_back({slot_offset(layer, kv, order[block]), block_bytes});
-                }
-                merged.push_back({slot_offset(layer, kv, 0), blocks * block_bytes});
+        std::vector<size_t> order(slots);
+        std::iota(order.begin(), order.end(), 0);
+        std::shuffle(order.begin(), order.end(), rng);
+        std::vector<Step> fresh_split, fresh_slot, reused_split, reused_slot;
+        for (size_t restore = 0; restore < kv_restores; ++restore) {
+            Step fresh_headers, fresh_slots, reused_headers, reused_slots;
+            for (size_t block = 0; block < blocks; ++block) {
+                const size_t fresh = (restore * blocks + block) * stride;
+                const size_t reused = order[restore * blocks + block] * stride;
+                fresh_headers.push_back({fresh, kv_header_bytes});
+                fresh_headers.push_back({fresh + kv_header_bytes, payload});
+                fresh_slots.push_back({fresh, kv_header_bytes + payload});
+                reused_headers.push_back({reused, kv_header_bytes});
+                reused_headers.push_back({reused + kv_header_bytes, payload});
+                reused_slots.push_back({reused, kv_header_bytes + payload});
             }
-            contiguous.push_back(std::move(adjacent));
-            scattered.push_back(std::move(random));
-            coalesced.push_back(std::move(merged));
+            fresh_split.push_back(std::move(fresh_headers));
+            fresh_slot.push_back(std::move(fresh_slots));
+            reused_split.push_back(std::move(reused_headers));
+            reused_slot.push_back(std::move(reused_slots));
         }
-        compare("kv " + precision.name + " contiguous", contiguous, false, path);
-        compare("kv " + precision.name + " scattered", scattered, false, path);
-        compare("kv " + precision.name + " coalesced", coalesced, false, path);
+        compare("kv " + precision.name + " fresh header+payload", fresh_split, false, path);
+        compare("kv " + precision.name + " fresh slot", fresh_slot, false, path);
+        compare("kv " + precision.name + " reused header+payload", reused_split, false, path);
+        compare("kv " + precision.name + " reused slot", reused_slot, false, path);
     }
 }
 

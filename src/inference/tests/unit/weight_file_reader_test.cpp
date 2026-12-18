@@ -107,6 +107,52 @@ TEST_P(WeightFileReaderTest, RejectsRangesOutsideFile) {
     EXPECT_THROW(reader->read(&byte, 1, file_bytes), std::out_of_range);
     EXPECT_THROW(reader->read(&byte, 2, file_bytes - 1), std::out_of_range);
     EXPECT_THROW(reader->read(&byte, 1, file_bytes + 1), std::out_of_range);
+    EXPECT_THROW(reader->read_in_place(&byte, 1, file_bytes), std::out_of_range);
+}
+
+TEST_P(WeightFileReaderTest, ReadsInPlace) {
+    const auto reader = open();
+    if (!reader) {
+        GTEST_SKIP() << "O_DIRECT is not supported for " << m_path;
+    }
+    constexpr size_t alignment = WeightFileReader::direct_alignment;
+    for (const auto& range : ranges) {
+        const size_t capacity = reader->in_place_capacity(range.offset, range.bytes);
+        ASSERT_GE(capacity, range.bytes);
+        // Aligned, and one byte off alignment, which has to fall back to a plain read
+        std::vector<char> storage(capacity + 2 * alignment);
+        const auto address = reinterpret_cast<uintptr_t>(storage.data());
+        char* aligned = storage.data() + (alignment - address % alignment) % alignment;
+        for (char* buffer : {aligned, aligned + 1}) {
+            const size_t prefix = reader->read_in_place(buffer, range.bytes, range.offset);
+            ASSERT_LE(prefix + range.bytes, capacity);
+            if (buffer != aligned || GetParam() == WeightFileReader::Mode::BUFFERED) {
+                EXPECT_EQ(prefix, 0u);
+            }
+            for (size_t i = 0; i < range.bytes; ++i) {
+                ASSERT_EQ(buffer[prefix + i], pattern(range.offset + i))
+                    << "offset " << range.offset << " byte " << i << (buffer == aligned ? " aligned" : " unaligned");
+            }
+        }
+    }
+}
+
+TEST_P(WeightFileReaderTest, ReadsAlignedRangesIntoAlignedMemory) {
+    const auto reader = open();
+    if (!reader) {
+        GTEST_SKIP() << "O_DIRECT is not supported for " << m_path;
+    }
+    constexpr size_t alignment = WeightFileReader::direct_alignment;
+    std::vector<char> storage(64 * alignment + alignment);
+    const auto address = reinterpret_cast<uintptr_t>(storage.data());
+    char* buffer = storage.data() + (alignment - address % alignment) % alignment;
+    for (const Range range :
+         {Range{0, alignment}, Range{alignment, 16 * alignment}, Range{32 * alignment, 64 * alignment}}) {
+        reader->read(buffer, range.bytes, range.offset);
+        for (size_t i = 0; i < range.bytes; ++i) {
+            ASSERT_EQ(buffer[i], pattern(range.offset + i)) << "offset " << range.offset << " byte " << i;
+        }
+    }
 }
 
 TEST_P(WeightFileReaderTest, SharedReaderAcrossThreads) {

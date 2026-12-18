@@ -102,6 +102,26 @@ public:
     size_t size() const noexcept;
     const Options& options() const noexcept;
 
+    /** @brief WeightFileReader::in_place_capacity() of the file this queue reads. */
+    size_t in_place_capacity(size_t offset, size_t bytes) const noexcept;
+
+    struct InPlace {
+        Handle handle;
+        size_t prefix;  ///< Where the bytes asked for start in the buffer.
+    };
+
+    /**
+     * @brief Queues WeightFileReader::read_in_place() of @p bytes at @p offset into @p buffer.
+     *
+     * @p buffer, of at least in_place_capacity() bytes, must stay valid until the handle completes.
+     * @throws std::out_of_range If the range lies outside the file.
+     */
+    InPlace submit_in_place(void* buffer,
+                            size_t bytes,
+                            size_t offset,
+                            Priority priority = Priority::NORMAL,
+                            uint64_t group = no_group);
+
     /**
      * @brief Queues a read of @p bytes at file offset @p offset into @p dst.
      *

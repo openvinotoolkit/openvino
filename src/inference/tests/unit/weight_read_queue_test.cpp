@@ -115,6 +115,36 @@ TEST_P(WeightReadQueueTest, RejectsRangesOutsideFile) {
     char byte = 0;
     EXPECT_THROW(queue->submit(&byte, 2, file_bytes - 1), std::out_of_range);
     EXPECT_THROW(queue->submit(&byte, 1, file_bytes + 1), std::out_of_range);
+    EXPECT_THROW(queue->submit_in_place(&byte, 2, file_bytes - 1), std::out_of_range);
+}
+
+TEST_P(WeightReadQueueTest, ReadsInPlaceAcrossRequestPieces) {
+    auto queue = open();
+    if (!queue) {
+        GTEST_SKIP() << "O_DIRECT is not supported for " << m_path;
+    }
+    constexpr size_t alignment = WeightFileReader::direct_alignment;
+    // Unaligned ranges that span several request pieces, as MoE expert slices and KV slots do
+    const std::vector<Range> ranges = {{1640, 512 * 1024},
+                                       {request_bytes - 64, 3 * request_bytes},
+                                       {12345, 777777},
+                                       {file_bytes - 123, 123}};
+    std::vector<std::vector<char>> storage;
+    std::vector<char*> buffers;
+    std::vector<WeightReadQueue::InPlace> reads;
+    for (const auto& range : ranges) {
+        storage.emplace_back(queue->in_place_capacity(range.offset, range.bytes) + alignment);
+        const auto address = reinterpret_cast<uintptr_t>(storage.back().data());
+        buffers.push_back(storage.back().data() + (alignment - address % alignment) % alignment);
+        reads.push_back(queue->submit_in_place(buffers.back(), range.bytes, range.offset));
+    }
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        reads[i].handle.wait();
+        for (size_t byte = 0; byte < ranges[i].bytes; ++byte) {
+            ASSERT_EQ(buffers[i][reads[i].prefix + byte], pattern(ranges[i].offset + byte))
+                << "range " << i << " byte " << byte;
+        }
+    }
 }
 
 TEST_P(WeightReadQueueTest, SubmittersShareOneQueue) {

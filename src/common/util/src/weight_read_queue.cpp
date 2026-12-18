@@ -295,6 +295,19 @@ size_t WeightReadQueue::size() const noexcept {
     return m_impl->reader.size();
 }
 
+size_t WeightReadQueue::in_place_capacity(size_t offset, size_t bytes) const noexcept {
+    return m_impl->reader.in_place_capacity(offset, bytes);
+}
+
+WeightReadQueue::InPlace WeightReadQueue::submit_in_place(void* buffer,
+                                                          size_t bytes,
+                                                          size_t offset,
+                                                          Priority priority,
+                                                          uint64_t group) {
+    const auto range = m_impl->reader.widened(offset, bytes, buffer);
+    return {submit(buffer, range.bytes, range.offset, priority, group), range.prefix};
+}
+
 const WeightReadQueue::Options& WeightReadQueue::options() const noexcept {
     return m_impl->options;
 }

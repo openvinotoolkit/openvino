@@ -5,6 +5,7 @@
 #include "openvino/util/weight_file_reader.hpp"
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -94,30 +95,78 @@ void WeightFileReader::read(void* dst, size_t bytes, size_t offset) const {
         return;
     }
 #ifdef __linux__
+    const auto aligned = [](size_t value) {
+        return value % direct_alignment == 0;
+    };
+    // Reads until `needed` bytes are in, asking for whole blocks up to `span`.
+    // Returns false if `buffer` is memory the kernel cannot DMA into, e.g. USM host memory of a GPU driver.
+    const auto read_blocks = [this](char* buffer, size_t needed, size_t span, size_t aligned_offset) {
+        size_t done = 0;
+        while (done < needed) {
+            const ssize_t count =
+                ::pread(m_handle, buffer + done, span - done, static_cast<off_t>(aligned_offset + done));
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count < 0 && errno == EFAULT) {
+                return false;
+            }
+            if (count <= 0) {
+                throw std::runtime_error("Direct read failed at offset " + std::to_string(aligned_offset + done) +
+                                         " of " + path_to_string(m_path) +
+                                         (count < 0 ? std::string(": ") + std::strerror(errno) : ": short read"));
+            }
+            done += static_cast<size_t>(count);
+            // A partial block before the end would leave the next O_DIRECT request unaligned
+            if (done < needed && done % direct_alignment != 0) {
+                throw std::runtime_error("Direct read returned an unaligned partial block from " +
+                                         path_to_string(m_path));
+            }
+        }
+        return true;
+    };
+    if (aligned(offset) && aligned(bytes) && aligned(reinterpret_cast<uintptr_t>(dst)) &&
+        read_blocks(static_cast<char*>(dst), bytes, bytes, offset)) {
+        return;
+    }
     const size_t aligned_offset = offset - offset % direct_alignment;
     const size_t prefix = offset - aligned_offset;
     const size_t needed = prefix + bytes;
     const size_t span = (needed + direct_alignment - 1) / direct_alignment * direct_alignment;
     char* staging = direct_staging(span);
-    size_t done = 0;
-    while (done < needed) {
-        const ssize_t count = ::pread(m_handle, staging + done, span - done, static_cast<off_t>(aligned_offset + done));
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
-        if (count <= 0) {
-            throw std::runtime_error("Direct read failed at offset " + std::to_string(aligned_offset + done) + " of " +
-                                     path_to_string(m_path) +
-                                     (count < 0 ? std::string(": ") + std::strerror(errno) : ": short read"));
-        }
-        done += static_cast<size_t>(count);
-        // A partial block before the end would leave the next O_DIRECT request unaligned
-        if (done < needed && done % direct_alignment != 0) {
-            throw std::runtime_error("Direct read returned an unaligned partial block from " + path_to_string(m_path));
-        }
+    if (!read_blocks(staging, needed, span, aligned_offset)) {
+        throw std::runtime_error("Direct read into the staging buffer failed: " + path_to_string(m_path) + ": " +
+                                 std::strerror(EFAULT));
     }
     std::memcpy(dst, staging + prefix, bytes);
 #endif
+}
+
+WeightFileReader::Range WeightFileReader::widened(size_t offset, size_t bytes, const void* buffer) const noexcept {
+    const auto address = reinterpret_cast<uintptr_t>(buffer);
+    if (m_mode == Mode::BUFFERED || address % direct_alignment != 0) {
+        return {offset, bytes, 0};
+    }
+    const size_t begin = offset - offset % direct_alignment;
+    const size_t end = (offset + bytes + direct_alignment - 1) / direct_alignment * direct_alignment;
+    if (end > m_size) {
+        return {offset, bytes, 0};
+    }
+    return {begin, end - begin, offset - begin};
+}
+
+size_t WeightFileReader::in_place_capacity(size_t offset, size_t bytes) const noexcept {
+    if (m_mode == Mode::BUFFERED) {
+        return bytes;
+    }
+    const size_t begin = offset - offset % direct_alignment;
+    return (offset + bytes + direct_alignment - 1) / direct_alignment * direct_alignment - begin;
+}
+
+size_t WeightFileReader::read_in_place(void* buffer, size_t bytes, size_t offset) const {
+    const auto range = widened(offset, bytes, buffer);
+    read(buffer, range.bytes, range.offset);
+    return range.prefix;
 }
 
 }  // namespace ov::util
