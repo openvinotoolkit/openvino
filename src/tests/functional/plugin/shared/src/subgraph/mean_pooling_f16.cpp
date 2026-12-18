@@ -33,8 +33,10 @@ size_t valid_tokens(size_t length) {
 
 std::string MeanPoolingF16Test::getTestCaseName(const testing::TestParamInfo<MeanPoolingF16Params>& obj) {
     const auto& [length, form, device] = obj.param;
-    return "length=" + std::to_string(length) + "_mean=" + (form == MeanPoolingForm::MASKED ? "masked" : "static") +
-           "_device=" + device;
+    const std::string mean = form == MeanPoolingForm::MASKED       ? "masked"
+                             : form == MeanPoolingForm::MASKED_F32 ? "masked_f32"
+                                                                   : "static";
+    return "length=" + std::to_string(length) + "_mean=" + mean + "_device=" + device;
 }
 
 void MeanPoolingF16Test::SetUp() {
@@ -43,7 +45,7 @@ void MeanPoolingF16Test::SetUp() {
     configuration.insert(ov::hint::inference_precision(ov::element::f16));
     // the inputs are exact in f16: an f32 sum and count give errors far below this threshold, which stays above the f16
     // rounding of the mean (1/64 at 55) so that a mean returned in f16 passes; an f16 sum overflows (inf), and an f16
-    // count (2049 -> 2048) with the mean in f16 gives about 0.03
+    // count (2049 -> 2048) with the mean in f16 gives about 0.027 (55 / 2048)
     abs_threshold = 0.02;
     rel_threshold = 0;
 
@@ -62,20 +64,25 @@ void MeanPoolingF16Test::SetUp() {
 
     init_input_shapes(static_shapes_to_test_representation({{BATCH, length, HIDDEN}, {BATCH, length}}));
     auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
-    auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, inputDynamicShapes[1]);
+    const bool f32_mask = form == MeanPoolingForm::MASKED_F32;
+    auto mask =
+        std::make_shared<ov::op::v0::Parameter>(f32_mask ? ov::element::f32 : ov::element::i64, inputDynamicShapes[1]);
 
-    auto expanded_mask = std::make_shared<ov::op::v0::Convert>(
-        std::make_shared<ov::op::v0::Unsqueeze>(
-            mask,
-            utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1})),
-        ov::element::f32);
+    std::shared_ptr<ov::Node> expanded_mask = std::make_shared<ov::op::v0::Unsqueeze>(
+        mask,
+        utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}));
+    std::shared_ptr<ov::Node> count = std::make_shared<ov::op::v1::ReduceSum>(mask, sequence_axis, true);
+    if (!f32_mask) {
+        expanded_mask = std::make_shared<ov::op::v0::Convert>(expanded_mask, ov::element::f32);
+        count = std::make_shared<ov::op::v0::Convert>(count, ov::element::f32);
+    }
     auto sum = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(hidden, expanded_mask),
                                                        sequence_axis,
                                                        false);
-    auto count =
-        std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v1::ReduceSum>(mask, sequence_axis, true),
-                                              ov::element::f32);
     auto mean = std::make_shared<ov::op::v1::Divide>(sum, count);
+    // the mean is the only Result: a count Result keeps its f16 precision as on master (2049 -> 2048, by design: only
+    // the mean edge of the count is f32), which one abs_threshold for all Results can't accept; the unit test
+    // MarkSumDivCountTest.F32MaskCountWithOtherConsumers covers a count with other consumers
     function = std::make_shared<ov::Model>(ov::OutputVector{mean}, ov::ParameterVector{hidden, mask}, "MeanPooling");
 }
 
@@ -90,13 +97,18 @@ void MeanPoolingF16Test::generate_inputs(const std::vector<ov::Shape>& targetInp
         return;  // static length: no mask
     }
     const auto& mask_shape = targetInputStaticShapes[1];
-    ov::Tensor mask(ov::element::i64, mask_shape);
-    auto* data = mask.data<int64_t>();
+    // the mask in the type of its Parameter: i64 (MASKED) or f32 (MASKED_F32)
+    ov::Tensor mask(model_inputs[1].get_element_type(), mask_shape);
+    const bool f32_mask = mask.get_element_type() == ov::element::f32;
     const auto length = mask_shape[1];
     for (size_t b = 0; b < mask_shape[0]; b++) {
         const auto valid = b == 0 ? length : valid_tokens(length);
         for (size_t i = 0; i < length; i++) {
-            data[b * length + i] = i < valid ? 1 : 0;
+            if (f32_mask) {
+                mask.data<float>()[b * length + i] = i < valid ? 1.f : 0.f;
+            } else {
+                mask.data<int64_t>()[b * length + i] = i < valid ? 1 : 0;
+            }
         }
     }
     inputs.insert({model_inputs[1].get_node_shared_ptr(), mask});

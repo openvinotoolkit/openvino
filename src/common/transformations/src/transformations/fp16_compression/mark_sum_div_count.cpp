@@ -32,8 +32,10 @@ MarkSumDivCount::MarkSumDivCount() {
     // bf16 sum (GPU also maps bf16 -> f16) would keep bf16 with no Converts around it
     auto sum = pattern::wrap_type<v1::ReduceSum>({pattern::any_input(), pattern::any_input()},
                                                  pattern::type_matches(element::f32));
+    // a count summed in f32, e.g. of an f32 0/1 mask: a count above 2048 is not exact in fp16
+    auto count_sum = pattern::wrap_type<v1::ReduceSum>({pattern::any_input(), pattern::any_input()});
     auto count_convert = pattern::optional<v0::Convert>(pattern::any_input());
-    auto divide = pattern::wrap_type<v1::Divide>({sum, count_convert});
+    auto divide = pattern::wrap_type<v1::Divide>({sum, count_sum | count_convert});
 
     // The type filter keeps float factors (1 / L) only: get_single_value also accepts integers, throws for types such
     // as boolean, u1 or f8, dereferences the first element (hence the empty check), and accepts only a Constant whose
@@ -53,7 +55,7 @@ MarkSumDivCount::MarkSumDivCount() {
 
     matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pm = m.get_pattern_map();
-        for (const auto& label : {sum, count_convert, inv_length, inv_length_convert, divide, scale}) {
+        for (const auto& label : {sum, count_sum, count_convert, inv_length, inv_length_convert, divide, scale}) {
             if (pm.count(label))
                 disable_conversion(pm.at(label), element::f16);
         }
