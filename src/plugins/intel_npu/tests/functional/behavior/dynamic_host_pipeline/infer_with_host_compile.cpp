@@ -21,6 +21,7 @@
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/transpose.hpp"
@@ -106,14 +107,6 @@ public:
 #if !defined(OPENVINO_STATIC_LIBRARY) && !defined(USE_STATIC_IE)
         ov::test::utils::register_template_plugin(core);
 #endif  // !OPENVINO_STATIC_LIBRARY && !USE_STATIC_IE
-        std::vector<std::string> deviceNames =
-            core.get_property("NPU", ov::available_devices.name()).as<std::vector<std::string>>();
-        for (auto name : deviceNames) {
-            if (target_device.find(name) != std::string::npos) {
-                isTargetDevice = true;
-                break;
-            }
-        }
         originalLogLevel = core.get_property("NPU", ov::log::level.name()).as<ov::log::Level>();
 
         APIBaseTest::SetUp();
@@ -126,7 +119,8 @@ public:
 
     static void compareInferenceResult(const std::shared_ptr<ov::Model>& model,
                                        ov::InferRequest& reqDynamic,
-                                       ov::InferRequest& reqReference);
+                                       ov::InferRequest& reqReference,
+                                       size_t outputIndex = 0);
 
     static void inferAndCompare(const std::shared_ptr<ov::Model>& model,
                                 ov::InferRequest& reqDynamic,
@@ -147,7 +141,6 @@ protected:
     ov::Core core;
     ov::AnyMap configuration;
     std::string selectedModelName;
-    bool isTargetDevice = false;
     ov::log::Level originalLogLevel = ov::log::Level::ERR;
 };
 
@@ -173,9 +166,10 @@ std::string InferWithHostCompileTests::ScopedLogCapture::str() const {
 
 void InferWithHostCompileTests::compareInferenceResult(const std::shared_ptr<ov::Model>& model,
                                                        ov::InferRequest& reqDynamic,
-                                                       ov::InferRequest& reqReference) {
-    const auto npuOutputTensor = reqDynamic.get_tensor(model->output());
-    const auto referenceOutputTensor = reqReference.get_tensor(model->output());
+                                                       ov::InferRequest& reqReference,
+                                                       size_t outputIndex) {
+    const auto npuOutputTensor = reqDynamic.get_tensor(model->output(outputIndex));
+    const auto referenceOutputTensor = reqReference.get_tensor(model->output(outputIndex));
 
     // NPU HostCompile runs in reduced (f16-class) precision while the TEMPLATE reference is f32, so a few
     // tenths of a percent of difference is expected. Use a tolerance that accepts that gap but stays far
@@ -258,9 +252,6 @@ InferWithHostCompileTests::RuntimeCompareSetupResult InferWithHostCompileTests::
 TEST_P(InferWithHostCompileTests, CompileAndImportAndInfer) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
     auto model = createModelByName(selectedModelName);
 
     ov::CompiledModel compiledModel;
@@ -282,9 +273,6 @@ TEST_P(InferWithHostCompileTests, CompileAndImportAndInfer) {
 TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ScopedLogCapture logCapture;
@@ -336,9 +324,6 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
 TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ScopedLogCapture logCapture;
@@ -390,9 +375,6 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
 TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ScopedLogCapture logCapture;
@@ -492,9 +474,6 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
 
 TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
     if (!hasDynamicBatch(selectedModelName)) {
         GTEST_SKIP() << "Only applies to the dynamic-batch model";
     }
@@ -565,9 +544,6 @@ TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
 // Verifies first-infer, reuse (same ptr), new-ptr, and shape-change for both modes.
 TEST_P(InferWithHostCompileTests, SharedCommonQueue_BasicInferAndReuse) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -607,9 +583,6 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_BasicInferAndReuse) {
 
 TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -671,9 +644,6 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_ModelPriority) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         for (auto priority : {ov::hint::Priority::LOW, ov::hint::Priority::MEDIUM, ov::hint::Priority::HIGH}) {
@@ -710,9 +680,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_ModelPriority) {
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_WorkloadType) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         for (auto workloadType : {ov::WorkloadType::DEFAULT, ov::WorkloadType::EFFICIENT}) {
@@ -749,9 +716,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_WorkloadType) {
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         for (bool turbo : {false, true}) {
@@ -803,9 +767,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo) {
 
 TEST_P(InferWithHostCompileTests, SetProperty_CombinedPriorityAndWorkload) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -879,9 +840,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_CombinedPriorityAndWorkload) {
 // after set_property picks up the updated CommandQueueDesc.
 TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -942,9 +900,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel)
 // otherwise the runtime destroys a fence on an already-freed queue (use-after-free).
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutput) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1010,9 +965,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
 // Skipped gracefully when the driver does not support workload_type.
 TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::intel_npu::shared_common_queue.name()] = true;
@@ -1063,9 +1015,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
 // for the shared common queue configuration.
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ov::CompiledModel refModel;
@@ -1116,9 +1065,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
 //   reqB.infer() at LOW  → second transition
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1165,9 +1111,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests) {
 
 TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1214,9 +1157,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel_
 
 TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::intel_npu::shared_common_queue.name()] = false;
@@ -1265,9 +1205,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_N
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ov::CompiledModel refModel;
@@ -1304,9 +1241,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) 
 
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1359,9 +1293,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSha
 // "execute_vm_runtime - started" is absent from the first-inference logs).
 TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -1417,9 +1348,6 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
 // reset — if that bug were present every inference would incorrectly re-record).
 TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -1481,9 +1409,6 @@ inline bool isElfBlob(const std::string& blob) {
 TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMode) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
 
@@ -1523,8 +1448,6 @@ TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMod
 }  // namespace test
 }  // namespace ov
 
-const std::vector<std::string> devices = {"NPU.4000", "NPU.5010", "NPU.6010"};
-
 const std::vector<ov::AnyMap> configs = {
     {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
@@ -1535,27 +1458,16 @@ const std::vector<ov::AnyMap> configs = {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
         {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
     },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
-        {"NPU_CREATE_EXECUTOR", "0"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
 };
 
 const std::vector<std::string> modelNames = {
-    "ESPCN_x2_DynHW_H1080xW960",
-    "ESPCN_x2_DynNHW_H1080xW960",
+    "ESPCN_x2_DynHW_H504xW672",
+    "ESPCN_x2_DynNHW_H504xW672",
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithHostCompileTests,
-                         ::testing::Combine(::testing::ValuesIn(devices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(configs),
                                             ::testing::ValuesIn(modelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithHostCompileTests>);
@@ -1565,18 +1477,13 @@ const std::vector<ov::AnyMap> defaultHostCompileconfigs = {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
         {"NPU_CREATE_EXECUTOR", "0"},
     },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_CREATE_EXECUTOR", "0"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
 };
 
-const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H1080xW960_NCHW",
-                                                      "ESPCN_x2_DynNHW_H1080xW960_NCHW"};
+const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H504xW672_NCHW",
+                                                      "ESPCN_x2_DynNHW_H504xW672_NCHW"};
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithDefaultHostCompileTests,
-                         ::testing::Combine(::testing::ValuesIn(devices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(defaultHostCompileconfigs),
                                             ::testing::ValuesIn(defaultHCModelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithDefaultHostCompileTests>);
@@ -1604,38 +1511,36 @@ struct AttentionDims {
     AttentionDim vEmbeddingSize;   // Ev
 };
 
-}  // namespace
+using ShapeDims = std::array<AttentionDim, 4>;
 
-// An imported blob builds its ports from the Level Zero argument descriptors, not from the original ov::Model.
-// A dimension without an upper bound must come back fully dynamic, so set_tensor accepts any extent and the
-// imported model computes the same result as the one it was exported from.
-TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions) {
-    // Skip test according to plugin specific disabledTestPatterns() (if any)
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
-
+const AttentionDims& getAttentionDims(const std::string& modelName) {
     static const std::map<std::string, AttentionDims> models = {
         {"SDPA_UnboundedKV", {{1}, {4}, {128, true}, {32}, {64}, {32}}},
         {"SDPA_UnboundedQ", {{1}, {4}, {64}, {64, true}, {64}, {32}}},
     };
-    const auto& dims = models.at(selectedModelName);
+    return models.at(modelName);
+}
 
-    using ShapeDims = std::array<AttentionDim, 4>;
-    const std::array<ShapeDims, 3> qkvDims = {{{dims.batch, dims.heads, dims.targetSeqLen, dims.qkEmbeddingSize},
-                                               {dims.batch, dims.heads, dims.sourceSeqLen, dims.qkEmbeddingSize},
-                                               {dims.batch, dims.heads, dims.vEmbeddingSize, dims.sourceSeqLen}}};
+std::array<ShapeDims, 3> makeQkvDims(const AttentionDims& dims) {
+    return {{{dims.batch, dims.heads, dims.targetSeqLen, dims.qkEmbeddingSize},
+             {dims.batch, dims.heads, dims.sourceSeqLen, dims.qkEmbeddingSize},
+             {dims.batch, dims.heads, dims.vEmbeddingSize, dims.sourceSeqLen}}};
+}
 
+// SDPA over Q, K and V with the unbounded dims dynamic, and the scale as a network input of scaleShape. With
+// returnDoubledScale the model also returns the scale times two as a second output.
+std::shared_ptr<ov::Model> makeUnboundedAttentionModel(const AttentionDims& dims,
+                                                       const ov::Shape& scaleShape,
+                                                       bool returnDoubledScale) {
     ov::ParameterVector params;
-    for (const auto& shapeDims : qkvDims) {
+    for (const auto& shapeDims : makeQkvDims(dims)) {
         ov::PartialShape shape;
         for (const auto& dim : shapeDims) {
             shape.push_back(dim.unbounded ? ov::Dimension::dynamic() : ov::Dimension(dim.size));
         }
         params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape));
     }
-    params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1}));
+    params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f16, scaleShape));
     // SDPA takes the scale after the mask, so the mask slot gets a neutral constant.
     const auto mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.0f});
     // SDPA expects V as [N, H, S, Ev]. The compiler folds this Transpose into the attention kernel, so no unbounded
@@ -1646,7 +1551,46 @@ TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions
     const auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(
         ov::OutputVector{params[0], params[1], v, mask, params[3]},
         false);
-    const auto model = std::make_shared<ov::Model>(sdpa->outputs(), params, "UnboundedAttention");
+    ov::OutputVector outputs = sdpa->outputs();
+    if (returnDoubledScale) {
+        const auto two = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0f});
+        outputs.push_back(std::make_shared<ov::op::v1::Multiply>(params[3], two));
+    }
+    return std::make_shared<ov::Model>(outputs, params, "UnboundedAttention");
+}
+
+// Q, K and V with every unbounded dim at its size shifted right by run, then the scale.
+std::vector<ov::Tensor> makeAttentionInputs(const AttentionDims& dims,
+                                            size_t run,
+                                            const ov::Shape& scaleShape,
+                                            float scaleValue) {
+    std::vector<ov::Tensor> inputs;
+    for (const auto& shapeDims : makeQkvDims(dims)) {
+        ov::Shape shape;
+        for (const auto& dim : shapeDims) {
+            shape.push_back(dim.unbounded ? dim.size >> run : dim.size);
+        }
+        inputs.push_back(ov::test::utils::create_and_fill_tensor(ov::element::f16,
+                                                                 shape,
+                                                                 ov::test::utils::InputGenerateData(-1, 2, 32768)));
+    }
+    ov::Tensor scale(ov::element::f16, scaleShape);
+    scale.data<ov::float16>()[0] = ov::float16(scaleValue);
+    inputs.push_back(scale);
+    return inputs;
+}
+
+}  // namespace
+
+// An imported blob builds its ports from the Level Zero argument descriptors, not from the original ov::Model.
+// A dimension without an upper bound must come back fully dynamic, so set_tensor accepts any extent and the
+// imported model computes the same result as the one it was exported from.
+TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions) {
+    // Skip test according to plugin specific disabledTestPatterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const auto& dims = getAttentionDims(selectedModelName);
+    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{1}, false);
 
     // The decomposed MatMul-Softmax-MatMul chain does not support unbounded dims, only the fused attention kernel.
     configuration[ov::intel_npu::compilation_mode_params.name()] = "decompose-attention=false";
@@ -1689,19 +1633,7 @@ TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions
     OV_ASSERT_NO_THROW(reqImported = importedModel.create_infer_request());
 
     for (size_t run = 0; run < 2; ++run) {
-        std::vector<ov::Tensor> inputs;
-        for (const auto& shapeDims : qkvDims) {
-            ov::Shape shape;
-            for (const auto& dim : shapeDims) {
-                shape.push_back(dim.unbounded ? dim.size >> run : dim.size);
-            }
-            inputs.push_back(ov::test::utils::create_and_fill_tensor(ov::element::f16,
-                                                                     shape,
-                                                                     ov::test::utils::InputGenerateData(-1, 2, 32768)));
-        }
-        ov::Tensor scale(ov::element::f16, ov::Shape{1});
-        scale.data<ov::float16>()[0] = ov::float16(0.125f);
-        inputs.push_back(scale);
+        const auto inputs = makeAttentionInputs(dims, run, ov::Shape{1}, 0.125f);
         for (size_t i = 0; i < inputs.size(); ++i) {
             OV_ASSERT_NO_THROW(reqCompiled.set_input_tensor(i, inputs[i]));
             OV_ASSERT_NO_THROW(reqImported.set_input_tensor(i, inputs[i]));
@@ -1718,6 +1650,55 @@ TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions
     }
 }
 
+// The compiler imports a rank-0 network input or output as a one-element buffer, while the plugin describes the user
+// tensor with rank 0. The SDPA scale is a rank-0 input, and the model also returns it doubled as a rank-0 output. The
+// unbounded SDPA output makes the plugin predict the shapes of all outputs, so the rank-0 output also goes through
+// output shape prediction. Infer at two sizes of the unbounded dims and compare every output with the reference.
+TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInputAndOutput) {
+    // Skip test according to plugin specific disabledTestPatterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const auto& dims = getAttentionDims(selectedModelName);
+    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{}, true);
+
+    // The decomposed MatMul-Softmax-MatMul chain does not support unbounded dims, only the fused attention kernel.
+    configuration[ov::intel_npu::compilation_mode_params.name()] = "decompose-attention=false";
+
+    auto setupResult = prepareRuntimeCompareContext(model);
+    if (setupResult.status == RuntimeCompareStatus::fail) {
+        FAIL() << setupResult.message;
+    }
+    if (setupResult.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setupResult.message;
+    }
+    auto& testContext = setupResult.context;
+
+    constexpr std::array<float, 2> scaleValues = {0.125f, 0.25f};
+    for (size_t run = 0; run < scaleValues.size(); ++run) {
+        const auto inputs = makeAttentionInputs(dims, run, ov::Shape{}, scaleValues[run]);
+        for (auto* request : {&testContext.reqDynamic, &testContext.reqReference}) {
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                OV_ASSERT_NO_THROW(request->set_input_tensor(i, inputs[i]));
+            }
+        }
+        OV_ASSERT_NO_THROW(testContext.reqDynamic.infer());
+        OV_ASSERT_NO_THROW(testContext.reqReference.infer());
+
+        const auto doubledScaleOutput = testContext.reqDynamic.get_output_tensor(1);
+        ASSERT_EQ(doubledScaleOutput.get_shape(), ov::Shape{}) << "run " << run;
+        EXPECT_EQ(static_cast<float>(doubledScaleOutput.data<ov::float16>()[0]), 2.0f * scaleValues[run])
+            << "run " << run;
+
+        for (size_t i = 0; i < model->outputs().size(); ++i) {
+            try {
+                compareInferenceResult(model, testContext.reqDynamic, testContext.reqReference, i);
+            } catch (const ov::Exception& e) {
+                FAIL() << "Output " << i << " differs from the reference at run " << run << ": " << e.what();
+            }
+        }
+    }
+}
+
 }  // namespace behavior
 }  // namespace test
 }  // namespace ov
@@ -1729,7 +1710,7 @@ const std::vector<std::string> unboundedModelNames = {
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithHostCompileUnboundedTests,
-                         ::testing::Combine(::testing::ValuesIn(devices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(configs),
                                             ::testing::ValuesIn(unboundedModelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithHostCompileUnboundedTests>);

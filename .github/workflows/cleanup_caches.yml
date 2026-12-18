@@ -215,18 +215,45 @@ jobs:
         shell: bash
         run: ccache --trim-dir "${CCACHE_REMOTE_PATH}" --trim-max-size "${CCACHE_REMOTE_MAX_SIZE}" --trim-method mtime
 
+  # Scanning the SMB share file by file is slow, so each remote storage directory (ccache creates
+  # CACHEDIR.TAG in its root) is trimmed by its own ccache process, all of them in parallel.
+  # CCACHE_REMOTE_MAX_SIZE is the limit for each directory, not for the whole share.
   Cleanup_remote_ccache_win:
     name: Cleanup Windows remote ccache
     runs-on: 'aks-win-4-cores-8gb-build'
-    timeout-minutes: 60
+    timeout-minutes: 480
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
     env:
       CCACHE_REMOTE_PATH: "C:\\mount\\caches\\ccache\\shared"
-      CCACHE_REMOTE_MAX_SIZE: 500Gi
+      CCACHE_REMOTE_MAX_SIZE: 50Gi
 
     steps:
       - name: Cleanup remote ccache
         shell: pwsh
         run: |
-          ccache --trim-dir $env:CCACHE_REMOTE_PATH --trim-max-size $env:CCACHE_REMOTE_MAX_SIZE --trim-method mtime
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Breadth-first search that stops at a tagged directory, so the cache entries are never listed
+          $dirs = [System.Collections.Generic.List[string]]::new()
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $queue.Enqueue($env:CCACHE_REMOTE_PATH)
+          while ($queue.Count -gt 0) {
+            $dir = $queue.Dequeue()
+            if (Test-Path -LiteralPath (Join-Path $dir 'CACHEDIR.TAG') -PathType Leaf) { $dirs.Add($dir); continue }
+            Get-ChildItem -LiteralPath $dir -Directory | ForEach-Object { $queue.Enqueue($_.FullName) }
+          }
+          if ($dirs.Count -eq 0) { Write-Error "No CACHEDIR.TAG found under $env:CCACHE_REMOTE_PATH"; exit 1 }
+          Write-Host "Trimming $($dirs.Count) directories to $env:CCACHE_REMOTE_MAX_SIZE each:"
+          $dirs | ForEach-Object { Write-Host "  $_" }
+
+          $failed = 0
+          $dirs | ForEach-Object -ThrottleLimit $dirs.Count -Parallel {
+            $timer = [System.Diagnostics.Stopwatch]::StartNew()
+            $log = ccache --trim-dir $_ --trim-max-size $env:CCACHE_REMOTE_MAX_SIZE --trim-method mtime 2>&1
+            [pscustomobject]@{ Dir = $_; ExitCode = $LASTEXITCODE; Elapsed = $timer.Elapsed; Log = $log -join "`n" }
+          } | ForEach-Object {
+            # Results are printed as each directory finishes
+            Write-Host "::group::$($_.Dir): exit code $($_.ExitCode) after $($_.Elapsed.ToString('hh\:mm\:ss'))"
+            Write-Host $_.Log
+            Write-Host "::endgroup::"
+            if ($_.ExitCode -ne 0) { Write-Host "::error::ccache --trim-dir failed for $($_.Dir)"; $failed++ }
+          }
+          if ($failed -gt 0) { exit 1 }
