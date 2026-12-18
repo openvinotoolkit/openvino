@@ -105,9 +105,9 @@ public:
 
     Const() = default;
     // A Const is *shared* when its constant is registered in weight_sharing_ctx (the constant's
-    // (source_id, constant_id) is in the weight registry and its source is alive in the context).
-    // A shared Const evaluates to a view over its source (no copy) and does not keep a copy of the
-    // constant for export.
+    // (source_id, constant_id) is in the weight registry and the constant views exactly the registered region).
+    // A shared Const evaluates to a view over its source (no copy) which owns the source: the source lives as long
+    // as its last user (the constant until detach(), the views stored by the weights bank or by host closures).
     explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n,
                    const std::shared_ptr<ov::weight_sharing::Context>& weight_sharing_ctx = nullptr);
     std::size_t hash() const;
@@ -122,7 +122,7 @@ public:
     std::shared_ptr<ov::weight_sharing::Context> get_weight_sharing_ctx() const;
 
 private:
-    ov::weight_sharing::WeightBuffer lock_shared_source() const;
+    ov::weight_sharing::WeightBuffer get_shared_source() const;
     ov::Tensor shared_view() const;
 
     // Checks the deserialized weight description (type/shape/offset/byte_size) against the
@@ -145,8 +145,11 @@ private:
     mutable ov::Tensor m_copied_if_not_in_model;
 
     // Shared weight (not serialized, see the constructor). The context is kept after detach(): a shared Const
-    // can still be evaluated through it while the owner of the sources keeps them alive.
+    // can still be evaluated through it while its source is alive.
     std::shared_ptr<ov::weight_sharing::Context> m_weight_sharing_ctx = nullptr;
+    // The source of a shared constant not present in the weights file (no weightless cache attribute): kept for
+    // export (see serialize()), like m_copied_if_not_in_model keeps a copy of a non-shared one.
+    ov::weight_sharing::WeightBuffer m_source_for_export = nullptr;
     ov::weight_sharing::DataID m_source_id = ov::weight_sharing::invalid_source_id;
     ov::weight_sharing::DataID m_constant_id = ov::weight_sharing::invalid_constant_id;
     bool m_has_weightless_cache_attr = false;

@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -54,7 +56,9 @@ const ov::weight_sharing::WeightMetaData* find_context_meta(const ov::weight_sha
     return nullptr;
 }
 
-// The constant is shared when the context registers it and it views exactly the registered region of an alive source
+// The constant is shared when the context registers it and it views exactly the registered region of its source.
+// The source is taken from the constant itself, not from the context: the context holds its sources weakly and its
+// entry may be a different instance viewing the same memory (each constant of a mapping has its own source buffer).
 bool is_registered_in_context(const ov::op::v0::Constant& constant,
                               const ov::weight_sharing::Context& ctx,
                               ov::weight_sharing::DataID source_id,
@@ -63,11 +67,26 @@ bool is_registered_in_context(const ov::op::v0::Constant& constant,
     if (!meta || meta->m_size != constant.get_byte_size()) {
         return false;
     }
-    const auto source = lock_context_source(ctx, source_id);
+    const auto source = ov::weight_sharing::Extension::get_constant_source_buffer(constant);
     if (!source || meta->m_offset > source->size() || meta->m_size > source->size() - meta->m_offset) {
         return false;
     }
     return source->data_as<const char>() + meta->m_offset == static_cast<const char*>(constant.get_data_ptr());
+}
+
+// The device of a source in the context, and whether it is a runtime (or cache) source
+std::optional<std::string> find_context_source_device(const ov::weight_sharing::Context& ctx,
+                                                      ov::weight_sharing::DataID source_id,
+                                                      bool& is_runtime_source) {
+    if (const auto it = ctx.m_runtime_sources.find(source_id); it != ctx.m_runtime_sources.end()) {
+        is_runtime_source = true;
+        return it->second.m_device;
+    }
+    if (const auto it = ctx.m_cache_sources.find(source_id); it != ctx.m_cache_sources.end()) {
+        is_runtime_source = false;
+        return it->second.m_device;
+    }
+    return std::nullopt;
 }
 }  // namespace
 
@@ -100,7 +119,8 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n,
         m_has_weightless_cache_attr = true;
         m_offset = origin_metadata->m_offset;
     } else if (is_shared()) {
-        // The shared source outlives the Const: serialize() writes the weight from the view, no copy is kept here.
+        // Not in the weights file: keep the shared source for export instead of a copy, serialize() writes the view
+        m_source_for_export = ov::weight_sharing::Extension::get_constant_source_buffer(*m_node);
     } else {
         // See the comment in serialize() for more details
         LOG_WARN("Some pattern introduced a new Constant node not present in the original weights file. We need to "
@@ -148,20 +168,26 @@ bool Const::is_shared() const {
     return m_weight_sharing_ctx != nullptr;
 }
 
-ov::weight_sharing::WeightBuffer Const::lock_shared_source() const {
+ov::weight_sharing::WeightBuffer Const::get_shared_source() const {
     NPUW_ASSERT(is_shared());
-    auto source = lock_context_source(*m_weight_sharing_ctx, m_source_id);
+    // Before detach() the constant holds its source; after it, the source kept for export or the context entry
+    // (alive while any view of the source is alive)
+    auto source =
+        m_node ? ov::weight_sharing::Extension::get_constant_source_buffer(*m_node)
+               : (m_source_for_export ? m_source_for_export : lock_context_source(*m_weight_sharing_ctx, m_source_id));
     NPUW_ASSERT(source && "The source of a shared weight has been released");
     return source;
 }
 
 ov::Tensor Const::shared_view() const {
-    // The view does not own its source: the owner of the shared sources (e.g. LLMCompiledModel) keeps it alive
-    // as long as the weights bank, see rule 1 of the plan.
     const auto meta = find_context_meta(*m_weight_sharing_ctx, m_source_id, m_constant_id);
     NPUW_ASSERT(meta && "A shared weight is not registered in its context anymore");
-    const auto source = lock_shared_source();
-    return ov::Tensor(m_cached_type, m_cached_shape, source->data_as<char>() + meta->m_offset);
+    const auto source = get_shared_source();
+    NPUW_ASSERT(meta->m_offset <= source->size() && meta->m_size <= source->size() - meta->m_offset);
+    // The view owns its source: it stays valid however long the bank or a host closure keeps it
+    auto view =
+        ov::make_tensor(m_cached_type, m_cached_shape, static_cast<void*>(source->data_as<char>() + meta->m_offset));
+    return ov::make_tensor(ov::SoPtr<ov::ITensor>{view, source});
 }
 
 std::shared_ptr<ov::weight_sharing::Context> Const::get_weight_sharing_ctx() const {
@@ -170,19 +196,16 @@ std::shared_ptr<ov::weight_sharing::Context> Const::get_weight_sharing_ctx() con
     }
     const auto meta = find_context_meta(*m_weight_sharing_ctx, m_source_id, m_constant_id);
     NPUW_ASSERT(meta && "A shared weight is not registered in its context anymore");
+    bool is_runtime_source = false;
+    const auto device = find_context_source_device(*m_weight_sharing_ctx, m_source_id, is_runtime_source);
+    NPUW_ASSERT(device.has_value() && "The source of a shared weight is not registered in its context anymore");
     auto constant_ctx = std::make_shared<ov::weight_sharing::Context>();
     constant_ctx->m_weight_registry[m_source_id].emplace(m_constant_id, *meta);
-    // Keep the source in the same registry as in the context of the Const
-    for (const auto& [from, to] :
-         {std::make_pair(&m_weight_sharing_ctx->m_cache_sources, &constant_ctx->m_cache_sources),
-          std::make_pair(&m_weight_sharing_ctx->m_runtime_sources, &constant_ctx->m_runtime_sources)}) {
-        if (const auto it = from->find(m_source_id); it != from->end() && !it->second.m_weights.expired()) {
-            to->emplace(m_source_id, it->second);
-            return constant_ctx;
-        }
-    }
-    NPUW_ASSERT(false && "The source of a shared weight has been released");
-    return nullptr;
+    // Keep the source in the same registry as in the context of the Const. The buffer is the one the views of this
+    // Const own (get_shared_source()), so the entry merged into the bank context stays alive with them.
+    const ov::weight_sharing::WeightSource source{*device, get_shared_source()};
+    (is_runtime_source ? constant_ctx->m_runtime_sources : constant_ctx->m_cache_sources).emplace(m_source_id, source);
+    return constant_ctx;
 }
 
 ov::Tensor Const::eval() const {
