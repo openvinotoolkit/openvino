@@ -8,8 +8,11 @@
 #include "conversion_extension.hpp"
 #include "onnx_utils.hpp"
 #include "openvino/core/so_extension.hpp"
+#include "openvino/frontend/extension/decoder_transformation.hpp"
+#include "openvino/frontend/manager.hpp"
 #include "openvino/frontend/onnx/frontend.hpp"
 #include "openvino/op/add.hpp"
+#include "utils.hpp"
 
 using namespace ov::frontend;
 
@@ -89,4 +92,75 @@ TEST(ONNXConversionExtensionTest, custom_op_with_incorrect_numer_of_outputs_exce
 
     std::shared_ptr<ov::Model> model;
     ASSERT_THROW(onnx::tests::convert_model("missing_op_domain.onnx", ext), ov::Exception);
+}
+
+namespace {
+void expect_not_supported(const std::function<void()>& action, const std::string& expected_message) {
+    try {
+        action();
+        FAIL() << "No exception was thrown";
+    } catch (const ov::Exception& e) {
+        EXPECT_NE(std::string(e.what()).find(expected_message), std::string::npos) << e.what();
+    }
+}
+
+std::shared_ptr<DecoderTransformationExtension> make_decoder_transformation() {
+    return std::make_shared<DecoderTransformationExtension>(
+        std::function<bool(std::shared_ptr<ov::Model>)>([](std::shared_ptr<ov::Model>) {
+            return false;
+        }));
+}
+
+std::string add_abc_path() {
+    return FrontEndTestUtils::make_model_path(std::string(TEST_ONNX_MODELS_DIRNAME) + "add_abc.onnx");
+}
+
+const char* const decoder_transformation_message =
+    "DecoderTransformationExtension is not supported by the ONNX frontend";
+const char* const decoded_model_message = "Conversion of a decoded model is not supported by the ONNX frontend";
+}  // namespace
+
+TEST(ONNXConversionExtensionTest, decoder_transformation_extension_convert_not_supported) {
+    if (!onnx::tests::is_graph_iterator_enabled()) {
+        GTEST_SKIP() << "The legacy importer supports DecoderTransformationExtension";
+    }
+    const auto frontend = FrontEndManager().load_by_framework("onnx");
+    ASSERT_NE(frontend, nullptr);
+    frontend->add_extension(make_decoder_transformation());
+    const auto input_model = frontend->load(add_abc_path());
+    expect_not_supported(
+        [&] {
+            frontend->convert(input_model);
+        },
+        decoder_transformation_message);
+}
+
+TEST(ONNXConversionExtensionTest, decoder_transformation_extension_convert_partially_not_supported) {
+    if (!onnx::tests::is_graph_iterator_enabled()) {
+        GTEST_SKIP() << "The legacy importer supports DecoderTransformationExtension";
+    }
+    const auto frontend = FrontEndManager().load_by_framework("onnx");
+    ASSERT_NE(frontend, nullptr);
+    frontend->add_extension(make_decoder_transformation());
+    const auto input_model = frontend->load(add_abc_path());
+    expect_not_supported(
+        [&] {
+            frontend->convert_partially(input_model);
+        },
+        decoder_transformation_message);
+}
+
+TEST(ONNXConversionExtensionTest, convert_of_decoded_model_not_supported) {
+    if (!onnx::tests::is_graph_iterator_enabled()) {
+        GTEST_SKIP() << "The legacy importer converts a decoded model";
+    }
+    FrontEnd::Ptr frontend;
+    const auto input_model = onnx::tests::load_model("add_abc.onnx", &frontend);
+    const auto decoded = frontend->decode(input_model);
+    ASSERT_NE(decoded, nullptr);
+    expect_not_supported(
+        [&] {
+            frontend->convert(decoded);
+        },
+        decoded_model_message);
 }

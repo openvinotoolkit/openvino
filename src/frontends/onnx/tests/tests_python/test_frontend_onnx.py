@@ -327,6 +327,28 @@ def test_decode_and_convert(model_filename, inputs, expected):
     run_model(decoded_model, *inputs, expected=[expected])
 
 
+@pytest.mark.skipif(
+    not _is_graph_iterator_enabled(),
+    reason="The legacy importer converts a decoded model",
+)
+def test_convert_of_decoded_model_not_supported():
+    skip_if_onnx_frontend_is_disabled()
+
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    assert fe
+
+    model = fe.load(onnx_model_filename)
+    assert model
+
+    decoded_model = fe.decode(model)
+    assert decoded_model
+
+    with pytest.raises(Exception) as e:
+        fe.convert(decoded_model)
+
+    assert e.match("Conversion of a decoded model is not supported by the ONNX frontend")
+
+
 def test_load_by_model():
     skip_if_onnx_frontend_is_disabled()
 

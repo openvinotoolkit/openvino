@@ -385,6 +385,9 @@ std::shared_ptr<ov::Model> FrontEnd::convert(const InputModel::Ptr& input_model)
 }
 
 void FrontEnd::convert(const std::shared_ptr<ov::Model>& partially_converted) const {
+    FRONT_END_GENERAL_CHECK(partially_converted->get_rt_info().count(ONNX_GRAPH_RT_ATTRIBUTE) != 0,
+                            "Conversion of a decoded model is not supported by the ONNX frontend: FrontEnd::decode "
+                            "returns a converted model. Use FrontEnd::convert(InputModel) instead.");
     ov::frontend::onnx::detail::convert_decoded_model(partially_converted);
     normalize(partially_converted);
 }
@@ -470,19 +473,9 @@ bool FrontEnd::supported_impl(const std::vector<ov::Any>& variants) const {
 }
 
 std::shared_ptr<ov::Model> FrontEnd::convert_unify(const InputModel::Ptr& input_model) const {
+    FRONT_END_GENERAL_CHECK(m_transformation_extensions.empty(),
+                            "DecoderTransformationExtension is not supported by the ONNX frontend.");
     std::shared_ptr<ov::Model> ov_model;
-    if (!m_transformation_extensions.empty()) {
-        auto ov_model = decode(input_model);
-
-        ov::pass::Manager manager("Frontend:onnx:transformation_extensions");
-        for (const auto& transformation : m_transformation_extensions) {
-            transformation->register_pass(manager);
-        }
-        manager.run_passes(ov_model);
-        convert(ov_model);
-        return ov_model;
-    }
-
     translate_graph(input_model, false, false, ov_model);
 
     normalize(ov_model);
@@ -494,17 +487,8 @@ std::shared_ptr<ov::Model> FrontEnd::convert_unify(const InputModel::Ptr& input_
 }
 
 std::shared_ptr<ov::Model> FrontEnd::convert_partially_unify(const InputModel::Ptr& input_model) const {
-    if (!m_transformation_extensions.empty()) {
-        auto function = decode_unify(input_model);
-        ov::pass::Manager manager("Frontend:ONNX:convert_partially");
-        for (const auto& transformation : m_transformation_extensions) {
-            transformation->register_pass(manager);
-        }
-        manager.run_passes(function);
-        convert(function);
-        return function;
-    }
-
+    FRONT_END_GENERAL_CHECK(m_transformation_extensions.empty(),
+                            "DecoderTransformationExtension is not supported by the ONNX frontend.");
     std::shared_ptr<ov::Model> ov_model;
     translate_graph(input_model, false, false, ov_model);
 
