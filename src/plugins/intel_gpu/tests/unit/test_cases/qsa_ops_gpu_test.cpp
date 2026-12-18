@@ -2051,6 +2051,48 @@ TEST(qsa_ops_gpu_test, gqa_dense_batch_decode_at_topk_boundary_matches_reference
     run_dense_batch_test(gqa_dims(), 2, 2047, 1, decode_gqa, 3e-3f);
 }
 
+// Speculative verification: a few causal rows of one sequence over a long history take the per-row decode kernels
+// (partition scorer + decode top-k, GQA split attention) up to qsa::decode_max_rows_per_seq rows per sequence.
+TEST(qsa_ops_gpu_test, gqa_paged_verify_rows_use_decode_kernels) {
+    run_pair_test(true, gqa_dims(), 2103, 4, Positions::Sequential, decode_gqa, 3e-3F);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_verify_rows_at_decode_limit_use_decode_kernels) {
+    run_pair_test(true, gqa_dims(), 2045, 8, Positions::Sequential, decode_gqa, 3e-3F);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_verify_rows_above_decode_limit_use_prefill_kernels) {
+    run_pair_test(true, gqa_dims(), 2045, 9, Positions::Sequential, dpas_gqa, 3e-3F);
+}
+
+// Rows on both sides of the 512-block score bypass, and a long history with several score partitions per row.
+TEST(qsa_ops_gpu_test, gqa_paged_verify_rows_across_topk_boundary_use_decode_kernels) {
+    run_pair_test(true, gqa_dims(), 2047, 6, Positions::Sequential, decode_gqa, 3e-3F);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_long_verify_rows_use_decode_kernels) {
+    run_pair_test(true, gqa_dims(), 8192, 4, Positions::Sequential, decode_gqa, 3e-3F);
+}
+
+// Verification rows of one sequence next to plain decode rows: 2 extra rows in total.
+TEST(qsa_ops_gpu_test, gqa_paged_batch_verify_and_decode_use_decode_kernels) {
+    run_paged_batch_test(gqa_dims(), {{2051, 3}, {2100, 1}, {15, 1}}, decode_gqa, 3e-3F);
+}
+
+// Non-GQA dims: the plain split-KV decode kernel serves verification rows too.
+TEST(qsa_ops_gpu_test, paged_verify_rows_use_split) {
+    run_paged_batch_test(non_gqa_dpas_dims(), {{3000, 4}}, decode_split, 3e-3F);
+}
+
+// A short fresh prefill (no history) within the row limit takes the decode kernels too, alone and next to decode rows.
+TEST(qsa_ops_gpu_test, gqa_paged_short_fresh_prefill_uses_decode_kernels) {
+    run_paged_batch_test(gqa_dims(), {{0, 5}}, decode_gqa, 3e-3F);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_batch_short_prefill_and_decode_use_decode_kernels) {
+    run_paged_batch_test(gqa_dims(), {{0, 4}, {2051, 1}, {15, 1}}, decode_gqa, 3e-3F);
+}
+
 // Short decode, a long decode and a fresh prefill sequence in one call.
 TEST(qsa_ops_gpu_test, gqa_paged_batch_mixed_short_and_long_matches_reference) {
     run_paged_batch_test(gqa_dims(), {{15, 1}, {2051, 1}, {0, 17}}, dpas_gqa, 3e-3f);
@@ -2232,7 +2274,8 @@ void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dy
 // dense gates the split on the (shape-known) K length instead.
 std::vector<dynamic_step> toy_dynamic_steps(bool paged) {
     const route decode = paged ? decode_split : decode_scalar;
-    return {{0, 37, fused_scalar}, {37, 1, decode}, {38, 1, decode}, {39, 6, fused_scalar}, {45, 1, decode}};
+    // Six rows of one paged sequence are a verification step (decode kernels); the dense ops keep them on the prefill path.
+    return {{0, 37, fused_scalar}, {37, 1, decode}, {38, 1, decode}, {39, 6, paged ? decode : fused_scalar}, {45, 1, decode}};
 }
 const std::vector<dynamic_step> gqa_dynamic_steps = {{2051, 17, dpas_gqa}, {2068, 1, decode_gqa}, {2069, 1, decode_gqa}, {40, 9, dpas_gqa}};
 

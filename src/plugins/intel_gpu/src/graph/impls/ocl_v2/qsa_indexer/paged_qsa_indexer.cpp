@@ -69,9 +69,8 @@ bool is_decode_shape(const kernel_impl_params& params) {
     if (q_layout.is_dynamic() || past_lens_layout.is_dynamic()) {
         return false;
     }
-    const auto tokens = q_layout.get_shape()[0];
-    const auto seqs = past_lens_layout.get_shape()[0];
-    return seqs > 0 && tokens == seqs;
+    // Speculative verification rows (a few per sequence) also take the per-row partition scorer and decode top-k.
+    return qsa::is_paged_decode_rows(q_layout.get_shape()[0], past_lens_layout.get_shape()[0]);
 }
 
 bool may_decode(const kernel_impl_params& params) {
