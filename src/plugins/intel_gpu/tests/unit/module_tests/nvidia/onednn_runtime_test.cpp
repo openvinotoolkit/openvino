@@ -4,6 +4,7 @@
 
 #include "test_utils.h"
 #include "primitive_inst.h"
+#include "layout_optimizer.h"
 
 using namespace cldnn;
 using namespace tests;
@@ -13,7 +14,7 @@ TEST(nvidia_onednn_runtime, default_test_engine_initializes_onednn) {
     ASSERT_EQ(engine->get_device_info().vendor_id, NVIDIA_VENDOR_ID);
     ASSERT_TRUE(onednn::is_device_supported(engine->get_device_info()));
 
-    EXPECT_TRUE(onednn::is_primary_backend());
+    EXPECT_TRUE(onednn::enable_without_optimize_data());
     EXPECT_FALSE(engine->get_device_info().supports_immad);
     EXPECT_EQ(get_test_default_config(*engine).get_queue_type(), QueueTypes::in_order);
     EXPECT_NO_THROW(engine->get_onednn_engine());
@@ -24,10 +25,23 @@ TEST(nvidia_onednn_runtime, explicit_test_engine_initializes_onednn) {
     ASSERT_EQ(engine->get_device_info().vendor_id, NVIDIA_VENDOR_ID);
     ASSERT_TRUE(onednn::is_device_supported(engine->get_device_info()));
 
-    EXPECT_TRUE(onednn::is_primary_backend());
+    EXPECT_TRUE(onednn::enable_without_optimize_data());
     EXPECT_FALSE(engine->get_device_info().supports_immad);
     EXPECT_EQ(get_test_default_config(*engine).get_queue_type(), QueueTypes::in_order);
     EXPECT_NO_THROW(engine->get_onednn_engine());
+}
+
+TEST(nvidia_onednn_runtime, layout_selection_enabled_without_optimize_data) {
+    auto& engine = get_test_engine();
+    ASSERT_EQ(engine.get_device_info().vendor_id, NVIDIA_VENDOR_ID);
+    ASSERT_TRUE(onednn::is_device_supported(engine.get_device_info()));
+    const layout input_layout_value{{1, 1, 2, 2}, data_types::f32, format::bfyx};
+    topology topology(input_layout("input", input_layout_value));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(false));
+    auto prog = program::build_program(engine, topology, config, false, false);
+    EXPECT_FALSE(prog->get_config().get_optimize_data());
+    EXPECT_TRUE(prog->get_layout_optimizer().has_all_enabled_onednn_impls_optimization_attribute());
 }
 
 TEST(nvidia_kernels_cache, sycl_network_executes_without_opencl_builder) {

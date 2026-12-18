@@ -20,8 +20,10 @@ inline bool is_device_supported([[maybe_unused]] const device_info& info) {
 #endif
 }
 
-// Whether this build uses oneDNN as its primary GPU backend.
-inline bool is_primary_backend() {
+// Enable oneDNN layout selection for programs without optimize_data (mostly unit tests).
+// NVIDIA builds currently have no OpenCL kernels to fall back to; this exception can be
+// removed once that fallback is available. It does not control implementation priority.
+inline bool enable_without_optimize_data() {
 #if defined(OV_GPU_ONEDNN_NVIDIA)
     return true;
 #else

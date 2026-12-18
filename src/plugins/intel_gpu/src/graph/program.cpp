@@ -1765,14 +1765,14 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
     const auto& info = get_engine().get_device_info();
-    const bool enable_onednn_for_tests = get_config().get_optimize_data() || is_internal_program();
-    // A primary oneDNN backend also enables layout selection without optimize_data.
-    if (get_config().get_queue_type() == QueueTypes::in_order &&
-        (onednn::is_primary_backend() || (info.vendor_id == INTEL_VENDOR_ID && enable_onednn_for_tests))) {
+    // Programs without optimize_data (mostly unit tests) use OpenCL kernels where the build has them.
+    const bool enable_onednn = get_config().get_optimize_data() || is_internal_program() ||
+                               onednn::enable_without_optimize_data();
+    if (get_config().get_queue_type() == QueueTypes::in_order && enable_onednn) {
         if (onednn::is_device_supported(info)) {
             lo.add_all_onednn_impls_optimization_attribute();
         } else {
-            if (get_config().get_use_onednn()) {
+            if (info.vendor_id == INTEL_VENDOR_ID && get_config().get_use_onednn()) {
                 lo.enable_onednn_for<lstm_seq>();
                 lo.enable_onednn_for<gru_seq>();
             }
