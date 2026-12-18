@@ -655,20 +655,10 @@ std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_gener
         m_kvcache_sizes = {total_kv_size};
     }
 
-    // The largest (last) variant has no bigger variant to switch to, so its physical KV buffer
-    // must itself provide room for a full burst write. ReshapeToStatic reserves the trailing
-    // max_generation_token_len slots of kv_size as the "present" window, leaving only
-    // (kv_size - max_generation_token_len) physical slots for past tokens. For speculative
-    // decoding (max_generation_token_len > 1), the draft model keeps proposing a full
-    // max_generation_token_len-sized batch for validation even when only a few tokens of the
-    // requested response length remain, so num_stored_tokens can legitimately overshoot
-    // total_size by up to (max_generation_token_len - 1) tokens before the next step's trim
-    // (triggered by the external pipeline's sampling result) rolls it back down. Pad the last
-    // variant's physical size by two full generation windows: one to restore the past buffer up
-    // to total_size (as for single-token decoding), and one more to absorb that speculative
-    // overshoot without throwing. The extra tokens are never user-visible: they get trimmed away
-    // again by trim_kvcache_for_speculative_decoding() / Eagle3Extension once the real acceptance
-    // count is known.
+    // The largest variant has no bigger one to switch to. ReshapeToStatic leaves
+    // (kv_size - max_generation_token_len) slots for past, while a step writes the whole candidate
+    // batch into past before the acceptance is known, starting from up to (total_size - 1) stored
+    // tokens. Padding by 2 * max_generation_token_len covers that and keeps kv_size and past 8-aligned.
     if (max_generation_token_len > 1) {
         m_kvcache_sizes.back() += 2 * max_generation_token_len;
     }

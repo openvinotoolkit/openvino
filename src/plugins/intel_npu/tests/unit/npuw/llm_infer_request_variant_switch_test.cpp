@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -142,6 +143,10 @@ struct LLMVariantSwitchTestAccess {
     static void set_kvcache_sizes(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
                                   std::vector<uint32_t> sizes) {
         compiled->m_kvcache_sizes = std::move(sizes);
+    }
+
+    static const std::vector<uint32_t>& kvcache_sizes(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled) {
+        return compiled->m_kvcache_sizes;
     }
 
     static void set_is_encoder_embedding(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled, bool value) {
@@ -781,6 +786,80 @@ TEST_F(LLMInferRequestVariantSwitchTest, PrefillOtherOutsSeqDimRejectsUnknownTen
         LLMVariantSwitchTestAccess::deserialize_prefill_other_outs_seqdims(compiled,
                                                                            {{"does_not_exist_in_prefill", 2u}}),
         ov::Exception);
+}
+
+// Speculative decoding (max_generation_token_len > 1): a step writes the whole candidate batch into
+// past, so only the largest variant is padded (by 2 * G) to keep total_size tokens usable.
+class LLMInferRequestSpeculativeCapacityTest : public LLMInferRequestVariantSwitchTest {
+protected:
+    static constexpr uint32_t kGenLen = 8u;
+    static constexpr uint32_t kTotalSize = 2048u + 64u;
+
+    std::shared_ptr<ov::npuw::LLMCompiledModel> create_speculative_model(VariantSwitchFactory& factory) const {
+        return create_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", std::to_string(kGenLen)}}, factory);
+    }
+
+    static void run_generate(ov::npuw::LLMInferRequest& req, uint32_t stored, uint32_t input_len) {
+        LLMVariantSwitchTestAccess::set_num_stored_tokens(req, stored);
+        auto input_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, input_len});
+        auto position_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, input_len});
+        std::iota(position_ids->data<int64_t>(), position_ids->data<int64_t>() + input_len, int64_t{stored});
+        auto attention_mask = ov::make_tensor(ov::element::i64, ov::Shape{1, stored + input_len});
+        std::fill_n(attention_mask->data<int64_t>(), attention_mask->get_size(), int64_t{1});
+        LLMVariantSwitchTestAccess::generate(req, input_ids, attention_mask, position_ids);
+    }
+};
+
+TEST_F(LLMInferRequestSpeculativeCapacityTest, OnlyLargestVariantIsPaddedAndCapacityIsPastLength) {
+    VariantSwitchFactory factory;
+    auto compiled = create_speculative_model(factory);
+    ASSERT_NE(compiled, nullptr);
+
+    EXPECT_EQ(LLMVariantSwitchTestAccess::kvcache_sizes(compiled),
+              (std::vector<uint32_t>{1024u + 64u, kTotalSize + 2u * kGenLen}));
+
+    ov::npuw::LLMInferRequest req(compiled);
+    LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_capacity(req), 1024u + 64u - kGenLen);
+    LLMVariantSwitchTestAccess::set_current_variant_index(req, 1u);
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_capacity(req), kTotalSize + kGenLen);
+}
+
+// With total_size - 1 tokens stored, a full candidate batch must still fit in the largest variant.
+TEST_F(LLMInferRequestSpeculativeCapacityTest, LargestVariantAcceptsFullBatchAtTotalSizeBoundary) {
+    VariantSwitchFactory factory;
+    auto compiled = create_speculative_model(factory);
+    ASSERT_NE(compiled, nullptr);
+    ov::npuw::LLMInferRequest req(compiled);
+
+    EXPECT_NO_THROW(run_generate(req, kTotalSize - 1u, kGenLen));
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 1u);
+}
+
+// Past the physical capacity there is no larger variant: the step must fail loudly, not write out of range.
+TEST_F(LLMInferRequestSpeculativeCapacityTest, LargestVariantRejectsBatchBeyondPhysicalPast) {
+    VariantSwitchFactory factory;
+    auto compiled = create_speculative_model(factory);
+    ASSERT_NE(compiled, nullptr);
+    ov::npuw::LLMInferRequest req(compiled);
+
+    EXPECT_THROW(run_generate(req, kTotalSize + 1u, kGenLen), ov::Exception);
+}
+
+// A smaller variant switches exactly when the batch no longer fits its past buffer.
+TEST_F(LLMInferRequestSpeculativeCapacityTest, SmallerVariantSwitchesWhenBatchExceedsItsPast) {
+    VariantSwitchFactory factory;
+    auto compiled = create_speculative_model(factory);
+    ASSERT_NE(compiled, nullptr);
+    ov::npuw::LLMInferRequest req(compiled);
+    LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
+
+    const uint32_t capacity = LLMVariantSwitchTestAccess::current_variant_capacity(req);
+    ASSERT_NO_THROW(run_generate(req, capacity - kGenLen, kGenLen));
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 0u);
+
+    ASSERT_NO_THROW(run_generate(req, capacity - kGenLen + 1u, kGenLen));
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 1u);
 }
 
 }  // namespace
