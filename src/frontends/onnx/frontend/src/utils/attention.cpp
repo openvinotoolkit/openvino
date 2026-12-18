@@ -95,7 +95,14 @@ ov::Output<ov::Node> build_fully_masked_rows(const ov::Output<ov::Node>& attn_ma
         return masked;
     }
     auto last_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
-    return std::make_shared<v1::ReduceLogicalAnd>(masked, last_axis, true);
+    if (rank.is_static()) {
+        return std::make_shared<v1::ReduceLogicalAnd>(masked, last_axis, true);
+    }
+    // A rank-dynamic mask may be reshaped to a scalar later; a leading axis keeps the reduction valid for it.
+    auto first_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    auto expanded = std::make_shared<v0::Unsqueeze>(masked, first_axis);
+    auto reduced = std::make_shared<v1::ReduceLogicalAnd>(expanded, last_axis, true);
+    return std::make_shared<v0::Squeeze>(reduced, first_axis);
 }
 
 // Build an additive band mask: query i attends key j iff offset - left <= j - i <= offset + right, a negative

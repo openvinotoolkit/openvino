@@ -10302,6 +10302,27 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_scalar_mask_fully_ma
     }
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_dynamic_rank_mask) {
+    // A rank-dynamic mask may later be reshaped to a scalar or a full-rank mask; the fully-masked-row guard must
+    // handle both: the overflowing score (2^127 * 4) of a masked row yields zeros, of a visible row NaN.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (const auto& mask_shape : {Shape{}, Shape{1, 1, 1, 1}}) {
+        auto model = convert_model("attention_opset23_dynamic_rank_mask.onnx");
+        ASSERT_TRUE(model->input(3).get_partial_shape().rank().is_dynamic());
+        model->reshape({{"M", PartialShape(mask_shape)}});
+        for (const bool mask : {false, true}) {
+            auto test_case = test::TestCase(model, s_device);
+            test_case.add_input<float>({std::ldexp(1.0f, 127)});  // Q: (1, 1, 1, 1)
+            test_case.add_input<float>({4.0f});                   // K: (1, 1, 1, 1)
+            test_case.add_input<float>({1.0f});                   // V: (1, 1, 1, 1)
+            test_case.add_input<bool>(mask_shape, {mask});        // M
+            test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {mask ? nan : 0.0f});
+            test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {mask ? nan : 0.0f});
+            test_case.run();
+        }
+    }
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_mask_nonpad) {
     // Attention-25 non-causal window (left=1, right=1) with an external cache and a rank-3 (heads, q, kv)
     // float mask: per-batch offset = nonpad - seq_q = [0, 2] and the (B, 1, q, kv) window mask broadcasts
