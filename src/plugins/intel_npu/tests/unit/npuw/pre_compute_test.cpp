@@ -588,6 +588,26 @@ TEST_F(RopeHostInputsTest, FrequencyConstantCountMustEqualTransposeWidth) {
     model->validate_nodes_and_infer_types();
 }
 
+TEST_F(RopeHostInputsTest, NonRowDuplicatingConcatKeepsInverseFreqWithoutHostInputs) {
+    model = make_rope_model(true);
+    const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(
+        model->get_results()[0]->input_value(0).get_node()->input_value(0).get_node_shared_ptr());
+    ASSERT_TRUE(concat);
+    concat->set_axis(1);
+    model->validate_nodes_and_infer_types();
+    ASSERT_EQ(concat->get_output_shape(0), (ov::Shape{1, 8, 2}));
+
+    const auto transpose = concat->input_value(0).get_node_shared_ptr();
+    const auto matmul = transpose->input_value(0).get_node_shared_ptr();
+    const auto broadcast = matmul->input_value(0).get_node_shared_ptr();
+    const auto inv_freq = ov::as_type_ptr<ov::op::v0::Constant>(broadcast->input_value(0).get_node_shared_ptr());
+    ASSERT_TRUE(inv_freq);
+    std::vector<pc::RopeInverseFreq::CPtr> inv_freqs;
+    pc::RopeInverseFreq(inv_freqs, model);
+    ASSERT_EQ(inv_freqs.size(), 1u);
+    EXPECT_EQ(inv_freqs.front(), inv_freq);
+}
+
 TEST_F(RopeHostInputsTest, StageSubsetReusesModelRegistryInputNames) {
     auto first = make_multi_rope_model({{0.5f, 0.1f}, {0.2f, 0.05f}});
     first->get_parameters().back()->output(0).set_names({"position_ids"});
