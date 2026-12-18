@@ -152,6 +152,83 @@ TEST(fully_connected_gpu, dynamic_byxf) {
         EXPECT_FLOAT_EQ(result[i], expected[i]) << i;
 }
 
+// Shape-agnostic and static kernels must agree on the weights layout, otherwise switching to the static kernel keeps
+// a second reordered copy of the weights.
+TEST(fully_connected_gpu, bf_tiled_f16_weights_f32_input_same_weights_layout_for_static_kernel) {
+    auto& engine = get_test_engine();
+    const auto& device_info = engine.get_device_info();
+    if (!device_info.supports_fp16 || !device_info.supports_immad) {
+        GTEST_SKIP() << "The layout change applies to FP16-capable IMMAD devices";
+    }
+
+    const int64_t ifm = 256, ofm = 256;
+    auto input = engine.allocate_memory({ov::PartialShape{1, ifm}, data_types::f32, format::bfyx});
+    auto weights = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::f16, format::bfyx});
+    set_values(input, std::vector<float>(ifm, 0.5f));
+    set_values(weights, std::vector<ov::float16>(ofm * ifm, ov::float16(0.25f)));
+
+    topology topology(input_layout("input", {ov::PartialShape{ov::Dimension::dynamic(), ifm}, data_types::f32, format::bfyx}),
+                      data("weights", weights),
+                      fully_connected("fc", input_info("input"), "weights"));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(
+        ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::bfyx, "fully_connected_gpu_bf_tiled", impl_types::ocl}}}));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    network.execute();
+    auto inst = network.get_primitive("fc");
+    ASSERT_TRUE(inst->get_impl()->is_dynamic());
+    const auto shape_agnostic_weights_layout = inst->get_impl_params()->weights_layout.value();
+
+    network.get_program()->get_compilation_context().wait_all();
+    auto output = network.execute().at("fc").get_memory();
+    ASSERT_FALSE(inst->get_impl()->is_dynamic());
+    ASSERT_EQ(inst->get_impl_params()->weights_layout.value().format, shape_agnostic_weights_layout.format);
+
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    ASSERT_EQ(result.size(), static_cast<size_t>(ofm));
+    for (size_t i = 0; i < result.size(); ++i)
+        EXPECT_FLOAT_EQ(result[i], 0.5f * 0.25f * ifm) << i;
+}
+
+TEST(fully_connected_gpu, bfyx_ref_f16_weights_f32_input) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "FP16 support is required";
+    }
+
+    auto input = engine.allocate_memory({ov::PartialShape{1, 4}, data_types::f32, format::bfyx});
+    auto weights = engine.allocate_memory({ov::PartialShape{2, 4}, data_types::f16, format::bfyx});
+    set_values(input, {1.f, -2.f, 3.f, 4.f});
+    set_values<ov::float16>(weights,
+                            {ov::float16(0.5f),
+                             ov::float16(0.25f),
+                             ov::float16(2.f),
+                             ov::float16(-1.f),
+                             ov::float16(1.f),
+                             ov::float16(-1.f),
+                             ov::float16(-1.f),
+                             ov::float16(0.5f)});
+    topology topology(input_layout("input", input->get_layout()), data("weights", weights), fully_connected("fc", input_info("input"), "weights"));
+    auto config = get_test_default_config(engine);
+    config.set_property(
+        ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::bfyx, "fully_connected_gpu_bfyx_ref", impl_types::ocl}}}));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto output = network.execute().at("fc").get_memory();
+    const auto weights_layout = network.get_primitive("fc")->get_impl_params()->weights_layout;
+    ASSERT_TRUE(weights_layout.has_value());
+    EXPECT_EQ(weights_layout->data_type, data_types::f16);
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    ASSERT_EQ(result.size(), 2u);
+    EXPECT_FLOAT_EQ(result[0], 2.f);
+    EXPECT_FLOAT_EQ(result[1], 2.f);
+}
+
 namespace {
 cldnn::format::type layout_4d(cldnn::format f) {
     switch (f.value) {

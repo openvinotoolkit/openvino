@@ -548,6 +548,13 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
                             auto zp_layout = node.get_input_layout(zp_idx);
                             info["wzp_precision"] = ov::element::Type(zp_layout.data_type).get_type_name();
                         }
+                    } else {
+                        // Report uncompressed weights stored in a lower floating precision than the activations, e.g. f16 weights with f32 activations.
+                        const auto input_type = ov::element::Type(node.get_input_layout(0).data_type);
+                        const auto weights_type = ov::element::Type(node.get_input_layout(1).data_type);
+                        if (input_type.is_real() && weights_type.is_real() && input_type != weights_type) {
+                            info["weights_precision"] = weights_type.get_type_name();
+                        }
                     }
                 } else if (node.is_type<cldnn::paged_attention>()) {
                     auto pa_prim = node.as<cldnn::paged_attention>().get_primitive();
