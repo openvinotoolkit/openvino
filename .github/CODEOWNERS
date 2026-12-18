@@ -107,6 +107,9 @@
 # OpenVINO Hetero plugin:
 /src/plugins/hetero/ @openvinotoolkit/openvino-hetero-maintainers
 
+# OpenVINO MP (Model Parallel) plugin:
+/src/plugins/mp/ @openvinotoolkit/openvino-mp-maintainers
+
 # OpenVINO Template plugin:
 /src/plugins/template/ @openvinotoolkit/openvino-ie-template-maintainers
 

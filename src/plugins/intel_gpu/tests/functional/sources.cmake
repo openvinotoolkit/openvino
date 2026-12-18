@@ -22,6 +22,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_output_deep_chain_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_output_multiop_chain_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_output_rebind_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/mp_context.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/dx11_nthandle.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/dx11_remote_ctx_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/dx12_nthandle.cpp
@@ -32,6 +33,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/runtime_weights_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/va_remote_tensor_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/ze_remote_tensor_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/mp/collective_contract.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/exec_graph_info.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/exec_net_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/get_metric.cpp

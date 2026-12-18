@@ -18,6 +18,9 @@ set(GPU_RUNTIME_MAIN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/memory_pool.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/collective_backend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/collective_backend.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/communicator.hpp
     ${CMAKE_CURRENT_LIST_DIR}/runtime_common.hpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_predictor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/stream.cpp
@@ -63,6 +66,16 @@ set(GPU_RUNTIME_OCL_SYCL_SOURCES
 )
 
 set(GPU_RUNTIME_ZE_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/collective_options.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/group_state.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/group_state.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/l0_p2p_backend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/l0_p2p_backend.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/mp_debug.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/mp_l0_shared_context.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/mp_l0_shared_context.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/rank_communicator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ze/mp/rank_communicator.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ze/ze_base_event.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ze/ze_base_event_factory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ze/ze_command_list.cpp
