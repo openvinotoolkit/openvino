@@ -2905,6 +2905,20 @@ TYPED_TEST(strided_slice_gpu, test_2x2x2x2_full_pad_cached) {
     this->test_2x2x2x2_full_pad(true);
 }
 
+// begin_mask / end_mask are serialized with the impl. The tests below are the only cached ones with non-empty
+// begin_mask/end_mask (together with begin/end/strides constants in the _constants fixture).
+TYPED_TEST(strided_slice_gpu, test_2x2x2x2_ignore_cached) {
+    this->test_2x2x2x2_ignore(true);
+}
+
+TYPED_TEST(strided_slice_gpu_constants, test_2x2x2x2_ignore_cached) {
+    this->test_2x2x2x2_ignore(true);
+}
+
+TYPED_TEST(strided_slice_gpu_constants, test_2x2x4x4_part_stride_cached) {
+    this->test_2x2x4x4_part_stride(true);
+}
+
 TYPED_TEST(strided_slice_gpu, test_2x2x4x1_new_axis_mask_cached) {
     this->test_2x2x4x1_new_axis_mask(true);
 }

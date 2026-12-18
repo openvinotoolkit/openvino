@@ -387,7 +387,7 @@ using TestParamType_general_reduce_gpu = ::testing::tuple<int, int, int,        
                                                           bool,                   // 12 -  force_output_dt
                                                           data_types>;            // 13 -  output_dt
 
- struct general_reduce_gpu : public ::testing::TestWithParam<TestParamType_general_reduce_gpu> {
+struct general_reduce_gpu : public ::testing::TestWithParam<TestParamType_general_reduce_gpu> {
     static std::string PrintToStringParamName(testing::TestParamInfo<TestParamType_general_reduce_gpu> param_info) {
         const std::vector<int64_t> reduce_axes = testing::get<8>(param_info.param);
         std::string string_axes;
@@ -636,9 +636,9 @@ INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_i8_i8,
 INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_i8_i8,
                         general_reduce_gpu_i8_i8_cached,
                         ::testing::ValuesIn(reduce_cached_subset(reduce_gpu_b_fs_yx_fsv16_i8_i8_params)),
-                        general_reduce_gpu::PrintToStringParamName);;
+                        general_reduce_gpu::PrintToStringParamName);
 
- static const std::vector<TestParamType_general_reduce_gpu> reduce_gpu_b_fs_yx_fsv16_i8_f32_params = {
+static const std::vector<TestParamType_general_reduce_gpu> reduce_gpu_b_fs_yx_fsv16_i8_f32_params = {
                             TestParamType_general_reduce_gpu(3, 3, 1, 1, 3, 2, format::b_fs_yx_fsv16, reduce_mode::sum, {3, 2, 1, 0}, "reduce_gpu_b_fs_yx_fsv16", false, data_types::i8, false, data_types::f32),
                             TestParamType_general_reduce_gpu(3, 3, 1, 1, 3, 3, format::b_fs_yx_fsv16, reduce_mode::l1, {3, 2, 1, 0}, "reduce_gpu_b_fs_yx_fsv16", false, data_types::i8, false, data_types::f32),
                             TestParamType_general_reduce_gpu(7, 3, 1, 1, 13, 11, format::b_fs_yx_fsv16, reduce_mode::mean, {3, 2, 1, 0}, "reduce_gpu_b_fs_yx_fsv16", false, data_types::i8, false, data_types::f32),
@@ -671,9 +671,9 @@ INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_i8_f32,
 INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_i8_f32,
                         general_reduce_gpu_i8_f32_cached,
                         ::testing::ValuesIn(reduce_cached_subset(reduce_gpu_b_fs_yx_fsv16_i8_f32_params)),
-                        general_reduce_gpu::PrintToStringParamName);;
+                        general_reduce_gpu::PrintToStringParamName);
 
- static const std::vector<TestParamType_general_reduce_gpu> reduce_gpu_b_fs_yx_fsv16_f32_f32_params = {
+static const std::vector<TestParamType_general_reduce_gpu> reduce_gpu_b_fs_yx_fsv16_f32_f32_params = {
                             TestParamType_general_reduce_gpu(7, 3, 1, 1, 13, 11, format::b_fs_yx_fsv16, reduce_mode::mean, {3, 2, 1, 0}, "reduce_gpu_b_fs_yx_fsv16", false, data_types::f32, false, data_types::f32),
                             TestParamType_general_reduce_gpu(26, 12, 1, 1, 16, 8, format::b_fs_yx_fsv16, reduce_mode::sum, {3, 1, 0}, "reduce_gpu_b_fs_yx_fsv16", false, data_types::f32, false, data_types::f32),
                             TestParamType_general_reduce_gpu(17, 12, 1, 1, 13, 11, format::b_fs_yx_fsv16, reduce_mode::l1, {2, 1, 0}, "reduce_gpu_b_fs_yx_fsv16", false, data_types::f32, false, data_types::f32),
@@ -720,9 +720,9 @@ INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_f32_f32,
 INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_f32_f32,
                         general_reduce_gpu_f32_f32_cached,
                         ::testing::ValuesIn(reduce_cached_subset(reduce_gpu_b_fs_yx_fsv16_f32_f32_params)),
-                        general_reduce_gpu::PrintToStringParamName);;
+                        general_reduce_gpu::PrintToStringParamName);
 
- static const std::vector<TestParamType_general_reduce_gpu> reduce_gpu_ref_f32_f32_params = {
+static const std::vector<TestParamType_general_reduce_gpu> reduce_gpu_ref_f32_f32_params = {
                             TestParamType_general_reduce_gpu(2, 4, 4, 5, 8, 8, format::bfwzyx, reduce_mode::mean, {1, 4, 2, 3}, "reduce_ref", false, data_types::f32, false, data_types::f32),
                             TestParamType_general_reduce_gpu(6, 16, 6, 3, 8, 15, format::bfwzyx, reduce_mode::mean, {5, 4, 1, 0}, "reduce_ref", false, data_types::f32, false, data_types::f32),
                             TestParamType_general_reduce_gpu(6, 16, 3, 7, 12, 12, format::bfwzyx, reduce_mode::mean, {0, 4, 1}, "reduce_ref", false, data_types::f32, false, data_types::f32),
@@ -783,7 +783,7 @@ INSTANTIATE_TEST_SUITE_P(reduce_gpu_ref_f32_f32,
 INSTANTIATE_TEST_SUITE_P(reduce_gpu_ref_f32_f32,
                         general_reduce_gpu_f32_f32_cached,
                         ::testing::ValuesIn(reduce_cached_subset(reduce_gpu_ref_f32_f32_params)),
-                        general_reduce_gpu::PrintToStringParamName);;
+                        general_reduce_gpu::PrintToStringParamName);
 
 INSTANTIATE_TEST_SUITE_P(DISABLED_reduce_gpu_ref_f32_f32,
                         general_reduce_gpu_f32_f32,
@@ -2123,7 +2123,7 @@ INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_xy_f32,
 INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_xy_f32,
                         general_reduce_gpu_xy_f32_cached,
                         ::testing::ValuesIn(reduce_cached_subset(reduce_gpu_b_fs_yx_fsv16_xy_f32_params)),
-                        general_reduce_gpu::PrintToStringParamName);;
+                        general_reduce_gpu::PrintToStringParamName);
 
 static const std::vector<TestParamType_general_reduce_gpu> reduce_gpu_b_fs_yx_fsv16_xy_i8_params = {
                             TestParamType_general_reduce_gpu(1, 32, 1, 1,  18,  18, format::b_fs_yx_fsv16, reduce_mode::max, {3, 2}, "reduce_gpu_b_fs_yx_fsv16", false, data_types::i8, true, data_types::i8),
@@ -2137,7 +2137,7 @@ INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_xy_i8,
 INSTANTIATE_TEST_SUITE_P(reduce_gpu_b_fs_yx_fsv16_xy_i8,
                         general_reduce_gpu_xy_i8_cached,
                         ::testing::ValuesIn(reduce_cached_subset(reduce_gpu_b_fs_yx_fsv16_xy_i8_params)),
-                        general_reduce_gpu::PrintToStringParamName);;
+                        general_reduce_gpu::PrintToStringParamName);
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 template <data_types InputT, data_types OutputT>

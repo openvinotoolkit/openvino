@@ -922,6 +922,12 @@ TYPED_TEST(non_max_suppression_basic, optional_outputs_cached) {
     this->test_optional_outputs(true);
 }
 
+// Keeps has_iou_threshold() / has_score_threshold() / has_soft_nms_sigma() checked together
+// after export/import in a single test.
+TYPED_TEST(non_max_suppression_basic, soft_nms_sigma_cached) {
+    this->test_soft_nms_sigma(true);
+}
+
 #endif // RUN_ALL_MODEL_CACHING_TESTS
 TYPED_TEST(non_max_suppression_basic, multiple_outputs_cached) {
     this->test_multiple_outputs(true);

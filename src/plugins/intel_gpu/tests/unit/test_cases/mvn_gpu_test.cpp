@@ -1183,8 +1183,11 @@ struct mvn_test_case_generator : std::vector<mvn_basic_test_params> {
     }
 };
 
-// Export/import of the compiled network does not depend on the tensor size or on normalize_variance / eps_inside_sqrt
-// values, so the cached variants run the first parameter set for every format / data type / across_channels combination.
+// Export/import of the compiled network does not depend on normalize_variance / eps_inside_sqrt values, so the cached
+// variants run the first parameter set for every format / data type / across_channels combination.
+// The tensor size is NOT irrelevant: large spatial sizes (e.g. {1, 16, 257, 256}) make MVNKernel_b_fs_yx_fsv16 select
+// the multi-stage path (several kernels with F32 internal buffers), which must survive export/import as well.
+// Those cases are instantiated separately as *_large_spatial with mvn_random_test_bsv32_cached.
 static std::vector<mvn_basic_test_params> mvn_cached_subset(const std::vector<mvn_basic_test_params>& all) {
     std::vector<mvn_basic_test_params> result;
     std::set<std::tuple<format::type, data_types, bool>> seen;
@@ -1541,6 +1544,11 @@ INSTANTIATE_TEST_SUITE_P(mvn_fsv16_f16_large_spatial,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_large_spatial_tests(format::b_fs_yx_fsv16, data_types::f16)));
 
+INSTANTIATE_TEST_SUITE_P(mvn_fsv16_f16_large_spatial,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_test_case_generator_bsv32()
+                                              .fsv_large_spatial_tests(format::b_fs_yx_fsv16, data_types::f16)));
+
 INSTANTIATE_TEST_SUITE_P(mvn_fsv16_f32,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
@@ -1589,6 +1597,11 @@ INSTANTIATE_TEST_SUITE_P(mvn_fsv16_bf16,
 
 INSTANTIATE_TEST_SUITE_P(mvn_fsv16_bf16_large_spatial,
                         mvn_random_test_bsv32,
+                        testing::ValuesIn(mvn_test_case_generator_bsv32()
+                                              .fsv_large_spatial_tests(format::b_fs_yx_fsv16, data_types::bf16)));
+
+INSTANTIATE_TEST_SUITE_P(mvn_fsv16_bf16_large_spatial,
+                        mvn_random_test_bsv32_cached,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_large_spatial_tests(format::b_fs_yx_fsv16, data_types::bf16)));
 

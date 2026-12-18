@@ -861,6 +861,20 @@ static std::vector<roi_pooling_test_inputs<float>> first_input_only(std::vector<
     return all;
 }
 
+// Deformable cached suite: no_trans is used after import (get_arguments() passes the offsets buffer only when
+// !no_trans), so keep the first input plus one input with no_trans == true.
+static std::vector<roi_pooling_test_inputs<float>> first_and_no_trans_input(std::vector<roi_pooling_test_inputs<float>> all) {
+    std::vector<roi_pooling_test_inputs<float>> res;
+    bool has_trans = false, has_no_trans = false;
+    for (auto& in : all) {
+        if (in.no_trans ? has_no_trans : has_trans)
+            continue;
+        (in.no_trans ? has_no_trans : has_trans) = true;
+        res.push_back(in);
+    }
+    return res;
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_roi_pooling_max,
                          roi_pooling_gpu_test_float_cached,
                          testing::Combine(testing::ValuesIn(first_input_only(roi_pooling_max_inputs)),
@@ -899,7 +913,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ps_roi_pooling_bilinear,
 
 INSTANTIATE_TEST_SUITE_P(smoke_deformable_ps_roi_pooling,
                          roi_pooling_gpu_test_float_cached,
-                         testing::Combine(testing::ValuesIn(first_input_only(deformable_ps_roi_pooling_inputs)),
+                         testing::Combine(testing::ValuesIn(first_and_no_trans_input(deformable_ps_roi_pooling_inputs)),
                                           testing::Values(pooling_mode::deformable_bilinear),
                                           testing::Values(true),
                                           testing::Values(1e-5f),
