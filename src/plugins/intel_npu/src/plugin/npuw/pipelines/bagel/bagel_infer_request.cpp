@@ -5,7 +5,9 @@
 #include "bagel_infer_request.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -273,17 +275,21 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
                             call.kv);
         }
     }
-    // The indices drive scatters on the device, so they must address rows of inputs_embeds
+    // The indices drive scatters on the device, so they must partition [0, call.seq) without duplicates
+    std::vector<uint8_t> seen(call.seq, 0);
     for (const auto& indices : {und, gen}) {
         const auto* begin = indices->data<const int64_t>();
-        OPENVINO_ASSERT(std::all_of(begin,
-                                    begin + indices->get_size(),
-                                    [&](int64_t i) {
-                                        return i >= 0 && static_cast<std::size_t>(i) < call.seq;
-                                    }),
-                        "NPUW_BAGEL: und_index and gen_index values must be in [0, ",
-                        call.seq,
-                        ")");
+        for (std::size_t k = 0; k < indices->get_size(); ++k) {
+            const int64_t i = begin[k];
+            OPENVINO_ASSERT(i >= 0 && static_cast<std::size_t>(i) < call.seq,
+                            "NPUW_BAGEL: und_index and gen_index values must be in [0, ",
+                            call.seq,
+                            ")");
+            OPENVINO_ASSERT(!seen[static_cast<std::size_t>(i)],
+                            "NPUW_BAGEL: und_index and gen_index contain duplicate index ",
+                            i);
+            seen[static_cast<std::size_t>(i)] = 1;
+        }
     }
 
     // The NPU can't take zero-size tensors: a call without generation tokens gets one masked
@@ -329,13 +335,13 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         const auto* src = mask->data<const float>();
         auto* dst = in_mask->data<float>();
         const auto src_cols = P + S, dst_cols = Pb + Sb;
-        const float pad_bias = fold ? -ov::npuw::bagel::kFoldedMaskBiasLimit : kMaskedOut;
+        const float pad_bias = fold ? -ov::npuw::bagel::kFoldedMaskBiasLimit : -std::numeric_limits<float>::infinity();
         std::fill_n(dst, Sb * dst_cols, pad_bias);
         for (std::size_t r = 0; r < S; ++r) {
             const auto* s = src + r * src_cols;
             auto* d = dst + r * dst_cols;
             // A folded variant is only given masks that need no change; the others get finite rows shifted to a
-            // maximum of 0 without clamping (unsupported spreads are rejected above) and -inf mapped to kMaskedOut
+            // maximum of 0 without clamping (unsupported spreads are rejected above) while keeping -inf verbatim
             const auto shift = fold ? 0.0f : ov::npuw::bagel::mask_row_shift(s, src_cols);
             std::transform(s, s + P, d, [shift](float v) {
                 return ov::npuw::bagel::to_variant_bias(v, shift);
@@ -445,11 +451,13 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
     // A kept output that is plain host memory is resized and cropped into directly, which saves a temporary
     // of the whole output and a second copy; strided or remote storage gets a temporary that copy_to() transfers
     const auto outer = ov::ISyncInferRequest::get_tensor(port);
-    const bool in_place = keep && is_plain_host_tensor(outer);
+    bool in_place = keep && is_plain_host_tensor(outer);
     ov::SoPtr<ov::ITensor> dst = outer;
     if (in_place) {
         dst->set_shape(shape);
-    } else {
+        in_place = is_plain_host_tensor(dst);
+    }
+    if (!in_place) {
         dst = ov::make_tensor(src->get_element_type(), shape);
     }
     if (is_present) {

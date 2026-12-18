@@ -670,6 +670,125 @@ TEST_F(BagelMaskFoldingTest, RejectsFiniteBiasSpreadExceedingFp16Range) {
     }
 }
 
+// Regression: hard-masked (-inf) keys must stay excluded even when their raw attention score is as large as 65504.
+// Replacing -inf with -65504 would cancel the 65504 score and change the attention output from 0 to 0.5.
+TEST_F(BagelMaskFoldingTest, HardMaskedKeyWithLargeScoreStaysExcluded) {
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto score_of_key_1_is_65504 = [](const std::string& name, std::size_t i) {
+        const auto key = (i / 4) % 8;
+        if (name == "q") {
+            return i % 4 == 0 ? 1.f : 0.f;
+        }
+        if (name == "k") {
+            return key == 1 && i % 4 == 0 ? 131008.f : 0.f;  // q.k / sqrt(4) = 65504
+        }
+        return key == 1 ? 1.f : 0.f;  // v
+    };
+
+    const std::vector<float> mask_row{0.f, -inf, bagel::kMaskedOut, -inf, -inf, -inf, -inf, -inf};
+    const auto mask = repeat_rows(mask_row, 4);
+    EXPECT_TRUE(bagel::mask_in_range(mask.data(), 4, mask_row.size()));
+    EXPECT_FALSE(bagel::mask_can_be_folded(mask.data(), 4, mask_row.size()));
+
+    const auto shift = bagel::mask_row_shift(mask_row.data(), mask_row.size());
+    EXPECT_EQ(shift, 0.f);
+    std::vector<float> variant_row;
+    variant_row.reserve(mask_row.size());
+    for (const auto v : mask_row) {
+        variant_row.push_back(bagel::to_variant_bias(v, shift));
+    }
+    EXPECT_EQ(variant_row[1], -inf);
+    for (const auto value : run_with_mask_input(variant_row, score_of_key_1_is_65504)) {
+        EXPECT_NEAR(value, 0.f, 1e-4f);
+    }
+
+    // Substituting kMaskedOut (-65504) for -inf would cancel the 65504 score and give key 1 half of the attention
+    auto finite_masked = variant_row;
+    finite_masked[1] = bagel::kMaskedOut;
+    for (const auto value : run_with_mask_input(finite_masked, score_of_key_1_is_65504)) {
+        EXPECT_NEAR(value, 0.5f, 1e-3f);
+    }
+}
+
+// For fp16 Q with E = 128 and Q[0] = 65504, multiplying Q by sqrt(129 / 128) (rounded to 1.00390625 in fp16)
+// overflows to +inf and yields NaN against a zero key, even though Q[0] * K[0] / sqrt(128) is only ~5.654.
+// Folding must retain the unfolded 4-input SDPA for fp16 Q/K so the output stays finite and exact.
+TEST_F(BagelMaskFoldingTest, Fp16AttentionRetainsUnfoldedVariantWithoutOverflow) {
+    const auto dyn = ov::Dimension::dynamic();
+    constexpr std::size_t kHeadDim = 128;
+    ov::ParameterVector params{make_param("und_index", ov::element::i64, {dyn}),
+                               make_param("gen_index", ov::element::i64, {dyn}),
+                               make_param("attention_mask", ov::element::f16, {1, 1, dyn, dyn}),
+                               make_param("q", ov::element::f16, {1, 1, 4, kHeadDim}),
+                               make_param("k", ov::element::f16, {1, 1, 8, kHeadDim}),
+                               make_param("v", ov::element::f16, {1, 1, 8, kHeadDim})};
+    auto sdpa =
+        std::make_shared<ov::op::v13::ScaledDotProductAttention>(params[3], params[4], params[5], params[2], false);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
+                                             params,
+                                             "bagel_fp16_attention");
+
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(model, {}, recorder);
+    compiled->lm_variant({4, 2, 4, false});
+    compiled->lm_variant({4, 2, 4, true});
+    ASSERT_EQ(recorder.calls().size(), 2u);
+
+    const auto sdpa_inputs = [](const std::shared_ptr<ov::Model>& m) {
+        for (const auto& op : m->get_ordered_ops()) {
+            if (const auto s = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
+                return s->get_input_size();
+            }
+        }
+        return std::size_t{0};
+    };
+    EXPECT_EQ(sdpa_inputs(recorder.calls()[0].model), 4u);
+    EXPECT_EQ(sdpa_inputs(recorder.calls()[1].model), 4u);
+
+    const std::vector<float> zero_mask(8, 0.f);
+    ASSERT_TRUE(bagel::mask_can_be_folded(repeat_rows(zero_mask, 4).data(), 4, zero_mask.size()));
+
+    const auto run_fp16 = [&](const std::shared_ptr<ov::Model>& variant) {
+        ov::Core core;
+        auto req = core.compile_model(variant, "CPU").create_infer_request();
+        for (const auto& in : req.get_compiled_model().inputs()) {
+            auto t = req.get_tensor(in);
+            std::memset(t.data(), 0, t.get_byte_size());
+            const auto name = in.get_any_name();
+            if (name == "q") {
+                auto* d = t.data<ov::float16>();
+                for (std::size_t r = 0; r < 4; ++r) {
+                    d[r * kHeadDim] = ov::float16(65504.f);
+                }
+            } else if (name == "k") {
+                auto* d = t.data<ov::float16>();
+                // Key 0 scores 65504 * (1 / 1024) / sqrt(128) ~= 5.654; keys 1..7 are all zeros
+                d[0] = ov::float16(1.f / 1024.f);
+            } else if (name == "v") {
+                auto* d = t.data<ov::float16>();
+                std::fill_n(d, kHeadDim, ov::float16(1.f));
+            }
+        }
+        req.infer();
+        const auto out = req.get_output_tensor();
+        const auto* d = out.data<const ov::float16>();
+        std::vector<float> result(out.get_size());
+        for (std::size_t i = 0; i < out.get_size(); ++i) {
+            result[i] = static_cast<float>(d[i]);
+        }
+        return result;
+    };
+
+    const auto expected = run_fp16(recorder.calls()[0].model);
+    const auto actual = run_fp16(recorder.calls()[1].model);
+    ASSERT_EQ(actual.size(), expected.size());
+    // exp(5.654) / (exp(5.654) + 7) ~= 0.976
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(actual[i])) << "element " << i;
+        EXPECT_NEAR(actual[i], expected[i], 1e-3f) << "element " << i;
+    }
+}
+
 TEST(BagelMaskFolding, ShiftsRowsToAMaximumOfZeroWithoutMovingMaskedOutEntries) {
     const auto inf = std::numeric_limits<float>::infinity();
     const std::vector<float> row{-5.f, 3.f, -inf, 1.f};
@@ -678,7 +797,7 @@ TEST(BagelMaskFolding, ShiftsRowsToAMaximumOfZeroWithoutMovingMaskedOutEntries) 
     EXPECT_EQ(shift, 3.f);
     EXPECT_EQ(bagel::to_variant_bias(row[0], shift), -8.f);
     EXPECT_EQ(bagel::to_variant_bias(row[1], shift), 0.f);
-    EXPECT_EQ(bagel::to_variant_bias(row[2], shift), bagel::kMaskedOut);  // masked out stays masked out
+    EXPECT_EQ(bagel::to_variant_bias(row[2], shift), -inf);  // hard-masked stays -inf
     EXPECT_EQ(bagel::to_variant_bias(row[3], shift), -2.f);
     EXPECT_THROW(bagel::to_variant_bias(-70000.f, shift), ov::Exception);
     EXPECT_THROW(bagel::to_variant_bias(inf, shift), ov::Exception);

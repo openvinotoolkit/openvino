@@ -234,7 +234,7 @@ std::vector<float> expected_mask(const Tensor& src,
                                  bool fold) {
     const auto in = read<float>(src);
     const auto cols = Pb + Sb;
-    const float pad_bias = fold ? -ov::npuw::bagel::kFoldedMaskBiasLimit : kMaskedOut;
+    const float pad_bias = fold ? -ov::npuw::bagel::kFoldedMaskBiasLimit : -std::numeric_limits<float>::infinity();
     std::vector<float> dst(Sb * cols, pad_bias);
     for (std::size_t r = 0; r < S; ++r) {
         const auto* row = in.data() + r * (P + S);
@@ -357,13 +357,14 @@ TEST_F(BagelInferRequestTest, LargeFiniteBiasesKeepTheirDifferences) {
     run(inputs);
 
     // Rows are shifted to a maximum of 0 without clamping finite entries, so -70000 and -70001 stay one apart,
-    // an exact 65504 spread hits kMaskedOut, and -inf stays masked out
+    // an exact 65504 spread hits kMaskedOut, and -inf stays -inf
     const auto inner = variant_input<float>("attention_mask");  // 4 rows of 3 past slots, 1 padded, 4 new
     EXPECT_EQ(inner[0], 0.f);
     EXPECT_EQ(inner[1], -1.f);
     EXPECT_EQ(inner[2], -10000.f);
-    EXPECT_EQ(inner[4], kMaskedOut);  // the first new column holds -inf, the padded KV slot is in front of it
-    EXPECT_EQ(inner[5], kMaskedOut);  // -135504 - (-70000) == -65504
+    EXPECT_EQ(inner[3], -std::numeric_limits<float>::infinity());  // padded KV slot
+    EXPECT_EQ(inner[4], -std::numeric_limits<float>::infinity());  // first new column holds -inf
+    EXPECT_EQ(inner[5], kMaskedOut);                               // -135504 - (-70000) == -65504
     EXPECT_EQ(inner, expected_mask(inputs.at("attention_mask"), 2, 3, 4, 4, false));
 }
 
@@ -542,7 +543,81 @@ TEST_F(BagelInferRequestTest, MalformedInputsAreRejectedBeforeAnyVariantRuns) {
     index_outside_sequence["und_index"] = make_tensor_of<int64_t>({2}, {0, 5});
     EXPECT_ANY_THROW(run(index_outside_sequence));
 
+    // Duplicates within und_index, within gen_index, or across both leave sequence rows uncovered
+    auto duplicate_in_und = make_lm_inputs(3, 3, 1);
+    duplicate_in_und["und_index"] = make_tensor_of<int64_t>({2}, {0, 0});
+    duplicate_in_und["gen_index"] = make_tensor_of<int64_t>({1}, {1});
+    EXPECT_THROW(run(duplicate_in_und), ov::Exception);
+
+    auto duplicate_in_gen = make_lm_inputs(3, 3, 2);
+    duplicate_in_gen["und_index"] = make_tensor_of<int64_t>({1}, {0});
+    duplicate_in_gen["gen_index"] = make_tensor_of<int64_t>({2}, {1, 1});
+    EXPECT_THROW(run(duplicate_in_gen), ov::Exception);
+
+    auto duplicate_across_lists = make_lm_inputs(3, 3, 1);
+    duplicate_across_lists["und_index"] = make_tensor_of<int64_t>({2}, {0, 1});
+    duplicate_across_lists["gen_index"] = make_tensor_of<int64_t>({1}, {1});
+    EXPECT_THROW(run(duplicate_across_lists), ov::Exception);
+
     EXPECT_TRUE(m_record->calls.empty());
+}
+
+// --- Per-shape inference mode -----------------------------------------------
+
+TEST(BagelPerShapeInferRequestTest, ReusesSwitchesVariantsAndPopulatesPreboundOutputs) {
+    const auto dyn = ov::Dimension::dynamic();
+    auto param = make_param("pixels", ov::element::f32, {1, 3, dyn, dyn});
+    auto out_op = std::make_shared<ov::op::v1::Add>(param, make_constant<float>(ov::element::f32, {1}, {0.0f}));
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{make_result(out_op, "features")},
+                                             ov::ParameterVector{param},
+                                             "bagel_vision");
+
+    auto record = std::make_shared<VariantCalls>();
+    auto compiled = std::make_shared<ov::npuw::BagelCompiledModel>(
+        model,
+        std::make_shared<NullPlugin>(),
+        ov::AnyMap{},
+        [record](const std::shared_ptr<ov::Model>& m,
+                 const std::shared_ptr<const ov::IPlugin>& plugin,
+                 const ov::AnyMap&) -> std::shared_ptr<ov::ICompiledModel> {
+            return std::make_shared<FakeSubCompiledModel>(m, plugin, record);
+        });
+    ASSERT_EQ(compiled->mode(), ov::npuw::BagelCompiledModel::Mode::PER_SHAPE);
+
+    auto request = compiled->create_infer_request();
+    const auto in_port = compiled->inputs().front();
+    const auto out_port = compiled->outputs().front();
+
+    // Incompatible rank/channel count is rejected before compiling any variant
+    request->set_tensor(in_port, make_tensor_of<float>({1, 4, 2, 2}, std::vector<float>(16, 1.f)));
+    EXPECT_THROW(request->infer(), ov::Exception);
+    EXPECT_TRUE(record->compiled.empty());
+
+    // Prebound output is populated in place and resized when switching to another input shape
+    auto bound = make_tensor_of<float>({1, 3, 2, 2}, std::vector<float>(12, -1.f));
+    request->set_tensor(out_port, bound);
+
+    const auto small_in = make_tensor_of<float>({1, 3, 2, 2}, ramp<float>(12, 1.f));
+    request->set_tensor(in_port, small_in);
+    request->infer();
+    EXPECT_EQ(record->compiled.size(), 1u);
+    EXPECT_EQ(read<float>(bound), ramp<float>(12, 0.f));
+
+    // Different spatial shape compiles a second variant and updates the prebound output
+    const auto large_in = make_tensor_of<float>({1, 3, 2, 3}, ramp<float>(18, 10.f));
+    request->set_tensor(in_port, large_in);
+    request->infer();
+    EXPECT_EQ(record->compiled.size(), 2u);
+    EXPECT_EQ(bound->get_shape(), (ov::Shape{1, 3, 2, 3}));
+    EXPECT_EQ(read<float>(bound), ramp<float>(18, 1000.f));
+
+    // Switching back to the first shape reuses variant 0 without recompiling
+    request->set_tensor(in_port, small_in);
+    request->infer();
+    EXPECT_EQ(record->compiled.size(), 2u);
+    EXPECT_EQ(record->calls.back().variant, 0u);
+    EXPECT_EQ(bound->get_shape(), (ov::Shape{1, 3, 2, 2}));
+    EXPECT_EQ(read<float>(bound), ramp<float>(12, 2000.f));
 }
 
 }  // namespace

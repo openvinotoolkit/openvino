@@ -202,6 +202,12 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
         }
         const auto q_type = q.get_element_type();
         const auto k_type = k.get_element_type();
+        // Enlarging narrow floats such as fp16 Q by sqrt((E + 1) / E) > 1 can overflow finite values near the
+        // type maximum to infinity (e.g. 65504 * 1.00390625), turning zero keys into NaN in Q.K^T. Keep the
+        // unfolded SDPA when Q or K is narrower than f32.
+        if (!q_type.is_real() || !k_type.is_real() || q_type.bitwidth() < 32 || k_type.bitwidth() < 32) {
+            continue;
+        }
 
         const auto q_scale = ov::op::v0::Constant::create(q_type, {}, {sdpa_scale / std::sqrt(double(E))});
         const auto q_scaled = std::make_shared<ov::op::v1::Multiply>(q, q_scale);

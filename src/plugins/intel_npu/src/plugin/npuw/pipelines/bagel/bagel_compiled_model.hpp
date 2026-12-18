@@ -36,7 +36,7 @@ inline bool port_has_prefix(const ov::Output<const ov::Node>& port, const std::s
     });
 }
 
-// fp16 lowest: used for -inf and padded slots so NPU fp16 softmax stays away from -inf arithmetic
+// fp16 lowest: the lower bound of supported finite shifted biases in variant masks
 constexpr float kMaskedOut = -65504.0f;
 
 // The softmax does not change when a constant is added to a whole row of the mask, so variants get rows shifted
@@ -53,8 +53,8 @@ inline float mask_row_shift(const float* row, std::size_t cols) {
 }
 
 // True when `value` (after subtracting `shift`) fits in the fp16 mask range without clamping, or is -inf
-// (unambiguously masked out). Finite biases whose per-row spread exceeds 65504 would be silently altered by
-// clamping when cancelled against large attention scores, so they are rejected instead
+// (hard-masked out). Finite biases whose per-row spread exceeds 65504 would be silently altered by clamping
+// when cancelled against large attention scores, so they are rejected instead
 inline bool variant_bias_in_range(float value, float shift) {
     if (value == -std::numeric_limits<float>::infinity()) {
         return true;
@@ -66,11 +66,12 @@ inline bool variant_bias_in_range(float value, float shift) {
     return shifted >= static_cast<double>(kMaskedOut) && shifted <= -static_cast<double>(kMaskedOut);
 }
 
-// A mask value as a variant sees it: -inf becomes kMaskedOut, and finite values are shifted by the row shift
-// without clamping. Throws if the shifted value is outside the fp16 range (or is NaN / +inf)
+// A mask value as a variant sees it: -inf is preserved verbatim so hard-masked keys stay excluded even against
+// large attention scores, and finite values are shifted by the row shift without clamping. Throws if the shifted
+// value is outside the fp16 range (or is NaN / +inf)
 inline float to_variant_bias(float value, float shift) {
     if (value == -std::numeric_limits<float>::infinity()) {
-        return kMaskedOut;
+        return -std::numeric_limits<float>::infinity();
     }
     OPENVINO_ASSERT(variant_bias_in_range(value, shift),
                     "NPUW_BAGEL: attention_mask bias ",
