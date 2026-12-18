@@ -8856,6 +8856,236 @@ TEST(sdpa_gpu_custom, opt_single_token_fp16_accumulation_accuracy) {
     }
 }
 
+// One SDPA primitive against a host reference (f64 softmax): Q is [B, H, L, D], K / V are [B, KH, S, D] read through
+// k_order / v_order, the output is written in out_order. A dynamic V head size leaves SDPARef as the only impl.
+struct sdpa_case {
+    std::string name;
+    std::string kernel;  // a substring of the executed kernel names
+    data_types dt = data_types::f16;
+    int B = 1, H = 2, KH = 2, L = 1, S = 40, D = 64;
+    std::vector<int64_t> k_order = {0, 1, 2, 3};
+    std::vector<int64_t> v_order = {0, 1, 2, 3};
+    std::vector<int64_t> out_order = {0, 1, 2, 3};
+    bool force_opt = false;
+    bool dynamic_v_head = false;
+    bool scale_input = false;  // a runtime scale (with a scalar zero mask before it)
+    float scale = 0.125f;
+    std::pair<float, float> sink_range = {0.0f, 0.0f};  // a per-head sink when non-empty
+    int tail_keys = 0;                                  // the last tail_keys keys get K = Q * 2: their logits dominate the softmax
+    float tol = 2e-3f;
+};
+
+void run_sdpa_case(const sdpa_case& c) {
+    SCOPED_TRACE(c.name);
+    auto& engine = get_test_engine();
+    if (c.dt == data_types::f16 && !engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "cl_khr_fp16 is not supported.";
+    }
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME + c.name);
+    const int B = c.B, H = c.H, KH = c.KH, L = c.L, S = c.S, D = c.D, G = H / KH;
+    const bool sink = c.sink_range.second > c.sink_range.first;
+    auto q = rg.generate_random_1d<float>(B * H * L * D, -1.0f, 1.0f);
+    auto k = rg.generate_random_1d<float>(B * KH * S * D, -1.0f, 1.0f);
+    auto v = rg.generate_random_1d<float>(B * KH * S * D, -1.0f, 1.0f);
+    auto sinks = rg.generate_random_1d<float>(H, c.sink_range.first, c.sink_range.second);
+    for (int b = 0; b < B; ++b)
+        for (int hk = 0; hk < KH; ++hk)
+            for (int s = S - c.tail_keys; s < S; ++s)
+                for (int d = 0; d < D; ++d)
+                    k[((b * KH + hk) * S + s) * D + d] = 2.0f * q[((b * H + hk * G) * L) * D + d];
+    for (auto* data : {&q, &k, &v, &sinks})
+        for (auto& x : *data)
+            x = c.dt == data_types::f16 ? static_cast<float>(ov::float16(x)) : x;
+
+    // Physical dim order[i] holds logical dim i.
+    const auto permute = [](const std::vector<float>& src, const ov::Shape& logical, const std::vector<int64_t>& order, bool to_physical) {
+        ov::Shape physical(4);
+        for (size_t i = 0; i < 4; ++i)
+            physical[order[i]] = logical[i];
+        std::vector<float> dst(src.size());
+        for (size_t i0 = 0; i0 < logical[0]; ++i0)
+            for (size_t i1 = 0; i1 < logical[1]; ++i1)
+                for (size_t i2 = 0; i2 < logical[2]; ++i2)
+                    for (size_t i3 = 0; i3 < logical[3]; ++i3) {
+                        const size_t l[4] = {i0, i1, i2, i3};
+                        size_t p[4];
+                        for (size_t i = 0; i < 4; ++i)
+                            p[order[i]] = l[i];
+                        const size_t li = ((i0 * logical[1] + i1) * logical[2] + i2) * logical[3] + i3;
+                        const size_t pi = ((p[0] * physical[1] + p[1]) * physical[2] + p[2]) * physical[3] + p[3];
+                        (to_physical ? dst[pi] : dst[li]) = to_physical ? src[li] : src[pi];
+                    }
+        return std::make_pair(dst, physical);
+    };
+    const ov::Shape kv_logical{size_t(B), size_t(KH), size_t(S), size_t(D)};
+    const auto [k_phys, k_shape] = permute(k, kv_logical, c.k_order, true);
+    const auto [v_phys, v_shape] = permute(v, kv_logical, c.v_order, true);
+    ov::PartialShape v_in_shape(v_shape);
+    if (c.dynamic_v_head)
+        v_in_shape[c.v_order[3]] = -1;
+
+    const auto make_mem = [&](const layout& l, const std::vector<float>& data) {
+        auto mem = engine.allocate_memory(l);
+        if (c.dt == data_types::f16)
+            set_values(mem, std::vector<ov::float16>(data.begin(), data.end()));
+        else
+            set_values(mem, data);
+        return mem;
+    };
+    const layout q_layout({B, H, L, D}, c.dt, format::bfyx);
+    const layout scalar_layout(ov::PartialShape{}, c.dt, format::bfyx);
+    const layout sink_layout({1, H, 1, 1}, c.dt, format::bfyx);
+    std::map<std::string, memory::ptr> inputs = {{"q", make_mem(q_layout, q)},
+                                                 {"k", make_mem(layout(k_shape, c.dt, format::bfyx), k_phys)},
+                                                 {"v", make_mem(layout(v_shape, c.dt, format::bfyx), v_phys)}};
+    topology topo;
+    topo.add(input_layout("q", q_layout));
+    topo.add(input_layout("k", layout(k_shape, c.dt, format::bfyx)));
+    topo.add(input_layout("v", layout(v_in_shape, c.dt, format::bfyx)));
+    std::vector<input_info> sdpa_inputs = {input_info("q"), input_info("k"), input_info("v")};
+    if (c.scale_input || sink) {
+        inputs["mask"] = make_mem(scalar_layout, {0.0f});
+        inputs["scale"] = make_mem(scalar_layout, {c.scale});
+        topo.add(input_layout("mask", scalar_layout), input_layout("scale", scalar_layout));
+        sdpa_inputs.insert(sdpa_inputs.end(), {input_info("mask"), input_info("scale")});
+    }
+    if (sink) {
+        inputs["sink"] = make_mem(sink_layout, sinks);
+        topo.add(input_layout("sink", sink_layout));
+        sdpa_inputs.push_back(input_info("sink"));
+    }
+    topo.add(scaled_dot_product_attention("sdpa", sdpa_inputs, false, -1, {0, 1, 2, 3}, c.k_order, c.v_order, c.out_order));
+    topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f32));
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    if (c.force_opt) {
+        cfg.set_property(ov::intel_gpu::enable_sdpa_micro(false));
+        cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
+    }
+    auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
+    for (const auto& [id, mem] : inputs)
+        net->set_input_data(id, mem);
+    auto out_mem = net->execute().at("result").get_memory();
+    const auto inst = net->get_primitive("sdpa");
+    const auto kernels = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+    ASSERT_NE(kernels.find(c.kernel), std::string::npos) << "Executed kernels: " << kernels;
+
+    const double scale = c.scale_input || sink ? c.scale : 1.0 / std::sqrt(static_cast<double>(D));
+    std::vector<float> ref(static_cast<size_t>(B) * H * L * D);
+    std::vector<double> p(S);
+    for (int b = 0; b < B; ++b)
+        for (int h = 0; h < H; ++h)
+            for (int l = 0; l < L; ++l) {
+                const int hk = h / G;
+                double max_logit = sink ? sinks[h] : -std::numeric_limits<double>::infinity();
+                for (int s = 0; s < S; ++s) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d)
+                        dot += double(q[((b * H + h) * L + l) * D + d]) * double(k[((b * KH + hk) * S + s) * D + d]);
+                    p[s] = dot * scale;
+                    max_logit = std::max(max_logit, p[s]);
+                }
+                double sum = sink ? std::exp(sinks[h] - max_logit) : 0.0;
+                for (int s = 0; s < S; ++s)
+                    sum += (p[s] = std::exp(p[s] - max_logit));
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int s = 0; s < S; ++s)
+                        acc += p[s] * double(v[((b * KH + hk) * S + s) * D + d]);
+                    ref[((b * H + h) * L + l) * D + d] = static_cast<float>(acc / sum);
+                }
+            }
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    const std::vector<float> out_phys(out_ptr.begin(), out_ptr.end());
+    const auto out = permute(out_phys, ov::Shape{size_t(B), size_t(H), size_t(L), size_t(D)}, c.out_order, false).first;
+    ASSERT_EQ(out.size(), ref.size());
+    for (size_t i = 0; i < ref.size(); ++i)
+        ASSERT_NEAR(out[i], ref[i], c.tol) << "index " << i;
+}
+
+// K and V that keep their heads on different axes each take the GQA broadcast on their own head axis.
+TEST(sdpa_gpu_custom, gqa_distinct_kv_head_axes) {
+    for (const auto& [k_order, v_order] :
+         std::vector<std::pair<std::vector<int64_t>, std::vector<int64_t>>>{{{0, 2, 1, 3}, {0, 1, 2, 3}}, {{0, 1, 2, 3}, {0, 2, 1, 3}}}) {
+        sdpa_case c;
+        c.H = 4;
+        c.KH = 2;
+        c.k_order = k_order;
+        c.v_order = v_order;
+        c.name = "opt_single_token";
+        c.kernel = "sdpa_opt__single";
+        c.force_opt = true;
+        run_sdpa_case(c);
+        c.name = "opt_multi_token";
+        c.kernel = "sdpa_opt__multi";
+        c.L = 20;
+        run_sdpa_case(c);
+        c.name = "ref";
+        c.kernel = "sdpa_ref";
+        c.force_opt = false;
+        c.dynamic_v_head = true;
+        c.dt = data_types::f32;
+        c.tol = 1e-4f;
+        run_sdpa_case(c);
+    }
+}
+
+// A one-row decode over several key partitions counts the sink once.
+TEST(sdpa_gpu_custom, opt_single_token_sink_multi_partition) {
+    sdpa_case c;
+    c.name = "sink_2_partitions";
+    c.kernel = "sdpa_opt__finalization";
+    c.force_opt = true;
+    c.S = 300;
+    c.sink_range = {4.0f, 6.0f};
+    c.tol = 1e-3f;
+    run_sdpa_case(c);
+}
+
+// A one-row decode with more key partitions than the finalization stage keeps in local memory (128 of 256 keys).
+TEST(sdpa_gpu_custom, opt_single_token_more_partitions_than_finalization_cache) {
+    for (int S : {128 * 256 + 64, 256 * 256}) {
+        sdpa_case c;
+        c.name = "S" + std::to_string(S);
+        c.kernel = "sdpa_opt__finalization";
+        c.force_opt = true;
+        c.S = S;
+        c.tail_keys = 64;
+        run_sdpa_case(c);
+    }
+}
+
+TEST(sdpa_gpu_custom, ref_scale_precision_and_output_order) {
+    sdpa_case c;
+    c.kernel = "sdpa_ref";
+    c.dynamic_v_head = true;
+    c.L = 3;
+    c.S = 5;
+    c.D = 16;
+    c.dt = data_types::f32;
+    c.tol = 1e-4f;
+    c.name = "f32_runtime_scale";
+    c.scale_input = true;
+    run_sdpa_case(c);
+    c.name = "f32_heads_seq_swapped_output";
+    c.scale_input = false;
+    c.H = 4;
+    c.out_order = {0, 2, 1, 3};
+    run_sdpa_case(c);
+    // f32 accumulation: long reductions in f16 drift (2.6e-3 here on a B70).
+    c.name = "f16_long_reduction";
+    c.H = 2;
+    c.out_order = {0, 1, 2, 3};
+    c.dt = data_types::f16;
+    c.L = 2;
+    c.S = 4096;
+    c.D = 128;
+    c.tol = 5e-4f;
+    run_sdpa_case(c);
+}
+
 } // namespace
 
 // The 2D block IO gates of sdpa_ocl, on padded layouts. Host-only: no device is involved.
