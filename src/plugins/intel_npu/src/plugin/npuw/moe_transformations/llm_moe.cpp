@@ -343,6 +343,18 @@ void apply_moe_fusion(const std::shared_ptr<ov::Model>& model) {
     restore_weightless_attrs(model, original_attrs);
 }
 
+bool has_expert_graph(const std::shared_ptr<ov::Model>& model) {
+    const BatchedMoEPattern pattern;
+    const auto ops = model->get_ops();
+    return std::any_of(ops.begin(), ops.end(), [&](const std::shared_ptr<ov::Node>& op) {
+        return pattern.match(op).has_value();
+    });
+}
+
+void configure_host_routed(ov::AnyMap& stage_config) {
+    apply_moe_config(stage_config, ::intel_npu::npuw::llm::MoEHint::HOST_ROUTED, "PA");
+}
+
 void fuse_requested_stages(const ::intel_npu::Config& cfg,
                            const std::shared_ptr<ov::Model>& prefill_model,
                            const std::shared_ptr<ov::Model>& generate_model) {

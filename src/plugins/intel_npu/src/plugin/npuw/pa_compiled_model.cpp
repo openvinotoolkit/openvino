@@ -20,6 +20,7 @@
 #include "intel_npu/config/npuw.hpp"
 #include "llm_compiled_model_utils.hpp"
 #include "logging.hpp"
+#include "moe_transformations/llm_moe.hpp"
 #include "npuw_transformations/gpu_dynamic_pa_tokens.hpp"
 #include "npuw_transformations/pa_variant_layout.hpp"
 #include "openvino/op/constant.hpp"
@@ -31,6 +32,7 @@
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "partitioning/patterns/fold_const.hpp"
 #include "transformations/convert_precision.hpp"
 #include "util.hpp"
 #include "v1/subgraph_pipeline.hpp"
@@ -266,11 +268,22 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     for (const auto& key : cache_keys) {
         config[key] = dynamic_model->get_property(key);
     }
+    // The experts of a MoE model are routed on the host, as on the NPUW LLM
+    // path. Dense, every variant would compute every expert for every token.
+    auto variant_config = config;
+    const bool host_routed_experts = ov::npuw::moe::has_expert_graph(parts.body);
+    if (host_routed_experts) {
+        ov::npuw::moe::configure_host_routed(variant_config);
+    }
     SemiStaticModels compiled;
     for (const auto chunk_size : kChunkSizes) {
         const auto variant = derive_pa_semi_static_model(parts.body, chunk_size);
-        compiled.variants.emplace(chunk_size,
-                                  std::make_shared<ov::npuw::CompiledModel>(variant, plugin, config, &pa_blocks));
+        if (host_routed_experts) {
+            ov::npuw::patterns::util::FoldShapeComputeChain().run_on_model(variant);
+        }
+        compiled.variants.emplace(
+            chunk_size,
+            std::make_shared<ov::npuw::CompiledModel>(variant, plugin, variant_config, &pa_blocks));
         LOG_INFO("PA: compiled semi-static variant chunk_size=" << chunk_size << " through NPUW");
     }
     auto lm_head_config = config;

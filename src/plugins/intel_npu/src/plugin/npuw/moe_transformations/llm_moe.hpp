@@ -17,6 +17,12 @@ namespace ov::npuw::moe {
 
 bool is_moe_model(const std::shared_ptr<ov::Model>& model, const ::intel_npu::Config& cfg);
 
+// For a model NPUW partitions outside the LLM path, such as the PA variants:
+// whether it has an expert graph, and the options of a stage that routes its
+// experts on the host.
+bool has_expert_graph(const std::shared_ptr<ov::Model>& model);
+void configure_host_routed(ov::AnyMap& stage_config);
+
 // Collapse the tiled-MoE expert subgraph into MOECompressed ops (MoEHint::FUSED).
 // Must run on a still-dynamic model, before ReshapeToStatic. Throws if any expert block remains unfused.
 void apply_moe_fusion(const std::shared_ptr<ov::Model>& model);
