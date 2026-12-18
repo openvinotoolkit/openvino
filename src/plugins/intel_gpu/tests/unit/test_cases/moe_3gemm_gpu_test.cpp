@@ -211,7 +211,11 @@ TEST_P(moe_3gemm_tile16, accuracy_and_selected_path) {
             source->entry_point.find("moe_3gemm_swiglu_mlp_down") == std::string::npos) {
             continue;
         }
-        EXPECT_NE(source->str.find("#define N_BLOCK 16\n"), std::string::npos);
+        // The other configurations keep the tile of the default selection (MOE_WIDE for the signed 4-bit weights)
+        EXPECT_EQ(source->str.find("#define N_BLOCK 16\n") != std::string::npos, load8);
+        if (load8) {
+            EXPECT_NE(source->str.find("#define MOE_WIDE 0\n"), std::string::npos);
+        }
         EXPECT_NE(source->str.find(std::string("#define U4_GROUP_LOAD8 ") + (load8 ? "1\n" : "0\n")), std::string::npos);
         EXPECT_NE(source->str.find(std::string("#define SHARED_EXPERT_ENABLE ") + (param.shared ? "1\n" : "0\n")), std::string::npos);
         ++checked;
@@ -310,7 +314,7 @@ INSTANTIATE_TEST_SUITE_P(target_shape,
                                            MoeTile16Params{1, data_types::dynamic},
                                            MoeTile16Params{2, data_types::dynamic},
                                            MoeTile16Params{2, data_types::u4, data_types::u4, data_types::u4, true},
-                                           // Tile16 also applies to signed, byte and mixed weights, but load8 must stay off.
+                                           // Signed, byte and mixed weights keep the default tile with load8 off.
                                            MoeTile16Params{1, data_types::dynamic, data_types::i4, data_types::i4},
                                            MoeTile16Params{2, data_types::u8, data_types::u8, data_types::u8},
                                            MoeTile16Params{1, data_types::u8, data_types::u4, data_types::u8},
