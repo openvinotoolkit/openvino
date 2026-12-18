@@ -1030,3 +1030,41 @@ TEST(gather_nd_gpu_fp16, prevent_reorder_to_indices_node) {
     ov::PartialShape expected_shape { 1, 1, 3211264, 64 };
     ASSERT_EQ(expected_shape, actual_shape);
 }
+
+TEST(gather_nd_gpu_bf16, d2342_i2312_ir4_batch2) {
+    auto& engine = get_test_engine();
+
+    const int indices_rank = 4;
+    const int batch_dims = 2;
+    auto input0 = engine.allocate_memory({data_types::bf16, format::bfyx, {2, 3, 2, 4}});  // data
+    auto input1 = engine.allocate_memory({data_types::i32, format::bfyx, {2, 3, 2, 1}});   // indices
+
+    std::vector<ov::bfloat16> data(2 * 3 * 4 * 2);
+    for (size_t i = 0; i < data.size(); ++i) {
+        // These values exceed the FP16 range, so an FP16 detour would not preserve them.
+        data[i] = ov::bfloat16(131072.f + 1024.f * static_cast<float>(i));
+    }
+    set_values(input0, data);
+
+    // Each (b, f) row has a 4x2 matrix; select element (y, x).
+    const std::vector<int32_t> indices = {1, 1, 0, 0, 3, 1, 2, 0, 0, 1, 3, 0};
+    set_values(input1, indices);
+
+    topology topology;
+    topology.add(input_layout("InputData", input0->get_layout()));
+    topology.add(input_layout("InputIndices", input1->get_layout()));
+    topology.add(gather_nd("gather_nd", input_info("InputData"), input_info("InputIndices"), 4, indices_rank, batch_dims, false));
+
+    auto network = get_network(engine, topology, get_test_default_config(engine), get_test_stream_ptr(), false);
+    network->set_input_data("InputData", input0);
+    network->set_input_data("InputIndices", input1);
+    auto output = network->execute().at("gather_nd").get_memory();
+
+    ASSERT_EQ(output->get_layout().data_type, data_types::bf16);
+    cldnn::mem_lock<ov::bfloat16> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), indices.size() / 2);
+    for (size_t row = 0; row < indices.size() / 2; ++row) {
+        const size_t src = row * 8 + static_cast<size_t>(indices[row * 2]) * 2 + static_cast<size_t>(indices[row * 2 + 1]);
+        ASSERT_EQ(data[src].to_bits(), output_ptr[row].to_bits()) << "row " << row;
+    }
+}
