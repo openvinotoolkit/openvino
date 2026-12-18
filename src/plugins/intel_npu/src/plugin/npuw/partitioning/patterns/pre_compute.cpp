@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <unordered_set>
 
 #include "../../logging.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -164,7 +165,8 @@ bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
                            const pre_compute::RopePatternDesc* rpe,
                            ov::npuw::rope::CosSinSpec spec,
                            ov::npuw::rope::ModelRope& rope,
-                           std::unordered_map<size_t, ov::ParameterVector>& inputs) {
+                           std::unordered_map<size_t, ov::ParameterVector>& inputs,
+                           std::vector<std::shared_ptr<ov::Node>>& shape_concats) {
     const auto& shape = rpe->matched_sin->get_output_partial_shape(0);
     if (rpe->matched_position_ids->output(0).get_names().empty()) {
         rpe->matched_position_ids->output(0).set_names({rpe->matched_position_ids->get_friendly_name()});
@@ -202,13 +204,35 @@ bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
     replace(rpe->matched_cos, pair[0]);
     replace(rpe->matched_sin, pair[1]);
 
-    // The Broadcast shape chain (ShapeOf->Gather->Concat) is dead now, but its live Gather still lists
-    // the Concat as a reader. The partitioner counts such readers and adds Results with no consumer.
     if (rpe->matched_concat) {
-        auto gather_input_to_concat = rpe->matched_concat->input(0);
-        gather_input_to_concat.get_source_output().remove_target_input(gather_input_to_concat);
+        shape_concats.push_back(rpe->matched_concat);
     }
     return true;
+}
+
+// After the replacement, the Broadcast shape chain (ShapeOf->Gather->Concat) can be dead, but its live
+// Gather still lists the Concat as a reader. The partitioner counts such readers and adds Results with no
+// consumer. Remove that reader only for a Concat that no Result or sink reaches: the chain can be shared
+// with a block that was not rewritten.
+void dropDeadShapeConcatReaders(const std::shared_ptr<ov::Model>& model,
+                                const std::vector<std::shared_ptr<ov::Node>>& shape_concats) {
+    if (shape_concats.empty()) {
+        return;
+    }
+    const auto ops = model->get_ordered_ops();
+    const std::unordered_set<ov::Node*> live = [&] {
+        std::unordered_set<ov::Node*> nodes;
+        for (const auto& op : ops) {
+            nodes.insert(op.get());
+        }
+        return nodes;
+    }();
+    for (const auto& concat : shape_concats) {
+        if (!live.count(concat.get())) {
+            auto gather_input_to_concat = concat->input(0);
+            gather_input_to_concat.get_source_output().remove_target_input(gather_input_to_concat);
+        }
+    }
 }
 
 }  // namespace
@@ -501,13 +525,14 @@ std::optional<uint64_t> ov::npuw::patterns::pre_compute::extract_longrope_contex
 ov::npuw::patterns::pre_compute::RopeHostInputsMatcher::RopeHostInputsMatcher(const std::shared_ptr<ov::Model>& model,
                                                                               rope::ModelRope& rope) {
     std::unordered_map<size_t, ov::ParameterVector> inputs;
+    std::vector<std::shared_ptr<ov::Node>> shape_concats;
     auto rpe = std::make_shared<RopePatternLLama2>(RowShape::StaticHost);
 
     rpe->transform_cb = [&]() {
         rope::CosSinSpec spec;
         spec.inv_freq = ov::as_type_ptr<ov::op::v0::Constant>(rpe->matched_inv_freq)->cast_vector<float>();
         spec.rotate_half = rpe->duplicate_freqs;
-        replaceSinCosByInputs(model, rpe.get(), std::move(spec), rope, inputs);
+        replaceSinCosByInputs(model, rpe.get(), std::move(spec), rope, inputs, shape_concats);
     };
     rpe->run_on_model(model);
 
@@ -522,7 +547,7 @@ ov::npuw::patterns::pre_compute::RopeHostInputsMatcher::RopeHostInputsMatcher(co
             spec.inv_freq_long = inv_freq_long;
         }
         spec.rotate_half = true;
-        replaceSinCosByInputs(model, rpe_desc, std::move(spec), rope, inputs);
+        replaceSinCosByInputs(model, rpe_desc, std::move(spec), rope, inputs, shape_concats);
     };
 
     std::unordered_map<ov::Node*, size_t> order;
@@ -568,6 +593,7 @@ ov::npuw::patterns::pre_compute::RopeHostInputsMatcher::RopeHostInputsMatcher(co
             return a.first < b.first;
         })->second();
     }
+    dropDeadShapeConcatReaders(model, shape_concats);
     model->validate_nodes_and_infer_types();
 }
 

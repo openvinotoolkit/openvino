@@ -1158,6 +1158,79 @@ TEST(PreComputeTest, RopeHostInputsLiveShapeGatherHasNoDeadReadersAfterRewrite) 
     }
 }
 
+TEST(PreComputeTest, RopeHostInputsKeepsLiveShapeConcatReaderSharedWithUnrewrittenBlock) {
+    auto model = make_rope_model_with_lone_cos({0.5f, 0.1f}, {0.2f, 0.05f});
+    std::shared_ptr<ov::op::v8::Gather> shape_gather;
+    std::shared_ptr<ov::op::v0::Concat> shape_concat;
+    for (const auto& op : model->get_ops()) {
+        if (auto concat = ov::as_type_ptr<ov::op::v0::Concat>(op)) {
+            auto gather = ov::as_type_ptr<ov::op::v8::Gather>(concat->input_value(0).get_node_shared_ptr());
+            if (gather && ov::is_type<ov::op::v3::ShapeOf>(gather->input_value(0).get_node())) {
+                shape_gather = gather;
+                shape_concat = concat;
+            }
+        }
+    }
+    ASSERT_TRUE(shape_gather);
+    ASSERT_TRUE(shape_concat);
+    const auto lone_cos = model->get_results().back()->input_value(0).get_node_shared_ptr();
+    ASSERT_TRUE(ov::is_type<ov::op::v0::Cos>(lone_cos));
+    ASSERT_EQ(shape_gather->output(0).get_target_inputs().count(shape_concat->input(0)), 1u);
+
+    ov::npuw::rope::ModelRope rope;
+    ASSERT_NO_THROW(pc::RopeHostInputs(rope).run_on_model(model));
+    ASSERT_EQ(rope.specs().size(), 1u);
+    const auto cos_input = model->input("npuw_rope_cos_0");
+    const auto sin_input = model->input("npuw_rope_sin_0");
+    ASSERT_TRUE(ov::is_type<ov::op::v0::Parameter>(cos_input.get_node()));
+    ASSERT_TRUE(ov::is_type<ov::op::v0::Parameter>(sin_input.get_node()));
+    EXPECT_EQ(model->get_results()[0]->input_value(0).get_node()->input_value(0), sin_input);
+    EXPECT_EQ(model->get_results()[1]->input_value(0).get_node()->input_value(0), cos_input);
+    EXPECT_EQ(model->get_results().back()->input_value(0).get_node_shared_ptr(), lone_cos);
+
+    const auto live_ops = model->get_ordered_ops();
+    EXPECT_NE(std::find(live_ops.begin(), live_ops.end(), lone_cos), live_ops.end());
+    EXPECT_NE(std::find(live_ops.begin(), live_ops.end(), shape_concat), live_ops.end());
+    EXPECT_EQ(shape_concat->input_value(0), shape_gather->output(0));
+    EXPECT_EQ(shape_gather->output(0).get_target_inputs().count(shape_concat->input(0)), 1u);
+}
+
+TEST(PreComputeTest, RopeHostInputsKeepsShapeConcatReaderWithLiveResult) {
+    auto model = make_rope_model(/*with_concat2=*/true);
+    std::shared_ptr<ov::op::v8::Gather> shape_gather;
+    std::shared_ptr<ov::op::v0::Concat> shape_concat;
+    for (const auto& op : model->get_ops()) {
+        if (auto concat = ov::as_type_ptr<ov::op::v0::Concat>(op)) {
+            auto gather = ov::as_type_ptr<ov::op::v8::Gather>(concat->input_value(0).get_node_shared_ptr());
+            if (gather && ov::is_type<ov::op::v3::ShapeOf>(gather->input_value(0).get_node())) {
+                shape_gather = gather;
+                shape_concat = concat;
+            }
+        }
+    }
+    ASSERT_TRUE(shape_gather);
+    ASSERT_TRUE(shape_concat);
+    auto live_result = std::make_shared<ov::op::v0::Result>(shape_concat);
+    model->add_results({live_result});
+    ASSERT_EQ(shape_gather->output(0).get_target_inputs().count(shape_concat->input(0)), 1u);
+
+    ov::npuw::rope::ModelRope rope;
+    ASSERT_NO_THROW(pc::RopeHostInputs(rope).run_on_model(model));
+    ASSERT_EQ(rope.specs().size(), 1u);
+    const auto cos_input = model->input("npuw_rope_cos_0");
+    const auto sin_input = model->input("npuw_rope_sin_0");
+    ASSERT_TRUE(ov::is_type<ov::op::v0::Parameter>(cos_input.get_node()));
+    ASSERT_TRUE(ov::is_type<ov::op::v0::Parameter>(sin_input.get_node()));
+    EXPECT_EQ(model->get_results()[0]->input_value(0).get_node()->input_value(0), sin_input);
+    EXPECT_EQ(model->get_results()[1]->input_value(0).get_node()->input_value(0), cos_input);
+
+    const auto live_ops = model->get_ordered_ops();
+    EXPECT_NE(std::find(live_ops.begin(), live_ops.end(), shape_concat), live_ops.end());
+    EXPECT_EQ(live_result->input_value(0), shape_concat->output(0));
+    EXPECT_EQ(shape_concat->input_value(0), shape_gather->output(0));
+    EXPECT_EQ(shape_gather->output(0).get_target_inputs().count(shape_concat->input(0)), 1u);
+}
+
 // Verifies that the merged RopePatternLLama2 correctly detects and removes the
 // GPT-style sin/cos subgraph (Concat_2 absent, duplicate_freqs=false).
 TEST_F(RopeHostInputsTest, TransformsGPTPattern) {
