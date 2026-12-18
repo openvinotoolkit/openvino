@@ -12,10 +12,9 @@
 #include <unordered_set>
 #include <vector>
 
-#include "intel_npu/common/network_metadata.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/network_metadata.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
-#include "model_serializer.hpp"
 
 namespace intel_npu {
 
@@ -29,21 +28,25 @@ struct GraphDescriptor {
 /**
  * Adapter to use CiD through ZeroAPI
  */
-class ZeGraphExtWrappers {
+class ZeroGraphExtWrappers {
 public:
-    ZeGraphExtWrappers(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct);
-    ZeGraphExtWrappers(const ZeGraphExtWrappers&) = delete;
-    ZeGraphExtWrappers& operator=(const ZeGraphExtWrappers&) = delete;
-    ~ZeGraphExtWrappers();
+    explicit ZeroGraphExtWrappers(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct);
+    ZeroGraphExtWrappers(const ZeroGraphExtWrappers&) = delete;
+    ZeroGraphExtWrappers& operator=(const ZeroGraphExtWrappers&) = delete;
+    ~ZeroGraphExtWrappers();
 
-    std::unordered_set<std::string> queryGraph(SerializedIR serializedIR, const std::string& buildFlags) const;
+    std::unordered_set<std::string> queryGraph(const uint8_t* buffer,
+                                               size_t bufferSize,
+                                               const std::string& buildFlags) const;
 
-    GraphDescriptor getGraphDescriptor(SerializedIR serializedIR,
-                                       const std::string& buildFlags,
-                                       const bool bypassUmdCache = false,
-                                       const bool secureCompile = false) const;
+    GraphDescriptor compileGraph(const uint8_t* buffer,
+                                 size_t bufferSize,
+                                 const std::optional<uint64_t>& hash,
+                                 const std::string& buildFlags,
+                                 const bool bypassUmdCache = false,
+                                 const bool secureCompile = false) const;
 
-    GraphDescriptor getGraphDescriptor(const void* data, size_t size) const;
+    GraphDescriptor parseGraph(const void* data, size_t size) const;
 
     NetworkMetadata getNetworkMeta(GraphDescriptor& graphDescriptor) const;
 
