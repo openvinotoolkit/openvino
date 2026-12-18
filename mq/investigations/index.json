@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 703,
+  "total": 704,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7610,6 +7610,15 @@
       "category": "Flaky Test",
       "signature_hash": "888e75100389da06",
       "pr_number": "38891"
+    },
+    {
+      "investigation_id": "2026-12-18-21-18-02-718-50376674313",
+      "run_id": "50376674313",
+      "timestamp": "2026-12-18T21:18:02Z",
+      "title": "ONNX backend Attention local_window tests fail with XPASS(strict) after window attribute support",
+      "category": "Code Issue",
+      "signature_hash": "72106ca6f042ea40",
+      "pr_number": "40125"
     }
   ]
 }

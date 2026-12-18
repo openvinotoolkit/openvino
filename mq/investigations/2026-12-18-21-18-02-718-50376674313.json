@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-18-21-18-02-718-50376674313",
+  "timestamp": "2026-12-18T21:18:02Z",
+  "run_id": "50376674313",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50376674313",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40125",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40125",
+  "author": "bumbosiepsak",
+  "category": "Code Issue",
+  "title": "ONNX backend Attention local_window tests fail with XPASS(strict) after window attribute support",
+  "signature": "onnx backend test attention local window variants xpass strict ov onnx fe attention accuracy mismatch|Code Issue",
+  "signature_hash": "72106ca6f042ea40",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Python ONNX operators tests': 9 failed, 3 xpassed; 9 Attention local/bidirectional window backend tests XPASS(strict)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregator step 'Check status of all jobs' exited 1 because the Python unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_local_window_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for local/sliding-window variants and the bfloat16 causal padded-KV expanded variant exposed by ONNX 1.23",
+    "FAILED ...::test_attention_3d_local_window_cpu, test_attention_bidirectional_window_cpu, test_attention_local_window_ext_cache_rank{2,3,4}_*_cpu, test_attention_local_window_gqa_rank4_mask_cpu, test_attention_local_window_rank1_boolean_mask_cpu, test_attention_local_window_with_past_cpu",
+    "= 9 failed, 1882 passed, 173 skipped, 2033 deselected, 454 xfailed, 3 xpassed, 11 warnings in 89.89s (0:01:29) ="
+  ],
+  "root_cause": "PR 40125 adds Attention-25 window attribute support (left_window_size/right_window_size) to the ONNX frontend, so the ONNX backend node tests for local/sliding-window Attention now produce correct results. These tests are still listed in tests_expected_to_fail under xfail_issue_onnx123_attention (src/frontends/onnx/tests/tests_python/test_backend.py ~L740-753; marker defined in src/frontends/onnx/tests/__init__.py ~L209-211), which uses the default strict xfail. Strict xfail turns an unexpected pass into a failure, so 9 tests fail with XPASS(strict). The xfail entries were not removed for those 9 tests. The non-window variants (expanded variants, bf16 causal padded-KV) remain xfailed.",
+  "reproduction_steps": "Build/install OpenVINO with the PR changes and run: pytest src/frontends/onnx/tests/tests_python/test_backend.py -k 'test_attention_local_window or test_attention_3d_local_window or test_attention_bidirectional_window'",
+  "recommended_actions": [
+    "Remove the 9 XPASS test names from the xfail_issue_onnx123_attention group in src/frontends/onnx/tests/tests_python/test_backend.py (test_attention_3d_local_window_cpu, test_attention_bidirectional_window_cpu, test_attention_local_window_cpu, test_attention_local_window_ext_cache_rank2_mask_cpu, ..._rank3_head_mask_cpu, ..._rank4_batch_mask_cpu, test_attention_local_window_gqa_rank4_mask_cpu, test_attention_local_window_rank1_boolean_mask_cpu, test_attention_local_window_with_past_cpu)",
+    "Keep the still-failing entries (test_attention_local_window_gqa_rank4_mask_expanded_cpu, bf16 causal padded-KV expanded, negative-offset structural-empty expanded) and update the reason text in src/frontends/onnx/tests/__init__.py accordingly",
+    "Re-run the Python ONNX operators tests and confirm no further XPASS(strict) remain"
+  ],
+  "prevention_strategies": "When a frontend change fixes behaviour covered by strict xfail markers, remove the matching xfail entries in the same PR; run the ONNX backend tests (test_backend.py) locally before enqueueing.",
+  "historical_context": "New signature. Related earlier XPASS(strict) patterns: 6832b11d6729e982 (bfloat16/float16 ONNX backend tests) and dfef425ba2a21c05 (Cast/CastLike with onnx 1.22), both caused by tests now passing while still marked xfail."
+}

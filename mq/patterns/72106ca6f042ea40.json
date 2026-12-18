@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "onnx backend test attention local window variants xpass strict ov onnx fe attention accuracy mismatch|Code Issue",
+  "signature_hash": "72106ca6f042ea40",
+  "title": "ONNX backend Attention local_window tests fail with XPASS(strict) after window attribute support",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-18T21:18:02Z",
+  "last_seen": "2026-12-18T21:18:02Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50376674313"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40125"
+  ],
+  "recent_timestamps": [
+    "2026-12-18T21:18:02Z"
+  ],
+  "rerun_search_string": null
+}
