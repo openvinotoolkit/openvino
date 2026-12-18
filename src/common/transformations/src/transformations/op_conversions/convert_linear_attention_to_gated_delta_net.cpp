@@ -81,6 +81,10 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
             v_heads % q_heads != 0 || decay_shape.rank() != 3 || static_dim(node, idx(LAIn::BETA), 2) < 0) {
             return false;
         }
+        // GatedDeltaNet needs a statically rank-4 recurrent state.
+        if (node->is_present(LAIn::PAST_STATE) && node->get_input_partial_shape(idx(LAIn::PAST_STATE)).rank() != 4) {
+            return false;
+        }
         // A statically empty sequence keeps the decomposition's pass-through lowering: the fused kernel is not run.
         if (static_dim(node, idx(LAIn::QUERY), 1) == 0) {
             return false;
