@@ -37,6 +37,19 @@
 /src/core/src/pattern/ @openvinotoolkit/openvino-ie-transformations-maintainers
 /src/core/include/openvino/pass/ @openvinotoolkit/openvino-ie-transformations-maintainers
 
+# OpenVINO Operators
+/src/bindings/python/src/openvino/opset*/ops.py @openvinotoolkit/openvino-operators
+/src/core/include/openvino/op/ @openvinotoolkit/openvino-operators
+/src/core/src/op/ @openvinotoolkit/openvino-operators
+/src/core/shape_inference/ @openvinotoolkit/openvino-operators
+/src/core/reference/ @openvinotoolkit/openvino-operators
+/src/core/include/openvino/opsets/ @openvinotoolkit/openvino-operators
+/src/core/dev_api/openvino/op/ @openvinotoolkit/openvino-operators
+/src/core/tests/type_prop/ @openvinotoolkit/openvino-operators
+/src/core/tests/visitors/op/ @openvinotoolkit/openvino-operators
+/src/common/transformations/include/ov_ops/ @openvinotoolkit/openvino-operators
+/src/common/transformations/src/ov_ops/ @openvinotoolkit/openvino-operators
+
 # OpenVINO Samples:
 /samples/c/ @openvinotoolkit/openvino-samples-maintainers @openvinotoolkit/openvino-c-api-maintainers
 /samples/cpp/  @openvinotoolkit/openvino-samples-maintainers @openvinotoolkit/openvino-maintainers
@@ -123,6 +136,7 @@
 /docs/openvino-extensibility/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-maintainers
 /docs/snippets/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-maintainers
 /docs/articles_en/assets/snippets/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-maintainers
+/docs/articles_en/documentation/openvino-ir-format/operation-sets/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-operators
 /docs/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device.rst @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-cpu-maintainers
 /docs/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-cpu-maintainers
 /docs/openvino-workflow/running-inference/inference-devices-and-modes/gpu-device.rst @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-gpu-maintainers
@@ -140,7 +154,14 @@
 /.claude/skills/code-review/ @openvinotoolkit/openvino-ci-maintainers
 /.claude/skills/code-review/references/frontend.md @openvinotoolkit/openvino-common-frontend-maintainers
 /.claude/skills/code-review/references/runtime.md @openvinotoolkit/openvino-ngraph-maintainers @openvinotoolkit/openvino-ie-transformations-maintainers
+/.claude/skills/code-review/references/operators.md @openvinotoolkit/openvino-operators
+/.claude/skills/code-review/references/cpp.md @openvinotoolkit/openvino-ngraph-maintainers @openvinotoolkit/openvino-ie-maintainers
+/.claude/skills/ov-public-api-review/ @openvinotoolkit/openvino-ngraph-maintainers @openvinotoolkit/openvino-ie-maintainers
 /.claude/skills/code-review/references/transformations.md @openvinotoolkit/openvino-ie-transformations-maintainers
 /.claude/skills/code-review/references/plugins.md @openvinotoolkit/openvino-ie-maintainers
 /.claude/skills/code-review/references/bindings.md @openvinotoolkit/openvino-ie-python-api-maintainers @openvinotoolkit/openvino-c-api-maintainers @openvinotoolkit/openvino-js-api-maintainers
 /.claude/skills/code-review/references/ci.md @openvinotoolkit/openvino-ci-maintainers
+/.claude/skills/ov-gpu-kernel-design/ @openvinotoolkit/openvino-ie-gpu-maintainers
+/.claude/skills/ov-gpu-kernel-perf/ @openvinotoolkit/openvino-ie-gpu-maintainers
+/.claude/skills/ov-gpu-kernel-verification/ @openvinotoolkit/openvino-ie-gpu-maintainers
+/src/plugins/intel_gpu/docs/ocl_perf_guide/ @openvinotoolkit/openvino-ie-gpu-maintainers

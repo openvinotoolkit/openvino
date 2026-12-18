@@ -13,6 +13,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "openvino/util/memory.hpp"
+
 namespace ov::test {
 namespace hsm = ov::runtime::hsm;
 namespace {
@@ -27,13 +29,13 @@ std::string collect(const hsm::ISectionEncoder& encoder) {
 
 std::shared_ptr<ov::AlignedBuffer> buffer_of(const std::string& bytes) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(bytes.size());
-    std::memcpy(buffer->get_ptr(), bytes.data(), bytes.size());
+    std::memcpy(buffer->data(), bytes.data(), bytes.size());
     return buffer;
 }
 
 hsm::ModelStructEncoder::Producer write(std::shared_ptr<const std::string> bytes) {
     return [bytes = std::move(bytes)] {
-        return ov::util::MemoryView{reinterpret_cast<const std::byte*>(bytes->data()), bytes->size()};
+        return ov::util::as_memory_view(*bytes);
     };
 }
 
@@ -42,7 +44,7 @@ hsm::ModelStructEncoder::Producer write(std::string bytes) {
 }
 
 std::string text_of(const ov::AlignedBuffer& buffer) {
-    return {buffer.get_ptr<char>(), buffer.size()};
+    return {buffer.data_as<char>(), buffer.size()};
 }
 
 }  // namespace
@@ -59,7 +61,7 @@ TEST(HsmModelStructTest, round_trips_xml) {
     hsm::ManifestEntry entry{};
     entry.tag = hsm::model_tag;
     entry.size = encoded.size();
-    const hsm::Section section{entry, {reinterpret_cast<const std::byte*>(encoded.data()), encoded.size()}};
+    const hsm::Section section{entry, ov::util::as_memory_view(encoded)};
     const auto decoded = hsm::decode_model_struct(section);
     ASSERT_TRUE(decoded);
     EXPECT_EQ(text_of(**decoded), expected);
@@ -69,6 +71,7 @@ TEST(HsmModelStructTest, empty_section_does_not_decode) {
     hsm::ManifestEntry entry{};
     entry.tag = hsm::model_tag;
     const hsm::Section section{entry, ov::util::MemoryView{}};
+
     EXPECT_FALSE(hsm::decode_model_struct(section).has_value());
 }
 
@@ -116,11 +119,11 @@ TEST(HsmModelStructTest, decode_is_zero_copy_for_addressable_section) {
     hsm::ManifestEntry entry{};
     entry.tag = hsm::model_tag;
     entry.size = expected.size();
-    const hsm::Section section{entry, {blob->get_ptr<std::byte>(), blob->size()}};
+    const hsm::Section section{entry, blob->view()};
 
     const auto decoded = hsm::decode_model_struct(section);
     ASSERT_TRUE(decoded);
-    EXPECT_EQ((*decoded)->get_ptr(), blob->get_ptr());
+    EXPECT_EQ((*decoded)->data(), blob->data());
     EXPECT_EQ(text_of(**decoded), expected);
 }
 

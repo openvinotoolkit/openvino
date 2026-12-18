@@ -9,15 +9,17 @@
 // (stages_helper, moe prefill flags) without requiring a full model compilation,
 // verifying that the save/load contract is correct.
 
-#include "test_utils.h"
-#include "intel_gpu/graph/serialization/binary_buffer.hpp"
-#include "intel_gpu/graph/serialization/utils.hpp"
-#include "intel_gpu/primitives/data.hpp"
-
 #include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <vector>
+
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/utils.hpp"
+#include "intel_gpu/plugin/compiled_model.hpp"
+#include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/rope.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -396,4 +398,44 @@ TEST(cache_serialization, otd_partial_allocation_uses_weightless_metadata) {
     // OTD exposes the full Constant layout while allocating only resident slots.
     // Weightless caching must serialize metadata instead of reading that full layout.
     EXPECT_LT(serialized_size(partial_data), serialized_size(plain_data));
+}
+
+TEST(cache_serialization, rope_cos_sin_ndims_contract_and_round_trip) {
+    static_assert(ov::intel_gpu::CompiledModel::runtime_requirements_version >= 4u);
+    auto& engine = get_test_engine();
+
+    RoPE::Config cfg{};
+    cfg.head_cnt = 4;
+    cfg.head_size = 64;
+    cfg.rotary_ndims = 64;
+    cfg.cos_sin_ndims = 32;
+    cfg.support_3d_rope = false;
+
+    const std::vector<input_info> inputs = {input_info("x"), input_info("cos"), input_info("sin")};
+    cldnn::rope original("rope_0", inputs, cfg, 0, false, 0.0f);
+
+    RoPE::Config diff_cos_sin = cfg;
+    diff_cos_sin.cos_sin_ndims = 16;
+    cldnn::rope other_cos_sin("rope_0", inputs, diff_cos_sin, 0, false, 0.0f);
+    EXPECT_NE(original, other_cos_sin);
+    EXPECT_NE(original.hash(), other_cos_sin.hash());
+
+    membuf mem_buf;
+    {
+        std::ostream out_mem(&mem_buf);
+        BinaryOutputBuffer ob(out_mem);
+        original.save(ob);
+    }
+
+    cldnn::rope loaded;
+    {
+        std::istream in_mem(&mem_buf);
+        BinaryInputBuffer ib(in_mem, engine);
+        loaded.load(ib);
+    }
+
+    EXPECT_EQ(loaded.config.cos_sin_ndims, 32u);
+    EXPECT_EQ(loaded.config.rotary_ndims, 64u);
+    EXPECT_EQ(loaded, original);
+    EXPECT_EQ(loaded.hash(), original.hash());
 }
