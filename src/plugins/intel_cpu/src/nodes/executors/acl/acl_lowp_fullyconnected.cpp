@@ -184,8 +184,9 @@ ACLFunction ACLLowpFullyConnectedExecutor::configureFunction(const ACLTensors& a
                     gemmInfo);
 
     if (aclfcAttrs.isConvertedWeights || !aclfcAttrs.weightsNonTransposed) {
+        const auto status = aclMemoryTensors[ACLArgs::ACL_WEI]->allocator()->import_memory(packedWeights->getData());
+        OPENVINO_ASSERT(status, "Failed to import packed ACL weights: ", status.error_description());
         aclTensorAttrs.memoryUsageIndicator[ACLArgs::ACL_WEI] = false;
-        aclMemoryTensors[ACLArgs::ACL_WEI]->allocator()->import_memory(packedWeights->getData());
     }
     return gemm;
 }
