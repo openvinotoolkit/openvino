@@ -7,6 +7,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -24,6 +26,8 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -32,10 +36,14 @@
 #include "openvino/op/reduce_l2.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/result.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "ov_ops/rms.hpp"
+#include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
+#include "transformations/utils/utils.hpp"
 
 using namespace testing;
 using namespace ov::intel_gpu;
@@ -70,10 +78,14 @@ std::shared_ptr<ov::Node> l2_norm(const ov::Output<ov::Node>& x,
     return std::make_shared<v1::Multiply>(div, gamma, gamma_broadcast);
 }
 
-std::shared_ptr<ov::Node> last_axis_rms(const ov::Output<ov::Node>& x, const ov::Output<ov::Node>& gamma, ov::element::Type out_type) {
+std::shared_ptr<ov::Node> last_axis_rms(const ov::Output<ov::Node>& x,
+                                        const ov::Output<ov::Node>& gamma,
+                                        ov::element::Type out_type,
+                                        float eps = last_axis_eps) {
     auto inv_sqrt_n = v0::Constant::create(gamma.get_element_type(), {}, {1.0 / std::sqrt(static_cast<double>(hidden))});
-    auto scaled_gamma = std::make_shared<v1::Multiply>(gamma, inv_sqrt_n);
-    return std::make_shared<ov::op::internal::RMS>(x, scaled_gamma, last_axis_eps / static_cast<float>(hidden), out_type);
+    // Folded when gamma is a Constant.
+    auto scaled_gamma = ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n);
+    return std::make_shared<ov::op::internal::RMS>(x, scaled_gamma, eps / static_cast<float>(hidden), out_type);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -83,11 +95,8 @@ std::shared_ptr<ov::Node> last_axis_rms(const ov::Output<ov::Node>& x, const ov:
 constexpr size_t channels = 32;
 constexpr float scale_value = 2.5f;
 
-// The pass fuses only an eps <= denorm_min(type) / 1024: 1e-12, torch's F.normalize default, qualifies for f16
-// (limit ~5.8e-11), while for f32 practically only 0 does.
-double negligible_eps(ov::element::Type type) {
-    return type == ov::element::f16 ? 1e-12 : 0.0;
-}
+// torch's F.normalize default.
+constexpr double default_eps = 1e-12;
 
 enum class Floor { Clamp, MaxMin, Max };
 enum class Inverse { Divide, Power };
@@ -139,7 +148,7 @@ struct ChannelL2Norm {
     bool keep_dims = true;
     bool broadcast = true;
     std::optional<double> clip;  // largest finite value of the element type by default
-    std::optional<double> eps;   // negligible_eps of the element type by default
+    std::optional<double> eps;   // default_eps by default
 };
 
 // eps as the pass reads it: a Clamp keeps the double attribute, a Maximum Constant rounds it to its element type
@@ -152,7 +161,7 @@ double floor_eps(ov::element::Type type, Floor floor, double eps) {
 ov::Output<ov::Node> l2_norm_channel(const ov::Output<ov::Node>& x, const ChannelL2Norm& cfg = {}) {
     const auto type = x.get_element_type();
     const double clip = cfg.clip.value_or(type_max(type));
-    const double eps = cfg.eps.value_or(negligible_eps(type));
+    const double eps = cfg.eps.value_or(default_eps);
     auto axes = v0::Constant::create(ov::element::i64, {cfg.axes.size()}, cfg.axes);
     ov::Output<ov::Node> norm = std::make_shared<v4::ReduceL2>(x, axes, cfg.keep_dims);
     if (cfg.floor == Floor::Clamp) {
@@ -189,7 +198,7 @@ std::vector<float> fused_gamma(std::optional<float> scale, const std::optional<s
 }
 
 std::shared_ptr<ov::Node> channel_rms(const ov::Output<ov::Node>& x, const ov::Output<ov::Node>& gamma, std::optional<double> eps = std::nullopt) {
-    const double value = eps.value_or(negligible_eps(x.get_element_type()));
+    const double value = eps.value_or(default_eps);
     return std::make_shared<ov::op::internal::RMS>(x, gamma, value * value / static_cast<double>(channels), x.get_element_type(), 1);
 }
 
@@ -356,7 +365,7 @@ public:
 
     static std::shared_ptr<ov::Model> getModelRef(size_t rank, ov::element::Type type, Floor floor) {
         auto x = std::make_shared<v0::Parameter>(type, channel_shape(rank));
-        auto rms = channel_rms(x, fused_gamma(scale_value, gamma_values(type)), floor_eps(type, floor, negligible_eps(type)));
+        auto rms = channel_rms(x, fused_gamma(scale_value, gamma_values(type)), floor_eps(type, floor, default_eps));
         return std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{x});
     }
 
@@ -486,7 +495,7 @@ TEST_F(L2NormToRMSTest, ChannelV1BroadcastConstantTarget) {
     {
         auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
         auto norm = std::make_shared<v4::ReduceL2>(x, v0::Constant::create(ov::element::i64, {1}, {1}), true);
-        auto clamp = std::make_shared<v0::Clamp>(norm, negligible_eps(ov::element::f32), type_max(ov::element::f32));
+        auto clamp = std::make_shared<v0::Clamp>(norm, default_eps, type_max(ov::element::f32));
         auto bcast = std::make_shared<v1::Broadcast>(clamp, v0::Constant::create(ov::element::i64, {shape.size()}, shape));
         model = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<v1::Divide>(x, bcast)}, ov::ParameterVector{x});
     }
@@ -560,10 +569,42 @@ TEST_F(L2NormToRMSTest, ChannelF16MaxMinimumOnF32) {
 TEST_F(L2NormToRMSTest, ChannelDecompressedF16MaxMinimumOnF32) {
     auto x = std::make_shared<v0::Parameter>(ov::element::f32, channel_shape(4));
     auto norm = std::make_shared<v4::ReduceL2>(x, v0::Constant::create(ov::element::i64, {1}, {1}), true);
-    auto max = std::make_shared<v1::Maximum>(norm, v0::Constant::create(ov::element::f32, {}, {negligible_eps(ov::element::f32)}));
+    auto max = std::make_shared<v1::Maximum>(norm, v0::Constant::create(ov::element::f32, {}, {default_eps}));
     auto min = std::make_shared<v1::Minimum>(max, make_const(ov::element::f32, {}, {65504.f}, true));
     model = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<v1::Divide>(x, min)}, ov::ParameterVector{x});
 }
+
+struct ChannelEpsCase {
+    std::string name;
+    Floor floor;
+    double eps;
+};
+
+class L2NormToRMSChannelEpsOutOfRangeTest : public testing::WithParamInterface<ChannelEpsCase>, public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& p = GetParam();
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, channel_shape(4));
+        ChannelL2Norm cfg;
+        cfg.floor = p.floor;
+        cfg.eps = p.eps;
+        model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm_channel(x, cfg)}, ov::ParameterVector{x});
+        manager.register_pass<L2NormToRMS>(1024);
+    }
+};
+
+// A negative floor is inactive, while RMS would add eps^2; an infinite one is not a valid eps. Left alone.
+TEST_P(L2NormToRMSChannelEpsOutOfRangeTest, LeftAlone) {}
+
+INSTANTIATE_TEST_SUITE_P(L2NormToRMSChannel,
+                         L2NormToRMSChannelEpsOutOfRangeTest,
+                         ::testing::Values(ChannelEpsCase{"Clamp_negative", Floor::Clamp, -1.0},
+                                           ChannelEpsCase{"Max_negative", Floor::Max, -1.0},
+                                           ChannelEpsCase{"Max_inf", Floor::Max, std::numeric_limits<double>::infinity()}),
+                         [](const testing::TestParamInfo<ChannelEpsCase>& info) {
+                             return info.param.name;
+                         });
 
 // RMS maps axis 1 to the feature axis for rank-4/5 tensors only.
 TEST_F(L2NormToRMSTest, ChannelRankThree) {
@@ -583,7 +624,7 @@ TEST_F(L2NormToRMSTest, ChannelNoKeepDims) {
     const ov::Shape shape{1, channels, 6, 10};
     auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
     auto norm = std::make_shared<v4::ReduceL2>(x, v0::Constant::create(ov::element::i64, {1}, {1}), false);
-    auto clamp = std::make_shared<v0::Clamp>(norm, negligible_eps(ov::element::f32), type_max(ov::element::f32));
+    auto clamp = std::make_shared<v0::Clamp>(norm, default_eps, type_max(ov::element::f32));
     auto bcast = std::make_shared<v1::Broadcast>(clamp, v0::Constant::create(ov::element::i64, {shape.size()}, shape));
     model = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<v1::Divide>(x, bcast)}, ov::ParameterVector{x});
 }
@@ -608,7 +649,7 @@ TEST_F(L2NormToRMSTest, ChannelAndSpatialAxes) {
 TEST_F(L2NormToRMSTest, ChannelNormHasOtherConsumer) {
     auto x = std::make_shared<v0::Parameter>(ov::element::f32, channel_shape(4));
     auto norm = std::make_shared<v4::ReduceL2>(x, v0::Constant::create(ov::element::i64, {1}, {1}), true);
-    auto clamp = std::make_shared<v0::Clamp>(norm, negligible_eps(ov::element::f32), type_max(ov::element::f32));
+    auto clamp = std::make_shared<v0::Clamp>(norm, default_eps, type_max(ov::element::f32));
     auto div = std::make_shared<v1::Divide>(x, clamp);
     model = std::make_shared<ov::Model>(ov::OutputVector{div, norm}, ov::ParameterVector{x});
 }
@@ -651,13 +692,13 @@ TEST_F(L2NormToRMSTest, ChannelBroadcastExpandsX) {
     const ov::Shape target{1, channels, 6, 10};
     auto x = std::make_shared<v0::Parameter>(ov::element::f32, x_shape);
     auto norm = std::make_shared<v4::ReduceL2>(x, v0::Constant::create(ov::element::i64, {1}, {1}), true);
-    auto clamp = std::make_shared<v0::Clamp>(norm, negligible_eps(ov::element::f32), type_max(ov::element::f32));
+    auto clamp = std::make_shared<v0::Clamp>(norm, default_eps, type_max(ov::element::f32));
     auto bcast = std::make_shared<v3::Broadcast>(clamp, v0::Constant::create(ov::element::i64, {target.size()}, target));
     model = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<v1::Divide>(x, bcast)}, ov::ParameterVector{x});
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// eps gate: the floor max(||x||_2, eps) is fused only for an eps negligible in the element type of the norm
+// eps
 // ---------------------------------------------------------------------------------------------------------------------
 
 // The f16 model form: a f32 eps Constant decompressed to the f16 Maximum. The pass reads the f32 value (1e-12).
@@ -675,59 +716,6 @@ TEST_F(L2NormToRMSTest, ChannelF16DecompressedF32Eps) {
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{x});
     }
 }
-
-// eps exactly at the f16 limit, denorm_min(f16) / 1024 = 2^-34: fused.
-TEST_F(L2NormToRMSTest, ChannelF16EpsAtLimit) {
-    const double eps = std::ldexp(1.0, -34);
-    {
-        auto x = std::make_shared<v0::Parameter>(ov::element::f16, channel_shape(4));
-        ChannelL2Norm cfg;
-        cfg.eps = eps;
-        model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm_channel(x, cfg)}, ov::ParameterVector{x});
-    }
-    {
-        auto x = std::make_shared<v0::Parameter>(ov::element::f16, channel_shape(4));
-        model_ref = std::make_shared<ov::Model>(ov::OutputVector{channel_rms(x, fused_gamma(std::nullopt, std::nullopt), eps)}, ov::ParameterVector{x});
-    }
-}
-
-struct EpsNotNegligibleCase {
-    std::string name;
-    ov::element::Type type;
-    Floor floor;
-    double eps;
-};
-
-class L2NormToRMSChannelEpsNotNegligibleTest : public testing::WithParamInterface<EpsNotNegligibleCase>, public TransformationTestsF {
-protected:
-    void SetUp() override {
-        TransformationTestsF::SetUp();
-        const auto& p = GetParam();
-        auto x = std::make_shared<v0::Parameter>(p.type, channel_shape(4));
-        ChannelL2Norm cfg;
-        cfg.floor = p.floor;
-        cfg.eps = p.eps;
-        model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm_channel(x, cfg)}, ov::ParameterVector{x});
-        manager.register_pass<L2NormToRMS>(1024);
-    }
-};
-
-// The floor would differ from RMS's addend by more than the element type resolves: left alone.
-TEST_P(L2NormToRMSChannelEpsNotNegligibleTest, LeftAlone) {}
-
-INSTANTIATE_TEST_SUITE_P(L2NormToRMSChannel,
-                         L2NormToRMSChannelEpsNotNegligibleTest,
-                         ::testing::Values(EpsNotNegligibleCase{"f32_Clamp_1em12", ov::element::f32, Floor::Clamp, 1e-12},
-                                           EpsNotNegligibleCase{"f32_Max_1em12", ov::element::f32, Floor::Max, 1e-12},
-                                           EpsNotNegligibleCase{"f32_MaxMin_1em12", ov::element::f32, Floor::MaxMin, 1e-12},
-                                           EpsNotNegligibleCase{"f16_Clamp_just_above_limit", ov::element::f16, Floor::Clamp, std::ldexp(1.0, -33)},
-                                           EpsNotNegligibleCase{"f16_Clamp_1em4", ov::element::f16, Floor::Clamp, 1e-4},
-                                           EpsNotNegligibleCase{"f16_Max_1em4", ov::element::f16, Floor::Max, 1e-4},
-                                           EpsNotNegligibleCase{"f32_Clamp_negative", ov::element::f32, Floor::Clamp, -1.0},
-                                           EpsNotNegligibleCase{"f32_Max_inf", ov::element::f32, Floor::Max, std::numeric_limits<double>::infinity()}),
-                         [](const testing::TestParamInfo<EpsNotNegligibleCase>& info) {
-                             return info.param.name;
-                         });
 
 // ---------------------------------------------------------------------------------------------------------------------
 // auto_broadcast: only numpy-broadcasting eltwise ops are taken in
@@ -765,4 +753,206 @@ TEST_F(L2NormToRMSTest, LastAxisInfiniteEps) {
     auto gamma = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{hidden});
     auto out = l2_norm(x, gamma, -1, true, std::numeric_limits<float>::infinity());
     model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x, gamma});
+}
+
+namespace {
+
+// A model output together with the parameters it depends on, so a test builds model and model_ref separately.
+struct NormInput {
+    ov::Output<ov::Node> x;
+    ov::ParameterVector params;
+};
+
+std::shared_ptr<ov::Node> constant_gamma() {
+    return ov::op::v0::Constant::create(ov::element::f32, {hidden}, {1.5f});
+}
+
+std::shared_ptr<ov::Model> make_model(const std::shared_ptr<ov::Node>& out, const ov::ParameterVector& params) {
+    return std::make_shared<ov::Model>(ov::OutputVector{out}, params);
+}
+
+// MatMul(x, W) {1, 16, hidden}.
+NormInput matmul_output() {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16, hidden});
+    return {std::make_shared<ov::op::v0::MatMul>(x, ov::op::v0::Constant::create(ov::element::f32, {hidden, hidden}, {0.01f})), {x}};
+}
+
+// Reshape -> Transpose -> Gather of a MatMul output, as a q/k head split.
+NormInput head_split(NormInput in) {
+    auto heads =
+        std::make_shared<ov::op::v1::Reshape>(in.x, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 16, 1, hidden}), false);
+    auto transposed = std::make_shared<ov::op::v1::Transpose>(heads, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 2, 1, 3}));
+    auto head = std::make_shared<ov::op::v8::Gather>(transposed,
+                                                     ov::op::v0::Constant::create(ov::element::i64, {}, {0}),
+                                                     ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
+    return {head, in.params};
+}
+
+// VariadicSplit of a MatMul output, as q, k and v of a fused projection.
+NormInput variadic_split(NormInput in) {
+    auto split = std::make_shared<ov::op::v1::VariadicSplit>(in.x,
+                                                             ov::op::v0::Constant::create(ov::element::i64, {}, {1}),
+                                                             ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{8, 8}));
+    // The second part: the pattern must bind the matched output, not output 0.
+    return {split->output(1), in.params};
+}
+
+// A parametrized test case: its name and how it builds its graph.
+template <typename Make>
+struct Case {
+    std::string name;
+    Make make;
+};
+
+template <typename C>
+std::string case_name(const TestParamInfo<C>& info) {
+    return info.param.name;
+}
+
+using ProjectionCase = Case<std::function<NormInput(NormInput)>>;
+
+// Projection outputs: a MatMul, possibly behind ops that only move or select elements.
+std::vector<ProjectionCase> projections() {
+    return {{"MatMul",
+             [](NormInput in) {
+                 return in;
+             }},
+            {"HeadSplit", head_split},
+            {"Split", variadic_split}};
+}
+
+// Builds a norm of x with gamma and eps: decomposed in a test model, the expected RMS in its reference.
+using NormFn = std::function<std::shared_ptr<ov::Node>(const ov::Output<ov::Node>& x, const std::shared_ptr<ov::Node>& gamma, float eps)>;
+using KeptInFP32Case = Case<std::function<std::shared_ptr<ov::Model>(const NormFn&)>>;
+
+std::shared_ptr<ov::Node> decomposed_norm(const ov::Output<ov::Node>& x, const std::shared_ptr<ov::Node>& gamma, float eps) {
+    return l2_norm(x, gamma, -1, true, eps);
+}
+
+// The RMS that L2NormToRMS builds and DisableFP16CompForL2NormRMS marks: gamma / sqrt(N) folded
+// in f32, marked to stay in FP32.
+std::shared_ptr<ov::Node> rms_kept_in_fp32(const ov::Output<ov::Node>& x, const std::shared_ptr<ov::Node>& gamma, float eps) {
+    auto rms = last_axis_rms(x, gamma, ov::element::f32, eps);
+    ov::disable_conversion(rms, ov::element::f16);
+    return rms;
+}
+
+// Norms that L2NormToRMS fuses and marks to stay in FP32: every norm but that of a projection output with a constant gamma.
+std::vector<KeptInFP32Case> kept_in_fp32_early() {
+    return {
+        // gamma computed at run time (a model input) is not known to fit f16, so even the norm of a projection output
+        // stays in FP32
+        {"RuntimeGamma",
+         [](const NormFn& norm) {
+             auto in = matmul_output();
+             auto gamma = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{hidden});
+             in.params.push_back(gamma);
+             return make_model(norm(in.x, gamma, last_axis_eps), in.params);
+         }},
+        // MatMul + MatMul
+        {"ResidualAdd",
+         [](const NormFn& norm) {
+             auto a = matmul_output();
+             auto b = matmul_output();
+             return make_model(norm(std::make_shared<ov::op::v1::Add>(a.x, b.x), constant_gamma(), last_axis_eps), {a.params[0], b.params[0]});
+         }},
+        // MatMul -> Transpose -> Reshape: not the fixed projection layout
+        {"OtherLayout",
+         [](const NormFn& norm) {
+             auto in = matmul_output();
+             auto transposed =
+                 std::make_shared<ov::op::v1::Transpose>(in.x, ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{1, 0, 2}));
+             auto view = std::make_shared<ov::op::v1::Reshape>(transposed,
+                                                               ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{16, hidden}),
+                                                               false);
+             return make_model(norm(view, constant_gamma(), last_axis_eps), in.params);
+         }},
+        // A node already marked to stay in FP32 (e.g. by the model's rt_info) keeps its mark. The projection MatMul: x is
+        // computed in FP32.
+        {"MarkedMatMul",
+         [](const NormFn& norm) {
+             auto in = matmul_output();
+             ov::disable_conversion(in.x.get_node_shared_ptr(), ov::element::f16);
+             return make_model(norm(in.x, constant_gamma(), last_axis_eps), in.params);
+         }},
+    };
+}
+
+// Also compares constant values and attributes. Runtime info is compared one way only (an extra FP32 mark passes), so
+// L2NormToRMSEarlyTest also checks the RMS marks both ways.
+class L2NormToRMSValuesTest : public TransformationTestsF {
+public:
+    L2NormToRMSValuesTest() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
+};
+
+// L2NormToRMS and DisableFP16CompForL2NormRMS; each RMS must carry the FP32 mark exactly when its reference does.
+class L2NormToRMSEarlyTest : public L2NormToRMSValuesTest {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<L2NormToRMS>(1024);
+        manager.register_pass<DisableFP16CompForL2NormRMS>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFatalFailure()) {
+            return;
+        }
+        const auto rms_marks = [](const std::shared_ptr<ov::Model>& m) {
+            std::vector<bool> marks;
+            for (const auto& node : m->get_ordered_ops()) {
+                if (ov::is_type<ov::op::internal::RMS>(node)) {
+                    marks.push_back(ov::is_conversion_disabled(node, node->get_output_element_type(0), ov::element::f16));
+                }
+            }
+            return marks;
+        };
+        EXPECT_EQ(rms_marks(model), rms_marks(model_ref)) << "FP32 marks of the RMS nodes, in topological order";
+    }
+};
+
+class L2NormToRMSEarlyProjection : public L2NormToRMSEarlyTest, public WithParamInterface<ProjectionCase> {};
+
+class L2NormToRMSEarlyKeptInFP32 : public L2NormToRMSEarlyTest, public WithParamInterface<KeptInFP32Case> {};
+
+}  // namespace
+
+// Before ConvertPrecision, the norm of a projection output is fused, without an FP32 mark on the RMS.
+TEST_P(L2NormToRMSEarlyProjection, Fused) {
+    {
+        auto in = GetParam().make(matmul_output());
+        model = make_model(l2_norm(in.x, constant_gamma()), in.params);
+    }
+    {
+        auto in = GetParam().make(matmul_output());
+        model_ref = make_model(last_axis_rms(in.x, constant_gamma(), ov::element::f32), in.params);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSEarlyProjection, ValuesIn(projections()), case_name<ProjectionCase>);
+
+// Before ConvertPrecision, any other norm is fused too, and the RMS is marked to stay in FP32.
+TEST_P(L2NormToRMSEarlyKeptInFP32, Fused) {
+    model = GetParam().make(decomposed_norm);
+    model_ref = GetParam().make(rms_kept_in_fp32);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSEarlyKeptInFP32, ValuesIn(kept_in_fp32_early()), case_name<KeptInFP32Case>);
+
+// x^2 is also a model output: it would stay without the FP32 mark, and could overflow in f16. The norm stays decomposed,
+// and with f16 inference MarkDivWithEps keeps it in FP32 as on master (which fused it after ConvertPrecision).
+TEST_F(L2NormToRMSEarlyTest, SharedPowerLeftDecomposed) {
+    auto in = matmul_output();
+    const auto norm = l2_norm(in.x, constant_gamma());
+    const auto power = ov::as_type_ptr<ov::op::v1::Power>(norm->get_input_node_ptr(0)  // Divide
+                                                              ->get_input_node_ptr(1)  // Sqrt
+                                                              ->get_input_node_ptr(0)  // Add
+                                                              ->get_input_node_ptr(0)  // ReduceSum
+                                                              ->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(power) << "l2_norm is expected to square x with Power";
+    model = std::make_shared<ov::Model>(ov::OutputVector{norm, power}, in.params);
 }

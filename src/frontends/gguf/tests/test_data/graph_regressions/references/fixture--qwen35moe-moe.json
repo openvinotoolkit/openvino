@@ -1,0 +1,67 @@
+{
+  "models": {
+    "ids/language": {
+      "graph_sha256": "f995d8f2be28e717be3aeaeb6addc25580fdef48bf34a0646b1423c7c5104244",
+      "ops": [
+        ["Add","opset1",19],
+        ["Assign","opset6",4],
+        ["Broadcast","opset3",2],
+        ["Concat","opset1",25],
+        ["Constant","opset1",216],
+        ["Convert","opset1",15],
+        ["Cos","opset1",2],
+        ["CumSum","opset3",1],
+        ["Divide","opset1",3],
+        ["GGUFPlannedWeight","gguf",36],
+        ["GatedDeltaNet","extension",1],
+        ["Gather","opset8",23],
+        ["GatherMatmul","extension",4],
+        ["GroupConvolution","opset1",1],
+        ["LessEqual","opset1",1],
+        ["LogicalAnd","opset1",1],
+        ["MatMul","opset1",20],
+        ["Multiply","opset1",42],
+        ["NotEqual","opset1",1],
+        ["Parameter","opset1",4],
+        ["Power","opset1",16],
+        ["ReadValue","opset6",4],
+        ["ReduceMean","opset1",8],
+        ["ReduceSum","opset1",4],
+        ["Reshape","opset1",73],
+        ["Result","opset1",1],
+        ["Select","opset1",1],
+        ["ShapeOf","opset3",11],
+        ["Sigmoid","opset1",4],
+        ["Sin","opset1",2],
+        ["Slice","opset8",5],
+        ["SoftPlus","opset4",1],
+        ["Softmax","opset8",3],
+        ["Sqrt","opset1",8],
+        ["Squeeze","opset1",10],
+        ["Subtract","opset1",3],
+        ["Swish","opset4",6],
+        ["Tanh","opset1",2],
+        ["TopK","opset11",2],
+        ["Transpose","opset1",25],
+        ["Unsqueeze","opset1",17],
+        ["VariadicSplit","opset1",7]
+      ],
+      "projections": [
+        ["MatMul","2","f32","ggml:0/group:1/weight:f32",2],
+        ["MatMul","3","f32","ggml:0/group:1/weight:f32",5],
+        ["MatMul","4","f32","computed",2],
+        ["MatMul","4","f32","ggml:0/group:1/weight:f32",11]
+      ],
+      "totals": {
+        "edges": 755,
+        "inputs": 4,
+        "nodes": 634,
+        "outputs": 1,
+        "states": 4,
+        "top_level_nodes": 634
+      }
+    }
+  },
+  "projectors": [],
+  "version": 3
+}
