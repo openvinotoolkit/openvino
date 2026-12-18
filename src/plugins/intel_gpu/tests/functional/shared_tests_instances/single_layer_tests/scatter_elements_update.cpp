@@ -14,8 +14,8 @@
 #include "openvino/runtime/exec_model_info.hpp"
 
 namespace {
-using ov::test::ScatterElementsUpdateLayerTest;
 using ov::test::ScatterElementsUpdate12LayerTest;
+using ov::test::ScatterElementsUpdateLayerTest;
 
 // map<inputShape, map<indicesShape, axis>>
 std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> axesShapeInShape {
@@ -309,6 +309,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Dynamic,
                                             ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
                                             ::testing::Values(true),
                                             ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::i32),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         ScatterElementsUpdate12LayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_BF16_ScatterEltsUpdate12,
+                         ScatterElementsUpdate12LayerTest,
+                         ::testing::Combine(::testing::Values(ov::test::axisShapeInShape{ov::test::static_shapes_to_test_representation({{2, 8}, {2, 4}}), 1}),
+                                            ::testing::Values(std::vector<int64_t>{-1, 0, -1, 0, 3, 1, 3, 1}),
+                                            ::testing::ValuesIn(reduceModes),
+                                            ::testing::Bool(),
+                                            ::testing::Values(ov::element::bf16),
                                             ::testing::Values(ov::element::i32),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          ScatterElementsUpdate12LayerTest::getTestCaseName);
