@@ -173,6 +173,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/decompose_reduce_for_false_keepdims.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/decompose_reduce_scalar_output.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_cumsum_sin_gen.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_ctc_timestamp_head.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_gaussian_topk.cpp
