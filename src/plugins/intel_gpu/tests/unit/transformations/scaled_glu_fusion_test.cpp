@@ -13,6 +13,7 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "intel_gpu/op/swiglu_with_clamp.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gelu.hpp"
 #include "openvino/op/multiply.hpp"
@@ -20,6 +21,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "transformations/common_optimizations/shared_ops_optimization.hpp"
 
 using namespace ov;
 using namespace testing;
@@ -74,111 +76,106 @@ std::shared_ptr<ov::Model> make_scaled_glu_split(const PartialShape& shape, cons
     return std::make_shared<ov::Model>(results, ParameterVector{data});
 }
 
-std::shared_ptr<ov::Model> make_ref(const PartialShape& shape, size_t gate_idx, float scale, GluType glu_type = GluType::Swish) {
-    auto data = std::make_shared<ov::op::v0::Parameter>(element::f16, shape);
+// The SwiGluWithClamp that ScaledGLUFusion makes of the last axis of the data.
+std::shared_ptr<ov::Node> make_glu(const ov::Output<ov::Node>& data, size_t gate_idx, float scale, GluType glu_type = GluType::Swish) {
+    const auto& shape = data.get_partial_shape();
     const auto last = shape[shape.size() - 1].get_length();
-    auto glu = std::make_shared<ov::intel_gpu::op::SwiGluWithClamp>(data,
-                                                                    static_cast<int64_t>(shape.size()) - 1,
-                                                                    last / 2,
-                                                                    glu_type,
-                                                                    gate_idx,
-                                                                    std::numeric_limits<float>::lowest(),
-                                                                    std::numeric_limits<float>::max(),
-                                                                    1.0F,
-                                                                    0.0F,
-                                                                    element::f16,
-                                                                    scale);
-    return std::make_shared<ov::Model>(ResultVector{std::make_shared<ov::op::v0::Result>(glu)}, ParameterVector{data});
+    return std::make_shared<ov::intel_gpu::op::SwiGluWithClamp>(data,
+                                                                static_cast<int64_t>(shape.size()) - 1,
+                                                                last / 2,
+                                                                glu_type,
+                                                                gate_idx,
+                                                                std::numeric_limits<float>::lowest(),
+                                                                std::numeric_limits<float>::max(),
+                                                                1.0F,
+                                                                0.0F,
+                                                                element::f16,
+                                                                scale);
 }
 
-std::shared_ptr<ov::intel_gpu::op::SwiGluWithClamp> find_glu(const std::shared_ptr<ov::Model>& model) {
-    for (const auto& op : model->get_ops()) {
-        if (auto glu = ov::as_type_ptr<ov::intel_gpu::op::SwiGluWithClamp>(op)) {
-            return glu;
-        }
-    }
-    return nullptr;
+std::shared_ptr<ov::Model> make_ref(const PartialShape& shape, size_t gate_idx, float scale, GluType glu_type = GluType::Swish) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(element::f16, shape);
+    auto glu = make_glu(data, gate_idx, scale, glu_type);
+    return std::make_shared<ov::Model>(ResultVector{std::make_shared<ov::op::v0::Result>(glu)}, ParameterVector{data});
 }
 
 }  // namespace
 
-TEST_F(TransformationTestsF, ScaledGLUFusion_GateFirst) {
+// Compares the attributes of the fused SwiGluWithClamp (gate_idx, glu_stride, scale_factor, ...) with model_ref.
+class ScaledGLUFusionTest : public TransformationTestsF {
+public:
+    ScaledGLUFusionTest() {
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ScaledGLUFusion>();
+    }
+};
+
+TEST_F(ScaledGLUFusionTest, GateFirst) {
     const PartialShape shape{-1, -1, 8192};
     model = make_scaled_glu(shape, 0, ov::op::v0::Constant::create(element::f16, Shape{}, {4.0F}));
-    manager.register_pass<ScaledGLUFusion>();
     model_ref = make_ref(shape, 0, 4.0F);
 }
 
-TEST_F(TransformationTestsF, ScaledGLUFusion_GateSecond) {
+TEST_F(ScaledGLUFusionTest, GateSecond) {
     const PartialShape shape{1, -1, 512};
     model = make_scaled_glu(shape, 1, ov::op::v0::Constant::create(element::f16, Shape{1, 1, 1}, {8.0F}));
-    manager.register_pass<ScaledGLUFusion>();
     model_ref = make_ref(shape, 1, 8.0F);
 }
 
-TEST_F(TransformationTestsF, ScaledGLUFusion_Gelu) {
+TEST_F(ScaledGLUFusionTest, Gelu) {
     const PartialShape shape{-1, 256};
     model = make_scaled_glu(shape, 0, ov::op::v0::Constant::create(element::f16, Shape{}, {4.0F}), Act::GeluTanh);
-    manager.register_pass<ScaledGLUFusion>();
     model_ref = make_ref(shape, 0, 4.0F, GluType::Gelu_Tanh);
 }
 
-// The comparator does not check SwiGluWithClamp attributes, so check the fused op directly.
-TEST(ScaledGLUFusionTest, SetsScaleFactorAndGateIndex) {
-    auto model = make_scaled_glu(PartialShape{-1, -1, 8192}, 1, ov::op::v0::Constant::create(element::f16, Shape{}, {4.0F}));
-    ov::pass::Manager manager;
-    manager.register_pass<ScaledGLUFusion>();
-    manager.run_passes(model);
-
-    const auto glu = find_glu(model);
-    ASSERT_NE(glu, nullptr);
-    EXPECT_FLOAT_EQ(glu->get_scale_factor(), 4.0F);
-    EXPECT_EQ(glu->get_gate_idx(), 1u);
-    EXPECT_EQ(glu->get_glu_stride(), 4096);
-    EXPECT_EQ(glu->get_glu_type(), GluType::Swish);
-    EXPECT_FLOAT_EQ(glu->get_swiglu_beta(), 1.0F);
-    EXPECT_FLOAT_EQ(glu->get_up_add_val(), 0.0F);
-    EXPECT_EQ(glu->get_output_partial_shape(0), (PartialShape{-1, -1, 4096}));
-}
-
 // The swiglu kernel applies only a positive scalar scale.
-TEST_F(TransformationTestsF, ScaledGLUFusion_NegativeScale) {
+TEST_F(ScaledGLUFusionTest, NegativeScale) {
     model = make_scaled_glu(PartialShape{-1, -1, 8192}, 0, ov::op::v0::Constant::create(element::f16, Shape{}, {-4.0F}));
-    manager.register_pass<ScaledGLUFusion>();
 }
 
-TEST_F(TransformationTestsF, ScaledGLUFusion_PerChannelScale) {
+TEST_F(ScaledGLUFusionTest, PerChannelScale) {
     model = make_scaled_glu(PartialShape{-1, -1, 8}, 0, ov::op::v0::Constant::create(element::f16, Shape{4}, {1.0F, 2.0F, 3.0F, 4.0F}));
-    manager.register_pass<ScaledGLUFusion>();
 }
 
 // A single-element scale of rank 4 broadcasts the rank-3 result to rank 4, so the swiglu would get another output shape.
-TEST_F(TransformationTestsF, ScaledGLUFusion_ScaleOfHigherRank) {
+TEST_F(ScaledGLUFusionTest, ScaleOfHigherRank) {
     model = make_scaled_glu(PartialShape{-1, -1, 8192}, 0, ov::op::v0::Constant::create(element::f16, Shape{1, 1, 1, 1}, {4.0F}));
-    manager.register_pass<ScaledGLUFusion>();
 }
 
 // act(s * gate) * (s * up) is the kernel result times s, so it is not fused.
-TEST_F(TransformationTestsF, ScaledGLUFusion_ScaledUpBranch) {
+TEST_F(ScaledGLUFusionTest, ScaledUpBranch) {
     model = make_scaled_glu(PartialShape{-1, -1, 8192}, 0, ov::op::v0::Constant::create(element::f16, Shape{}, {4.0F}), Act::Swish, true);
-    manager.register_pass<ScaledGLUFusion>();
 }
 
 // A half of 2 would select the alternating layout of the swiglu kernel.
-TEST_F(TransformationTestsF, ScaledGLUFusion_HalfOfTwo) {
+TEST_F(ScaledGLUFusionTest, HalfOfTwo) {
     model = make_scaled_glu(PartialShape{-1, -1, 4}, 0, ov::op::v0::Constant::create(element::f16, Shape{}, {4.0F}));
-    manager.register_pass<ScaledGLUFusion>();
 }
 
 // The first split length is half of the last dimension, but gate and up are the two quarters of a 3-output split, not
 // the two halves that the swiglu kernel reads.
-TEST_F(TransformationTestsF, ScaledGLUFusion_ThreeOutputSplit) {
+TEST_F(ScaledGLUFusionTest, ThreeOutputSplit) {
     model = make_scaled_glu_split(PartialShape{-1, -1, 16}, {8, 4, 4}, 1, 2);
-    manager.register_pass<ScaledGLUFusion>();
 }
 
 // An odd last dimension has no two equal halves: here the 1-wide gate is broadcast against the 2-wide up.
-TEST_F(TransformationTestsF, ScaledGLUFusion_OddLastDimension) {
+TEST_F(ScaledGLUFusionTest, OddLastDimension) {
     model = make_scaled_glu_split(PartialShape{-1, -1, 3}, {1, 2}, 0, 1);
-    manager.register_pass<ScaledGLUFusion>();
+}
+
+// SharedOpOptimization, which runs after ScaledGLUFusion, merges the equal consumers of one output unless they feed a
+// Result. Two SwiGluWithClamp that differ only in scale_factor compute different results, so both stay. A merge keeps
+// the node types and shapes, so the consumer counts show it.
+TEST_F(TransformationTestsF, SharedOpOptimization_SwiGluWithClampDifferentScaleFactor_NoMerge) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{-1, -1, 8192});
+    auto add = std::make_shared<ov::op::v1::Add>(make_glu(data, 0, 4.0F), make_glu(data, 0, 8.0F));
+    model = std::make_shared<ov::Model>(ResultVector{std::make_shared<ov::op::v0::Result>(add)}, ParameterVector{data});
+    manager.register_pass<ov::pass::SharedOpOptimization>();
+    comparator.enable(FunctionsComparator::CmpValues::CONSUMERS_COUNT);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }

@@ -1040,7 +1040,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
 
     if (activations_scale_factor > 0.F && infer_precision == ov::element::f16) {
         manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
-        // The GPU RMS kernels accumulate in FP32, so the scale-downs kept in front of RMS norms are not needed.
+        // The GPU RMS kernels accumulate in FP32, so the scale-downs kept in front of RMS norms of f16 values are not needed.
         manager.register_pass<ov::intel_gpu::FuseScalarMultiplyIntoRMS>();
     }
 

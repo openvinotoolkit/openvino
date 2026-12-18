@@ -13,6 +13,7 @@
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
@@ -46,66 +47,77 @@ std::shared_ptr<ov::Model> make_rms(double eps) {
     return std::make_shared<ov::Model>(ResultVector{std::make_shared<ov::op::v0::Result>(rms)}, ParameterVector{data});
 }
 
+// f16 data converted to f32 in front of an RMS kept in f32, scaled by the scale first if there is one.
+std::shared_ptr<ov::Model> make_converted_rms(double eps, const std::shared_ptr<ov::Node>& scale = nullptr) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{-1, -1, 64});
+    ov::Output<ov::Node> input = std::make_shared<ov::op::v0::Convert>(data, element::f32);
+    if (scale) {
+        input = std::make_shared<ov::op::v1::Multiply>(input, scale);
+    }
+    auto gamma = ov::op::v0::Constant::create(element::f32, Shape{64}, {1.5F});
+    auto rms = std::make_shared<ov::op::internal::RMS>(input, gamma, eps, element::f32);
+    return std::make_shared<ov::Model>(ResultVector{std::make_shared<ov::op::v0::Result>(rms)}, ParameterVector{data});
+}
+
 }  // namespace
 
+class FuseScalarMultiplyIntoRMSTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<FuseScalarMultiplyIntoRMS>();
+    }
+};
+
 // The residual-stream scale that ActivationsScaling leaves in front of the norms of an INT4 LLM.
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_ScaleDown) {
+TEST_F(FuseScalarMultiplyIntoRMSTest, ScaleDown) {
     model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{}, {0.5F}), 1e-5);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
     model_ref = make_rms(1e-5 / 0.25);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
 
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_ScaleUp) {
+TEST_F(FuseScalarMultiplyIntoRMSTest, ScaleUp) {
     model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{1, 1, 1}, {4.0F}), 1e-6);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
     model_ref = make_rms(1e-6 / 16.0);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
 
 // RMS(c * x) = -RMS(x) for c < 0.
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_NegativeScale) {
+TEST_F(FuseScalarMultiplyIntoRMSTest, NegativeScale) {
     model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{}, {-0.5F}), 1e-5);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
 }
 
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_ZeroScale) {
+TEST_F(FuseScalarMultiplyIntoRMSTest, ZeroScale) {
     model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{}, {0.0F}), 1e-5);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
 }
 
-// 1e-6 / 1e20^2 = 1e-46 is 0 as the float epsilon of the GPU RMS, so a row of zeros would give NaN instead of 0.
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_EpsilonBelowFloatRange) {
-    model = make_mul_rms(ov::op::v0::Constant::create(element::f32, Shape{}, {1e20F}), 1e-6);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
+// 1e-36 / 65504^2 = 2.3e-46 is 0 as the float epsilon of the GPU RMS, so a row of zeros would give NaN instead of 0.
+TEST_F(FuseScalarMultiplyIntoRMSTest, EpsilonBelowFloatRange) {
+    model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{}, {65504.0F}), 1e-36);
 }
 
-// 1e-6 / 1e17^2 = 1e-40 is a denormal float, which float math may flush to zero, so it is not folded either.
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_DenormalEpsilon) {
-    model = make_mul_rms(ov::op::v0::Constant::create(element::f32, Shape{}, {1e17F}), 1e-6);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
+// 1e-30 / 65504^2 = 2.3e-40 is a denormal float, which float math may flush to zero, so it is not folded either.
+TEST_F(FuseScalarMultiplyIntoRMSTest, DenormalEpsilon) {
+    model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{}, {65504.0F}), 1e-30);
 }
 
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_PerChannelScale) {
+TEST_F(FuseScalarMultiplyIntoRMSTest, PerChannelScale) {
     model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{64}, std::vector<float>(64, 0.5F)), 1e-5);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
 }
 
 // The scaled tensor has another consumer, so the Multiply stays.
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_MultiplyWithOtherConsumer) {
+TEST_F(FuseScalarMultiplyIntoRMSTest, MultiplyWithOtherConsumer) {
     model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{}, {0.5F}), 1e-5, true);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
 }
 
 // A single-element scale of rank 4 broadcasts the rank-3 data to rank 4, so the RMS without the Multiply would get
 // another output shape.
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_ScaleOfHigherRank) {
+TEST_F(FuseScalarMultiplyIntoRMSTest, ScaleOfHigherRank) {
     model = make_mul_rms(ov::op::v0::Constant::create(element::f16, Shape{1, 1, 1, 1}, {0.5F}), 1e-5);
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
 }
 
 // A type-relaxed Multiply that also converts the f16 data to f32 is not only a scale.
-TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_ConvertingMultiply) {
+TEST_F(FuseScalarMultiplyIntoRMSTest, ConvertingMultiply) {
     auto data = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{-1, -1, 64});
     auto scale = ov::op::v0::Constant::create(element::f16, Shape{}, {0.5F});
     auto mul = std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Multiply>>(std::vector<element::Type>{element::f32, element::f32},
@@ -115,5 +127,18 @@ TEST_F(TransformationTestsF, FuseScalarMultiplyIntoRMS_ConvertingMultiply) {
     auto gamma = ov::op::v0::Constant::create(element::f32, Shape{64}, {1.5F});
     auto rms = std::make_shared<ov::op::internal::RMS>(mul, gamma, 1e-5, element::f32);
     model = std::make_shared<ov::Model>(ResultVector{std::make_shared<ov::op::v0::Result>(rms)}, ParameterVector{data});
-    manager.register_pass<FuseScalarMultiplyIntoRMS>();
+}
+
+// The unscaled sum of squares of f32 data may overflow the FP32 accumulator of the GPU RMS kernels, e.g. for a row of
+// 1e20 that the scale 1e-10 keeps in range.
+TEST_F(FuseScalarMultiplyIntoRMSTest, F32Data) {
+    model = make_mul_rms(ov::op::v0::Constant::create(element::f32, Shape{}, {1e-10F}), 1e-6);
+}
+
+// f32 data converted from f16, e.g. in front of a norm kept in f32, has f16 values, whose sum of squares fits the FP32
+// accumulator.
+TEST_F(FuseScalarMultiplyIntoRMSTest, F32DataConvertedFromF16) {
+    model = make_converted_rms(1e-5, ov::op::v0::Constant::create(element::f32, Shape{}, {0.5F}));
+    model_ref = make_converted_rms(1e-5 / 0.25);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }

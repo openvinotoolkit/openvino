@@ -44,6 +44,8 @@ public:
                     ov::element::Type output_type = ov::element::dynamic,
                     float scale_factor = -1.0F);
 
+    bool visit_attributes(ov::AttributeVisitor& visitor) override;
+
     void validate_and_infer_types() override;
 
     std::shared_ptr<Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
