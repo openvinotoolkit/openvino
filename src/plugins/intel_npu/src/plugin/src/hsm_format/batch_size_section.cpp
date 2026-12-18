@@ -57,6 +57,6 @@ std::optional<std::shared_ptr<ISection>> BatchSizeSection::decode(const ov::runt
     logger.debug("Read batch size %" PRId64, batch_size);
 
     return std::make_shared<BatchSizeSection>(batch_size);
-};
+}
 
 }  // namespace intel_npu

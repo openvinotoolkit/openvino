@@ -145,7 +145,7 @@ std::optional<std::shared_ptr<ISection>> ELFMainScheduleSection::decode(const ov
     }
 
     return result;
-};
+}
 
 std::optional<std::string> ELFMainScheduleSection::get_individual_runtime_requirements() const {
     const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule);
@@ -343,7 +343,7 @@ std::optional<std::shared_ptr<ISection>> ELFInitSchedulesSection::decode(const o
     }
 
     return std::make_shared<ELFInitSchedulesSection>(std::move(init_schedules), nullptr);
-};
+}
 
 DynamicScheduleSection::DynamicScheduleSection(
     const std::shared_ptr<IGraph>& graph,
@@ -417,7 +417,7 @@ std::optional<std::shared_ptr<ISection>> DynamicScheduleSection::decode(const ov
     OPENVINO_ASSERT(main_schedule_section_casted != nullptr);
 
     return std::make_shared<DynamicScheduleSection>(main_schedule_section_casted->get_schedule(), nullptr);
-};
+}
 
 std::optional<std::string> DynamicScheduleSection::get_individual_runtime_requirements() const {
     return m_impl.get_individual_runtime_requirements();

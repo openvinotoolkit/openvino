@@ -75,6 +75,6 @@ std::optional<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode(
     }
 
     return std::make_shared<EncryptedSchedulesFlagSection>(flag);
-};
+}
 
 }  // namespace intel_npu

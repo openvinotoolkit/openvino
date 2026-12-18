@@ -273,7 +273,7 @@ std::optional<std::shared_ptr<ISection>> RuntimeRequirementsSection::decode(cons
 
     return std::make_shared<RuntimeRequirementsSection>(
         RuntimeRequirements(sections_requirements, cre, section_id_to_type));
-};
+}
 
 bool is_runtime_requirements_format_v2(std::string_view runtime_requirements) {
     std::string serialized_version;

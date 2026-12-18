@@ -151,6 +151,6 @@ std::optional<std::shared_ptr<ISection>> IOLayoutsSection::decode(const ov::runt
         return std::nullopt;
     }
     return std::make_shared<IOLayoutsSection>(input_layouts.value(), output_layouts.value());
-};
+}
 
 }  // namespace intel_npu

@@ -50,6 +50,6 @@ std::optional<std::shared_ptr<ISection>> CompilerVersionSection::decode(const ov
     logger.debug("Read compiler version %" PRIu32, compiler_version);
 
     return std::make_shared<CompilerVersionSection>(compiler_version);
-};
+}
 
 }  // namespace intel_npu
