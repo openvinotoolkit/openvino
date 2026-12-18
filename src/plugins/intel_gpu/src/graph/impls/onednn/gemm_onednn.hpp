@@ -14,7 +14,22 @@ namespace cldnn {
 namespace onednn {
 
 struct GemmImplementationManager : public ImplementationManager {
-    OV_GPU_PRIMITIVE_IMPL("onednn::gemm")
+    _OPENVINO_HIDDEN_METHOD static const ov::DiscreteTypeInfo& get_type_info_static() {
+        static ov::DiscreteTypeInfo type_info_static{"onednn::gemm"};
+        type_info_static.hash();
+        return type_info_static;
+    }
+
+    _OPENVINO_HIDDEN_METHOD static const ov::DiscreteTypeInfo& get_dynamic_type_info_static() {
+        static ov::DiscreteTypeInfo type_info_static{"onednn::gemm_dynamic"};
+        type_info_static.hash();
+        return type_info_static;
+    }
+
+    const ov::DiscreteTypeInfo& get_type_info() const override {
+        return get_shape_type() == shape_types::dynamic_shape ? get_dynamic_type_info_static() : get_type_info_static();
+    }
+
     GemmImplementationManager(shape_types shape_type, ValidateFunc vf = nullptr)
         : ImplementationManager(impl_types::onednn, shape_type, vf) {}
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const kernel_impl_params& params) const override;

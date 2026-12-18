@@ -844,6 +844,7 @@ public:
             auto impl = network->get_primitive("gemm")->get_impl();
             ASSERT_NE(impl, nullptr);
             ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+            ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
             ASSERT_TRUE(impl->is_dynamic());
 
             auto output = outputs.at("gemm").get_memory();
@@ -913,6 +914,7 @@ public:
             auto impl = network->get_primitive("gemm")->get_impl();
             ASSERT_NE(impl, nullptr);
             ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+            ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
             ASSERT_TRUE(impl->is_dynamic());
 
             auto output = outputs.at("gemm").get_memory();
