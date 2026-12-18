@@ -67,9 +67,9 @@ void ZeroContext::cacheTotalMemSize() const {
             return;
         }
 
-    ze_graph_memory_query_t query{};
-    ze_result_t result = graph_table->pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
-    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, *graph_table);
+        ze_graph_memory_query_t query{};
+        ze_result_t result = graph_table->pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
+        THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, *graph_table);
 
         if (graph_ext_version >= ZE_MAKE_VERSION(1, 9)) {
             // we are safe here, can return the value directly from driver
