@@ -33,6 +33,7 @@ class typed_primitive_inst<gated_residual> : public typed_primitive_inst_base<ga
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template <typename ShapeType>
     static std::vector<layout> calc_output_layouts(const gated_residual_node& node, const kernel_impl_params& impl_params);
     static layout calc_output_layout(const gated_residual_node& node, const kernel_impl_params& impl_params);

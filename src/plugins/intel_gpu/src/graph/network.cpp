@@ -280,6 +280,10 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
       _enable_profiling(program->get_config().get_enable_profiling()),
       _reset_arguments(true),
       _shape_predictor(new ShapePredictor(&program->get_engine(), program->get_config().get_shape_predictor_settings())) {
+    // Read straight from the environment rather than through options.inl: OV_CONFIG_DEBUG_OPTION() is compiled out without
+    // ENABLE_DEBUG_CAPS (plugin_config.hpp:67-69), so a Release build would silently lose both switches.
+    _frozen_verify = ov::util::getenv_bool("OV_GPU_FROZEN_VERIFY", false);
+    _disable_frozen_prepare = ov::util::getenv_bool("OV_GPU_DISABLE_FROZEN_PREPARE", false);
     if (!_internal) {
         net_id = get_unique_net_id();
     }
@@ -462,13 +466,18 @@ event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, boo
                              get_engine().is_the_same_buffer(*prev_mem, *new_mem) &&
                              compare_expanded_layout(prev_mem->get_layout(), new_mem->get_layout());
     if (!same_buffer) {
-        invalidate_recording();
+        if (_record_replay_session) {
+            _record_replay_session->invalidate();
+        }
+        // No MEMORY_CHANGED flag here: consumers of input_layout (including via cbo chains) always have has_mutable_input() == true and are
+        // re-prepared anyway, while unrelated Frozen branches stay Frozen when dynamic inputs (e.g., attention_mask) rebind per decode step.
     }
 
     if (was_unallocated) {
         // The initial set_arguments() skipped nodes whose dep buffer was null —
         // force a fresh rebind now that the buffer is available.
         _reset_arguments = true;
+        _force_full_prepare = true;
     }
 
     // Update the shared mem type hint for the surfaces lock fast-path in execute().
@@ -912,6 +921,10 @@ void network::build_insts_deps() {
         inst.second->init_users();
         inst.second->configure_shape_of_dependencies();
     }
+    // Needs all the users/deps of the whole network to be built, so it runs in a separate loop
+    for (auto& inst : _primitives) {
+        inst.second->init_prepare_skip_static();
+    }
 }
 
 void network::build_exec_order() {
@@ -1002,8 +1015,18 @@ void network::invalidate_ext_block_compute_nodes(const primitive_id& output_id) 
     // cursor is now the compute node — clear its output so it re-acquires from ext_block
     if (!cursor->is_input() && !cursor->has_inner_networks() && !cursor->can_be_optimized()) {
         cursor->release_and_clear_output_memory();
+        // The optimized users cleared above alias a buffer of the compute node, so it has to be re-acquired as well: a node which took
+        // the memory of its input (an optimized copy that is about to become Dynamic again) reads a stale output otherwise. The flag is
+        // per execution and every reallocation sets it itself, so setting it again here is idempotent.
+        for (auto* user : cursor->get_user_insts()) {
+            if (user->can_be_optimized()) {
+                user->set_flag(ExecutionFlags::MEMORY_CHANGED);
+            }
+        }
         GPU_DEBUG_TRACE_DETAIL << "[double-buffer] cleared output memory on compute node " << cursor->id() << std::endl;
     }
+    // The cleared memory must be re-acquired by a full prepare on the next iteration
+    invalidate_recording();
 }
 
 void network::register_output_memory_block(const primitive_id& id, ov::intel_gpu::OutputMemoryBlock* block) {
@@ -1018,8 +1041,6 @@ void network::register_output_memory_block(const primitive_id& id, ov::intel_gpu
     }
     // Writers may still hold another request's memory; with unchanged shapes nothing else reallocates them.
     invalidate_ext_block_compute_nodes(id);
-	
-    invalidate_recording();
 }
 
 void network::unregister_output_memory_block(const primitive_id& id) {
@@ -1384,6 +1405,7 @@ std::unique_ptr<primitive_impl> network::take_static_impl_created_ahead(const ke
 
 void network::execute_impl(const std::vector<event::ptr>& events) {
     bool is_recording = false;
+    _last_frozen_prepare_skips = 0;
     if (_record_replay_session) {
         if (_record_replay_session->replay(events, _exec_order)) {
             return;
@@ -1392,6 +1414,7 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         is_recording = true;
     }
     try {
+        const bool had_reset_arguments = _reset_arguments;
         set_arguments();
         _static_impls_ahead_predicted.clear();
         _static_impls_ahead.clear();
@@ -1402,6 +1425,12 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         const bool needs_flushing = _is_dynamic;
         const size_t flush_frequency = needs_flushing ? 16 : 0;
         size_t executed_prims = 0;
+        // The prepare-skip replays the prepare results of the previous execution, so it is enabled only when the graph state
+        // (impls, memory bindings, input buffers) is known to be unchanged since then.
+        // Short-circuit, not a plain &&: is_frozen_prepare_allowed() consumes the pending full-prepare request, so it must run only
+        // when this execution can actually take the fast path (a recording or post-set_arguments() execution cannot).
+        const bool enable_frozen = !is_recording && !had_reset_arguments && is_frozen_prepare_supported() && is_frozen_prepare_allowed();
+        size_t frozen_skips = 0;
 
         for (auto& inst : _exec_order) {
             NODE_DEBUG(*inst);
@@ -1416,18 +1445,37 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
                 inst->add_dep_events(events);
             }
 
-            inst->prepare_primitive();
-            inst->execute();
+            if (enable_frozen && inst->can_skip_prepare()) {
+                if (_frozen_verify) {
+                    inst->verify_frozen_prepare();
+                } else {
+                    inst->prepare_events_only();
+                    inst->on_prepare_skipped();
+                }
+                inst->execute();
+                frozen_skips++;
+            } else {
+                inst->prepare_primitive();
+                inst->execute();
+            }
 
             executed_prims++;
             if (needs_flushing && executed_prims % flush_frequency == 0) {
                 get_stream().flush();
             }
         }
+        _last_frozen_prepare_skips = frozen_skips;
     } catch (...) {
         if (is_recording) {
             _record_replay_session->end_recording();
             _record_replay_session->invalidate();
+        }
+        _force_full_prepare = true;
+        // Flags of the nodes executed before the exception are intentionally kept: MEMORY_CHANGED / SHAPE_CHANGED
+        // must survive into the retry so their consumers are not left bound to stale buffers.
+        // The marks of a skipped prepare are not such a state, so they are dropped to keep the retry a full prepare.
+        for (auto& inst : _exec_order) {
+            inst->clear_update_shape_done_by_other();
         }
         throw;
     }
@@ -1443,13 +1491,41 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     // Reset all flags for the next execution
     for (auto& inst : _exec_order) {
         inst->reset_flags();
+        inst->clear_update_shape_done_by_other();
     }
+    _force_full_prepare = false;
+}
+
+bool network::consume_full_prepare_request() const {
+    // The request is consumed by the execution that honours it: keeping it set would turn every later execution into a full prepare, i.e.
+    // drop the prepare-skip for good after a one-off rebinding (set_input_data() / set_output_memory() / output memory block flip).
+    const bool requested = _force_full_prepare;
+    _force_full_prepare = false;
+    return requested;
 }
 
 void network::invalidate_recording() {
+    _force_full_prepare = true;
     if (_record_replay_session) {
         _record_replay_session->invalidate();
     }
+}
+
+bool network::is_frozen_prepare_allowed() const {
+    // A skipped prepare replays the buffer binding of the previous execution, so a rebinding that happened in between
+    // (set_input_data() of an unallocated input, set_output_memory(), an output memory block flip) must force this execution to be a
+    // full prepare: the request is evaluated before any other early-out so it is consumed exactly here.
+    const bool full_prepare_requested = consume_full_prepare_request();
+    return !full_prepare_requested && get_stream().get_queue_type() == QueueTypes::in_order && !_enable_profiling && !is_debug_dump_enabled();
+}
+
+bool network::is_debug_dump_enabled() const {
+    // Release builds have no debug caps at all, so the options are queried under the same guard as in the network destructor
+    const bool debug_dump_enabled =
+        GPU_DEBUG_VALUE_OR(!get_config().get_dump_tensors_path().empty() || !get_config().get_dump_profiling_data_path().empty() ||
+                               !get_config().get_average_counters().empty() || get_config().get_validate_output_buffer() > 0,
+                           false);
+    return debug_dump_enabled;
 }
 
 void network::prepare_record_replay() {

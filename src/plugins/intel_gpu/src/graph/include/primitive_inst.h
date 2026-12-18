@@ -351,6 +351,32 @@ public:
     void reset_out_event();
 
     void prepare_primitive();
+    // Set to true by the primitives which can replay prepare_primitive() results across iterations with unchanged shapes.
+    virtual bool supports_prepare_skip() const {
+        return false;
+    }
+    // Set to true by the runtime skippable primitives (can_be_optimized may flip at runtime) which can still be prepare-skipped.
+    virtual bool allows_runtime_skippable_prepare_skip() const {
+        return false;
+    }
+    // Per-instance condition of the prepare-skip, evaluated by can_skip_prepare() once all the generic checks pass.
+    virtual bool can_skip_prepare_op() const {
+        return true;
+    }
+    // True when the primitive 'id' is an outer dependency of one of the fused operations of 'user'.
+    static bool is_fused_prim_of_user(const primitive_inst* user, const primitive_id& id);
+    // Computed once in network::build_insts_deps(), after all users are known: the graph is compatible with the prepare-skip.
+    void init_prepare_skip_static();
+    // True when prepare_primitive() is guaranteed to be a no-op for the current iteration, so only its events are wired.
+    bool can_skip_prepare() const;
+    // Only the part of prepare_primitive() which sets up the dependency/out events.
+    void prepare_events_only();
+    // Called instead of prepare_primitive() when prepare is skipped: replays the state its runtime-skippable users would have got from it.
+    void on_prepare_skipped();
+    // Drops a pending mark left by a skipped prepare, without touching ExecutionFlags, so it never leaks into the next execution.
+    void clear_update_shape_done_by_other() { _update_shape_done_by_other = false; }
+    // Runs prepare_primitive() and asserts that it changed nothing which the prepare-skip would have skipped.
+    void verify_frozen_prepare();
     void execute();
     void init_kernels(const kernels_cache& kernels_cache) {
         _impl->init_kernels(kernels_cache, *_impl_params);
@@ -448,6 +474,20 @@ protected:
     bool _allocation_done_by_other = false;
     bool _output_reallocation_requested = false;
     bool _use_shared_kernels = false;
+    bool _can_skip_prepare_static = false;
+    // can_be_optimized() at the end of the last completed full prepare: -1 = never prepared, 0 = false, 1 = true.
+    int8_t _last_prepared_cbo = -1;
+    // Runtime skippable users whose prepare_primitive() side effects are replayed by on_prepare_skipped()
+    enum class RuntimeSkipUserKind : uint8_t {
+        CROP,
+        REORDER,
+    };
+    struct RuntimeSkipUserEntry {
+        primitive_inst* user = nullptr;
+        primitive_inst* crop_reshape_user = nullptr;
+        RuntimeSkipUserKind kind = RuntimeSkipUserKind::CROP;
+    };
+    std::vector<RuntimeSkipUserEntry> _replayed_runtime_skip_users;
     std::unique_ptr<kernel_impl_params> _impl_params;
     std::shared_ptr<primitive_impl> _impl;
     std::shared_ptr<ImplementationsFactory> _impls_factory = nullptr;
@@ -539,7 +579,7 @@ protected:
     virtual void update_weights();
 
     static void fill_shape_info_data(const layout& runtime_layout, const layout& node_layout, int32_t* shape_info_ptr, size_t& offset);
-    bool use_async_compilation();
+    bool use_async_compilation() const;
     // if primitive_inst doesn't replace impl to new impl(static impl with opt kerenl or dynamic impl), return false
     void update_impl(bool use_async_compilation);
     bool try_bind_remote_permute_output(const layout& actual_layout);
@@ -593,6 +633,12 @@ protected:
     std::unordered_map<size_t, instrumentation::perf_counter_key> _profiling_info;
 
 private:
+    // True when the prepare of this primitive may be skipped while its _replayed_runtime_skip_users get the state prepare_primitive()
+    // would have given them.
+    bool can_skip_prepare_runtime_skip_users() const;
+    // True when the runtime skip of do_runtime_in_place_crop() / do_runtime_skip_reorder() replays the state of 'entry', with the very
+    // same GPU_DEBUG_IF guards, so on_prepare_skipped() and verify_frozen_prepare() take one shared decision.
+    bool should_mark_runtime_skip_user(const RuntimeSkipUserEntry& entry) const;
     void update_paddings();
     void do_runtime_skip_reorder();
     void do_runtime_skip_gather();

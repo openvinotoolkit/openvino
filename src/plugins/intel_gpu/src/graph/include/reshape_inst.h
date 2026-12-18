@@ -310,6 +310,10 @@ class typed_primitive_inst<reshape> : public typed_primitive_inst_base<reshape> 
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
+    // reshape is runtime skippable: can_be_optimized() may flip between iterations, so the prepare-skip is guarded per instance
+    bool allows_runtime_skippable_prepare_skip() const override { return true; }
+    bool can_skip_prepare_op() const override;
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(reshape_node const& /*node*/, const kernel_impl_params& impl_param);
     static layout calc_output_layout(reshape_node const& node, kernel_impl_params const& impl_param);

@@ -28,6 +28,7 @@ class typed_primitive_inst<gemm> : public typed_primitive_inst_base<gemm> {
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(gemm_node const& /*node*/, const kernel_impl_params& impl_param);
     static layout calc_output_layout(gemm_node const& node, kernel_impl_params const& impl_param);

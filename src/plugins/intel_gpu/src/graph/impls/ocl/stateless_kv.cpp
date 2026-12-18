@@ -111,6 +111,11 @@ struct stateless_kv_impl : multi_stage_primitive<stateless_kv> {
 
     DECLARE_OBJECT_TYPE_SERIALIZATION(cldnn::ocl::stateless_kv_impl)
 
+    // The stages are re-dispatched per execution from the runtime concatenation offset and in-place state
+    bool supports_replay() const override {
+        return false;
+    }
+
     stateless_kv_impl() = default;
 
     stateless_kv_impl(const std::vector<kernel_selector::kernel_data>& kernels_data, const std::vector<stateless_kv_stage>& stages)

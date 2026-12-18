@@ -1,9 +1,11 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <algorithm>
 #include <iterator>
 #include <string>
 
+#include "fully_connected_inst.h"
 #include "intel_gpu/runtime/error_handler.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 #include "json_object.h"
@@ -331,6 +333,36 @@ reshape_inst::typed_primitive_inst(network& network, reshape_node const& node) :
 
 void reshape_inst::on_execute() {
     update_output_memory();
+}
+
+bool reshape_inst::can_skip_prepare_op() const {
+    // The last full prepare must have ended in the same state, so flipping between optimized and executing is never skipped
+    if (_last_prepared_cbo != (can_be_optimized() ? 1 : 0)) {
+        return false;
+    }
+    if (!can_be_optimized()) {
+        return true;
+    }
+    // Same conditions as the reuse fast path of update_output_memory() below
+    if (input_memory_ptr() == nullptr || _outputs.empty() || !_outputs[0]) {
+        return false;
+    }
+    if (!_network.get_engine().is_the_same_buffer(output_memory(), input_memory()) ||
+        output_memory().get_layout() != _impl_params->get_output_layout()) {
+        return false;
+    }
+    // A dynamic FC user which already had its update_shape() run by this primitive relies on this one preparing it,
+    // so its fused-op input must not be skipped (same condition as reuses_input_memory in primitive_inst::update_shape())
+    const auto& users = get_user_insts();
+    for (const auto* user : users) {
+        if (!user->get_node().is_type<fully_connected>() || !user->is_dynamic() || !user->_update_shape_done_by_other) {
+            continue;
+        }
+        if (is_fused_prim_of_user(user, id())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void reshape_inst::update_output_memory() {

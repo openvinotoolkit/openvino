@@ -55,6 +55,10 @@ struct typed_primitive_impl_ocl : public typed_primitive_impl<PType> {
 
     mutable KernelDumpInfo kernel_dump_info;
 
+    // Single non-skipped kernel whose id is already in kernel_dump_info.entries; lets execute_impl() reuse that entry
+    // across iterations instead of rebuilding the string every time.
+    mutable const kernel* _last_dumped_single_kernel = nullptr;
+
     typed_primitive_impl_ocl() : _kernel_data({}), _kernels({}) {}
 
     typed_primitive_impl_ocl(const typed_primitive_impl_ocl<PType>& other)
@@ -68,6 +72,7 @@ struct typed_primitive_impl_ocl : public typed_primitive_impl<PType> {
         this->can_reuse_memory = _kernel_data.can_reuse_memory;
         this->can_share_kernels = other.can_share_kernels;
         this->m_manager = other.m_manager;
+        _last_dumped_single_kernel = nullptr;
     }
 
     typed_primitive_impl_ocl(const kernel_selector::kernel_data& kd)
@@ -150,6 +155,7 @@ protected:
             return;
         }
         _kernels.clear();
+        _last_dumped_single_kernel = nullptr;
         if (!_kernel_data.kernels.empty()) {
             auto compiled_kernels = kernels_cache.get_kernels(params);
             _kernels.insert(_kernels.begin(), compiled_kernels.begin(), compiled_kernels.end());
@@ -163,6 +169,7 @@ protected:
             return;
         }
         _kernels.clear();
+        _last_dumped_single_kernel = nullptr;
 
         _kernels.reserve(cached_kernel_ids.size());
         for (size_t k = 0; k < cached_kernel_ids.size(); ++k) {
@@ -250,16 +257,34 @@ protected:
     event::ptr execute_impl(const std::vector<event::ptr>& events,
                             typed_primitive_inst<PType>& instance) override {
         stream& stream = instance.get_network().get_stream();
-        kernel_dump_info.clear_entries();
         if (instance.can_be_optimized()) {
+            kernel_dump_info.clear_entries();
+            _last_dumped_single_kernel = nullptr;
+            if (stream.get_sync_method() == SyncMethods::none && !instance.is_output() && events.empty()) {
+                return nullptr;
+            }
             return stream.aggregate_events(events, events.size() > 1, instance.is_output());
         }
-        std::vector<event::ptr> tmp_events(events);
-        std::vector<event::ptr> all_events;
         OPENVINO_ASSERT(_kernels.size() == _kernel_data.kernels.size(), "[GPU] Mismatch between compiled kernels count and expected kernels data\n",
                                                                         "[GPU] Compiled kernels count: ", _kernels.size(), "\n",
                                                                         "[GPU] KernelData count: ", _kernel_data.kernels.size(), "\n",
                                                                         "[GPU] Likely some issue with empty tensor handling happened");
+
+        // Only one executed kernel: its entry point is the whole dump info, so keep it without clearing or re-appending.
+        const bool single_kernel_dump = _kernel_data.kernels.size() == 1 && !_kernel_data.kernels[0].skip_execution;
+        const bool keep_dump = single_kernel_dump && _last_dumped_single_kernel == _kernels[0].get() && kernel_dump_info.has_entries();
+        if (!keep_dump) {
+            kernel_dump_info.clear_entries();
+            _last_dumped_single_kernel = nullptr;
+        }
+
+        // The dependency chain is not needed when no event is reported to the users.
+        const bool no_event_sync = stream.get_sync_method() == SyncMethods::none && !instance.needs_completion_event();
+        std::vector<event::ptr> tmp_events;
+        std::vector<event::ptr> all_events;
+        if (!no_event_sync) {
+            tmp_events = events;
+        }
         for (size_t kd_idx = 0; kd_idx < _kernel_data.kernels.size(); ++kd_idx) {
             if (_kernel_data.kernels[kd_idx].skip_execution) {
                 continue;
@@ -268,11 +293,18 @@ protected:
             bool needs_completion_event = instance.needs_completion_event();
 
             auto& params = _kernel_data.kernels[kd_idx].params;
-            auto args = get_arguments(instance);
-            args.scalars = &params.scalars;
+            // The arguments are applied in set_arguments() when the stream doesn't take them at enqueue time
+            static const kernel_arguments_data empty_args;
+            const kernel_arguments_data* args = &empty_args;
+            kernel_arguments_data enqueue_args;
+            if (stream.needs_kernel_args_at_enqueue()) {
+                enqueue_args = get_arguments(instance);
+                enqueue_args.scalars = &params.scalars;
 
-            for (const auto& m : instance.get_intermediates_memories()) {
-                args.intermediates.push_back(m);
+                for (const auto& m : instance.get_intermediates_memories()) {
+                    enqueue_args.intermediates.push_back(m);
+                }
+                args = &enqueue_args;
             }
 
             const auto& gws = params.workGroups.global;
@@ -282,13 +314,29 @@ protected:
                                    << "lws=[" << lws[0] << ", " << lws[1] << ", " << lws[2] << "]"
                                    << (needs_completion_event ? " has_completion_event=true" : "") << std::endl;
 
-            auto ev = stream.enqueue_kernel(*_kernels[kd_idx], params, args, tmp_events, needs_completion_event);
+            auto ev = stream.enqueue_kernel(*_kernels[kd_idx], params, *args, tmp_events, needs_completion_event);
+
+            if (!keep_dump) {
+                kernel_dump_info.add_entry_point(_kernels[kd_idx]->get_id());
+            }
+            if (no_event_sync) {
+                continue;
+            }
+
             if (_kernel_data.needs_sub_kernels_sync) {
                 tmp_events = {ev};
             }
             all_events.push_back(ev);
+        }
 
-            kernel_dump_info.add_entry_point(_kernels[kd_idx]->get_id());
+        if (single_kernel_dump && !keep_dump) {
+            // The executed kernel is the only source of the entries just added
+            _last_dumped_single_kernel = _kernels[0].get();
+        }
+
+        if (no_event_sync) {
+            // Nothing is reported to the users: no event is needed
+            return nullptr;
         }
 
         if ((all_events.empty()) && (!tmp_events.empty())) {
@@ -320,6 +368,7 @@ protected:
         OPENVINO_ASSERT(kernels.size() == 1, "Only the kernels of the single primitive should be allowed.");
         auto& kernel_vec = kernels.begin()->second;
         _kernels.clear();
+        _last_dumped_single_kernel = nullptr;
         _kernels.resize(kernel_vec.size());
         for (auto& k : kernel_vec) {
             auto sub_kernel_idx = k.second;

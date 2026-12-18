@@ -179,6 +179,16 @@ public:
     void validate_primitives();
     void preallocate_shape_info_buffers();
     void set_arguments();
+    /// @brief Number of primitives that skipped prepare_primitive() via the Frozen fast path in the last execute_impl() call.
+    size_t get_last_frozen_prepare_skips() const {
+        return _last_frozen_prepare_skips;
+    }
+    /// @brief Whether the Frozen prepare-skip is active in this network, i.e. OV_GPU_DISABLE_FROZEN_PREPARE is off and the previous
+    /// execution did not fail. A pending full-prepare request is deliberately not consumed here.
+    bool is_frozen_prepare_enabled() const {
+        return is_frozen_prepare_supported() && get_stream().get_queue_type() == QueueTypes::in_order && !_enable_profiling && !is_debug_dump_enabled() &&
+               !_force_full_prepare;
+    }
     // Implementation specific calls
     bool does_node_need_lockable_output(const primitive_id& id) const;
     // Returns whether the buffer of network output `output_id` may be the buffer of network input `input_id`.
@@ -276,6 +286,12 @@ private:
     bool _enable_profiling = false;
     bool _reset_arguments;
     bool _reuse_variable_mem = false;
+    // The prepare-skip is enabled only from the second execution of the same graph state, see execute_impl(). invalidate_recording() requests
+    // a full prepare by setting it (thus breaking the record & replay too); consume_full_prepare_request() clears it again.
+    mutable bool _force_full_prepare = true;
+    bool _frozen_verify = false;
+    bool _disable_frozen_prepare = false;
+    size_t _last_frozen_prepare_skips = 0;
 
     /* Common memory pointer for shape_info */
     memory::ptr _shape_info_ptr;
@@ -321,6 +337,18 @@ private:
 
     /// @brief Invalidate the recording of the previous iteration
     void invalidate_recording();
+    /// @brief True when the debug caps which inspect primitives' state need the full prepare on each iteration
+    bool is_debug_dump_enabled() const;
+    // OV_GPU_DISABLE_FROZEN_PREPARE is gated here, not only in is_frozen_prepare_enabled(): execute_impl() must not reach the gate
+    // below either, or the environment switch would only silence the accessor while the fast path keeps running.
+    bool is_frozen_prepare_supported() const {
+        return !_disable_frozen_prepare;
+    }
+    // The per-execution part of the Frozen prepare-skip gate: unchanged by OV_GPU_DISABLE_FROZEN_PREPARE and it consumes a pending
+    // full-prepare request, so it may be called only by the execution that is about to run.
+    bool is_frozen_prepare_allowed() const;
+    // Returns and clears the pending full-prepare request, so it forces exactly the next execution to be a full prepare.
+    bool consume_full_prepare_request() const;
     /// @brief Prepares record and replay session
     /// @note expects that exec_order is constructed
     void prepare_record_replay();

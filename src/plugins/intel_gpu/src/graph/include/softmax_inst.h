@@ -26,6 +26,7 @@ class typed_primitive_inst<softmax> : public typed_primitive_inst_base<softmax> 
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(softmax_node const& /*node*/, const kernel_impl_params& impl_param) {
         return forward_input0_shape<ShapeType>(impl_param);

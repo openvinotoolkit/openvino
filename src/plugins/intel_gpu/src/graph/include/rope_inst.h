@@ -29,6 +29,7 @@ class typed_primitive_inst<rope> : public typed_primitive_inst_base<rope> {
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(const rope_node& /*node*/, const kernel_impl_params& impl_param);
     static layout calc_output_layout(rope_node const& node, kernel_impl_params const& impl_param);

@@ -81,6 +81,11 @@ public:
     QueueTypes get_queue_type() const { return m_queue_type; }
     SyncMethods get_sync_method() const { return m_sync_method; }
 
+    /// @brief True when a kernel must carry its arguments at enqueue time (they are applied in enqueue_kernel()).
+    /// @return false only for a stream which applies arguments in set_arguments(), so enqueue-time
+    ///         kernel_arguments_data is dead work and may be skipped.
+    virtual bool needs_kernel_args_at_enqueue() const { return true; }
+
     static SyncMethods get_expected_sync_method(const ExecutionConfig& config);
 
 #ifdef ENABLE_ONEDNN_FOR_GPU

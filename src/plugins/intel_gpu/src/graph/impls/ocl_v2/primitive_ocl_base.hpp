@@ -18,6 +18,7 @@
 #include "intel_gpu/graph/serialization/set_serializer.hpp"
 #include "intel_gpu/graph/serialization/string_serializer.hpp"
 #include "intel_gpu/graph/serialization/vector_serializer.hpp"
+#include "intel_gpu/runtime/stream.hpp"
 #include "openvino/core/except.hpp"
 #include "primitive_inst.h"
 #include "utils/kernel_generator.hpp"
@@ -48,6 +49,10 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
 
     // a pair of batch program hash and kernel entry hash of each ocl impl.
     mutable cldnn::KernelDumpInfo kernel_dump_info;
+
+    // Single executed stage whose id is already in kernel_dump_info.entries; lets execute() reuse that entry
+    // across iterations instead of rebuilding the string every time.
+    mutable const cldnn::kernel* _last_dumped_single_kernel = nullptr;
 
     template <typename CodeGenType, typename... Args>
     Stage::Ptr make_stage(Args&&... args) {
@@ -81,6 +86,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         copy->_weights_reorder_params = impl->_weights_reorder_params;
         copy->_kernel_name = impl->_kernel_name;
         copy->_is_dynamic = impl->_is_dynamic;
+        copy->_last_dumped_single_kernel = nullptr;
 
         for (size_t i = 0; i < copy->_stages.size(); i++) {
             copy->_stages[i]->kd = impl->_stages[i]->kd;
@@ -135,6 +141,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     void init_kernels(const cldnn::kernels_cache& kernels_cache, const RuntimeParams& params) override {
         auto compiled_kernels = kernels_cache.get_kernels(params);
         kernel_dump_info.set_batch_hash(std::to_string(kernels_cache.get_kernel_batch_hash(params)));
+        _last_dumped_single_kernel = nullptr;
         for (size_t i = 0; i < _order.size(); i++) {
             _stages[_order[i]]->kernel = compiled_kernels[i];
         }
@@ -142,6 +149,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
 
     void init_by_cached_kernels(const cldnn::kernels_cache& kernels_cache, std::vector<std::string>& cached_kernel_ids) override {
         OPENVINO_ASSERT(cached_kernel_ids.size() == _order.size());
+        _last_dumped_single_kernel = nullptr;
         for (size_t i = 0; i < cached_kernel_ids.size(); ++i) {
             _stages[_order[i]]->kernel = kernels_cache.get_kernel_from_cached_kernels(cached_kernel_ids[i]);
         }
@@ -220,11 +228,13 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         update_stages_flags(instance);
     }
 
-    cldnn::event::ptr execute_stage(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, Stage::Ptr& stage) const {
-        return execute_stage(events, instance, *stage);
+    cldnn::event::ptr execute_stage(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, Stage::Ptr& stage,
+                                    bool update_dump_info = true) const {
+        return execute_stage(events, instance, *stage, update_dump_info);
     }
 
-    cldnn::event::ptr execute_stage(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, Stage& stage) const {
+    cldnn::event::ptr execute_stage(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, Stage& stage,
+                                    bool update_dump_info = true) const {
         cldnn::stream& stream = instance.get_network().get_stream();
         // If any user of the desc's users is CPU implementation or network's output, set desc as a output event (event
         // won't be nullptr)
@@ -262,7 +272,9 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         GPU_DEBUG_TRACE_DETAIL << "Enqueue stage " << stage.kernel->get_id() << " : gws=[" << gws[0] << ", " << gws[1] << ", " << gws[2] << "] " << "lws=["
                                << lws[0] << ", " << lws[1] << ", " << lws[2] << "]" << (needs_completion_event ? " has_completion_event=true" : "") << '\n';
 
-        kernel_dump_info.add_entry_point(stage.kernel->get_id());
+        if (update_dump_info) {
+            kernel_dump_info.add_entry_point(stage.kernel->get_id());
+        }
 
         return stream.enqueue_kernel(*stage.kernel, params, {}, events, needs_completion_event);
     }
@@ -272,10 +284,15 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     }
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
-        kernel_dump_info.clear_entries();
-
         cldnn::stream& stream = instance.get_network().get_stream();
         if (instance.can_be_optimized()) {
+            // No stage is executed, so the next dump info has to be rebuilt from scratch
+            kernel_dump_info.clear_entries();
+            _last_dumped_single_kernel = nullptr;
+            // The caller's events already carry the result, nothing left to report
+            if (stream.get_sync_method() == cldnn::SyncMethods::none && !instance.is_output() && events.empty()) {
+                return nullptr;
+            }
             return stream.aggregate_events(events, events.size() > 1, instance.is_output());
         }
 
@@ -284,7 +301,27 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         const auto& exec_stages = get_stages_execution_order(*instance.get_impl_params());
 
         if (exec_stages.size() == 1) {
-            return execute_stage(events, instance, *_stages[exec_stages[0]]);
+            auto& stage = *_stages[exec_stages[0]];
+            // The single executed stage is the whole dump info, so its entry is kept while the same kernel runs
+            const bool update_dump_info = _last_dumped_single_kernel != stage.kernel.get() || !kernel_dump_info.has_entries();
+            if (update_dump_info) {
+                kernel_dump_info.clear_entries();
+            }
+            _last_dumped_single_kernel = stage.kernel.get();
+            return execute_stage(events, instance, stage, update_dump_info);
+        }
+
+        kernel_dump_info.clear_entries();
+        _last_dumped_single_kernel = nullptr;
+
+        static const std::vector<cldnn::event::ptr> empty_events;
+        // Nothing is reported back and nothing waits for the stages, so neither events nor dependencies are tracked
+        if (stream.get_sync_method() == cldnn::SyncMethods::none && !instance.needs_completion_event() && !instance.is_output()) {
+            // Default impl just runs each stage in registration order
+            for (const auto& stage_id : exec_stages) {
+                execute_stage(empty_events, instance, *_stages[stage_id]);
+            }
+            return nullptr;
         }
 
         std::vector<cldnn::event::ptr> tmp_events(events);
@@ -316,6 +353,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
 
     void set_kernels(cldnn::kernels_cache::compiled_kernels kernels) override {
         OPENVINO_ASSERT(kernels.size() == 1, "Only the kernels of the single primitive should be allowed.");
+        _last_dumped_single_kernel = nullptr;
         auto& kernel_vec = kernels.begin()->second;
         for (auto& [kernel, sub_kernel_idx] : kernel_vec) {
             // sub_kernel_idx is a LOCAL index (0..get_kernels_source().size()-1), i.e. a position

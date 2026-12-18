@@ -20,6 +20,15 @@ public:
     static void do_runtime_in_place_crop(const std::shared_ptr<primitive_inst>& inst) {
         inst->do_runtime_in_place_crop();
     }
+    static size_t replayed_runtime_skip_users_count(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_replayed_runtime_skip_users.size();
+    }
+    static bool can_skip_prepare(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->can_skip_prepare();
+    }
+    static bool use_async_compilation(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->use_async_compilation();
+    }
     static bool need_reset_output_memory(const std::shared_ptr<primitive_inst>& inst) {
         return inst->need_reset_output_memory();
     }

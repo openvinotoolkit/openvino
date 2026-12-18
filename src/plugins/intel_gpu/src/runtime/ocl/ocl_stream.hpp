@@ -6,6 +6,7 @@
 
 #include "intel_gpu/runtime/event.hpp"
 #include "intel_gpu/runtime/stream.hpp"
+#include "ocl_base_event.hpp"
 #include "ocl_common.hpp"
 #include "ocl_device_clock.hpp"
 #include "ocl_engine.hpp"
@@ -15,6 +16,22 @@
 
 namespace cldnn {
 namespace ocl {
+
+// Event that does not have an underlying OpenCL event object.
+// It is always in signaled state; mirrors ze_empty_event.
+struct ocl_empty_event : public ocl_base_event {
+public:
+    ocl_empty_event() : ocl_base_event(0) { _set = true; }
+
+    cl::Event& get() override { return _empty_cl_event; }
+    void wait_impl() override {}
+    void set_impl() override {}
+    bool is_set_impl() override { return true; }
+    void reset() override {}
+
+private:
+    cl::Event _empty_cl_event;
+};
 
 class ocl_stream : public stream {
 public:
@@ -29,13 +46,17 @@ public:
         , _queue_counter(other._queue_counter.load())
         , _last_barrier(other._last_barrier.load())
         , _last_barrier_ev(other._last_barrier_ev)
-        , _device_clock(other._device_clock) {}
+        , _device_clock(other._device_clock)
+        , _empty_event(other._empty_event) {}
 
     ~ocl_stream() override = default;
 
     void flush() const override;
     void finish() const override;
     void wait() override;
+
+    // OCL kernels get their arguments in set_arguments(), so enqueue-time arguments are not used
+    bool needs_kernel_args_at_enqueue() const override { return false; }
 
     void set_arguments(kernel& kernel, const kernel_arguments_desc& args_desc, const kernel_arguments_data& args) override;
     event::ptr enqueue_kernel(kernel& kernel,
@@ -70,6 +91,8 @@ private:
     // Non-null only when profiling is enabled; shared with user events, which may
     // outlive the stream.
     std::shared_ptr<device_clock_sync> _device_clock;
+    // Pre-allocated always-set event returned by the SyncMethods::none enqueue fast path
+    event::ptr _empty_event;
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
     std::shared_ptr<dnnl::stream> _onednn_stream = nullptr;
