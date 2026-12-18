@@ -756,6 +756,10 @@ void Convolution::createPrimitive() {
     Node::createPrimitive();
 }
 
+bool Convolution::isInputReleased(size_t port) const {
+    return port == WEIGHTS && !isDynamicNode() && !privateWeightCache->empty();
+}
+
 ExecutorPtr Convolution::createFallbackExecutor() {
     if (fallbackExecutor) {
         return fallbackExecutor;

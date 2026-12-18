@@ -829,6 +829,12 @@ void FullyConnected::createPrimitive() {
     Node::createPrimitive();
 }
 
+bool FullyConnected::isInputReleased(size_t port) const {
+    // LLMs enforce a single weights layout across input shapes.
+    return port == WEIGHTS && !privateWeightCache->empty() &&
+           (!isDynamicNode() || context->getConfig().modelType == Config::ModelType::LLM);
+}
+
 ov::element::Type FullyConnected::getRuntimePrecision() const {
     std::vector<ov::element::Type> srcTypes;
     // Don't take bias precision into account

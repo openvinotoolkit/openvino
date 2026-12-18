@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "allocation_context.hpp"
@@ -32,6 +33,7 @@
 namespace ov::intel_cpu {
 
 class SyncInferRequest;
+class ConstantEvictionPlan;
 namespace node {
 class MemoryStateNode;
 }  // namespace node
@@ -267,6 +269,13 @@ public:
     void Activate();
 
     /**
+     * Evict the mapped constants the graph no longer reads, driven from its node loops. Set before Activate().
+     */
+    void SetConstantEvictionPlan(std::shared_ptr<ConstantEvictionPlan> plan) {
+        m_constantEviction = std::move(plan);
+    }
+
+    /**
      * Register the graph in the global allocation context by transforming
      * local execution data into the global one:
      * 1) Local execution indices are transformed into global ones, represented by input and output execution index
@@ -377,6 +386,8 @@ private:
 
     GraphContext::CPtr m_context;
     dnnl::stream m_stream;
+    // Reset once nothing is left to evict.
+    std::shared_ptr<ConstantEvictionPlan> m_constantEviction;
 };
 
 using GraphPtr = std::shared_ptr<Graph>;

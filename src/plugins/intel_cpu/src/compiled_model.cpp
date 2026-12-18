@@ -17,6 +17,7 @@
 
 #include "async_infer_request.h"
 #include "config.h"
+#include "constant_eviction.hpp"
 #include "cpu_parallel.hpp"
 #include "cpu_streams_calculation.hpp"
 #include "graph.h"
@@ -38,6 +39,7 @@
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
+#include "openvino/util/env_util.hpp"
 #include "openvino/util/log.hpp"
 #include "sub_memory_manager.hpp"
 #include "utils/debug_capabilities.h"
@@ -259,6 +261,10 @@ CompiledModel::GraphGuard::Lock CompiledModel::get_graph() const {
                 }
 
                 const std::shared_ptr<const ov::Model> model = m_model;
+                if (m_graphs.size() == 1 && m_cfg.numSubStreams == 0 && !m_sub_memory_manager &&
+                    !m_cfg.enableNodeSplit && ov::util::getenv_string("OV_CPU_ENABLE_CONSTANT_EVICTION") == "1") {
+                    graphLock->_graph.SetConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(*model));
+                }
                 graphLock->_graph.Init(model, ctx);
                 graphLock->_graph.Activate();
             } catch (...) {
