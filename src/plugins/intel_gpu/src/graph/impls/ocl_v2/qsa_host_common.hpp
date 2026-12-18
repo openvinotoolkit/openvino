@@ -215,6 +215,17 @@ constexpr size_t topk_reg_keys = 64;
 /// Thresholds counted per top-k probe (at most 7): 3 -> 16 probes for 32 key bits; more only adds per-key work.
 constexpr size_t topk_thresholds = 3;
 
+/// Most query rows of one sequence that still take the decode kernels of the paged ops (split attention, partition
+/// scorer, decode top-k). Those parallelize over the selected KV blocks of each row, the prefill kernels over 16-query
+/// tiles, which leaves a speculative verification (k + 1 rows of one sequence) on one or two work-groups.
+inline constexpr size_t decode_max_rows_per_seq = 8;
+
+/// Decode routing from the host-visible shapes: per-sequence row counts stay in GPU memory, but every sequence has at
+/// least one row, so `tokens - seqs` extra rows bound the rows of any single sequence.
+inline bool is_paged_decode_rows(size_t tokens, size_t seqs) {
+    return seqs > 0 && tokens >= seqs && tokens - seqs < decode_max_rows_per_seq;
+}
+
 inline constexpr size_t dpas_k_step = 16;
 inline constexpr size_t dpas_wide_cols = 32;
 inline constexpr size_t gqa_workers = 4;
