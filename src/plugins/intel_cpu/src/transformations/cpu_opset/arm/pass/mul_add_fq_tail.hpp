@@ -79,17 +79,19 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(
             return conv->get_input_element_type(1) == ov::element::i8 &&
                    ov::pass::low_precision::NetworkHelper::isConstantPath(conv->get_input_node_shared_ptr(1)) &&
                    conv->get_strides() == ov::Strides{1, 1} && conv->get_dilations() == ov::Strides{1, 1} &&
-                   conv->get_pads_begin() == ov::CoordinateDiff{1, 1} && conv->get_pads_end() == ov::CoordinateDiff{1, 1} &&
+                   conv->get_pads_begin() == ov::CoordinateDiff{1, 1} &&
+                   conv->get_pads_end() == ov::CoordinateDiff{1, 1} &&
                    aarch64::SparseI8mmConvolutionExecutor::supportsU8Geometry(conv->get_input_shape(0),
-                                                                             conv->get_input_shape(1),
-                                                                             conv->get_output_shape(0));
+                                                                              conv->get_input_shape(1),
+                                                                              conv->get_output_shape(0));
         };
         const auto relu_gemm = std::make_shared<ov::pass::pattern::op::Label>(gemm,
-                                                                            single_consumer && sparse_geometry,
-                                                                            ov::OutputVector{gemm});
+                                                                                                                                                            single_consumer && sparse_geometry,
+                                                                                                                                                            ov::OutputVector{gemm});
         const auto relu_multiply =
             wrap_type<ov::op::v1::Multiply>({relu_gemm, wrap_type<ov::op::v0::Constant>()}, single_consumer);
-        const auto relu_add = wrap_type<ov::op::v1::Add>({relu_multiply, bias_const}, bias_predicate && single_consumer);
+        const auto relu_add =
+            wrap_type<ov::op::v1::Add>({relu_multiply, bias_const}, bias_predicate && single_consumer);
         const auto relu = wrap_type<ov::op::v0::Relu>({relu_add}, single_consumer);
         const auto scalar_constant = [](std::optional<float> value = std::nullopt) {
             return wrap_type<ov::op::v0::Constant>([value](const ov::Output<ov::Node>& out) {
@@ -110,7 +112,7 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(
         block->register_anchor("relu_add", relu_add);
         block->register_anchor("activation", relu);
         block->register_anchor("relu_fake_quantize", relu_fq);
-    #endif
+#endif
         break;
     }
     case MulAddFQOptionalActivation::SwishOrRelu:

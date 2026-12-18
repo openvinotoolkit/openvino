@@ -89,9 +89,9 @@ inline bool can_reorder_bias_through_relu([[maybe_unused]] const std::shared_ptr
         return false;
     }
     const auto biases = bias_const->cast_vector<float>();
-    const auto divided = std::make_shared<ov::op::v1::Divide>(
-        std::make_shared<ov::op::v0::Convert>(bias_const, ov::element::f32),
-        std::make_shared<ov::op::v0::Convert>(dq_const, ov::element::f32));
+    const auto divided =
+        std::make_shared<ov::op::v1::Divide>(std::make_shared<ov::op::v0::Convert>(bias_const, ov::element::f32),
+                                             std::make_shared<ov::op::v0::Convert>(dq_const, ov::element::f32));
     const auto stored = ov::util::get_constant_from_source(
         std::make_shared<ov::op::v0::Convert>(divided, dq_const->get_element_type()));
     OPENVINO_ASSERT(stored && ov::shape_size(stored->get_shape()) == out_channels,

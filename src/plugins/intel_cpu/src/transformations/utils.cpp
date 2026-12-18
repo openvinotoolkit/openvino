@@ -305,8 +305,8 @@ bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convol
     const auto dq_scales = get_sparse_i8mm_dq_scales(conv);
     if ((dq_scales.size() != 1 && dq_scales.size() != conv->get_output_shape(0)[1]) ||
         !aarch64::SparseI8mmConvolutionExecutor::supportsU8Requantization(low->cast_vector<float>().front(),
-                                                                         high->cast_vector<float>().front(),
-                                                                         dq_scales)) {
+                                                                          high->cast_vector<float>().front(),
+                                                                          dq_scales)) {
         return false;
     }
     const auto resolved_precision = ov::pass::low_precision::ResolvePrecisionAttribute::getDataPrecision(fq);
