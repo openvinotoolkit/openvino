@@ -31,7 +31,6 @@
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 
 namespace ov::intel_gpu {
 
@@ -176,7 +175,7 @@ DecomposeCumSum::DecomposeCumSum(int64_t block_size) {
             },
             "axis_may_exceed_block_size"));
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& matcher) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();
         const auto cum_sum = ov::as_type_ptr<ov::op::v0::CumSum>(pattern_map.at(cum_sum_m).get_node_shared_ptr());
         OPENVINO_ASSERT(cum_sum, "DecomposeCumSum: matched node is expected to be v0::CumSum");
