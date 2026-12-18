@@ -768,6 +768,15 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
     });
     manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>();
 }
+
+// Marks the precision sensitive subgraphs when f32 is converted to f16, right before ConvertPrecision.
+void register_mixed_precision_marking(ov::pass::Manager& manager, const precisions_map& fp_convert_precision_map) {
+    const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
+    if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
+        manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
+    }
+}
 }  // namespace
 
 bool TransformationsPipeline::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions) {
@@ -1327,11 +1336,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
-        const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
-        if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
-            manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
-            manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
-        }
+        register_mixed_precision_marking(manager, fp_convert_precision_map);
 
         manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                           empty_fuse_map,
