@@ -82,8 +82,11 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
         std::shared_ptr<void> probe_so;
         try {
             probe_so = load_plugin_library(lib);
-        } catch (const std::exception&) {
-            continue;  // unloadable candidate (e.g. missing dependency) is treated as absent
+        } catch (const ov::Exception& ex) {
+            // An unloadable candidate (e.g. missing dependency) is treated as absent.
+            static_cast<void>(ex); // suppress unused variable warning
+            OPENVINO_DEBUG("Skipping dispatch candidate ", lib, ": ", ex.what());
+            continue;
         }
 
         // Only called for a dispatch group (>1 candidate), so a loaded candidate MUST export the
