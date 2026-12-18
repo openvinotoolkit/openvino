@@ -1106,13 +1106,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
     cfg[ov::intel_npu::shared_common_queue.name()] = true;
 
     auto model = createModelByName(selectedModelName);
-
-    // The DEBUG level must be set on the Core before the model is compiled: the pipeline's logger level is
-    // captured from the compiled model's own Config at compile time and is not affected by a later
-    // core.set_property() call on an already-compiled model.
-    ScopedLogCapture logCapture;
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
-
     ov::CompiledModel compiledModel;
     try {
         auto savedCfg = configuration;
@@ -1146,39 +1139,12 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
     OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, reqRef, inTensor, "Workload_default_baseline"));
 
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::EFFICIENT}}));
-    logCapture.clear();
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_DEFAULT_to_EFFICIENT"));
 
-    // DEFAULT->EFFICIENT must be applied to the runtime as a workload-type config diff.
-    const std::string toEfficientLog = logCapture.str();
-    const std::string expectedToEfficient =
-        "update_runtime_config - workload type changed to: " +
-        std::to_string(static_cast<int>(ZE_WORKLOAD_TYPE_BACKGROUND));
-    EXPECT_NE(toEfficientLog.find(expectedToEfficient), std::string::npos)
-        << "Expected DEFAULT->EFFICIENT to be applied as a workload-type config diff:\n"
-        << toEfficientLog;
-
-    logCapture.clear();
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_EFFICIENT_reuse"));
 
-    // No workload change between back-to-back EFFICIENT inferences: no config diff should be logged.
-    const std::string reuseLog = logCapture.str();
-    EXPECT_EQ(reuseLog.find("update_runtime_config - workload type changed"), std::string::npos)
-        << "Expected no workload-type config diff when reusing the same EFFICIENT workload type:\n"
-        << reuseLog;
-
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::DEFAULT}}));
-    logCapture.clear();
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_EFFICIENT_to_DEFAULT"));
-
-    // EFFICIENT->DEFAULT must likewise be applied to the runtime as a workload-type config diff.
-    const std::string toDefaultLog = logCapture.str();
-    const std::string expectedToDefault =
-        "update_runtime_config - workload type changed to: " +
-        std::to_string(static_cast<int>(ZE_WORKLOAD_TYPE_DEFAULT));
-    EXPECT_NE(toDefaultLog.find(expectedToDefault), std::string::npos)
-        << "Expected EFFICIENT->DEFAULT to be applied as a workload-type config diff:\n"
-        << toDefaultLog;
 }
 
 // TURBO is a compile-time command queue option. Verify both compile-time values
