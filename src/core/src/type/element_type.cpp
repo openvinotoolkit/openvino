@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "openvino/core/type/element_type_info.hpp"
+#include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/util/container_util.hpp"
 
@@ -30,8 +31,19 @@ constexpr TypeInfo type_info(size_t bitwidth,
                              bool is_quantized,
                              const char* cname,
                              const char* type_name,
-                             const Array& aliases) {
-    return {bitwidth, is_real, is_signed, is_quantized, cname, type_name, aliases.data(), aliases.size()};
+                             const Array& aliases,
+                             size_t block_elem_count = 0,
+                             size_t block_byte_size = 0) {
+    return {bitwidth,
+            is_real,
+            is_signed,
+            is_quantized,
+            cname,
+            type_name,
+            aliases.data(),
+            aliases.size(),
+            block_elem_count,
+            block_byte_size};
 }
 
 constexpr auto dynamic_aliases = util::make_array("UNSPECIFIED", "undefined");
@@ -105,29 +117,41 @@ static constexpr std::array<TypeInfo, enum_types_size> types_info = {
     type_info(8 * sizeof(std::string), false, false, false, "string", "string", string_aliases),  // string
     type_info(4, true, true, true, "f4e2m1", "f4e2m1", f4e2m1_aliases),                           // f4e2m1
     type_info(8, true, true, true, "f8e8m0", "f8e8m0", f8e8m0_aliases),                           // f8e8m0
-    type_info(5, false, true, true, "ggufq40", "ggufq40", ggufq40_aliases),
-    type_info(5, false, false, true, "ggufq41", "ggufq41", ggufq41_aliases),
-    type_info(6, false, true, true, "ggufq50", "ggufq50", ggufq50_aliases),
-    type_info(6, false, false, true, "ggufq51", "ggufq51", ggufq51_aliases),
-    type_info(9, false, true, true, "ggufq80", "ggufq80", ggufq80_aliases),
-    type_info(9, false, true, true, "ggufq81", "ggufq81", ggufq81_aliases),
-    type_info(3, false, false, true, "ggufq2k", "ggufq2k", ggufq2k_aliases),
-    type_info(4, false, true, true, "ggufq3k", "ggufq3k", ggufq3k_aliases),
-    type_info(5, false, false, true, "ggufq4k", "ggufq4k", ggufq4k_aliases),
-    type_info(6, false, false, true, "ggufq5k", "ggufq5k", ggufq5k_aliases),
-    type_info(7, false, true, true, "ggufq6k", "ggufq6k", ggufq6k_aliases),
-    type_info(10, false, true, true, "ggufq8k", "ggufq8k", ggufq8k_aliases),
-    type_info(5, false, true, true, "ggufmxfp4", "ggufmxfp4", ggufmxfp4_aliases),
-    type_info(2, false, true, true, "ggufq10", "ggufq10", ggufq10_aliases),
-    type_info(3, false, true, true, "ggufq20", "ggufq20", ggufq20_aliases),
-    type_info(3, false, true, true, "ggufpq20", "ggufpq20", ggufpq20_aliases),
-    type_info(2, false, true, true, "ggufptq10", "ggufptq10", ggufptq10_aliases)};
+    type_info(5, false, true, true, "ggufq40", "ggufq40", ggufq40_aliases, 32, 18),
+    type_info(5, false, false, true, "ggufq41", "ggufq41", ggufq41_aliases, 32, 20),
+    type_info(6, false, true, true, "ggufq50", "ggufq50", ggufq50_aliases, 32, 22),
+    type_info(6, false, false, true, "ggufq51", "ggufq51", ggufq51_aliases, 32, 24),
+    type_info(9, false, true, true, "ggufq80", "ggufq80", ggufq80_aliases, 32, 34),
+    type_info(9, false, true, true, "ggufq81", "ggufq81", ggufq81_aliases, 32, 36),
+    type_info(3, false, false, true, "ggufq2k", "ggufq2k", ggufq2k_aliases, 256, 84),
+    type_info(4, false, true, true, "ggufq3k", "ggufq3k", ggufq3k_aliases, 256, 110),
+    type_info(5, false, false, true, "ggufq4k", "ggufq4k", ggufq4k_aliases, 256, 144),
+    type_info(6, false, false, true, "ggufq5k", "ggufq5k", ggufq5k_aliases, 256, 176),
+    type_info(7, false, true, true, "ggufq6k", "ggufq6k", ggufq6k_aliases, 256, 210),
+    type_info(10, false, true, true, "ggufq8k", "ggufq8k", ggufq8k_aliases, 256, 292),
+    type_info(5, false, true, true, "ggufmxfp4", "ggufmxfp4", ggufmxfp4_aliases, 32, 17),
+    type_info(2, false, true, true, "ggufq10", "ggufq10", ggufq10_aliases, 128, 18),
+    type_info(3, false, true, true, "ggufq20", "ggufq20", ggufq20_aliases, 64, 18),
+    type_info(3, false, true, true, "ggufpq20", "ggufpq20", ggufpq20_aliases, 128, 34),
+    type_info(2, false, true, true, "ggufptq10", "ggufptq10", ggufptq10_aliases, 128, 28)};
 
 constexpr bool validate_types_info(decltype(types_info)& info, size_t i = 0) {
     return i >= info.size() ? true : info[i].is_valid() ? validate_types_info(info, i + 1) : false;
 }
 
 static_assert(validate_types_info(types_info), "Some entries of type_info are invalid.");
+static_assert([] {
+    for (size_t index = 0; index < types_info.size(); ++index) {
+        const auto type = static_cast<Type_t>(index);
+        const auto& info = types_info[index];
+        const bool is_gguf = type >= Type_t::ggufq40 && type <= Type_t::ggufptq10;
+        if (is_gguf != (info.m_block_elem_count != 0) || is_gguf != (info.m_block_byte_size != 0) ||
+            (is_gguf && is_byte_type(type))) {
+            return false;
+        }
+    }
+    return true;
+}(), "GGUF block geometry must match the packed type range.");
 
 constexpr bool is_valid_type_idx(size_t idx) {
     return idx < types_info.size();
@@ -180,7 +204,8 @@ std::string Type::c_type_string() const {
 }
 
 size_t Type::size() const {
-    return is_gguf_block(m_type) ? 1 : (bitwidth() + 7) >> 3;
+    const auto& info = get_type_info(m_type);
+    return info.m_block_elem_count != 0 ? 1 : (info.m_bitwidth + 7) >> 3;
 }
 
 size_t Type::hash() const {
@@ -250,7 +275,8 @@ size_t Type::bitwidth() const {
 }
 
 bool Type::is_integral() const {
-    return !is_real() && !is_gguf_block(m_type);
+    const auto& info = get_type_info(m_type);
+    return !info.m_is_real && info.m_block_elem_count == 0;
 }
 }  // namespace ov::element
 

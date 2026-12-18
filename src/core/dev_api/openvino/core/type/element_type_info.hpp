@@ -21,6 +21,8 @@ struct TypeInfo {
     const char* m_type_name;
     const char* const* m_aliases;
     size_t m_alias_count;
+    size_t m_block_elem_count;
+    size_t m_block_byte_size;
 
     bool has_name(const std::string& type) const {
         if (type == m_type_name) {
@@ -44,75 +46,15 @@ struct TypeInfo {
  */
 OPENVINO_API const TypeInfo& get_type_info(Type_t type);
 
-constexpr size_t gguf_block_elem_count(Type_t type) noexcept {
-    switch (type) {
-    case Type_t::ggufq20:
-        return 64;
-    case Type_t::ggufq10:
-    case Type_t::ggufpq20:
-    case Type_t::ggufptq10:
-        return 128;
-    case Type_t::ggufq2k:
-    case Type_t::ggufq8k:
-    case Type_t::ggufq4k:
-    case Type_t::ggufq5k:
-    case Type_t::ggufq6k:
-    case Type_t::ggufq3k:
-        return 256;
-    case Type_t::ggufq50:
-    case Type_t::ggufq51:
-    case Type_t::ggufq81:
-    case Type_t::ggufmxfp4:
-    case Type_t::ggufq40:
-    case Type_t::ggufq41:
-    case Type_t::ggufq80:
-        return 32;
-    default:
-        return 0;
-    }
+inline size_t gguf_block_elem_count(Type_t type) {
+    return get_type_info(type).m_block_elem_count;
 }
 
-constexpr size_t gguf_block_byte_size(Type_t type) noexcept {
-    switch (type) {
-    case Type_t::ggufq2k:
-        return 84;
-    case Type_t::ggufq50:
-        return 22;
-    case Type_t::ggufq51:
-        return 24;
-    case Type_t::ggufq81:
-        return 36;
-    case Type_t::ggufq8k:
-        return 292;
-    case Type_t::ggufq10:
-    case Type_t::ggufq20:
-        return 18;
-    case Type_t::ggufpq20:
-        return 34;
-    case Type_t::ggufptq10:
-        return 28;
-    case Type_t::ggufmxfp4:
-        return 17;
-    case Type_t::ggufq40:
-        return 18;
-    case Type_t::ggufq41:
-        return 20;
-    case Type_t::ggufq80:
-        return 34;
-    case Type_t::ggufq3k:
-        return 110;
-    case Type_t::ggufq4k:
-        return 144;
-    case Type_t::ggufq5k:
-        return 176;
-    case Type_t::ggufq6k:
-        return 210;
-    default:
-        return 0;
-    }
+inline size_t gguf_block_byte_size(Type_t type) {
+    return get_type_info(type).m_block_byte_size;
 }
 
-constexpr bool is_gguf_block(Type_t type) noexcept {
+inline bool is_gguf_block(Type_t type) {
     return gguf_block_elem_count(type) != 0;
 }
 
