@@ -24,6 +24,9 @@
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "node.h"
 #include "node_config.h"
+#if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
+#    include "nodes/executors/dnnl/dnnl_gathermatmul_executor.hpp"
+#endif
 #ifdef OPENVINO_ARCH_X86_64
 #    include "nodes/executors/dnnl/dnnl_inner_product_gemm.hpp"
 #endif
@@ -253,6 +256,16 @@ void GatherMatmul::prepareParams() {
 
     m_executor->update(m_memory);
     getSelectedPrimitiveDescriptor()->setImplementationType(m_executor->implType());
+}
+
+bool GatherMatmul::isInputReleased([[maybe_unused]] size_t port) const {
+#if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
+    if (port == WEIGHTS) {
+        const auto* executor = dynamic_cast<const GatherMatmulDnnlExecutor*>(m_executor.get());
+        return executor && executor->usesIndependentWeights(*m_memory.at(ARG_WEI));
+    }
+#endif
+    return false;
 }
 
 bool GatherMatmul::isExecutable() const {

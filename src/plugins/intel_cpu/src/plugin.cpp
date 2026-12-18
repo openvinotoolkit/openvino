@@ -43,6 +43,7 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/sparse_attention.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/common.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
@@ -337,7 +338,7 @@ void Plugin::calculate_streams(Config& conf, const std::shared_ptr<ov::Model>& m
 }
 
 static Config::ModelType getModelType(const std::shared_ptr<const Model>& model) {
-    if (op::util::has_op_with_type<op::v13::ScaledDotProductAttention>(model)) {
+    if (op::util::has_op_with_type<op::v13::ScaledDotProductAttention, op::v17::SparseAttention>(model)) {
         if (!model->get_variables().empty()) {
             return Config::ModelType::LLM;
         }
