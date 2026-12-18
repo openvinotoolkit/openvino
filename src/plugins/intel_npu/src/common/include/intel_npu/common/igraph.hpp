@@ -10,8 +10,8 @@
 #include <mutex>
 #include <vector>
 
-#include "intel_npu/common/network_metadata.hpp"
 #include "intel_npu/config/config.hpp"
+#include "intel_npu/utils/network_metadata.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
 #include "openvino/runtime/hsm_writer.hpp"
 #include "openvino/runtime/profiling_info.hpp"

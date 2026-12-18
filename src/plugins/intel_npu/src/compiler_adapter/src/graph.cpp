@@ -13,7 +13,7 @@
 
 namespace intel_npu {
 
-Graph::Graph(const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+Graph::Graph(const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
              const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
              const GraphDescriptor& graphDesc,
              NetworkMetadata metadata,

@@ -14,6 +14,7 @@
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "mem_usage.hpp"
 #include "openvino/core/model.hpp"
 #include "weightless_graph.hpp"
@@ -40,7 +41,7 @@ PluginCompilerAdapter::PluginCompilerAdapter(const std::shared_ptr<ZeroInitStruc
 
     _logger.info("PluginCompilerAdapter creating adapter using graphExtVersion");
 
-    _zeGraphExt = std::make_shared<ZeGraphExtWrappers>(_zeroInitStruct);
+    _zeGraphExt = std::make_shared<ZeroGraphExtWrappers>(_zeroInitStruct);
 
     _logger.info("initialize PluginCompilerAdapter complete, using graphExtVersion: %d.%d",
                  ZE_MAJOR_VERSION(graphExtVersion),
@@ -75,7 +76,7 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compile(const std::shared_ptr<con
         // Depending on the config, we may get an error when trying to get the graph handle from the compiled
         // network
         try {
-            graphDesc = _zeGraphExt->getGraphDescriptor(tensor.data(), tensor.get_byte_size());
+            graphDesc = _zeGraphExt->parseGraph(tensor.data(), tensor.get_byte_size());
             networkMeta = _zeGraphExt->getNetworkMeta(graphDesc);
             networkMeta.name = model->get_friendly_name();
         } catch (const std::exception& ex) {
@@ -146,7 +147,7 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
             // Depending on the config, we may get an error when trying to
             // get the graph handle from the compiled network
             try {
-                mainGraphDesc = _zeGraphExt->getGraphDescriptor(tensorMain.data(), tensorMain.get_byte_size());
+                mainGraphDesc = _zeGraphExt->parseGraph(tensorMain.data(), tensorMain.get_byte_size());
                 mainNetworkMetadata = _zeGraphExt->getNetworkMeta(mainGraphDesc);
             } catch (const std::exception& ex) {
                 _logger.info("Failed to use the level zero graph handle: %s. Inference requests for this model are not "
@@ -165,7 +166,7 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
             NetworkMetadata initNetworkMeta;
             if (_zeGraphExt) {
                 try {
-                    initGraphDesc = _zeGraphExt->getGraphDescriptor(tensor.data(), tensor.get_byte_size());
+                    initGraphDesc = _zeGraphExt->parseGraph(tensor.data(), tensor.get_byte_size());
                     initNetworkMeta = _zeGraphExt->getNetworkMeta(initGraphDesc);
                 } catch (const std::exception& ex) {
                     _logger.info(
@@ -206,7 +207,7 @@ std::shared_ptr<IGraph> PluginCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
             if (!tensor) {
                 break;
             }
-            GraphDescriptor graphDesc = _zeGraphExt->getGraphDescriptor(tensor.data(), tensor.get_byte_size());
+            GraphDescriptor graphDesc = _zeGraphExt->parseGraph(tensor.data(), tensor.get_byte_size());
             NetworkMetadata networkMetadata = _zeGraphExt->getNetworkMeta(graphDesc);
 
             if (isInitMetadata(networkMetadata)) {

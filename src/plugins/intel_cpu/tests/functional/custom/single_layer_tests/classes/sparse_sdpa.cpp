@@ -316,6 +316,9 @@ void SparseSDPALayerCPUTest::generate_inputs(const std::vector<ov::Shape>& targe
 }
 
 std::vector<ov::Tensor> SparseSDPALayerCPUTest::calculate_refs() {
+    if (m_template_reference) {
+        return SubgraphBaseTest::calculate_refs();
+    }
     const auto& params = function->get_parameters();
     const auto to_f32 = [&](const std::shared_ptr<ov::Node>& p) {
         return read_tensor_to_f32(host_inputs.at(p));
@@ -363,6 +366,10 @@ void SparseSDPALayerCPUTest::compare(const std::vector<ov::Tensor>& expected, co
 }
 
 TEST_P(SparseSDPALayerCPUTest, CompareWithRefs) {
+    run();
+}
+
+TEST_P(SparseSDPATemplateRefCPUTest, CompareWithTemplateReference) {
     run();
 }
 
