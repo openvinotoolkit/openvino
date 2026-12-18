@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-18-00-49-47-305-50180663347",
+  "timestamp": "2026-12-18T00:49:47Z",
+  "run_id": "50180663347",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50180663347",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "8c14ee8ae5b163c1f24072a05998a9f380af489b",
+  "pr_number": "41257",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41257",
+  "author": "v-Golubev",
+  "category": "Flaky Test",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails on latency unit assertion (us vs ms)",
+  "signature": "sub-ms latency sample test asserts ' us' unit in benchmark_app console output but output reports ' ms' when average latency is not below the 1.0 ms formatter threshold|Flaky Test",
+  "signature_hash": "b878ff5ddae8734f",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "tests/samples_tests/smoke_tests/test_benchmark_app.py:527 AssertionError on assert ' us' in output for test_benchmark_app_sub_ms_console_output_only[False-Python]; pytest result 1 failed, 205 passed, 13 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status check failed because upstream Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "E       assert ' us' in \"... [ INFO ] Latency:\\n[ INFO ]    Median:        0.03 ms\\n[ INFO ]    Average:       1.32 ms\\n[ INFO ]    Min:           0.01 ms\\n[ INFO ]    Max:           20.83 ms\\n[ INFO ] Throughput:   432.04 FPS\\n\"",
+    "[gw0] [ 70%] FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-Python]",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The Python benchmark_app picks the latency unit from the average, not from each value: use_console_microseconds() returns avg_latency_ms < 1.0 (tools/benchmark_tool/openvino/tools/benchmark/main.py:85-86) and format_console_latency() applies it to Median, Average, Min and Max (lines 88-90, logged at 744-747). The C++ sample uses the same average-based rule (samples/cpp/common/utils/src/latency_metrics.cpp:27). In this run the [False-Python] case printed Median 0.03 ms but Average 1.32 ms with Max 20.83 ms, so one outlier iteration on the shared Windows runner pushed the 20-iteration average above 1.0 ms and every latency line used ' ms'. The test then fails on its unconditional assert ' us' in output (tests/samples_tests/smoke_tests/test_benchmark_app.py:527). The test therefore assumes runner timing keeps the average below 1 ms. The three sibling parametrizations ([True-Python], [False-C++], [True-C++]) passed on the same runner. The pre-analysis snapshot lists the only changed area as src/plugins/intel_gpu, and PR #41257 is documented as comment-only (a NOLINT suppression), so the failure is not attributable to the commit.",
+  "reproduction_steps": "Not reliably reproducible outside CI. On Windows with a Release build and a CPU device, run pytest -k test_benchmark_app_sub_ms_console_output_only from tests/samples_tests repeatedly and watch for a run where the printed Average is at or above 1.0 ms. Alternatively run benchmark_app on a small ReLU model with -d CPU -api sync -nireq 1 -niter 20 -report_type no_counters and check the unit printed on the Average line.",
+  "recommended_actions": [
+    "Make test_benchmark_app_sub_ms_console_output_only deterministic: derive the expected unit from the printed Average (' us' when below 1.0 ms, otherwise ' ms') or assert format-agnostic output (Latency block present, numeric values) instead of the unconditional assert at tests/samples_tests/smoke_tests/test_benchmark_app.py:527.",
+    "If sub-millisecond output must be asserted, reduce timing sensitivity (warm-up iterations, a smaller model, or more iterations) so the Average stays below 1 ms on the aks-win-4-cores-8gb runner.",
+    "Merge duplicate pattern records: b878ff5ddae8734f and 2d113551d2accd3b track the same test and root cause under different signature wording (maintainer action).",
+    "Route to the owner of tests/samples_tests/smoke_tests/test_benchmark_app.py. The PR #41257 author does not need to act.",
+    "Do not change the unit threshold in tools/benchmark_tool or samples/cpp/common/utils without a separate review; the formatter behaves as designed."
+  ],
+  "prevention_strategies": "Avoid asserting runner-dependent latency thresholds through unit strings. Derive expected formatting from the measured values printed in the same output, or control the workload instead of relying on wall-clock averages.",
+  "historical_context": "Signature b878ff5ddae8734f is the 3rd recorded occurrence. Prior runs: 47821375288 (2026-12-07) and 49374296624 (2026-12-14). The sibling pattern 2d113551d2accd3b (same test, average-threshold wording) has 3 occurrences (runs 47836853314, 49338845844, 49739198829), so this test has at least 6 distinct failing runs since 2026-12-07 across both signatures. The Windows CC build failure pattern 761a41dcfadcfd72 is unrelated infrastructure."
+}
