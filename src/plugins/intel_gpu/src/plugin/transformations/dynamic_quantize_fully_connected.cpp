@@ -25,7 +25,8 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
                                                             bool asymmetric,
                                                             bool precomputed_reduction,
                                                             bool use_gs128_for_int8_per_token,
-                                                            bool use_gs128_for_linear_attention)
+                                                            bool use_gs128_for_linear_attention,
+                                                            bool use_fp4_activations)
  {
     using namespace ov::pass::pattern;
     using QuantizationType = ov::op::internal::DynamicQuantize::QuantizationType;
@@ -62,6 +63,12 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
 
         if (DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8_u8, use_gs128_for_int8_per_token, adj_group_size, use_gs128_for_linear_attention)) {
             adj_group_size = 128;
+        }
+
+        // MX formats define one e8m0 scale per 32 elements
+        const bool is_mxfp = m_fc->get_input_element_type(3) == element::f8e8m0;
+        if (is_mxfp && adj_group_size >= 32) {
+            adj_group_size = 32;
         }
 
         // Add precomputed_reduction connection, if possible
@@ -109,15 +116,15 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
         shape_group_size.back() = adj_group_size;
 
         auto weight_dtype = m_fc->get_input_element_type(1);
-        auto scale_dtype = m_fc->get_input_element_type(3);
         if (weight_dtype.is_integral()) {
             config.quantization_dt = element::i8;
-        } else if (cldnn::one_of(weight_dtype, {element::f8e4m3, element::f8e5m2, element::f4e2m1})) {
+        } else if (cldnn::one_of(weight_dtype, {element::f8e4m3, element::f8e5m2})) {
             config.quantization_dt = weight_dtype;
+        } else if (weight_dtype == element::f4e2m1) {
+            config.quantization_dt = use_fp4_activations ? element::f4e2m1 : element::f8e4m3;
         } else {
             OPENVINO_THROW("Unexpected weight data type: ", weight_dtype);
         }
-        const bool is_mxfp = scale_dtype == element::f8e8m0;
 
         config.quantization_type = QuantizationType::Symmetric;
         config.scale_dt = is_mxfp ? element::f8e8m0 : element::f16;
