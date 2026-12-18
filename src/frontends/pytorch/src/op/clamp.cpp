@@ -12,20 +12,38 @@ namespace ov::frontend::pytorch::op {
 
 using namespace ov::op;
 
+namespace {
+template <typename Op>
+void apply_clamp_bound(const NodeContext& context, Output<Node>& x, bool& x_is_scalar, size_t idx, bool inplace) {
+    if (context.input_is_none(idx)) {
+        return;
+    }
+    auto bound = context.get_input(static_cast<int>(idx));
+    if (inplace) {
+        // In-place ops must preserve x's dtype.
+        bound = context.mark_node(std::make_shared<v1::ConvertLike>(bound, x));
+    } else {
+        const bool bound_is_scalar = is_python_scalar_input(context, idx);
+        align_eltwise_input_types(context, x, bound, x_is_scalar, bound_is_scalar);
+        x_is_scalar = x_is_scalar && bound_is_scalar;
+    }
+    x = context.mark_node(std::make_shared<Op>(x, bound));
+}
+}  // namespace
+
 OutputVector translate_clamp(const NodeContext& context) {
     num_inputs_check(context, 1, 3);
     auto x = context.get_input(0);
-    if (!context.input_is_none(1)) {
-        auto min_clip = context.get_input(1);
-        min_clip = context.mark_node(std::make_shared<v1::ConvertLike>(min_clip, x));
-        x = context.mark_node(std::make_shared<v1::Maximum>(x, min_clip));
+    const auto op_type = normalize_op_type(context.get_op_type());
+    const bool inplace = op_type == "aten::clamp_" || op_type == "aten::clip_";
+    bool x_is_scalar = is_python_scalar_input(context, 0);
+    apply_clamp_bound<v1::Maximum>(context, x, x_is_scalar, 1, inplace);
+    apply_clamp_bound<v1::Minimum>(context, x, x_is_scalar, 2, inplace);
+    OutputVector res{std::move(x)};
+    if (!inplace) {
+        align_output_types(context, res);
     }
-    if (!context.input_is_none(2)) {
-        auto max_clip = context.get_input(2);
-        max_clip = context.mark_node(std::make_shared<v1::ConvertLike>(max_clip, x));
-        x = context.mark_node(std::make_shared<v1::Minimum>(x, max_clip));
-    }
-    return {std::move(x)};
+    return res;
 };
 
 }  // namespace ov::frontend::pytorch::op
