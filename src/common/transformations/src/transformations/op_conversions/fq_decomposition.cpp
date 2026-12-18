@@ -60,7 +60,7 @@ ov::pass::FakeQuantizeDecomposition::FakeQuantizeDecomposition() {
     auto oh = wrap_type<v0::Constant>();
     auto fake_quantize = wrap_type<v0::FakeQuantize>({data, il, ih, ol, oh});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         const auto fake_quantize_node =
             ov::as_type_ptr<v0::FakeQuantize>(pattern_to_output.at(fake_quantize).get_node_shared_ptr());
