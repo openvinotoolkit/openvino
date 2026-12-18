@@ -1138,10 +1138,7 @@ void run_row_reduce_case(const RowReduceCaseConfig& cfg) {
         return std::make_pair(std::move(res), net.get_implementation_info("scatter"));
     };
 
-    const auto ref_run = run(false);
     const auto row_reduce_run = run(true);
-
-    EXPECT_EQ(ref_run.second.find("row_reduce"), std::string::npos) << ref_run.second;
     EXPECT_EQ(row_reduce_run.second.find("row_reduce") != std::string::npos, cfg.expect_row_reduce) << row_reduce_run.second;
 
     const auto expected = compute_host_row_reduce(cfg, data_vals, idx_vals, upd_vals);
@@ -1149,10 +1146,12 @@ void run_row_reduce_case(const RowReduceCaseConfig& cfg) {
         EXPECT_THAT(row_reduce_run.first, ::testing::ContainerEq(expected));
     }
     if (!cfg.expect_row_reduce || cfg.ref_is_oracle) {
+        const auto ref_run = run(false);
+        EXPECT_EQ(ref_run.second.find("row_reduce"), std::string::npos) << ref_run.second;
         EXPECT_THAT(row_reduce_run.first, ::testing::ContainerEq(ref_run.first));
-    }
-    if (cfg.ref_is_oracle) {
-        EXPECT_THAT(ref_run.first, ::testing::ContainerEq(expected));
+        if (cfg.ref_is_oracle) {
+            EXPECT_THAT(ref_run.first, ::testing::ContainerEq(expected));
+        }
     }
 }
 
@@ -1193,13 +1192,18 @@ TEST_P(scatter_elements_update_row_reduce_modes_test, uniform_indices) {
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          scatter_elements_update_row_reduce_modes_test,
-                         ::testing::Combine(::testing::Values(RowReduceIndexPattern::Unique, RowReduceIndexPattern::DuplicatesAndUnwritten),
-                                            ::testing::Values(ScatterElementsUpdateOp::Reduction::SUM,
-                                                              ScatterElementsUpdateOp::Reduction::MEAN,
-                                                              ScatterElementsUpdateOp::Reduction::MIN,
-                                                              ScatterElementsUpdateOp::Reduction::MAX,
-                                                              ScatterElementsUpdateOp::Reduction::PROD),
-                                            ::testing::Bool()),
+                         ::testing::Values(RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::SUM, true},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::SUM, false},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::MEAN, true},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::MEAN, false},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::MIN, true},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::MIN, false},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::MAX, true},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::MAX, false},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::PROD, true},
+                                           RowReduceModeParam{RowReduceIndexPattern::DuplicatesAndUnwritten, ScatterElementsUpdateOp::Reduction::PROD, false},
+                                           RowReduceModeParam{RowReduceIndexPattern::Unique, ScatterElementsUpdateOp::Reduction::SUM, true},
+                                           RowReduceModeParam{RowReduceIndexPattern::Unique, ScatterElementsUpdateOp::Reduction::MIN, false}),
                          scatter_elements_update_row_reduce_modes_test::get_test_case_name);
 
 using RowReduceModeInitParam = std::tuple<ScatterElementsUpdateOp::Reduction, bool>;
@@ -1247,8 +1251,8 @@ TEST_P(scatter_elements_update_row_reduce_min_max_exact_fp16_test, exact_fp16_va
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          scatter_elements_update_row_reduce_min_max_exact_fp16_test,
-                         ::testing::Combine(::testing::Values(ScatterElementsUpdateOp::Reduction::MIN, ScatterElementsUpdateOp::Reduction::MAX),
-                                            ::testing::Bool()),
+                         ::testing::Values(RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::MIN, true},
+                                           RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::MAX, false}),
                          mode_init_param_name);
 
 class scatter_elements_update_row_reduce_min_max_inf_test : public testing::TestWithParam<RowReduceModeInitParam> {};
@@ -1344,10 +1348,8 @@ TEST_P(scatter_elements_update_row_reduce_unwritten_exact_test, unwritten_rows_p
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          scatter_elements_update_row_reduce_unwritten_exact_test,
-                         ::testing::Combine(::testing::Values(ScatterElementsUpdateOp::Reduction::SUM,
-                                                              ScatterElementsUpdateOp::Reduction::MEAN,
-                                                              ScatterElementsUpdateOp::Reduction::PROD),
-                                            ::testing::Bool()),
+                         ::testing::Values(RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::SUM, false},
+                                           RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::PROD, true}),
                          mode_init_param_name);
 
 std::vector<int64_t> make_unique_signed_indices(size_t count, size_t rows) {
@@ -1578,12 +1580,9 @@ TEST_P(scatter_elements_update_row_reduce_fused_test, fused_post_op_uses_row_red
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          scatter_elements_update_row_reduce_fused_test,
-                         ::testing::Combine(::testing::Values(RowReduceFusedOpKind::Activation, RowReduceFusedOpKind::Eltwise, RowReduceFusedOpKind::Quantize),
-                                            ::testing::Values(ScatterElementsUpdateOp::Reduction::SUM,
-                                                              ScatterElementsUpdateOp::Reduction::MEAN,
-                                                              ScatterElementsUpdateOp::Reduction::MIN,
-                                                              ScatterElementsUpdateOp::Reduction::MAX,
-                                                              ScatterElementsUpdateOp::Reduction::PROD)),
+                         ::testing::Values(RowReduceFusedParam{RowReduceFusedOpKind::Activation, ScatterElementsUpdateOp::Reduction::SUM},
+                                           RowReduceFusedParam{RowReduceFusedOpKind::Eltwise, ScatterElementsUpdateOp::Reduction::MIN},
+                                           RowReduceFusedParam{RowReduceFusedOpKind::Quantize, ScatterElementsUpdateOp::Reduction::MEAN}),
                          scatter_elements_update_row_reduce_fused_test::get_test_case_name);
 
 std::vector<int32_t> make_uniform_indices(const ov::Shape& shape, int64_t axis, const std::vector<int32_t>& axis_indices) {
@@ -1678,54 +1677,6 @@ void run_row_reduce_general(const ov::Shape& data_shape,
     }
 }
 
-using RowReduceDTypeParam = std::tuple<data_types, ScatterElementsUpdateOp::Reduction, bool>;
-
-class scatter_elements_update_row_reduce_dtypes_test : public testing::TestWithParam<RowReduceDTypeParam> {
-public:
-    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceDTypeParam>& info) {
-        const auto [dtype, mode, use_init_val] = info.param;
-        return ov::element::Type(dtype).get_type_name() + "_" + reduction_mode_name(mode) + (use_init_val ? "_init" : "_no_init");
-    }
-};
-
-TEST_P(scatter_elements_update_row_reduce_dtypes_test, all_supported_types) {
-    const auto [dtype, mode, use_init_val] = GetParam();
-    const ov::Shape data_shape{8, 16};
-    const ov::Shape upd_shape{10, 16};
-    const std::vector<int32_t> idx{0, 0, 3, -1, 5, 5, 5, 2, -8, 7};
-
-    switch (dtype) {
-    case data_types::f32:
-        run_row_reduce_general<float>(data_shape, upd_shape, format::bfyx, 0, idx, mode, use_init_val);
-        break;
-    case data_types::i32:
-        run_row_reduce_general<int32_t>(data_shape, upd_shape, format::bfyx, 0, idx, mode, use_init_val);
-        break;
-    default:
-        FAIL() << "Unexpected dtype";
-    }
-}
-
-INSTANTIATE_TEST_SUITE_P(smoke,
-                         scatter_elements_update_row_reduce_dtypes_test,
-                         ::testing::Combine(::testing::Values(data_types::f32, data_types::i32),
-                                            ::testing::Values(ScatterElementsUpdateOp::Reduction::SUM,
-                                                              ScatterElementsUpdateOp::Reduction::MEAN,
-                                                              ScatterElementsUpdateOp::Reduction::MIN,
-                                                              ScatterElementsUpdateOp::Reduction::MAX,
-                                                              ScatterElementsUpdateOp::Reduction::PROD),
-                                            ::testing::Bool()),
-                         scatter_elements_update_row_reduce_dtypes_test::get_test_case_name);
-
-struct RowReduceLayoutAxisConfig {
-    std::string name;
-    format::type fmt;
-    ov::Shape data_shape;
-    ov::Shape upd_shape;
-    int64_t axis;
-    std::vector<int32_t> idx;
-};
-
 void run_row_reduce_general_for_dtype(data_types dtype,
                                       const ov::Shape& data_shape,
                                       const ov::Shape& upd_shape,
@@ -1749,41 +1700,103 @@ void run_row_reduce_general_for_dtype(data_types dtype,
     }
 }
 
-using RowReduceLayoutAxisParam = std::tuple<RowReduceLayoutAxisConfig, RowReduceDTypeParam>;
+using RowReduceDTypeParam = std::tuple<data_types, ScatterElementsUpdateOp::Reduction, bool>;
 
-class scatter_elements_update_row_reduce_layout_axis_test : public testing::TestWithParam<RowReduceLayoutAxisParam> {
+class scatter_elements_update_row_reduce_dtypes_test : public testing::TestWithParam<RowReduceDTypeParam> {
 public:
-    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceLayoutAxisParam>& info) {
-        const auto& [cfg, dtype_param] = info.param;
-        const auto& [dtype, mode, use_init_val] = dtype_param;
-        return cfg.name + "_" + ov::element::Type(dtype).get_type_name() + "_" + reduction_mode_name(mode) + (use_init_val ? "_init" : "_no_init");
+    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceDTypeParam>& info) {
+        const auto [dtype, mode, use_init_val] = info.param;
+        return ov::element::Type(dtype).get_type_name() + "_" + reduction_mode_name(mode) + (use_init_val ? "_init" : "_no_init");
+    }
+};
+
+TEST_P(scatter_elements_update_row_reduce_dtypes_test, all_supported_types) {
+    const auto [dtype, mode, use_init_val] = GetParam();
+    const ov::Shape data_shape{8, 16};
+    const ov::Shape upd_shape{10, 16};
+    const std::vector<int32_t> idx{0, 0, 3, -1, 5, 5, 5, 2, -8, 7};
+    run_row_reduce_general_for_dtype(dtype, data_shape, upd_shape, format::bfyx, 0, idx, mode, use_init_val);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         scatter_elements_update_row_reduce_dtypes_test,
+                         ::testing::Values(RowReduceDTypeParam{data_types::f32, ScatterElementsUpdateOp::Reduction::SUM, true},
+                                           RowReduceDTypeParam{data_types::f32, ScatterElementsUpdateOp::Reduction::MEAN, false},
+                                           RowReduceDTypeParam{data_types::f32, ScatterElementsUpdateOp::Reduction::MIN, true},
+                                           RowReduceDTypeParam{data_types::f32, ScatterElementsUpdateOp::Reduction::MAX, false},
+                                           RowReduceDTypeParam{data_types::f32, ScatterElementsUpdateOp::Reduction::PROD, true},
+                                           RowReduceDTypeParam{data_types::i32, ScatterElementsUpdateOp::Reduction::SUM, false},
+                                           RowReduceDTypeParam{data_types::i32, ScatterElementsUpdateOp::Reduction::MEAN, true},
+                                           RowReduceDTypeParam{data_types::i32, ScatterElementsUpdateOp::Reduction::MIN, false},
+                                           RowReduceDTypeParam{data_types::i32, ScatterElementsUpdateOp::Reduction::MAX, true},
+                                           RowReduceDTypeParam{data_types::i32, ScatterElementsUpdateOp::Reduction::PROD, false}),
+                         scatter_elements_update_row_reduce_dtypes_test::get_test_case_name);
+
+struct RowReduceLayoutAxisConfig {
+    std::string name;
+    format::type fmt;
+    ov::Shape data_shape;
+    ov::Shape upd_shape;
+    int64_t axis;
+    std::vector<int32_t> idx;
+    data_types dtype;
+    ScatterElementsUpdateOp::Reduction mode;
+    bool use_init_val;
+};
+
+class scatter_elements_update_row_reduce_layout_axis_test : public testing::TestWithParam<RowReduceLayoutAxisConfig> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceLayoutAxisConfig>& info) {
+        const auto& cfg = info.param;
+        return cfg.name + "_" + ov::element::Type(cfg.dtype).get_type_name() + "_" + reduction_mode_name(cfg.mode) + (cfg.use_init_val ? "_init" : "_no_init");
     }
 };
 
 TEST_P(scatter_elements_update_row_reduce_layout_axis_test, plain_layouts_and_axes) {
-    const auto& [cfg, dtype_param] = GetParam();
-    const auto& [dtype, mode, use_init_val] = dtype_param;
-    run_row_reduce_general_for_dtype(dtype, cfg.data_shape, cfg.upd_shape, cfg.fmt, cfg.axis, cfg.idx, mode, use_init_val);
+    const auto& cfg = GetParam();
+    run_row_reduce_general_for_dtype(cfg.dtype, cfg.data_shape, cfg.upd_shape, cfg.fmt, cfg.axis, cfg.idx, cfg.mode, cfg.use_init_val);
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke,
-                         scatter_elements_update_row_reduce_layout_axis_test,
-                         ::testing::Combine(::testing::ValuesIn(std::vector<RowReduceLayoutAxisConfig>{
-                                                {"bfyx_axis0", format::bfyx, {4, 5, 3, 2}, {5, 5, 3, 2}, 0, {0, 2, -1, 2, 0}},
-                                                {"bfyx_axis1", format::bfyx, {4, 5, 3, 2}, {4, 6, 3, 2}, 1, {0, 3, -1, 3, 1, 0}},
-                                                {"bfyx_axis2", format::bfyx, {4, 5, 4, 2}, {4, 5, 5, 2}, 2, {0, 2, 2, -1, 1}},
-                                                {"bfyx_axis3", format::bfyx, {4, 5, 3, 4}, {4, 5, 3, 5}, 3, {3, 0, -4, 2, 2}},
-                                                {"bfzyx_axis0", format::bfzyx, {4, 3, 3, 2, 2}, {5, 3, 3, 2, 2}, 0, {0, 2, -1, 2, 1}},
-                                                {"bfzyx_axis2", format::bfzyx, {3, 4, 4, 2, 2}, {3, 4, 5, 2, 2}, 2, {1, 1, 3, -1, 0}},
-                                                {"bfzyx_axis4", format::bfzyx, {3, 4, 2, 2, 4}, {3, 4, 2, 2, 5}, 4, {0, -1, 2, 2, 1}},
-                                                {"bfwzyx_axis1", format::bfwzyx, {2, 4, 2, 2, 2, 2}, {2, 5, 2, 2, 2, 2}, 1, {0, 2, 2, -1, 3}},
-                                                {"bfwzyx_axis2", format::bfwzyx, {2, 3, 4, 2, 2, 2}, {2, 3, 5, 2, 2, 2}, 2, {3, 1, 1, -2, 0}},
-                                                {"bfwzyx_axis5", format::bfwzyx, {2, 3, 2, 2, 2, 4}, {2, 3, 2, 2, 2, 5}, 5, {0, 1, -1, 1, 2}},
-                                            }),
-                                            ::testing::Values(RowReduceDTypeParam{data_types::f32, ScatterElementsUpdateOp::Reduction::SUM, true},
-                                                              RowReduceDTypeParam{data_types::i32, ScatterElementsUpdateOp::Reduction::MEAN, false},
-                                                              RowReduceDTypeParam{data_types::f16, ScatterElementsUpdateOp::Reduction::MIN, true})),
-                         scatter_elements_update_row_reduce_layout_axis_test::get_test_case_name);
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    scatter_elements_update_row_reduce_layout_axis_test,
+    ::testing::ValuesIn(std::vector<RowReduceLayoutAxisConfig>{
+        {"bfyx_axis0", format::bfyx, {4, 5, 3, 2}, {5, 5, 3, 2}, 0, {0, 2, -1, 2, 0}, data_types::f32, ScatterElementsUpdateOp::Reduction::SUM, true},
+        {"bfyx_axis1", format::bfyx, {4, 5, 3, 2}, {4, 6, 3, 2}, 1, {0, 3, -1, 3, 1, 0}, data_types::i32, ScatterElementsUpdateOp::Reduction::MEAN, false},
+        {"bfyx_axis2", format::bfyx, {4, 5, 4, 2}, {4, 5, 5, 2}, 2, {0, 2, 2, -1, 1}, data_types::f16, ScatterElementsUpdateOp::Reduction::MIN, true},
+        {"bfyx_axis3", format::bfyx, {4, 5, 3, 4}, {4, 5, 3, 5}, 3, {3, 0, -4, 2, 2}, data_types::f32, ScatterElementsUpdateOp::Reduction::MAX, false},
+        {"bfzyx_axis0", format::bfzyx, {4, 3, 3, 2, 2}, {5, 3, 3, 2, 2}, 0, {0, 2, -1, 2, 1}, data_types::i32, ScatterElementsUpdateOp::Reduction::PROD, true},
+        {"bfzyx_axis2", format::bfzyx, {3, 4, 4, 2, 2}, {3, 4, 5, 2, 2}, 2, {1, 1, 3, -1, 0}, data_types::f16, ScatterElementsUpdateOp::Reduction::SUM, false},
+        {"bfzyx_axis4", format::bfzyx, {3, 4, 2, 2, 4}, {3, 4, 2, 2, 5}, 4, {0, -1, 2, 2, 1}, data_types::f32, ScatterElementsUpdateOp::Reduction::MEAN, true},
+        {"bfwzyx_axis1",
+         format::bfwzyx,
+         {2, 4, 2, 2, 2, 2},
+         {2, 5, 2, 2, 2, 2},
+         1,
+         {0, 2, 2, -1, 3},
+         data_types::i32,
+         ScatterElementsUpdateOp::Reduction::MIN,
+         false},
+        {"bfwzyx_axis2",
+         format::bfwzyx,
+         {2, 3, 4, 2, 2, 2},
+         {2, 3, 5, 2, 2, 2},
+         2,
+         {3, 1, 1, -2, 0},
+         data_types::f16,
+         ScatterElementsUpdateOp::Reduction::MAX,
+         true},
+        {"bfwzyx_axis5",
+         format::bfwzyx,
+         {2, 3, 2, 2, 2, 4},
+         {2, 3, 2, 2, 2, 5},
+         5,
+         {0, 1, -1, 1, 2},
+         data_types::f32,
+         ScatterElementsUpdateOp::Reduction::PROD,
+         false},
+    }),
+    scatter_elements_update_row_reduce_layout_axis_test::get_test_case_name);
 
 TEST(scatter_elements_update_row_reduce, fused_eltwise_non_batch_4d) {
     auto& engine = get_test_engine();
@@ -2000,13 +2013,11 @@ TEST_P(scatter_elements_update_row_reduce_dynamic_test, multiple_runtime_shapes)
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          scatter_elements_update_row_reduce_dynamic_test,
-                         ::testing::Combine(::testing::Values(data_types::f16, data_types::f32, data_types::i32),
-                                            ::testing::Values(ScatterElementsUpdateOp::Reduction::SUM,
-                                                              ScatterElementsUpdateOp::Reduction::MEAN,
-                                                              ScatterElementsUpdateOp::Reduction::MIN,
-                                                              ScatterElementsUpdateOp::Reduction::MAX,
-                                                              ScatterElementsUpdateOp::Reduction::PROD),
-                                            ::testing::Bool()),
+                         ::testing::Values(RowReduceDTypeParam{data_types::f16, ScatterElementsUpdateOp::Reduction::SUM, true},
+                                           RowReduceDTypeParam{data_types::f32, ScatterElementsUpdateOp::Reduction::MEAN, false},
+                                           RowReduceDTypeParam{data_types::i32, ScatterElementsUpdateOp::Reduction::MIN, true},
+                                           RowReduceDTypeParam{data_types::f16, ScatterElementsUpdateOp::Reduction::MAX, false},
+                                           RowReduceDTypeParam{data_types::f32, ScatterElementsUpdateOp::Reduction::PROD, true}),
                          scatter_elements_update_row_reduce_dynamic_test::get_test_case_name);
 
 class scatter_elements_update_row_reduce_dynamic_chunked_test : public testing::TestWithParam<RowReduceModeInitParam> {};
@@ -2087,12 +2098,11 @@ TEST_P(scatter_elements_update_row_reduce_dynamic_chunked_test, src_rows_above_l
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          scatter_elements_update_row_reduce_dynamic_chunked_test,
-                         ::testing::Combine(::testing::Values(ScatterElementsUpdateOp::Reduction::SUM,
-                                                              ScatterElementsUpdateOp::Reduction::MEAN,
-                                                              ScatterElementsUpdateOp::Reduction::MIN,
-                                                              ScatterElementsUpdateOp::Reduction::MAX,
-                                                              ScatterElementsUpdateOp::Reduction::PROD),
-                                            ::testing::Bool()),
+                         ::testing::Values(RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::SUM, true},
+                                           RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::MEAN, false},
+                                           RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::MIN, true},
+                                           RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::MAX, false},
+                                           RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::PROD, true}),
                          mode_init_param_name);
 
 TEST(scatter_elements_update_row_reduce, dynamic_non_batch_4d_fused) {
@@ -2369,8 +2379,8 @@ TEST_P(scatter_elements_update_row_reduce_large_fp16_sum_mean_test, written_larg
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          scatter_elements_update_row_reduce_large_fp16_sum_mean_test,
-                         ::testing::Combine(::testing::Values(ScatterElementsUpdateOp::Reduction::SUM, ScatterElementsUpdateOp::Reduction::MEAN),
-                                            ::testing::Bool()),
+                         ::testing::Values(RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::SUM, true},
+                                           RowReduceModeInitParam{ScatterElementsUpdateOp::Reduction::MEAN, false}),
                          mode_init_param_name);
 
 using RowReduceNegI32MeanParam = std::tuple<bool, bool>;

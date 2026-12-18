@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 
 namespace ov::intel_gpu {
@@ -22,7 +21,7 @@ inline constexpr const char* SCATTER_UNIFORM_INDICES_KEY = "scatter_uniform_indi
 ///
 ///   src (static rank, extent 1 along every non-scatter axis mapped into the output)
 ///     │
-///   Broadcast (NUMPY / BIDIRECTIONAL / PDPD / EXPLICIT) or Tile (static rank > 0)
+///   Broadcast (NUMPY / BIDIRECTIONAL) or Tile (static rank > 0)
 ///     │
 ///   Convert (optional)
 ///     │
@@ -31,30 +30,12 @@ inline constexpr const char* SCATTER_UNIFORM_INDICES_KEY = "scatter_uniform_indi
 ///
 /// Conditions:
 ///  - Both the Broadcast/Tile source and output have static rank (dimensions may be dynamic).
-///  - Every non-scatter dimension of the indices output either is statically 1, is broadcast from
-///    a missing/unit source dimension (for Broadcast), or has unit extent in the source (for Tile).
-class MarkUniformScatterIndices : public ov::pass::GraphRewrite {
+///  - Every non-scatter dimension of the indices output either is statically 1 or is right-aligned
+///    from a missing or unit source dimension.
+class MarkUniformScatterIndices : public ov::pass::MatcherPass {
 public:
-    OPENVINO_GRAPH_REWRITE_RTTI("ov::intel_gpu::MarkUniformScatterIndices");
+    OPENVINO_MATCHER_PASS_RTTI("ov::intel_gpu::MarkUniformScatterIndices");
     MarkUniformScatterIndices();
-};
-
-class MarkUniformScatterIndicesAlignedBroadcast : public ov::pass::MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("ov::intel_gpu::MarkUniformScatterIndicesAlignedBroadcast");
-    MarkUniformScatterIndicesAlignedBroadcast();
-};
-
-class MarkUniformScatterIndicesExplicitBroadcast : public ov::pass::MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("ov::intel_gpu::MarkUniformScatterIndicesExplicitBroadcast");
-    MarkUniformScatterIndicesExplicitBroadcast();
-};
-
-class MarkUniformScatterIndicesTile : public ov::pass::MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("ov::intel_gpu::MarkUniformScatterIndicesTile");
-    MarkUniformScatterIndicesTile();
 };
 
 }  // namespace ov::intel_gpu

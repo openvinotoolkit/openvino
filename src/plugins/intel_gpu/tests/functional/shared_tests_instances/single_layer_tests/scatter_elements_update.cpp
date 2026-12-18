@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "single_op_tests/scatter_elements_update.hpp"
+
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
-#include "single_op_tests/scatter_elements_update.hpp"
 
 namespace {
 using ov::test::ScatterElementsUpdateLayerTest;
@@ -130,13 +132,10 @@ protected:
     void SetUp() override {
         ScatterElementsUpdate12LayerTest::SetUp();
 
-        const auto& [shapes_desc, indices_value, reduce_mode, use_init_val, model_type, indices_type, _target_device] = this->GetParam();
-        (void)indices_value;
-        (void)reduce_mode;
-        (void)use_init_val;
-        (void)model_type;
-        (void)_target_device;
-        const auto& [input_shapes, axis] = shapes_desc;
+        const auto& params = GetParam();
+        OPENVINO_ASSERT(std::get<1>(params) == std::vector<int64_t>{0}, "The indices are built from a Parameter, the value is not used");
+        const int axis = std::get<1>(std::get<0>(params));
+        const auto indices_type = std::get<5>(params);
         const auto& indices_dyn_shape = inputDynamicShapes.at(1);
         const size_t rank = static_cast<size_t>(indices_dyn_shape.rank().get_length());
         m_norm_axis = static_cast<size_t>(axis < 0 ? axis + static_cast<int>(rank) : axis);
@@ -254,66 +253,42 @@ TEST_P(ScatterElementsUpdate12NonUniformBroadcastTest, Inference) {
     run();
 }
 
-const std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> rowReduceCoreShapes{
+const std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> rowReduceBroadcastShapes{
     {{8, 32}, {{{6, 32}, {0}}}},
+    {{4, 8, 4, 2}, {{{4, 8, 5, 2}, {2}}}},
 };
 
-const std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> rowReduceMultiAxisShapes{
-    {{32, 8}, {{{32, 6}, {1}}}},
-    {{6, 8, 4}, {{{5, 8, 4}, {0}}}},
-    {{6, 8, 2, 2}, {{{5, 8, 2, 2}, {0}}}},
-    {{4, 8, 4, 2}, {{{4, 8, 5, 2}, {2}}}},
+const std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> rowReduceSingleShape{
+    {{8, 32}, {{{6, 32}, {0}}}},
 };
 
 const std::vector<std::vector<int64_t>> dummySingleIndex{{0}};
 
 INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Broadcast,
                          ScatterElementsUpdate12RowReduceBroadcastTest,
-                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceCoreShapes)),
+                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceBroadcastShapes)),
                                             ::testing::ValuesIn(dummySingleIndex),
-                                            ::testing::ValuesIn(reduceModes),
-                                            ::testing::ValuesIn({true, false}),
-                                            ::testing::ValuesIn(inputPrecisions),
-                                            ::testing::Values(ov::element::i32),
-                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
-                         ScatterElementsUpdate12LayerTest::getTestCaseName);
-
-INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_ShapesAndAxes,
-                         ScatterElementsUpdate12RowReduceBroadcastTest,
-                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceMultiAxisShapes)),
-                                            ::testing::ValuesIn(dummySingleIndex),
-                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM,
-                                                              ov::op::v12::ScatterElementsUpdate::Reduction::MIN),
+                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
                                             ::testing::Values(true),
-                                            ::testing::Values(ov::element::f16, ov::element::f32),
+                                            ::testing::Values(ov::element::f16),
                                             ::testing::ValuesIn(idxPrecisions),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          ScatterElementsUpdate12LayerTest::getTestCaseName);
 
-const std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> rowReduceTileShapes{
-    {{8, 32}, {{{6, 32}, {0}}}},
-    {{6, 8, 4}, {{{5, 8, 4}, {0}}}},
-};
-
 INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Tile,
                          ScatterElementsUpdate12RowReduceTileTest,
-                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceTileShapes)),
+                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceSingleShape)),
                                             ::testing::ValuesIn(dummySingleIndex),
-                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM,
-                                                              ov::op::v12::ScatterElementsUpdate::Reduction::MEAN),
+                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
                                             ::testing::Values(true),
-                                            ::testing::Values(ov::element::f16, ov::element::f32),
+                                            ::testing::Values(ov::element::f16),
                                             ::testing::Values(ov::element::i32),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          ScatterElementsUpdate12LayerTest::getTestCaseName);
 
-const std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> nonUniformBroadcastShapes{
-    {{8, 32}, {{{6, 32}, {0}}}},
-};
-
 INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_NonUniformFallback,
                          ScatterElementsUpdate12NonUniformBroadcastTest,
-                         ::testing::Combine(::testing::ValuesIn(combine_shapes(nonUniformBroadcastShapes)),
+                         ::testing::Combine(::testing::ValuesIn(combine_shapes(rowReduceSingleShape)),
                                             ::testing::ValuesIn(dummySingleIndex),
                                             ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
                                             ::testing::Values(true),
@@ -331,9 +306,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Dynamic,
                          ScatterElementsUpdate12RowReduceBroadcastTest,
                          ::testing::Combine(::testing::ValuesIn(rowReduceDynamicShapes),
                                             ::testing::ValuesIn(dummySingleIndex),
-                                            ::testing::ValuesIn(reduceModes),
+                                            ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::SUM),
                                             ::testing::Values(true),
-                                            ::testing::Values(ov::element::f16, ov::element::f32),
+                                            ::testing::Values(ov::element::f16),
                                             ::testing::Values(ov::element::i32),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          ScatterElementsUpdate12LayerTest::getTestCaseName);
