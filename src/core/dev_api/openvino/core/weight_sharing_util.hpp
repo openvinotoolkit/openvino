@@ -13,8 +13,6 @@
 #include "openvino/util/memory.hpp"
 
 namespace ov {
-class MappedMemory;
-class AlignedBuffer;
 class Model;
 
 namespace op::v0 {
@@ -46,9 +44,9 @@ struct WeightOriginMetaData {
 };
 
 /** @brief Type for weight buffer shared pointer*/
-using WeightBuffer = std::shared_ptr<ov::AlignedBuffer>;
+using WeightBuffer = std::shared_ptr<ov::util::IMutableBuffer>;
 /** @brief Type for weight buffer observer*/
-using WeakWeightBuffer = std::weak_ptr<ov::AlignedBuffer>;
+using WeakWeightBuffer = std::weak_ptr<ov::util::IMutableBuffer>;
 
 /** @brief Structure representing a weight source */
 struct WeightSource {
@@ -98,9 +96,9 @@ struct OPENVINO_API Extension {
     /** @brief Get the constant source buffer for constant node.
      *
      * @param constant Constant node to get source buffer for.
-     * @return Return shared pointer to AlignedBuffer if found, nullptr otherwise.
+     * @return Return shared pointer to buffer if found, nullptr otherwise.
      */
-    static std::shared_ptr<ov::AlignedBuffer> get_constant_source_buffer(const ov::op::v0::Constant& constant);
+    static WeightBuffer get_constant_source_buffer(const ov::op::v0::Constant& constant);
 
     /**
      * @brief Set constant metadata in weight registry for given constant node.
@@ -148,10 +146,9 @@ struct OPENVINO_API Extension {
  *
  * @param shared_context Shared context to get source buffer from.
  * @param source_id Source id to get buffer for.
- * @return Return shared pointer to AlignedBuffer if found, nullptr otherwise.
+ * @return Return shared pointer to buffer if found, nullptr otherwise.
  */
-OPENVINO_API std::shared_ptr<ov::AlignedBuffer> get_source_buffer(const Context& shared_context,
-                                                                  const DataID source_id);
+OPENVINO_API WeightBuffer get_source_buffer(const Context& shared_context, const DataID source_id);
 
 /** @brief Get the buffer for a given source id and constant id.
  *
@@ -160,11 +157,9 @@ OPENVINO_API std::shared_ptr<ov::AlignedBuffer> get_source_buffer(const Context&
  * @param shared_context Shared context to get buffer from.
  * @param source_id Source id to get buffer for.
  * @param constant_id Constant id to get buffer for.
- * @return Return shared pointer to AlignedBuffer if found, nullptr otherwise.
+ * @return Return shared pointer to buffer if found, nullptr otherwise.
  */
-OPENVINO_API std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
-                                                           const DataID source_id,
-                                                           const DataID constant_id);
+OPENVINO_API WeightBuffer get_buffer(const Context& shared_context, const DataID source_id, const DataID constant_id);
 
 /** @brief Get the buffer for a given source buffer (provide source id as hint) and constant id.
  *
@@ -173,17 +168,11 @@ OPENVINO_API std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared
  * @param shared_context Shared context to get buffer from.
  * @param source_buffer Source buffer to restore constant buffer to get buffer from.
  * @param constant_id Constant id to get buffer for.
- * @return Return shared pointer to AlignedBuffer if found, nullptr otherwise.
- * @{
+ * @return Return shared pointer to buffer if found, nullptr otherwise.
  */
-OPENVINO_API std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
-                                                           const std::shared_ptr<ov::AlignedBuffer>& source_buffer,
-                                                           const DataID constant_id);
-
-OPENVINO_API std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
-                                                           const std::shared_ptr<ov::MappedMemory>& source_buffer,
-                                                           const DataID constant_id);
-/** @} */
+OPENVINO_API WeightBuffer get_buffer(const Context& shared_context,
+                                     const WeightBuffer& source_buffer,
+                                     const DataID constant_id);
 
 /** @brief Set the constant's buffer in context for sharing.
  *
