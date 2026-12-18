@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "test_utils.h"
@@ -93,9 +94,9 @@ bool same_tiling(const SDPAOclTilingInfo& a, const SDPAOclTilingInfo& b) {
 
 std::string describe(const SDPAOclTilingRequest& r) {
     return "stage " + std::to_string(static_cast<int>(r.stage)) + " head " + std::to_string(r.k_head_size) + "/" + std::to_string(r.v_head_size) +
-           " few_heads " + std::to_string(r.few_heads) + " static " + std::to_string(!r.shape_agnostic) + " f16 " + std::to_string(r.f16_qkv) + " mask " +
-           std::to_string(r.mask_input) + " i8pc " + std::to_string(r.i8_per_channel_kv) + " u4pc " + std::to_string(r.u4_per_channel_kv) + " vT " +
-           std::to_string(r.v_transposed);
+           " few_heads " + std::to_string(r.few_heads) + " many_heads " + std::to_string(r.many_heads) + " static " + std::to_string(!r.shape_agnostic) +
+           " f16 " + std::to_string(r.f16_qkv) + " mask " + std::to_string(r.mask_input) + " i8pc " + std::to_string(r.i8_per_channel_kv) + " u4pc " +
+           std::to_string(r.u4_per_channel_kv) + " vT " + std::to_string(r.v_transposed);
 }
 
 // Every stage at heads 64-512, with the inputs the plain-SDPA tilings read (cache, mask, V order, a static shape the
@@ -108,12 +109,14 @@ std::vector<SDPAOclTilingRequest> stage_requests() {
         r.v_head_size = h;
         r.stage = SDPAOclTilingStage::pa_prefill;
         out.push_back(r);
-        for (const bool few : {false, true}) {
+        for (const int heads : {0, 1, 2}) {  // neither, few_heads, many_heads (exclusive: make_problem())
             r.stage = SDPAOclTilingStage::pa_mixed;
-            r.few_heads = few;
+            r.few_heads = heads == 1;
+            r.many_heads = heads == 2;
             out.push_back(r);
         }
         r.few_heads = false;
+        r.many_heads = false;
         for (const auto stage : {SDPAOclTilingStage::plain_prefill, SDPAOclTilingStage::plain_decode}) {
             r.stage = stage;
             for (int kv = 0; kv < 3; kv++) {  // f16, per-channel i8, per-channel u4
@@ -151,17 +154,96 @@ bool xe3_has_own_setting(const SDPAOclTilingRequest& r) {
     }
     return r.stage == SDPAOclTilingStage::plain_decode && (r.f16_qkv || r.i8_per_channel_kv);
 }
+
+// The requests Xe3p has a setting of its own for: PA PREFILL at d_max 128 / 256 / 512, PA MIXED at d_max 256 / 512, and
+// at 64 / 128 with many_heads.
+bool xe3p_has_own_setting(const SDPAOclTilingRequest& r) {
+    const size_t d_max = pow2_ceil(r.k_head_size);
+    if (pow2_ceil(r.v_head_size) != d_max) {
+        return false;
+    }
+    if (r.stage == SDPAOclTilingStage::pa_prefill) {
+        return d_max == 128 || d_max == 256 || d_max == 512;
+    }
+    if (r.stage == SDPAOclTilingStage::pa_mixed) {
+        return d_max == 256 || d_max == 512 || ((d_max == 64 || d_max == 128) && r.many_heads);
+    }
+    return false;
+}
 }  // namespace
 
-// Every arch from xe3 on takes xe3's tilings, so xe3p resolves every request as xe3 does.
-TEST(SdpaOclTiling, LaterArchesTakeXe3Tilings) {
-    for (const auto& r : stage_requests()) {
+// Xe3p takes Xe3's tilings except for its own PA PREFILL and MIXED ones (at most 16 subgroups, 512 GRF); its MIXED
+// query tile follows the head count. d_max 32 and k != v keep Xe3's.
+TEST(SdpaOclTiling, Xe3pTakesXe3TilingsExceptPaPrefillAndMixed) {
+    constexpr uint32_t grf512_bit = 1U << 11;
+    auto requests = stage_requests();
+    for (const auto& [k, v] : std::vector<std::pair<size_t, size_t>>{{32, 32}, {128, 64}, {64, 128}, {256, 128}, {512, 256}}) {
+        SDPAOclTilingRequest r;
+        r.k_head_size = k;
+        r.v_head_size = v;
+        r.stage = SDPAOclTilingStage::pa_prefill;
+        requests.push_back(r);
+        for (const int heads : {0, 1, 2}) {
+            r.stage = SDPAOclTilingStage::pa_mixed;
+            r.few_heads = heads == 1;
+            r.many_heads = heads == 2;
+            requests.push_back(r);
+        }
+    }
+    size_t own = 0;
+    for (const auto& r : requests) {
         SCOPED_TRACE(describe(r));
         SDPAOclTilingInfo xe3, xe3p;
         const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, r, xe3);
         ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, xe3p));
-        if (ok3) {
+        if (!ok3) {
+            continue;
+        }
+        const size_t d_max = pow2_ceil(r.k_head_size);
+        if (xe3p_has_own_setting(r)) {
+            own++;
+            EXPECT_FALSE(same_tiling(xe3, xe3p)) << "Xe3p's own tiling should differ from Xe3's here";
+            EXPECT_NE(xe3p.flags & grf512_bit, 0U);
+            EXPECT_LE(xe3p.sg_per_wg, 16);
+            expect_valid_tiling(xe3p, d_max, 128u * 1024);
+            if (r.stage == SDPAOclTilingStage::pa_mixed) {
+                EXPECT_EQ(xe3p.kq_wg_tile_queries, d_max <= 128 ? 128 : (r.few_heads ? 32 : 64));
+            }
+        } else {
             EXPECT_TRUE(same_tiling(xe3, xe3p));
+            EXPECT_EQ(xe3p.flags & grf512_bit, 0U);
+        }
+    }
+    EXPECT_GT(own, 0u);
+}
+
+// make_problem()'s PA MIXED head-count rules at their boundaries and one head above, and the Xe3p MIXED query tile they
+// give: few_heads while a 256-token chunk in 32-query workgroups of 16 subgroups is at most EUs * 4 threads, many_heads
+// once one in 128-query workgroups is more than EUs * 2.
+TEST(SdpaOclTiling, PaMixedHeadRuleBoundaries) {
+    struct boundary {
+        size_t eus, few_max, many_min;
+    };
+    for (const auto& b : std::vector<boundary>{{64, 2, 5}, {160, 5, 11}, {512, 16, 33}}) {
+        for (const size_t heads : {b.few_max, b.few_max + 1, b.many_min - 1, b.many_min}) {
+            SCOPED_TRACE("eus " + std::to_string(b.eus) + " heads " + std::to_string(heads));
+            SDPAOclTilingRequest r;
+            r.stage = SDPAOclTilingStage::pa_mixed;
+            r.few_heads = sdpa_ocl_pa_mixed_few_heads(heads, b.eus);
+            r.many_heads = sdpa_ocl_pa_mixed_many_heads(heads, b.eus);
+            EXPECT_EQ(r.few_heads, heads <= b.few_max);
+            EXPECT_EQ(r.many_heads, heads >= b.many_min);
+            for (const size_t h : {128, 256}) {
+                r.k_head_size = h;
+                r.v_head_size = h;
+                SDPAOclTilingInfo t;
+                ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, t));
+                if (h == 128) {
+                    EXPECT_EQ(t.kq_wg_tile_queries, heads >= b.many_min ? 128 : 64);
+                } else {
+                    EXPECT_EQ(t.kq_wg_tile_queries, heads <= b.few_max ? 32 : 64);
+                }
+            }
         }
     }
 }

@@ -102,8 +102,8 @@ std::optional<BiasAddMatch> find_absorbable_bias_adds(const std::vector<std::sha
         if (targets.size() != 1) {
             return std::nullopt;
         }
-        auto* add_node = targets.begin()->get_node();
-        if (!ov::is_type<ov::op::v1::Add>(add_node)) {
+        auto* add_node = ov::as_type<ov::op::v1::Add>(targets.begin()->get_node());
+        if (!add_node || add_node->get_autob().m_type != ov::op::AutoBroadcastType::NUMPY) {
             return std::nullopt;
         }
         const size_t bias_idx = (add_node->input_value(0) == fc->output(0)) ? 1 : 0;
@@ -236,7 +236,7 @@ bool is_gated_mlp_pair(const std::shared_ptr<op::FullyConnectedCompressed>& fc0,
         return false;
     }
     const size_t n_axis = fc0->get_transpose_b() ? 0 : 1;
-    if (w0_ps[n_axis].get_length() != w1_ps[n_axis].get_length()) {
+    if (w0_ps[n_axis].get_length() == 2 || w0_ps[n_axis].get_length() != w1_ps[n_axis].get_length()) {
         return false;
     }
     const auto& out0_ps = fc0->get_output_partial_shape(0);
@@ -277,8 +277,10 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         min_num_fcs_to_fuse = 2;
     }
     auto is_target_pattern = [min_num_fcs_to_fuse, fuse_2fc_gated_mlp](const Output<Node>& output) {
-        const size_t max_num_fcs_to_fuse = 3;
-        // Currently this pass targets only compressed FCs (QKV / gated MLP) on dynamic generative models
+        // Four covers the qkv, z, a and b projections of a linear-attention layer, or Q, K and V next to an indexer query, all
+        // reading one input. Larger groups are not fused.
+        const size_t max_num_fcs_to_fuse = 4;
+        // Currently this pass targets only compressed FCs (such projection groups) on dynamic generative models
         // inputs: input, weight, bias, scale, [zp]
         // Bias/scale/zp are constant or none
         // if it is not constant, the only allowed cases are Constant => convert/transpose

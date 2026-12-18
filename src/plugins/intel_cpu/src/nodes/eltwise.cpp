@@ -1189,19 +1189,17 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
 }
 
 bool Eltwise::canFuseConvert(const NodePtr& convertNode) {
-    if (none_of(convertNode->getOriginalOutputPrecisionAtPort(0),
-                ov::element::i8,
-                ov::element::u8,
-                ov::element::f16,
-                ov::element::bf16,
-                ov::element::f32)) {
+    const auto src = convertNode->getOriginalInputPrecisionAtPort(0);
+    const auto dst = convertNode->getOriginalOutputPrecisionAtPort(0);
+    if (none_of(dst, ov::element::i8, ov::element::u8, ov::element::f16, ov::element::bf16, ov::element::f32)) {
+        return false;
+    }
+    if (src == ov::element::i32 && any_of(dst, ov::element::i8, ov::element::u8)) {
+        // The ARM64 fused store rounds large i32 values through f32 and clamps negative values to zero for u8.
         return false;
     }
     // Convert can be fused into Eltwise only if jit implementation is supported
-    return EltwiseJitExecutor::supports(m_attrs,
-                                        inputShapes.front().getRank(),
-                                        {},
-                                        {convertNode->getOriginalOutputPrecisionAtPort(0)});
+    return EltwiseJitExecutor::supports(m_attrs, inputShapes.front().getRank(), {}, {dst});
 }
 
 }  // namespace ov::intel_cpu::node
