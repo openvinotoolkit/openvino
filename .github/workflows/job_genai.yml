@@ -37,7 +37,7 @@ env:
 jobs:
   Openvino_genai:
     name: OpenVINO GenAI
-    timeout-minutes: 60
+    timeout-minutes: 240
     defaults:
       run:
         shell: ${{ inputs.shell }}

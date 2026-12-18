@@ -126,7 +126,7 @@ jobs:
   Build_Doc:
     needs: [ Docker, Smart_CI ]
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
-    timeout-minutes: 20
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash

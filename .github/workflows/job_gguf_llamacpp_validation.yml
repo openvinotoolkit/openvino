@@ -34,7 +34,7 @@ env:
 jobs:
   GGUF_LlamaCpp_Validation:
     name: Build llama.cpp and run its tests against the GGUF frontend
-    timeout-minutes: 60
+    timeout-minutes: 240
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}

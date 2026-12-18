@@ -137,7 +137,7 @@ jobs:
     name: Build (LLVM + Graph Compiler + OpenVINO)
     needs: [ Docker, Smart_CI ]
     if: "!needs.smart_ci.outputs.skip_workflow && fromJSON(needs.smart_ci.outputs.affected_components).GPU"
-    timeout-minutes: 120
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash

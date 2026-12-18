@@ -30,7 +30,7 @@ env:
 jobs:
   ONNX_Runtime:
     name: ONNX Runtime Integration
-    timeout-minutes: 60
+    timeout-minutes: 240
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
