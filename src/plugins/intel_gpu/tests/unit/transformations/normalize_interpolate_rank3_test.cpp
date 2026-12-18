@@ -53,7 +53,13 @@ std::shared_ptr<ov::Model> getModel(const Config& config) {
         parameters.push_back(parameter);
         shape_values = parameter;
     }
-    ov::Output<ov::Node> axes_input = Constant::create(ov::element::i64, {config.axes.size()}, config.axes);
+    auto normalized_axes = config.axes;
+    for (auto& axis : normalized_axes) {
+        if (axis < 0) {
+            axis += 3;
+        }
+    }
+    ov::Output<ov::Node> axes_input = Constant::create(ov::element::i64, {normalized_axes.size()}, normalized_axes);
     if (config.runtime_axes) {
         auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{config.axes.size()});
         parameter->output(0).set_names({"resize_axes"});
@@ -74,6 +80,11 @@ std::shared_ptr<ov::Model> getModel(const Config& config) {
         ov::Output<ov::Node> scales = scales_mode ? shape_values : unused;
         output = config.implicit_axes ? std::make_shared<ov::op::v4::Interpolate>(data, sizes, scales, config.attrs)
                                       : std::make_shared<ov::op::v4::Interpolate>(data, sizes, scales, axes_input, config.attrs);
+    }
+    if (normalized_axes != config.axes) {
+        auto axes = Constant::create(ov::element::i64, {config.axes.size()}, config.axes);
+        axes->output(0).set_names({"resize_axes"});
+        output->set_argument(config.v11 ? 2 : 3, axes);
     }
     output->set_friendly_name("interpolate");
     output->output(0).set_names({"interpolated_data"});
@@ -111,6 +122,11 @@ std::vector<Config> positive_cases() {
         const auto prefix = v11 ? "V11_" : "V4_";
         Config last_axis(std::string(prefix) + "LastAxis");
         last_axis.v11 = v11;
+        cases.push_back(last_axis);
+        auto negative_axis = last_axis;
+        negative_axis.name = std::string(prefix) + "NegativeAxis";
+        negative_axis.axes = {-1};
+        cases.push_back(negative_axis);
         auto dynamic = last_axis;
         dynamic.name = std::string(prefix) + "DynamicDimensions";
         dynamic.shape = {-1, 18, -1};
@@ -193,6 +209,11 @@ std::vector<Config> negative_cases() {
     config.attrs.pads_end[2] = 1;
     add("PadEnd", config);
     config = base;
+    config.v11 = true;
+    config.attrs.pads_begin[2] = 1;
+    config.attrs.pads_end[2] = 1;
+    add("V11_NonZeroPads", config);
+    config = base;
     config.axes = {0, 1, 2};
     config.values = {2, 1, 160};
     add("ResizedBatch", config);
@@ -201,6 +222,8 @@ std::vector<Config> negative_cases() {
     config = base;
     config.axes = {1};
     add("NotLastAxis", config);
+    config.v11 = true;
+    add("V11_NotLastAxis", config);
     config = base;
     config.axes = {0, 0, 2};
     config.values = {1, 1, 160};
