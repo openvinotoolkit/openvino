@@ -46,7 +46,7 @@ public:
 };
 
 // The device as the megakernels use it: memory the device can address, and kernels. The NPU is one implementation
-// (npuDeviceFactory); the Package, Session and the kernel contract know only this interface.
+// (gc_npu_device.hpp); the Package, Session and the kernel contract know only this interface.
 class GraphDevice {
 public:
     virtual ~GraphDevice() = default;
@@ -72,8 +72,5 @@ public:
 
 // The device a manifest asks for, by its geometry and CMX budget.
 using DeviceFactory = std::function<std::unique_ptr<GraphDevice>(const GraphSpec&)>;
-
-// The NPU: each kernel is compiled once into a one-op ExternalKernel graph by the NPU compiler, through `core`.
-DeviceFactory npuDeviceFactory(ov::ICore* core);
 
 }  // namespace intel_npu::megakernel

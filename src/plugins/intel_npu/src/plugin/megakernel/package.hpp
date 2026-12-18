@@ -23,7 +23,7 @@ namespace intel_npu::megakernel {
 // what is a conversation's own (KV cache, token buffers, position) belongs to the request.
 class Package final {
 public:
-    // Reads the model.json in `directory`, creates the device with `makeDevice` (npuDeviceFactory for the NPU), compiles
+    // Reads the model.json in `directory`, creates the device with `makeDevice` (gcNpuDeviceFactory for the NPU), compiles
     // the kernels and loads the weights.
     Package(const std::filesystem::path& directory, const DeviceFactory& makeDevice);
     Package(const Package&) = delete;

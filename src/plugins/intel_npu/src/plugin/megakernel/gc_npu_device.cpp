@@ -5,7 +5,7 @@
 // The NPU as a GraphDevice. It launches only kernels linked with the Generic Compute kernel wrapper: the control block,
 // the runtime memory and the .arg.data windows below are that wrapper's ABI (kernel_wrapper_defines.hpp).
 
-#include "megakernel/graph_device.hpp"
+#include "megakernel/gc_npu_device.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -406,7 +406,7 @@ std::unique_ptr<GraphLaunch> NpuKernel::createLaunch() {
 
 }  // namespace
 
-DeviceFactory npuDeviceFactory(ov::ICore* core) {
+DeviceFactory gcNpuDeviceFactory(ov::ICore* core) {
     return [core](const GraphSpec& spec) -> std::unique_ptr<GraphDevice> {
         GraphSpec withCore = spec;
         withCore.core = core;
