@@ -6,6 +6,7 @@
 
 #include <string_view>
 
+#include "gated_delta_net_jit_utils.hpp"
 #include "intel_gpu/primitives/paged_gated_delta_net.hpp"
 #include "paged_gated_delta_net_jit_utils.hpp"
 #include "primitive_ocl_base.hpp"
@@ -172,6 +173,7 @@ protected:
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
         const auto state_type = params.get_input_layout(paged_gated_delta_net::RECURRENT_STATE_TABLE).data_type;
+        jit.make("MAX_ROUND_STATE_TOKENS", gated_delta_net_jit::max_round_state_tokens);
         jit.make("ROUND_STATE", state_type == ov::element::f16 || state_type == ov::element::bf16);
         jit.make("PGDN_FUSED_GATE", desc->fused_gate ? 1 : 0);
 

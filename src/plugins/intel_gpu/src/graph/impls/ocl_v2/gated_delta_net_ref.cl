@@ -370,7 +370,7 @@ KERNEL(gated_delta_net_ref)
 #endif
 
 #if ROUND_STATE
-    if (T_len <= 4) {
+    if (T_len <= MAX_ROUND_STATE_TOKENS) {
         for (int t = 0; t < T_len; t++) {
             TOKEN_STEP(1)
         }
