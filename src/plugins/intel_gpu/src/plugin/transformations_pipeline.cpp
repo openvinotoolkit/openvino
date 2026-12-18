@@ -197,6 +197,7 @@
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
+#include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/normalize_l2_decomposition.hpp"
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
@@ -1323,6 +1324,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
         if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
             manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+            manager.register_pass<ov::pass::MarkSumDivCount>();
             manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
         }
 

@@ -1,0 +1,48 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#pragma once
+
+#include "openvino/pass/matcher_pass.hpp"
+#include "transformations_visibility.hpp"
+
+namespace ov {
+namespace pass {
+
+/**
+ * @ingroup ov_transformation_common_api
+ * @brief MarkSumDivCount keeps a mean computed as a sum divided by a count or a length in fp32: sum(x * mask, 1) /
+ * mask.sum(1) (HF ModernBERT, wav2vec2 heads) or x.sum(1) / x.shape[1]. The sum grows with the length and can exceed
+ * the fp16 range although the mean does not. With a static length, ConvertDivideWithConstant turns the division into
+ * a Multiply by c = 1 / L.
+ *
+ *        X           divisor                     X
+ *        │              │                        │
+ *   ReduceSum*     [Convert*]             ReduceSum*    Constant* c [-> Convert*]
+ *        └──── Divide* ─┘                        └─── Multiply* ───┘
+ *
+ * - ReduceSum: f32 only: ConvertPrecision f32 -> f16 changes only f32, a mark on another type would only make
+ *   AlignMixedFP32FP16Types insert no-op Converts.
+ * - Divide: any divisor matches; only a Convert of it is marked.
+ * - Multiply: c is a floating-point single value with |c| < 1 (negative allowed: a negated mean); with |c| >= 1 the
+ *   product overflows whenever the sum does.
+ * - ReduceSum and the root: the overflow is in the sum, and the root reads it.
+ * - Convert of the divisor: unmarked, ConvertPrecision would make it output f16, where a count above 2048 is not exact.
+ * - Constant c (and its decompression Convert): 1 / L is subnormal in fp16 from L = 16385.
+ *
+ * The CPU and GPU plugins register it between MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types: after
+ * the mark propagation of the model and of all its bodies, so the marks spread neither up the residual stream nor
+ * down, and before the Converts are inserted around the marked nodes. Bodies are visited by the usual GraphRewrite
+ * recursion.
+ * Out of scope: a product before the sum that overflows by itself (non-0/1 weights: only the sum is kept); a shape op
+ * between the sum and the root (no match) or between the divisor Convert and the root (the Convert is not marked).
+ */
+class TRANSFORMATIONS_API MarkSumDivCount : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("MarkSumDivCount");
+    MarkSumDivCount();
+};
+
+}  // namespace pass
+}  // namespace ov

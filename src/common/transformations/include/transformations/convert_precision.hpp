@@ -66,8 +66,8 @@ class TRANSFORMATIONS_API ConvertPrecision;
  *     LessEqual
  *
  * If keep_precision_sensitive_in_fp32 is set, the nodes marked with disable_conversion are kept in their precision.
- * The pass doesn't mark them itself: for f32 -> f16 conversion run MarkSugraphsToKeepInMixedPrecision and
- * AlignMixedFP32FP16Types before it.
+ * The pass doesn't mark them itself: for f32 -> f16 conversion run MarkSugraphsToKeepInMixedPrecision,
+ * MarkSumDivCount and AlignMixedFP32FP16Types before it.
  */
 
 struct EnumClassHash {

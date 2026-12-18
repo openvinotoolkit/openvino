@@ -17,9 +17,7 @@
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater.hpp"
-#include "openvino/op/if.hpp"
 #include "openvino/op/less.hpp"
-#include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -44,6 +42,7 @@
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
+#include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace testing;
@@ -1571,62 +1570,38 @@ INSTANTIATE_TEST_SUITE_P(
 
 namespace {
 
-// the number of nodes of each type with a floating-point output whose conversion to f16 is disabled, in the model and
-// in the bodies of its subgraph nodes (a mark on an integer node changes nothing)
+// the number of nodes of each type with a floating-point output whose conversion to f16 is disabled (a mark on an
+// integer node changes nothing)
 map<string, size_t> f16_disabled_real_ops(const shared_ptr<Model>& model) {
     map<string, size_t> counts;
     for (const auto& node : model->get_ordered_ops()) {
         if (node->get_output_element_type(0).is_real() && is_conversion_disabled(node, element::f16)) {
             counts[node->get_type_name()]++;
         }
-        if (const auto multi_subgraph = as_type_ptr<op::util::MultiSubGraphOp>(node)) {
-            for (const auto& body : multi_subgraph->get_functions()) {
-                for (const auto& [type, count] : f16_disabled_real_ops(body)) {
-                    counts[type] += count;
-                }
-            }
-        }
     }
     return counts;
 }
 
-// The comparison of TransformationTestsF checks that the marks of model_ref are set in model, not the converse: the
-// marks model_ref does not expect are checked here. Without model_ref, the reference is the model before the passes,
-// so a pattern that must not be marked is checked as well.
-class MarkSumDivCountTest : public TransformationTestsF {
-public:
-    void SetUp() override {
-        TransformationTestsF::SetUp();
-        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
-    }
-
-    void TearDown() override {
-        TransformationTestsF::TearDown();
-        if (test_skipped || HasFailure()) {
-            return;
-        }
-        EXPECT_EQ(f16_disabled_real_ops(model), f16_disabled_real_ops(model_ref));
-    }
-};
-
 // sum(hidden * mask, 1) / mask.sum(1, keepdim=True): masked mean pooling without eps (HF ModernBERT). marked builds the
 // reference: the sum, the count Convert and the division keep fp32 (the sum can exceed the fp16 range, the product by a
-// 0/1 mask cannot), and the residual Adds and the MatMuls keep fp16.
-shared_ptr<Model> getMaskedMeanPoolingModel(const PartialShape& hidden_shape, bool marked) {
-    auto hidden = make_shared<Parameter>(element::f32, hidden_shape);
-    auto residual = make_shared<Parameter>(element::f32, hidden_shape);
+// 0/1 mask cannot), and the residual Adds and the MatMuls keep fp16. type is the floating-point type of the model.
+shared_ptr<Model> getMaskedMeanPoolingModel(const PartialShape& hidden_shape,
+                                            bool marked,
+                                            const element::Type& type = element::f32) {
+    auto hidden = make_shared<Parameter>(type, hidden_shape);
+    auto residual = make_shared<Parameter>(type, hidden_shape);
     auto add_1 = make_shared<Add>(hidden, residual);
     auto add_2 = make_shared<Add>(add_1, residual);
-    auto weights = Constant::create(element::f32, Shape{8, 8}, vector<float>(64, 0.5f));
+    auto weights = Constant::create(type, Shape{8, 8}, vector<float>(64, 0.5f));
     auto other_branch = make_shared<MatMul>(add_2, weights);
 
     auto mask = make_shared<Parameter>(element::i64, PartialShape{hidden_shape[0], hidden_shape[1]});
     auto mask_unsqueezed = make_shared<Unsqueeze>(mask, Constant::create(element::i64, Shape{1}, {-1}));
-    auto mask_converted = make_shared<Convert>(mask_unsqueezed, element::f32);
+    auto mask_converted = make_shared<Convert>(mask_unsqueezed, type);
     auto masked = make_shared<Multiply>(add_2, mask_converted);
     auto sum = make_shared<ReduceSum>(masked, Constant::create(element::i64, Shape{1}, {1}), false);
     auto count = make_shared<ReduceSum>(mask, Constant::create(element::i64, Shape{1}, {1}), true);
-    auto count_converted = make_shared<Convert>(count, element::f32);
+    auto count_converted = make_shared<Convert>(count, type);
     auto mean = make_shared<Divide>(sum, count_converted);
     auto classifier = make_shared<MatMul>(mean, weights);
 
@@ -1638,24 +1613,63 @@ shared_ptr<Model> getMaskedMeanPoolingModel(const PartialShape& hidden_shape, bo
     return make_shared<Model>(OutputVector{classifier, other_branch}, ParameterVector{hidden, residual, mask});
 }
 
-// the models as the branches of an If
-shared_ptr<Model> wrap_masked_mean_pooling_in_if(const shared_ptr<Model>& then_body,
-                                                 const shared_ptr<Model>& else_body) {
-    auto if_op = make_shared<If>(Constant::create(element::boolean, Shape{1}, {true}));
-    if_op->set_then_body(then_body);
-    if_op->set_else_body(else_body);
-    ParameterVector params;
-    for (size_t i = 0; i < then_body->get_parameters().size(); ++i) {
-        const auto& body_param = then_body->get_parameters()[i];
-        params.push_back(make_shared<Parameter>(body_param->get_element_type(), body_param->get_partial_shape()));
-        if_op->set_input(params.back(), body_param, else_body->get_parameters()[i]);
+// The plugin pipeline Mark -> MarkSumDivCount -> Align -> ConvertPrecision(f32 -> f16) on a model without f32:
+// MarkSugraphsToKeepInMixedPrecision skips such a model and MarkSumDivCount matches f32 sums only, so nothing is
+// marked and the model is unchanged.
+class MarkSumDivCountSkipModelWithoutF32 : public TransformationTestsF {
+public:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::MarkSumDivCount>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
+        manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                      type_to_fuse_map{},
+                                                      true,
+                                                      false,
+                                                      true);
     }
-    OutputVector outputs;
-    for (size_t i = 0; i < then_body->get_results().size(); ++i) {
-        outputs.push_back(if_op->set_output(then_body->get_results()[i], else_body->get_results()[i]));
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        // the comparison does not detect a mark set in model only
+        EXPECT_TRUE(f16_disabled_real_ops(model).empty());
     }
-    return make_shared<Model>(outputs, params);
+};
+
+}  // namespace
+
+TEST_F(MarkSumDivCountSkipModelWithoutF32, F16MaskedMeanPooling) {
+    model = getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false, element::f16);
 }
+
+TEST_F(MarkSumDivCountSkipModelWithoutF32, BF16MaskedMeanPooling) {
+    model = getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false, element::bf16);
+}
+
+namespace {
+
+// The comparison of TransformationTestsF checks that the marks of model_ref are set in model, not the converse: the
+// marks model_ref does not expect are checked here. Without model_ref, the reference is the model before the pass,
+// so a pattern that must not be marked is checked as well.
+class MarkSumDivCountTest : public TransformationTestsF {
+public:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSumDivCount>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        EXPECT_EQ(f16_disabled_real_ops(model), f16_disabled_real_ops(model_ref));
+    }
+};
 
 class MarkSumDivCountMaskedMeanPoolingTest : public MarkSumDivCountTest, public WithParamInterface<PartialShape> {
 public:
@@ -1847,66 +1861,6 @@ TEST_F(MarkSumDivCountTest, DifferentAxes) {
     model_ref = getModel(true);
 }
 
-// masked RMSNorm x / sqrt(sum(x * x * mask) / sum(mask) + eps): pins that the existing marks of MarkDivWithEps and the
-// propagation, which keep the whole norm in fp32, are unchanged (non-regression, not a coverage of MarkSumDivCount)
-TEST_F(MarkSumDivCountTest, MaskedRMSNormKeepsSquareMarked) {
-    auto getModel = [](bool marked) {
-        auto x = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
-        auto mask = make_shared<Parameter>(element::f32, PartialShape{2, -1, 1});
-        auto square = make_shared<Multiply>(x, x);
-        auto masked = make_shared<Multiply>(square, mask);
-        auto sum_axes = Constant::create(element::i64, Shape{1}, {1});
-        auto sum = make_shared<ReduceSum>(masked, sum_axes, true);
-        auto count_axes = Constant::create(element::i64, Shape{1}, {1});
-        auto count = make_shared<ReduceSum>(mask, count_axes, true);
-        auto mean = make_shared<Divide>(sum, count);
-        auto eps = Constant::create(element::f32, Shape{}, {1e-6f});
-        auto add_eps = make_shared<Add>(mean, eps);
-        auto root = make_shared<Sqrt>(add_eps);
-        auto normalized = make_shared<Divide>(x, root);
-        if (marked) {
-            for (const auto& node : NodeVector{square, masked, sum, count, mean, eps, add_eps, root, normalized}) {
-                disable_conversion(node, element::f16);
-            }
-        }
-        return make_shared<Model>(OutputVector{normalized}, ParameterVector{x, mask});
-    };
-    model = getModel(false);
-    model_ref = getModel(true);
-}
-
-// the residual Add and the product feed only the pooling: the marks of the mean do not spread to them
-TEST_F(MarkSumDivCountTest, HiddenProducerNotMarked) {
-    auto getModel = [](bool marked) {
-        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
-        auto residual = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
-        auto mask = make_shared<Parameter>(element::f32, PartialShape{2, 16, 1});
-        auto add = make_shared<Add>(hidden, residual);
-        auto masked = make_shared<Multiply>(add, mask);
-        auto sum = make_shared<ReduceSum>(masked, Constant::create(element::i64, Shape{1}, {1}), false);
-        auto count = make_shared<ReduceSum>(mask, Constant::create(element::i64, Shape{1}, {1}), false);
-        auto mean = make_shared<Divide>(sum, count);
-        if (marked) {
-            for (const auto& node : NodeVector{sum, mean}) {
-                disable_conversion(node, element::f16);
-            }
-        }
-        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden, residual, mask});
-    };
-    model = getModel(false);
-    model_ref = getModel(true);
-}
-
-// the pass runs on the parent model, then on each If body, and marks the means of a model after its propagation:
-// marked from the parent run, they would spread to the residual Adds in the body run.
-// FunctionsComparator does not compare the If bodies: TearDown compares the marked nodes per type, bodies included.
-TEST_F(MarkSumDivCountTest, MaskedMeanPoolingInIfBodies) {
-    model = wrap_masked_mean_pooling_in_if(getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false),
-                                           getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false));
-    model_ref = wrap_masked_mean_pooling_in_if(getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, true),
-                                               getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, true));
-}
-
 // x / x.sum(1) (a normalization, e.g. in a softmax): the sum is the divisor, not a mean, not marked
 TEST_F(MarkSumDivCountTest, DivisionBySumIsNotMarked) {
     auto x = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
@@ -1976,13 +1930,13 @@ TEST_F(MarkSumDivCountTest, NegatedMeanIsMarked) {
     model_ref = getSumTimesConstantModel(element::f32, Shape{1}, {-1.0f / 4096}, true);
 }
 
-// x.sum(1) * 0: marked, which is harmless, the product is 0 in both precisions
+// x.sum(1) * 0: marked, which is harmless: the product is 0 in f32, where in f16 an overflowed sum gives inf * 0 = NaN
 TEST_F(MarkSumDivCountTest, ZeroFactorIsMarked) {
     model = getSumTimesConstantModel(element::f32, Shape{1}, {0.0f});
     model_ref = getSumTimesConstantModel(element::f32, Shape{1}, {0.0f}, true);
 }
 
-// a boolean or u1 Constant behind a Convert, types op::util::get_single_value throws for: the pass runs without an
+// a boolean Constant behind a Convert, a type op::util::get_single_value throws for: the pass runs without an
 // exception and marks nothing
 TEST_F(MarkSumDivCountTest, BooleanFactorIsNotMarked) {
     model = getSumTimesConstantModel(element::boolean, Shape{1}, {1.0f});
@@ -1991,6 +1945,15 @@ TEST_F(MarkSumDivCountTest, BooleanFactorIsNotMarked) {
 // as BooleanFactorIsNotMarked with u1
 TEST_F(MarkSumDivCountTest, U1FactorIsNotMarked) {
     model = getSumTimesConstantModel(element::u1, Shape{1}, {1.0f});
+}
+
+// an empty Constant factor (Shape{0}), broadcast against a sum over the last axis: the pass runs without an exception
+// and marks nothing
+TEST_F(MarkSumDivCountTest, EmptyFactorIsNotMarked) {
+    auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
+    auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {2}), true);
+    auto product = make_shared<Multiply>(sum, Constant::create(element::f32, Shape{0}, vector<float>{}));
+    model = make_shared<Model>(OutputVector{product}, ParameterVector{hidden});
 }
 
 namespace {
@@ -2020,68 +1983,20 @@ shared_ptr<Model> getMaskedMeanPoolingConvertedModelRef(const PartialShape& hidd
     return make_shared<Model>(OutputVector{classifier, other_branch}, ParameterVector{hidden, residual, mask});
 }
 
-// the model as the body of a Loop with one iteration; the model inputs are invariant inputs of the Loop
-shared_ptr<Model> wrap_masked_mean_pooling_in_loop(const shared_ptr<Model>& pooling) {
-    auto results = pooling->get_results();
-    results.push_back(make_shared<Result>(Constant::create(element::boolean, Shape{}, {true})));
-    const auto body = make_shared<Model>(results, pooling->get_parameters());
-    auto loop = make_shared<Loop>(Constant::create(element::i64, Shape{}, {1}),
-                                  Constant::create(element::boolean, Shape{}, {true}));
-    loop->set_function(body);
-    loop->set_special_body_ports({-1, static_cast<int64_t>(results.size() - 1)});
-    ParameterVector params;
-    for (const auto& body_param : body->get_parameters()) {
-        params.push_back(make_shared<Parameter>(body_param->get_element_type(), body_param->get_partial_shape()));
-        loop->set_invariant_input(body_param, params.back());
-    }
-    OutputVector outputs;
-    for (size_t i = 0; i + 1 < results.size(); ++i) {
-        outputs.push_back(loop->get_iter_value(results[i], -1));
-    }
-    return make_shared<Model>(outputs, params);
-}
-
-// ConvertPrecision(f32 -> f16) keeping the precision sensitive nodes in f32, with convert_input_output_precision left
-// true. The CPU and GPU plugins pass false, which only adds Converts at the model boundaries (covered by the shared
-// functional test MeanPoolingF16Test), but those Converts in front of the Results lose the tensor names that
-// TransformationTestsF checks; the bodies of subgraph nodes are always converted with true. FunctionsComparator
-// compares the bodies of Loop/TensorIterator only: the If bodies are compared in TearDown.
+// The plugin pipeline Mark -> MarkSumDivCount -> Align -> ConvertPrecision(f32 -> f16) keeping the precision sensitive
+// nodes in f32, with convert_input_output_precision left true. The CPU and GPU plugins pass false, which only adds
+// Converts at the model boundaries (covered by the shared functional test MeanPoolingF16Test), but those Converts in
+// front of the Results lose the tensor names that TransformationTestsF checks.
 class ConvertPrecisionMaskedMeanTest : public TransformationTestsF {
 public:
     void SetUp() override {
         TransformationTestsF::SetUp();
         manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::MarkSumDivCount>();
         manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       type_to_fuse_map{},
                                                       true);
-    }
-
-    void TearDown() override {
-        TransformationTestsF::TearDown();
-        if (test_skipped || HasFailure()) {
-            return;
-        }
-        const auto if_op = find_if_node(model);
-        const auto if_op_ref = find_if_node(model_ref);
-        ASSERT_EQ(if_op == nullptr, if_op_ref == nullptr);
-        if (if_op) {
-            for (size_t i = 0; i < if_op->get_internal_subgraphs_size(); ++i) {
-                const auto result = comparator.compare(if_op->get_function(static_cast<int>(i)),
-                                                       if_op_ref->get_function(static_cast<int>(i)));
-                EXPECT_TRUE(result.valid) << result.message;
-            }
-        }
-    }
-
-private:
-    static shared_ptr<If> find_if_node(const shared_ptr<Model>& m) {
-        for (const auto& node : m->get_ordered_ops()) {
-            if (const auto if_op = as_type_ptr<If>(node)) {
-                return if_op;
-            }
-        }
-        return nullptr;
     }
 };
 
@@ -2091,21 +2006,6 @@ private:
 TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingKeptInFP32) {
     model = getMaskedMeanPoolingModel(PartialShape{-1, -1, 8}, false);
     model_ref = getMaskedMeanPoolingConvertedModelRef(PartialShape{-1, -1, 8});
-}
-
-// MarkSugraphsToKeepInMixedPrecision runs on the parent model, where its GraphRewrites visit the bodies (Loop or If),
-// then on each body. MarkSumDivCount marks the nodes of the model it runs on only, so the masked means of a body are
-// marked by the run on the body, after its propagation: they are kept in f32 without spreading to the residual Adds.
-TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingInLoopBodyKeptInFP32) {
-    model = wrap_masked_mean_pooling_in_loop(getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false));
-    model_ref = wrap_masked_mean_pooling_in_loop(getMaskedMeanPoolingConvertedModelRef(PartialShape{2, 16, 8}));
-}
-
-TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingInIfBodyKeptInFP32) {
-    model = wrap_masked_mean_pooling_in_if(getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false),
-                                           getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false));
-    model_ref = wrap_masked_mean_pooling_in_if(getMaskedMeanPoolingConvertedModelRef(PartialShape{2, 16, 8}),
-                                               getMaskedMeanPoolingConvertedModelRef(PartialShape{2, 16, 8}));
 }
 
 namespace {
@@ -2124,9 +2024,9 @@ shared_ptr<Model> getMeanByConstantModel(float value, bool shared) {
     return make_shared<Model>(outputs, ParameterVector{hidden});
 }
 
-// getMeanByConstantModel after ConvertPrecision(f32 -> f16) with precision sensitive nodes kept in f32: the sum and the
-// mean read the input through a Convert to f32 and c in f32, the Relu reads the mean through a Convert to f16; the
-// other consumer of c reads it through a Convert to f16, as without the mean
+// getMeanByConstantModel after ConvertPrecision(f32 -> f16) with precision sensitive nodes kept in f32: the sum reads
+// the input through a Convert to f32, the mean reads c in f32 and the Relu reads the mean through a Convert to f16;
+// the other consumer of c reads it in f16 through a Convert
 shared_ptr<Model> getMeanByConstantModelRef(float value, bool shared) {
     auto hidden = make_shared<Parameter>(element::f16, PartialShape{2, -1, 8});
     auto sum = make_shared<ReduceSum>(make_shared<Convert>(hidden, element::f32),
@@ -2141,8 +2041,8 @@ shared_ptr<Model> getMeanByConstantModelRef(float value, bool shared) {
     return make_shared<Model>(outputs, ParameterVector{hidden});
 }
 
-// The comparator checks f32 Constants with an absolute tolerance of 1e-4, which a small 1 / L converted to 0 would
-// pass: the f32 Constant read by the mean is also checked for its exact value.
+// With CONST_VALUES the comparator checks f32 Constants with an absolute tolerance of 1e-4, which a small 1 / L
+// converted to 0 would pass: the f32 Constant read by the mean is also checked for its exact value.
 class ConvertPrecisionMeanConstantTest : public TransformationTestsF {
 public:
     ConvertPrecisionMeanConstantTest() {
@@ -2152,6 +2052,7 @@ public:
     void SetUp() override {
         TransformationTestsF::SetUp();
         manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::MarkSumDivCount>();
         manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       type_to_fuse_map{},

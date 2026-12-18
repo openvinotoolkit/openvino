@@ -4,8 +4,6 @@
 
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 
-#include <cmath>
-
 #include "itt.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
@@ -401,61 +399,6 @@ public:
     }
 };
 
-/* MarkSumDivCount keeps a mean computed as a sum divided by a count or a length in fp32: sum(x * mask, 1) /
- * mask.sum(1) (HF ModernBERT, wav2vec2 heads) or x.sum(1) / x.shape[1]. The sum grows with the length and can exceed
- * the fp16 range although the mean does not. With a static length, ConvertDivideWithConstant turns the division into
- * a Multiply by c = 1 / L.
- *
- *        X           divisor                     X
- *        │              │                        │
- *   ReduceSum*     [Convert*]             ReduceSum*    Constant* c [-> Convert*]
- *        └──── Divide* ─┘                        └─── Multiply* ───┘
- *
- * - Divide: any divisor matches; only a Convert of it is marked.
- * - Multiply: c is a single value with |c| < 1 (negative allowed: a negated mean); with |c| >= 1 the product overflows
- *   whenever the sum does.
- * - ReduceSum and the root: the overflow is in the sum, and the root reads it.
- * - Convert of the divisor: it outputs f32 directly, and a count above 2048 is not exact in fp16.
- * - Constant c (and its decompression Convert): 1 / L is subnormal in fp16 from L = 16385.
- * Applied after the mark propagation (see run_on_model), so the marks spread neither up the residual stream nor down.
- * Out of scope: a product before the sum that overflows by itself (non-0/1 weights: only the sum is kept), shape ops
- * between the sum or the divisor Convert and the root.
- */
-class MarkSumDivCount : public MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("MarkSumDivCount");
-    MarkSumDivCount() {
-        MATCHER_SCOPE(MarkSumDivCount);
-        auto sum = pattern::wrap_type<v1::ReduceSum>({pattern::any_input(), pattern::any_input()});
-        auto count_convert = pattern::optional<v0::Convert>(pattern::any_input());
-        auto divide = pattern::wrap_type<v1::Divide>({sum, count_convert});
-        auto inv_length = pattern::wrap_type<v0::Constant>([](const Output<Node>& output) {
-            // get_single_value throws for the other types and accepts only a Constant whose values are all equal
-            const auto& type = output.get_element_type();
-            if ((type != element::f32 && type != element::f16 && type != element::bf16 && type != element::f64) ||
-                shape_size(output.get_shape()) == 0)
-                return false;
-            // |c| < 1: with a factor of magnitude 1 or more the product overflows whenever the sum does
-            float value = 0.f;
-            return op::util::get_single_value(as_type_ptr<v0::Constant>(output.get_node_shared_ptr()), value) &&
-                   std::fabs(value) < 1.f;
-        });
-        auto inv_length_convert = pattern::optional<v0::Convert>(inv_length);
-        auto scale = pattern::wrap_type<v1::Multiply>({sum, inv_length_convert});
-
-        matcher_pass_callback callback = [=](pattern::Matcher& m) {
-            const auto& pm = m.get_pattern_map();
-            for (const auto& label : {sum, count_convert, inv_length, inv_length_convert}) {
-                if (pm.count(label))
-                    disable_conversion(pm.at(label), element::f16);
-            }
-            disable_conversion(m.get_match_root(), element::f16);
-            return false;  // only rt_info is changed
-        };
-        register_matcher(make_shared<pattern::Matcher>(divide | scale, matcher_name), callback);
-    }
-};
-
 class PropagateDownDisableSensitivityForQuantized : public MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("PropagateDownDisableSensitivityForQuantized");
@@ -556,17 +499,6 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
     // Mark nodes in ShapeOf subgraphs to keep in FP32
     REGISTER_PASS(manager, MarkPrecisionSensitiveShapeOfSubgraphs)
     manager.run_passes(m);
-
-    // After the propagation, as MarkPrecisionSensitiveShapeOfSubgraphs, so the marks of the means spread neither up the
-    // residual stream nor down. The model's own nodes only: each body is marked by its own run (process_subgraph in
-    // erase_temporary_markers_recursively). Assumes this pass runs once per model: a second run would propagate these
-    // marks.
-    if (!get_pass_config()->is_disabled<MarkSumDivCount>()) {
-        MarkSumDivCount mark_means;
-        mark_means.set_pass_config(get_pass_config());
-        for (const auto& node : m->get_ordered_ops())
-            mark_means.apply(node);
-    }
 
     erase_temporary_markers_recursively();
 
