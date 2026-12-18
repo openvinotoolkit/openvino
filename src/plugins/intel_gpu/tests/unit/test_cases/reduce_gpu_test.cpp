@@ -2347,6 +2347,62 @@ TEST(reduce_gpu, onednn_reduce_input_format_rank_mismatch_spatial_axis) {
     test_reduce_input_format_rank_mismatch(4);
 }
 
+// With keep_dims=false the output rank is lower than the input rank, which oneDNN does not accept, so
+// create() restores it. The primitive deserialized from the cache blob must rebuild the same descriptors:
+// load() used to skip the restoration and oneDNN rejected the 5D src / 4D dst pair when importing the blob.
+TEST(reduce_gpu, onednn_reduce_keep_dims_false_rank_restored_on_cache_load) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        return;
+
+    const int c = 8;
+    const int k = 3;
+    layout input_lay(ov::PartialShape{1, c, c, k, k}, data_types::bf16, format::bfzyx);
+    auto input_mem = engine.allocate_memory(input_lay);
+
+    std::vector<float> expected(c, 0.f);
+    {
+        cldnn::mem_lock<ov::bfloat16> input_ptr(input_mem, get_test_stream());
+        size_t idx = 0;
+        for (int f = 0; f < c; f++) {
+            for (int z = 0; z < c; z++) {
+                for (int y = 0; y < k; y++) {
+                    for (int x = 0; x < k; x++) {
+                        // Small integers keep the bf16 sums exact.
+                        const float val = static_cast<float>((f + z + y + x) % 4);
+                        input_ptr[idx++] = ov::bfloat16(val);
+                        expected[f] += val;
+                    }
+                }
+            }
+        }
+    }
+
+    topology topology;
+    topology.add(input_layout("input", input_mem->get_layout()));
+    topology.add(reduce("reduce", input_info("input"), reduce_mode::sum, {2, 3, 4}, false));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    ov::intel_gpu::ImplementationDesc reduce_impl = {format::bfyx, "", impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"reduce", reduce_impl}}));
+
+    cldnn::network::ptr network;
+    ASSERT_NO_THROW(network = get_network(engine, topology, config, get_test_stream_ptr(), true));
+    network->set_input_data("input", input_mem);
+
+    auto outputs = network->execute();
+    auto inst = network->get_primitive("reduce");
+    ASSERT_NE(inst->get_impl(), nullptr);
+    ASSERT_TRUE(inst->get_impl()->is_onednn()) << "test must run the oneDNN reduce impl";
+
+    cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> out_ptr(outputs.at("reduce").get_memory(), get_test_stream());
+    for (int f = 0; f < c; f++) {
+        ASSERT_EQ(static_cast<float>(out_ptr[f]), expected[f]) << "feature " << f;
+    }
+}
+
 // Regression test, natural-selection variant: oneDNN's ReduceImplementationManager
 // is only registered for shape_types::static_shape (see registry/reduce_impls.cpp), so a
 // dynamic-shape reduce node has no oneDNN candidate at compile time. But b_fs_yx_fsv16 (blocked)

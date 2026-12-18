@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 namespace cldnn {
 namespace onednn {
 
@@ -58,9 +59,8 @@ protected:
         return std::make_unique<reduction_onednn>(*this);
     }
 
-    static std::shared_ptr<dnnl::reduction::primitive_desc> get_reduction_primitive_descriptor(const kernel_impl_params& impl_params,
-                                                                                               const dnnl::primitive_attr& attr = dnnl::primitive_attr()) {
-        auto& engine = impl_params.prog->get_engine();
+    // Shared by create() and load() so a deserialized primitive builds the same descriptors as a freshly created one.
+    static std::pair<dnnl::memory::desc, dnnl::memory::desc> get_reduction_memory_descs(const kernel_impl_params& impl_params) {
         auto prim = impl_params.typed_desc<reduce>();
         auto input_layout = impl_params.get_input_layout(0);
         auto output_layout = impl_params.get_output_layout();
@@ -69,8 +69,15 @@ protected:
         // oneDNN reduction does not allow this. So this function reverts it.
         reorder_unreduced_axis_no_fusion(impl_params, input_layout, output_layout, prim->axes);
 
-        auto input_md = onednn::layout_to_memory_desc_blocked(input_layout, dnnl::memory::format_tag::undef);
-        auto output_md = onednn::layout_to_memory_desc_blocked(output_layout, dnnl::memory::format_tag::undef);
+        return {onednn::layout_to_memory_desc_blocked(input_layout, dnnl::memory::format_tag::undef),
+                onednn::layout_to_memory_desc_blocked(output_layout, dnnl::memory::format_tag::undef)};
+    }
+
+    static std::shared_ptr<dnnl::reduction::primitive_desc> get_reduction_primitive_descriptor(const kernel_impl_params& impl_params,
+                                                                                               const dnnl::primitive_attr& attr = dnnl::primitive_attr()) {
+        auto& engine = impl_params.prog->get_engine();
+        auto prim = impl_params.typed_desc<reduce>();
+        auto [input_md, output_md] = get_reduction_memory_descs(impl_params);
 
         float p = 0.F;
         float eps = 0.F;
@@ -132,8 +139,7 @@ public:
         dnnl::algorithm alg;
         ib >> make_data(&alg, sizeof(dnnl::algorithm));
 
-        auto input_md = onednn::layout_to_memory_desc_blocked(impl_params->get_input_layout(0), dnnl::memory::format_tag::undef);
-        auto output_md = onednn::layout_to_memory_desc_blocked(impl_params->get_output_layout(), dnnl::memory::format_tag::undef);
+        auto [input_md, output_md] = get_reduction_memory_descs(*impl_params);
 
         float p, eps;
         ib >> p >> eps;
