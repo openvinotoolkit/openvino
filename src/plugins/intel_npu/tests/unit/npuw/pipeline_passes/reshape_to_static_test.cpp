@@ -139,10 +139,8 @@ TEST_F(ReshapeToStaticPassTest, GenerateModelKVCacheShapeReflectsKVCacheSize) {
 // When NPUW_LLM_MAX_GENERATION_TOKEN_LEN=8:
 //   * input_ids in the generate model has shape {1, 8}
 //   * the largest (and here, only) variant's physical kv_size is padded by
-//     2 * max_generation_token_len (see create_generate_model_variants()): one window to
-//     restore the past buffer up to total_size, and one more so a full speculative-decoding
-//     draft batch can still be written even when only a few tokens of the response remain
-//     (the excess gets trimmed back down once the real acceptance count is known):
+//     2 * max_generation_token_len (see create_generate_model_variants()), so that past holds
+//     total_size - 1 + max_generation_token_len tokens plus one slot of alignment slack:
 //     physical kvcache_size = 192 + 2*8 = 208.
 //   * past_key_values seq dim = physical kvcache_size(208) - input_size(8) = 200
 TEST_F(ReshapeToStaticPassTest, MaxGenerationTokenLenDrivesGenerateInputShape) {

@@ -1154,31 +1154,15 @@ void ov::npuw::LLMInferRequest::update_kvcache_for(
 
         auto dst_tensor = request->get_tensor(in_ports.at(input_name));
         const auto& kv_dim = (output_name.find("value") != std::string::npos && v_transposed) ? 3u : kvcache_desc.dim;
-        const auto& dst_shape = dst_tensor->get_shape();
+        auto dst_slice = uu::make_tensor_slice(dst_tensor,
+                                               kv_dim,
+                                               kvcache_desc.num_stored_tokens - num_tokens,
+                                               kvcache_desc.num_stored_tokens);
         auto src_tensor = request->get_tensor(out_ports.at(output_name));
 
         // NOTE: Sometimes present kv layer can contain greater seq_len
         //       than was sent to be processed
         uint32_t src_seq_len = static_cast<uint32_t>(src_tensor->get_shape()[kv_dim]);
-        if (i == 0) {
-            LOG_INFO("[KVDBG] writeback dst: model=Model0 this=" << this << " input=" << input_name
-                                                                 << " dst_extent=" << dst_shape[kv_dim]
-                                                                 << " stored=" << kvcache_desc.num_stored_tokens
-                                                                 << " num_tokens=" << num_tokens
-                                                                 << " variant_idx=" << m_kvcache_variant_idx);
-        }
-        uint32_t start_pos = kvcache_desc.num_stored_tokens - num_tokens;
-        uint32_t end_pos = kvcache_desc.num_stored_tokens;
-        auto dst_slice = uu::make_tensor_slice(dst_tensor,
-                                               kv_dim,
-                                               start_pos,
-                                               end_pos);
-        if (i == 0) {
-            LOG_INFO("[KVDBG] writeback slices: dst=[" << start_pos << "," << end_pos << ") dst_extent="
-                                                        << dst_shape[kv_dim] << " src_seq_len=" << src_seq_len
-                                                        << " num_tokens=" << num_tokens);
-        }
-
         OPENVINO_ASSERT(num_tokens <= src_seq_len);
         if (src_seq_len > num_tokens) {
             auto src_slice = uu::make_tensor_slice(src_tensor, kv_dim, src_seq_len - num_tokens, src_seq_len);
@@ -1240,7 +1224,7 @@ void ov::npuw::LLMInferRequest::copy_lincache(
 }
 
 uint32_t ov::npuw::LLMInferRequest::get_current_variant_capacity() const {
-    // The past KV input excludes the current generation window.
+    // Physical length of the past KV input: write-backs must fit in it.
     const uint32_t kv_size = m_npuw_llm_compiled_model->m_kvcache_sizes.at(m_kvcache_variant_idx);
     const uint32_t max_gen_len = m_npuw_llm_compiled_model->m_kvcache_desc.max_generation_token_len;
     OPENVINO_ASSERT(kv_size >= max_gen_len,
@@ -1251,7 +1235,6 @@ uint32_t ov::npuw::LLMInferRequest::get_current_variant_capacity() const {
                     ".");
     return kv_size - max_gen_len;
 }
-
 
 bool ov::npuw::LLMInferRequest::try_switch_to_larger_variant() {
     const size_t next_idx = m_kvcache_variant_idx + 1;
@@ -1288,12 +1271,10 @@ void ov::npuw::LLMInferRequest::trim_kvcache_for_speculative_decoding(ov::SoPtr<
                                 << kvcache_desc.num_stored_tokens << ". Skipping trimming kv cache.");
         return;
     }
-    const uint32_t stored_before = kvcache_desc.num_stored_tokens;
     auto dirty_num = kvcache_desc.num_stored_tokens - position_id_u32;
-    LOG_INFO("[KVDBG] trim: model=Model0 this=" << this << " position_id=" << position_id_u32
-                                                << " stored_before=" << stored_before
-                                                << " stored_after=" << (stored_before - dirty_num));
     if (dirty_num > 0) {
+        LOG_DEBUG("Trim kv cache from " << kvcache_desc.num_stored_tokens << " length"
+                                        << " to " << position_id_u32 << " length");
         // The QSA states are overwritten after every generate step and cannot be rewound. The incomplete block of the
         // accepted prefix is only intact when no block was completed since it: the rollback stays within that block,
         // or the prefix ends at a block boundary (no pending tokens). The block keys past the prefix are masked anyway.
@@ -1935,8 +1916,9 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                        ".\nPlease adjust it.");
     }
 
-
-    // Eagle3: Check for sampling result from external pipeline via VariableState
+    // Eagle3: Check for sampling result from external pipeline via VariableState.
+    // This must precede the variant switch: the switch migrates only [0, num_stored_tokens), while
+    // a non-contiguous acceptance reads accepted entries from beyond it, in the unmigrated batch.
     if (m_eagle3_ext.is_eagle3_model() && m_generate_initialized) {
         m_eagle3_ext.process_sampling_result_from_state(m_kvcache_request,
                                                         m_kvcache_in_ports,
@@ -1944,7 +1926,6 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                                                         kvcache_desc.v_tensors_transposed_gen,
                                                         kvcache_desc.dim);
     }
-
 
     // Lazy variant switch: if the previous step exhausted the active variant's capacity,
     // switch now before preparing inputs for this step. Guarded by m_generate_initialized
@@ -1956,11 +1937,6 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
     // that would overflow the active variant's physical KV buffer before the next lazy check runs.
     const bool want_switch = m_generate_initialized &&
                              kvcache_desc.num_stored_tokens + input_tokens_len > get_current_variant_capacity();
-    LOG_INFO("[KVDBG] lazy switch check: model=Model0 this=" << this << " stored=" << kvcache_desc.num_stored_tokens
-                                                             << " input=" << input_tokens_len
-                                                             << " capacity=" << get_current_variant_capacity()
-                                                             << " generate_initialized=" << (m_generate_initialized ? 1 : 0)
-                                                             << " triggered=" << (want_switch ? 1 : 0));
     if (want_switch) {
         if (!try_switch_to_larger_variant()) {
             OPENVINO_THROW("KV-Cache is full: num_stored_tokens=",
@@ -2069,30 +2045,14 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
     });
 
     m_llm_profile["N/generate:2.infer"].record([&]() {
-        LOG_INFO("[KVDBG] generate enter: model=Model0 this=" << this << " stored=" << kvcache_desc.num_stored_tokens
-                                                              << " input=" << input_tokens_len
-                                                              << " variant_idx=" << m_kvcache_variant_idx
-                                                              << " variant_capacity=" << get_current_variant_capacity()
-                                                              << " total_size=" << kvcache_desc.total_size
-                                                              << " generate_initialized=" << (m_generate_initialized ? 1 : 0));
         m_kvcache_request->infer();
     });
     kvcache_desc.num_stored_tokens += input_tokens_len;
-    LOG_INFO("[KVDBG] generate infer done: model=Model0 this=" << this << " stored=" << kvcache_desc.num_stored_tokens
-                                                               << " total_size=" << kvcache_desc.total_size
-                                                               << " variant_capacity=" << get_current_variant_capacity());
 
     // Shared post-infer KV cache update for both lm_head and non-lm_head paths.
     auto do_update_kvcache = [&]() {
         m_llm_profile["N/generate:3.update_kvcache"].record([&]() {
-                if (kvcache_desc.max_generation_token_len > 1
-                    ? kvcache_desc.num_stored_tokens <= get_current_variant_capacity()
-                    : kvcache_desc.num_stored_tokens < kvcache_desc.total_size) {
-                LOG_INFO("[KVDBG] writeback guard: model=Model0 this=" << this
-                                                                       << " stored=" << kvcache_desc.num_stored_tokens
-                                                                       << " total_size=" << kvcache_desc.total_size
-                                                                       << " variant_capacity=" << get_current_variant_capacity()
-                                                                       << " input=" << input_tokens_len);
+            if (kvcache_desc.num_stored_tokens <= get_current_variant_capacity()) {
                 m_kvcache_strategy->on_generate_step_done(input_tokens_len);
                 m_swa_cache->update_generate(input_tokens_len);
             }
@@ -2272,10 +2232,6 @@ void ov::npuw::LLMInferRequest::infer() {
         run_prefill = input_ids->get_shape()[layer_ids::INPUT_IDS_SEQ_LEN_DIM] > 1 &&
                       position_ids->data<int64_t>()[0] == m_first_position_id;
     }
-
-    LOG_INFO("[KVDBG] infer entry: model=Model0 this=" << this << " run_prefill=" << (run_prefill ? 1 : 0)
-                                                       << " input=" << input_ids->get_shape()[layer_ids::INPUT_IDS_SEQ_LEN_DIM]
-                                                       << " stored=" << m_npuw_llm_compiled_model->m_kvcache_desc.num_stored_tokens);
 
     if (run_prefill) {
         infer_prefill(input_ids,
