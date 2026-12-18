@@ -442,6 +442,8 @@ set(GPU_UNIT_TESTS_TRANSFORMATIONS_SRCS
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/disable_fp16_comp_gated_residual.hpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/disable_fp16_comp_gaussian_topk.cpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/disable_fp16_comp_gaussian_topk.hpp
+    ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/disable_fp16_comp_l2_norm_rms.cpp
+    ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/disable_fp16_comp_rms.cpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/disable_fp16_comp_rms.hpp
     ${CMAKE_HOME_DIRECTORY}/src/plugins/intel_gpu/src/plugin/transformations/disable_fp16_comp_sin_gen.cpp
@@ -630,6 +632,7 @@ set(GPU_UNIT_TESTS_SYCL_RT_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_engine_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_events_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_kernel_builder_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_remote_context_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_usm_memory_test.cpp
 )
 if(OV_GPU_TESTS_RT STREQUAL "SYCL")
