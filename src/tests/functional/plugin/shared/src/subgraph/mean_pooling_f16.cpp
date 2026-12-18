@@ -32,12 +32,13 @@ size_t valid_tokens(size_t length) {
 }  // namespace
 
 std::string MeanPoolingF16Test::getTestCaseName(const testing::TestParamInfo<MeanPoolingF16Params>& obj) {
-    const auto& [length, device] = obj.param;
-    return "length=" + std::to_string(length) + "_device=" + device;
+    const auto& [length, form, device] = obj.param;
+    return "length=" + std::to_string(length) + "_mean=" + (form == MeanPoolingForm::MASKED ? "masked" : "static") +
+           "_device=" + device;
 }
 
 void MeanPoolingF16Test::SetUp() {
-    const auto& [length, device] = GetParam();
+    const auto& [length, form, device] = GetParam();
     targetDevice = device;
     configuration.insert(ov::hint::inference_precision(ov::element::f16));
     // the inputs are exact in f16: an f32 sum and count give errors far below this threshold, which stays above the f16
@@ -46,11 +47,23 @@ void MeanPoolingF16Test::SetUp() {
     abs_threshold = 0.02;
     rel_threshold = 0;
 
+    auto sequence_axis = utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+    if (form == MeanPoolingForm::STATIC) {
+        // all tokens, 1 / length as an f32 Constant (exact for powers of 2)
+        init_input_shapes(static_shapes_to_test_representation({{BATCH, length, HIDDEN}}));
+        auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        auto inv_length = utils::make_constant(ov::element::f32, ov::Shape{}, std::vector<float>{1.f / length});
+        auto mean = std::make_shared<ov::op::v1::Multiply>(
+            std::make_shared<ov::op::v1::ReduceSum>(hidden, sequence_axis, false),
+            inv_length);
+        function = std::make_shared<ov::Model>(ov::OutputVector{mean}, ov::ParameterVector{hidden}, "MeanPooling");
+        return;
+    }
+
     init_input_shapes(static_shapes_to_test_representation({{BATCH, length, HIDDEN}, {BATCH, length}}));
     auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
     auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, inputDynamicShapes[1]);
 
-    auto sequence_axis = utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
     auto expanded_mask = std::make_shared<ov::op::v0::Convert>(
         std::make_shared<ov::op::v0::Unsqueeze>(
             mask,
@@ -73,6 +86,9 @@ void MeanPoolingF16Test::generate_inputs(const std::vector<ov::Shape>& targetInp
     utils::InputGenerateData hidden_data(54, 2, 32);
     inputs.insert({model_inputs[0].get_node_shared_ptr(),
                    utils::create_and_fill_tensor(ov::element::f32, targetInputStaticShapes[0], hidden_data)});
+    if (model_inputs.size() == 1) {
+        return;  // static length: no mask
+    }
     const auto& mask_shape = targetInputStaticShapes[1];
     ov::Tensor mask(ov::element::i64, mask_shape);
     auto* data = mask.data<int64_t>();
