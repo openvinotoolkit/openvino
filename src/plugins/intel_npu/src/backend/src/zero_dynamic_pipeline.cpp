@@ -115,6 +115,9 @@ npu_vm_runtime_execution_context_handle_t VMExecutionContext::ensure(
                                                                    commandQueue ? commandQueue->handle() : nullptr,
                                                                    graphDdiTableExt,
                                                                    queueDdiTableExt};
+        if (commandQueue) {
+            _referencedCommandQueues.reserve(1);
+        }
         const npu_vm_runtime_result_t result = npuVMRuntimeCreateExecutionContext2(vmRuntime, &params, &_handle);
         OPENVINO_ASSERT(result == NPU_VM_RUNTIME_RESULT_SUCCESS, "Failed to create a VM execution context (v2)");
         if (commandQueue) {

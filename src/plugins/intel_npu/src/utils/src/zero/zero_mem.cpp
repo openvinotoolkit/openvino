@@ -52,17 +52,21 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                     maxAllocSize,
                     " bytes");
 
-    const uint64_t totalMemSize = _init_structs->getTotalMemSize();
-    const uint64_t allocMemSize = _init_structs->getAllocMemSize();
-    _logger.debug("ZeroMem::ZeroMem - requested size: %zu bytes, totalMemSize: %llu bytes, allocMemSize: %llu bytes",
-                  _size,
-                  totalMemSize,
-                  allocMemSize);
     // Some drivers only report a hardcoded single-allocation limit here, not a real aggregate context budget; in
     // that case subtracting allocMemSize would incorrectly reject valid requests (e.g. a request that fits within
     // the limit on its own, submitted after other allocations already consumed part of it), so leave it to
-    // zeMemAllocHost to determine actual availability.
+    // zeMemAllocHost to determine actual availability. Check this first: on such drivers getTotalMemSize() and
+    // getAllocMemSize() would still issue a live driver query whose result is then discarded, so querying them is
+    // skipped entirely rather than risking an allocation failure from a value that is never used.
     if (_init_structs->isTotalMemSizeAggregateBudget()) {
+        const uint64_t totalMemSize = _init_structs->getTotalMemSize();
+        const uint64_t allocMemSize = _init_structs->getAllocMemSize();
+        _logger.debug(
+            "ZeroMem::ZeroMem - requested size: %zu bytes, totalMemSize: %llu bytes, allocMemSize: %llu bytes",
+            _size,
+            totalMemSize,
+            allocMemSize);
+
         const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
         OPENVINO_ASSERT(_size <= remainingMemSize,
                         "Cannot allocate ",
