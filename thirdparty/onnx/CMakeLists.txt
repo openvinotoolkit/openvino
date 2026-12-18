@@ -16,6 +16,14 @@ set(OV_ONNX_NAMESPACE openvino_onnx)
 # The patch rewrites it to the portable 'std::not_equal_to<>()'. Newer compilers
 # accept the upstream source as-is, so the patch is only needed for GCC < 9.
 #
+# scoped_handle_invalid_handle_value.patch: ONNX aliases ScopedHandle via
+# ScopedResource<INVALID_HANDLE_VALUE, close_handle>. On Windows,
+# INVALID_HANDLE_VALUE expands to ((HANDLE)(LONG_PTR)-1), i.e. an integer to
+# pointer cast. clang-cl rejects that value as a non-type template argument
+# because it is not a valid standard constant expression for a pointer NTTP,
+# while MSVC accepts it as an extension. The patch replaces the alias with a
+# dedicated ScopedHandle wrapper class for clang-cl build.
+#
 # TODO: remove this patch (and the patches directory) once GCC 8 support is
 # dropped, or once the fix is upstreamed into the pinned ONNX version. Patches
 # should be avoided in general and kept as narrow and short-lived as possible.
@@ -23,15 +31,28 @@ set(OV_ONNX_NAMESPACE openvino_onnx)
 # Patches are listed explicitly (not globbed) so it is clear which patch applies
 # under which condition. They are applied idempotently so re-configuration and
 # incremental builds are safe.
+set(_onnx_patches)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
-    set(_onnx_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/not_equal_to_ctad.patch")
+    list(APPEND _onnx_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/not_equal_to_ctad.patch")
+endif()
 
+if(WIN32 AND OV_COMPILER_IS_CLANG_CL)
+    list(APPEND _onnx_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/scoped_handle_invalid_handle_value.patch")
+endif()
+
+if(_onnx_patches)
     find_package(Git QUIET)
     if(GIT_FOUND)
         foreach(_onnx_patch IN LISTS _onnx_patches)
             # Skip patches that are already applied (e.g. on re-configure).
+            # Disable core.autocrlf and ignore whitespace changes so LF/CRLF
+            # differences on Windows do not break patch detection or application.
             execute_process(
-                COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_onnx_patch}"
+                COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
+                    --reverse --check
+                    --ignore-space-change
+                    --ignore-whitespace
+                    "${_onnx_patch}"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx"
                 RESULT_VARIABLE _onnx_patch_already_applied
                 OUTPUT_QUIET ERROR_QUIET)
@@ -40,7 +61,11 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
                 continue()
             endif()
             execute_process(
-                COMMAND "${GIT_EXECUTABLE}" apply --verbose "${_onnx_patch}"
+                COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
+                    --ignore-space-change
+                    --ignore-whitespace
+                    --verbose
+                    "${_onnx_patch}"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx"
                 RESULT_VARIABLE _onnx_patch_rv
                 ERROR_VARIABLE _onnx_patch_err)
@@ -50,7 +75,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
             message(STATUS "Applied ONNX patch: ${_onnx_patch}")
         endforeach()
     else()
-        message(WARNING "Git not found; ONNX source patches were not applied and the build may fail on GCC < 9")
+        message(WARNING "Git not found; ONNX source patches were not applied and the build may fail for compilers that require them")
     endif()
 endif()
 
