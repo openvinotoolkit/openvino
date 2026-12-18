@@ -7,6 +7,7 @@
 #include "../../logging.hpp"
 #include "../../npuw_transformations/insert_vocab_sub128.hpp"
 #include "../../util.hpp"
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/util/op_types.hpp"
@@ -14,7 +15,6 @@
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/common_util.hpp"
-#include "openvino/util/pp.hpp"
 #include "ov_ops/moe_compressed.hpp"
 
 namespace ov {
@@ -2552,20 +2552,8 @@ ConvToMatmul::ConvToMatmul(Context::Ref ctx) {
     register_matcher(std::make_shared<opp::Matcher>(transpose_out, "ConvToMatmul"), std::move(callback));
 }
 
-// MOECompressed (GEMM3, symmetric) whose scales are function closures.
-// The scales are relaid out on host from group-innermost [E, N, G] to group-major [E, G, N], so
-// a kernel reading per-group scales gets them contiguously. The Transpose keeps the semantics.
-//
-// FROM:
-//     Param(S) [E,N,G] ---------------------------------> MOECompressed.input(4|7|10)
-//
-// TO:
-//     Param(S*) [E,G,N] -> Transpose{0,2,1} -------------> MOECompressed.input(4|7|10)
-//
-// With to_f32, f16 scales are also converted to f32 on host: Param(S*) [E,G,N] f32.
-//
-// Rank-4 scales [E,N,G,1] are skipped: LazyTensor permute is 3D only.
 MoECompressedScaleGroupMajor::MoECompressedScaleGroupMajor(Context::Ref ctx, bool to_f32) {
+    MATCHER_SCOPE(MoECompressedScaleGroupMajor);
     using MOE = ov::op::internal::MOE;
     const auto is_grouped_closure = opp::op::Predicate(
         [ctx](const ov::Output<ov::Node>& output) {
@@ -2600,7 +2588,7 @@ MoECompressedScaleGroupMajor::MoECompressedScaleGroupMajor(Context::Ref ctx, boo
                                                                 opp::any_input()},
                                                                is_symmetric_gemm3);
 
-    auto callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    auto callback = [=, this](ov::pass::pattern::Matcher& m) {
         constexpr std::size_t kScaleInputs[] = {4u, 7u, 10u};
         const auto& matched = m.get_pattern_value_map();
         const auto moe_node =
@@ -2629,7 +2617,7 @@ MoECompressedScaleGroupMajor::MoECompressedScaleGroupMajor(Context::Ref ctx, boo
         moe_node->validate_and_infer_types();
         return true;  // root has changed
     };
-    register_matcher(std::make_shared<opp::Matcher>(moe, "OptMoECompressedScaleGroupMajor"), std::move(callback));
+    register_matcher(std::make_shared<opp::Matcher>(moe, matcher_name), std::move(callback));
 }
 
 struct Untangled_Const {

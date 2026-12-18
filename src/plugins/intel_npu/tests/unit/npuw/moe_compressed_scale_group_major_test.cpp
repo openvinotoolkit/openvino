@@ -17,6 +17,7 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "lazy_tensor.hpp"
+#include "openvino/cc/selective_build.h"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
 #include "ov_ops/moe_compressed.hpp"
@@ -234,6 +235,24 @@ TEST_F(MoECompressedScaleGroupMajorGraphTest, RelayoutsAllThreeScales) {
     set_case({}, true);
 }
 
+TEST(MoECompressedScaleGroupMajorSelectiveBuildTest, RespectsMatcherScope) {
+    auto graph = make_graph();
+    Context ctx(graph.model, graph.param_base_idx);
+    ov::pass::GraphRewrite rewr;
+    const auto pass = rewr.add_matcher<MoECompressedScaleGroupMajor>(std::ref(ctx));
+#if defined(SELECTIVE_BUILD)
+    constexpr bool enabled = OV_CC_SCOPE_IS_ENABLED(ov_pass_MoECompressedScaleGroupMajor);
+#else
+    constexpr bool enabled = true;
+#endif
+    ASSERT_EQ(pass->get_matcher() != nullptr, enabled);
+    if (enabled) {
+        EXPECT_EQ(pass->get_matcher()->get_name(), "MoECompressedScaleGroupMajor");
+    }
+    EXPECT_EQ(rewr.run_on_model(graph.model), enabled);
+    EXPECT_EQ(ctx.closures_to_permute.size(), enabled ? 3u : 0u);
+}
+
 TEST_F(MoECompressedScaleGroupMajorGraphTest, RelayoutsF32Scales) {
     Options opts;
     opts.scale_type = ov::element::f32;
@@ -261,10 +280,6 @@ TEST_F(MoECompressedScaleGroupMajorGraphTest, ConvertsOnlyF16InMixedScaleTypes) 
     opts.overridden_scale = 1u;
     opts.overridden_type = ov::element::f32;
     set_case(opts, true, true);
-}
-
-TEST_F(MoECompressedScaleGroupMajorGraphTest, NoConversionByDefault) {
-    set_case({}, true);
 }
 
 // The partitioner builds permute(...).convert(f32) for these closures

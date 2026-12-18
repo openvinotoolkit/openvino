@@ -172,6 +172,8 @@ ov_add_test_target(
         CHECK_SOURCES_LISTED
 )
 
+ov_mark_target_as_cc(${TARGET_NAME})
+
 if(ENABLE_AVX2)
     ov_avx2_optimization_flags(avx2_flags)
     target_compile_options(${TARGET_NAME} PRIVATE "${avx2_flags}")
