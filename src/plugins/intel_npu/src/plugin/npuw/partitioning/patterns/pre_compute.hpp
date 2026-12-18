@@ -10,11 +10,13 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../../llm_rope_rows.hpp"
+#include "../../llm_rope_filler.hpp"
 #include "openvino/pass/pattern/multi_matcher.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov ::npuw ::patterns ::pre_compute {
+
+enum class RowShape { Any, StaticHost };
 
 class RopePatternDesc {
 protected:
@@ -92,8 +94,8 @@ class RopePatternLLama2 : public RopePatternDesc {
 
 public:
     using RopePatternDesc::transform_cb;
-    // host_rows: match only Sin/Cos with a static [1, S, D] output, which RopeCache can feed from the host.
-    explicit RopePatternLLama2(bool host_rows = false);
+    // StaticHost matches only static [1, S, D] outputs that RopeHostInputs can feed from the host.
+    explicit RopePatternLLama2(RowShape row_shape = RowShape::Any);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
@@ -104,7 +106,7 @@ class LongRopePatternPhi : public LongRopePatternDesc {
 
 public:
     using LongRopePatternDesc::transform_cb;
-    explicit LongRopePatternPhi(bool host_rows = false);
+    explicit LongRopePatternPhi(RowShape row_shape = RowShape::Any);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
@@ -115,7 +117,7 @@ class LongRopePatternPhi_v5 : public LongRopev5PatternDesc {
 
 public:
     using LongRopev5PatternDesc::transform_cb;
-    explicit LongRopePatternPhi_v5(bool host_rows = false);
+    explicit LongRopePatternPhi_v5(RowShape row_shape = RowShape::Any);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
@@ -126,13 +128,12 @@ public:
 // limit constant it captures. Returns std::nullopt if neither pattern matches.
 std::optional<uint64_t> extract_longrope_context_limit(const std::shared_ptr<ov::Model>& model);
 
-constexpr const char* rope_input_prefix = "npuw_rope_";
 constexpr const char* rope_cos_prefix = "npuw_rope_cos_";
 constexpr const char* rope_sin_prefix = "npuw_rope_sin_";
 
-class RopeCacheMatcher {
+class RopeHostInputsMatcher {
 public:
-    RopeCacheMatcher(const std::shared_ptr<ov::Model>& m, std::vector<rope::BlockDesc>& blocks);
+    RopeHostInputsMatcher(const std::shared_ptr<ov::Model>& m, rope::ModelRope& rope);
 };
 
 // TODO: not used - only in tests
@@ -145,20 +146,17 @@ public:
     RopeInverseFreq(Results need_freq_consts, const std::shared_ptr<ov::Model>& m);
 };
 
-class RopeCache : public ov::pass::ModelPass {
-    std::vector<rope::BlockDesc> m_blocks;
+class RopeHostInputs : public ov::pass::ModelPass {
+    rope::ModelRope& m_rope;
 
 public:
-    OPENVINO_MODEL_PASS_RTTI("npuw::patterns::precompute::Rope");
+    OPENVINO_MODEL_PASS_RTTI("npuw::patterns::pre_compute::RopeHostInputs");
+    explicit RopeHostInputs(rope::ModelRope& rope) : m_rope(rope) {}
     /*
      * Replaces position_ids -> Sin/Cos with host-fed f16 Parameters -> Convert.
      * Host f32 position arithmetic avoids fp16 position rounding above 2048.
      */
     bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
-
-    const std::vector<rope::BlockDesc>& blocks() const {
-        return m_blocks;
-    }
 };
 // NOLINTNEXTLINE(readability/namespace)
 }  // namespace ov::npuw::patterns::pre_compute

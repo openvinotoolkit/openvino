@@ -36,8 +36,8 @@ private:
 
     std::shared_ptr<ov::npuw::IBaseInferRequest> m_prefill_base_request;
     std::shared_ptr<ov::IAsyncInferRequest> m_prefill_request;
-    rope::Feeder m_rope_rows;
-    bool m_rope_long_mode = false;
+    rope::RowFiller m_rope_filler;
+    rope::RopeMode m_rope_mode = rope::RopeMode::Short;
 
     ov::SoPtr<ov::ITensor> m_input_ids_in_tensor;
     ov::SoPtr<ov::ITensor> m_attn_mask_in_tensor;

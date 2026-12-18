@@ -1932,7 +1932,7 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, CacheRopeDisabledRoundsTripThroughCom
     EXPECT_EQ(recorder.count_contains("_kv"), 1u);
 }
 
-// RopeCache replaces Sin/Cos with a Gather-from-LUT. When enabled the prefill
+// RopeHostInputs replaces Sin/Cos with host-fed cos/sin inputs. When enabled the prefill
 // sub-model must have no Sin/Cos nodes left.
 TEST_F(LLMCompiledModelFactoryOptionsTest, CacheRopeEnabledRemovesSinCosFromPrefill) {
     RecordingFactory recorder;
@@ -1955,8 +1955,8 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, CacheRopeEnabledRemovesSinCosFromPref
     auto cos_count = std::count_if(ops.begin(), ops.end(), [](const auto& op) {
         return ov::is_type<ov::op::v0::Cos>(op);
     });
-    EXPECT_EQ(sin_count, 0) << "RopeCache should have replaced all Sin nodes in the prefill model";
-    EXPECT_EQ(cos_count, 0) << "RopeCache should have replaced all Cos nodes in the prefill model";
+    EXPECT_EQ(sin_count, 0) << "RopeHostInputs should have replaced all Sin nodes in the prefill model";
+    EXPECT_EQ(cos_count, 0) << "RopeHostInputs should have replaced all Cos nodes in the prefill model";
 }
 
 // When rope caching is disabled the prefill model must still contain Sin/Cos

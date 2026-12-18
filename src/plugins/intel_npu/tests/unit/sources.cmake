@@ -47,7 +47,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_kv_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_mode_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_prefill_f16_inputs_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_rope_rows_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_rope_filler_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_test_helpers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_u2_vocabulary_host_gather_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/moe_transformation_test.cpp

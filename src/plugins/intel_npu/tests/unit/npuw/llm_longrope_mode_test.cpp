@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -44,7 +45,7 @@ struct LLMLongRopeModeTestAccess {
     using Request = ov::npuw::LLMInferRequest;
 
     static bool long_mode(Request& req) {
-        return req.m_longrope_long_mode;
+        return req.m_rope_mode == ov::npuw::rope::RopeMode::Long;
     }
 
     static const std::vector<std::string>& past_names(Request& req) {
@@ -67,12 +68,12 @@ struct LLMLongRopeModeTestAccess {
         return req.m_npuw_llm_compiled_model->m_kvcache_desc.dim;
     }
 
-    static const ov::npuw::rope::BlockDesc& tables(Request& req) {
-        return req.m_npuw_llm_compiled_model->m_rope.long_block();
+    static const ov::npuw::rope::CosSinSpec& spec(Request& req) {
+        return req.m_npuw_llm_compiled_model->m_rope.longrope();
     }
 
     static bool has_long(const ov::npuw::LLMCompiledModel& compiled) {
-        return compiled.m_rope.has_long;
+        return compiled.m_rope.has_longrope();
     }
 
     static const auto& prefill_compiled(const ov::npuw::LLMCompiledModel& compiled) {
@@ -351,10 +352,14 @@ private:
 std::vector<std::vector<float>> expected_turn(std::vector<std::vector<float>> keys,
                                               const ov::Shape& shape,
                                               uint32_t seq_dim,
-                                              const ov::npuw::rope::BlockDesc& tables,
+                                              const ov::npuw::rope::CosSinSpec& spec,
                                               uint32_t num_tokens,
                                               bool to_long) {
-    const auto delta = ov::npuw::longrope::make_mode_delta(tables, 0, num_tokens, to_long);
+    const auto delta =
+        ov::npuw::longrope::make_mode_delta(spec,
+                                            0,
+                                            num_tokens,
+                                            to_long ? ov::npuw::rope::RopeMode::Long : ov::npuw::rope::RopeMode::Short);
     for (auto& layer : keys) {
         auto tensor = ov::get_tensor_impl(ov::Tensor(ov::element::f32, shape, layer.data()));
         ov::npuw::longrope::rerotate_keys(tensor, seq_dim, num_tokens, delta);
@@ -375,6 +380,34 @@ void expect_keys_near(const std::vector<std::vector<float>>& actual,
     }
 }
 
+TEST(LLMLongRopeMode, OrdinaryRopePrefixAliasWithHostRowsDisabledAllowsRequestCreation) {
+    auto model = ov::test::npuw::build_llm_test_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    ov::AnyMap props{{"NPUW_LLM", "YES"},
+                     {"NPUW_DEVICES", "CPU"},
+                     {"NPUW_LLM_MAX_PROMPT_LEN", "64"},
+                     {"NPUW_LLM_MIN_RESPONSE_LEN", "32"},
+                     {"NPUW_LLM_CACHE_ROPE", "NO"}};
+    const auto fake_factory = make_fake_factory();
+    std::atomic<size_t> aliased_stages{0};
+    auto factory = [fake_factory, &aliased_stages](const std::shared_ptr<ov::Model>& stage,
+                                                   const std::shared_ptr<const ov::IPlugin>& plugin,
+                                                   const ov::AnyMap& props) {
+        for (auto port : stage->inputs()) {
+            auto names = port.get_names();
+            if (names.count("position_ids")) {
+                names.insert("npuw_rope_position");
+                port.set_names(names);
+                ++aliased_stages;
+            }
+        }
+        return fake_factory(stage, plugin, props);
+    };
+    auto compiled = std::make_shared<ov::npuw::LLMCompiledModel>(model, plugin, props, factory);
+    ASSERT_GE(aliased_stages.load(), 2u);
+    EXPECT_NO_THROW(ov::npuw::LLMInferRequest request(compiled));
+}
+
 // The models this file relies on must actually reach the LongRoPE path, otherwise every
 // comparison below would pass on two untransformed graphs.
 TEST(LLMLongRopeMode, ModelsReachTheLongRopePath) {
@@ -384,7 +417,7 @@ TEST(LLMLongRopeMode, ModelsReachTheLongRopePath) {
     EXPECT_TRUE(LLMLongRopeModeTestAccess::has_long(crossing.compiled()));
     // Its limit sits past the KV capacity, but offset position_ids can still reach it.
     EXPECT_TRUE(LLMLongRopeModeTestAccess::has_long(control.compiled()));
-    EXPECT_FALSE(LLMLongRopeModeTestAccess::tables(crossing.request()).inv_freq.empty());
+    EXPECT_FALSE(LLMLongRopeModeTestAccess::spec(crossing.request()).inv_freq.empty());
 }
 
 TEST(LLMLongRopeMode, CompiledStagesHaveRowInputsAndNoRotaryTables) {
@@ -434,12 +467,12 @@ TEST(LLMLongRopeMode, GenerateRowsUseLongFactorsAfterCrossing) {
     EXPECT_FALSE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
     pipeline.generate_step(kCrossingLimit, kCrossingLimit);
     ASSERT_TRUE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
-    const auto& desc = LLMLongRopeModeTestAccess::tables(pipeline.request());
-    const auto cos = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), desc.cos_input);
-    const auto sin = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), desc.sin_input);
-    ASSERT_EQ(cos->get_shape(), (ov::Shape{1, 1, desc.row_width()}));
-    for (size_t k = 0; k < desc.row_width(); ++k) {
-        const float x = desc.inv_freq_long[k % desc.inv_freq.size()] * static_cast<float>(kCrossingLimit);
+    const auto& spec = LLMLongRopeModeTestAccess::spec(pipeline.request());
+    const auto cos = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), spec.cos_input);
+    const auto sin = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), spec.sin_input);
+    ASSERT_EQ(cos->get_shape(), (ov::Shape{1, 1, spec.row_width()}));
+    for (size_t k = 0; k < spec.row_width(); ++k) {
+        const float x = spec.inv_freq_long[k % spec.inv_freq.size()] * static_cast<float>(kCrossingLimit);
         EXPECT_NEAR(static_cast<float>(cos->data<ov::float16>()[k]),
                     static_cast<float>(ov::float16(std::cos(x))),
                     1e-3f);
@@ -456,21 +489,21 @@ TEST(LLMLongRopeMode, HighOffsetPositionsUseLongFactorsWithSmallCache) {
     LongRopePipeline pipeline(kUnreachableLimit);
     pipeline.prefill(2, kFirst);
     EXPECT_TRUE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
-    const auto& desc = LLMLongRopeModeTestAccess::tables(pipeline.request());
-    ASSERT_NE(desc.inv_freq_long, desc.inv_freq);
+    const auto& spec = LLMLongRopeModeTestAccess::spec(pipeline.request());
+    ASSERT_NE(spec.inv_freq_long, spec.inv_freq);
     {
         // The prompt is right-aligned in the prefill chunk: its rows are the last two.
-        const auto cos = LLMLongRopeModeTestAccess::prefill_input(pipeline.request(), desc.cos_input);
-        const auto sin = LLMLongRopeModeTestAccess::prefill_input(pipeline.request(), desc.sin_input);
+        const auto cos = LLMLongRopeModeTestAccess::prefill_input(pipeline.request(), spec.cos_input);
+        const auto sin = LLMLongRopeModeTestAccess::prefill_input(pipeline.request(), spec.sin_input);
         const auto& shape = cos->get_shape();
         ASSERT_EQ(shape.size(), 3u);
         ASSERT_GE(shape[1], 2u);
-        const size_t width = desc.row_width();
+        const size_t width = spec.row_width();
         for (size_t r = 0; r < 2; ++r) {
             const size_t row = shape[1] - 2 + r;
             for (size_t k = 0; k < width; ++k) {
                 const float x =
-                    desc.inv_freq_long[k % desc.inv_freq.size()] * static_cast<float>(kFirst + static_cast<int64_t>(r));
+                    spec.inv_freq_long[k % spec.inv_freq.size()] * static_cast<float>(kFirst + static_cast<int64_t>(r));
                 EXPECT_NEAR(static_cast<float>(cos->data<ov::float16>()[row * width + k]),
                             static_cast<float>(ov::float16(std::cos(x))),
                             1e-3f);
@@ -482,11 +515,11 @@ TEST(LLMLongRopeMode, HighOffsetPositionsUseLongFactorsWithSmallCache) {
     }
     pipeline.generate_step(2, kFirst + 2);
     ASSERT_TRUE(LLMLongRopeModeTestAccess::long_mode(pipeline.request()));
-    const auto cos = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), desc.cos_input);
-    const auto sin = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), desc.sin_input);
-    ASSERT_EQ(cos->get_shape(), (ov::Shape{1, 1, desc.row_width()}));
-    for (size_t k = 0; k < desc.row_width(); ++k) {
-        const float x = desc.inv_freq_long[k % desc.inv_freq.size()] * static_cast<float>(kFirst + 2);
+    const auto cos = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), spec.cos_input);
+    const auto sin = LLMLongRopeModeTestAccess::generate_past(pipeline.request(), spec.sin_input);
+    ASSERT_EQ(cos->get_shape(), (ov::Shape{1, 1, spec.row_width()}));
+    for (size_t k = 0; k < spec.row_width(); ++k) {
+        const float x = spec.inv_freq_long[k % spec.inv_freq.size()] * static_cast<float>(kFirst + 2);
         EXPECT_NEAR(static_cast<float>(cos->data<ov::float16>()[k]),
                     static_cast<float>(ov::float16(std::cos(x))),
                     1e-3f);
@@ -518,7 +551,7 @@ TEST(LLMLongRopeMode, CrossingTurnsTheMigratedCache) {
     const auto expected = expected_turn(control_keys,
                                         crossing.generate_key_shape(),
                                         LLMLongRopeModeTestAccess::seq_dim(crossing.request()),
-                                        LLMLongRopeModeTestAccess::tables(crossing.request()),
+                                        LLMLongRopeModeTestAccess::spec(crossing.request()),
                                         kPrompt,
                                         true);
     expect_keys_near(crossing.generate_keys(), expected, 2e-3f);
@@ -682,10 +715,14 @@ protected:
     // the delta rows its own positions land on.
     static PooledKeys expected_turn(PooledKeys keys,
                                     uint32_t seq_dim,
-                                    const ov::npuw::rope::BlockDesc& tables,
+                                    const ov::npuw::rope::CosSinSpec& spec,
                                     uint32_t num_cached,
                                     bool to_long) {
-        const auto delta = ov::npuw::longrope::make_mode_delta(tables, 0, num_cached, to_long);
+        const auto delta = ov::npuw::longrope::make_mode_delta(
+            spec,
+            0,
+            num_cached,
+            to_long ? ov::npuw::rope::RopeMode::Long : ov::npuw::rope::RopeMode::Short);
         for (size_t i = 0; i < keys.data.size(); ++i) {
             auto tensor = ov::get_tensor_impl(ov::Tensor(ov::element::f32, keys.block_shape, keys.data[i].data()));
             const auto layout = ov::npuw::longrope::check_key_tensor(tensor, seq_dim, keys.live_tokens[i], delta);
@@ -745,7 +782,7 @@ TEST_F(LongRopeBlockCache, CrossingTurnsEveryBlockOfThePool) {
 
     const auto expected = expected_turn(control_keys,
                                         LLMLongRopeModeTestAccess::seq_dim(crossing.request()),
-                                        LLMLongRopeModeTestAccess::tables(crossing.request()),
+                                        LLMLongRopeModeTestAccess::spec(crossing.request()),
                                         kCached,
                                         true);
     const auto actual = pooled_keys(crossing.request(), kCached);

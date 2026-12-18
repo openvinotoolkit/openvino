@@ -229,8 +229,8 @@ public:
     void rerotate_longrope_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                                 const PortsMap& in_ports,
                                 uint32_t num_cached_tokens,
-                                bool to_long) override {
-        m_inner->rerotate_longrope_keys(request, in_ports, num_cached_tokens, to_long);
+                                ov::npuw::rope::RopeMode mode) override {
+        m_inner->rerotate_longrope_keys(request, in_ports, num_cached_tokens, mode);
     }
     void continue_prefill(uint32_t, uint32_t) override {
         OPENVINO_THROW("Injected continued-prefill failure.");

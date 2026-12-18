@@ -141,7 +141,7 @@ protected:
     // fixes where it can be called from - each stage must first have the conversation's
     // KV in `request`, which only happens inside infer_prefill()/infer_generate().
     //
-    // Throws if the flip cannot be carried out in full, leaving m_longrope_long_mode
+    // Throws if the flip cannot be carried out in full, leaving m_rope_mode
     // describing the mode the cache is actually in.
     void sync_longrope_mode(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                             const PortsMap& in_ports,
@@ -225,10 +225,9 @@ protected:
 
     bool m_first_run = true;
 
-    // Whether the currently cached keys were rotated with the long-factor LongRoPE
-    // coefficients. Meaningless for models without LongRoPE, where it stays false.
-    bool m_longrope_long_mode = false;
-    rope::Feeder m_rope_rows;
+    // RoPE mode for the current rows and cached keys. Short for models without LongRoPE.
+    rope::RopeMode m_rope_mode = rope::RopeMode::Short;
+    rope::RowFiller m_rope_filler;
 
     bool m_position_ids_present = true;
     int64_t m_first_position_id = 0;

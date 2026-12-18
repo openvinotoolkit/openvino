@@ -1382,30 +1382,26 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     }
 
     if (m_cfg.get<::intel_npu::NPUW_LLM_CACHE_ROPE>()) {
-        LOG_DEBUG("Caching preROPE ");
+        LOG_DEBUG("Preparing host RoPE inputs");
         const uint32_t CACHE_ROPE_START = 2048;
         const bool is_best = (generate_hint == ::intel_npu::npuw::llm::GenerateHint::BEST_PERF);
-        const bool force_rope_cache = m_longrope_context_limit > 0u;
+        const bool force_rope_inputs = m_longrope_context_limit > 0u;
 
-        if (!is_best || (max_prompt_len >= CACHE_ROPE_START || force_rope_cache)) {
-            LOG_DEBUG("Enable RoPE Cache for prefill");
-            ov::npuw::patterns::pre_compute::RopeCache rope_prefill_cacher;
-            rope_prefill_cacher.run_on_model(prefill_model);
-            m_rope.absorb(rope_prefill_cacher.blocks());
+        if (!is_best || (max_prompt_len >= CACHE_ROPE_START || force_rope_inputs)) {
+            LOG_DEBUG("Enable host RoPE inputs for prefill");
+            ov::npuw::patterns::pre_compute::RopeHostInputs rope_prefill_inputs(m_rope);
+            rope_prefill_inputs.run_on_model(prefill_model);
         }
 
-        // Apply RoPE Cache to all generate variant models
+        // Apply host RoPE inputs to all generate variant models
         for (size_t i = 0; i < generate_model_variants.size(); ++i) {
             const uint32_t kv_size = m_kvcache_sizes[i];
-            if (!is_best || (kv_size >= CACHE_ROPE_START || force_rope_cache)) {
-                LOG_DEBUG("Enable RoPE Cache for generate variant with size: " << kv_size);
-                ov::npuw::patterns::pre_compute::RopeCache rope_cacher;
-                rope_cacher.run_on_model(generate_model_variants[i]);
-                m_rope.absorb(rope_cacher.blocks());
+            if (!is_best || (kv_size >= CACHE_ROPE_START || force_rope_inputs)) {
+                LOG_DEBUG("Enable host RoPE inputs for generate variant with size: " << kv_size);
+                ov::npuw::patterns::pre_compute::RopeHostInputs rope_inputs(m_rope);
+                rope_inputs.run_on_model(generate_model_variants[i]);
             }
         }
-
-        m_rope.resolve_long();
     }
 
     if (is_moe) {
@@ -1494,7 +1490,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // combination here rather than at the crossing token. A limit at or past the KV
     // capacity can only be crossed with offset position_ids; there the strategy throws at
     // the crossing instead, so such configurations still compile.
-    if (m_rope.has_long && m_longrope_context_limit < m_kvcache_desc.total_size) {
+    if (m_rope.has_longrope() && m_longrope_context_limit < m_kvcache_desc.total_size) {
         OPENVINO_ASSERT(kv_kache_storage_type == ov::element::f16 || kv_kache_storage_type == ov::element::f32,
                         "NPUW: a ",
                         kv_kache_storage_type,
@@ -1720,7 +1716,7 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
             m_longrope_context_limit & m_is_whisper & m_eos_token_id & m_decomposed_sdpa_size & m_is_eagle &
             m_is_embedding & m_is_block_kv_cache & m_is_encoder_embedding & m_swa_window_size;
 
-        // Imported child models do not re-run RopeCache, so keep their row descriptors.
+        // Imported child models do not re-run RopeHostInputs, so keep their row specs.
         stream & m_rope;
 
         // Write config
