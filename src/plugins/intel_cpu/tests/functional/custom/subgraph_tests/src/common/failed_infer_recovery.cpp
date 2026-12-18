@@ -8,7 +8,6 @@
 #include <memory>
 #include <string>
 
-#include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/add.hpp"
@@ -25,6 +24,7 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/exception.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
 
 namespace ov::test {
 
@@ -108,7 +108,7 @@ void set_data(ov::InferRequest& request, size_t rows) {
     }
 }
 
-ov::Tensor infer(ov::InferRequest& request, size_t rows) {
+ov::Tensor infer_with_trigger(ov::InferRequest& request, size_t rows) {
     set_data(request, rows);
     auto trigger = request.get_input_tensor(1);
     trigger.set_shape({rows, 1});
@@ -117,27 +117,39 @@ ov::Tensor infer(ov::InferRequest& request, size_t rows) {
     return request.get_output_tensor();
 }
 
-class FailedInferRecoveryCPUTest : public testing::TestWithParam<bool> {};
+class FailedInferRecoveryCPUTest : public testing::WithParamInterface<bool>, public SubgraphBaseTest {
+protected:
+    ov::InferRequest prepare_requests(const std::shared_ptr<ov::Model>& model) {
+        function = model;
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        configuration = config;
+        abs_threshold = 0.0;
+        rel_threshold = 0.0;
+        compile_model();
+        inferRequest = compiledModel.create_infer_request();
+        return core->compile_model(function, targetDevice, configuration).create_infer_request();
+    }
+
+    void compare_output(const ov::Tensor& expected, const ov::Tensor& actual) {
+        ASSERT_EQ(expected.get_shape(), actual.get_shape());
+        compare({expected}, {actual});
+    }
+};
 
 TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterShapeInferenceFailure) {
-    ov::Core core;
-    const auto model = make_model(GetParam());
-    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_CPU, config);
-    auto request = compiled.create_infer_request();
-    auto reference = core.compile_model(model, ov::test::utils::DEVICE_CPU, config).create_infer_request();
-    const auto expected = infer(reference, 1);
+    auto reference = prepare_requests(make_model(GetParam()));
+    const auto expected = infer_with_trigger(reference, 1);
 
-    ov::test::utils::compare(expected, infer(request, 1), 0.0, 0.0);
-    ASSERT_THROW(infer(request, 2), ov::Exception);
-    ov::test::utils::compare(expected, infer(request, 1), 0.0, 0.0);
+    compare_output(expected, infer_with_trigger(inferRequest, 1));
+    ASSERT_THROW(infer_with_trigger(inferRequest, 2), ov::Exception);
+    compare_output(expected, infer_with_trigger(inferRequest, 1));
 
-    ASSERT_THROW(infer(request, 2), ov::Exception);
-    auto new_request = compiled.create_infer_request();
-    ov::test::utils::compare(expected, infer(new_request, 1), 0.0, 0.0);
+    ASSERT_THROW(infer_with_trigger(inferRequest, 2), ov::Exception);
+    auto new_request = compiledModel.create_infer_request();
+    compare_output(expected, infer_with_trigger(new_request, 1));
 }
 
 TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterExecutionFailure) {
-    ov::Core core;
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
     auto relu = std::make_shared<ov::op::v0::Relu>(data);
     auto checked_sum = std::make_shared<ThrowOnSum>(sum(relu));
@@ -148,28 +160,26 @@ TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterExecutionFailure) {
         }
     }
     auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{data});
-    auto request = core.compile_model(model, ov::test::utils::DEVICE_CPU, config).create_infer_request();
-    auto reference = core.compile_model(model, ov::test::utils::DEVICE_CPU, config).create_infer_request();
+    auto reference = prepare_requests(model);
     set_data(reference, 1);
     reference.infer();
     const auto expected = reference.get_output_tensor();
 
-    set_data(request, 1);
-    request.infer();
-    ov::test::utils::compare(expected, request.get_output_tensor(), 0.0, 0.0);
+    set_data(inferRequest, 1);
+    inferRequest.infer();
+    compare_output(expected, inferRequest.get_output_tensor());
 
-    set_data(request, 2);
+    set_data(inferRequest, 2);
     try {
-        request.infer();
+        inferRequest.infer();
         FAIL() << "Expected an execution failure";
     } catch (const ov::Exception& error) {
         ASSERT_NE(std::string(error.what()).find(execution_failure), std::string::npos) << error.what();
     }
 
-    set_data(request, 1);
-    request.infer();
-    ASSERT_EQ(expected.get_shape(), request.get_output_tensor().get_shape());
-    ov::test::utils::compare(expected, request.get_output_tensor(), 0.0, 0.0);
+    set_data(inferRequest, 1);
+    inferRequest.infer();
+    compare_output(expected, inferRequest.get_output_tensor());
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_FailedInferRecovery,
