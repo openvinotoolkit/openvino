@@ -201,9 +201,11 @@ const Shape sparse_bias_shape{1, 64, 1, 1};
 
 TEST_F(ConvertConvolutionBiasTest, ReluBeforeFqWithSupportedRequantization_Applied) {
 #if !defined(OV_CPU_TEST_WITH_ARM_I8MM)
+    test_skipped = true;
     GTEST_SKIP() << "Arm I8MM is disabled in this build";
 #endif
     if (!ov::with_cpu_arm_i8mm()) {
+        test_skipped = true;
         GTEST_SKIP() << "Arm I8MM is required";
     }
     {
@@ -238,9 +240,11 @@ TEST_F(ConvertConvolutionBiasTest, ReluBeforeFqWithOutOfRangeAccumulatorBias_Not
 
 TEST_F(ConvertConvolutionBiasTest, ReluBeforeFqWithFractionalAccumulatorBias_NotApplied) {
 #if !defined(OV_CPU_TEST_WITH_ARM_I8MM)
+    test_skipped = true;
     GTEST_SKIP() << "Arm I8MM is disabled in this build";
 #endif
     if (!ov::with_cpu_arm_i8mm()) {
+        test_skipped = true;
         GTEST_SKIP() << "Arm I8MM is required";
     }
     const auto input = std::make_shared<op::v0::Parameter>(element::u8, sparse_input_shape);
@@ -271,9 +275,11 @@ TEST_F(ConvertConvolutionBiasTest, SharedScaleBeforeRelu_NotApplied) {
 
 TEST_F(ConvertConvolutionBiasTest, SharedInputSubtractBeforeRelu_NotApplied) {
 #if !defined(OV_CPU_TEST_WITH_ARM_I8MM)
+    test_skipped = true;
     GTEST_SKIP() << "Arm I8MM is disabled in this build";
 #endif
     if (!ov::with_cpu_arm_i8mm()) {
+        test_skipped = true;
         GTEST_SKIP() << "Arm I8MM is required";
     }
     const auto input = std::make_shared<op::v0::Parameter>(element::u8, sparse_input_shape);
