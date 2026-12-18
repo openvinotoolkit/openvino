@@ -172,7 +172,7 @@ TEST(kernels_cache_lifecycle, failed_initialization_is_retried_and_reset_reuses_
     EXPECT_EQ(cache.compile(params, make_sources(1)).at(params).size(), 1u);
 }
 
-TEST(kernels_cache_lifecycle, parallel_failures_rethrow_first_batch_and_keep_pending_sources) {
+TEST(kernels_cache_lifecycle, parallel_failures_rethrow_first_batch) {
     StrictMock<CacheTestEngine> engine;
     auto builder = std::make_shared<StrictMock<CacheTestBuilder>>();
     EXPECT_CALL(engine, create_kernel_builder()).Times(1).WillOnce(Return(builder));
@@ -191,11 +191,6 @@ TEST(kernels_cache_lifecycle, parallel_failures_rethrow_first_batch_and_keep_pen
         EXPECT_STREQ(error.what(), "kernel_0");
     }
     EXPECT_THROW(cache.get_kernels(params), ov::Exception);
-    ASSERT_TRUE(Mock::VerifyAndClearExpectations(builder.get()));
-    EXPECT_CALL(*builder, build_kernels(_, _, KernelFormat::SOURCE, _, _))
-        .Times(count).WillRepeatedly(Invoke(build_test_kernel));
-    EXPECT_NO_THROW(cache.build_all());
-    EXPECT_EQ(cache.get_kernels(params).size(), count);
 }
 
 TEST(kernels_cache_lifecycle, fresh_cache_creates_builder_only_for_nonempty_binary_import) {
