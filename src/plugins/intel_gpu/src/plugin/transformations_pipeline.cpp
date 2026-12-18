@@ -98,6 +98,7 @@
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/convert_power_half_to_sqrt.hpp"
+#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -120,6 +121,7 @@
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
+#include "plugin/transformations/fuse_paged_gdn_gates.hpp"
 #include "plugin/transformations/fuse_rms_rope.hpp"
 #include "plugin/transformations/gated_residual_fusion.hpp"
 #include "plugin/transformations/group_query_attention_decomposition.hpp"
@@ -147,6 +149,7 @@
 #include "plugin/transformations/sdpa_transpose_fusion.hpp"
 #include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
 #include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
+#include "plugin/transformations/sdpa_boolean_mask_to_additive.hpp"
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
@@ -464,11 +467,6 @@ bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
     return false;
 }
 
-// GatherMatmulCompressed passes zero points to the oneDNN grouped matmul as a tensor shaped like the scales, in the
-// weights' type, and treats a single-element zero point as absent (ops/gather_matmul.cpp: has_zp = shape_size > 1), which
-// silently drops it. ConvertGatherMatmulToGatherMatmulCompressed keeps scalar zero points scalar, so any standalone
-// GatherMatmulCompressed with one (e.g. ternary experts: u2 codes, zero point 1) gets wrong results. Broadcast it to
-// the scales' shape in the weights' type (one zero point per group: negligible). Ternary u2 can instead go to base-3 t1.
 // u1 (binary) GatherMatmulCompressed for the u1 kernel: a scalar float zero point (e.g. 0.5 for {-1, +1} codes), no bias, K and the scale groups in whole 64-value blocks.
 bool gathermatmul_u1_supported(const std::shared_ptr<ov::Node>& node) {
     if (node->get_input_size() < 6 || node->get_input_element_type(1) != ov::element::u1) {
@@ -576,43 +574,21 @@ public:
     }
 };
 
-class ExpandGatherMatmulScalarZeroPoint : public ov::pass::ModelPass {
+class MarkLowBitGatherMatmul : public ov::pass::ModelPass {
 public:
-    OPENVINO_MODEL_PASS_RTTI("ExpandGatherMatmulScalarZeroPoint");
+    OPENVINO_MODEL_PASS_RTTI("MarkLowBitGatherMatmul");
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
-        bool changed = false;
         for (const auto& node : model->get_ordered_ops()) {
-            if (!ov::is_type<ov::op::internal::GatherMatmulCompressed>(node) || node->get_input_size() < 6) {
+            if (!ov::is_type<ov::op::internal::GatherMatmulCompressed>(node)) {
                 continue;
             }
-            const auto wei_type = node->get_input_element_type(1);
-            if (wei_type == ov::element::u1) {
-                if (gathermatmul_u1_supported(node)) {
-                    node->get_rt_info()["gpu_gathermatmul_u1"] = true;
-                }
-                continue;  // never broadcast a binary (float) zero point
-            }
-            const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(5));
-            const auto scales = node->input_value(4);
-            if (!zp || zp->get_element_type() == ov::element::dynamic || ov::shape_size(zp->get_shape()) != 1 ||
-                scales.get_partial_shape().is_dynamic() || ov::shape_size(scales.get_shape()) <= 1 || !wei_type.is_integral()) {
-                continue;
-            }
-            const auto value = zp->cast_vector<int64_t>()[0];
-            // Base-3 ternary (t1, 1.625 bits per weight): ops/gather_matmul.cpp repacks the constant.
-            if (wei_type == ov::element::u2 && gathermatmul_u2_is_t1(node)) {
+            if (gathermatmul_u1_supported(node)) {
+                node->get_rt_info()["gpu_gathermatmul_u1"] = true;
+            } else if (gathermatmul_u2_is_t1(node)) {
                 node->get_rt_info()["gpu_gathermatmul_t1"] = true;
-                continue;
             }
-            // oneDNN's grouped matmul takes u8/s8/u4/s4 zero points: u2/u3 weights get u8 ones
-            const auto zp_type = (wei_type == ov::element::u2 || wei_type == ov::element::u3) ? ov::element::u8 : wei_type;
-            auto full = ov::op::v0::Constant::create(zp_type, scales.get_shape(), {value});
-            full->set_friendly_name(zp->get_friendly_name() + "/broadcast");
-            ov::copy_runtime_info(zp, full);
-            node->input(5).replace_source_output(full);
-            changed = true;
         }
-        return changed;
+        return false;
     }
 };
 }  // namespace ov::intel_gpu
@@ -1199,6 +1175,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     manager.run_passes(func);
 }
 
+// NOLINTNEXTLINE(readability-function-size): a long, linear list of pass registrations is acceptable here
 void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
@@ -1330,13 +1307,24 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
             manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
                                                                                  supported_activation_types);
-            manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(
-                supported_activation_types,
-                supported_compressed_weights_types,
-                [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& bgm, size_t, size_t, size_t) {
-                    const auto wt = bgm->get_input_element_type(1);
-                    return (wt != ov::element::u2 || gathermatmul_u2_is_t1(bgm)) && (wt != ov::element::u1 || gathermatmul_u1_supported(bgm));
-                });
+            // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights.
+            // Keep other scalar zero points on the decompressed GatherMatmul path.
+            // oneDNN has no u3 zero points, so the pass converts them to u8.
+            auto supports_gather_compression = [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
+                const auto wt = op->get_input_element_type(1);
+                if (wt == ov::element::u2) {
+                    return gathermatmul_u2_is_t1(op);
+                }
+                if (wt == ov::element::u1) {
+                    return gathermatmul_u1_supported(op);
+                }
+                const auto zp = op->input_value(5);
+                return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
+            };
+            manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
+                                                                                         supported_compressed_weights_types,
+                                                                                         supports_gather_compression,
+                                                                                         ov::element::TypeVector{ov::element::u3});
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
             if (!config.get_moe_disable_fusion()) {
@@ -1349,8 +1337,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
-            // Runs after the MoE fusions, which consume scalar zero points themselves.
-            manager.register_pass<ExpandGatherMatmulScalarZeroPoint>();
+            manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
+            manager.register_pass<MarkLowBitGatherMatmul>();
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
         else if (config.get_enable_mlir() && f16_activations_possible) {
@@ -1514,6 +1502,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Fuse dynamic padding before CommonOptimizations decomposes its shape arithmetic.
         manager.register_pass<ov::intel_gpu::DynamicSamePaddingFusion>();
         manager.register_pass<ov::intel_gpu::FuseGroupedDepthToSpace>();
+        // CommonOptimizations decomposes an SDPA with a boolean mask: the kernels take an additive mask.
+        // Give them one so the node stays fused.
+        if (config.get_enable_sdpa_optimization()) {
+            manager.register_pass<ov::intel_gpu::SDPABooleanMaskToAdditive>();
+        }
         manager.register_pass<ov::pass::CommonOptimizations>();
         pass_config->disable<ov::pass::GroupQueryAttentionDecomposition>();
         // After CommonOptimizations: ShapeOf consumers of static branches are folded and do not block batching
@@ -1705,7 +1698,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 return false;
             }
 
-            // - The attn mask type of SDPA should be fp16 or bf16
+            // - SDPABooleanMaskToAdditive normally rewrites a boolean mask to the additive form before this runs;
+            //   a boolean mask that still reaches here is decomposed, since the kernels read the mask as 16-bit floats.
             if (!sdpa->get_causal() && sdpa->get_input_size() >= 4 && sdpa->get_input_element_type(3) == ov::element::boolean) {
                 return false;
             }
@@ -2284,6 +2278,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
 
         manager.register_pass<ov::intel_gpu::ConvertConvolutionToInternal>();
+        manager.register_pass<ov::intel_gpu::FusePagedGatedDeltaNetGates>();
 
         // This pass should be done after asymmetric quantization matching as it can move zp subtraction upper in the graph
         manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMovPerChannel>();
