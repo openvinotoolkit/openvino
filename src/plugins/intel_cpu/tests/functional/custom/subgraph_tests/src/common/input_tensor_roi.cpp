@@ -107,6 +107,10 @@ TEST_P(InputTensorROI, SetInputTensorROI) {
         Run<uint8_t>();
         break;
     }
+    case ov::element::Type_t::i64: {
+        Run<int64_t>();
+        break;
+    }
     default:
         break;
     }
@@ -117,6 +121,8 @@ static InputTensorROI::ParamType InputTensorROIParams[] = {
     {ov::PartialShape{1, 2, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, element::f32, "NCHW"},
     {ov::PartialShape{1, 2, 2, 2}, element::u8, "NCHW"},
     {ov::PartialShape{1, 2, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, element::u8, "NCHW"},
+    {ov::PartialShape{1, 2, 2, 2}, element::i64, "NCHW"},
+    {ov::PartialShape{1, 2, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, element::i64, "NCHW"},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_InputTensorROI,

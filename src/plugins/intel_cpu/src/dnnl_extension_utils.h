@@ -118,6 +118,7 @@ public:
 
     static bool find_implementation(dnnl::primitive_desc& desc, impl_desc_type impl_type);
     static dnnl_primitive_desc_t clone_primitive_desc(const_dnnl_primitive_desc_t cprim_desc);
+    static dnnl_primitive_attr_t clone_primitive_attr(const_dnnl_primitive_attr_t cattr);
     static dnnl_memory_desc_t clone_desc(const_dnnl_memory_desc_t cdesc);
     static const char* query_pd_info(const_dnnl_primitive_desc_t pd);
     static bool isUnarySupportedAsPostOp(Algorithm alg);

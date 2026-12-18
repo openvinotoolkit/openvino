@@ -1280,7 +1280,9 @@ void jit_greater_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendvps(vmm_dst, vmm_dst, table_val("one"), vmm_aux0);
     } else {
-        h->vcmpps(k_mask, vmm_src0, vmm_src1, _cmp_gt_os);
+        // _cmp_gt_os and _cmp_ge_os are the "not <=" and "not <" predicates, which are true for NaN.
+        // Swap the operands to use the ordered "<" and "<=" instead.
+        h->vcmpps(k_mask, vmm_src1, vmm_src0, _cmp_lt_os);
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendmps(vmm_dst | k_mask, vmm_dst, table_val("one"));
     }
@@ -1369,7 +1371,9 @@ void jit_greater_equal_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendvps(vmm_dst, vmm_dst, table_val("one"), vmm_aux0);
     } else {
-        h->vcmpps(k_mask, vmm_src0, vmm_src1, _cmp_ge_os);
+        // _cmp_gt_os and _cmp_ge_os are the "not <=" and "not <" predicates, which are true for NaN.
+        // Swap the operands to use the ordered "<" and "<=" instead.
+        h->vcmpps(k_mask, vmm_src1, vmm_src0, _cmp_le_os);
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendmps(vmm_dst | k_mask, vmm_dst, table_val("one"));
     }
@@ -2262,8 +2266,11 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     // get mask of values lower than log(FLT_MIN) to zero them in the output
     compute_cmp_mask(vmm_src, vmm_aux1, _cmp_lt_os);
 
-    h->uni_vminps(vmm_dst, vmm_src, table_val("ln_flt_max_f"));
-    h->uni_vmaxps(vmm_dst, vmm_dst, vmm_aux1);
+    // clamp x to [log(FLT_MIN), log(FLT_MAX)]; minps/maxps return the second operand
+    // when one of them is NaN, so x goes second to keep NaN in the result
+    h->uni_vmovups(vmm_aux0, table_val("ln_flt_max_f"));
+    h->uni_vminps(vmm_aux0, vmm_aux0, vmm_src);
+    h->uni_vmaxps(vmm_dst, vmm_aux1, vmm_aux0);
     h->uni_vmovups(vmm_aux0, vmm_dst);
 
     // calculate exp(x)

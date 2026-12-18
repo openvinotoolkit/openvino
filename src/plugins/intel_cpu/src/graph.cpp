@@ -36,6 +36,7 @@
 #include "allocation_context.hpp"
 #include "cpu_memory.h"
 #include "cpu_types.h"
+#include "dnnl_extension_utils.h"
 #include "edge.h"
 #include "graph_context.h"
 #include "graph_dumper.h"
@@ -43,6 +44,7 @@
 #include "infer_request.h"
 #include "itt.h"
 #include "memory_control.hpp"
+#include "memory_desc/cpu_blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "memory_state.h"
@@ -67,6 +69,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/exception.hpp"
 #include "openvino/runtime/itensor.hpp"
+#include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/profiling_info.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 #include "perf_count.h"
@@ -593,6 +596,13 @@ void Graph::CreatePrimitivesAndExecConstants() const {
 static bool isReorderAvailable(const MemoryDescPtr& parentDesc,
                                const MemoryDescPtr& childDesc,
                                const dnnl::engine& eng) {
+    // oneDNN's f4_e2m1 reorder requires an even number of elements, which a dynamic shape cannot guarantee.
+    // Fall back to Convert (cpu_convert) so odd runtime sizes are handled safely.
+    if ((!parentDesc->isDefined() || !childDesc->isDefined()) &&
+        (parentDesc->getPrecision() == ov::element::f4e2m1 || childDesc->getPrecision() == ov::element::f4e2m1)) {
+        return false;
+    }
+
     auto definedParentDesc = parentDesc->isDefined() ? parentDesc : MemoryDescUtils::makeDummyDesc(*parentDesc);
     memory::desc srcMemDesc = MemoryDescUtils::convertToDnnlMemoryDesc(definedParentDesc)->getDnnlDesc();
 
@@ -1237,6 +1247,12 @@ void Graph::PushInputData(const std::size_t& index, const ov::SoPtr<ITensor>& in
                 StringMemory ext_mem(getEngine(), ext_tensor_desc, ext_data_ptr);
                 edgeMemory.load(ext_mem, false, false);
             } else if (!actualDesc->isCompatible(*ext_tensor_desc)) {
+                const auto precision = ext_tensor_desc->getPrecision();
+                if (!DnnlExtensionUtils::ElementTypeToDataType(precision, DnnlExtensionUtils::nothrow_tag{}) &&
+                    actualDesc->isCompatible(CpuBlockedMemoryDesc(precision, ext_tensor_desc->getShape()))) {
+                    input->copy_to(ov::make_tensor(precision, input->get_shape(), inter_data_ptr));
+                    return;
+                }
                 Memory ext_mem(getEngine(), ext_tensor_desc, ext_data_ptr, false);
                 edgeMemory.load(ext_mem, false, false);
             } else {
@@ -2027,8 +2043,9 @@ void Graph::EnforceInferencePrecision() const {
                       Type::PagedAttention,  // page attention
                       Type::ScaledDotProductAttention,
                       Type::QKVProjection,
-                      Type::GatherMatmul,
                       Type::GatedResidual,
+                      Type::GatherMatmul,
+                      Type::GroupedMatMul,
                       Type::LLMMLP,
                       Type::RoPE);
     };
