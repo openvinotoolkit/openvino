@@ -164,6 +164,53 @@ jobs:
           fail_level: error
           filter_mode: nofilter
 
+  # Covers sources that are added to targets only on Windows (WIN32 branches in CMake)
+  clang-format-windows:
+    needs: Smart_CI
+    runs-on: aks-win-4-cores-8gb
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
+        timeout-minutes: 15
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Python
+        uses: ./.github/actions/setup_python
+        with:
+          version: '3.11'
+          use-pip-proxy: 'true'
+          self-hosted-runner: 'true'
+
+      # Same major version as in the Linux code style image (CLANG_FORMAT_REQUIRED_VERSION)
+      - name: Install clang-format
+        run: |
+          python3 -m pip install clang-format==18.1.8
+          clang-format --version
+
+      - name: Configure Developer Command Prompt for Microsoft Visual C++
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          toolset: "14.42" # v2022
+
+      - name: CMake configure
+        run: cmake -G "Ninja Multi-Config" -DENABLE_CLANG_FORMAT=ON -DENABLE_PYTHON=ON -DENABLE_TESTS=ON -DENABLE_PROFILING_ITT=FULL -DSELECTIVE_BUILD=COLLECT -B build_windows
+
+      - name: Create code style diff
+        run: cmake --build build_windows --target clang_format_fix_all --parallel 4
+
+      - name: suggester / clang-format
+        if: startsWith(github.event_name, 'pull_request')
+        uses: reviewdog/action-suggester@fd22a83b1ebc13fd8aee5d57b06793fce6f20fb9 # v1.19.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          level: warning
+          fail_level: error
+          filter_mode: nofilter
+
   ShellCheck:
     needs: Docker
     runs-on: aks-linux-4-cores-16gb
