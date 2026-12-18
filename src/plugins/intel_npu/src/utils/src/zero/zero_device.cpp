@@ -8,12 +8,11 @@
 
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
-#include "intel_npu/utils/zero/zero_driver.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
 namespace intel_npu {
 
-ZeroDevice::ZeroDevice(const std::shared_ptr<ZeroDriver>& driver, ze_device_handle_t deviceHandle)
+ZeroDevice::ZeroDevice(const std::shared_ptr<IDriver>& driver, ze_device_handle_t deviceHandle)
     : _driver(driver),
       _device_handle(deviceHandle),
       _log("NPUZeroDevice", Logger::global().level()) {
@@ -211,6 +210,10 @@ bool ZeroDevice::validateCompatibilityDescriptor(const std::string& compatibilit
            output.result == ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_MET_RECOMPILATION_ADVISABLE;
 }
 
+std::shared_ptr<IDriver> ZeroDevice::getDriver() const {
+    return _driver;
+}
+
 bool ZeroDevice::isLost() const {
     return zeDeviceGetStatus(_device_handle) == ZE_RESULT_ERROR_DEVICE_LOST;
 }
@@ -226,7 +229,7 @@ IDevice::CompilerProperties ZeroDevice::getCompilerProperties() const {
     compiler_properties.stype = ZE_STRUCTURE_TYPE_DEVICE_GRAPH_PROPERTIES;
     THROW_ON_FAIL_FOR_LEVELZERO(
         "pfnDeviceGetGraphProperties",
-        _driver->getGraphDdiTable().pfnDeviceGetGraphProperties(_device_handle, &compiler_properties));
+        _driver->getExtTables()->getGraphExt()->pfnDeviceGetGraphProperties(_device_handle, &compiler_properties));
 
     _compiler_properties = CompilerProperties{compiler_properties.compilerVersion.major,
                                               compiler_properties.compilerVersion.minor,

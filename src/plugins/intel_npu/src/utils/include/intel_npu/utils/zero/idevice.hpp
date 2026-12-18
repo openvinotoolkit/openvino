@@ -9,13 +9,14 @@
 #include <memory>
 #include <string>
 
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace intel_npu {
 
 /**
- * @brief What the plugin asks from an NPU device, without any level zero type.
+ * @brief An NPU device, described without any level zero type.
  * @details The handle is the native level zero handle behind a plain pointer.
  */
 class IDevice : public std::enable_shared_from_this<IDevice> {
@@ -33,6 +34,11 @@ public:
     };
 
     virtual void* getHandle() const = 0;
+
+    /**
+     * @brief The driver this device belongs to, it stays alive as long as the device is used.
+     */
+    virtual std::shared_ptr<IDriver> getDriver() const = 0;
 
     virtual std::string getName() const = 0;
     virtual std::string getFullDeviceName() const = 0;
