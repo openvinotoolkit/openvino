@@ -14,9 +14,19 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/loop.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/reference/linear_attention.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -163,25 +173,28 @@ float read(const Tensor& t, size_t i) {
     return t.data<float>()[i];
 }
 
-// The expected graph is the pass's own decomposition; the numeric oracle validates it and the fixture checks that
-// the pass reproduces it.
+// Runs the pass on a clone, for the tests that check the decomposed model by evaluating it or inspecting its nodes.
+// The expected graph of the transformation itself is built by hand in LinearAttentionDecompositionGraph.
 std::shared_ptr<Model> decomposed(const std::shared_ptr<Model>& model) {
-    auto ref = model->clone();
-    pass::Manager ref_manager;
-    ref_manager.register_pass<pass::LinearAttentionDecomposition>();
-    ref_manager.run_passes(ref);
-    for (const auto& op : ref->get_ops())
+    auto result = model->clone();
+    pass::Manager decomposition;
+    decomposition.register_pass<pass::LinearAttentionDecomposition>();
+    decomposition.run_passes(result);
+    for (const auto& op : result->get_ops())
         OPENVINO_ASSERT(!ov::is_type<LinearAttention>(op), "LinearAttention was not decomposed");
-    return ref;
+    return result;
 }
 
-class LinearAttentionDecompositionTest : public TransformationTestsF {
+class LinearAttentionDecompositionTest : public ::testing::Test {};
+
+class LinearAttentionDecompositionGraph : public TransformationTestsF {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
         manager.register_pass<pass::LinearAttentionDecomposition>();
         comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
         comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+        comparator.enable(FunctionsComparator::CmpValues::ACCURACY);
     }
 };
 
@@ -190,8 +203,8 @@ class LinearAttentionDecompositionValues : public LinearAttentionDecompositionTe
 
 TEST_P(LinearAttentionDecompositionValues, MatchesOrtReference) {
     const auto& c = GetParam();
-    model = make_model(c);
-    model_ref = decomposed(model);
+    const auto model = make_model(c);
+    const auto decomposed_model = decomposed(model);
 
     std::mt19937 gen(static_cast<unsigned>(std::hash<std::string>{}(c.name)));
     const size_t B = c.batch, T = c.seq;
@@ -213,7 +226,7 @@ TEST_P(LinearAttentionDecompositionValues, MatchesOrtReference) {
     if (uses_beta(c.rule))
         inputs.push_back(make_tensor(c.type, Shape{B, T, beta_hidden(c)}, beta));
     TensorVector outputs(3);
-    ASSERT_TRUE(model_ref->evaluate(outputs, inputs));
+    ASSERT_TRUE(decomposed_model->evaluate(outputs, inputs));
 
     std::vector<double> ref_out, ref_state, ref_states;
     reference(c, q, k, v, past, decay, beta, ref_out, ref_state, ref_states);
@@ -261,8 +274,7 @@ INSTANTIATE_TEST_SUITE_P(
 // The scale multiplies the f32 readout, so it cannot overflow the query: 1e30 * (1e30 * 1e-30) stays finite.
 TEST_F(LinearAttentionDecompositionTest, ScaleAppliesToReadoutNotQuery) {
     const LaCase c{"scale_range", Rule::LINEAR, 1, 1, 1, 1, 1, 1, 1, true, false, false, 1.0e30f};
-    model = make_model(c);
-    model_ref = decomposed(model);
+    const auto decomposed_model = decomposed(make_model(c));
     TensorVector inputs{Tensor(element::f32, Shape{1, 1, 1, 1}),
                         Tensor(element::f32, Shape{1, 1, 1, 1}),
                         Tensor(element::f32, Shape{1, 1, 1, 1}),
@@ -272,7 +284,7 @@ TEST_F(LinearAttentionDecompositionTest, ScaleAppliesToReadoutNotQuery) {
     inputs[2].data<float>()[0] = 0.0f;
     inputs[3].data<float>()[0] = 1.0e-30f;
     TensorVector outputs(3);
-    ASSERT_TRUE(model_ref->evaluate(outputs, inputs));
+    ASSERT_TRUE(decomposed_model->evaluate(outputs, inputs));
     ASSERT_TRUE(std::isfinite(outputs[0].data<float>()[0]));
     EXPECT_NEAR(outputs[0].data<float>()[0] / 1.0e30, 1.0, 1e-5);
 }
@@ -281,12 +293,12 @@ TEST_F(LinearAttentionDecompositionTest, ScaleAppliesToReadoutNotQuery) {
 // keep its name.
 TEST_F(LinearAttentionDecompositionTest, KeepsRuntimeInfoAndNames) {
     const LaCase c{"rt", Rule::GATED_DELTA, 4, 2, 2, 8, 8, 1, 3, false};
-    model = make_model(c);
+    const auto model = make_model(c);
     for (const auto& op : model->get_ops()) {
         if (ov::is_type<LinearAttention>(op))
             op->get_rt_info()["la_marker"] = std::string("kept");
     }
-    model_ref = decomposed(model);
+    const auto decomposed_model = decomposed(model);
 
     const auto check_marker = [](const std::shared_ptr<Model>& m) {
         for (const auto& op : m->get_ops()) {
@@ -297,26 +309,27 @@ TEST_F(LinearAttentionDecompositionTest, KeepsRuntimeInfoAndNames) {
         }
     };
     size_t loops = 0;
-    check_marker(model_ref);
-    for (const auto& op : model_ref->get_ops()) {
+    check_marker(decomposed_model);
+    for (const auto& op : decomposed_model->get_ops()) {
         if (const auto loop = ov::as_type_ptr<op::v5::Loop>(op)) {
             ++loops;
             check_marker(loop->get_function());
         }
     }
     EXPECT_EQ(loops, 1u);
-    EXPECT_EQ(model_ref->output(0).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la");
-    EXPECT_EQ(model_ref->output(1).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la.1");
-    EXPECT_EQ(model_ref->output(2).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la.2");
+    EXPECT_EQ(decomposed_model->output(0).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la");
+    EXPECT_EQ(decomposed_model->output(1).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(),
+              "la.1");
+    EXPECT_EQ(decomposed_model->output(2).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(),
+              "la.2");
 }
 
 // An unused `states` output is not built: the Loop only concatenates the readout and returns the final state.
 TEST_F(LinearAttentionDecompositionTest, UnusedStatesAreNotBuilt) {
     const LaCase c{"no_states", Rule::GATED_DELTA, 4, 2, 2, 8, 8, 1, 3};
-    model = make_model(c, false);
-    model_ref = decomposed(model);
+    const auto decomposed_model = decomposed(make_model(c, false));
     size_t loops = 0;
-    for (const auto& op : model_ref->get_ops()) {
+    for (const auto& op : decomposed_model->get_ops()) {
         if (const auto loop = ov::as_type_ptr<op::v5::Loop>(op)) {
             ++loops;
             EXPECT_EQ(loop->get_output_size(), 2u);
@@ -325,9 +338,65 @@ TEST_F(LinearAttentionDecompositionTest, UnusedStatesAreNotBuilt) {
     EXPECT_EQ(loops, 1u);
 }
 
+// The expected graph is written out by hand (not produced by the pass): LINEAR, no past state, no states output.
+// ACCURACY additionally evaluates both graphs on random inputs.
+TEST_F(LinearAttentionDecompositionGraph, LinearDecomposition) {
+    const LaCase c{"graph", Rule::LINEAR, 2, 2, 2, 4, 4, 1, 3, false};
+    model = make_model(c, false);
+
+    {
+        const auto f32 = element::f32;
+        const auto i64 = [](const std::vector<int64_t>& values) {
+            return op::v0::Constant::create(element::i64, Shape{values.size()}, values);
+        };
+        const auto q_in = std::make_shared<op::v0::Parameter>(f32, PartialShape{1, 3, 2, 4});
+        const auto k_in = std::make_shared<op::v0::Parameter>(f32, PartialShape{1, 3, 2, 4});
+        const auto v_in = std::make_shared<op::v0::Parameter>(f32, PartialShape{1, 3, 2, 4});
+
+        const auto query = std::make_shared<op::v1::Reshape>(q_in, i64({0, 0, 2, 1, 4}), true);
+        const auto key = std::make_shared<op::v1::Reshape>(k_in, i64({0, 0, 2, 4, 1}), true);
+        const auto value = std::make_shared<op::v1::Reshape>(v_in, i64({0, 0, 2, 1, 4}), true);
+
+        const auto shape = std::make_shared<op::v3::ShapeOf>(query);
+        const auto batch = std::make_shared<op::v8::Gather>(shape, i64({0}), i64({0}));
+        const auto state_shape = std::make_shared<op::v0::Concat>(OutputVector{batch, i64({1, 2, 4, 4})}, 0);
+        const auto state =
+            std::make_shared<op::v3::Broadcast>(op::v0::Constant::create(f32, Shape{}, {0.0f}), state_shape);
+
+        const auto body_q = std::make_shared<op::v0::Parameter>(f32, PartialShape{1, 1, 2, 1, 4});
+        const auto body_k = std::make_shared<op::v0::Parameter>(f32, PartialShape{1, 1, 2, 4, 1});
+        const auto body_v = std::make_shared<op::v0::Parameter>(f32, PartialShape{1, 1, 2, 1, 4});
+        const auto body_s = std::make_shared<op::v0::Parameter>(f32, PartialShape{-1, 1, 2, 4, 4});
+        const auto new_s = std::make_shared<op::v1::Add>(body_s, std::make_shared<op::v1::Multiply>(body_k, body_v));
+        const auto body_o = std::make_shared<op::v0::MatMul>(body_q, new_s);
+        const auto body = std::make_shared<Model>(
+            ResultVector{std::make_shared<op::v0::Result>(op::v0::Constant::create(element::boolean, Shape{1}, {true})),
+                         std::make_shared<op::v0::Result>(new_s),
+                         std::make_shared<op::v0::Result>(body_o)},
+            ParameterVector{body_q, body_k, body_v, body_s});
+
+        const auto seq_len = std::make_shared<op::v8::Gather>(shape, i64({1}), i64({0}));
+        const auto loop =
+            std::make_shared<op::v5::Loop>(seq_len, op::v0::Constant::create(element::boolean, Shape{1}, {true}));
+        loop->set_function(body);
+        loop->set_special_body_ports({-1, 0});
+        loop->set_sliced_input(body_q, query, 0, 1, 1, -1, 1);
+        loop->set_sliced_input(body_k, key, 0, 1, 1, -1, 1);
+        loop->set_sliced_input(body_v, value, 0, 1, 1, -1, 1);
+        loop->set_merged_input(body_s, state, new_s);
+        const auto readout = loop->get_concatenated_slices(body_o, 0, 1, 1, -1, 1);
+        const auto final_state = loop->get_iter_value(new_s, -1);
+
+        const auto scaled = std::make_shared<op::v1::Multiply>(readout, op::v0::Constant::create(f32, Shape{}, {0.5f}));
+        const auto output = std::make_shared<op::v1::Reshape>(scaled, i64({0, 0, 2, 4}), true);
+        const auto present = std::make_shared<op::v0::Squeeze>(final_state, i64({1}));
+        model_ref = std::make_shared<Model>(OutputVector{output, present}, ParameterVector{q_in, k_in, v_in});
+    }
+}
+
 // A plugin that implements the op natively keeps it through the transformation callback; with model_ref unset the
 // whole graph is compared with its original clone.
-TEST_F(LinearAttentionDecompositionTest, SkippedByCallback) {
+TEST_F(LinearAttentionDecompositionGraph, SkippedByCallback) {
     model = make_model({"cb", Rule::LINEAR, 2, 2, 2, 4, 4, 1, 3});
     manager.get_pass_config()->set_callback<pass::LinearAttentionDecomposition>([](const std::shared_ptr<const Node>&) {
         return true;
