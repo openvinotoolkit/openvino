@@ -1904,9 +1904,59 @@ TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInput
     }
 }
 
+// On the first inference of a multi-input model, setting only some inputs (Q, K, V) and leaving another (the SDPA
+// scale) at its default - never calling set_tensor()/set_input_tensor() for it - must not be rejected.
+// predict_output_shapes() needs a valid buffer for every input, including ones left at their default, but the
+// base class only allocates those lazily inside setup_pipeline(), which runs after the shape prediction call.
+// Without allocating default inputs up front, the VM runtime would be handed a null buffer for the scale input
+// and reject the prediction. Run twice, with different Q/K/V shapes, to also exercise the retry/reshape path
+// while the scale input remains unset throughout.
+TEST_P(InferWithHostCompileUnboundedTests, InferWithOneInputLeftAtDefaultSucceeds) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const auto& dims = getAttentionDims(selectedModelName);
+    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{1}, false);
+
+    // The decomposed MatMul-Softmax-MatMul chain does not support unbounded dims, only the fused attention kernel.
+    configuration[ov::intel_npu::compilation_mode_params.name()] = "decompose-attention=false";
+
+    ScopedLogCapture logCapture;
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, configuration));
+
+    ov::InferRequest request;
+    OV_ASSERT_NO_THROW(request = compiledModel.create_infer_request());
+
+    for (size_t run = 0; run < 2; ++run) {
+        logCapture.clear();
+
+        // makeAttentionInputs() returns Q, K, V, then the scale, in that order; only set Q, K and V here, leaving
+        // the scale input (the last one) at its default on every run.
+        const auto inputs = makeAttentionInputs(dims, run, ov::Shape{1}, 0.125f);
+        for (size_t i = 0; i + 1 < inputs.size(); ++i) {
+            OV_ASSERT_NO_THROW(request.set_input_tensor(i, inputs[i]));
+        }
+
+        OV_ASSERT_NO_THROW(request.infer());
+
+        const std::string log = logCapture.str();
+        EXPECT_EQ(log.find("can not run inference"), std::string::npos)
+            << "The default (unset) scale input must not be rejected as an undersized/invalid tensor, run " << run
+            << ":\n"
+            << log;
+
+        ov::Tensor output;
+        OV_ASSERT_NO_THROW(output = request.get_output_tensor());
+        EXPECT_GT(ov::shape_size(output.get_shape()), 0u) << "run " << run;
+    }
+}
+
 }  // namespace behavior
 }  // namespace test
 }  // namespace ov
+
 
 const std::vector<std::string> unboundedModelNames = {
     "SDPA_UnboundedKV",
