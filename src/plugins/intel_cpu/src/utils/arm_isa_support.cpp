@@ -9,6 +9,10 @@
 #    include "openvino/core/except.hpp"
 #    include "openvino/runtime/system_conf.hpp"
 
+#    if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_DNNL)
+#        include "cpu/aarch64/cpu_isa_traits.hpp"
+#    endif
+
 namespace ov::intel_cpu {
 
 bool hasArmISASupport(ArmISA isa) {
@@ -25,6 +29,14 @@ bool hasArmISASupport(ArmISA isa) {
     // An unhandled ArmISA must never be silently reported as supported: that could let an
     // executor emit instructions the core lacks. Fail loudly so a newly added ISA is wired up.
     OPENVINO_THROW("hasArmISASupport: unhandled ArmISA value");
+}
+
+bool hasOneDnnSveSupport() {
+#    if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_DNNL)
+    return dnnl::impl::cpu::aarch64::mayiuse(dnnl::impl::cpu::aarch64::sve);
+#    else
+    return false;
+#    endif
 }
 
 }  // namespace ov::intel_cpu

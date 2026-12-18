@@ -4,9 +4,13 @@
 
 #include <test_utils.h>
 
+#include <intel_gpu/primitives/arg_max_min.hpp>
+#include <intel_gpu/primitives/gather.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/range.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/select.hpp>
+#include <intel_gpu/primitives/shape_of.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include "range_inst.h"
 
@@ -222,6 +226,87 @@ TEST(range_gpu_test, range_with_select) {
     for (size_t i = 0; i < static_cast<size_t>(expected_dim); ++i) {
         ASSERT_EQ(start_val + i * step_val, output_ptr[i]);
     }
+}
+
+TEST(range_gpu_test, infers_output_on_first_execution_with_static_shape_of) {
+    auto& engine = get_test_engine();
+    const layout input_layout_static{ov::PartialShape{1, 1, 8, 8}, data_types::f32, format::bfyx};
+    const layout scalar_layout{ov::PartialShape{}, data_types::i32, format::bfyx};
+    auto input = engine.allocate_memory(input_layout_static);
+    auto indices = engine.allocate_memory({ov::PartialShape{1}, data_types::i32, format::bfyx});
+    auto start = engine.allocate_memory(scalar_layout);
+    auto step = engine.allocate_memory(scalar_layout);
+    set_values<int32_t>(indices, {2});
+    set_values<int32_t>(start, {0});
+    set_values<int32_t>(step, {1});
+
+    topology topo;
+    topo.add(input_layout("input", input_layout_static));
+    topo.add(data("indices", indices));
+    topo.add(data("start", start));
+    topo.add(data("step", step));
+    topo.add(shape_of("shape_of", input_info("input"), data_types::i32));
+    topo.add(gather("gather", input_info("shape_of"), input_info("indices"), 0, 1, ov::Shape{1}));
+    topo.add(reshape("squeeze", input_info("gather"), false, std::vector<int64_t>{0}, ov::PartialShape{}, reshape::reshape_mode::squeeze));
+    topo.add(range("range", {input_info("start"), input_info("squeeze"), input_info("step")}, data_types::i32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topo, config);
+    net.set_input_data("input", input);
+
+    ASSERT_FALSE(net.get_primitive("shape_of")->is_dynamic());
+    const auto range_inst = net.get_primitive("range");
+    ASSERT_TRUE(range_inst->get_node().is_in_shape_of_subgraph());
+    ASSERT_TRUE(range_inst->get_output_layout().is_dynamic());
+
+    const auto output = net.execute().at("range").get_memory();
+    ASSERT_EQ(output->get_layout().get_shape(), (ov::Shape{8}));
+    mem_lock<int32_t, mem_lock_type::read> values(output, get_test_stream());
+    for (size_t index = 0; index < 8; ++index) {
+        EXPECT_EQ(values[index], static_cast<int32_t>(index));
+    }
+}
+
+TEST(range_gpu_test, updates_static_output_consumer_after_static_shape_of_range) {
+    auto& engine = get_test_engine();
+    const layout input_shape{ov::PartialShape{1, 1, 8, 2}, data_types::f32, format::bfyx};
+    const layout scalar_shape{ov::PartialShape{}, data_types::i32, format::bfyx};
+    auto input = engine.allocate_memory(input_shape);
+    auto indices = engine.allocate_memory({ov::PartialShape{1}, data_types::i32, format::bfyx});
+    auto start = engine.allocate_memory(scalar_shape);
+    auto step = engine.allocate_memory(scalar_shape);
+    set_values<int32_t>(indices, {2});
+    set_values<int32_t>(start, {0});
+    set_values<int32_t>(step, {1});
+
+    topology topology;
+    topology.add(input_layout("input", input_shape));
+    topology.add(data("indices", indices));
+    topology.add(data("start", start));
+    topology.add(data("step", step));
+    topology.add(shape_of("shape_of", input_info("input"), data_types::i32));
+    topology.add(gather("gather", input_info("shape_of"), input_info("indices"), 0, 1, ov::Shape{1}));
+    topology.add(reshape("squeeze", input_info("gather"), false, std::vector<int64_t>{0}, ov::PartialShape{}, reshape::reshape_mode::squeeze));
+    topology.add(range("range", {input_info("start"), input_info("squeeze"), input_info("step")}, data_types::i32));
+    topology.add(arg_max_min("topk", {input_info("range")}, ov::op::TopKMode::MAX, 2, 0, ov::op::TopKSortType::SORT_VALUES, true, false, data_types::i32, 1));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topology, config);
+    net.set_input_data("input", input);
+
+    ASSERT_TRUE(net.get_primitive("range")->get_output_layout().is_dynamic());
+    const auto topk_inst = net.get_primitive("topk");
+    ASSERT_TRUE(topk_inst->get_node().is_in_shape_of_subgraph());
+    ASSERT_TRUE(topk_inst->get_output_layout().is_static());
+
+    const auto output = net.execute().at("topk").get_memory();
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->get_layout().get_shape(), (ov::Shape{2}));
+    mem_lock<int32_t, mem_lock_type::read> values(output, get_test_stream());
+    EXPECT_EQ(values[0], 7);
+    EXPECT_EQ(values[1], 6);
 }
 
 TEST(range_gpu_test, constant_folding) {

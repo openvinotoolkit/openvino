@@ -24,7 +24,7 @@ namespace intel_npu {
 
 CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                              const std::shared_ptr<const ov::IPlugin>& plugin,
-                             const std::shared_ptr<IDevice>& device,
+                             const std::shared_ptr<IEngineDevice>& device,
                              const std::shared_ptr<IGraph>& graph,
                              const Config& config,
                              const ov::AnyMap& properties,
@@ -91,13 +91,9 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 void CompiledModel::export_model(std::ostream& stream) const {
     _logger.debug("CompiledModel::export_model");
 
-    const auto localConfig = _propertiesManager->getConfig();
+    const auto localConfig = _propertiesManager->getConfigForExport();
 
     const bool rawBlobExportRequested = localConfig.get<EXPORT_RAW_BLOB>();
-    if (rawBlobExportRequested) {
-        OPENVINO_ASSERT(_graph->get_blob_type() == BlobType::ELF && _graph->get_kind() == GraphKind::Weightful,
-                        "Requested raw blob export, but the graph is not a weightful ELF one.");
-    }
 
     uint64_t blobSizesBeforeVersioning;
     std::optional<uint64_t> blobSizeAfterEncryption = std::nullopt;

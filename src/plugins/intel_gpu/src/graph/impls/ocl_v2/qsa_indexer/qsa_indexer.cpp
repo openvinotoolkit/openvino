@@ -22,8 +22,8 @@
 namespace ov::intel_gpu::ocl {
 
 using namespace cldnn;
-using QSAIn = ov::intel_gpu::op::QSAIndexer::InputIdx;
-using QSAOut = ov::intel_gpu::op::QSAIndexer::OutputIdx;
+using QSAIn = ov::op::internal::QSAIndexer::InputIdx;
+using QSAOut = ov::op::internal::QSAIndexer::OutputIdx;
 
 namespace {
 
@@ -36,9 +36,44 @@ QSAIndexerRuntimeParams* rt_of(ImplRuntimeParams* rt) {
 /// H_iq / H_ik, derived from the 4D [B, L, H, D_idx] index_query/raw_index_keys layouts (B/L may be dynamic).
 size_t index_heads_4d(const layout& l) {
     const auto& ps = l.get_partial_shape();
-    OPENVINO_ASSERT(ps.rank().is_static() && ps.size() >= 3 && ps[2].is_static(),
+    OPENVINO_ASSERT(ps.rank().is_static() && ps.size() == 4 && ps[2].is_static(),
                     "[GPU][OCL] qsa_indexer: expected a rank-4 [B, L, H, D_idx] input with a static head count");
     return static_cast<size_t>(ps[2].get_length());
+}
+
+bool in_place_block_cache(const kernel_impl_params& params) {
+    return params.typed_desc<qsa_indexer>()->in_place_block_cache;
+}
+
+/// The block cache is [B, 1, blocks, D_idx], or [B, blocks, D_idx] when updated in place.
+size_t block_axis(const layout& l) {
+    return l.get_partial_shape().size() - 2;
+}
+
+/// Blocks held by the cache.
+size_t cache_blocks(const layout& l) {
+    return l.get_shape()[block_axis(l)];
+}
+
+/// Distance in rows between two batch rows of the cache: an in-place cache is the kv_cache output, padded along the block
+/// axis by its preallocation.
+size_t cache_block_stride(const layout& l) {
+    const auto axis = block_axis(l);
+    const auto& pad = l.data_padding;
+    for (size_t i = 0; i < l.get_partial_shape().size(); i++) {
+        OPENVINO_ASSERT(pad._lower_size[i] == 0 && (i == axis || pad._upper_size[i] == 0),
+                        "[GPU][OCL] qsa_indexer: the block cache may only be padded after its blocks, got ",
+                        l.to_short_string());
+    }
+    return cache_blocks(l) + static_cast<size_t>(pad._upper_size[axis]);
+}
+
+/// The block cache argument: the updated output, or the input written in place.
+ArgumentDescriptor block_cache_arg(const kernel_impl_params& params) {
+    if (in_place_block_cache(params)) {
+        return {ArgumentDescriptor::Types::INPUT, QSAIn::BLOCK_INDEX_KEYS_CACHE};
+    }
+    return {ArgumentDescriptor::Types::OUTPUT, QSAOut::BLOCK_INDEX_KEYS_CACHE};
 }
 
 JitConstants make_jit(JitConstants jit, const std::shared_ptr<const qsa_indexer>& desc, const RuntimeParams& params) {
@@ -50,13 +85,14 @@ JitConstants make_jit(JitConstants jit, const std::shared_ptr<const qsa_indexer>
     jit.make("QSA_BLOCK_TOPK", desc->block_topk);
     jit.make("QSA_ADDRESS_MODE", 1);
     jit.add(qsa::float_constant("QSA_IDX_NORM_EPS", desc->epsilon));
-    jit.add(qsa::float_constant("QSA_IDX_SCALE", ov::intel_gpu::op::QSAIndexer::effective_scale(desc->get_config())));
+    jit.add(qsa::float_constant("QSA_IDX_SCALE", ov::op::internal::QSAIndexer::effective_scale(desc->get_config())));
     return jit;
 }
 
+// Occupancy-driven cap on the SLM one score work-group stages (half of a 128KB Xe2 core), further limited by the device.
 constexpr size_t max_slm_bytes = 64 * 1024;
+// Subgroups per score work-group (lane = query, so 16 SIMD16 subgroups = 256 work-items); each takes 8 block rows per pass.
 constexpr size_t score_wg_size = 16;
-constexpr size_t score_partition_blocks = 32;
 
 bool is_decode_shape(const kernel_impl_params& params) {
     const auto& index_query_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
@@ -64,7 +100,7 @@ bool is_decode_shape(const kernel_impl_params& params) {
         return false;
     }
     const auto& shape = index_query_layout.get_shape();
-    OPENVINO_ASSERT(shape.size() >= 2, "[GPU][OCL] qsa_indexer: expected a rank-4 [B, L, H, D_idx] input");
+    OPENVINO_ASSERT(shape.size() == 4, "[GPU][OCL] qsa_indexer: expected a rank-4 [B, L, H, D_idx] input");
     return shape[1] == 1;
 }
 
@@ -77,33 +113,34 @@ bool may_prefill(const kernel_impl_params& params) {
 }
 
 /// Dense addressing has no page table, so unlike the paged gate there is no page/tile alignment constraint.
-bool can_use_dpas_score(const qsa_indexer& desc, size_t h_iq, const cldnn::device_info& info) {
-    if (!qsa::xmx_allowed(info)) {
+bool can_use_dpas_score(const qsa_indexer& desc, size_t h_iq, const cldnn::device_info& info, const ov::intel_gpu::ExecutionConfig& config) {
+    if (!qsa::xmx_allowed(info, config)) {
         return false;
     }
     if (desc.indexer_head_dim % qsa::dpas_k_step != 0 || desc.indexer_head_dim * sizeof(ov::float16) < 64) {
         return false;
     }
     const auto staged_bytes = h_iq * (desc.indexer_head_dim / qsa::dpas_k_step) * qsa::dpas_k_step * qsa::dpas_query_tile * sizeof(ov::float16);
-    return staged_bytes <= max_slm_bytes;
+    return staged_bytes <= std::min<size_t>(info.max_local_mem_size, max_slm_bytes);
 }
 
 bool use_dpas_score(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<qsa_indexer>();
     const auto h_iq = index_heads_4d(params.get_input_layout(QSAIn::INDEX_QUERY));
-    return can_use_dpas_score(*desc, h_iq, params.get_device_info());
+    return can_use_dpas_score(*desc, h_iq, params.get_device_info(), params.get_program().get_config());
 }
 
+bool use_dpas_prefill(const kernel_impl_params& params) {
+    return !is_decode_shape(params) && use_dpas_score(params);
+}
+
+/// f32 element capacity of BLOCK_SCORES: every path is row-chunked under the score budget.
 size_t score_scratch_elems(const kernel_impl_params& params, const qsa_indexer& /*desc*/) {
     const auto& index_query_shape = params.get_input_layout(QSAIn::INDEX_QUERY).get_shape();
-    const auto tokens = std::max<size_t>(1, index_query_shape[0] * index_query_shape[1]);
-    const auto& summary_shape = params.get_input_layout(QSAIn::BLOCK_INDEX_KEYS_CACHE).get_shape();
-    const auto pitch = qsa::score_pitch(summary_shape[2]);
-    if (!is_decode_shape(params) && use_dpas_score(params)) {
-        return tokens * pitch;
-    }
-    const auto budget_rows = std::max<size_t>(1, qsa::score_budget_bytes() / (pitch * sizeof(float)));
-    return std::min(tokens, budget_rows) * pitch;
+    const auto tokens = index_query_shape[0] * index_query_shape[1];
+    const auto pitch = qsa::score_pitch(cache_blocks(params.get_input_layout(QSAIn::BLOCK_INDEX_KEYS_CACHE)));
+    const size_t min_rows = use_dpas_prefill(params) ? qsa::dpas_query_tile : 1;
+    return qsa::score_scratch_rows(tokens, pitch, params.get_program().get_config(), min_rows) * pitch;
 }
 
 class DensePrepareGenerator : public qsa::QsaGenerator {
@@ -115,7 +152,7 @@ protected:
         return make_jit(QsaGenerator::get_jit_constants(params), params.typed_desc<qsa_indexer>(), params);
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& /*params*/) const override {
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         Arguments args;
         for (auto idx : {QSAIn::INDEX_QUERY,
                          QSAIn::RAW_INDEX_KEYS,
@@ -128,7 +165,7 @@ protected:
                          QSAIn::PAST_INCOMPLETE_ROPE}) {
             args.push_back({ArgumentDescriptor::Types::INPUT, static_cast<uint32_t>(idx)});
         }
-        args.push_back({ArgumentDescriptor::Types::OUTPUT, QSAOut::BLOCK_INDEX_KEYS_CACHE});
+        args.push_back(block_cache_arg(params));
         args.push_back({ArgumentDescriptor::Types::OUTPUT, QSAOut::PAST_INCOMPLETE_RAW_K});
         args.push_back({ArgumentDescriptor::Types::OUTPUT, QSAOut::PAST_INCOMPLETE_ROPE});
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, QSAIndexerInternalBufIdx::INDEXER_Q});
@@ -170,13 +207,13 @@ protected:
         return jit;
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& /*params*/) const override {
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         Arguments args;
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, QSAIndexerInternalBufIdx::INDEXER_Q});
-        args.push_back({ArgumentDescriptor::Types::OUTPUT, QSAOut::BLOCK_INDEX_KEYS_CACHE});
+        args.push_back(block_cache_arg(params));
         args.push_back({ArgumentDescriptor::Types::INPUT, QSAIn::KEY_LENGTH});
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, QSAIndexerInternalBufIdx::BLOCK_SCORES});
-        for (uint32_t i = 0; i < 4; i++) {
+        for (uint32_t i = 0; i < 6; i++) {
             args.push_back({ArgumentDescriptor::Types::SCALAR, i});
         }
         return args;
@@ -190,14 +227,16 @@ protected:
             auto* rtp = rt_of(rt);
             const auto sg = qsa::subgroup_size(params.get_device_info());
             auto& wgs = kd.params.workGroups;
-            wgs.global = {std::max<size_t>(1, rtp->score_tile_count) * score_wg_size * sg, 1, 1};
+            wgs.global = {std::max<size_t>(1, rtp->chunk_tile_count) * score_wg_size * sg, 1, 1};
             wgs.local = {score_wg_size * sg, 1, 1};
 
             kd.params.scalars.clear();
-            qsa::push_u32(kd, rtp->score_tile_count);
+            qsa::push_u32(kd, rtp->chunk_tile_count);
             qsa::push_u32(kd, rtp->seq_len);
             qsa::push_u32(kd, rtp->summary_stride);
             qsa::push_u32(kd, rtp->pitch);
+            qsa::push_u32(kd, rtp->chunk_row_begin);
+            qsa::push_u32(kd, rtp->chunk_row_end);
         }};
     }
 };
@@ -211,7 +250,7 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_jit(QsaGenerator::get_jit_constants(params), params.typed_desc<qsa_indexer>(), params);
-        jit.make("QSA_TOPK_WG", qsa::topk_max_subgroups);
+        jit.make("QSA_TOPK_WG", m_decode ? qsa::topk_decode_subgroups : qsa::topk_max_subgroups);
         if (m_decode) {
             jit.make("QSA_TOPK_FIXED_WG", 1);
         }
@@ -239,8 +278,8 @@ protected:
             }
             auto* rtp = rt_of(rt);
             const auto sg = qsa::subgroup_size(params.get_device_info());
-            // A decode row is one latency-bound work-group: use all subgroups.
-            const auto wg = (decode ? qsa::topk_max_subgroups : qsa::topk_wg_subgroups(rtp->pitch)) * sg;
+            // A decode row is one latency-bound work-group of topk_decode_subgroups.
+            const auto wg = (decode ? qsa::topk_decode_subgroups : qsa::topk_wg_subgroups(rtp->pitch)) * sg;
             auto& wgs = kd.params.workGroups;
             wgs.global = {std::max<size_t>(1, rtp->chunk_row_end - rtp->chunk_row_begin) * wg, 1, 1};
             wgs.local = {wg, 1, 1};
@@ -265,15 +304,15 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_jit(QsaGenerator::get_jit_constants(params), params.typed_desc<qsa_indexer>(), params);
-        jit.make("QSA_SCORE_PARTITION_BLOCKS", score_partition_blocks);
+        jit.make("QSA_SCORE_PARTITION_BLOCKS", qsa::score_partition_blocks);
         jit.make("QSA_DENSE_SCORE_BYPASS", 1);
         return jit;
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& /*params*/) const override {
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         Arguments args;
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, QSAIndexerInternalBufIdx::INDEXER_Q});
-        args.push_back({ArgumentDescriptor::Types::OUTPUT, QSAOut::BLOCK_INDEX_KEYS_CACHE});
+        args.push_back(block_cache_arg(params));
         args.push_back({ArgumentDescriptor::Types::INPUT, QSAIn::KEY_LENGTH});
         args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, QSAIndexerInternalBufIdx::BLOCK_SCORES});
         for (uint32_t i = 0; i < 7; i++) {
@@ -351,6 +390,19 @@ public:
         return true;
     }
 
+    [[nodiscard]] cldnn::kernel_arguments_data get_arguments(const primitive_inst& instance) const override {
+        auto args = PrimitiveImplOCL::get_arguments(instance);
+        // Before the first complete block, an in-place cache is the empty output of a skipped kv_cache, which has no buffer.
+        // No block is read or written then, but every kernel argument must be bound.
+        auto& cache = args.inputs[QSAIn::BLOCK_INDEX_KEYS_CACHE];
+        if (!cache && in_place_block_cache(*instance.get_impl_params())) {
+            OPENVINO_ASSERT(instance.get_impl_params()->get_input_layout(QSAIn::BLOCK_INDEX_KEYS_CACHE).count() == 0,
+                            "[GPU][OCL] qsa_indexer: the block cache has no buffer");
+            cache = args.intermediates[QSAIndexerInternalBufIdx::INDEXER_Q];
+        }
+        return args;
+    }
+
     [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params& params) const override {
         if (params.is_dynamic()) {
             return {};
@@ -375,21 +427,20 @@ public:
         auto* rtp = &rt();
         auto last = execute_stage(copy_state(events, instance), instance, prepare);
         const bool decode = is_decode_shape(params);
-        if (!decode && use_dpas_score(params)) {
-            rtp->chunk_row_begin = 0;
-            rtp->chunk_row_end = rtp->num_tokens;
-            auto scored = execute_stage({last}, instance, score_dpas);
-            return execute_stage({scored}, instance, topk);
-        }
+        // A chunk of n rows spans at most n / seq_len + 2 batch rows.
+        Stage& scorer = use_dpas_prefill(params) ? *score_dpas : *score_partition;
         Stage& finalizer = decode ? *topk_decode : *topk;
-        for (size_t begin = 0; begin < rtp->num_tokens; begin += rtp->chunk_rows) {
-            rtp->chunk_row_begin = begin;
-            rtp->chunk_row_end = std::min(rtp->num_tokens, begin + rtp->chunk_rows);
-            qsa::force_stage_refresh(*score_partition);
-            qsa::force_stage_refresh(finalizer);
-            auto scored = execute_stage({last}, instance, score_partition);
-            last = execute_stage({scored}, instance, finalizer);
-        }
+        last = qsa::run_score_chunks(
+            *rtp,
+            last,
+            scorer,
+            finalizer,
+            [rtp](size_t rows) {
+                return std::min(rtp->batch, rows / std::max<size_t>(1, rtp->seq_len) + 2);
+            },
+            [&](const std::vector<event::ptr>& deps, Stage& stage) {
+                return execute_stage(deps, instance, stage);
+            });
         return last;
     }
 
@@ -402,6 +453,8 @@ public:
         const auto desc = params.typed_desc<qsa_indexer>();
 
         const auto& index_query_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
+        OPENVINO_ASSERT(!index_query_layout.data_padding && !params.get_input_layout(QSAIn::RAW_INDEX_KEYS).data_padding,
+                        "[GPU][OCL] qsa_indexer: padded index_query / raw_index_keys are not supported");
         const auto& index_query_shape = index_query_layout.get_shape();
         const size_t batch = index_query_shape[0];
         const size_t seq_len = index_query_shape[1];
@@ -410,26 +463,29 @@ public:
         rtp->seq_len = seq_len;
         rtp->num_tokens = batch * seq_len;
         rtp->index_query_heads = index_heads_4d(index_query_layout);
-        rtp->summary_stride = params.get_input_layout(QSAIn::BLOCK_INDEX_KEYS_CACHE).get_shape()[2];
+        const auto& cache_layout = params.get_input_layout(QSAIn::BLOCK_INDEX_KEYS_CACHE);
+        rtp->summary_stride = cache_block_stride(cache_layout);
 
         // key_length stays in GPU memory: every size below is a bound from shapes only and the kernels derive the real
         // work (and drop the excess) from key_length.
         const auto r = desc->key_block_size;
         rtp->prepare_blocks_per_row = seq_len == 0 ? 0 : (seq_len - 1) / r + 2;
         rtp->prepare_wg_count = batch * rtp->prepare_blocks_per_row;
-        const size_t max_blocks = std::max<size_t>(1, rtp->summary_stride);
+        const size_t max_blocks = std::max<size_t>(1, cache_blocks(cache_layout));
         rtp->pitch = qsa::score_pitch(max_blocks);
-        rtp->num_partitions = std::max<size_t>(1, (max_blocks + score_partition_blocks - 1) / score_partition_blocks);
-        rtp->chunk_rows = std::max<size_t>(1, std::min(rtp->num_tokens, score_scratch_elems(params, *desc) / rtp->pitch));
+        rtp->num_partitions = std::max<size_t>(1, (max_blocks + qsa::score_partition_blocks - 1) / qsa::score_partition_blocks);
+        rtp->chunk_rows = qsa::score_chunk_rows(rtp->num_tokens, score_scratch_elems(params, *desc) / rtp->pitch, use_dpas_prefill(params));
         rtp->chunk_row_begin = 0;
         rtp->chunk_row_end = rtp->num_tokens;
         rtp->score_tile_count = batch * ((seq_len + qsa::dpas_query_tile - 1) / qsa::dpas_query_tile);
+        rtp->chunk_tile_count = rtp->score_tile_count;
     }
 
 private:
     /// Functional state: every state output starts as a copy of its input, then prepare overwrites the entries this call
-    /// produces. Inputs and outputs are distinct buffers, so prepare reads the old incomplete block without a hazard.
-    std::vector<event::ptr> copy_state(const std::vector<event::ptr>& events, primitive_inst& instance) {
+    /// produces. Inputs and outputs are distinct buffers, so prepare reads the old incomplete block without a hazard. A block
+    /// cache updated in place has no output to fill.
+    static std::vector<event::ptr> copy_state(const std::vector<event::ptr>& events, primitive_inst& instance) {
         auto& stream = instance.get_network().get_stream();
         if (stream.get_queue_type() == QueueTypes::out_of_order) {
             stream.wait_for_events(events);
@@ -440,9 +496,16 @@ private:
                                                                            std::pair{QSAIn::PAST_INCOMPLETE_ROPE, QSAOut::PAST_INCOMPLETE_ROPE}};
         const auto& params = *instance.get_impl_params();
         for (const auto& [in, out] : state) {
+            if (in == QSAIn::BLOCK_INDEX_KEYS_CACHE && in_place_block_cache(params)) {
+                continue;
+            }
+            const auto bytes = params.get_output_layout(out).bytes_count();
+            // An empty state (an unset ReadValue) may have no buffer.
+            if (bytes == 0) {
+                continue;
+            }
             auto src = instance.input_memory_ptr(in);
             auto dst = instance.output_memory_ptr(out);
-            const auto bytes = params.get_output_layout(out).bytes_count();
             OPENVINO_ASSERT(!params.get_input_layout(in).data_padding && !params.get_output_layout(out).data_padding,
                             "[GPU][OCL] qsa_indexer: padded state buffers are not supported");
             OPENVINO_ASSERT(src->size() >= bytes && dst->size() >= bytes, "[GPU][OCL] qsa_indexer: state buffer is too small");
@@ -450,7 +513,7 @@ private:
             // An aliased summary is safe (prepare only appends to it); the incomplete-block state is read and rewritten by
             // different work-groups of one dispatch.
             OPENVINO_ASSERT(!aliased || in == QSAIn::BLOCK_INDEX_KEYS_CACHE, "[GPU][OCL] qsa_indexer: incomplete-block state input and output must not alias");
-            if (bytes == 0 || aliased) {
+            if (aliased) {
                 continue;
             }
             deps.push_back(dst->copy_from(stream, *src, 0, 0, bytes, false));
@@ -475,7 +538,7 @@ bool QSAIndexerImplementationManager::validate_impl(const cldnn::program_node& n
 
     const auto desc = node.as<cldnn::qsa_indexer>().get_primitive();
     std::string reason;
-    if (!ov::intel_gpu::op::QSAIndexer::validate_config(desc->get_config(), reason)) {
+    if (!ov::op::internal::QSAIndexer::validate_config(desc->get_config(), reason)) {
         return false;
     }
 
@@ -488,6 +551,10 @@ bool QSAIndexerImplementationManager::validate_impl(const cldnn::program_node& n
         return false;
     }
     if (raw_index_keys_ps.rank().is_dynamic() || raw_index_keys_ps.size() != 4 || raw_index_keys_ps[2].is_dynamic() || raw_index_keys_ps[2].get_length() != 1) {
+        return false;
+    }
+    const auto& cache_layout = node.get_input_layout(QSAIn::BLOCK_INDEX_KEYS_CACHE);
+    if (cache_layout.get_partial_shape().rank() != (desc->in_place_block_cache ? 3 : 4) || cache_layout.data_type != ov::element::f16) {
         return false;
     }
 

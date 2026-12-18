@@ -29,21 +29,27 @@ std::filesystem::path WeightsProvider::path() const {
     return {};
 }
 
-BufferWeightsProvider::BufferWeightsProvider(std::shared_ptr<ov::AlignedBuffer> weights)
-    : m_weights(std::move(weights)) {}
+BufferWeightsProvider::BufferWeightsProvider(std::shared_ptr<ov::AlignedBuffer> weights,
+                                             std::filesystem::path origin_path)
+    : m_weights(std::move(weights)),
+      m_origin_path(std::move(origin_path)) {}
 
 std::shared_ptr<ov::AlignedBuffer> BufferWeightsProvider::make_region(size_t offset, size_t size) {
     OPENVINO_ASSERT(m_weights != nullptr, "Empty weights data in bin file or bin file cannot be found!");
     OPENVINO_ASSERT(offset <= m_weights->size() && size <= m_weights->size() - offset,
                     "Incorrect weights in bin file!");
 
-    auto* data = m_weights->get_ptr<char>() + offset;
+    auto* data = m_weights->data_as<char>() + offset;
     return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(data, size, m_weights);
 }
 
 size_t BufferWeightsProvider::size() const {
     OPENVINO_ASSERT(m_weights != nullptr, "Empty weights data in bin file or bin file cannot be found!");
     return m_weights->size();
+}
+
+std::filesystem::path BufferWeightsProvider::path() const {
+    return m_origin_path;
 }
 
 FileWeightsProvider::FileWeightsProvider(std::filesystem::path weights_path) : m_weights_path(std::move(weights_path)) {
@@ -83,13 +89,13 @@ std::shared_ptr<ov::AlignedBuffer> FileWeightsProvider::make_region(size_t offse
             ov::util::NativeIfstream weights_stream(m_weights_handle,
                                                     static_cast<std::streamoff>(offset),
                                                     static_cast<std::streamoff>(size));
-            weights_stream.read(file_region->get_ptr<char>(), static_cast<std::streamsize>(size));
+            weights_stream.read(file_region->data_as<char>(), static_cast<std::streamsize>(size));
             OPENVINO_ASSERT(weights_stream && static_cast<size_t>(weights_stream.gcount()) == size,
                             "Failed to read weights from ",
                             m_weights_path);
         }
         buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-            file_region->get_ptr<char>(),
+            file_region->data_as<char>(),
             size,
             file_region,
             ov::create_base_descriptor(ov::util::get_id_for_file(m_weights_path, offset, size), offset, file_region));
