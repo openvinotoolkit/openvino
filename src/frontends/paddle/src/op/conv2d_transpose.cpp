@@ -9,7 +9,13 @@
 namespace ov::frontend::paddle::op {
 namespace {
 std::vector<int32_t> get_ints(const NodeContext& node, const std::string& name) {
-    return node.has_attribute(name) ? node.get_attribute<std::vector<int32_t>>(name) : std::vector<int32_t>{};
+    try {
+        return node.has_attribute(name) ? node.get_attribute<std::vector<int32_t>>(name) : std::vector<int32_t>{};
+    } catch (const ov::Exception&) {
+        // A tensor output_size is stored as a VAR attribute, which the decoder
+        // cannot read. Keep the previous behavior and use the default size.
+        return {};
+    }
 }
 
 std::shared_ptr<Node> make_conv_transpose(const Output<Node>& data,
@@ -94,21 +100,28 @@ NamedOutputs conv2d_transpose(const NodeContext& node) {
     if (!output_padding_attr.empty())
         output_padding.assign(output_padding_attr.begin(), output_padding_attr.end());
 
-    auto conv = make_conv_transpose(data,
-                                    filters,
-                                    {},
-                                    groups,
-                                    strides,
-                                    pads.first,
-                                    pads.second,
-                                    dilations,
-                                    auto_pad,
-                                    output_padding);
+    Output<Node> output_shape;
     if (!output_size.empty()) {
         // Paddle places the extra rows and columns at the end, which is what
         // output_padding does, so convert output_size to output_padding when the
-        // default output size is known.
-        const auto& default_shape = conv->get_output_partial_shape(0);
+        // default output size is known. SAME padding depends on the output size,
+        // and dynamic spatial dims leave the default unknown, so pass output_size
+        // as the output_shape input in those cases.
+        const bool same = auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER;
+        PartialShape default_shape = PartialShape::dynamic();
+        if (!same) {
+            default_shape = make_conv_transpose(data,
+                                                filters,
+                                                {},
+                                                groups,
+                                                strides,
+                                                pads.first,
+                                                pads.second,
+                                                dilations,
+                                                auto_pad,
+                                                output_padding)
+                                ->get_output_partial_shape(0);
+        }
         bool known = default_shape.rank().is_static();
         for (size_t i = 0; known && i < num_spatial; ++i)
             known = default_shape[i + 2].is_static();
@@ -119,32 +132,22 @@ NamedOutputs conv2d_transpose(const NodeContext& node) {
                                 output_padding[i] >= 0,
                                 "conv2d_transpose output_size is smaller than the computed output size");
             }
-            conv = make_conv_transpose(data,
-                                       filters,
-                                       {},
-                                       groups,
-                                       strides,
-                                       pads.first,
-                                       pads.second,
-                                       dilations,
-                                       auto_pad,
-                                       output_padding);
         } else {
-            const auto shape = opset6::Constant::create(element::i64,
-                                                        Shape{num_spatial},
-                                                        std::vector<int64_t>(output_size.begin(), output_size.end()));
-            conv = make_conv_transpose(data,
-                                       filters,
-                                       shape,
-                                       groups,
-                                       strides,
-                                       pads.first,
-                                       pads.second,
-                                       dilations,
-                                       auto_pad,
-                                       output_padding);
+            output_shape = opset6::Constant::create(element::i64,
+                                                    Shape{num_spatial},
+                                                    std::vector<int64_t>(output_size.begin(), output_size.end()));
         }
     }
+    const auto conv = make_conv_transpose(data,
+                                          filters,
+                                          output_shape,
+                                          groups,
+                                          strides,
+                                          pads.first,
+                                          pads.second,
+                                          dilations,
+                                          auto_pad,
+                                          output_padding);
     return node.default_single_output_mapping({conv}, {"Output"});
 }
 

@@ -174,3 +174,8 @@ if __name__ == "__main__":
     paddle_conv2d_transpose_output(input_x, "conv2d_transpose_output_padding_groups",
                                    np.ones([2, 1, 3, 3]).astype(np.float32), 2, 1, output_padding=[1, 0],
                                    groups=2)
+    # SAME padding depends on the output size.
+    input_x = np.arange(9).astype(np.float32).reshape([1, 1, 3, 3])
+    paddle_conv2d_transpose_output(input_x, "conv2d_transpose_SAME_output_size",
+                                   np.arange(9).astype(np.float32).reshape([1, 1, 3, 3]), 2, "SAME",
+                                   output_size=[6, 5])

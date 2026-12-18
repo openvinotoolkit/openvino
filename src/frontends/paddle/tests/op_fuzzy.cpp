@@ -122,6 +122,7 @@ static const std::vector<std::string> models{
     std::string(
         "conv2d_transpose_dilation_assymetric_pads_strides/conv2d_transpose_dilation_assymetric_pads_strides.pdmodel"),
     // conv2d_transpose_SAME_padding(Paddle outputs wrong results),
+    std::string("conv2d_transpose_SAME_output_size/conv2d_transpose_SAME_output_size.pdmodel"),
     std::string("conv2d_transpose_output_padding/conv2d_transpose_output_padding.pdmodel"),
     std::string("conv2d_transpose_output_padding_groups/conv2d_transpose_output_padding_groups.pdmodel"),
     std::string("conv2d_transpose_output_size/conv2d_transpose_output_size.pdmodel"),
