@@ -205,11 +205,10 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
         info.sub_buffer_base_alignment = 128;
     }
 
-    if (supports_eu_count && eu_count_properties.numTotalEUs != 0) {
-        info.execution_units_count = eu_count_properties.numTotalEUs;
-    } else {
-        info.execution_units_count = device_properties.numEUsPerSubslice * device_properties.numSubslicesPerSlice * device_properties.numSlices;
+    if (!supports_eu_count) {
+        OPENVINO_THROW("Failed to query execution unit count. ZE_extension_eu_count is not supported");
     }
+    info.execution_units_count = eu_count_properties.numTotalEUs;
 
     info.gpu_frequency = device_properties.coreClockRate;
 
