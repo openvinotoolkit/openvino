@@ -135,7 +135,8 @@ std::vector<std::vector<float>> run_prefill(ov::Core& core, bool f16ic, size_t c
 
         const auto ple_output = request.get_tensor(
             ov::npuw::util::find_port_by_name(compiled->outputs(), "per_layer_inputs_probe_output").value());
-        const auto* ple_data = ple_output->data<float>() + ple_output->get_size() - input_len;
+        const size_t output_offset = prefill && chunk_size == 0 ? 0u : ple_output->get_size() - input_len;
+        const auto* ple_data = ple_output->data<float>() + output_offset;
         for (size_t i = 0; i < input_len; ++i) {
             const float expected =
                 prefill && f16ic ? static_cast<float>(ov::float16(ple.data<float>()[i])) : ple.data<float>()[i];

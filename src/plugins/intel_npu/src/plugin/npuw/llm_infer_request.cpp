@@ -1349,11 +1349,11 @@ void LLMInferRequest::accumulate_other_chunked_outputs(uint32_t start_offset,
         OPENVINO_ASSERT(chunk_shape[dim] <= full_shape[dim],
                         "Sequence length of chunk tensor must be <= sequence length of full tensor.");
 
-        // The chunk_tensor is right-aligned with padding on the left.
         const uint32_t chunk_seq_len = static_cast<uint32_t>(chunk_shape[dim]);
-        const uint32_t chunk_start_offset = chunk_seq_len - chunk_token_count;
+        OPENVINO_ASSERT(chunk_token_count <= chunk_seq_len, "Chunk token count exceeds the output sequence length.");
+        const uint32_t chunk_start_offset = 0u;
         auto chunk_tensor_slice =
-            util::make_tensor_slice(chunk_tensor, static_cast<uint32_t>(dim), chunk_start_offset, chunk_seq_len);
+            util::make_tensor_slice(chunk_tensor, static_cast<uint32_t>(dim), chunk_start_offset, chunk_token_count);
 
         // Accumulating the full tensor preserving the left padding.
         // Starting with the offset that is the max_seq_len - real input_prompt_len,
@@ -1371,7 +1371,7 @@ void LLMInferRequest::accumulate_other_chunked_outputs(uint32_t start_offset,
 
         chunk_tensor_slice->copy_to(full_tensor_slice._ptr);
 
-        LOG_VERB("Copied chunk [" << chunk_start_offset << ":" << chunk_seq_len << "] to position ["
+        LOG_VERB("Copied chunk [" << chunk_start_offset << ":" << chunk_token_count << "] to position ["
                                   << full_tensor_slice_begin << ":" << full_tensor_slice_end << "], "
                                   << chunk_token_count << " tokens");
     }
