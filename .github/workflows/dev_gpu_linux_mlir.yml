@@ -26,6 +26,7 @@ on:
       - reopened
       - ready_for_review
     paths: &mlir_paths
+      - '.github/actions/setup_graph_compiler/**'
       - '.github/workflows/dev_gpu_linux_mlir.yml'
       - 'cmake/features.cmake'
       - 'src/plugins/intel_gpu/CMakeLists.txt'
@@ -166,20 +167,6 @@ jobs:
       BUILD_DIR: ${{ github.workspace }}/openvino_build
       INSTALL_DIR: ${{ github.workspace }}/openvino_install
       INSTALL_TEST_DIR: ${{ github.workspace }}/openvino_tests
-      GC_REPO: ${{ github.workspace }}/graph-compiler
-      # Graph Compiler `scripts/build.sh` inputs. With GITHUB_ACTIONS=true and
-      # LLVM_BUILD_TARGET=install it skips the LLVM build when LLVM_INSTALL_DIR already
-      # contains lib/cmake/mlir/MLIRConfig.cmake (i.e. on a cache hit).
-      GC_BUILD_TYPE: 'Release'
-      LLVM_BUILD_TYPE: 'Release'
-      GC_DYLINK: 'OFF'
-      LLVM_CMAKE_ARGS: '-DMLIR_ENABLE_BINDINGS_PYTHON=OFF'
-      GC_CMAKE_ARGS: '-DGC_ENABLE_TEST=OFF -DGC_ENABLE_TOOLS=OFF -DGC_ENABLE_ZE=OFF'
-      LLVM_BUILD_TARGET: install
-      LLVM_INSTALL_DIR: ${{ github.workspace }}/graph-compiler/externals/llvm/Release
-      GC_INSTALL_DIR: ${{ github.workspace }}/graph-compiler/build/Release/install
-      # TODO: move to a dedicated shared mount once the runners provide one.
-      LLVM_CACHE_DIR: /mount/caches/ccache/graph-compiler/llvm/ubuntu_24_04_x86_64_Release
 
     steps:
       - name: Load SCCACHE_AZURE_CONNECTION_STRING from file
@@ -200,79 +187,25 @@ jobs:
           submodules: 'recursive'
           ref: ${{ inputs.target-branch }}
 
-      - name: Clone Graph Compiler
-        env:
-          GRAPH_COMPILER_REF: ${{ inputs.graph-compiler-ref }}
-        run: |
-          cmake_file="${OPENVINO_REPO}/src/plugins/intel_gpu/thirdparty/cmake/graph-compiler.cmake"
-          ref="${GRAPH_COMPILER_REF:-$(sed -nE 's/.*GRAPH_COMPILER_TAG "([^"]+)".*/\1/p' "$cmake_file")}"
-          repo="$(sed -nE 's/.*GRAPH_COMPILER_REPO "([^"]+)".*/\1/p' "$cmake_file")"
-          [ -n "$ref" ] || { echo "Failed to resolve Graph Compiler ref"; exit 1; }
-          [ -n "$repo" ] || { echo "Failed to resolve Graph Compiler repository"; exit 1; }
-          git init "${GC_REPO}"
-          git -C "${GC_REPO}" fetch --depth 1 "${repo}" "$ref"
-          git -C "${GC_REPO}" checkout FETCH_HEAD
-          echo "Graph Compiler $ref at $(git -C "${GC_REPO}" rev-parse HEAD)"
-
-      - name: Compute LLVM cache key
-        id: cache_keys
-        working-directory: ${{ env.GC_REPO }}
-        run: |
-          llvm_sha=$({ cat cmake/llvm-version.txt scripts/build.sh scripts/utils.sh patches/*.patch; c++ --version; echo "${LLVM_CMAKE_ARGS}"; } \
-            | sha1sum | cut -d' ' -f1)
-          echo "llvm-key=llvm-${LLVM_BUILD_TYPE}-dylink${GC_DYLINK}-${llvm_sha}" >> "$GITHUB_OUTPUT"
-          # The restore action creates the target directory with a non-recursive mkdir
-          mkdir -p "$(dirname "${LLVM_INSTALL_DIR}")"
-
-      - name: Setup LLVM cache
-        id: llvm_cache
-        uses: ./openvino/.github/actions/cache
-        with:
-          save-always: ${{ github.event_name == 'push' && 'true' || 'false' }}
-          cache-path: ${{ env.LLVM_CACHE_DIR }}
-          path: ${{ env.LLVM_INSTALL_DIR }}
-          key: ${{ steps.cache_keys.outputs.llvm-key }}
-
-      - name: Clean up old LLVM caches
-        if: github.event_name == 'push'
-        uses: ./openvino/.github/actions/cache/cleanup
-        with:
-          cache-path: ${{ env.LLVM_CACHE_DIR }}
-          key: ${{ steps.cache_keys.outputs.llvm-key }}
-          restore-keys: llvm-${{ env.LLVM_BUILD_TYPE }}-dylink${{ env.GC_DYLINK }}-
-          cache-size: 3
-          max-cache-size: 6
-
       - name: Clean sccache stats
         run: ${SCCACHE_PATH} --zero-stats
 
       - name: Build LLVM and Graph Compiler
-        working-directory: ${{ env.GC_REPO }}
-        run: ./scripts/build.sh
+        uses: ./openvino/.github/actions/setup_graph_compiler
+        with:
+          graph-compiler-ref: ${{ inputs.graph-compiler-ref }}
+          build-type: ${{ env.CMAKE_BUILD_TYPE }}
+          parallel-level: ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }}
 
       - name: Show and clean sccache stats (LLVM + Graph Compiler)
         run: |
           ${SCCACHE_PATH} --show-stats
           ${SCCACHE_PATH} --zero-stats
 
-      - name: Shrink the LLVM install tree
-        if: steps.llvm_cache.outputs.cache-hit != 'true'
-        run: |
-          # Unused by the GC and OV builds. Files referenced by the LLVM cmake config are
-          # truncated rather than deleted, otherwise `find_package(LLVM)` fails on a cache hit.
-          # lib/*.a must be kept: GC and OV link LLVM/MLIR statically.
-          rm -rf "${LLVM_INSTALL_DIR}/share" "${LLVM_INSTALL_DIR}/python_packages" "${LLVM_INSTALL_DIR}/src"
-          find "${LLVM_INSTALL_DIR}/bin/" -type f \
-            ! -name '*tblgen*' ! -name mlir-linalg-ods-yaml-gen ! -name mlir-pdll ! -name mlir-src-sharder \
-            ! -name FileCheck ! -name llvm-lit \
-            -exec truncate -s 0 {} +
-          du -sh "${LLVM_INSTALL_DIR}"
-
       - name: Build OpenVINO
         run: |
           cmake -S "${OPENVINO_REPO}" -B "${BUILD_DIR}" \
             -DENABLE_MLIR_FOR_GPU=ON \
-            -DCMAKE_PREFIX_PATH="${GC_INSTALL_DIR};${LLVM_INSTALL_DIR}" \
             -DENABLE_ONEDNN_FOR_GPU=OFF \
             -DENABLE_TESTS=ON \
             -DENABLE_INTEL_CPU=OFF \
