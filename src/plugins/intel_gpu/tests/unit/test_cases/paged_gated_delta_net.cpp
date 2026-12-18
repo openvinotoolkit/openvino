@@ -13,6 +13,7 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/paged_gated_delta_net.hpp>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 #include "paged_gated_delta_net_inst.h"
@@ -542,50 +543,73 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
 
-TEST(paged_gated_delta_net_gpu_test, f16_state_matches_single_token_calls_and_cache_snapshots) {
+template <typename State>
+void check_state_snapshots(const std::vector<int>& lengths) {
+    constexpr bool fp32 = std::is_same_v<State, float>;
+    const auto state_type = fp32 ? ov::element::f32 : ov::element::f16;
+    const auto max_tokens = *std::max_element(lengths.begin(), lengths.end());
     using F = ov::float16;
     constexpr size_t D = 128, S = D * D;
     ov::Core core;
     ov::ParameterVector params;
     for (int i = 0; i < 11; ++i) {
         ov::PartialShape shape;
-        if (i < 3) shape = {ov::Dimension::dynamic(), 1, D};
-        else if (i == 3) shape = {3, 1, D, D};
-        else if (i < 6) shape = {ov::Dimension::dynamic(), 1};
-        else if (i == 7) shape = {3};
-        else if (i == 6 || i == 8) shape = {2};
-        else shape = {1};
-        params.push_back(std::make_shared<ov::op::v0::Parameter>(i < 6 ? ov::element::f16 : ov::element::i32, shape));
+        if (i < 3)
+            shape = {ov::Dimension::dynamic(), 1, D};
+        else if (i == 3)
+            shape = {3, 1, D, D};
+        else if (i < 6)
+            shape = {ov::Dimension::dynamic(), 1};
+        else if (i == 7)
+            shape = {3};
+        else if (i == 6 || i == 8)
+            shape = {2};
+        else
+            shape = {1};
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(i == 3 ? state_type : (i < 6 ? ov::element::f16 : ov::element::i32), shape));
     }
     ov::OutputVector args;
-    for (const auto& p : params) args.push_back(p);
+    for (const auto& p : params)
+        args.push_back(p);
     auto op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(args, true);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, params);
     auto compiled = core.compile_model(model, "GPU");
     auto context = compiled.get_context();
-    std::vector<F> q(4 * D), k(q.size()), v(q.size()), g(4, F(-.03f)), beta(4, F(.4f)), initial(S);
+    std::vector<F> q(max_tokens * D), k(q.size()), v(q.size()), g(max_tokens, F(-.03f)), beta(max_tokens, F(.4f));
+    std::vector<State> initial(S);
     for (size_t i = 0; i < q.size(); ++i) {
         q[i] = F(float(int(i % 31) - 15) * .01f);
         k[i] = F(float(int(i % 29) - 14) * .01f);
         v[i] = F(float(int(i % 23) - 11) * .02f);
     }
-    for (size_t i = 0; i < S; ++i) initial[i] = F(float(int(i % 19) - 9) * .003f);
-    auto run = [&](int first, int count, int interval, const std::vector<F>& state) {
+    for (size_t i = 0; i < S; ++i)
+        initial[i] = F(float(int(i % 19) - 9) * .003f);
+    if constexpr (fp32) {
+        // Leave one key coordinate unchanged. Its low bits must survive every cache write.
+        initial[0] = 1.000244140625f;
+        for (int t = 0; t < max_tokens; ++t) {
+            k[t * D] = F(0);
+            g[t] = F(0);
+        }
+    }
+    auto run = [&](int first, int count, int interval, const std::vector<State>& state) {
         auto request = compiled.create_infer_request();
         for (int i = 0; i < 6; ++i) {
-            ov::Shape shape = i < 3 ? ov::Shape{size_t(count), 1, D} :
-                              i == 3 ? ov::Shape{3, 1, D, D} : ov::Shape{size_t(count), 1};
-            ov::Tensor host(ov::element::f16, shape);
-            auto* dest = host.data<F>();
+            ov::Shape shape = i < 3 ? ov::Shape{size_t(count), 1, D} : i == 3 ? ov::Shape{3, 1, D, D} : ov::Shape{size_t(count), 1};
+            ov::Tensor host(i == 3 ? state_type : ov::element::f16, shape);
             if (i == 3) {
-                std::fill(dest, dest + host.get_size(), F(0));
+                auto* dest = host.data<State>();
+                std::fill(dest, dest + host.get_size(), State(0));
                 std::copy(state.begin(), state.end(), dest);
             } else {
-                const F* src = i == 0 ? q.data() + first * D : i == 1 ? k.data() + first * D :
-                               i == 2 ? v.data() + first * D : i == 4 ? g.data() + first : beta.data() + first;
-                std::copy(src, src + host.get_size(), dest);
+                const F* src = i == 0   ? q.data() + first * D
+                               : i == 1 ? k.data() + first * D
+                               : i == 2 ? v.data() + first * D
+                               : i == 4 ? g.data() + first
+                                        : beta.data() + first;
+                std::copy(src, src + host.get_size(), host.data<F>());
             }
-            auto remote = context.create_tensor(ov::element::f16, shape);
+            auto remote = context.create_tensor(host.get_element_type(), shape);
             remote.copy_from(host);
             request.set_input_tensor(i, remote);
         }
@@ -600,28 +624,53 @@ TEST(paged_gated_delta_net_gpu_test, f16_state_matches_single_token_calls_and_ca
         request.infer();
         ov::Tensor output(ov::element::f16, request.get_output_tensor().get_shape());
         request.get_output_tensor().copy_to(output);
-        ov::Tensor states(ov::element::f16, {3, 1, D, D});
+        ov::Tensor states(state_type, {3, 1, D, D});
         request.get_input_tensor(3).copy_to(states);
         return std::make_pair(std::vector<F>(output.data<F>(), output.data<F>() + output.get_size()),
-                              std::vector<F>(states.data<F>(), states.data<F>() + states.get_size()));
+                              std::vector<State>(states.data<State>(), states.data<State>() + states.get_size()));
     };
-    for (int n : {2, 3, 4}) {
+
+    for (int n : lengths) {
         SCOPED_TRACE(n);
-        auto multi = run(0, n, 2, initial);
+        const int interval = n == 8 ? 4 : 2;
+        auto multi = run(0, n, interval, initial);
         auto state = initial;
         std::vector<F> outputs;
         for (int t = 0; t < n; ++t) {
             auto single = run(t, 1, 0, state);
             outputs.insert(outputs.end(), single.first.begin(), single.first.end());
             state.assign(single.second.begin() + S, single.second.begin() + 2 * S);
-            if (t == 1 || t == n - 1) {
-                const size_t slot = t < 2 ? 1 : 2;
-                EXPECT_EQ(0, std::memcmp(multi.second.data() + slot * S, state.data(), S * sizeof(F))) << "snapshot after token " << t + 1;
+            if (t + 1 == interval || t + 1 == n) {
+                const size_t slot = t + 1 == interval ? 1 : 2;
+                const auto* snapshot = multi.second.data() + slot * S;
+                if constexpr (fp32) {
+                    EXPECT_EQ(snapshot[0], initial[0]);
+                    // The general stage can reduce in a different order at eight tokens.
+                    for (size_t j = 0; j < S; ++j) {
+                        ASSERT_NEAR(snapshot[j], state[j], 1e-6f) << "token " << t + 1 << " state " << j;
+                    }
+                } else {
+                    EXPECT_EQ(0, std::memcmp(snapshot, state.data(), S * sizeof(State))) << "snapshot after token " << t + 1;
+                }
             }
         }
         ASSERT_EQ(outputs.size(), multi.first.size());
-        EXPECT_EQ(0, std::memcmp(outputs.data(), multi.first.data(), outputs.size() * sizeof(F)));
+        if constexpr (fp32) {
+            for (size_t j = 0; j < outputs.size(); ++j) {
+                ASSERT_NEAR(float(outputs[j]), float(multi.first[j]), 1e-5f) << "output " << j;
+            }
+        } else {
+            EXPECT_EQ(0, std::memcmp(outputs.data(), multi.first.data(), outputs.size() * sizeof(F)));
+        }
     }
+}
+
+TEST(paged_gated_delta_net_gpu_test, f16_state_matches_single_token_calls_and_cache_snapshots) {
+    check_state_snapshots<ov::float16>({2, 3, 4});
+}
+
+TEST(paged_gated_delta_net_gpu_test, f32_state_with_f16_inputs_preserves_cache_precision) {
+    check_state_snapshots<float>({2, 3, 4, 8});
 }
 
 }  // namespace
