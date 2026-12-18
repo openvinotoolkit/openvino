@@ -391,6 +391,7 @@ set(PUBLIC_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/pass/pattern/op/or.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/pass/pattern/op/pattern.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/pass/pattern/op/predicate.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/pass/pattern/op/repeat_branches.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/pass/pattern/op/true.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/pass/pattern/op/wrap_type.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/runtime/allocator.hpp
