@@ -24,7 +24,8 @@ inline size_t get_target_seq_len_block_size() {
     return block_size;
 }
 
-// The finalization stage keeps one value per key partition in local memory
+// The finalization stage keeps one value per key partition in local memory for this many partitions (it recomputes
+// the values of any further partitions from global memory)
 inline size_t get_max_partitions_num() {
     constexpr size_t max_partitions_num = 128;
     return max_partitions_num;
