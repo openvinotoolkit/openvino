@@ -388,9 +388,11 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
             m_epTasks.push_back({gather_index, start, std::min(kExpertRowsPerTask, rows - start)});
         }
     }
-    // Largest tasks first, so the tasks that start last are short and the threads finish close together.
-    std::stable_sort(m_epTasks.begin(), m_epTasks.end(), [](const ExpertTask& a, const ExpertTask& b) {
-        return a.rows > b.rows;
+    // Largest tasks first, so the tasks that start last are short and the threads finish close together. The
+    // (gather_index, start) tie-breaker gives the same order as a stable sort of the list above, and std::sort needs
+    // no scratch allocation (std::stable_sort does).
+    std::sort(m_epTasks.begin(), m_epTasks.end(), [](const ExpertTask& a, const ExpertTask& b) {
+        return std::tie(b.rows, a.gather_index, a.start) < std::tie(a.rows, b.gather_index, b.start);
     });
 
     OPENVINO_ASSERT(m_tmpInpBuffer && m_tmpInpBuffer->getSize() >= m_epSlots * m_epSlotBytes,

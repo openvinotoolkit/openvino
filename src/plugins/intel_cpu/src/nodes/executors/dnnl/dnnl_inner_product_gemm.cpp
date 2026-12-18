@@ -4,6 +4,7 @@
 
 #include "dnnl_inner_product_gemm.hpp"
 
+#include <oneapi/dnnl/dnnl.h>
 #include <oneapi/dnnl/dnnl_common_types.h>
 #include <oneapi/dnnl/dnnl_types.h>
 
@@ -188,9 +189,14 @@ InnerProduct::Args InnerProduct::make_single_thread_args() const {
     if (!m_zp_md.is_zero()) {
         zp_memory = dnnl::memory(m_zp_md, m_eng, DNNL_MEMORY_NONE);
     }
-    auto args = make_args(inp_memory, out_memory, wei_memory, bias_memory, scale_memory, zp_memory);
+    Args args;
+    args.memory = make_args(inp_memory, out_memory, wei_memory, bias_memory, scale_memory, zp_memory);
     if (!m_scratch_md.is_zero()) {
-        args.insert({DNNL_ARG_SCRATCHPAD, dnnl::memory(m_scratch_md, m_eng, DNNL_MEMORY_NONE)});
+        args.memory.insert({DNNL_ARG_SCRATCHPAD, dnnl::memory(m_scratch_md, m_eng, DNNL_MEMORY_NONE)});
+    }
+    args.c_args.reserve(args.memory.size());
+    for (const auto& [arg, mem] : args.memory) {
+        args.c_args.push_back({arg, mem.get()});
     }
     return args;
 }
@@ -204,11 +210,12 @@ void InnerProduct::exec_single_thread(const dnnl::stream& stream,
                                       void* scale,
                                       void* zp,
                                       void* scratch) const {
-    args.at(DNNL_ARG_SRC).set_data_handle(src);
-    args.at(DNNL_ARG_DST).set_data_handle(dst);
-    args.at(DNNL_ARG_WEIGHTS).set_data_handle(weight);
-    const auto set_if_present = [&args](int arg, void* data) {
-        if (auto it = args.find(arg); it != args.end()) {
+    auto& memory = args.memory;
+    memory.at(DNNL_ARG_SRC).set_data_handle(src);
+    memory.at(DNNL_ARG_DST).set_data_handle(dst);
+    memory.at(DNNL_ARG_WEIGHTS).set_data_handle(weight);
+    const auto set_if_present = [&memory](int arg, void* data) {
+        if (auto it = memory.find(arg); it != memory.end()) {
             it->second.set_data_handle(data);
         }
     };
@@ -216,7 +223,10 @@ void InnerProduct::exec_single_thread(const dnnl::stream& stream,
     set_if_present(DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, scale);
     set_if_present(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp);
     set_if_present(DNNL_ARG_SCRATCHPAD, scratch);
-    m_prim.execute(stream, args);
+    // The C call with the prepared descriptors: dnnl::primitive::execute() would build them again on every task.
+    dnnl::error::wrap_c_api(
+        dnnl_primitive_execute(m_prim.get(), stream.get(), static_cast<int>(args.c_args.size()), args.c_args.data()),
+        "could not execute a one-core inner product");
 }
 
 void InnerProduct::init_w_scales(const VectorDims& scale_shape) {

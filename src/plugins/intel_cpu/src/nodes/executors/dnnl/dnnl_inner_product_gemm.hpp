@@ -4,12 +4,15 @@
 
 #pragma once
 
+#include <oneapi/dnnl/dnnl_types.h>
+
 #include <cstddef>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "cpu_memory.h"
 #include "cpu_types.h"
@@ -65,9 +68,14 @@ public:
 
     void exec(void* src, void* dst, void* weight, void* bias = nullptr, void* scale = nullptr, void* zp = nullptr);
 
-    // The arguments of one exec_single_thread() caller. make_single_thread_args() builds them once with empty data
-    // handles; exec_single_thread() only sets the data handles, as exec() does with m_args.
-    using Args = std::unordered_map<int, dnnl::memory>;
+    // The arguments of one exec_single_thread() caller, built once by make_single_thread_args() with empty data
+    // handles. `memory` owns the oneDNN memory objects. `c_args` holds the same objects in the form that
+    // dnnl_primitive_execute() takes, so exec_single_thread() only sets the data handles and allocates nothing
+    // (the C++ primitive::execute() builds a new argument vector on every call).
+    struct Args {
+        std::unordered_map<int, dnnl::memory> memory;
+        std::vector<dnnl_exec_arg_t> c_args;
+    };
 
     // Arguments for a one-core inner product (key.single_thread): source, destination, weights, and the bias,
     // scales, zero points and scratchpad when the primitive has them.
