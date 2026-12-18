@@ -86,10 +86,12 @@ protected:
 
     // A present file that is not a loadable library, removed in TearDown.
     std::filesystem::path unloadable_lib(const std::string& suffix) {
-        auto path = ov::util::make_plugin_library_name(ov::util::make_path(ov::test::utils::getExecutableDirectory()),
-                                                       "unloadable_dispatch_candidate_" + suffix + OV_BUILD_POSTFIX);
+        auto path = ov::util::make_plugin_library_name(
+            ov::util::make_path(ov::test::utils::getExecutableDirectory()),
+            ov::test::utils::generateTestFilePrefix() + "_unloadable_dispatch_candidate_" + suffix + OV_BUILD_POSTFIX);
         std::ofstream(path) << "not a shared library";
         m_unloadable_libs.push_back(path);
+        EXPECT_TRUE(ov::util::file_exists(path)) << path;
         return path;
     }
 
@@ -552,25 +554,8 @@ TEST_F(DispatchGroupTest, register_plugin_append_invalidates_cached_dispatch_map
 // A present but corrupt dispatch-group library must not hide the group's working candidate from AUTO.
 #    if defined(ENABLE_AUTO)
 TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
-    const auto corrupt_lib = ov::util::make_plugin_library_name(
-        ov::util::make_path(ov::test::utils::getExecutableDirectory()),
-        ov::test::utils::generateTestFilePrefix() + "_corrupt_dispatch_candidate" + OV_BUILD_POSTFIX);
-    struct RemoveGuard {
-        std::filesystem::path path;
-        ~RemoveGuard() {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
-        }
-    } remove_corrupt_lib{corrupt_lib};
-    {
-        // Present on disk, but not a loadable shared object.
-        std::ofstream f(corrupt_lib, std::ios::binary);
-        f << "not a valid shared object";
-    }
-    ASSERT_TRUE(ov::util::file_exists(corrupt_lib));
-
     // Two candidates make it a dispatch group, so the probe loads the corrupt one.
-    write_registry({corrupt_lib, candidate_lib("a")});
+    write_registry({unloadable_lib("corrupt"), candidate_lib("a")});
     script("0,aa," + std::to_string(SERVABLE), "");
     ov::Core core;
     core.register_plugins(xml_path.string());
