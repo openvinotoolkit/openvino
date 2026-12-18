@@ -255,8 +255,7 @@ TEST_F(VirtualMachineApiTest, RejectsOutOfRangeCommandListIndexInBytecode) {
                                                                                 /*resultTypes=*/{},
                                                                                 /*isEntrypoint=*/true)
                                                        .setImm(/*dst=*/0, /*imm=*/1)
-                                                       .setImm(/*dst=*/1, /*imm=*/1)
-                                                       .instruction(OpCode::CMD_LIST_ADD_KERNEL, {0, 1, 0, 0})
+                                                       .instruction(OpCode::CMD_LIST_CLOSE, {0})
                                                        .ret())
                                   .build();
     ASSERT_EQ(npu_vm_parse_module(bytecode.data(), static_cast<uint32_t>(bytecode.size()), &module), NPU_VM_SUCCESS);
