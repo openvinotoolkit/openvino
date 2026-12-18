@@ -19,6 +19,12 @@ std::shared_ptr<ov::Model> GroupNormalizationFunction::initOriginal() const {
     auto data = std::make_shared<op::v0::Parameter>(precision, input_shapes[0]);
     auto scale = std::make_shared<op::v0::Parameter>(precision, input_shapes[1]);
     auto shift = std::make_shared<op::v0::Parameter>(precision, input_shapes[2]);
+    if (residual) {
+        const auto relu = std::make_shared<ov::op::v0::Relu>(data);
+        const auto groupNormalization = std::make_shared<ov::op::v12::GroupNormalization>(relu, scale, shift, num_groups, epsilon);
+        const auto add = std::make_shared<ov::op::v1::Add>(groupNormalization, relu);
+        return std::make_shared<ov::Model>(OutputVector{add}, ParameterVector{data, scale, shift});
+    }
     const auto groupNormalization = std::make_shared<ov::op::v12::GroupNormalization>(data, scale, shift, num_groups, epsilon);
     return std::make_shared<ov::Model>(OutputVector{groupNormalization}, ParameterVector{data, scale, shift});
 }
@@ -33,6 +39,27 @@ std::shared_ptr<ov::Model> GroupNormalizationFunction::initReference() const {
     const auto groupNormalization = std::make_shared<ov::op::v12::GroupNormalization>(data_, scale_, shift_, num_groups, epsilon);
 
     const auto snippets_result = std::make_shared<ov::snippets::op::Result>(groupNormalization);
+    if (residual) {
+        // GroupNormalization Subgraph is completed, so neither Relu nor Add can be merged into it.
+        auto relu_param = std::make_shared<op::v0::Parameter>(precision, input_shapes[0]);
+        const auto relu_body = std::make_shared<ov::Model>(
+            OutputVector{std::make_shared<ov::snippets::op::Result>(std::make_shared<ov::op::v0::Relu>(relu_param))},
+            ParameterVector{relu_param});
+        const auto relu_subgraph = std::make_shared<ov::snippets::op::Subgraph>(OutputVector{data}, relu_body);
+
+        const auto gn_subgraph = std::make_shared<ov::snippets::op::Subgraph>(
+            OutputVector{relu_subgraph, scale, shift},
+            std::make_shared<ov::Model>(OutputVector{snippets_result}, ParameterVector{data_, scale_, shift_}));
+
+        auto add_param_0 = std::make_shared<op::v0::Parameter>(precision, input_shapes[0]);
+        auto add_param_1 = std::make_shared<op::v0::Parameter>(precision, input_shapes[0]);
+        const auto add = std::make_shared<ov::op::v1::Add>(add_param_0, add_param_1);
+        const auto add_body = std::make_shared<ov::Model>(OutputVector{std::make_shared<ov::snippets::op::Result>(add)},
+                                                          ParameterVector{add_param_0, add_param_1});
+        const auto add_subgraph =
+            std::make_shared<ov::snippets::op::Subgraph>(OutputVector{gn_subgraph, relu_subgraph}, add_body);
+        return std::make_shared<ov::Model>(OutputVector{add_subgraph}, ParameterVector{data, scale, shift});
+    }
     auto subgraph = std::make_shared<ov::snippets::op::Subgraph>(
         OutputVector{data, scale, shift},
         std::make_shared<ov::Model>(OutputVector{snippets_result}, ParameterVector{data_, scale_, shift_}));
@@ -41,6 +68,7 @@ std::shared_ptr<ov::Model> GroupNormalizationFunction::initReference() const {
 }
 
 std::shared_ptr<ov::Model> GroupNormalizationFunction::initLowered() const {
+    OPENVINO_ASSERT(!residual, "The residual topology is not supported by the lowered GroupNormalization model");
     auto data = std::make_shared<op::v0::Parameter>(precision, input_shapes[0]);
     auto scale = std::make_shared<op::v0::Parameter>(precision, input_shapes[1]);
     auto bias = std::make_shared<op::v0::Parameter>(precision, input_shapes[2]);

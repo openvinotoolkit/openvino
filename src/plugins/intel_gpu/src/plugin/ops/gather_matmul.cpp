@@ -107,13 +107,13 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
                     a_shape);
     const int32_t n_activated_experts = static_cast<int32_t>(a_shape[0].get_length());
 
-    // Placeholder inputs have shape_size <= 1.
+    // The optional zero-point placeholder has a dynamic element type; a scalar is a real zero point.
     const bool has_bias = ov::shape_size(op->get_input_shape(3)) > 1;
-    const bool has_zp = ov::shape_size(op->get_input_shape(5)) > 1;
+    const bool has_zp = op->get_input_element_type(5) != ov::element::dynamic;
 
     const std::string layerName = layer_type_name_ID(op);
 
-    // Base-3 ternary experts, marked by ExpandGatherMatmulScalarU2ZeroPoint: repack the u2 constant (codes {0, 1, 2},
+    // Base-3 ternary experts, marked by MarkLowBitGatherMatmul: repack the u2 constant (codes {0, 1, 2},
     // zero point 1) into t1 bytes here, so the program and the model cache hold only 1.625 bits per weight.
     if (op->get_rt_info().count("gpu_gathermatmul_t1") != 0) {
         const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
@@ -162,7 +162,7 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
         return;
     }
 
-    // Binary experts, marked by ExpandGatherMatmulScalarZeroPoint: the u1 bits (MSB first) go as raw bytes.
+    // Binary experts, marked by MarkLowBitGatherMatmul: the u1 bits (MSB first) go as raw bytes.
     if (op->get_rt_info().count("gpu_gathermatmul_u1") != 0) {
         const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
         // the scalar zero point may still sit behind the Convert that ConvertPrecision left on it
