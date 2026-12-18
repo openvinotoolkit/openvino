@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "pass_manager.h"
-#include "program_node.h"
-#include "program_helpers.h"
-#include "primitive_type.h"
-#include "registry/implementation_manager.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "pass_manager.h"
+#include "primitive_type.h"
+#include "program_helpers.h"
+#include "program_node.h"
+#include "registry/implementation_manager.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
-#include <impls/onednn/utils.hpp>
-#include "intel_gpu/graph/serialization/weights_reorder_params.hpp"
+#    include <impls/onednn/utils.hpp>
+
+#    include "intel_gpu/graph/serialization/weights_reorder_params.hpp"
 #endif
 
 using namespace cldnn;
@@ -53,33 +54,28 @@ std::shared_ptr<dnnl::memory::desc> expected_weights_md(const primitive_impl& im
 void rebuild_onednn_impl(program& p, program_node& node) {
     const auto* old_impl = node.get_selected_impl();
     OPENVINO_ASSERT(old_impl != nullptr && old_impl->is_onednn());
-    const auto old_manager = old_impl->m_manager;
+    const auto* const old_manager = old_impl->m_manager;
     const auto old_weights_md = expected_weights_md(*old_impl);
 
     auto params = node.get_kernel_impl_params();
     std::unique_ptr<primitive_impl> new_impl;
-    if (old_manager != nullptr) {
-        try {
-            new_impl = old_manager->create(node, *params);
-        } catch (const std::exception& e) {
-            GPU_DEBUG_LOG << "[sum re-freeze] re-creating the impl of " << node.id() << " with its manager failed: " << e.what() << std::endl;
-        }
-    }
-    if (!new_impl) {
-        try {
-            new_impl = node.type()->create_impl(node);
-        } catch (const std::exception& e) {
-            OPENVINO_THROW("[GPU] cannot re-create the oneDNN impl of ", node.id(), " after downgrading its sum to binary_add: ", e.what());
-        }
+    try {
+        // Fall back to the type's default creation only when the old impl has no manager; a failure of the manager is not masked.
+        new_impl = old_manager != nullptr ? old_manager->create(node, *params) : node.type()->create_impl(node);
+    } catch (const std::exception& e) {
+        OPENVINO_THROW("[GPU] cannot re-create the oneDNN impl of ", node.id(), " after downgrading its sum to binary_add: ", e.what());
     }
     OPENVINO_ASSERT(new_impl && new_impl->is_onednn(),
-                    "[GPU] re-creating the impl of ", node.id(), " after downgrading its sum to binary_add did not give a oneDNN impl");
+                    "[GPU] re-creating the impl of ",
+                    node.id(),
+                    " after downgrading its sum to binary_add did not give a oneDNN impl");
 
     if (!p.is_internal_program()) {
         const auto new_weights_md = expected_weights_md(*new_impl);
         const bool same = (!old_weights_md && !new_weights_md) || (old_weights_md && new_weights_md && *old_weights_md == *new_weights_md);
         OPENVINO_ASSERT(same,
-                        "[GPU] downgrading the in-place sum of ", node.id(),
+                        "[GPU] downgrading the in-place sum of ",
+                        node.id(),
                         " to binary_add changes the weights layout the oneDNN impl expects; the weights dependency was reordered for the old impl");
     }
 
@@ -105,7 +101,7 @@ void refreeze_onednn_inplace_post_ops::run(program& p) {
             }
         }
         bool downgraded = false;
-        const bool is_onednn_impl = node.get_selected_impl() && node.get_selected_impl()->is_onednn();
+        const bool is_onednn_impl = node.get_selected_impl() != nullptr && node.get_selected_impl()->is_onednn();
         for (const auto mem_dep : frozen_sum_deps) {
             const auto reason = onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(node, static_cast<int32_t>(mem_dep));
             if (reason == onednn_eltwise_fusing_helpers::sum_downgrade_reason::none) {
@@ -116,7 +112,7 @@ void refreeze_onednn_inplace_post_ops::run(program& p) {
             if (is_onednn_impl) {
                 downgraded |= node.downgrade_onednn_sum_to_binary_add(mem_dep);
             } else {
-                // B1: non-oneDNN node, the list is a label only; do not build an md / attrs / impl.
+                // Non-oneDNN node: the list is a label only; do not build an md / attrs / impl.
                 node.relabel_frozen_sum_as_binary_add(mem_dep);
             }
         }
@@ -137,7 +133,11 @@ void refreeze_onednn_inplace_post_ops::run(program& p) {
             }
             const auto reason = onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(node, static_cast<int32_t>(e.mem_dep));
             OPENVINO_ASSERT(reason == onednn_eltwise_fusing_helpers::sum_downgrade_reason::none,
-                            "[GPU] node ", node.id(), " keeps a frozen sum on dep ", e.mem_dep, " but the decision function says reason ",
+                            "[GPU] node ",
+                            node.id(),
+                            " keeps a frozen sum on dep ",
+                            e.mem_dep,
+                            " but the decision function says reason ",
                             static_cast<int>(reason));
         }
     }

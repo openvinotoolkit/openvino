@@ -30,13 +30,13 @@
 #include "program_node.h"
 
 // TODO: add generic interface for weights_reorder_params and get rid of this dependency
-#include "impls/ocl/kernel_selector_helper.h"
-
+#include <initializer_list>
 #include <memory>
 #include <optional>
-#include <initializer_list>
-#include <vector>
 #include <string>
+#include <vector>
+
+#include "impls/ocl/kernel_selector_helper.h"
 
 namespace cldnn {
 
@@ -79,6 +79,15 @@ struct compiled_post_op_slots {
 compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primitive_desc_onednn>& list,
                                                   size_t mem_dep,
                                                   std::initializer_list<onednn_post_op_type> wanted);
+
+// Whether a list entry occupies a compiled post-op slot. Entries of type `optimized` are folded into a neighbour and occupy none.
+inline bool occupies_compiled_post_op_slot(const fused_primitive_desc_onednn& entry) {
+    return entry.op_type != onednn_post_op_type::optimized;
+}
+
+// The single mapping between the compiled post-op chain and the node-side list: result[slot] is the index in `list` of the entry that was
+// compiled at `slot`. Everything that walks the compiled chain next to the list (cache import, sum downgrade, slot lookup) goes through it.
+std::vector<size_t> compiled_slot_list_indices(const std::vector<fused_primitive_desc_onednn>& list);
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
 /*
@@ -310,8 +319,9 @@ public:
     // Returns false only when a pending rebind could not run (dst bound externally, or the addend buffer is not allocated yet); the
     // Debug assertion in network::allocate_primitives applies to the other outcomes.
     bool rebind_reused_eltw_output();
-    // May dst alias the reused (outer) dependency `idx` of the fused eltwise sum/prod? A sum is always allowed (its legality is decided by the
-    // frozen sum predicate); a prod needs the CURRENT impl to be a oneDNN impl whose compiled post-op at that slot is binary_mul_inplace.
+    // May dst alias the reused (outer) dependency `idx` of the fused eltwise sum/prod? Both need the CURRENT impl to be a oneDNN impl whose
+    // compiled post-op at that slot is the in-place kind: a sum post-op (sum or optimized_sum) for a sum, binary_mul_inplace for a prod.
+    // An impl compiled with a binary_add (or any other kind) at that slot, a non-oneDNN impl, or a missing impl is never allowed.
     bool reused_eltw_alias_allowed(int32_t idx) const;
     // Binds dst to `mem` (a view of the reused dependency's buffer) and records that dst now aliases it.
     void bind_output_as_reused_eltw_alias(memory::ptr mem);

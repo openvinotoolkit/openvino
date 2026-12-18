@@ -607,7 +607,7 @@ void program::post_optimize_graph(bool is_internal) {
 
     apply_opt_pass<mark_state_init_subgraphs>();
 
-    // the single point where the oneDNN in-place post-ops become final. Last statement of the phase and outside the dry_run gate of
+    // The single point where the oneDNN in-place post-ops become final. Last statement of the phase and outside the dry_run gate of
     // build_program(); the processing order must be final before this line, and a later conflict-resolution step would extend this pass.
     apply_opt_pass<refreeze_onednn_inplace_post_ops>();
 }

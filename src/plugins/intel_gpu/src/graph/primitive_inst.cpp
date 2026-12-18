@@ -418,6 +418,17 @@ compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primit
     }
     return res;
 }
+
+std::vector<size_t> compiled_slot_list_indices(const std::vector<fused_primitive_desc_onednn>& list) {
+    std::vector<size_t> res;
+    res.reserve(list.size());
+    for (size_t i = 0; i < list.size(); i++) {
+        if (occupies_compiled_post_op_slot(list[i])) {
+            res.push_back(i);
+        }
+    }
+    return res;
+}
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
 bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
@@ -454,8 +465,7 @@ bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
     if (!slots.slot) {
         return false;
     }
-    return (mode == eltwise_mode::sum) ? _impl->is_sum_post_op(slots.kinds, *slots.slot)
-                                       : _impl->is_binary_mul_inplace_post_op(slots.kinds, *slots.slot);
+    return (mode == eltwise_mode::sum) ? _impl->is_sum_post_op(slots.kinds, *slots.slot) : _impl->is_binary_mul_inplace_post_op(slots.kinds, *slots.slot);
 #else
     return false;
 #endif
@@ -3298,21 +3308,6 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
                 _outputs = allocate_outputs();
             }
         }
-#if defined(ENABLE_ONEDNN_FOR_GPU) && !defined(NDEBUG)
-        // A static oneDNN impl whose attrs were frozen with a sum post-op accumulates into dst, so dst must alias that dependency.
-        if (!node.is_dynamic() && _impl && _impl->is_onednn()) {
-            for (const auto& e : node.get_fused_primitives_onednn()) {
-                if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
-                    OPENVINO_ASSERT(reused_eltwmem_idx == static_cast<int32_t>(e.mem_dep) && alias_ok,
-                                    "[GPU] ",
-                                    id(),
-                                    ": sum post-op frozen for dependency ",
-                                    e.mem_dep,
-                                    " but dst does not alias it");
-                }
-            }
-        }
-#endif
     }
     if (_node) {
         GPU_DEBUG_TRACE_DETAIL << get_node().type()->to_string(*_node) << "\n";
@@ -3339,12 +3334,16 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             if (e.op_type != onednn_post_op_type::sum && e.op_type != onednn_post_op_type::optimized_sum) {
                 continue;
             }
-            const auto slots = get_compiled_post_op_slots(_impl_params->fused_desc_onednn,
-                                                          e.mem_dep,
-                                                          {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum});
+            const auto slots =
+                get_compiled_post_op_slots(_impl_params->fused_desc_onednn, e.mem_dep, {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum});
             OPENVINO_ASSERT(!slots.slot || !_impl->is_sum_post_op(slots.kinds, *slots.slot) || _output_aliases_reused_eltw,
-                            "[GPU] the oneDNN impl of ", id(), " was compiled with an in-place sum on dependency ", e.mem_dep,
-                            " but the output buffer is not bound to the addend (allocate_memory=", allocate_memory, ")");
+                            "[GPU] the oneDNN impl of ",
+                            id(),
+                            " was compiled with an in-place sum on dependency ",
+                            e.mem_dep,
+                            " but the output buffer is not bound to the addend (allocate_memory=",
+                            allocate_memory,
+                            ")");
         }
     }
 #endif  // ENABLE_ONEDNN_FOR_GPU

@@ -534,6 +534,8 @@ public:
         dnnl::memory::dims dims;
         dnnl::memory::data_type dt = dnnl::memory::data_type::undef;
     };
+    // Whether a binary post-op descriptor of this node keeps the rank of the dst descriptor (blocked dst, convolution/deconvolution rules).
+    bool onednn_binary_keeps_dst_rank(const layout& out) const;
     onednn_binary_post_op make_onednn_binary_post_op(layout in, const layout& out) const;
 
     // patches, in place and without re-running the attribute construction (that would fold the constant bin+eltw coefficients a

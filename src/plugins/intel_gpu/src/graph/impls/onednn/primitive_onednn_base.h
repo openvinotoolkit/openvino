@@ -306,6 +306,7 @@ public:
             {
                 const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
                 const std::vector<cldnn::fused_primitive_desc_onednn>& fused_desc = impl_params->fused_desc_onednn;
+                const std::vector<size_t> slot_to_list_idx = compiled_slot_list_indices(fused_desc);
                 dnnl::post_ops _post_ops;
                 int post_ops_len;
 
@@ -353,13 +354,16 @@ public:
                         dnnl::algorithm aalgorithm = dnnl::algorithm::undef;
                         ib >> make_data(&aalgorithm, sizeof(dnnl::algorithm));
 
-                        if (!fused_desc.at(idx).dims.empty()) {
-                            _post_ops.append_binary(aalgorithm,
-                                dnnl::memory::desc(fused_desc.at(idx).dims, fused_desc.at(idx).dt, fused_desc.at(idx).tag));
+                        // `idx` is the compiled slot; the node-side list can hold entries (`optimized`) that occupy no slot.
+                        OPENVINO_ASSERT(static_cast<size_t>(idx) < slot_to_list_idx.size(),
+                                        "[GPU] the compiled post-op chain has more slots than the frozen oneDNN post-op list describes");
+                        const auto& fused = fused_desc.at(slot_to_list_idx[idx]);
+                        if (!fused.dims.empty()) {
+                            _post_ops.append_binary(aalgorithm, dnnl::memory::desc(fused.dims, fused.dt, fused.tag));
                         } else {
-                            dnnl::memory::desc md = fused_desc.at(idx).flatten
-                                ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag)
-                                : onednn::layout_to_memory_desc(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag);
+                            dnnl::memory::desc md = fused.flatten
+                                                        ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fused.mem_dep), fused.tag)
+                                                        : onednn::layout_to_memory_desc(impl_params->get_input_layout(fused.mem_dep), fused.tag);
 
                             _post_ops.append_binary(aalgorithm, md);
                         }
