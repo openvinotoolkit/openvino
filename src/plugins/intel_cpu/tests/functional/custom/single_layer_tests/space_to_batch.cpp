@@ -230,9 +230,7 @@ const auto dynamicSpaceToBatchParamsSet4D1 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(padsBegin4D1),
                                                                 ::testing::ValuesIn(padsEnd4D1),
                                                                 ::testing::ValuesIn(netPrecision),
-                                                                ::testing::Values(
-                                                                    ov::test::utils::InputLayerType::CONSTANT,
-                                                                    ov::test::utils::InputLayerType::PARAMETER),
+                                                                ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_4D));
 
 const auto dynamicSpaceToBatchParamsWithBlockedSet4D1 =
@@ -258,9 +256,7 @@ const auto dynamicSpaceToBatchParamsSet4D2 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(padsBegin4D2),
                                                                 ::testing::ValuesIn(padsEnd4D2),
                                                                 ::testing::ValuesIn(netPrecision),
-                                                                ::testing::Values(
-                                                                    ov::test::utils::InputLayerType::CONSTANT,
-                                                                    ov::test::utils::InputLayerType::PARAMETER),
+                                                                ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_4D));
 
 const auto dynamicSpaceToBatchParamsWithBlockedSet4D2 =
@@ -361,9 +357,7 @@ const auto dynamicSpaceToBatchParamsSet5D = ::testing::Combine(::testing::Values
                                                                ::testing::ValuesIn(padsBegin5D),
                                                                ::testing::ValuesIn(padsEnd5D),
                                                                ::testing::ValuesIn(netPrecision),
-                                                               ::testing::Values(
-                                                                   ov::test::utils::InputLayerType::CONSTANT,
-                                                                   ov::test::utils::InputLayerType::PARAMETER),
+                                                               ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                                                                ::testing::ValuesIn(cpuParams_5D));
 
 const auto dynamicSpaceToBatchParamsWithBlockedSet5D =

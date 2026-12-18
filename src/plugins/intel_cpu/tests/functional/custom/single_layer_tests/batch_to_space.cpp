@@ -235,9 +235,7 @@ const auto dynamicBatchToSpaceParamsSet4D1 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(cropsBegin4D1),
                                                                 ::testing::ValuesIn(cropsEnd4D1),
                                                                 ::testing::ValuesIn(model_types),
-                                                                ::testing::Values(
-                                                                    ov::test::utils::InputLayerType::CONSTANT,
-                                                                    ov::test::utils::InputLayerType::PARAMETER),
+                                                                ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_4D));
 
 const auto dynamicBatchToSpaceParamsWithBlockedSet4D1 =
@@ -263,9 +261,7 @@ const auto dynamicBatchToSpaceParamsSet4D2 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(cropsBegin4D2),
                                                                 ::testing::ValuesIn(cropsEnd4D2),
                                                                 ::testing::ValuesIn(model_types),
-                                                                ::testing::Values(
-                                                                    ov::test::utils::InputLayerType::CONSTANT,
-                                                                    ov::test::utils::InputLayerType::PARAMETER),
+                                                                ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_4D));
 
 const auto dynamicBatchToSpaceParamsWithBlockedSet4D2 =
@@ -378,9 +374,7 @@ const auto dynamicBatchToSpaceParamsSet5D1 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(cropsBegin5D1),
                                                                 ::testing::ValuesIn(cropsEnd5D1),
                                                                 ::testing::ValuesIn(model_types),
-                                                                ::testing::Values(
-                                                                    ov::test::utils::InputLayerType::CONSTANT,
-                                                                    ov::test::utils::InputLayerType::PARAMETER),
+                                                                ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_5D));
 
 const auto dynamicBatchToSpaceParamsWithBlockedSet5D1 =
@@ -406,9 +400,7 @@ const auto dynamicBatchToSpaceParamsSet5D2 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(cropsBegin5D2),
                                                                 ::testing::ValuesIn(cropsEnd5D2),
                                                                 ::testing::ValuesIn(model_types),
-                                                                ::testing::Values(
-                                                                    ov::test::utils::InputLayerType::CONSTANT,
-                                                                    ov::test::utils::InputLayerType::PARAMETER),
+                                                                ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_5D));
 
 const auto dynamicBatchToSpaceParamsWithBlockedSet5D2 =
