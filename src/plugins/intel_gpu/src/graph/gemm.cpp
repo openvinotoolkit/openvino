@@ -244,25 +244,67 @@ std::vector<layout> gemm_inst::transform_input_layouts(const std::shared_ptr<con
     layouts[1].data_padding = get_transposed_padding(layouts[1].data_padding, weight_rank, weight_format_rank, primitive->transpose_input1 != 0u, false);
 
     if (primitive->input_size() == 3) {
-        // Bias dimensions are right-aligned for broadcasting; do not normalize them as weight dimensions.
+        // Legacy layouts can store an [M, N] bias as [M, N, 1, 1].
         auto bias_pshape = input_layouts[2].get_partial_shape();
         auto updated_bias_pshape = bias_pshape;
         const auto bias_rank = bias_pshape.rank();
         const auto normalized_rank = std::max(output_rank, static_cast<size_t>(4));
-        if (bias_rank.is_static() && bias_rank.get_length() > 0) {
-            if (primitive->weight_rank == 1 &&
-                (bias_rank.get_length() == 1 || updated_bias_pshape.size() < output_rank)) {
-                updated_bias_pshape.insert(updated_bias_pshape.end(), 1);
-            } else if (primitive->input_rank == 1 && updated_bias_pshape.size() < output_rank) {
-                updated_bias_pshape.insert(updated_bias_pshape.end() - 1, 1);
+        auto updated_bias_padding = input_layouts[2].data_padding;
+        if (bias_rank.is_static()) {
+            std::vector<size_t> bias_axis_map(bias_pshape.size());
+            for (size_t i = 0; i < bias_axis_map.size(); ++i) {
+                bias_axis_map[i] = i;
             }
-        }
-        if (bias_rank.is_static() && updated_bias_pshape.size() < normalized_rank) {
-            updated_bias_pshape.insert(updated_bias_pshape.begin(),
-                                       normalized_rank - updated_bias_pshape.size(),
-                                       1);
+
+            if (static_cast<size_t>(bias_rank.get_length()) > output_rank &&
+                std::all_of(bias_pshape.begin() + output_rank, bias_pshape.end(), [](const auto& dim) {
+                    return dim.is_static() && dim.get_length() == 1;
+                })) {
+                std::vector<ov::Dimension> bias_dims(bias_pshape.begin(), bias_pshape.begin() + output_rank);
+                updated_bias_pshape = ov::PartialShape(bias_dims);
+                bias_axis_map.resize(output_rank);
+            }
+
+            if (bias_rank.get_length() > 0) {
+                if (primitive->weight_rank == 1 &&
+                    (bias_rank.get_length() == 1 || updated_bias_pshape.size() < output_rank)) {
+                    updated_bias_pshape.insert(updated_bias_pshape.end(), 1);
+                } else if (primitive->input_rank == 1 && updated_bias_pshape.size() < output_rank) {
+                    const auto insertion_axis = updated_bias_pshape.size() - 1;
+                    updated_bias_pshape.insert(updated_bias_pshape.begin() + insertion_axis, 1);
+                    for (auto& axis : bias_axis_map) {
+                        if (axis >= insertion_axis) {
+                            ++axis;
+                        }
+                    }
+                }
+            }
+
+            if (updated_bias_pshape.size() < normalized_rank) {
+                const auto leading_axes = normalized_rank - updated_bias_pshape.size();
+                updated_bias_pshape.insert(updated_bias_pshape.begin(), leading_axes, 1);
+                for (auto& axis : bias_axis_map) {
+                    axis += leading_axes;
+                }
+            }
+
+            const auto transformed_rank = std::max(normalized_rank, updated_bias_pshape.size());
+            std::vector<ov::Dimension::value_type> pad_low(transformed_rank, 0);
+            std::vector<ov::Dimension::value_type> pad_up(transformed_rank, 0);
+            padding::DynamicDimsMask dynamic_pad_dims;
+            const auto& original_padding = input_layouts[2].data_padding;
+            for (size_t i = 0; i < bias_axis_map.size(); ++i) {
+                const auto target_axis = bias_axis_map[i];
+                pad_low[target_axis] = original_padding._lower_size[i];
+                pad_up[target_axis] = original_padding._upper_size[i];
+                if (original_padding._dynamic_dims_mask[i]) {
+                    dynamic_pad_dims.set(target_axis);
+                }
+            }
+            updated_bias_padding = padding(pad_low, pad_up, dynamic_pad_dims);
         }
         layouts[2].set_partial_shape(updated_bias_pshape);
+        layouts[2].data_padding = updated_bias_padding;
     }
 
     return layouts;

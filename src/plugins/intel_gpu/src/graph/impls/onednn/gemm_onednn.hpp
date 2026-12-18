@@ -34,6 +34,62 @@ struct GemmImplementationManager : public ImplementationManager {
         : ImplementationManager(impl_types::onednn, shape_type, vf) {}
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const kernel_impl_params& params) const override;
 
+    static bool is_supported_static_input_padding(const layout& input_layout,
+                                                  const layout& output_layout,
+                                                  const gemm& primitive) {
+        if (input_layout.data_padding.is_dynamic()) {
+            return false;
+        }
+        if (!input_layout.data_padding) {
+            return true;
+        }
+
+        const auto format_rank = input_layout.get_rank();
+        if (format_rank != output_layout.get_rank() || format_rank < primitive.input_rank ||
+            format_rank < primitive.weight_rank) {
+            return false;
+        }
+
+        auto input_layout_without_upper_spatial_padding = input_layout;
+        auto& input_padding = input_layout_without_upper_spatial_padding.data_padding;
+        bool has_upper_spatial_padding = false;
+        for (size_t i = 0; i < input_layout.get_spatial_rank(); ++i) {
+            if (input_padding._lower_size[2 + i] != 0) {
+                return false;
+            }
+            // Static oneDNN descriptors can represent upper-only spatial padding through their strides.
+            has_upper_spatial_padding |= input_padding._upper_size[2 + i] != 0;
+            input_padding._upper_size[2 + i] = 0;
+        }
+
+        // onednn::get_offset() calculates feature offsets using unpadded spatial sizes.
+        if (has_upper_spatial_padding && input_padding._lower_size[1] != 0) {
+            return false;
+        }
+
+        return is_supported_pad(input_layout_without_upper_spatial_padding);
+    }
+
+    bool support_shapes(const kernel_impl_params& params) const override {
+        const auto has_padding = [](const layout& input_layout) {
+            return input_layout.data_padding || input_layout.data_padding.is_dynamic();
+        };
+
+        const auto primitive = params.typed_desc<gemm>();
+        const auto& output_layout = params.get_output_layout();
+        const bool has_bias = primitive->dependencies().size() == 3 && primitive->beta != 0.0f;
+        if (has_bias && has_padding(params.get_input_layout(2))) {
+            return false;
+        }
+
+        if (get_shape_type() == shape_types::dynamic_shape) {
+            return !has_padding(params.get_input_layout(0)) && !has_padding(params.get_input_layout(1));
+        }
+
+        return is_supported_static_input_padding(params.get_input_layout(0), output_layout, *primitive) &&
+               is_supported_static_input_padding(params.get_input_layout(1), output_layout, *primitive);
+    }
+
     bool validate_impl(const program_node& node) const override {
         assert(node.is_type<gemm>());
         const auto& config = node.get_program().get_config();
@@ -69,8 +125,9 @@ struct GemmImplementationManager : public ImplementationManager {
 
         const bool has_bias = gemm_prim->dependencies().size() == 3;
         if (has_bias) {
-            const auto& bias_padding = node.get_input_layout(2).data_padding;
-            if (bias_padding || bias_padding.is_dynamic()) {
+            const auto& bias_layout = node.get_input_layout(2);
+            if (bias_layout.data_padding || bias_layout.data_padding.is_dynamic() ||
+                (gemm_prim->beta != 0.0f && !one_of(bias_layout.format.value, supported_formats))) {
                 return false;
             }
         }
@@ -80,10 +137,25 @@ struct GemmImplementationManager : public ImplementationManager {
         }
 
         if (has_bias && gemm_prim->beta != 0.0f) {
-            if (gemm_inst::zero_reduction_may_be_empty(node.get_input_layout(0).get_partial_shape(),
-                                                       node.get_input_layout(1).get_partial_shape(),
-                                                       gemm_prim->input0_transpose_order,
-                                                       gemm_prim->input1_transpose_order)) {
+            const auto get_logical_shape = [](const layout& input_layout, size_t input_rank) {
+                auto input_shape = input_layout.get_partial_shape();
+                if (input_shape.rank().is_static() && input_shape.size() > input_rank) {
+                    std::vector<ov::Dimension> logical_dims(input_shape.begin(), input_shape.begin() + input_rank);
+                    input_shape = ov::PartialShape(logical_dims);
+                }
+                return input_shape;
+            };
+            const bool reordered = gemm_prim->input_rank > 4 || gemm_prim->weight_rank > 4;
+            const size_t output_rank = std::max(gemm_prim->input_rank, gemm_prim->weight_rank);
+            const bool use_output_rank = reordered && !node.get_program().is_new_shape_infer();
+            const size_t input_rank = use_output_rank ? output_rank : gemm_prim->input_rank;
+            const size_t weight_rank = use_output_rank ? output_rank : gemm_prim->weight_rank;
+
+            if (gemm_inst::zero_reduction_may_be_empty(
+                    get_logical_shape(node.get_input_layout(0), input_rank),
+                    get_logical_shape(node.get_input_layout(1), weight_rank),
+                    gemm_prim->input0_transpose_order,
+                    gemm_prim->input1_transpose_order)) {
                 return false;
             }
         }
@@ -102,32 +174,9 @@ struct GemmImplementationManager : public ImplementationManager {
             return false;
         }
 
-        const auto is_supported_static_input_padding = [](const layout& input_layout) {
-            if (!input_layout.data_padding) {
-                return true;
-            }
-
-            auto input_layout_without_upper_spatial_padding = input_layout;
-            auto& input_padding = input_layout_without_upper_spatial_padding.data_padding;
-            // Static oneDNN descriptors can represent upper-only spatial padding through their strides.
-            bool has_upper_spatial_padding = false;
-            for (size_t i = 0; i < input_layout.get_spatial_rank(); ++i) {
-                if (input_padding._lower_size[2 + i] != 0) {
-                    return false;
-                }
-                has_upper_spatial_padding |= input_padding._upper_size[2 + i] != 0;
-                input_padding._upper_size[2 + i] = 0;
-            }
-
-            // onednn::get_offset() calculates feature offsets using unpadded spatial sizes.
-            if (has_upper_spatial_padding && input_padding._lower_size[1] != 0) {
-                return false;
-            }
-
-            return is_supported_pad(input_layout_without_upper_spatial_padding);
-        };
-        if (!is_dynamic && (!is_supported_static_input_padding(in0_layout) ||
-                            !is_supported_static_input_padding(in1_layout))) {
+        if (!is_dynamic &&
+            (!GemmImplementationManager::is_supported_static_input_padding(in0_layout, out_layout, *gemm_prim) ||
+             !GemmImplementationManager::is_supported_static_input_padding(in1_layout, out_layout, *gemm_prim))) {
             return false;
         }
 

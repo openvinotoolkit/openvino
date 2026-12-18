@@ -59,11 +59,25 @@ protected:
         return primitive->input_size() == 3 ? 3 : 2;
     }
 
+    static bool has_zero_reduction(const gemm_inst& instance) {
+        return instance.get_input_layout(0).count() == 0 || instance.get_input_layout(1).count() == 0;
+    }
+
+    static bool has_effective_bias(const gemm_inst& instance) {
+        return instance.inputs_memory_count() == 3 && instance.get_typed_desc<gemm>()->beta != 0.0f;
+    }
+
     kernel_arguments_data get_arguments(const gemm_inst& instance, size_t stage) const override {
         kernel_arguments_data args;
 
+        const bool zero_reduction_with_bias = has_zero_reduction(instance) && has_effective_bias(instance);
         for (size_t i = 0; i < instance.inputs_memory_count(); i++) {
-            args.inputs.push_back(instance.input_memory_ptr(i));
+            auto input_memory = instance.input_memory_ptr(i);
+            if (zero_reduction_with_bias && i < 2) {
+                // The zero-reduction GEMM kernel does not read either matrix input.
+                input_memory = instance.output_memory_ptr();
+            }
+            args.inputs.push_back(input_memory);
         }
 
         if (instance.has_fused_primitives()) {
@@ -161,14 +175,10 @@ protected:
     event::ptr execute_impl(const std::vector<event::ptr>& events, gemm_inst& instance) override {
         kernel_dump_info.clear_entries();
 
-        if (instance.get_input_layout(0).count() == 0 || instance.get_input_layout(1).count() == 0) {
-            const auto desc = instance.get_typed_desc<gemm>();
-            const bool has_effective_bias = instance.inputs_memory_count() == 3 && desc->beta != 0.0f;
-            if (!has_effective_bias) {
-                stream& stream = instance.get_network().get_stream();
-                stream.enqueue_barrier();
-                return instance.output_memory_ptr()->fill(stream, {}, false);
-            }
+        if (has_zero_reduction(instance) && !has_effective_bias(instance)) {
+            stream& stream = instance.get_network().get_stream();
+            stream.enqueue_barrier();
+            return instance.output_memory_ptr()->fill(stream, {}, false);
         }
 
         if (need_indirect_load(instance)) {

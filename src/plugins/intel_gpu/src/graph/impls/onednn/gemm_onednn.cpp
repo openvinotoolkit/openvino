@@ -573,8 +573,12 @@ std::unique_ptr<primitive_impl> GemmImplementationManager::create_impl(const pro
     if (get_shape_type() == shape_types::dynamic_shape) {
         const auto& input0_padding = node.get_input_layout(0).data_padding;
         const auto& input1_padding = node.get_input_layout(1).data_padding;
+        const auto& input0_runtime_padding = params.get_input_layout(0).data_padding;
+        const auto& input1_runtime_padding = params.get_input_layout(1).data_padding;
         if (!params.is_dynamic() || !node.get_fused_primitives().empty() ||
-            input0_padding || input1_padding || input0_padding.is_dynamic() || input1_padding.is_dynamic()) {
+            input0_padding || input1_padding || input0_padding.is_dynamic() || input1_padding.is_dynamic() ||
+            input0_runtime_padding || input1_runtime_padding || input0_runtime_padding.is_dynamic() ||
+            input1_runtime_padding.is_dynamic()) {
             return nullptr;
         }
     }
