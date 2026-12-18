@@ -494,8 +494,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
                                                                                                       << num_weights);
         stream & num_weights;
 
-        // Multiple UIDs can share one Context source. Collect owner and view UIDs in order so each is
-        // serialized as a full tensor.
+        // serialize weights in the incrementing order
         std::map<UID_Type, TransformationWeightContextIDMapper::WSContextIDs> weights;
         for (const auto& [source_id, constant_ids] : constant_ids_per_source_id_ordered) {
             if (!source_ids.count(source_id)) {
@@ -526,7 +525,8 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
             stream & uid;
             const WeightMetaData& weight_meta_map =
                 m_context->m_weight_registry.find(source_id)->second.find(constant_id)->second;
-            bool is_initialized = true;  // once the weight is found in weight_registry, it is initialized
+            bool is_initialized =
+                true;  // once the weight is found in m_weight_registry, it is considered initialized
             stream & is_initialized;
 
             // 4) serialize the weight metadata

@@ -20,7 +20,6 @@
 #include "logging.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
-#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/reference/convert.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -41,23 +40,6 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
     m_cached_shape = m_node->get_shape();
     m_cached_ptr = m_node->get_data_ptr();
     m_byte_size = m_node->get_byte_size();
-
-    if (m_cached_ptr && m_byte_size) {
-        // IR weight buffers can carry a shared source descriptor. Only a source with its own immutable ID
-        // can bypass the later byte comparison; generated constants and writable mappings may have no such ID.
-        auto source = ov::weight_sharing::Extension::get_constant_source_buffer(*m_node);
-        const auto source_id = ov::weight_sharing::Extension::get_constant_source_id(*m_node);
-        if (source) {
-            const auto id = source->get_id();
-            if (id && *id == source_id && source_id != ov::weight_sharing::invalid_source_id) {
-                const auto start = reinterpret_cast<std::uintptr_t>(source->data());
-                const auto data = reinterpret_cast<std::uintptr_t>(m_cached_ptr);
-                if (data >= start && data - start <= source->size() && m_byte_size <= source->size() - (data - start)) {
-                    m_immutable_source = source;
-                }
-            }
-        }
-    }
 
     auto rt_info = m_node->get_rt_info();
     auto weightless_cache_attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
@@ -87,20 +69,6 @@ bool Const::operator==(const Const& other) const {
 
 const void* Const::data_ptr() const {
     return m_node ? m_cached_ptr : nullptr;
-}
-
-bool Const::has_shared_immutable_source_with(const Const& other) const {
-    if (m_cached_ptr != other.m_cached_ptr || m_cached_type != other.m_cached_type ||
-        m_byte_size != other.m_byte_size) {
-        return false;
-    }
-    const auto source = m_immutable_source.lock();
-    const auto other_source = other.m_immutable_source.lock();
-    const std::owner_less<std::shared_ptr<const ov::AlignedBuffer>> less;
-    // IDs can be provided independently of the backing allocation, so require the same live source object.
-    // A false result is inconclusive; the caller must compare bytes before sharing.
-    return source && other_source && source.get() == other_source.get() && !less(source, other_source) &&
-           !less(other_source, source);
 }
 
 void Const::validate_weight_range(std::size_t weights_size) const {
@@ -847,7 +815,6 @@ LazyTensor LazyTensorImpl::canonical_source() const {
     }
     const auto size = ov::util::get_memory_size_safe(ov::element::u8, constant->m_cached_shape);
     OPENVINO_ASSERT(size, "LazyTensor constant shape overflows");
-    // Normalize the bank key without changing the model's original LazyTensor.
     auto source = *constant;
     source.m_cached_shape = {*size};
     // Export-only data belongs to the original closure, not the runtime key.
@@ -1025,26 +992,6 @@ LazyTensor::Identity LazyTensor::identity() const {
 
 const void* LazyTensor::const_data_ptr() const {
     return m_impl ? m_impl->const_data_ptr() : nullptr;
-}
-
-bool LazyTensor::has_same_source_as(const LazyTensor& other, const ov::Tensor& allocated) const {
-    const auto* data = const_data_ptr();
-    if (!data || !allocated) {
-        return true;
-    }
-    const auto meta = eval_meta();
-    if (allocated.get_element_type() != meta.type || allocated.get_size() != ov::shape_size(meta.shape) ||
-        allocated.get_shape() != other.eval_meta().shape) {
-        return false;
-    }
-
-    const auto* constant = std::get_if<op::Const>(&m_impl->m_transform);
-    const auto* other_constant = other.m_impl ? std::get_if<op::Const>(&other.m_impl->m_transform) : nullptr;
-    if (constant && other_constant && constant->has_shared_immutable_source_with(*other_constant)) {
-        return true;
-    }
-    const auto* allocated_data = allocated.data();
-    return data == allocated_data || std::memcmp(data, allocated_data, allocated.get_byte_size()) == 0;
 }
 
 std::vector<LazyTensor::Transform> LazyTensor::get_transformations() const {

@@ -88,7 +88,6 @@ public:
     Meta eval_meta() const;
 
     const void* const_data_ptr() const;
-    bool has_same_source_as(const LazyTensor& other, const ov::Tensor& allocated) const;
 
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     operator bool() const;
@@ -116,7 +115,6 @@ public:
     std::size_t hash() const;
     bool operator==(const Const& other) const;
     const void* data_ptr() const;
-    bool has_shared_immutable_source_with(const Const& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
@@ -134,7 +132,6 @@ private:
     const void* m_cached_ptr = nullptr;
     std::size_t m_offset = 0;
     std::size_t m_byte_size = 0;
-    std::weak_ptr<const ov::AlignedBuffer> m_immutable_source;
     bool m_detached = false;
     ov::Tensor m_read_from_bin;
     std::string m_weights_path;

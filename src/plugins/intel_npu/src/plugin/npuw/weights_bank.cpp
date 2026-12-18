@@ -185,12 +185,10 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
             return remember(instance->second);
         }
     } else {
+        // As with existing same-shape sharing, source addresses must not be reused while the bank is alive.
         const auto range = device_bank.registered_tensors.equal_range(key);
         for (auto iter = range.first; iter != range.second; ++iter) {
             auto& stored = device_bank.storage.at(iter->second);
-            if (!tensor.has_same_source_as(stored.lt, stored.tensor)) {
-                continue;
-            }
             if (stored.is_evaluated() && !compatible_with_consumer(stored.params, params, device)) {
                 copy_from_uid = iter->second;
                 continue;
@@ -292,7 +290,6 @@ void Bank::bind_views(DeviceBank& device_bank, const Views& views, const std::st
     auto& stats = m_statistics[device].values;
     stats.try_emplace("shared_mem_weights", 0);
     stats.try_emplace("shared_mem_bytes", 0);
-    std::size_t shared_bytes = 0u;
     for (const auto& [uid, owner_uid] : views) {
         const auto& owner = device_bank.storage.at(owner_uid);
         NPUW_ASSERT(owner.tensor && "Owner of a shared tensor should be allocated first!");
@@ -303,14 +300,8 @@ void Bank::bind_views(DeviceBank& device_bank, const Views& views, const std::st
         if (stored.params && (!owner.params || owner.params->count(ov::intel_npu::tensor_type.name()) == 0)) {
             stored.params->erase(ov::intel_npu::tensor_type.name());
         }
-        const auto bytes = stored.tensor.get_byte_size();
         ++stats["shared_mem_weights"];
-        stats["shared_mem_bytes"] += bytes;
-        shared_bytes += bytes;
-    }
-    if (!views.empty()) {
-        LOG_INFO("WeightsBank: shared " << views.size() << " tensors with existing allocations on " << device
-                                        << ", saved " << shared_bytes / 1024.0 / 1024.0 << " MiB");
+        stats["shared_mem_bytes"] += stored.tensor.get_byte_size();
     }
 }
 
@@ -444,6 +435,7 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
                                            bool defer_detach) {
     // Note: not locking here. This is a private function, so Bank should handle the locks around it
     // as we lock in evaluate_and_allocate() now.
+    // Sort by UIDs, lowest first
     std::sort(to_process.begin(), to_process.end(), [](const auto& a, const auto& b) {
         return a.first < b.first;
     });
@@ -477,6 +469,15 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         }
         auto ctx = get_cached_remote_context(remote_ctxs, m_core, device, allocated.params);
         OPENVINO_ASSERT(ctx, "Failed to obtain weights allocation context for device ", device);
+        // The main difference here in comparison to the CPU path is that
+        // we don't ask WeightSharingContextAccessor for creating the shared buffer beforehand,
+        // because OpenVINO and NPU plugin do not provide an API for constructing a Host Tensor
+        // from a predefined staged memory buffer.
+        // Instead we create the tensor first, extract the buffer from it, and then register it as a shared weight
+        // source buffer.
+        //
+        // Registration here is sequential under Bank::m_mutex. The CPU path uses a bank-scoped mutex because its
+        // registration runs in parallel_for.
         allocated.allocated_tensor = tensor_factory(ctx._ptr, allocated.meta.type, allocated.meta.shape, nullptr);
         register_tensor_as_shared_weight_source(allocated.uid, device, allocated.allocated_tensor);
     }
