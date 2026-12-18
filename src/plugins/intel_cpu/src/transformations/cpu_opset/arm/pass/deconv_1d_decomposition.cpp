@@ -23,6 +23,7 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
 #include "openvino/op/range.hpp"
@@ -65,11 +66,16 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
         }
 
         const bool has_output_shape = deconv->get_input_size() > 2;
-        ov::Output<ov::Node> output_size;
-        bool output_may_be_empty = false;
-        if (has_output_shape) {
-            const auto output_shape_const = ov::util::get_constant_from_source(deconv->input_value(2));
-            output_may_be_empty = !output_shape_const || output_shape_const->cast_vector<int64_t>()[0] == 0;
+        // Core's lower bound for the output length is 0 whenever it can't rule out an empty output. It drops that
+        // dimension altogether when the length of output_shape is unknown.
+        const auto& core_output_shape = deconv->get_output_partial_shape(0);
+        const bool output_may_be_empty = core_output_shape.rank().is_dynamic() || core_output_shape.size() != 3 ||
+                                         core_output_shape[2].get_min_length() == 0;
+        // Static input and kernel lengths but no static output length: the pads make it negative. Leave that to the
+        // Deconvolution node, which fails to compile.
+        if (!has_output_shape && deconv->get_input_partial_shape(0)[2].is_static() &&
+            deconv->get_input_partial_shape(1)[2].is_static() && core_output_shape[2].is_dynamic()) {
+            return false;
         }
 
         auto input = deconv->input_value(0);
@@ -95,6 +101,8 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
 
         auto result = input;
         std::vector<std::shared_ptr<ov::Node>> decomp_nodes;
+        // length of the result, only set if it may be empty
+        ov::Output<ov::Node> slice_stop;
 
         auto zero_scalar = ov::op::v0::Constant::create(ov::element::i32, {}, {0});
         auto one_scalar = ov::op::v0::Constant::create(ov::element::i32, {}, {1});
@@ -216,22 +224,24 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
             // The output is full[begin : begin + output_size], where full is the unpadded transposed convolution.
             // Negative paddings below crop the input.
             ov::Output<ov::Node> begin = i32_scalar(pad_begin);
-            ov::Output<ov::Node> pad_right_dyn;
+            ov::Output<ov::Node> output_size;
+            auto L_minus_1 = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(gather_l, minus_one));
+            auto L_minus_1_times_stride = add_node(
+                ov::op::util::make_try_fold<ov::op::v1::Multiply>(L_minus_1, i32_scalar(static_cast<int32_t>(stride))));
+            auto upsampled_L =
+                add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(L_minus_1_times_stride, one_scalar));
+            auto full_size = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(upsampled_L, kernel_span));
+
             if (has_output_shape) {
                 auto output_shape_i32 = add_node(
                     ov::op::util::make_try_fold<ov::op::v0::Convert>(deconv->input_value(2), ov::element::i32));
+                // fails at inference time unless output_shape has exactly one element
+                auto output_shape_1d =
+                    add_node(ov::op::util::make_try_fold<ov::op::v1::Reshape>(output_shape_i32, one_const, false));
                 output_size = add_node(
-                    ov::op::util::make_try_fold<ov::op::v8::Gather>(output_shape_i32, zero_scalar, zero_scalar));
-
-                auto L_minus_1 = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(gather_l, minus_one));
-                auto L_minus_1_times_stride = add_node(
-                    ov::op::util::make_try_fold<ov::op::v1::Multiply>(L_minus_1,
-                                                                      i32_scalar(static_cast<int32_t>(stride))));
-                auto upsampled_L =
-                    add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(L_minus_1_times_stride, one_scalar));
+                    ov::op::util::make_try_fold<ov::op::v8::Gather>(output_shape_1d, zero_scalar, zero_scalar));
 
                 if (auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER) {
-                    auto full_size = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(upsampled_L, kernel_span));
                     auto full_size_padded =
                         add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(full_size, i32_scalar(out_pad)));
                     auto excess =
@@ -242,19 +252,34 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
                         begin = add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(total, begin));
                     }
                 }
-
-                // Convolution can't produce an empty output: compute one element and slice it off at the end
-                auto conv_output_size = output_size;
-                if (output_may_be_empty) {
-                    conv_output_size =
-                        add_node(ov::op::util::make_try_fold<ov::op::v1::Maximum>(output_size, one_scalar));
-                }
-                auto end = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(begin, conv_output_size));
-                pad_right_dyn = add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(end, upsampled_L));
             } else {
-                pad_right_dyn =
-                    add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(kernel_span, i32_scalar(out_pad - pad_end)));
+                output_size = add_node(
+                    ov::op::util::make_try_fold<ov::op::v1::Add>(full_size, i32_scalar(out_pad - pad_begin - pad_end)));
             }
+
+            // The CPU Pad can't crop more than its input has. Everything from full_size on is zero, so the output can
+            // start there.
+            begin = add_node(ov::op::util::make_try_fold<ov::op::v1::Minimum>(begin, full_size));
+
+            // Convolution can't produce an empty output: compute one element and slice it off at the end
+            auto conv_output_size = output_size;
+            if (output_may_be_empty) {
+                conv_output_size = add_node(ov::op::util::make_try_fold<ov::op::v1::Maximum>(output_size, one_scalar));
+                // This is output_size again, but the Broadcast fails for a negative one (invalid pads or output_shape),
+                // which the Slice below would turn into an empty output.
+                auto output_size_1d = add_node(make_1d(output_size));
+                auto checked =
+                    add_node(ov::op::util::make_try_fold<ov::op::v3::Broadcast>(zero_scalar, output_size_1d));
+                slice_stop = add_node(ov::op::util::make_try_fold<ov::op::v3::ShapeOf>(checked, ov::element::i32));
+            }
+            // Same on the other side: with negative pads the output can end before the input starts
+            if (pad_begin < 0) {
+                auto lowest =
+                    add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(zero_scalar, conv_output_size));
+                begin = add_node(ov::op::util::make_try_fold<ov::op::v1::Maximum>(begin, lowest));
+            }
+            auto end = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(begin, conv_output_size));
+            auto pad_right_dyn = add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(end, upsampled_L));
             auto pad_left_dyn = add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(kernel_span, begin));
 
             // Create padding vectors [0, 0, pad_left, 0] and [0, 0, pad_right, 0]
@@ -327,10 +352,8 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
         decomp_nodes.push_back(output_3d);
 
         if (output_may_be_empty) {
-            auto output_size_1d = make_1d(output_size);
             auto length_axis = ov::op::v0::Constant::create(ov::element::i32, {1}, {2});
-            result = std::make_shared<ov::op::v8::Slice>(result, zero_1d, output_size_1d, one_const, length_axis);
-            decomp_nodes.push_back(output_size_1d.get_node_shared_ptr());
+            result = std::make_shared<ov::op::v8::Slice>(result, zero_1d, slice_stop, one_const, length_axis);
             decomp_nodes.push_back(result.get_node_shared_ptr());
         }
 

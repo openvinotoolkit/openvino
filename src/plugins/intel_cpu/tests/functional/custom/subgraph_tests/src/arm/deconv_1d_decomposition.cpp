@@ -36,6 +36,8 @@ struct DeconvCase {
     // if not empty, output_shape is a model input with these values, one per input shape
     std::vector<int64_t> runtimeOutputSizes = {};
     size_t outputChannels = channels;
+    // the length of the output_shape input is unknown until inference
+    bool dynamicOutputShapeLength = false;
 };
 
 enum class Bias {
@@ -91,7 +93,7 @@ protected:
 
         std::vector<InputShape> shapes{inputShape};
         if (!c.runtimeOutputSizes.empty()) {
-            shapes.push_back({{}, {{1}}});
+            shapes.push_back(c.dynamicOutputShapeLength ? InputShape{{-1}, {{1}}} : InputShape{{}, {{1}}});
         }
         init_input_shapes(shapes);
 
@@ -123,7 +125,8 @@ protected:
             if (!outputShapeIsInput) {
                 outputShape = ov::opset13::Constant::create(ov::element::i64, ov::Shape{1}, {outputSize});
             } else {
-                params.push_back(std::make_shared<ov::opset13::Parameter>(ov::element::i64, ov::Shape{1}));
+                const ov::PartialShape shape{c.dynamicOutputShapeLength ? ov::Dimension::dynamic() : ov::Dimension(1)};
+                params.push_back(std::make_shared<ov::opset13::Parameter>(ov::element::i64, shape));
                 outputShape = params.back();
             }
             output = std::make_shared<ov::opset13::ConvolutionBackpropData>(params[0],
@@ -178,7 +181,9 @@ protected:
             outputShape.data<int64_t>()[0] = outputSize;
             inputs.insert({params[1], outputShape});
             // the reference implementation needs to know output_shape to evaluate the model
-            functionRefs = makeModel(outputSize);
+            if (outputSize >= 0) {  // core rejects a negative constant
+                functionRefs = makeModel(outputSize);
+            }
         }
     }
 
@@ -223,6 +228,43 @@ TEST_P(Deconv1DDecompositionCPUTest, CompareWithRefs) {
     checkRuntimeGraph();
 }
 
+// output_shape of a 1D deconvolution has to have exactly one element
+class Deconv1DDecompositionOutputShapeLengthCPUTest : public Deconv1DDecompositionCPUTest {};
+
+TEST_P(Deconv1DDecompositionOutputShapeLengthCPUTest, RejectsWrongLength) {
+    compile_model();
+    generate_inputs(targetStaticShapes[0]);
+    ASSERT_NO_THROW(infer());
+    for (const size_t length : {0, 2}) {
+        ov::Tensor outputShape(ov::element::i64, ov::Shape{length});
+        std::fill_n(outputShape.data<int64_t>(), length, std::get<0>(GetParam()).runtimeOutputSizes.front());
+        inputs[function->get_parameters()[1]] = outputShape;
+        EXPECT_THROW(infer(), ov::Exception) << "output_shape of length " << length;
+    }
+}
+
+// a negative output length is an error, not an empty output
+class Deconv1DDecompositionNegativeLengthCPUTest : public Deconv1DDecompositionCPUTest {};
+
+TEST_P(Deconv1DDecompositionNegativeLengthCPUTest, Fails) {
+    const auto& [c, precision, inputShape, bias] = GetParam();
+    const bool fromPads = c.runtimeOutputSizes.empty();
+    if (fromPads && isStatic(inputShape)) {
+        EXPECT_THROW(compile_model(), ov::Exception);
+        return;
+    }
+    compile_model();
+    for (const auto& shapes : targetStaticShapes) {
+        generate_inputs(shapes);
+        EXPECT_THROW(infer(), ov::Exception) << shapes[0];
+    }
+    if (fromPads) {
+        // the same compiled model still works for a long enough input
+        generate_inputs({{1, channels, 8}});
+        validate();
+    }
+}
+
 const InputShape staticLength = {{}, {{1, channels, 4}}};
 const InputShape dynamicLength = {{1, channels, -1}, {{1, channels, 4}, {1, channels, 6}}};
 const InputShape dynamicChannels = {{1, -1, 4}, {{1, channels, 4}}};
@@ -243,6 +285,9 @@ const std::vector<DeconvCase> cases = {
     {"pad_begin_larger_than_kernel", 2, 2, 2, 0, 1, PadType::EXPLICIT, noOutputShape},
     {"pad_end_larger_than_kernel", 2, 2, 0, 2, 1, PadType::EXPLICIT, noOutputShape},
     {"pad_begin_larger_than_dilated_kernel", 2, 2, 3, 0, 2, PadType::EXPLICIT, noOutputShape},
+    // the whole output lies past the data, so it is all zeros
+    {"pad_begin_past_the_output", 3, 2, 12, 0, 1, PadType::EXPLICIT, 5},
+    {"negative_pad_begin_past_the_input", 3, 2, -10, 12, 1, PadType::EXPLICIT, noOutputShape},
     {"same_upper", 3, 2, 0, 0, 1, PadType::SAME_UPPER, noOutputShape},
     {"same_lower", 3, 2, 0, 0, 1, PadType::SAME_LOWER, noOutputShape},
 };
@@ -264,7 +309,19 @@ const std::vector<DeconvCase> emptyOutputCases = {
     {"output_shape_zero", 3, 2, 0, 0, 1, PadType::EXPLICIT, 0},
     {"same_upper_output_shape_zero", 3, 2, 0, 0, 1, PadType::SAME_UPPER, 0},
     {"same_lower_output_shape_zero", 3, 2, 0, 0, 1, PadType::SAME_LOWER, 0},
+    // empty for input length 4, not for input length 6
+    {"empty_output_from_pads", 3, 2, 4, 5, 1, PadType::EXPLICIT, noOutputShape},
+    {"empty_output_from_pads_stride_1", 3, 1, 3, 3, 1, PadType::EXPLICIT, noOutputShape},
 };
+
+const DeconvCase dynamicOutputShapeLengthCase =
+    {"dynamic_output_shape_length", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {10, 11}, channels, true};
+
+// input lengths 4 and 5 give output lengths -3 and -1 with these pads
+const DeconvCase negativeLengthFromPadsCase = {"negative_length", 3, 2, 6, 6, 1, PadType::EXPLICIT, noOutputShape};
+const InputShape tooShortLength = {{1, channels, -1}, {{1, channels, 4}, {1, channels, 5}}};
+const DeconvCase negativeOutputShapeCase =
+    {"negative_output_shape", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {-3, -3}};
 
 const auto precisions = ::testing::Values(ov::element::f32, ov::element::f16);
 const auto biases = ::testing::Values(Bias::NONE, Bias::ADD, Bias::FUSED);
@@ -331,6 +388,38 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(staticLength, dynamicLength),
         ::testing::Values(Bias::NONE)),
     Deconv1DDecompositionCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_DynamicOutputShapeLength,
+                         Deconv1DDecompositionCPUTest,
+                         ::testing::Combine(::testing::Values(dynamicOutputShapeLengthCase),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(staticLength, dynamicLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition,
+                         Deconv1DDecompositionOutputShapeLengthCPUTest,
+                         ::testing::Combine(::testing::Values(dynamicOutputShapeLengthCase),
+                                            precisions,
+                                            ::testing::Values(staticLength, dynamicLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_Pads,
+                         Deconv1DDecompositionNegativeLengthCPUTest,
+                         ::testing::Combine(::testing::Values(negativeLengthFromPadsCase),
+                                            precisions,
+                                            ::testing::Values(staticLength, tooShortLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_OutputShape,
+                         Deconv1DDecompositionNegativeLengthCPUTest,
+                         ::testing::Combine(::testing::Values(negativeOutputShapeCase),
+                                            precisions,
+                                            ::testing::Values(staticLength, dynamicLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
 
 }  // namespace
 }  // namespace test
