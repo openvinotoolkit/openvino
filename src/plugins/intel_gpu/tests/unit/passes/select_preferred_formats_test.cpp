@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <iterator>
 #include <memory>
 #include <tuple>
 
@@ -20,6 +22,7 @@
 #include "intel_gpu/runtime/layout.hpp"
 #include "layout_optimizer.h"
 #include "openvino/core/type/bfloat16.hpp"
+#include "openvino/reference/group_convolution.hpp"
 #include "pass_manager.h"
 #include "permute_inst.h"
 #include "primitive_inst.h"
@@ -392,20 +395,189 @@ TEST(test_select_preferred_formats, dynamic_compressed_fc_keeps_fbyx_scale_and_z
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
-TEST(test_select_preferred_formats, onednn_dyn_conv_fp16_preferred_format) {
+namespace {
+struct ConvExecution {
+    std::string kernel;
+    std::vector<std::string> activation_reorders;
+};
+
+std::vector<std::string> get_conv_activation_reorders(const network& net, data_types precision) {
+    std::vector<std::string> reorders;
+    const auto describe = [precision](const layout& l) {
+        return l.format.to_string() + '/' + (l.data_type == precision ? "test_precision" : ov::element::Type(l.data_type).get_type_name());
+    };
+    const auto collect = [&](const program_node& first, const char* edge) {
+        for (auto node = &first; node->is_type<reorder>(); node = &node->get_dependency(0)) {
+            const auto instance = net.get_primitive(node->id());
+            if (!instance->can_be_optimized()) {
+                reorders.emplace_back(std::string(edge) + ": " + describe(instance->get_input_layout(0)) + " -> " + describe(instance->get_output_layout()));
+            }
+        }
+    };
+
+    // Follow the activation edges, not generated reorder IDs or the convolution's weights dependency.
+    collect(net.get_primitive("conv")->get_node().get_dependency(0), "input:0 -> conv:0");
+    collect(net.get_primitive("out")->get_node(), "conv:0 -> out:0");
+    std::sort(reorders.begin(), reorders.end());
+    return reorders;
+}
+
+void expect_conv_parity(const ConvExecution& f16, const ConvExecution& bf16) {
+    std::vector<std::string> bf16_only;
+    std::set_difference(bf16.activation_reorders.begin(),
+                        bf16.activation_reorders.end(),
+                        f16.activation_reorders.begin(),
+                        f16.activation_reorders.end(),
+                        std::back_inserter(bf16_only));
+    EXPECT_TRUE(bf16_only.empty()) << "BF16-only activation reorders: " << PrintToString(bf16_only) << "\nFP16: " << f16.kernel << ' '
+                                   << PrintToString(f16.activation_reorders) << "\nBF16: " << bf16.kernel << ' ' << PrintToString(bf16.activation_reorders);
+    EXPECT_EQ(bf16.kernel.find("ref") == std::string::npos, f16.kernel.find("ref") == std::string::npos)
+        << "FP16 kernel: " << f16.kernel << "\nBF16 kernel: " << bf16.kernel;
+}
+
+template <typename T>
+void set_conv_values(const memory::ptr& mem, const std::vector<float>& values) {
+    set_values(mem, std::vector<T>(values.begin(), values.end()));
+}
+
+struct ConvFmtCase {
+    ov::PartialShape input_shape;
+    ov::Shape weights_shape;
+    ov::CoordinateDiff padding;
+    format expected_in_fmt;
+    format expected_out_fmt;
+    std::vector<ov::Shape> runtime_shapes;
+    uint32_t groups = 1;
+    bool test_per_node_byxf = false;
+};
+
+template <typename T>
+void run_dynamic_conv(const ConvFmtCase& tc, std::vector<ConvExecution>& executions) {
+    auto& engine = get_test_engine();
+    const auto dtype = ov::element::from<T>();
+    SCOPED_TRACE(::testing::Message() << dtype << ", input=" << tc.input_shape << ", weights=" << tc.weights_shape << ", groups=" << tc.groups);
+    const auto rank = tc.input_shape.size();
+    const auto plain = format::get_default_format(rank);
+    const bool grouped = tc.groups > 1;
+    const auto output_channels = grouped ? tc.groups * tc.weights_shape.at(1) : tc.weights_shape.at(0);
+    auto weights = engine.allocate_memory({tc.weights_shape, dtype, grouped ? format{format::goiyx} : plain});
+    std::vector<float> weight_values(weights->count());
+    const size_t filter_size = weight_values.size() / output_channels;
+    for (size_t oc = 0; oc < output_channels; ++oc) {
+        const auto tap = (oc * 5) % filter_size;
+        weight_values[oc * filter_size + tap] = 0.25F;
+        weight_values[oc * filter_size + (tap + filter_size / 2) % filter_size] = -0.5F;
+    }
+    set_conv_values<T>(weights, weight_values);
+
+    const ov::Strides unit_strides(rank - 2, 1);
+    topology topo;
+    topo.add(input_layout("input", layout{tc.input_shape, dtype, plain}));
+    topo.add(data("weights", weights));
+    topo.add(convolution("conv", input_info("input"), "weights", "", tc.groups, unit_strides, unit_strides, tc.padding, tc.padding, grouped));
+    topo.add(reorder("out", input_info("conv"), plain, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    if (tc.test_per_node_byxf) {
+        // Rank-five data flow disables the graph-wide override without changing the convolution's immediate neighbours.
+        const std::vector<int64_t> shape{-1, static_cast<int64_t>(output_channels), 1, tc.input_shape[2].get_length(), tc.input_shape[3].get_length()};
+        topo.add(reshape("rank5", input_info("out"), false, shape, ov::PartialShape(shape)));
+        config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"out", "rank5"}));
+    }
+
+    network net(engine, topo, config);
+    ASSERT_EQ(net.get_program()->get_layout_optimizer().get_optimization_attributes().byxf_onednn_convolution, 0);
+    const auto conv = net.get_primitive("conv");
+    const auto& conv_node = conv->get_node();
+    ASSERT_TRUE(conv_node.is_dynamic());
+    EXPECT_EQ(conv_node.get_preferred_impl_type(), impl_types::onednn);
+    EXPECT_EQ(conv_node.get_preferred_input_fmt(0), tc.expected_in_fmt);
+    EXPECT_EQ(conv_node.get_preferred_output_fmt(0), tc.expected_out_fmt);
+
+    for (const auto& shape : tc.runtime_shapes) {
+        SCOPED_TRACE(::testing::Message() << "runtime input=" << shape);
+        auto input = engine.allocate_memory({shape, dtype, plain});
+        std::vector<float> input_values(input->count());
+        for (size_t i = 0; i < input_values.size(); ++i) {
+            input_values[i] = static_cast<float>(static_cast<int>(i % 7) - 3);
+        }
+        set_conv_values<T>(input, input_values);
+        net.set_input_data("input", input);
+        auto outputs = net.execute();
+        ASSERT_EQ(outputs.count("out"), 1U);
+
+        const auto* impl = conv->get_impl();
+        ASSERT_NE(impl, nullptr);
+        const auto kernel = impl->get_kernel_name();
+        SCOPED_TRACE(kernel);
+        EXPECT_TRUE(impl->is_onednn());
+        EXPECT_EQ(kernel.find("ref"), std::string::npos);
+        EXPECT_EQ(conv->get_input_layout(0).format, tc.expected_in_fmt);
+        EXPECT_EQ(conv->get_output_layout().format, tc.expected_out_fmt);
+        executions.push_back({kernel, get_conv_activation_reorders(net, dtype)});
+
+        auto out = outputs.at("out").get_memory();
+        const auto out_shape = out->get_layout().get_shape();
+        ASSERT_EQ(out->get_layout().format, plain);
+        std::vector<float> expected(ov::shape_size(out_shape));
+        if (grouped) {
+            ov::reference::group_convolution(input_values.data(),
+                                             weight_values.data(),
+                                             expected.data(),
+                                             shape,
+                                             tc.weights_shape,
+                                             out_shape,
+                                             unit_strides,
+                                             unit_strides,
+                                             tc.padding,
+                                             tc.padding);
+        } else {
+            ov::reference::convolution(input_values.data(),
+                                       weight_values.data(),
+                                       expected.data(),
+                                       shape,
+                                       tc.weights_shape,
+                                       out_shape,
+                                       unit_strides,
+                                       unit_strides,
+                                       tc.padding,
+                                       tc.padding);
+        }
+        cldnn::mem_lock<float, mem_lock_type::read> values(out, net.get_stream());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_FLOAT_EQ(values[i], expected[i]) << "output index " << i;
+        }
+    }
+}
+
+void check_dynamic_conv_parity(const ConvFmtCase& tc) {
+    SCOPED_TRACE(::testing::Message() << "input=" << tc.input_shape << ", weights=" << tc.weights_shape << ", groups=" << tc.groups);
+    std::vector<ConvExecution> f16, bf16;
+    ASSERT_NO_FATAL_FAILURE(run_dynamic_conv<ov::float16>(tc, f16));
+    ASSERT_NO_FATAL_FAILURE(run_dynamic_conv<ov::bfloat16>(tc, bf16));
+    ASSERT_EQ(f16.size(), bf16.size());
+    for (size_t i = 0; i < f16.size(); ++i) {
+        SCOPED_TRACE(::testing::Message() << "runtime input=" << tc.runtime_shapes.at(i));
+        expect_conv_parity(f16[i], bf16[i]);
+    }
+}
+}  // namespace
+
+TEST(test_select_preferred_formats, onednn_dyn_conv_16bit_float_preferred_format) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "oneDNN convolutions are only used on devices with immad support";
     }
 
-    struct ConvFmtCase {
+    struct ChannelCase {
         int64_t ic;
         int64_t oc;
         format::type expected_in_fmt;
         format::type expected_out_fmt;
     };
 
-    const std::vector<ConvFmtCase> cases = {
+    const std::vector<ChannelCase> cases = {
         {3, 32, format::bfyx, format::b_fs_yx_fsv16},
         {8, 32, format::bfyx, format::b_fs_yx_fsv16},
         {8, 64, format::bfyx, format::b_fs_yx_fsv16},
@@ -420,41 +592,63 @@ TEST(test_select_preferred_formats, onednn_dyn_conv_fp16_preferred_format) {
     };
 
     for (const auto& tc : cases) {
-        auto weights = engine.allocate_memory({ov::PartialShape{tc.oc, tc.ic, 3, 3}, data_types::f16, format::bfyx});
-        set_values(weights, std::vector<ov::float16>(weights->count(), ov::float16(0.01F)));
-        topology topo;
-        topo.add(input_layout("input", layout{ov::PartialShape{1, tc.ic, -1, -1}, data_types::f16, format::bfyx}));
-        topo.add(data("weights", weights));
-        topo.add(convolution("conv", input_info("input"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
-        topo.add(reorder("out", input_info("conv"), format::bfyx, data_types::f32));
-
-        auto config = get_test_default_config(engine);
-        config.set_property(ov::intel_gpu::optimize_data(true));
-        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-
-        network net(engine, topo, config);
-        ASSERT_EQ(net.get_program()->get_layout_optimizer().get_optimization_attributes().byxf_onednn_convolution, 0);
-
-        const auto& conv_node = net.get_primitive("conv")->get_node();
-        ASSERT_TRUE(conv_node.is_dynamic());
-        ASSERT_EQ(conv_node.get_preferred_impl_type(), impl_types::onednn);
-        EXPECT_EQ(conv_node.get_preferred_input_fmt(0), tc.expected_in_fmt) << "ic=" << tc.ic << ", oc=" << tc.oc;
-        EXPECT_EQ(conv_node.get_preferred_output_fmt(0), tc.expected_out_fmt) << "ic=" << tc.ic << ", oc=" << tc.oc;
-        EXPECT_EQ(conv_node.get_input_layout(0).format, tc.expected_in_fmt) << "ic=" << tc.ic << ", oc=" << tc.oc;
-        EXPECT_EQ(conv_node.get_output_layout(0).format, tc.expected_out_fmt) << "ic=" << tc.ic << ", oc=" << tc.oc;
-
-        auto input_mem = engine.allocate_memory({ov::PartialShape{1, tc.ic, 16, 16}, data_types::f16, format::bfyx});
-        set_values(input_mem, std::vector<ov::float16>(input_mem->count(), ov::float16(1.0F)));
-        net.set_input_data("input", input_mem);
-        auto outputs = net.execute();
-        ASSERT_EQ(outputs.count("out"), 1U);
-
-        const auto* conv_impl = net.get_primitive("conv")->get_impl();
-        ASSERT_NE(conv_impl, nullptr);
-        EXPECT_TRUE(conv_impl->is_onednn()) << "ic=" << tc.ic << ", oc=" << tc.oc;
-        EXPECT_EQ(conv_impl->get_kernel_name().find("ref"), std::string::npos)
-            << "ic=" << tc.ic << ", oc=" << tc.oc << ", kernel=" << conv_impl->get_kernel_name();
+        const auto ic = static_cast<size_t>(tc.ic);
+        const auto oc = static_cast<size_t>(tc.oc);
+        check_dynamic_conv_parity({{1, tc.ic, -1, -1}, {oc, ic, 3, 3}, {1, 1}, tc.expected_in_fmt, tc.expected_out_fmt, {{1, ic, 16, 16}}});
     }
+}
+
+TEST(test_select_preferred_formats, onednn_dyn_conv_16bit_float_byxf) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN convolutions are only used on devices with immad support";
+    }
+
+    check_dynamic_conv_parity(
+        {{-1, 64, 28, 28}, {64, 64, 3, 3}, {1, 1}, format::byxf, format::byxf, {{15, 64, 28, 28}, {16, 64, 28, 28}, {15, 64, 28, 28}}, 1, true});
+    check_dynamic_conv_parity({{-1, 64, 28, 27}, {64, 64, 3, 3}, {1, 1}, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {{1, 64, 28, 27}}, 1, true});
+}
+
+TEST(test_select_preferred_formats, onednn_dyn_conv_16bit_float_grouped) {
+    if (!get_test_engine().get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN convolutions are only used on devices with immad support";
+    }
+
+    struct GroupCase {
+        int64_t groups;
+        int64_t ic_per_group;
+        int64_t oc_per_group;
+        format::type expected_in_fmt;
+        format::type expected_out_fmt;
+    };
+    constexpr auto planar = format::bfyx;
+    constexpr auto fsv16 = format::b_fs_yx_fsv16;
+    // Shapes whose groups fit fsv16 blocks, plus a shallow one that uses planar layout.
+    const std::vector<GroupCase> cases = {
+        {4, 4, 4, fsv16, fsv16},
+        {2, 16, 16, fsv16, fsv16},
+        {2, 3, 3, planar, planar},
+    };
+    for (const auto& gc : cases) {
+        const auto g = static_cast<size_t>(gc.groups);
+        const auto ic = static_cast<size_t>(gc.ic_per_group);
+        const auto oc = static_cast<size_t>(gc.oc_per_group);
+        check_dynamic_conv_parity({{1, gc.groups * gc.ic_per_group, -1, -1},
+                                   {g, oc, ic, 3, 3},
+                                   {1, 1},
+                                   gc.expected_in_fmt,
+                                   gc.expected_out_fmt,
+                                   {{1, g * ic, 7, 5}},
+                                   static_cast<uint32_t>(g)});
+    }
+}
+
+TEST(test_select_preferred_formats, onednn_dyn_conv3d_16bit_float_blocked) {
+    if (!get_test_engine().get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN convolutions are only used on devices with immad support";
+    }
+
+    check_dynamic_conv_parity({{1, 9, 3, -1, -1}, {16, 9, 2, 3, 2}, {0, 0, 0}, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {{1, 9, 3, 7, 5}}});
 }
 
 class onednn_dyn_conv3d_bf16_preferred_format : public TestWithParam<std::tuple<int64_t, format::type>> {};
@@ -486,17 +680,25 @@ TEST_P(onednn_dyn_conv3d_bf16_preferred_format, selects_input_format) {
     ASSERT_TRUE(conv_node.is_dynamic());
     ASSERT_EQ(conv_node.get_preferred_impl_type(), impl_types::onednn);
     ASSERT_EQ(conv_node.get_input_layout(0).format, expected_format);
+    EXPECT_EQ(conv_node.get_output_layout(0).format, format::b_fs_zyx_fsv16);
 
     if (expected_format == format::bfzyx) {
         auto input = engine.allocate_memory({ov::PartialShape{batch, channels, 2, 16, 16}, data_types::bf16, format::bfzyx});
         set_values(input, std::vector<ov::bfloat16>(input->count(), ov::bfloat16(1.0F)));
         net.set_input_data("input", input);
-        ASSERT_EQ(net.execute().count("out"), 1U);
+        auto outputs = net.execute();
+        ASSERT_EQ(outputs.count("out"), 1U);
 
         const auto* impl = net.get_primitive("conv")->get_impl();
         ASSERT_NE(impl, nullptr);
         EXPECT_TRUE(impl->is_onednn());
         EXPECT_EQ(impl->get_kernel_name().find("ref"), std::string::npos) << impl->get_kernel_name();
+        auto out = outputs.at("out").get_memory();
+        cldnn::mem_lock<float, mem_lock_type::read> values(out, net.get_stream());
+        ASSERT_EQ(out->count(), static_cast<size_t>(batch * output_channels));
+        for (size_t i = 0; i < out->count(); ++i) {
+            ASSERT_FLOAT_EQ(values[i], static_cast<float>(channels)) << "output index " << i;
+        }
     }
 }
 
