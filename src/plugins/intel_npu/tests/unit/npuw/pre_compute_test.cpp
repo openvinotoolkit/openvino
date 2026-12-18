@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -1101,6 +1102,60 @@ TEST(PreComputeTest, RopeHostInputsThrowsOnNonScalarPowerInLongRopeV5) {
 TEST_F(RopeHostInputsTest, TransformsLLama2Pattern) {
     model = make_rope_model(/*with_concat2=*/true);
     expect_inputs({{0.5f, 0.1f}});
+}
+
+TEST(PreComputeTest, RopeHostInputsLiveShapeGatherHasNoDeadReadersAfterRewrite) {
+    for (const auto& model : {make_rope_model(/*with_concat2=*/true),
+                              make_longrope_phi_model({0.5f, 0.25f}, {0.1f, 0.05f}, /*context_limit=*/4096),
+                              make_longrope_v5_model({1.0f, 2.0f}, {4.0f, 5.0f}, {0.5f, 1.0f}, {2.0f})}) {
+        SCOPED_TRACE(model->get_friendly_name());
+        std::shared_ptr<ov::op::v8::Gather> shape_gather;
+        // Retain the shape Concat so node destruction cannot hide a stale reader.
+        std::shared_ptr<ov::op::v0::Concat> shape_concat;
+        for (const auto& op : model->get_ops()) {
+            if (auto concat = ov::as_type_ptr<ov::op::v0::Concat>(op)) {
+                auto gather = ov::as_type_ptr<ov::op::v8::Gather>(concat->input_value(0).get_node_shared_ptr());
+                if (gather && ov::is_type<ov::op::v3::ShapeOf>(gather->input_value(0).get_node())) {
+                    shape_gather = gather;
+                    shape_concat = concat;
+                }
+            }
+        }
+        ASSERT_TRUE(shape_gather);
+        ASSERT_TRUE(shape_concat);
+        auto live_convert = std::make_shared<ov::op::v0::Convert>(shape_gather, ov::element::f32);
+        auto live_result = std::make_shared<ov::op::v0::Result>(live_convert);
+        model->add_results({live_result});
+        ASSERT_EQ(shape_gather->output(0).get_target_inputs().size(), 2u);
+
+        ov::npuw::rope::ModelRope rope;
+        ASSERT_NO_THROW(pc::RopeHostInputs(rope).run_on_model(model));
+        ASSERT_EQ(rope.specs().size(), 1u);
+        const auto cos_input = model->input("npuw_rope_cos_0");
+        const auto sin_input = model->input("npuw_rope_sin_0");
+        ASSERT_TRUE(ov::is_type<ov::op::v0::Parameter>(cos_input.get_node()));
+        ASSERT_TRUE(ov::is_type<ov::op::v0::Parameter>(sin_input.get_node()));
+        EXPECT_EQ(model->get_results()[0]->input_value(0).get_node()->input_value(0), sin_input);
+        EXPECT_EQ(model->get_results()[1]->input_value(0).get_node()->input_value(0), cos_input);
+
+        const auto live_ops = model->get_ordered_ops();
+        ASSERT_NE(std::find(live_ops.begin(), live_ops.end(), shape_gather), live_ops.end());
+        ASSERT_NE(std::find(live_ops.begin(), live_ops.end(), live_convert), live_ops.end());
+        EXPECT_EQ(live_result->input_value(0), live_convert->output(0));
+        EXPECT_EQ(live_convert->input_value(0), shape_gather->output(0));
+        EXPECT_EQ(std::find(live_ops.begin(), live_ops.end(), shape_concat), live_ops.end());
+        for (const auto& output : shape_gather->outputs()) {
+            for (const auto& reader : output.get_target_inputs()) {
+                EXPECT_NE(std::find_if(live_ops.begin(),
+                                       live_ops.end(),
+                                       [&](const auto& op) {
+                                           return op.get() == reader.get_node();
+                                       }),
+                          live_ops.end())
+                    << "Dead reader: " << reader.get_node()->get_friendly_name();
+            }
+        }
+    }
 }
 
 // Verifies that the merged RopePatternLLama2 correctly detects and removes the
