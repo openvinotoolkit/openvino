@@ -454,8 +454,8 @@ bool SparseI8mmConvolutionExecutor::supportsF32Geometry(const VectorDims& input,
 }
 
 bool SparseI8mmConvolutionExecutor::supportsU8Requantization(float fqInputLow,
-                                                                                                                         float fqInputHigh,
-                                                                                                                         const std::vector<float>& dqScales) {
+                                                             float fqInputHigh,
+                                                             const std::vector<float>& dqScales) {
     const auto inputScale = getU8InputScale(fqInputLow, fqInputHigh);
     if (!inputScale) {
         return false;

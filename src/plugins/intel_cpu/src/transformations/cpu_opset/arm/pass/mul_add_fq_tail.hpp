@@ -86,8 +86,8 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(
                                                                               conv->get_output_shape(0));
         };
         const auto relu_gemm = std::make_shared<ov::pass::pattern::op::Label>(gemm,
-                                                                                                                                                            single_consumer && sparse_geometry,
-                                                                                                                                                            ov::OutputVector{gemm});
+                                                                              single_consumer && sparse_geometry,
+                                                                              ov::OutputVector{gemm});
         const auto relu_multiply =
             wrap_type<ov::op::v1::Multiply>({relu_gemm, wrap_type<ov::op::v0::Constant>()}, single_consumer);
         const auto relu_add =
