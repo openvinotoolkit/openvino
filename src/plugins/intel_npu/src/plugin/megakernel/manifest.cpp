@@ -5,9 +5,8 @@
 #include "megakernel/manifest.hpp"
 
 #include <algorithm>
-#include <set>
-
 #include <nlohmann/json.hpp>
+#include <set>
 
 #include "openvino/core/except.hpp"
 
@@ -266,7 +265,8 @@ Manifest parseManifest(const std::string& source) {
     m.statusOk = u32(key(status, "ok", "status"), "status.ok");
     if (m.statusSlotBytes < 16 || m.statusSlotBytes % 4 != 0 || m.statusProfileBytes % 4 != 0 ||
         m.statusTraceBytes % 4 != 0 || m.statusProfileBytes > (64u << 20) || m.statusTraceBytes > (64u << 20)) {
-        bad("status", "slot_bytes must be >= 16, slot/profile/trace bytes multiples of 4, profile/trace at most 64 MiB");
+        bad("status",
+            "slot_bytes must be >= 16, slot/profile/trace bytes multiples of 4, profile/trace at most 64 MiB");
     }
 
     const auto& limits = key(root, "limits", "limits");

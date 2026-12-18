@@ -128,7 +128,8 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
             for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
                 if (m.perLayer[column].paged) {
                     const auto index = m_kv->addLayer();
-                    OPENVINO_ASSERT(m_directory->addLayer(static_cast<std::uint32_t*>(stateAt[layer][column])) == index);
+                    OPENVINO_ASSERT(m_directory->addLayer(static_cast<std::uint32_t*>(stateAt[layer][column])) ==
+                                    index);
                 }
             }
         }

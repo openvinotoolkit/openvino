@@ -74,7 +74,8 @@ TEST_F(MegakernelSession, TheLayerTablePointsAtTheWeightsAndTheStateOfEveryLayer
     for (std::size_t layer = 0; layer < kLayers; ++layer) {
         EXPECT_EQ(table[layer * 5], kKindId);
         const std::uint64_t wq = table[layer * 5 + 1] | (std::uint64_t(table[layer * 5 + 2]) << 32);
-        EXPECT_EQ(wq, device().deviceAddress(loaded.package->weight(static_cast<int>(layer), "wq"))) << "layer " << layer;
+        EXPECT_EQ(wq, device().deviceAddress(loaded.package->weight(static_cast<int>(layer), "wq")))
+            << "layer " << layer;
         EXPECT_GT(wq, 0xFFFFFFFFull) << "the high word is written";
         const std::uint64_t kv = table[layer * 5 + 3] | (std::uint64_t(table[layer * 5 + 4]) << 32);
         EXPECT_NE(kv, 0u);
@@ -194,7 +195,10 @@ TEST_F(MegakernelSession, TheContextEndsWhereTheDirectoryEnds) {
     }
     EXPECT_EQ(session->position(), kMaxSeq);
     const auto launches = device().launches.size();
-    EXPECT_THAT(refusal([&] { step(1, kMaxSeq); }), HasSubstr("at most 16 positions"));
+    EXPECT_THAT(refusal([&] {
+                    step(1, kMaxSeq);
+                }),
+                HasSubstr("at most 16 positions"));
     EXPECT_EQ(device().launches.size(), launches) << "nothing was launched";
     const auto* dirOfLayer = directory(0, lastLaunch());
     for (std::size_t page = 0; page < kMaxPages; ++page) {
@@ -204,7 +208,10 @@ TEST_F(MegakernelSession, TheContextEndsWhereTheDirectoryEnds) {
 
 TEST_F(MegakernelSession, AFailedAllocationOfPagesCanBeRetried) {
     device().failAllocationAfter(1);  // the pages of the first layer are allocated, those of the second are not
-    EXPECT_THAT(refusal([&] { step(4, 0); }), HasSubstr("out of memory"));
+    EXPECT_THAT(refusal([&] {
+                    step(4, 0);
+                }),
+                HasSubstr("out of memory"));
     EXPECT_EQ(session->position(), 0u);
     EXPECT_TRUE(device().launches.empty());
 
@@ -242,7 +249,10 @@ TEST_F(MegakernelSession, SeekGoesBackToAPositionTheSessionHolds) {
 
 TEST_F(MegakernelSession, SeekDoesNotGoForward) {
     step(2, 0);
-    EXPECT_THAT(refusal([&] { session->seek(3); }), HasSubstr("a seek only goes back"));
+    EXPECT_THAT(refusal([&] {
+                    session->seek(3);
+                }),
+                HasSubstr("a seek only goes back"));
     EXPECT_EQ(session->position(), 2u);
     session->seek(2);  // to where it is: allowed
     EXPECT_EQ(session->position(), 2u);
@@ -290,17 +300,38 @@ TEST_F(MegakernelSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) 
     const std::vector<std::uint32_t> good{1, 2};
     const std::vector<std::uint32_t> outside{kVocab, 1};
     const std::vector<std::uint32_t> five{1, 2, 3, 4, 5};
-    EXPECT_THAT(refusal([&] { session->fill(good.data(), 2, 1); }), HasSubstr("expected position 0"));
-    EXPECT_THAT(refusal([&] { session->fill(nullptr, 1, 0); }), HasSubstr("no tokens"));
-    EXPECT_THAT(refusal([&] { session->fill(good.data(), 0, 0); }), HasSubstr("no tokens"));
-    EXPECT_THAT(refusal([&] { session->fill(outside.data(), 2, 0); }), HasSubstr("outside the vocabulary"));
-    EXPECT_THAT(refusal([&] { session->fill(five.data(), 5, 0); }), HasSubstr("exceed the token buffer of the prefill kernel"));
-    EXPECT_THAT(refusal([&] { session->eval(good.data(), 1, 0, nullptr); }), HasSubstr("no logits buffer"));
+    EXPECT_THAT(refusal([&] {
+                    session->fill(good.data(), 2, 1);
+                }),
+                HasSubstr("expected position 0"));
+    EXPECT_THAT(refusal([&] {
+                    session->fill(nullptr, 1, 0);
+                }),
+                HasSubstr("no tokens"));
+    EXPECT_THAT(refusal([&] {
+                    session->fill(good.data(), 0, 0);
+                }),
+                HasSubstr("no tokens"));
+    EXPECT_THAT(refusal([&] {
+                    session->fill(outside.data(), 2, 0);
+                }),
+                HasSubstr("outside the vocabulary"));
+    EXPECT_THAT(refusal([&] {
+                    session->fill(five.data(), 5, 0);
+                }),
+                HasSubstr("exceed the token buffer of the prefill kernel"));
+    EXPECT_THAT(refusal([&] {
+                    session->eval(good.data(), 1, 0, nullptr);
+                }),
+                HasSubstr("no logits buffer"));
     EXPECT_TRUE(device().launches.empty());
     EXPECT_EQ(session->position(), 0u);
 
     // none of these poisoned the session: the same session still works
-    EXPECT_EQ(refusal([&] { session->fill(good.data(), 2, 0); }), kNoException);
+    EXPECT_EQ(refusal([&] {
+                  session->fill(good.data(), 2, 0);
+              }),
+              kNoException);
     EXPECT_EQ(session->position(), 2u);
 }
 
@@ -309,47 +340,82 @@ TEST_F(MegakernelSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) 
 TEST_F(MegakernelSession, ALaunchThatThrowsPoisonsTheSessionAndThePackage) {
     step(2, 0);
     device().launchThrows = true;
-    EXPECT_THAT(refusal([&] { step(1, 2); }), HasSubstr("the launch failed"));
+    EXPECT_THAT(refusal([&] {
+                    step(1, 2);
+                }),
+                HasSubstr("the launch failed"));
     EXPECT_EQ(session->position(), 2u) << "the failed step did not move the session";
     EXPECT_TRUE(loaded.package->unsafe().load()) << "its completion is unknown";
 
     device().launchThrows = false;
     const auto launches = device().launches.size();
-    EXPECT_THAT(refusal([&] { step(1, 2); }), HasSubstr("poisoned by an earlier device error"));
-    EXPECT_THAT(refusal([&] { session->reset(); }), HasSubstr("after a device error"));
+    EXPECT_THAT(refusal([&] {
+                    step(1, 2);
+                }),
+                HasSubstr("poisoned by an earlier device error"));
+    EXPECT_THAT(refusal([&] {
+                    session->reset();
+                }),
+                HasSubstr("after a device error"));
 
     Session fresh(loaded.package);  // another session of the package is refused too: the shared scratch may be in use
     const std::vector<std::uint32_t> one{1};
-    EXPECT_THAT(refusal([&] { fresh.fill(one.data(), 1, 0); }), HasSubstr("poisoned"));
+    EXPECT_THAT(refusal([&] {
+                    fresh.fill(one.data(), 1, 0);
+                }),
+                HasSubstr("poisoned"));
     EXPECT_EQ(device().launches.size(), launches) << "nothing was launched after the error";
 }
 
 TEST_F(MegakernelSession, ASHAVEThatDoesNotReportSuccessPoisonsTheSessionOnly) {
     device().failingShave = 1;
-    EXPECT_THAT(refusal([&] { step(1, 0); }), HasSubstr("SHAVE 1 status 3"));
+    EXPECT_THAT(refusal([&] {
+                    step(1, 0);
+                }),
+                HasSubstr("SHAVE 1 status 3"));
     EXPECT_EQ(session->position(), 0u);
-    EXPECT_THAT(refusal([&] { step(1, 0); }), HasSubstr("poisoned"));
-    EXPECT_THAT(refusal([&] { session->reset(); }), HasSubstr("after a device error"));
+    EXPECT_THAT(refusal([&] {
+                    step(1, 0);
+                }),
+                HasSubstr("poisoned"));
+    EXPECT_THAT(refusal([&] {
+                    session->reset();
+                }),
+                HasSubstr("after a device error"));
     EXPECT_FALSE(loaded.package->unsafe().load()) << "the launch ended: the device is not in use";
 
     device().failingShave = -1;
     Session fresh(loaded.package);
     const std::vector<std::uint32_t> one{1};
-    EXPECT_EQ(refusal([&] { fresh.fill(one.data(), 1, 0); }), kNoException) << "another session still runs";
+    EXPECT_EQ(refusal([&] {
+                  fresh.fill(one.data(), 1, 0);
+              }),
+              kNoException)
+        << "another session still runs";
 }
 
 TEST_F(MegakernelSession, ANonFiniteLogitPoisonsTheSession) {
     device().logits[3] = std::numeric_limits<float>::quiet_NaN();
     std::vector<float> logits(kVocab);
     const std::vector<std::uint32_t> one{1};
-    EXPECT_THAT(refusal([&] { session->eval(one.data(), 1, 0, logits.data()); }), HasSubstr("nonfinite logit at index 3"));
-    EXPECT_EQ(session->position(), 0u) << "the state moved on on the device but the session is not told it holds the token";
-    EXPECT_THAT(refusal([&] { step(1, 0); }), HasSubstr("poisoned"));
+    EXPECT_THAT(refusal([&] {
+                    session->eval(one.data(), 1, 0, logits.data());
+                }),
+                HasSubstr("nonfinite logit at index 3"));
+    EXPECT_EQ(session->position(), 0u)
+        << "the state moved on on the device but the session is not told it holds the token";
+    EXPECT_THAT(refusal([&] {
+                    step(1, 0);
+                }),
+                HasSubstr("poisoned"));
 }
 
 TEST_F(MegakernelSession, AFillIsNotPoisonedByLogitsItDoesNotRead) {
     device().logits[3] = std::numeric_limits<float>::infinity();
-    EXPECT_EQ(refusal([&] { step(1, 0); }), kNoException);
+    EXPECT_EQ(refusal([&] {
+                  step(1, 0);
+              }),
+              kNoException);
     EXPECT_EQ(session->position(), 1u);
 }
 
@@ -374,7 +440,8 @@ TEST_F(MegakernelSession, ASessionThatCannotBeCreatedReleasesWhatItAllocated) {
             created = std::make_unique<Session>(loaded.package);
         } catch (const std::exception&) {
             ++failures;
-            EXPECT_EQ(device().liveAllocations(), baseline) << "a session that failed after " << n << " allocations leaked";
+            EXPECT_EQ(device().liveAllocations(), baseline)
+                << "a session that failed after " << n << " allocations leaked";
         }
     }
     device().failAllocationAfter(-1);

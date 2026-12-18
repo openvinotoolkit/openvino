@@ -7,13 +7,13 @@
 #include <memory>
 
 #include "megakernel/package.hpp"
-#include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
+#include "openvino/runtime/iplugin.hpp"
 
 namespace intel_npu::megakernel {
 
-// Selects the megakernel path: a model package directory (decode and prefill kernels, weights, model.json), run on the plugin's own device instead of NPUW
-// and the NPU compiler.
+// Selects the megakernel path: a model package directory (decode and prefill kernels, weights, model.json), run on the
+// plugin's own device instead of NPUW and the NPU compiler.
 constexpr const char* package_key = "MEGAKERNEL_PACKAGE";
 
 // A package loaded on the device: the kernels and weights that its infer requests share. Each request has a session of

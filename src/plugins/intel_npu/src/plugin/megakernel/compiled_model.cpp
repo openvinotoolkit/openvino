@@ -14,8 +14,9 @@ namespace intel_npu::megakernel {
 
 namespace {
 
-// The ports of the stateful-LLM contract (input_ids and attention_mask i64, logits); returns the logits' vocabulary size when the port states it, else 0.
-// Other ports of a real GenAI IR (position_ids, beam_idx) are allowed and ignored.
+// The ports of the stateful-LLM contract (input_ids and attention_mask i64, logits); returns the logits' vocabulary
+// size when the port states it, else 0. Other ports of a real GenAI IR (position_ids, beam_idx) are allowed and
+// ignored.
 std::size_t checkPorts(const ov::Model& model) {
     auto named = [](const std::vector<ov::Output<const ov::Node>>& ports,
                     const char* name) -> const ov::Output<const ov::Node>* {
@@ -31,12 +32,13 @@ std::size_t checkPorts(const ov::Model& model) {
     for (const char* n : {"input_ids", "attention_mask"}) {
         const auto* port = named(ins, n);
         OPENVINO_ASSERT(port, "Megakernel: the model has no input named ", n, " (it is not a stateful LLM)");
-        OPENVINO_ASSERT(port->get_element_type() == ov::element::i64 || port->get_element_type() == ov::element::dynamic,
-                        "Megakernel: input ",
-                        n,
-                        " is ",
-                        port->get_element_type(),
-                        ", the megakernel path takes i64");
+        OPENVINO_ASSERT(
+            port->get_element_type() == ov::element::i64 || port->get_element_type() == ov::element::dynamic,
+            "Megakernel: input ",
+            n,
+            " is ",
+            port->get_element_type(),
+            ", the megakernel path takes i64");
     }
     const auto* logits = named(outs, "logits");
     OPENVINO_ASSERT(logits, "Megakernel: the model has no output named logits (it is not a stateful LLM)");
@@ -58,7 +60,10 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
         return it == properties.end() ? std::string() : it->second.as<std::string>();
     };
     const std::string package = text(package_key);
-    OPENVINO_ASSERT(!package.empty(), "Megakernel: compile property ", package_key, " (a package directory) is not set");
+    OPENVINO_ASSERT(!package.empty(),
+                    "Megakernel: compile property ",
+                    package_key,
+                    " (a package directory) is not set");
 
     const auto core = plugin->get_core();
     OPENVINO_ASSERT(core, "Megakernel: the plugin has no core (it must be loaded by an ov::Core)");
@@ -77,9 +82,9 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 }
 
 ov::Any CompiledModel::get_property(const std::string& name) const {
-    // NPUW_LLM_* are NPUW names that only GenAI's StatefulLLMPipeline reads on a device named "NPU" (the megakernel path
-    // does not use them); drop them once GenAI takes the KV capacity from a device-neutral property.
-    // The package has one capacity, maxSeq: 512 of it is reported as the response, the sum is what matters.
+    // NPUW_LLM_* are NPUW names that only GenAI's StatefulLLMPipeline reads on a device named "NPU" (the megakernel
+    // path does not use them); drop them once GenAI takes the KV capacity from a device-neutral property. The package
+    // has one capacity, maxSeq: 512 of it is reported as the response, the sum is what matters.
     constexpr std::uint32_t kMinResponse = 512;
     const std::uint32_t maxPrompt = static_cast<std::uint32_t>(m_package->manifest().maxSeq) - kMinResponse;
     if (name == ov::supported_properties.name()) {

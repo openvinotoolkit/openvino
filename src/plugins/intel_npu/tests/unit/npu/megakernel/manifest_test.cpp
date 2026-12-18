@@ -76,7 +76,8 @@ TEST(MegakernelManifest, ConstantConfigFieldsAreKept) {
 }
 
 TEST(MegakernelManifest, FirstKernelBarrierIsRequired) {
-    // A package without it would give the NPU compiler every barrier and the kernels' own barrier writes would be dropped.
+    // A package without it would give the NPU compiler every barrier and the kernels' own barrier writes would be
+    // dropped.
     const auto without = replaceFirst(fixtureJson(), R"(,"first_kernel_barrier":12)", "");
     const auto message = refusal([&] {
         parseManifest(without);
@@ -91,9 +92,18 @@ TEST(MegakernelManifest, FirstKernelBarrierRange) {
     };
     EXPECT_EQ(parseManifest(with("0")).firstKernelBarrier, 0u);  // the kernels program none: the compiler owns all
     EXPECT_EQ(parseManifest(with("64")).firstKernelBarrier, 64u);
-    EXPECT_THAT(refusal([&] { parseManifest(with("65")); }), HasSubstr("must be at most 64"));
-    EXPECT_THAT(refusal([&] { parseManifest(with("-1")); }), HasSubstr("first_kernel_barrier"));
-    EXPECT_THAT(refusal([&] { parseManifest(with("\"12\"")); }), HasSubstr("first_kernel_barrier"));
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(with("65"));
+                }),
+                HasSubstr("must be at most 64"));
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(with("-1"));
+                }),
+                HasSubstr("first_kernel_barrier"));
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(with("\"12\""));
+                }),
+                HasSubstr("first_kernel_barrier"));
 }
 
 TEST(MegakernelManifest, ANumberThatIsNotAnExactUnsignedIntegerIsRefused) {
@@ -101,7 +111,11 @@ TEST(MegakernelManifest, ANumberThatIsNotAnExactUnsignedIntegerIsRefused) {
         return replaceFirst(fixtureJson(), R"("first_kernel_barrier":12)", R"("first_kernel_barrier":)" + value);
     };
     for (const char* number : {"12.0", "1.2e1", "1e1", "18446744073709551616", "4294967296"}) {
-        EXPECT_THAT(refusal([&] { parseManifest(with(number)); }), HasSubstr("first_kernel_barrier")) << number;
+        EXPECT_THAT(refusal([&] {
+                        parseManifest(with(number));
+                    }),
+                    HasSubstr("first_kernel_barrier"))
+            << number;
     }
 }
 
@@ -134,7 +148,11 @@ class MegakernelManifestRefused : public ::testing::TestWithParam<Refused> {};
 TEST_P(MegakernelManifestRefused, ByTheNameOfTheField) {
     const auto& c = GetParam();
     const auto json = replaceFirst(fixtureJson(), c.from, c.to);
-    EXPECT_THAT(refusal([&] { parseManifest(json); }), HasSubstr(c.mentions)) << c.what;
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(json);
+                }),
+                HasSubstr(c.mentions))
+        << c.what;
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -146,27 +164,60 @@ INSTANTIATE_TEST_SUITE_P(
         Refused{"workers that are not tiles x shaves", R"("workers":2)", R"("workers":3)", "tiles/shaves_per_tile"},
         Refused{"no CMX budget", R"("cmx_budget_bytes":65536,)", "", "cmx_budget_bytes"},
         Refused{"a status slot too small", R"("slot_bytes":16)", R"("slot_bytes":8)", "slot_bytes"},
-        Refused{"logits_rows above the vocabulary", R"("max_tokens":16})", R"("max_tokens":16,"logits_rows":9})", "logits_rows"},
+        Refused{"logits_rows above the vocabulary",
+                R"("max_tokens":16})",
+                R"("max_tokens":16,"logits_rows":9})",
+                "logits_rows"},
         Refused{"layers that share a KV cache", R"("name":"tiny",)", R"("name":"tiny","kv_source":{},)", "kv_source"},
-        Refused{"a pipeline beyond a plain llm", R"("name":"tiny",)", R"("name":"tiny","pipeline":{"draft":1},)", "pipeline.draft"},
-        Refused{"a state that is not paged", R"(,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16})", "", "only a paged state"},
+        Refused{"a pipeline beyond a plain llm",
+                R"("name":"tiny",)",
+                R"("name":"tiny","pipeline":{"draft":1},)",
+                "pipeline.draft"},
+        Refused{"a state that is not paged",
+                R"(,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16})",
+                "",
+                "only a paged state"},
         Refused{"a directory of another size", R"("bytes":32,"pages")", R"("bytes":40,"pages")", "max_pages x 8"},
         Refused{"a page with a zero field", R"("k_bytes":16)", R"("k_bytes":0)", "every field must be nonzero"},
         Refused{"a layer of an unknown kind", R"("layers":["L","L"])", R"("layers":["L","M"])", "unknown layer kind"},
         Refused{"fewer layers than rows", R"("layers":["L","L"])", R"("layers":["L"])", "one entry per table row"},
-        Refused{"a kind of an unknown column", R"("columns":["wq","kv"])", R"("columns":["wq","nope"])", "unknown column"},
-        Refused{"a layer table of another size", R"("role":"table","bytes":40)", R"("role":"table","bytes":44)", "rows x row_words"},
+        Refused{"a kind of an unknown column",
+                R"("columns":["wq","kv"])",
+                R"("columns":["wq","nope"])",
+                "unknown column"},
+        Refused{"a layer table of another size",
+                R"("role":"table","bytes":40)",
+                R"("role":"table","bytes":44)",
+                "rows x row_words"},
         Refused{"an unknown config bind", R"("bind":"position")", R"("bind":"bogus")", "unknown bind"},
-        Refused{"a kernel with no logits", R"(,{"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32})", "", "needs a logits io"},
-        Refused{"logits of another size", R"("dtype":"f32","bytes":32)", R"("dtype":"f32","bytes":16)", "logits must be"},
-        Refused{"a role that does not exist", R"("role":"scratch")", R"("role":"remote")", "must be table, global, scratch or io"},
+        Refused{"a kernel with no logits",
+                R"(,{"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32})",
+                "",
+                "needs a logits io"},
+        Refused{"logits of another size",
+                R"("dtype":"f32","bytes":32)",
+                R"("dtype":"f32","bytes":16)",
+                "logits must be"},
+        Refused{"a role that does not exist",
+                R"("role":"scratch")",
+                R"("role":"remote")",
+                "must be table, global, scratch or io"},
         Refused{"two kernels of one name", R"("name":"decode")", R"("name":"prefill")", "distinct"},
-        Refused{"a package file outside the directory", R"("index":"index.txt")", R"("index":"../index.txt")", "unsafe or duplicate file name"},
+        Refused{"a package file outside the directory",
+                R"("index":"index.txt")",
+                R"("index":"../index.txt")",
+                "unsafe or duplicate file name"},
         Refused{"an alignment that is not a power of two", R"("alignment":64)", R"("alignment":48)", "power of two"}));
 
 TEST(MegakernelManifest, NotJsonAtAll) {
-    EXPECT_THAT(refusal([] { parseManifest("this is not json"); }), HasSubstr("document"));
-    EXPECT_THAT(refusal([] { parseManifest("[]"); }), HasSubstr("must be an object"));
+    EXPECT_THAT(refusal([] {
+                    parseManifest("this is not json");
+                }),
+                HasSubstr("document"));
+    EXPECT_THAT(refusal([] {
+                    parseManifest("[]");
+                }),
+                HasSubstr("must be an object"));
 }
 
 }  // namespace

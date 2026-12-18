@@ -32,7 +32,12 @@ std::string readText(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     OPENVINO_ASSERT(in.good(), "Megakernel: cannot open ", path.string());
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    OPENVINO_ASSERT(text.size() <= kSmallFileLimit, "Megakernel: ", path.string(), " is larger than ", kSmallFileLimit, " B");
+    OPENVINO_ASSERT(text.size() <= kSmallFileLimit,
+                    "Megakernel: ",
+                    path.string(),
+                    " is larger than ",
+                    kSmallFileLimit,
+                    " B");
     return text;
 }
 

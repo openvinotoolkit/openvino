@@ -5,13 +5,14 @@
 // The paged KV memory (KvPool) and the directory the kernels find its pages through (PageDirectory). These tests run
 // on the host with no NPU.
 
+#include "megakernel/contracts/table/kv_pool.hpp"
+
 #include <gtest/gtest.h>
 
 #include <memory>
 #include <vector>
 
 #include "megakernel/contracts/table/kv_directory.hpp"
-#include "megakernel/contracts/table/kv_pool.hpp"
 #include "megakernel_test_utils.hpp"
 
 namespace intel_npu::megakernel::test {
@@ -110,7 +111,10 @@ TEST(MegakernelKvPool, TheLimitIsRefusedBeforeAnythingIsAdded) {
 
     PoolFixture g;
     g.pool.addLayer();
-    EXPECT_THAT(refusal([&] { g.pool.ensure(1000); }), HasSubstr("pages"));
+    EXPECT_THAT(refusal([&] {
+                    g.pool.ensure(1000);
+                }),
+                HasSubstr("pages"));
     EXPECT_TRUE(g.added.empty());
     EXPECT_TRUE(g.runs.empty());
 }
@@ -119,7 +123,10 @@ TEST(MegakernelKvPool, AViewThatSplitsAPageIsRefused) {
     PoolFixture f;
     f.brokenView = true;
     f.pool.addLayer();
-    EXPECT_THAT(refusal([&] { f.pool.ensure(1); }), HasSubstr("no contiguous device view of a page"));
+    EXPECT_THAT(refusal([&] {
+                    f.pool.ensure(1);
+                }),
+                HasSubstr("no contiguous device view of a page"));
     EXPECT_TRUE(f.added.empty());
 
     PoolFixture ok;  // the control: the same call with a good view works

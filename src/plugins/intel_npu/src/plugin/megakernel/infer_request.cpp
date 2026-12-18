@@ -68,7 +68,8 @@ void InferRequest::infer() {
     const auto& ish = ids->get_shape();
     const auto& msh = mask->get_shape();
     OPENVINO_ASSERT(ish.size() == 2 && ish[0] == 1, "Megakernel: input_ids must be [1, S] (batch 1)");
-    OPENVINO_ASSERT(msh.size() == 2 && msh[0] == 1 && msh[1] >= ish[1], "Megakernel: attention_mask must be [1, past + S]");
+    OPENVINO_ASSERT(msh.size() == 2 && msh[0] == 1 && msh[1] >= ish[1],
+                    "Megakernel: attention_mask must be [1, past + S]");
     OPENVINO_ASSERT(ids->get_element_type() == ov::element::i64, "Megakernel: input_ids must be i64");
     const std::size_t n = ish[1], pos0 = msh[1] - n;
     OPENVINO_ASSERT(n != 0, "Megakernel: input_ids is empty");

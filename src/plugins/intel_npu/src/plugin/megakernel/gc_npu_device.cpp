@@ -28,9 +28,9 @@
 #    include <dlfcn.h>
 #endif
 
-#include "megakernel/kernel_op.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "kernel_wrapper_defines.hpp"
+#include "megakernel/kernel_op.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/parameter.hpp"
@@ -77,7 +77,8 @@ std::pair<std::size_t, std::size_t> elfSection32(const std::uint8_t* elf, std::s
     };
     const std::size_t strOffset = rd32(header(shstrndx) + 16, little);
     const std::size_t strSize = rd32(header(shstrndx) + 20, little);
-    OPENVINO_ASSERT(strOffset <= size && strSize <= size - strOffset, "Megakernel: the kernel ELF has a broken string table");
+    OPENVINO_ASSERT(strOffset <= size && strSize <= size - strOffset,
+                    "Megakernel: the kernel ELF has a broken string table");
     const std::size_t nameLength = std::strlen(name);
     for (std::size_t i = 0; i < shnum; ++i) {
         const std::size_t nameOffset = rd32(header(i), little);
@@ -91,7 +92,10 @@ std::pair<std::size_t, std::size_t> elfSection32(const std::uint8_t* elf, std::s
         }
         const std::size_t offset = rd32(header(i) + 16, little);
         const std::size_t sectionSize = rd32(header(i) + 20, little);
-        OPENVINO_ASSERT(offset <= size && sectionSize <= size - offset, "Megakernel: section ", name, " is out of the file");
+        OPENVINO_ASSERT(offset <= size && sectionSize <= size - offset,
+                        "Megakernel: section ",
+                        name,
+                        " is out of the file");
         return {offset, sectionSize};
     }
     return {0, 0};
@@ -192,7 +196,8 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec,
     auto kernel = std::make_shared<PrebuiltKernel>(ov::OutputVector{before->output(0)});
     auto after = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{kernel->output(0), kernel->output(0)}, 3);
     auto result = std::make_shared<ov::op::v0::Result>(after->output(0));
-    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter}, "prebuilt_kernel");
+    auto model =
+        std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter}, "prebuilt_kernel");
 
     ov::AnyMap properties{{"NPU_COMPILER_TYPE", "PLUGIN"},
                           {"NPU_USE_NPUW", "NO"},
@@ -204,10 +209,12 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec,
     try {
         return core.compile_model(model, "NPU", properties);
     } catch (const std::exception& e) {
-        if (spec.compilerBarriers != 0 && std::string(e.what()).find("NPU_MAX_COMPILER_BARRIERS") != std::string::npos) {
-            OPENVINO_THROW("Megakernel: the NPU compiler does not accept max-compiler-barriers, which the kernel needs: use a "
-                           "newer NPU compiler. ",
-                           e.what());
+        if (spec.compilerBarriers != 0 &&
+            std::string(e.what()).find("NPU_MAX_COMPILER_BARRIERS") != std::string::npos) {
+            OPENVINO_THROW(
+                "Megakernel: the NPU compiler does not accept max-compiler-barriers, which the kernel needs: use a "
+                "newer NPU compiler. ",
+                e.what());
         }
         throw;
     }
@@ -222,8 +229,9 @@ namespace {
 class NpuDevice final : public GraphDevice {
 public:
     explicit NpuDevice(GraphSpec spec, ov::ICore* core) : m_spec(std::move(spec)), m_core(core) {
-        OPENVINO_ASSERT(!m_spec.deviceKey.empty() && m_spec.tiles != 0 && m_spec.shavesPerTile != 0 && m_core != nullptr,
-                        "Megakernel: the graph device spec is incomplete");
+        OPENVINO_ASSERT(
+            !m_spec.deviceKey.empty() && m_spec.tiles != 0 && m_spec.shavesPerTile != 0 && m_core != nullptr,
+            "Megakernel: the graph device spec is incomplete");
         OPENVINO_ASSERT(m_spec.tiles * m_spec.shavesPerTile <= npu::KernelRuntimeMemory::kMaxShaves,
                         "Megakernel: ",
                         m_spec.tiles * m_spec.shavesPerTile,
@@ -265,7 +273,8 @@ public:
         auto it = m_allocations.upper_bound(address);
         OPENVINO_ASSERT(it != m_allocations.begin(), "Megakernel: a pointer that is not in a device allocation");
         --it;
-        OPENVINO_ASSERT(address - it->first < it->second.size, "Megakernel: a pointer that is not in a device allocation");
+        OPENVINO_ASSERT(address - it->first < it->second.size,
+                        "Megakernel: a pointer that is not in a device allocation");
         return it->second.device + (address - it->first);
     }
 
@@ -296,7 +305,10 @@ private:
 
 class NpuKernel final : public GraphKernel, public std::enable_shared_from_this<NpuKernel> {
 public:
-    NpuKernel(NpuDevice& device, std::string name, std::vector<std::uint8_t> argData, ov::SoPtr<ov::ICompiledModel> compiled)
+    NpuKernel(NpuDevice& device,
+              std::string name,
+              std::vector<std::uint8_t> argData,
+              ov::SoPtr<ov::ICompiledModel> compiled)
         : m_device(device),
           m_name(std::move(name)),
           m_argData(std::move(argData)),
@@ -310,7 +322,8 @@ public:
     NpuDevice& device() const {
         return m_device;
     }
-    const std::vector<std::uint8_t>& argData() const {  // the kernel's .arg.data, copied to every SHAVE's window at each launch
+    const std::vector<std::uint8_t>& argData()
+        const {  // the kernel's .arg.data, copied to every SHAVE's window at each launch
         return m_argData;
     }
     const ov::SoPtr<ov::ICompiledModel>& compiled() const {
@@ -324,7 +337,9 @@ private:
     ov::SoPtr<ov::ICompiledModel> m_compiled;
 };
 
-std::shared_ptr<GraphKernel> NpuDevice::createKernel(const std::string& name, const std::uint8_t* elf, std::size_t size) {
+std::shared_ptr<GraphKernel> NpuDevice::createKernel(const std::string& name,
+                                                     const std::uint8_t* elf,
+                                                     std::size_t size) {
     OPENVINO_ASSERT(elf != nullptr && size != 0, "Megakernel: kernel ", name, " has no ELF");
     OPENVINO_ASSERT(m_spec.scratchBytes != 0, "Megakernel: the CMX scratch size of the kernels is not set");
     const auto [offset, sectionSize] = elfSection32(elf, size, ".arg.data");
@@ -377,11 +392,12 @@ public:
         m_device.release(m_runtime);
     }
 
-    // The wrapper's return code (KernelInOut::wrapperRetCode) is not read: the wrapper writes only 0 to it, and the output
-    // passes through a DMA concat, so a "not written" marker cannot be set beforehand. The kernel's status area says
-    // which SHAVE failed (TableContract::verifyStatus).
+    // The wrapper's return code (KernelInOut::wrapperRetCode) is not read: the wrapper writes only 0 to it, and the
+    // output passes through a DMA concat, so a "not written" marker cannot be set beforehand. The kernel's status area
+    // says which SHAVE failed (TableContract::verifyStatus).
     void run(const std::vector<void*>& params) override {
-        OPENVINO_ASSERT(params.size() <= npu::KernelRuntimeMemory::kMaxParams, "Megakernel: too many kernel parameters");
+        OPENVINO_ASSERT(params.size() <= npu::KernelRuntimeMemory::kMaxParams,
+                        "Megakernel: too many kernel parameters");
         for (std::size_t i = 0; i < params.size(); ++i) {
             m_runtime->params[i] = m_device.deviceAddress(params[i]);
         }

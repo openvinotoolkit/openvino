@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// A package of the megakernel path written to a temporary directory, and a device that keeps its memory on the host: the
-// Package, the Session and the kernel contract run on them with no NPU.
+// A package of the megakernel path written to a temporary directory, and a device that keeps its memory on the host:
+// the Package, the Session and the kernel contract run on them with no NPU.
 
 #pragma once
 
@@ -34,19 +34,20 @@ namespace intel_npu::megakernel::test {
 constexpr std::uint32_t kLayers = 2;
 constexpr std::uint32_t kVocab = 8;
 constexpr std::uint32_t kMaxSeq = 16;
-constexpr std::uint32_t kPage = 4;                // positions per KV page
-constexpr std::uint32_t kMaxPages = 4;            // kMaxSeq / kPage
-constexpr std::uint32_t kPageBytes = 32;          // 16 of K, 16 of V
-constexpr std::uint32_t kPrefillTokens = 4;       // the token buffer of the prefill kernel
+constexpr std::uint32_t kPage = 4;           // positions per KV page
+constexpr std::uint32_t kMaxPages = 4;       // kMaxSeq / kPage
+constexpr std::uint32_t kPageBytes = 32;     // 16 of K, 16 of V
+constexpr std::uint32_t kPrefillTokens = 4;  // the token buffer of the prefill kernel
 constexpr std::uint32_t kWorkers = 2;
 constexpr std::uint32_t kStatusOk = 1;
-constexpr std::uint32_t kSlotWords = 4;           // status slot_bytes / 4
+constexpr std::uint32_t kSlotWords = 4;  // status slot_bytes / 4
 constexpr std::uint32_t kConfigWords = 8;
-constexpr std::uint32_t kTableWords = 10;         // 2 rows of (kind id, wq lo, wq hi, kv lo, kv hi)
+constexpr std::uint32_t kTableWords = 10;  // 2 rows of (kind id, wq lo, wq hi, kv lo, kv hi)
 constexpr std::uint32_t kKindId = 7;
 constexpr std::uint32_t kFirstKernelBarrier = 12;
 constexpr std::uint32_t kWeightBytes = 64;
-// The config words of both kernels: n_layers, position, token (decode) or n_tokens (prefill), want_logits (decode), mode
+// The config words of both kernels: n_layers, position, token (decode) or n_tokens (prefill), want_logits (decode),
+// mode
 constexpr std::size_t kNLayersWord = 0, kPositionWord = 1, kTokenWord = 2, kNTokensWord = 2, kWantLogitsWord = 3,
                       kModeWord = 4;
 
@@ -110,7 +111,8 @@ inline std::uint8_t weightFill(int layer, const std::string& name) {
     return static_cast<std::uint8_t>((layer + 2) * 16 + (name == "embed" ? 1 : 2));
 }
 
-// A package directory: the model.json, a kernel file per kernel, the weight files and their index. Removed with the object.
+// A package directory: the model.json, a kernel file per kernel, the weight files and their index. Removed with the
+// object.
 class TempPackage {
 public:
     explicit TempPackage(const std::string& modelJson = fixtureJson(), bool complete = true) {
@@ -166,10 +168,10 @@ public:
     explicit MockDevice(GraphSpec spec) : m_spec(std::move(spec)) {}
 
     // ---- what a launch does
-    bool launchThrows = false;      // the launch fails with an exception
-    bool statusOk = true;           // every SHAVE reports success...
-    int failingShave = -1;          // ...except this one, when it is >= 0
-    bool logitsAsF16 = false;       // the logits buffer holds f16
+    bool launchThrows = false;  // the launch fails with an exception
+    bool statusOk = true;       // every SHAVE reports success...
+    int failingShave = -1;      // ...except this one, when it is >= 0
+    bool logitsAsF16 = false;   // the logits buffer holds f16
     std::vector<float> logits = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f};
     std::vector<LaunchRecord> launches;
     std::vector<std::string> kernels;  // the kernels created, in order
@@ -262,7 +264,8 @@ private:
             }
             auto* status = static_cast<std::uint32_t*>(params.back());
             for (std::uint32_t w = 0; w < kWorkers; ++w) {
-                status[w * kSlotWords] = m_device.statusOk && static_cast<int>(w) != m_device.failingShave ? kStatusOk : 3;
+                status[w * kSlotWords] =
+                    m_device.statusOk && static_cast<int>(w) != m_device.failingShave ? kStatusOk : 3;
             }
             void* logits = params.at(params.size() - 2);
             if (m_device.logitsAsF16) {
@@ -311,11 +314,11 @@ struct Loaded {
 inline Loaded load(const TempPackage& dir) {
     Loaded loaded;
     loaded.package = std::make_shared<Package>(dir.path(), DeviceFactory([&loaded](const GraphSpec& spec) {
-                                                    loaded.spec = spec;
-                                                    auto device = std::make_unique<MockDevice>(spec);
-                                                    loaded.device = device.get();
-                                                    return device;
-                                                }));
+                                                   loaded.spec = spec;
+                                                   auto device = std::make_unique<MockDevice>(spec);
+                                                   loaded.device = device.get();
+                                                   return device;
+                                               }));
     return loaded;
 }
 

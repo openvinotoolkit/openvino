@@ -272,7 +272,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     update_global_properties(properties);
 
 #ifdef ENABLE_INTEL_NPU_MEGAKERNEL
-    // The megakernel path is chosen by its own property, before NPUW: GenAI sets NPU_USE_NPUW and NPUW_LLM for every LLM on NPU
+    // The megakernel path is chosen by its own property, before NPUW: GenAI sets NPU_USE_NPUW and NPUW_LLM for every
+    // LLM on NPU
     if (properties.count(megakernel::package_key)) {
         return std::make_shared<megakernel::CompiledModel>(model, shared_from_this(), properties);
     }

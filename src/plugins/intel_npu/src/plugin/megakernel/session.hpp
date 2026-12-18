@@ -17,8 +17,8 @@
 namespace intel_npu::megakernel {
 
 // One conversation on a package: its state (the contract's), its position. It launches the kernels
-// the contract (contracts/table/table_contract.hpp) asks for, one at a time under the package's lock, and takes itself out of use when
-// a launch fails.
+// the contract (contracts/table/table_contract.hpp) asks for, one at a time under the package's lock, and takes itself
+// out of use when a launch fails.
 class Session final {
 public:
     explicit Session(std::shared_ptr<Package> package);

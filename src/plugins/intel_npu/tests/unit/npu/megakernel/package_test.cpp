@@ -23,7 +23,8 @@ TEST(MegakernelPackage, AsksTheDeviceForWhatTheManifestSays) {
     EXPECT_EQ(loaded.spec.tiles, 1u);
     EXPECT_EQ(loaded.spec.shavesPerTile, 2u);
     EXPECT_EQ(loaded.spec.scratchBytes, 65536u);
-    EXPECT_EQ(loaded.spec.compilerBarriers, kFirstKernelBarrier) << "the compiler is told where the kernels' barriers start";
+    EXPECT_EQ(loaded.spec.compilerBarriers, kFirstKernelBarrier)
+        << "the compiler is told where the kernels' barriers start";
 }
 
 TEST(MegakernelPackage, TheCompilerIsNotAskedToLeaveBarriersWhenTheManifestSaysZero) {
@@ -56,15 +57,25 @@ TEST(MegakernelPackage, LoadsEveryWeightIntoItsOwnMemory) {
     EXPECT_TRUE(filled(package.weight(0, "wq"), kWeightBytes, weightFill(0, "wq")));
     EXPECT_TRUE(filled(package.weight(1, "wq"), kWeightBytes, weightFill(1, "wq")));
     EXPECT_NE(static_cast<const void*>(package.weight(0, "wq")), static_cast<const void*>(package.weight(1, "wq")));
-    EXPECT_NE(loaded.device->deviceAddress(package.weight(0, "wq")), loaded.device->deviceAddress(package.weight(1, "wq")));
+    EXPECT_NE(loaded.device->deviceAddress(package.weight(0, "wq")),
+              loaded.device->deviceAddress(package.weight(1, "wq")));
 }
 
 TEST(MegakernelPackage, AWeightTheKernelsDoNotReadIsRefusedByName) {
     TempPackage dir;
     const auto loaded = load(dir);
-    EXPECT_THAT(refusal([&] { loaded.package->weight(0, "nope"); }), HasSubstr("no weight nope for layer 0"));
-    EXPECT_THAT(refusal([&] { loaded.package->weight(5, "wq"); }), HasSubstr("no weight wq for layer 5"));
-    EXPECT_THAT(refusal([&] { loaded.package->scratch("nope"); }), HasSubstr("no scratch nope"));
+    EXPECT_THAT(refusal([&] {
+                    loaded.package->weight(0, "nope");
+                }),
+                HasSubstr("no weight nope for layer 0"));
+    EXPECT_THAT(refusal([&] {
+                    loaded.package->weight(5, "wq");
+                }),
+                HasSubstr("no weight wq for layer 5"));
+    EXPECT_THAT(refusal([&] {
+                    loaded.package->scratch("nope");
+                }),
+                HasSubstr("no scratch nope"));
 }
 
 TEST(MegakernelPackage, ScratchAndZeroedMemoryAreCleared) {
@@ -97,63 +108,106 @@ TEST_P(MegakernelPackageIndex, IsRefusedByTheNameOfTheProblem) {
     const auto& c = GetParam();
     TempPackage dir;
     dir.write("index.txt", c.index);
-    EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr(c.mentions)) << c.what;
+    EXPECT_THAT(refusal([&] {
+                    load(dir);
+                }),
+                HasSubstr(c.mentions))
+        << c.what;
 }
 
 INSTANTIATE_TEST_SUITE_P(
     Rows,
     MegakernelPackageIndex,
     ::testing::Values(
-        BadIndex{"a tensor of another size", "globals.bin embed 0 64\nlayer_00.bin wq 0 32\nlayer_01.bin wq 0 64\n", "the kernels read 64"},
-        BadIndex{"an offset that is not aligned", "globals.bin embed 0 64\nlayer_00.bin wq 32 64\nlayer_01.bin wq 0 64\n", "-byte aligned"},
-        BadIndex{"a tensor the kernels do not read", "globals.bin embed 0 64\nglobals.bin extra 64 8\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "unexpected or duplicate tensor extra"},
-        BadIndex{"a tensor listed twice", "globals.bin embed 0 64\nlayer_00.bin wq 0 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "unexpected or duplicate tensor wq"},
-        BadIndex{"a file nobody expects", "globals.bin embed 0 64\nother.bin x 0 4\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "unexpected file: other.bin"},
+        BadIndex{"a tensor of another size",
+                 "globals.bin embed 0 64\nlayer_00.bin wq 0 32\nlayer_01.bin wq 0 64\n",
+                 "the kernels read 64"},
+        BadIndex{"an offset that is not aligned",
+                 "globals.bin embed 0 64\nlayer_00.bin wq 32 64\nlayer_01.bin wq 0 64\n",
+                 "-byte aligned"},
+        BadIndex{"a tensor the kernels do not read",
+                 "globals.bin embed 0 64\nglobals.bin extra 64 8\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n",
+                 "unexpected or duplicate tensor extra"},
+        BadIndex{"a tensor listed twice",
+                 "globals.bin embed 0 64\nlayer_00.bin wq 0 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n",
+                 "unexpected or duplicate tensor wq"},
+        BadIndex{"a file nobody expects",
+                 "globals.bin embed 0 64\nother.bin x 0 4\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n",
+                 "unexpected file: other.bin"},
         BadIndex{"a missing tensor", "globals.bin embed 0 64\nlayer_00.bin wq 0 64\n", "missing tensor wq"},
-        BadIndex{"a short row", "globals.bin embed 0 64\nlayer_00.bin wq 0\nlayer_01.bin wq 0 64\n", "malformed index row"},
-        BadIndex{"a row with more fields", "globals.bin embed 0 64 9\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "malformed index row"},
-        BadIndex{"an offset that is not a number", "globals.bin embed abc 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "invalid integer"},
-        BadIndex{"an offset that overflows", "globals.bin embed 99999999999999999999999 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "invalid integer"}));
+        BadIndex{"a short row",
+                 "globals.bin embed 0 64\nlayer_00.bin wq 0\nlayer_01.bin wq 0 64\n",
+                 "malformed index row"},
+        BadIndex{"a row with more fields",
+                 "globals.bin embed 0 64 9\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n",
+                 "malformed index row"},
+        BadIndex{"an offset that is not a number",
+                 "globals.bin embed abc 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n",
+                 "invalid integer"},
+        BadIndex{"an offset that overflows",
+                 "globals.bin embed 99999999999999999999999 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n",
+                 "invalid integer"}));
 
 TEST(MegakernelPackage, AWeightFileOfAnotherSizeThanTheIndexEndsIsRefused) {
     TempPackage dir;
     dir.write("layer_00.bin", std::string(80, 'x'));
-    EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("size 80 B, the index ends at 64"));
+    EXPECT_THAT(refusal([&] {
+                    load(dir);
+                }),
+                HasSubstr("size 80 B, the index ends at 64"));
 }
 
 TEST(MegakernelPackage, AMissingFileIsRefusedByItsName) {
     {
         TempPackage dir;
         dir.remove("layer_01.bin");
-        EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("missing package file"));
+        EXPECT_THAT(refusal([&] {
+                        load(dir);
+                    }),
+                    HasSubstr("missing package file"));
     }
     {
         TempPackage dir;
         dir.remove("npu5010_prefill.elf");
-        EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("no kernel file"));
+        EXPECT_THAT(refusal([&] {
+                        load(dir);
+                    }),
+                    HasSubstr("no kernel file"));
     }
     {
         TempPackage dir;
         dir.remove("model.json");
-        EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("cannot open"));
+        EXPECT_THAT(refusal([&] {
+                        load(dir);
+                    }),
+                    HasSubstr("cannot open"));
     }
     {
         TempPackage dir;
-        EXPECT_EQ(refusal([&] { load(dir); }), kNoException) << "the control: the complete package loads";
+        EXPECT_EQ(refusal([&] {
+                      load(dir);
+                  }),
+                  kNoException)
+            << "the control: the complete package loads";
     }
 }
 
 TEST(MegakernelPackage, AnEmptyKernelFileIsRefused) {
     TempPackage dir;
     dir.write("npu5010_decode.elf", "");
-    EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("is empty"));
+    EXPECT_THAT(refusal([&] {
+                    load(dir);
+                }),
+                HasSubstr("is empty"));
 }
 
 TEST(MegakernelPackage, ANonDirectoryIsRefused) {
     TempPackage dir;
-    EXPECT_THAT(refusal([&] { Package(dir.path() / "model.json", DeviceFactory([](const GraphSpec& spec) {
-                                         return std::make_unique<MockDevice>(spec);
-                                     })); }),
+    EXPECT_THAT(refusal([&] {
+                    Package(dir.path() / "model.json", DeviceFactory([](const GraphSpec& spec) {
+                                return std::make_unique<MockDevice>(spec);
+                            }));
+                }),
                 HasSubstr("is not a package directory"));
 }
 
@@ -172,23 +226,29 @@ TEST(MegakernelPackage, ABrokenManifestIsRefusedBeforeTheDeviceExists) {
 
 TEST(MegakernelPackage, ADeviceThatCannotBeCreatedIsRefused) {
     TempPackage dir;
-    EXPECT_THAT(refusal([&] { Package(dir.path(), DeviceFactory([](const GraphSpec&) -> std::unique_ptr<GraphDevice> {
-                                         return nullptr;
-                                     })); }),
+    EXPECT_THAT(refusal([&] {
+                    Package(dir.path(), DeviceFactory([](const GraphSpec&) -> std::unique_ptr<GraphDevice> {
+                                return nullptr;
+                            }));
+                }),
                 HasSubstr("no device"));
-    EXPECT_THAT(refusal([&] { Package(dir.path(), DeviceFactory([](const GraphSpec&) -> std::unique_ptr<GraphDevice> {
-                                         OPENVINO_THROW("the NPU is not there");
-                                     })); }),
+    EXPECT_THAT(refusal([&] {
+                    Package(dir.path(), DeviceFactory([](const GraphSpec&) -> std::unique_ptr<GraphDevice> {
+                                OPENVINO_THROW("the NPU is not there");
+                            }));
+                }),
                 HasSubstr("the NPU is not there"));
 }
 
 TEST(MegakernelPackage, AKernelWithMoreParametersThanTheDeviceTakesIsRefusedAtLoad) {
     TempPackage dir;
-    EXPECT_THAT(refusal([&] { Package(dir.path(), DeviceFactory([](const GraphSpec& spec) {
-                                         auto device = std::make_unique<MockDevice>(spec);
-                                         device->maxParams = 3;
-                                         return device;
-                                     })); }),
+    EXPECT_THAT(refusal([&] {
+                    Package(dir.path(), DeviceFactory([](const GraphSpec& spec) {
+                                auto device = std::make_unique<MockDevice>(spec);
+                                device->maxParams = 3;
+                                return device;
+                            }));
+                }),
                 HasSubstr("kernel is launched with"));
 }
 

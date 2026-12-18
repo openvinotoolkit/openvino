@@ -59,7 +59,8 @@ void Session::seek(std::size_t pos) {
 }
 
 void Session::reset() {
-    OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(), "Megakernel: cannot reset a session after a device error");
+    OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(),
+                    "Megakernel: cannot reset a session after a device error");
     m_contract->reset();
     m_position = 0;
 }

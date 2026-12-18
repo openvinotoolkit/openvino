@@ -21,10 +21,10 @@ namespace intel_npu::megakernel {
 
 // The kernel contract of the whole-model megakernels: the weights and the state of every layer are addressed through
 // one layer table (a row per layer), every other parameter is a named buffer. A step of the model is one launch of the
-// decode kernel (one token) or of the prefill kernel (several), told its position and tokens by config words and a token
-// buffer, and reporting by a status area per SHAVE and by a logits buffer. This file is the only place that knows how
-// such a kernel finds its memory and how a step is asked for and read back; what a session allocates, when it launches
-// and what it does when a launch fails is the session's.
+// decode kernel (one token) or of the prefill kernel (several), told its position and tokens by config words and a
+// token buffer, and reporting by a status area per SHAVE and by a logits buffer. This file is the only place that knows
+// how such a kernel finds its memory and how a step is asked for and read back; what a session allocates, when it
+// launches and what it does when a launch fails is the session's.
 
 using Allocate = std::function<void*(std::uint64_t bytes)>;  // zeroed device memory
 
@@ -82,10 +82,10 @@ private:
     }
 
     Package& m_package;
-    bool m_rewindable = true;  // every state of the model is paged
+    bool m_rewindable = true;                    // every state of the model is paged
     std::unique_ptr<PageDirectory> m_directory;  // how the kernels find the pages of m_kv
     std::unique_ptr<KvPool> m_kv;                // null when the model has no paged state
-    std::map<std::string, void*> m_io;  // the session's buffers the host reads or writes: tokens, logits
+    std::map<std::string, void*> m_io;           // the session's buffers the host reads or writes: tokens, logits
     std::vector<BoundKernel> m_kernels;
 };
 

@@ -90,8 +90,9 @@ struct PackageDesc {
     std::vector<std::string> layers;
 };
 
-// The model.json of a package (written by the package exporter of the npu_dsl repository), validated. Only what a language model with a prefill
-// and a decode kernel, one layer table and a paged KV cache needs; anything else is refused by name.
+// The model.json of a package (written by the package exporter of the npu_dsl repository), validated. Only what a
+// language model with a prefill and a decode kernel, one layer table and a paged KV cache needs; anything else is
+// refused by name.
 struct Manifest {
     std::string name;
     std::string deviceKey;
