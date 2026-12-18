@@ -10,6 +10,9 @@
 #include <cstring>
 #include <string>
 
+#if defined(OV_GPU_WITH_OCL_RT)
+#    include "graph/impls/ocl_v2/gguf/gguf_weight_shuffle.hpp"
+#endif
 #include "intel_gpu/op/convolution.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
@@ -44,6 +47,7 @@
 #include "openvino/util/memory.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "ov_ops/moe_compressed.hpp"
+#include "plugin/transformations/prepare_gguf_weights.hpp"
 
 namespace ov::intel_gpu {
 
@@ -131,6 +135,24 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
     cldnn::primitive_id initialconstPrimID = layer_type_name_ID(op);
     cldnn::primitive_id constPrimID;
     const auto* data = op->get_data_ptr<char>();
+
+    if (op->get_rt_info().count(gguf_shuffle_pending)) {
+#if defined(OV_GPU_WITH_OCL_RT)
+        auto& engine = p.get_engine();
+        const auto& device = engine.get_device_info();
+        OPENVINO_ASSERT(op->get_element_type() == element::gguf_q4_k && const_shape == op->get_shape() &&
+                            !props.needsBatchInterpretation && device.supports_fp16 &&
+                            device.supports_intel_required_subgroup_size && device.supports_intel_subgroups &&
+                            device.supports_intel_subgroups_short,
+                        "[GPU] Q4_K shuffle requires an unmodified weight layout and Intel subgroup block reads");
+        auto memory = ocl::upload_shuffled_gguf_weights(engine, constLayout, op->get_element_type(),
+                                                        const_shape, data, p.ggufShuffleKernels[op->get_element_type()]);
+        p.add_primitive(*op, cldnn::data(initialconstPrimID, memory));
+        return;
+#else
+        OPENVINO_THROW("[GPU] Q4_K shuffle requires the OpenCL runtime");
+#endif
+    }
 
     // Check whether this constant comes from a shared source buffer that may be used across devices.
     // The imported view may not own the underlying storage; though the actual backing buffer is not kept alive by the

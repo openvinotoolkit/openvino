@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "graph/impls/ocl_v2/gguf/fc_gguf_opt.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -126,8 +127,14 @@ bool supports_file_metadata(const Model& model, const std::set<int64_t>& visible
            });
 }
 
-std::shared_ptr<Node> make_native_fc(const std::shared_ptr<Node>& matmul, const Output<Node>& packed) {
+std::shared_ptr<Node> make_native_fc(const std::shared_ptr<Node>& matmul,
+                                    const Output<Node>& packed,
+                                    bool fp16_prefill = false) {
     auto activation = matmul->input_value(0);
+    const auto output_type = matmul->get_output_element_type(0);
+    if (fp16_prefill && activation.get_element_type() != element::f16) {
+        activation = std::make_shared<ov::op::v0::Convert>(activation, element::f16);
+    }
     std::shared_ptr<Node> restore_shape;
     if (activation.get_partial_shape().rank().get_length() == 4) {
         const auto weights_shape = packed.get_shape();
@@ -151,7 +158,12 @@ std::shared_ptr<Node> make_native_fc(const std::shared_ptr<Node>& matmul, const 
                                                                   bias,
                                                                   scale,
                                                                   zero_point,
-                                                                  matmul->get_output_element_type(0));
+                                                                  fp16_prefill ? element::f16 : output_type);
+    if (fp16_prefill && output_type != element::f16) {
+        copy_runtime_info(matmul, fc);
+        fc->set_friendly_name(matmul->get_friendly_name() + "/gguf_fc");
+        return std::make_shared<ov::op::v0::Convert>(fc, output_type);
+    }
     if (!restore_shape) {
         return fc;
     }
@@ -235,7 +247,9 @@ bool can_execute_native_gguf_weights(const Model& model, bool opencl_fp16, bool 
     return true;
 }
 
-bool lower_native_gguf_weights(const std::shared_ptr<Model>& model) {
+bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
+                               bool shuffle_q4k_decode,
+                               const cldnn::engine* q4k_fp16_prefill_engine) {
     if (get_gguf_weight_eligibility(*model) != GgufWeightEligibility::NativeCandidate) {
         return false;
     }
@@ -251,6 +265,7 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model) {
             continue;
         }
         const auto packed = weight->input_value(0);
+        std::shared_ptr<Constant> shuffled;
         for (const auto& input : weight->output(0).get_target_inputs()) {
             if (!nodes.count(input.get_node())) {
                 continue;
@@ -258,7 +273,31 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model) {
             const auto consumer = input.get_node()->shared_from_this();
             std::shared_ptr<Node> replacement;
             if (is_type<ov::op::v0::MatMul>(consumer)) {
-                replacement = make_native_fc(consumer, packed);
+                const auto& activation = consumer->get_input_partial_shape(0);
+                const auto& shape = packed.get_shape();
+                const bool shuffle_candidate = packed.get_element_type() == element::gguf_q4_k &&
+                                               activation.rank() == 2 && activation.is_static();
+                const bool shuffle_decode = shuffle_candidate && shuffle_q4k_decode && activation[0] == Dimension(1) &&
+                                            shape[0] > 0 && shape[0] % 16 == 0 && shape[1] > 0 &&
+                                            shape[0] <= std::numeric_limits<int>::max() / shape[1];
+                const bool shuffle_prefill = shuffle_candidate && q4k_fp16_prefill_engine &&
+                                             ocl::can_execute_q4k_prefill(*q4k_fp16_prefill_engine,
+                                                                          activation[0].get_length(),
+                                                                          shape[0],
+                                                                          shape[1]);
+                if (shuffle_decode || shuffle_prefill) {
+                    if (!shuffled) {
+                        shuffled = std::make_shared<Constant>(*as_type_ptr<Constant>(packed.get_node_shared_ptr()));
+                        shuffled->set_friendly_name(weight->get_friendly_name() + "/gguf_shuffle");
+                        for (const auto* key : {"gguf_ext_source", "gguf_ext_offset", "gguf_ext_size", "gguf_ext_source_path"}) {
+                            shuffled->get_rt_info().erase(key);
+                        }
+                        shuffled->get_rt_info()[gguf_shuffle_pending] = true;
+                    }
+                    replacement = make_native_fc(consumer, shuffled, shuffle_prefill);
+                } else {
+                    replacement = make_native_fc(consumer, packed);
+                }
             } else {
                 const auto scale = Constant::create(element::f16, Shape{}, {1.f});
                 auto gather = std::make_shared<GatherCompressed>(packed,

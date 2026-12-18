@@ -8,9 +8,13 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "common_test_utils/common_utils.hpp"
+#include "graph/impls/ocl_v2/gguf/fc_gguf_opt.hpp"
 #include "graph/impls/ocl_v2/gguf/gguf_weight_shuffle.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
@@ -613,6 +617,199 @@ TEST(PrepareGGUFWeights, NativeQ4KDecodeDispatchesExplicitShuffledWeights) {
     auto config = ::tests::get_test_default_config(engine);
     config.set_property(allow_new_shape_infer(true));
     EXPECT_THROW(static_cast<void>(cldnn::network(engine, unsupported, config)), ov::Exception);
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
+    auto& engine = ::tests::get_test_engine();
+    const auto& device = engine.get_device_info();
+    if (device.gfx_ver.major != 30 || !device.supports_immad || !device.supports_fp16 ||
+        !device.supports_intel_required_subgroup_size || !device.supports_intel_subgroups ||
+        !device.supports_intel_subgroups_short || !device.supports_intel_subgroups_char ||
+        device.max_work_group_size < 256) {
+        GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
+    }
+
+    constexpr size_t width = 512;
+    for (const size_t tiles : {1, 2}) {
+        SCOPED_TRACE(tiles);
+        const size_t rows = tiles * 256;
+        const size_t channels = tiles * 128;
+        const Shape weight_shape{channels, width};
+        const auto weights = make_k_quant_weights(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
+        const auto bytes = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(bytes);
+        const cldnn::layout weight_layout{PartialShape(weight_shape), element::gguf_q4_k, cldnn::format::bfyx};
+        const cldnn::layout input_layout{PartialShape{rows, width}, element::f16, cldnn::format::bfyx};
+        const auto input = engine.allocate_memory(input_layout);
+        std::vector<ov::float16> activation(rows * width);
+        for (size_t index = 0; index < activation.size(); ++index) {
+            activation[index] = ov::float16(0.25f * (static_cast<int>((5 * index + 3 * (index / width)) % 23) - 11));
+        }
+        ::tests::set_values(input, activation);
+        cldnn::kernel::ptr shuffle_kernel;
+        auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::gguf_q4_k, weight_shape,
+                                                          bytes->get_data_ptr(), shuffle_kernel);
+        ASSERT_TRUE(shuffled);
+
+        auto fc = cldnn::fully_connected("fc", cldnn::input_info("input"), "weights");
+        fc.gguf_weights_shuffled = true;
+        auto config = ::tests::get_test_default_config(engine);
+        config.set_property(allow_new_shape_infer(true));
+        cldnn::topology topology(cldnn::input_layout("input", input_layout), cldnn::data("weights", shuffled), fc);
+        cldnn::network network(engine, topology, config);
+        network.set_input_data("input", input);
+        const auto output = network.execute().at("fc").get_memory();
+        const auto implementation = network.get_implementation_info("fc");
+        ASSERT_TRUE(implementation.starts_with("fc_gguf_gemm_q4k__")) << implementation;
+        ASSERT_EQ(output->get_layout().data_type, element::f16);
+        ASSERT_EQ(output->get_layout().get_shape(), (Shape{rows, channels}));
+        const cldnn::mem_lock<ov::float16> values(output, network.get_stream());
+        for (size_t row = 0; row < rows; ++row) {
+            for (size_t channel = 0; channel < channels; ++channel) {
+                float dot = 0.f;
+                for (size_t index = 0; index < width; ++index) {
+                    dot += static_cast<float>(activation[row * width + index]) * weights.dense[channel * width + index];
+                }
+                ASSERT_EQ(static_cast<float>(values.data()[row * channels + channel]), static_cast<float>(ov::float16(dot)))
+                    << "row=" << row << ", channel=" << channel;
+            }
+        }
+
+        cldnn::topology unsupported(
+            cldnn::input_layout("input", {PartialShape{2, width}, element::f16, cldnn::format::bfyx}),
+            cldnn::data("weights", shuffled), fc);
+        EXPECT_THROW(static_cast<void>(cldnn::network(engine, unsupported, config)), ov::Exception);
+    }
+}
+
+void check_native_q4k_shuffled_graph(bool with_gemm) {
+    auto& engine = ::tests::get_test_engine();
+    const auto& device = engine.get_device_info();
+    if (!device.supports_fp16 || !device.supports_intel_required_subgroup_size ||
+        !device.supports_intel_subgroups || !device.supports_intel_subgroups_short) {
+        GTEST_SKIP() << "Requires Intel short subgroup block reads";
+    }
+
+    constexpr size_t width = 512;
+    const size_t channels = with_gemm ? 128 : 32;
+    const auto precision = with_gemm ? element::f16 : element::f32;
+    if (with_gemm && !ocl::can_execute_q4k_prefill(engine, 256, channels, width)) {
+        GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
+    }
+    const auto weights = make_k_quant_weights(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, {channels, width});
+    const auto row_counts = with_gemm ? std::vector<size_t>{1, 2, 256} : std::vector<size_t>{1, 2};
+    ParameterVector parameters;
+    OutputVector outputs;
+    for (const auto rows : row_counts) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{rows, width});
+        auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights.packed, false, true);
+        projection->set_friendly_name("projection_" + std::to_string(rows));
+        parameters.push_back(input);
+        outputs.push_back(projection);
+    }
+    const auto model = std::make_shared<Model>(outputs, parameters);
+    const auto raw_model = model->clone();
+    ASSERT_TRUE(lower_native_gguf_weights(raw_model));
+    ASSERT_TRUE(lower_native_gguf_weights(model, true, with_gemm ? &engine : nullptr));
+    const auto decode_weights = model->get_results()[0]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1);
+    const auto prefill_weights = model->get_results()[1]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1);
+    EXPECT_EQ(decode_weights->get_rt_info().count(gguf_shuffle_pending), 1u);
+    EXPECT_EQ(prefill_weights, weights.packed->get_input_node_shared_ptr(0));
+    EXPECT_EQ(prefill_weights->get_rt_info().count(gguf_shuffle_pending), 0u);
+    if (with_gemm) {
+        const auto output_convert = model->get_results()[2]->get_input_node_shared_ptr(0);
+        const auto gemm = as_type_ptr<op::FullyConnectedCompressed>(output_convert->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(gemm);
+        EXPECT_EQ(gemm->get_input_node_shared_ptr(1), decode_weights);
+        EXPECT_EQ(gemm->get_input_element_type(0), element::f16);
+        EXPECT_EQ(gemm->get_output_element_type(0), element::f16);
+        EXPECT_EQ(output_convert->get_output_element_type(0), element::f32);
+    }
+
+    Core core;
+    const AnyMap config{enable_profiling(true), ov::hint::inference_precision(precision)};
+    auto compiled = core.compile_model(model, "GPU", config);
+    const auto check = [&](CompiledModel executable, bool expect_shuffle = true) {
+        auto request = executable.create_infer_request();
+        std::vector<std::vector<float>> activations(row_counts.size());
+        for (size_t port = 0; port < row_counts.size(); ++port) {
+            Tensor input(element::f32, {row_counts[port], width});
+            auto& activation = activations[port];
+            activation.resize(input.get_size());
+            auto* values = input.data<float>();
+            for (size_t index = 0; index < input.get_size(); ++index) {
+                activation[index] = 0.25f * (static_cast<int>((index + 7 * port) % 23) - 11);
+                values[index] = activation[index];
+            }
+            request.set_input_tensor(port, input);
+        }
+        request.infer();
+        const auto profile = request.get_profiling_info();
+        const auto executed = [&](const char* kernel) {
+            return std::any_of(profile.begin(), profile.end(), [kernel](const auto& entry) {
+                return entry.status == ProfilingInfo::Status::EXECUTED && entry.exec_type.find(kernel) != std::string::npos;
+            });
+        };
+        EXPECT_EQ(executed("fc_gguf_q4k_sg"), expect_shuffle);
+        const bool expect_gemm = with_gemm && expect_shuffle;
+        EXPECT_EQ(executed("fc_gguf_gemm_q4k"), expect_gemm);
+        EXPECT_TRUE(executed("ocl::fc_gguf::opt"));
+        for (size_t port = 0; port < row_counts.size(); ++port) {
+            const auto output = request.get_output_tensor(port);
+            ASSERT_EQ(output.get_shape(), (Shape{row_counts[port], channels}));
+            ASSERT_EQ(output.get_element_type(), element::f32);
+            const auto& activation = activations[port];
+            const auto* values = output.data<const float>();
+            for (size_t row = 0; row < row_counts[port]; ++row) {
+                for (size_t channel = 0; channel < channels; ++channel) {
+                    float expected = 0.f;
+                    for (size_t index = 0; index < width; ++index) {
+                        expected += activation[row * width + index] * weights.dense[channel * width + index];
+                    }
+                    const size_t offset = row * channels + channel;
+                    if (expect_gemm && row_counts[port] == 256) {
+                        ASSERT_EQ(values[offset], static_cast<float>(ov::float16(expected)))
+                            << "port=" << port << ", offset=" << offset;
+                    } else {
+                        EXPECT_FLOAT_EQ(values[offset], expected);
+                    }
+                }
+            }
+        }
+    };
+    check(compiled);
+    std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+    compiled.export_model(blob);
+    blob.seekg(0);
+    check(core.import_model(blob, "GPU", config));
+
+    struct CacheDirectory {
+        std::filesystem::path path;
+        ~CacheDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            EXPECT_FALSE(error) << error.message();
+        }
+    } cache{std::filesystem::temp_directory_path() / ov::test::utils::generateTestFilePrefix()};
+    ASSERT_FALSE(std::filesystem::exists(cache.path));
+    auto cache_config = config;
+    cache_config.insert(ov::cache_dir(cache.path.string()));
+    auto raw_cached = core.compile_model(raw_model, "GPU", cache_config);
+    EXPECT_FALSE(raw_cached.get_property(ov::loaded_from_cache));
+    check(raw_cached, false);
+    for (const bool expected_hit : {false, true}) {
+        auto cached = core.compile_model(model, "GPU", cache_config);
+        EXPECT_EQ(cached.get_property(ov::loaded_from_cache), expected_hit);
+        check(cached);
+    }
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KShuffledGraphPreservesSharedRawWeightsAfterImport) {
+    check_native_q4k_shuffled_graph(false);
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KPrefillGraphSharesDecodeWeightsAfterImport) {
+    check_native_q4k_shuffled_graph(true);
 }
 
 TEST(PrepareGGUFWeights, NativeRankFourQ4KFcRestoresOutputAndMatchesIndependentFp32Reference) {

@@ -6,7 +6,13 @@
 
 #include "registry/implementation_manager.hpp"
 
+namespace cldnn {
+class engine;
+}
+
 namespace ov::intel_gpu::ocl {
+
+bool can_execute_q4k_prefill(const cldnn::engine& engine, size_t rows, size_t channels, size_t width);
 
 class FCGGUFOpt : public cldnn::ImplementationManager {
 public:

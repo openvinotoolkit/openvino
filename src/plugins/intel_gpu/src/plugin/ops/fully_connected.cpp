@@ -13,6 +13,7 @@
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
+#include "plugin/transformations/prepare_gguf_weights.hpp"
 
 namespace ov {
 namespace op {
@@ -76,6 +77,7 @@ static void CreateFullyConnectedCompressedOp(ProgramBuilder& p, const std::share
                                      op->get_transpose_b_scale(),
                                      op->get_transpose_b_zp(),
                                      op->get_weights_layout());
+    fc.gguf_weights_shuffled = op->get_input_node_shared_ptr(1)->get_rt_info().count(gguf_shuffle_pending) != 0;
 
     if (has_scalar_zp) {
         fc.decompression_zero_point_scalar = zp_value;

@@ -10,11 +10,15 @@
 #include "../utils/kernel_generator.hpp"
 #include "fc_gguf_shuffle_gen.hpp"
 #include "fully_connected_inst.h"
+#include "runtime/ocl/ocl_device.hpp"
 
 namespace ov::intel_gpu::ocl {
 namespace {
 
 constexpr size_t subgroup_size = 16;
+constexpr size_t prefill_rows = 256;
+constexpr size_t prefill_channels = 128;
+constexpr size_t prefill_subgroups = 16;
 
 const char* gguf_format_flag(element::Type type) {
     if (type == element::gguf_q8_0)
@@ -121,18 +125,82 @@ protected:
     }
 };
 
+class FCGGUFQ4kPrefillGenerator : public KernelGenerator {
+public:
+    FCGGUFQ4kPrefillGenerator() : KernelGenerator("fc_gguf_gemm_opt") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        jit.add(make_type_jit_constants("INPUT0", params.get_input_layout(0).data_type));
+        jit.add(make_type_jit_constants("OUTPUT", params.get_output_layout(0).data_type));
+        jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
+        jit.make("ROW_GROUPS", 4);
+        jit.make("TOKEN_GROUPS", 4);
+        jit.make("TOKEN_LOCAL", prefill_subgroups);
+        jit.make("ROW_BLOCKS", 2);
+        jit.make("SLM_JBLK", 4);
+        jit.make("PF_A", 1);
+        jit.make("GG_N_BAND", 0);
+        jit.make("GG_SKIP_INACTIVE", 0);
+        jit.make("GG_A_F32", 0);
+        jit.make("GG_OUT_F32", 0);
+        jit.make("GG_FMT_Q4_K", 1);
+        jit.make("HAS_FUSED_OPS", 0);
+        jit.make("HAS_FUSED_OPS_DECLS", 0);
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {{ArgumentDescriptor::Types::INPUT, 0},
+                {ArgumentDescriptor::Types::INPUT, 1},
+                {ArgumentDescriptor::Types::OUTPUT, 0},
+                {ArgumentDescriptor::Types::SCALAR, 0},
+                {ArgumentDescriptor::Types::SCALAR, 1},
+                {ArgumentDescriptor::Types::SCALAR, 2}};
+    }
+
+    [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
+        return KernelGenerator::get_build_options(params) + " -cl-intel-256-GRF-per-thread";
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            const auto activation = params.get_input_layout(0).get_shape();
+            const auto weights = params.get_input_layout(1).get_shape();
+            kd.params.workGroups.global = {weights[0] / prefill_channels * subgroup_size,
+                                           activation[0] / prefill_rows * prefill_subgroups,
+                                           1};
+            kd.params.workGroups.local = {subgroup_size, prefill_subgroups, 1};
+            kd.params.scalars.clear();
+            for (const auto value : {activation[0], weights[1], weights[0]}) {
+                cldnn::scalar_desc scalar{};
+                scalar.t = cldnn::scalar_desc::Types::UINT32;
+                scalar.v.u32 = static_cast<uint32_t>(value);
+                kd.params.scalars.push_back(scalar);
+            }
+        }};
+    }
+};
+
 class FCGGUFOptImpl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::FCGGUFOptImpl)
 
     Stage::Ptr fc = make_stage<FCGGUFOptGenerator>();
     Stage::Ptr q4k_decode = make_stage<FCGGUFQ4kDecodeGenerator>();
+    Stage::Ptr q4k_prefill = make_stage<FCGGUFQ4kPrefillGenerator>();
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
         if (params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
-            add_stage(q4k_decode, params);
-            _kernel_name = "fc_gguf_q4k_sg";
+            if (params.get_input_layout(0).get_shape()[0] == 1) {
+                add_stage(q4k_decode, params);
+                _kernel_name = "fc_gguf_q4k_sg";
+            } else {
+                add_stage(q4k_prefill, params);
+                _kernel_name = "fc_gguf_gemm_q4k";
+            }
         } else {
             add_stage(fc, params);
         }
@@ -154,6 +222,30 @@ public:
 
 }  // namespace
 
+bool can_execute_q4k_prefill(const cldnn::engine& engine, size_t rows, size_t channels, size_t width) {
+    constexpr auto max_index = static_cast<size_t>(std::numeric_limits<int>::max());
+    if (rows == 0 || rows % prefill_rows != 0 || channels == 0 || channels % prefill_channels != 0 ||
+        width == 0 || width % element::gguf_q4_k.block_elem_count() != 0 ||
+        channels > max_index / width || rows > max_index / std::max(width, channels)) {
+        return false;
+    }
+
+    const auto& info = engine.get_device_info();
+    if (info.gfx_ver.major != 30 || !info.supports_fp16 || !info.supports_immad ||
+        !info.supports_intel_required_subgroup_size || !info.supports_intel_subgroups ||
+        !info.supports_intel_subgroups_short || !info.supports_intel_subgroups_char ||
+        info.max_work_group_size < subgroup_size * prefill_subgroups) {
+        return false;
+    }
+    const auto device = std::dynamic_pointer_cast<cldnn::ocl::ocl_device>(engine.get_device());
+    if (!device) {
+        return false;
+    }
+    const auto extensions = " " + device->get_device().getInfo<CL_DEVICE_EXTENSIONS>() + " ";
+    return extensions.find(" cl_intel_subgroup_2d_block_io ") != std::string::npos &&
+           extensions.find(" cl_intel_subgroup_matrix_multiply_accumulate ") != std::string::npos;
+}
+
 bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto& input = node.get_input_layout(0);
     const auto& weights = node.get_input_layout(1);
@@ -173,10 +265,16 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
         const auto& activation_shape = input.get_partial_shape();
     const auto weight_shape = weights.get_shape();
         const auto& output_shape = output.get_partial_shape();
-    if (prim->gguf_weights_shuffled &&
-        (weight_type != element::gguf_q4_k || !input.is_static() || activation_shape[0] != ov::Dimension(1) ||
-         weight_shape[0] % subgroup_size != 0 || weights.bytes_count() > std::numeric_limits<uint32_t>::max())) {
-        return false;
+    if (prim->gguf_weights_shuffled) {
+        if (weight_type != element::gguf_q4_k || !input.is_static() || weight_shape[0] % subgroup_size != 0 ||
+            weights.bytes_count() > std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+        const auto rows = input.get_shape()[0];
+        if (rows != 1 && (input.data_type != element::f16 || output.data_type != element::f16 ||
+                  !can_execute_q4k_prefill(node.get_program().get_engine(), rows, weight_shape[0], weight_shape[1]))) {
+            return false;
+        }
     }
     return prim->weights_transposed && prim->weights_layout == op::FcWeightsLayout::NK && !prim->bias.is_valid() &&
            !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 && node.get_fused_primitives().empty() &&

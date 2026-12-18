@@ -150,6 +150,10 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/gathermatmul_gather.cl
     ${CMAKE_CURRENT_LIST_DIR}/gathermatmul_scatter.cl
     ${CMAKE_CURRENT_LIST_DIR}/gathermatmul_sort.cl
+    ${CMAKE_CURRENT_LIST_DIR}/fc_gguf_compact_s8_gemm.cl
+    ${CMAKE_CURRENT_LIST_DIR}/fc_gguf_gemm_body.cl
+    ${CMAKE_CURRENT_LIST_DIR}/fc_gguf_gemm_common.cl
+    ${CMAKE_CURRENT_LIST_DIR}/fc_gguf_gemm_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/fc_gguf_gemv_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/fc_gguf_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/gather_gguf.cl
