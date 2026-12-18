@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <set>
 
+#include "intel_npu/config/npuw.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
+#include "partitioning/partitioning.hpp"
 #include "partitioning/patterns/opt.hpp"
 
 // Regression test for a segfault found on Gemma-3n (dense path, F16IC off):
@@ -229,6 +231,47 @@ TEST(CompressDictMatMulf32Test, F16WeightIsNotTouched) {
     EXPECT_TRUE(ctx.closures_to_f16.empty());
     EXPECT_EQ(graph.result->input_value(0).get_node_shared_ptr(), graph.matmul);
     EXPECT_NO_THROW(graph.model->validate_nodes_and_infer_types());
+}
+
+TEST(CompressDictMatMulf32PartitioningTest, ConvertsTheFoldedWeightClosureToF16) {
+    auto activation = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 8});
+    std::vector<float> values(32);
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<float>(i) * 0.125f;
+    }
+    auto weights = op::v0::Constant::create(element::f32, Shape{4, 8}, values);
+    auto matmul = std::make_shared<op::v0::MatMul>(activation, weights, false, true);
+    auto model =
+        std::make_shared<Model>(ResultVector{std::make_shared<op::v0::Result>(matmul)}, ParameterVector{activation});
+
+    auto options = std::make_shared<::intel_npu::OptionsDesc>();
+    ::intel_npu::registerNPUWOptions(*options);
+    ::intel_npu::Config cfg(options);
+    cfg.update({{"NPUW_ONLINE_PIPELINE", "NONE"},
+                {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                {"NPUW_FOLD", "YES"},
+                {"NPUW_F16IC", "NO"},
+                {"NPUW_DQ", "NO"}});
+    const auto partitioning = ov::npuw::getPartitioning(model, cfg);
+    ASSERT_EQ(partitioning.functions.size(), 1u);
+    const auto& function = partitioning.functions.begin()->second;
+    const auto funcall = std::find_if(partitioning.subgraphs.begin(),
+                                      partitioning.subgraphs.end(),
+                                      [](const ov::npuw::Subgraph& subgraph) {
+                                          return !subgraph._funcall.empty();
+                                      });
+    ASSERT_NE(funcall, partitioning.subgraphs.end());
+    ASSERT_EQ(funcall->_lazy_closure.size(), 1u);
+    const auto& param = function._model->get_parameters().at(function._param_offset);
+    EXPECT_EQ(param->get_element_type(), element::f16);
+    EXPECT_EQ(funcall->_lazy_closure[0].eval_meta().type, element::f16);
+    EXPECT_EQ(funcall->_lazy_closure[0].eval_meta().shape, weights->get_shape());
+#if defined(HAVE_AVX2)
+    const auto actual = funcall->_lazy_closure[0].eval();
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(static_cast<float>(actual.data<const ov::float16>()[i]), values[i]);
+    }
+#endif
 }
 
 TEST(HostGatherClosureTest, NonClosureVocabIsNotGathered) {

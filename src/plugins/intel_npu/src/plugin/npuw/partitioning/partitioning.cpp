@@ -2171,14 +2171,15 @@ void Partitioner::optimize(const std::string& func_name) {
             });
         }
     };
-    auto do_cvtf16 = [&](ov::npuw::patterns::opt::Context& ctx) {
-        for (auto&& p : ctx.closures_to_f16) {
+    auto do_convert = [&](const std::set<ov::npuw::patterns::opt::Context::PPtr>& params,
+                          const ov::element::Type& type) {
+        for (const auto& p : params) {
             auto param_idx = f._model->get_parameter_index(p);
             NPUW_ASSERT(param_idx >= static_cast<int64_t>(f._param_offset));
             auto closure_idx = param_idx - f._param_offset;
             ov::npuw::util::non_parallel_for(func_group.refs.size(), [&](std::size_t f_idx) {
                 auto& funcall = func_group.refs[f_idx].get();
-                funcall._lazy_closure[closure_idx] = funcall._lazy_closure[closure_idx].convert(ov::element::f16);
+                funcall._lazy_closure[closure_idx] = funcall._lazy_closure[closure_idx].convert(type);
             });
         }
     };
@@ -2328,7 +2329,7 @@ void Partitioner::optimize(const std::string& func_name) {
         }
 
         // Convert parameters to f16 where required
-        do_cvtf16(ctx);
+        do_convert(ctx.closures_to_f16, ov::element::f16);
 
         // Replace the u8 sources with lazy Sub128 parameters. A Sub128 closure shares the data of its
         // source, which the weights bank detaches after the first evaluation, so the source is always
@@ -2471,9 +2472,24 @@ void Partitioner::optimize(const std::string& func_name) {
         }
     }
 
+    // Independent of NPUW_DQ: MoE scales are relaid out on host for the compiler's group-major kernel
+    if (cfg.get<::intel_npu::NPUW_MOE_SCALE_GM>()) {
+        ov::npuw::patterns::opt::Context ctx(f._model, f._param_offset);
+        ov::pass::GraphRewrite rewr;
+        rewr.add_matcher<ov::npuw::patterns::opt::MoECompressedScaleGroupMajor>(
+            std::ref(ctx),
+            cfg.get<::intel_npu::NPUW_MOE_SCALE_GM_F32>());
+        rewr.run_on_model(f._model);
+        // Permute first: the f32 conversion is applied on top of the relaid-out closure
+        do_permute(ctx);
+        do_convert(ctx.closures_to_f32, ov::element::f32);
+    } else if (cfg.get<::intel_npu::NPUW_MOE_SCALE_GM_F32>()) {
+        LOG_WARN("NPUW_MOE_SCALE_GM_F32 is ignored without NPUW_MOE_SCALE_GM");
+    }
+
     if (!cfg.get<::intel_npu::NPUW_DQ>()) {
-        LOG_VERB("No optimizations will be done to  " << func_name << " in model " << model->get_friendly_name()
-                                                      << "...");
+        LOG_VERB("Skipping dynamic-quantization optimizations for " << func_name << " in model "
+                                                                    << model->get_friendly_name() << "...");
         return;
     }
 
@@ -2499,7 +2515,7 @@ void Partitioner::optimize(const std::string& func_name) {
     ov::pass::Validate().run_on_model(f._model);
 
     do_permute(ctx);
-    do_cvtf16(ctx);
+    do_convert(ctx.closures_to_f16, ov::element::f16);
 
     LOG_VERB("Done");
 }
