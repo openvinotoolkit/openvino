@@ -121,6 +121,9 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
                 }
             }
 
+            // Slope primitive IDs start with "prelu_slope:", which is not the type part of any op ID ("<op type>:<name>"), so they
+            // cannot clash with an op: with "prelu:", the slope of a PRelu "a" would get the ID of a PRelu "a_slope".
+            const auto slope_id_prefix = "prelu_slope:" + op->get_friendly_name();
             if (slope_node) {
                 // Copy a constant slope into its own data in the aligned layout. A reshape would not do: handle_reshape folds
                 // a reshape of a constant into the constant's layout, which would change it for the other users of the constant.
@@ -133,11 +136,11 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
                     cldnn::mem_lock<char> lock{slope_mem, p.get_engine().get_service_stream()};
                     std::memcpy(lock.data(), slope_node->get_data_ptr(), slope_layout.bytes_count());
                 }
-                const auto slope_name = layerName + "_slope";
+                const auto slope_name = slope_id_prefix + "_slope";
                 p.add_primitive(*op, cldnn::data(slope_name, slope_mem));
                 inputs[1].pid = slope_name;
             } else {
-                const auto reshape_name = layerName + "_slope_reshape";
+                const auto reshape_name = slope_id_prefix + "_slope_reshape";
                 const std::vector<int64_t> pattern(aligned_slope_shape.begin(), aligned_slope_shape.end());
                 p.add_primitive(*op, cldnn::reshape(reshape_name, inputs[1], false, pattern, ov::PartialShape(aligned_slope_shape)));
                 inputs[1].pid = reshape_name;
