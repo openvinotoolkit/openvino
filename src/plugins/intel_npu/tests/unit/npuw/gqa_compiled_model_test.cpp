@@ -43,6 +43,7 @@
 #include "serialization.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icompiled_model.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
+#include "util.hpp"
 
 namespace {
 
@@ -941,6 +942,27 @@ protected:
 
     std::shared_ptr<ov::IPlugin> m_plugin;
 };
+
+TEST(GQAPresentKVTest, ResetToAutoRestoresPastShapedPresent) {
+    using ov::op::internal::GroupQueryAttention;
+    using ov::op::internal::GroupQueryAttentionPresentKV;
+    const std::vector<GroupQueryAttentionPresentKV> modes = {GroupQueryAttentionPresentKV::GROWING,
+                                                             GroupQueryAttentionPresentKV::RUNTIME};
+    for (const auto mode : modes) {
+        auto model = build_group_query_attention_model();
+        for (const auto& op : model->get_ops()) {
+            if (auto gqa = ov::as_type_ptr<GroupQueryAttention>(op)) {
+                gqa->set_present_kv(mode);
+            }
+        }
+        model->validate_nodes_and_infer_types();
+
+        EXPECT_TRUE(ov::npuw::util::reset_gqa_present_kv_to_auto(model));
+        EXPECT_EQ(model->output(1).get_partial_shape(), (ov::PartialShape{1, 2, 8, 16}));
+        EXPECT_EQ(model->output(2).get_partial_shape(), (ov::PartialShape{1, 2, 8, 16}));
+        EXPECT_FALSE(ov::npuw::util::reset_gqa_present_kv_to_auto(model));
+    }
+}
 
 TEST_F(GQACompiledModelTest, AddsExpectedNpuwDefaultsBeforeInnerCompilation) {
     RecordingFactory recorder;
