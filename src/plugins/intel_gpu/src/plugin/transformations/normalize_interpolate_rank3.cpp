@@ -66,7 +66,7 @@ bool can_normalize(const ov::Output<ov::Node>& output) {
     std::vector<bool> seen(3, false);
     const bool scales_mode = attrs.shape_calculation_mode == Interpolate::ShapeCalcMode::SCALES;
     const auto scales = scales_mode ? values->cast_vector<double>() : std::vector<double>{};
-    const auto sizes = scales_mode ? std::vector<int64_t>{} : values->cast_vector<int64_t>();
+    const auto sizes = scales_mode ? std::vector<uint64_t>{} : values->cast_vector<uint64_t>();
     for (size_t i = 0; i < axes.size(); ++i) {
         const auto axis = axes[i];
         if (axis < 0 || axis >= 3 || seen[axis]) {
@@ -78,7 +78,8 @@ bool can_normalize(const ov::Output<ov::Node>& output) {
                 return false;
             }
         } else {
-            if (sizes[i] <= 0 || (axis != 2 && (shape[axis].is_dynamic() || shape[axis].get_length() != sizes[i]))) {
+            if (sizes[i] == 0 ||
+                (axis != 2 && (shape[axis].is_dynamic() || static_cast<uint64_t>(shape[axis].get_length()) != sizes[i]))) {
                 return false;
             }
         }
