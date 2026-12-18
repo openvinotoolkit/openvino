@@ -52,7 +52,7 @@ flowchart TB
 | `Package` | `package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per layer), shared scratch. Shared by the requests of a compiled model. |
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
 | `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
-| `KvPool`, `PageDirectory` | `kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
+| `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
 | `GraphDevice`, `GraphKernel`, `GraphLaunch` | `graph_device.hpp` | The device as the path uses it. The NPU implementation is in `gc_npu_device.*` (it launches kernels linked with the Generic Compute kernel wrapper); everything above it runs on any implementation (the unit tests use one on the host). |
 | `Manifest` | `manifest.*`, `json.hpp` | A strict `model.json` reader: whatever the plugin cannot run is refused by the field's name. |
 | `PrebuiltKernel` | `kernel_op.hpp` | The one-op graph around a kernel that the NPU compiler compiles. |

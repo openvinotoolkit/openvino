@@ -10,15 +10,13 @@
 #include <memory>
 #include <vector>
 
-#include "megakernel/contracts/table/kv_directory.hpp"
 #include "megakernel/contracts/table/table_contract.hpp"
 #include "megakernel/graph_device.hpp"
-#include "megakernel/kv_pool.hpp"
 #include "megakernel/package.hpp"
 
 namespace intel_npu::megakernel {
 
-// One conversation on a package: its KV cache, the state the kernels address, its position. It launches the kernels
+// One conversation on a package: its state (the contract's), its position. It launches the kernels
 // the contract (contracts/table/table_contract.hpp) asks for, one at a time under the package's lock, and takes itself out of use when
 // a launch fails.
 class Session final {
@@ -35,10 +33,9 @@ public:
     std::size_t position() const {
         return m_position;
     }
-    // A session can go back to a position it holds only while all its state is paged: the pages below the position
-    // stay as they are. Any other state (a recurrent one, a ring) is overwritten by the tokens that came after.
+    // A session can go back to a position it holds only while the contract can rewind its state.
     bool canRewindTo(std::size_t pos) const {
-        return pos == m_position || (m_rewindable && pos < m_position);
+        return pos == m_position || (m_contract->rewindable() && pos < m_position);
     }
     void seek(std::size_t pos);
     // A new conversation: position 0, the KV pages zeroed.
@@ -57,12 +54,9 @@ private:
 
     std::shared_ptr<Package> m_package;
     std::vector<void*> m_allocations;
-    std::unique_ptr<PageDirectory> m_directory;  // how the kernels find the pages of m_kv
-    std::unique_ptr<KvPool> m_kv;
     std::unique_ptr<TableContract> m_contract;
     std::vector<std::unique_ptr<GraphLaunch>> m_launches;  // one per kernel of the contract
     std::size_t m_position = 0;
-    bool m_rewindable = true;  // every state of the model is paged
     bool m_failed = false;  // a launch failed after the state moved on: the session must be reset
 };
 

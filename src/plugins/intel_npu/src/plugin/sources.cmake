@@ -46,7 +46,7 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/json.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/kernel_op.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/kv_pool.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_pool.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package.cpp

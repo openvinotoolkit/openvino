@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "megakernel/contracts/table/kv_directory.hpp"
-#include "megakernel/kv_pool.hpp"
+#include "megakernel/contracts/table/kv_pool.hpp"
 #include "megakernel_test_utils.hpp"
 
 namespace intel_npu::megakernel::test {

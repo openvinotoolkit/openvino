@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
@@ -95,9 +96,44 @@ BoundKernel bindKernel(Package& package,
 
 }  // namespace
 
-TableContract::TableContract(Package& package, const std::vector<std::vector<void*>>& stateAt, const Allocate& allocate)
-    : m_package(package) {
+TableContract::TableContract(Package& package, const Allocate& allocate) : m_package(package) {
     const auto& m = package.manifest();
+    // The state of every layer, zero at the start: here the page directory of the KV cache.
+    std::vector<std::vector<void*>> stateAt(m.layers.size(), std::vector<void*>(m.perLayer.size(), nullptr));
+    const PerLayerDesc* paged = nullptr;
+    for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
+        for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
+            if (m.perLayer[column].kind == PerLayerKind::State) {
+                stateAt[layer][column] = allocate(m.perLayer[column].bytes);
+                paged = m.perLayer[column].paged ? &m.perLayer[column] : paged;
+                m_rewindable = m_rewindable && m.perLayer[column].paged;
+            }
+        }
+    }
+    if (paged) {
+        m_directory = std::make_unique<PageDirectory>();
+        m_kv = std::make_unique<KvPool>(
+            allocate,
+            [this](void* p) {
+                return m_package.device().deviceAddress(p);
+            },
+            [this](std::size_t layer, std::uint64_t page, std::uint64_t address) {
+                m_directory->set(layer, page, address);
+            },
+            paged->pages.page,
+            paged->pages.maxPages,
+            paged->pages.kBytes,
+            paged->pages.vBytes);
+        for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
+            for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
+                if (m.perLayer[column].paged) {
+                    const auto index = m_kv->addLayer();
+                    OPENVINO_ASSERT(m_directory->addLayer(static_cast<std::uint32_t*>(stateAt[layer][column])) == index);
+                }
+            }
+        }
+    }
+
     std::map<std::string, std::uint64_t> ioBytes;
     for (const auto* kernel : {&m.decode, &m.prefill}) {
         for (const auto& p : kernel->params) {
@@ -116,6 +152,12 @@ TableContract::TableContract(Package& package, const std::vector<std::vector<voi
     m_kernels.back().compiled = package.prefillKernel();
 }
 
+void TableContract::reset() {
+    if (m_kv) {
+        m_kv->zeroPages();
+    }
+}
+
 void TableContract::validate(std::size_t n) const {
     const BoundKernel& kernel = m_kernels[kernelFor(n)];
     if (const auto* ids = kernel.desc->ioBind("tokens")) {
@@ -129,6 +171,9 @@ void TableContract::validate(std::size_t n) const {
 }
 
 std::size_t TableContract::prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits) {
+    if (m_kv) {
+        m_kv->ensure(pos + n);
+    }
     const std::size_t index = kernelFor(n);
     const BoundKernel& kernel = m_kernels[index];
     if (kernel.desc->ioBind("tokens")) {

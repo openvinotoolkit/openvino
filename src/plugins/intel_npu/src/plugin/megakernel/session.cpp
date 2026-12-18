@@ -12,56 +12,16 @@
 namespace intel_npu::megakernel {
 
 Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package)) {
-    const auto& m = m_package->manifest();
-    const Allocate alloc = [this](std::uint64_t bytes) {
-        return allocate(bytes);
-    };
     try {
-        // The state of every layer, zero at the start: here the page directory of the KV cache.
-        std::vector<std::vector<void*>> stateAt(m.layers.size(), std::vector<void*>(m.perLayer.size(), nullptr));
-        const PerLayerDesc* paged = nullptr;
-        for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
-            for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
-                if (m.perLayer[column].kind == PerLayerKind::State) {
-                    stateAt[layer][column] = allocate(m.perLayer[column].bytes);
-                    paged = m.perLayer[column].paged ? &m.perLayer[column] : paged;
-                    m_rewindable = m_rewindable && m.perLayer[column].paged;
-                }
-            }
-        }
-        if (paged) {
-            m_directory = std::make_unique<PageDirectory>();
-            m_kv = std::make_unique<KvPool>(
-                alloc,
-                [this](void* p) {
-                    return m_package->device().deviceAddress(p);
-                },
-                [this](std::size_t layer, std::uint64_t page, std::uint64_t address) {
-                    m_directory->set(layer, page, address);
-                },
-                paged->pages.page,
-                paged->pages.maxPages,
-                paged->pages.kBytes,
-                paged->pages.vBytes);
-            for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
-                for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
-                    if (m.perLayer[column].paged) {
-                        const auto index = m_kv->addLayer();
-                        OPENVINO_ASSERT(m_directory->addLayer(static_cast<std::uint32_t*>(stateAt[layer][column])) ==
-                                        index);
-                    }
-                }
-            }
-        }
-
-        m_contract = std::make_unique<TableContract>(*m_package, stateAt, alloc);
+        m_contract = std::make_unique<TableContract>(*m_package, [this](std::uint64_t bytes) {
+            return allocate(bytes);
+        });
         for (std::size_t k = 0; k < m_contract->kernelCount(); ++k) {
             m_launches.push_back(m_contract->kernel(k).compiled->createLaunch());
         }
     } catch (...) {
         m_launches.clear();
-        m_kv.reset();
-        m_directory.reset();
+        m_contract.reset();
         for (auto it = m_allocations.rbegin(); it != m_allocations.rend(); ++it) {
             m_package->device().release(*it);
         }
@@ -71,8 +31,7 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
 
 Session::~Session() {
     m_launches.clear();
-    m_kv.reset();
-    m_directory.reset();
+    m_contract.reset();
     for (auto it = m_allocations.rbegin(); it != m_allocations.rend(); ++it) {
         try {
             m_package->device().release(*it);
@@ -101,9 +60,7 @@ void Session::seek(std::size_t pos) {
 
 void Session::reset() {
     OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(), "Megakernel: cannot reset a session after a device error");
-    if (m_kv) {
-        m_kv->zeroPages();
-    }
+    m_contract->reset();
     m_position = 0;
 }
 
@@ -140,9 +97,6 @@ void Session::eval(const std::uint32_t* tokens, std::size_t n, std::size_t pos, 
 }
 
 void Session::evaluate(const std::uint32_t* tokens, std::size_t n, std::size_t pos, float* logits) {
-    if (m_kv) {
-        m_kv->ensure(pos + n);
-    }
     const std::size_t kernel = m_contract->prepare(tokens, n, pos, logits != nullptr);
     run(kernel);
     if (logits) {
