@@ -64,7 +64,9 @@ ScaledGLUFusion::ScaledGLUFusion() {
                });
     };
 
-    auto data_m = any_input();
+    // Only f16 data, which ActivationsScaling leaves with an f16 scale: the swiglu kernels compute scale * up in FP32,
+    // which f16 values and an f16 scale cannot overflow. f32 data, even converted from f16, has an f32 scale.
+    auto data_m = any_input(type_matches(ov::element::f16));
     auto axis_m = wrap_type<ov::op::v0::Constant>();
     auto split_lengths_m = wrap_type<ov::op::v0::Constant>();
     auto split_m = wrap_type<ov::op::v1::VariadicSplit>({data_m, axis_m, split_lengths_m}, split_in_halves);

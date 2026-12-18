@@ -72,6 +72,7 @@ FuseScalarMultiplyIntoRMS::FuseScalarMultiplyIntoRMS() {
             return false;
         }
 
+        // The fold also drops the rounding of c * x, so the RMS normalizes the exact product (see the header).
         rms->input(0).replace_source_output(pattern_map.at(data_m));
         rms->set_epsilon(epsilon);
         return true;

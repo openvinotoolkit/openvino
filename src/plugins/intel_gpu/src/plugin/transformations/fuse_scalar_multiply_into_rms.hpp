@@ -11,8 +11,10 @@ namespace ov::intel_gpu {
 /// Folds a positive scalar Multiply in front of an RMS into the RMS epsilon: RMS(c * x) = RMS(x) with eps / c^2.
 /// ActivationsScaling keeps such a Multiply when c < 1 (EliminateScalarMul removes only a scale-up), so that a norm
 /// accumulating in FP16 gets a scaled-down input. The GPU RMS kernels accumulate in FP32, which the unscaled sum of
-/// squares of f16 values fits, so for data with f16 values (f16, or f32 converted from f16) the Multiply is only an
-/// extra kernel. ActivationsScaling leaves it e.g. on the residual stream of weight-compressed LLMs.
+/// squares of f16 values fits, so data with f16 values (f16, or f32 converted from f16) does not need the Multiply.
+/// ActivationsScaling leaves it e.g. on the residual stream of weight-compressed LLMs. Without the Multiply, the RMS
+/// also skips the rounding of c * x: it normalizes the exact product, so a row that an f16 Multiply would flush to
+/// zero gets RMS(c * x) instead of 0.
 class FuseScalarMultiplyIntoRMS : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("FuseScalarMultiplyIntoRMS");

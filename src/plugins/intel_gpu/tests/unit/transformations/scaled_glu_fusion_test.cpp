@@ -32,13 +32,14 @@ namespace {
 
 enum class Act { Swish, GeluErf, GeluTanh };
 
-// data -> VariadicSplit -> Multiply(split[gate_idx], scale) -> act -> Multiply(act, split[1 - gate_idx])
+// data -> VariadicSplit -> Multiply(split[gate_idx], scale) -> act -> Multiply(act, split[1 - gate_idx]). The data has
+// the element type of the scale.
 std::shared_ptr<ov::Model> make_scaled_glu(const PartialShape& shape,
                                            size_t gate_idx,
                                            const std::shared_ptr<ov::Node>& scale,
                                            Act act = Act::Swish,
                                            bool scale_up_branch = false) {
-    auto data = std::make_shared<ov::op::v0::Parameter>(element::f16, shape);
+    auto data = std::make_shared<ov::op::v0::Parameter>(scale->get_output_element_type(0), shape);
     const auto last = shape[shape.size() - 1].get_length();
     auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {-1});
     auto lengths = ov::op::v0::Constant::create(element::i64, Shape{2}, {last / 2, last / 2});
@@ -131,6 +132,11 @@ TEST_F(ScaledGLUFusionTest, Gelu) {
     const PartialShape shape{-1, 256};
     model = make_scaled_glu(shape, 0, ov::op::v0::Constant::create(element::f16, Shape{}, {4.0F}), Act::GeluTanh);
     model_ref = make_ref(shape, 0, 4.0F, GluType::Gelu_Tanh);
+}
+
+// The swiglu kernels compute scale * up in FP32, which f32 data kept in an f16 model may overflow, e.g. 4 * 1e38.
+TEST_F(ScaledGLUFusionTest, F32Data) {
+    model = make_scaled_glu(PartialShape{-1, -1, 8192}, 0, ov::op::v0::Constant::create(element::f32, Shape{}, {4.0F}));
 }
 
 // The swiglu kernel applies only a positive scalar scale.
