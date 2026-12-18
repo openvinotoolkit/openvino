@@ -50,6 +50,14 @@ protected:
 private:
     npu_vm_runtime_execution_context_handle_t ensure_execution_context();
 
+    // Allocates a default (zero-initialized) Level Zero buffer for every regular input that was left at its
+    // default, i.e. never set via set_tensor()/set_tensors(). Must run before predict_output_shapes(), since that
+    // call builds its input list from every port, including ones the user never set, and the VM runtime rejects a
+    // null buffer for any of them. The base class's setup_pipeline() would otherwise allocate these lazily, but it
+    // only runs afterwards, inside prepare_inputs(). Does not create the pipeline, and copies no data since there
+    // is nothing to copy for a default input yet.
+    void allocate_default_inputs();
+
     // Created on the first shape prediction, before the pipeline exists, and then handed over to the pipeline.
     std::shared_ptr<VMExecutionContext> _executionContext = std::make_shared<VMExecutionContext>();
 

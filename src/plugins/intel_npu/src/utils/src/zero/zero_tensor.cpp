@@ -179,9 +179,10 @@ void ZeroTensor::set_shape(ov::Shape new_shape) {
         return;
     }
 
-    _shape = std::move(new_shape);
+    const auto new_byte_size = ov::util::get_memory_size_safe(_element_type, new_shape);
+    OPENVINO_ASSERT(new_byte_size, "Cannot allocate memory for type: ", _element_type, " and shape: ", new_shape);
 
-    if (get_byte_size() > _bytes_capacity) {
+    if (new_byte_size.value() > _bytes_capacity) {
         OPENVINO_ASSERT(_init_structs->getMutableCommandListExtVersion() >= ZE_MAKE_VERSION(1, 0),
                         "Re-shaping the tensor with a larger shape is not available using this driver version. "
                         "Please update the driver to the latest version.");
@@ -194,29 +195,32 @@ void ZeroTensor::set_shape(ov::Shape new_shape) {
         // unavailable (e.g. a failed RAM query), not a genuine zero-byte limit: skip this check and leave it to
         // zeMemAllocHost to determine actual availability.
         const uint64_t maxAllocSize = _init_structs->getMaxMemAllocSize();
-        OPENVINO_ASSERT(maxAllocSize == 0 || get_byte_size() <= maxAllocSize,
+        OPENVINO_ASSERT(maxAllocSize == 0 || new_byte_size.value() <= maxAllocSize,
                         "Cannot set shape ",
-                        _shape,
+                        new_shape,
                         " for the tensor: requires ",
-                        get_byte_size(),
+                        new_byte_size.value(),
                         " bytes, which exceeds the driver's maximum single allocation size of ",
                         maxAllocSize,
                         " bytes");
 
-        _mem_ref.reset();
-        _ptr = nullptr;
+        // Allocate the replacement buffer before touching any tensor state. If allocation throws (e.g. the
+        // requested size exceeds the driver's limits), the tensor must be left exactly as it was - old shape, old
+        // buffer, old capacity - so a subsequent retry with a smaller shape still finds a fully usable tensor
+        // instead of one with a mismatched shape and a null buffer.
+        auto new_mem_ref =
+            zero_mem::allocate_memory(_init_structs, new_byte_size.value(), utils::STANDARD_PAGE_SIZE, _is_input);
+        auto* new_ptr = new_mem_ref->data();
+        OPENVINO_ASSERT(new_byte_size.value() == 0 || new_ptr != nullptr, "Failed to allocate zero memory");
 
-        // allocate buffer and initialize objects from scratch
-        const auto byte_size = ov::util::get_memory_size_safe(_element_type, _shape);
-        OPENVINO_ASSERT(byte_size, "Cannot allocate memory for type: ", _element_type, " and shape: ", _shape);
-        _mem_ref = zero_mem::allocate_memory(_init_structs, byte_size.value(), utils::STANDARD_PAGE_SIZE, _is_input);
-        _ptr = _mem_ref->data();
-        OPENVINO_ASSERT(byte_size.value() == 0 || _ptr != nullptr, "Failed to allocate zero memory");
-        _bytes_capacity = get_byte_size();
+        _mem_ref = std::move(new_mem_ref);
+        _ptr = new_ptr;
+        _bytes_capacity = new_byte_size.value();
 
         _reset_tensor_memory = true;
     }
 
+    _shape = std::move(new_shape);
     _strides.clear();
     update_strides();
 }
