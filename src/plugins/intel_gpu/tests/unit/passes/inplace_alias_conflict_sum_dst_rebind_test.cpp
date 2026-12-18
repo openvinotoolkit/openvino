@@ -131,7 +131,7 @@ std::string dump_flags(program& prog) {
     return os.str();
 }
 
-struct f19_graph {
+struct sum_dst_rebind_graph {
     topology t;
     ov::intel_gpu::ImplForcingMap forced;
     std::vector<std::string> outs;
@@ -139,7 +139,7 @@ struct f19_graph {
     std::vector<std::pair<std::string, ov::PartialShape>> inputs;
 };
 
-std::map<std::string, std::vector<float>> run_net(network& net, engine& eng, const f19_graph& g) {
+std::map<std::string, std::vector<float>> run_net(network& net, engine& eng, const sum_dst_rebind_graph& g) {
     int variant = 1;
     for (const auto& in : g.inputs) {
         net.set_input_data(in.first, make_f16(eng, in.second, variant++));
@@ -180,8 +180,8 @@ struct sum_case_opts {
 // `make_graph` rebuilds an identical topology for the reference network: program::transfer_memory_to_device()
 // resets the shared `data` primitives' host memory (program.cpp, const_cast<...>(dprim->mem).reset()) after the
 // first build on dGPU, so a consumed topology must not be fed to a second build (null mem in data::calc_output_layouts).
-void run_sum_case(const f19_graph& g,
-                  const std::function<f19_graph()>& make_graph,
+void run_sum_case(const sum_dst_rebind_graph& g,
+                  const std::function<sum_dst_rebind_graph()>& make_graph,
                   const std::string& tag,
                   const std::string& w_id,
                   const std::string& dep_id,
@@ -229,8 +229,8 @@ void run_sum_case(const f19_graph& g,
     } while (0)
 
 // O = FC(in3) (ocl); V = no-op strided_slice(O); W = FC(in1) (onednn); sum(W, V); Z = FC(S) ; out_Z.
-f19_graph build_base(engine& eng) {
-    f19_graph g;
+sum_dst_rebind_graph build_base(engine& eng) {
+    sum_dst_rebind_graph g;
     auto& t = g.t;
     t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
     t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
@@ -270,7 +270,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, resample_view_bound_at_construction)
     }
     // A consumed topology cannot feed a second build (see run_sum_case): keep a factory and rebuild for the reference.
     auto make = [&]() {
-        f19_graph gg;
+        sum_dst_rebind_graph gg;
         auto& t = gg.t;
         t.add(input_layout("input", in_layout));
         gg.inputs = {{"input", in_layout.get_partial_shape()}};
@@ -319,7 +319,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, two_view_chain_reshape_of_strided_sl
     auto& eng = get_test_engine();
     const ov::PartialShape shape3{2, 16, 16};
     auto make = [&]() {
-        f19_graph gg;
+        sum_dst_rebind_graph gg;
         auto& t = gg.t;
         t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
         t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
@@ -351,7 +351,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, two_writers_through_views_processing
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
-    auto make = [&](f19_graph& g) {
+    auto make = [&](sum_dst_rebind_graph& g) {
         auto& t = g.t;
         t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
         t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
@@ -376,7 +376,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, two_writers_through_views_processing
         g.forced.emplace("Z", impl_desc(impl_types::ocl));
         g.outs = {"out_Z"};
     };
-    f19_graph g;
+    sum_dst_rebind_graph g;
     make(g);
 
     auto& engine = get_test_engine();
@@ -396,7 +396,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, two_writers_through_views_processing
     EXPECT_TRUE(engine.is_the_same_buffer(*w2->output_memory_ptr(), *o->output_memory_ptr())) << "W2 dst is not O's buffer";
     EXPECT_TRUE(engine.is_the_same_buffer(*w1->output_memory_ptr(), *w2->output_memory_ptr())) << "W1 dst is not W2's buffer";
     auto res = run_net(net, engine, g);
-    f19_graph gref;
+    sum_dst_rebind_graph gref;
     make(gref);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
     expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_two_writers");
@@ -409,7 +409,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, mul_inplace_into_view_guard) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
-    auto make = [&](f19_graph& g) {
+    auto make = [&](sum_dst_rebind_graph& g) {
         auto& t = g.t;
         t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
         t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
@@ -433,7 +433,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, mul_inplace_into_view_guard) {
         g.forced.emplace("Q", impl_desc(impl_types::ocl));
         g.outs = {"out_R"};
     };
-    f19_graph g;
+    sum_dst_rebind_graph g;
     make(g);
 
     auto& engine = get_test_engine();
@@ -461,7 +461,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, mul_inplace_into_view_guard) {
         EXPECT_EQ(net.get_primitive(n->id())->get_reused_eltw_dep_idx(), -1) << n->id();
     }
     auto res = run_net(net, engine, g);
-    f19_graph gref;
+    sum_dst_rebind_graph gref;
     make(gref);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
     expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_mul_guard");
@@ -474,7 +474,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, crop_view_dep) {
     auto& eng = get_test_engine();
     const ov::PartialShape big{64, 16};
     // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
-    auto make = [&](f19_graph& g) {
+    auto make = [&](sum_dst_rebind_graph& g) {
         auto& t = g.t;
         t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
         t.add(input_layout("in3", layout{big, data_types::f16, format::bfyx}));
@@ -493,7 +493,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, crop_view_dep) {
         g.forced.emplace("Z", impl_desc(impl_types::ocl));
         g.outs = {"out_Z"};
     };
-    f19_graph g;
+    sum_dst_rebind_graph g;
     make(g);
 
     auto& engine = get_test_engine();
@@ -512,7 +512,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, crop_view_dep) {
         EXPECT_TRUE(engine.is_the_same_buffer(*w->output_memory_ptr(), *net.get_primitive("CR")->output_memory_ptr()));
     }
     auto res = run_net(net, engine, g);
-    f19_graph gref;
+    sum_dst_rebind_graph gref;
     make(gref);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
     expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_crop");
@@ -544,7 +544,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, oooq_variant) {
 TEST(inplace_alias_conflict_sum_dst_rebind, static_view_of_dynamic_owner) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
-    f19_graph g;
+    sum_dst_rebind_graph g;
     auto& t = g.t;
     const ov::PartialShape dyn{ov::Dimension::dynamic(), 16};
     t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
@@ -580,7 +580,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, view_of_inplace_concat_holder) {
     auto& eng = get_test_engine();
     const ov::PartialShape half{16, 16};
     // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
-    auto make = [&](f19_graph& g) {
+    auto make = [&](sum_dst_rebind_graph& g) {
         auto& t = g.t;
         t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
         t.add(input_layout("in3", layout{half, data_types::f16, format::bfyx}));
@@ -603,7 +603,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, view_of_inplace_concat_holder) {
         g.forced.emplace("Z", impl_desc(impl_types::ocl));
         g.outs = {"out_Z"};
     };
-    f19_graph g;
+    sum_dst_rebind_graph g;
     make(g);
 
     auto& engine = get_test_engine();
@@ -624,7 +624,7 @@ TEST(inplace_alias_conflict_sum_dst_rebind, view_of_inplace_concat_holder) {
     }
     ASSERT_TRUE(is_sum) << flags;
     auto res = run_net(net, engine, g);
-    f19_graph gref;
+    sum_dst_rebind_graph gref;
     make(gref);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
     expect_match(res, run_net(net_ref, engine, gref), "sum_dst_rebind_concat_holder");

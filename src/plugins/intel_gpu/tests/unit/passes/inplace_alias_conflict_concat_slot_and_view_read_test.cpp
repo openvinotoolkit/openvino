@@ -194,14 +194,14 @@ void check_chain(network& net, const primitive_id& w_id, const primitive_id& dep
 }
 
 // Common skeleton of the concat-slot rule. mode 0: late reader (R = prod(P, Z)); mode 1: control (no R); mode 2: conservative (R = abs(P) feeds W).
-struct f10_graph {
+struct concat_slot_graph {
     topology t;
     ov::intel_gpu::ImplForcingMap forced;
     std::vector<std::string> outs;
 };
 
-f10_graph build_f10(engine& eng, int mode) {
-    f10_graph g;
+concat_slot_graph build_concat_slot_graph(engine& eng, int mode) {
+    concat_slot_graph g;
     auto& t = g.t;
     const bool conservative = mode == 2;
     t.add(input_layout("in1", layout{ov::PartialShape{1, 16, 32, 32}, data_types::f16, format::bfyx}));
@@ -242,12 +242,12 @@ f10_graph build_f10(engine& eng, int mode) {
     return g;
 }
 
-void run_f10(int mode, bool expect_sum) {
+void run_concat_slot_case(int mode, bool expect_sum) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "oneDNN sum needs supports_immad";
     }
-    auto g = build_f10(engine, mode);
+    auto g = build_concat_slot_graph(engine, mode);
 
     std::map<std::string, memory::ptr> inputs{{"in1", make_input(engine, 16, 1)}};
     if (mode != 2) {
@@ -294,7 +294,7 @@ void run_f10(int mode, bool expect_sum) {
     auto res = run_net(net, inputs, g.outs);
 
     // The reference graph needs a topology copy built without forced impls.
-    auto gref = build_f10(engine, mode);
+    auto gref = build_concat_slot_graph(engine, mode);
     network net_ref(engine, gref.t, ref_config(engine));
     auto ref = run_net(net_ref, inputs, gref.outs);
 
@@ -306,18 +306,18 @@ void run_f10(int mode, bool expect_sum) {
 
 // Pre-fix: W overwrites the slots of C while R still reads P's slot afterwards.
 TEST(inplace_alias_conflict_concat_slot_and_view_read, concat_slot_late_reader) {
-    run_f10(0, /*expect_sum=*/false);
+    run_concat_slot_case(0, /*expect_sum=*/false);
 }
 
 // Control: P has only the concat as user (same topology without R), so sum into the concat is legal and must be kept.
 TEST(inplace_alias_conflict_concat_slot_and_view_read, control_single_user_slots) {
-    run_f10(1, /*expect_sum=*/true);
+    run_concat_slot_case(1, /*expect_sum=*/true);
 }
 
 // R always runs before W, so the sum is in fact safe; the current rule rejects it conservatively.
 TEST(inplace_alias_conflict_concat_slot_and_view_read, conservative_reader_before_writer) {
     // conservative rejection; a later write-after-read analysis may relax it
-    run_f10(2, /*expect_sum=*/false);
+    run_concat_slot_case(2, /*expect_sum=*/false);
 }
 
 // W reads D through V (a no-op resample that only becomes a view after the freeze) while summing into D.

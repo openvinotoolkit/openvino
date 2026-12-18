@@ -235,7 +235,7 @@ void check_chain(network& net, const primitive_id& w_id, const primitive_id& dep
 enum class dep_kind { input, view_of_input, strided_slice_view_of_input, mutable_data_dep, read_value_dep, internal, output };
 
 // W = FC(in1) (oneDNN), S = sum(W, DEP), Z = FC(S) (ocl, keeps W at one user), out_Z = reorder(Z, f32).
-struct f6_graph {
+struct external_buffer_graph {
     topology t;
     ov::intel_gpu::ImplForcingMap forced;
     std::vector<std::string> outs;
@@ -243,8 +243,8 @@ struct f6_graph {
     std::string dep_id;
 };
 
-f6_graph build_f6(engine& eng, dep_kind kind, memory::ptr md_mem) {
-    f6_graph g;
+external_buffer_graph build_external_buffer_graph(engine& eng, dep_kind kind, memory::ptr md_mem) {
+    external_buffer_graph g;
     auto& t = g.t;
     t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
     t.add(data("wW", make_weights(eng, 16, 16, 0)));
@@ -294,7 +294,7 @@ f6_graph build_f6(engine& eng, dep_kind kind, memory::ptr md_mem) {
     return g;
 }
 
-void run_f6(dep_kind kind, bool expect_sum) {
+void run_external_buffer_case(dep_kind kind, bool expect_sum) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "oneDNN sum needs supports_immad";
@@ -306,7 +306,7 @@ void run_f6(dep_kind kind, bool expect_sum) {
     auto md_ref = make_f16(engine, kShape, 3);
     const auto md_snapshot = kind == dep_kind::mutable_data_dep ? read_f16_as_f32(md_mem) : std::vector<float>{};
 
-    auto g = build_f6(engine, kind, md_mem);
+    auto g = build_external_buffer_graph(engine, kind, md_mem);
 
     ExecutionConfig config = opt_config(engine, g.forced, g.custom_outputs);
     ASSERT_EQ(config.get_queue_type(), QueueTypes::in_order);
@@ -346,7 +346,7 @@ void run_f6(dep_kind kind, bool expect_sum) {
     }
 
     // The reference graph is the same topology built without optimizations.
-    auto gref = build_f6(engine, kind, md_ref);
+    auto gref = build_external_buffer_graph(engine, kind, md_ref);
 
     // Chain is compared BEFORE the first set_input_data (set_data swaps the input's memory afterwards).
     check_chain(net, "W", g.dep_id, expect_sum, *desc);
@@ -560,35 +560,35 @@ cascade_graph build_cascade(engine& eng) {
 
 // W sums into a single-user input_layout. This is the ARBITER of the external-buffer analysis (it reverses upstream ceedce643f).
 TEST(inplace_alias_conflict_external_buffer, sum_into_single_user_input) {
-    run_f6(dep_kind::input, /*expect_sum=*/false);
+    run_external_buffer_case(dep_kind::input, /*expect_sum=*/false);
 }
 
 // ---------------------------------------------------------------- sum into external or visible buffers
 
 TEST(inplace_alias_conflict_external_buffer, sum_dep_is_network_output) {
-    run_f6(dep_kind::output, /*expect_sum=*/false);
+    run_external_buffer_case(dep_kind::output, /*expect_sum=*/false);
 }
 
 // Sum dep is a reshape view of a user input: the sum must be rejected (the view's owner is an external input_layout).
 TEST(inplace_alias_conflict_external_buffer, sum_dep_view_of_input) {
-    run_f6(dep_kind::view_of_input, /*expect_sum=*/false);
+    run_external_buffer_case(dep_kind::view_of_input, /*expect_sum=*/false);
 }
 
 TEST(inplace_alias_conflict_external_buffer, sum_dep_static_strided_slice_view_of_input) {
-    run_f6(dep_kind::strided_slice_view_of_input, /*expect_sum=*/false);
+    run_external_buffer_case(dep_kind::strided_slice_view_of_input, /*expect_sum=*/false);
 }
 
 TEST(inplace_alias_conflict_external_buffer, sum_dep_mutable_data) {
-    run_f6(dep_kind::mutable_data_dep, /*expect_sum=*/false);
+    run_external_buffer_case(dep_kind::mutable_data_dep, /*expect_sum=*/false);
 }
 
 TEST(inplace_alias_conflict_external_buffer, sum_dep_read_value) {
-    run_f6(dep_kind::read_value_dep, /*expect_sum=*/false);
+    run_external_buffer_case(dep_kind::read_value_dep, /*expect_sum=*/false);
 }
 
 // Control: an internal single-user dep that is not an output keeps sum (the fix must not over-reject).
 TEST(inplace_alias_conflict_external_buffer, control_internal_dep) {
-    run_f6(dep_kind::internal, /*expect_sum=*/true);
+    run_external_buffer_case(dep_kind::internal, /*expect_sum=*/true);
 }
 
 // ---------------------------------------------------------------- follow-up: cascaded concat slot
