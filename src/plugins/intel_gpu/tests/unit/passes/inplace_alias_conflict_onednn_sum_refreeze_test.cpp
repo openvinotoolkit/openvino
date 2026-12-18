@@ -15,9 +15,11 @@
 //
 // Every test that needs a oneDNN sum is GTEST_SKIPped without supports_immad (a SKIP counts as "not covered").
 
-#include "test_utils.h"
+#include <cmath>
+#include <functional>
+#include <map>
+#include <sstream>
 
-#include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
@@ -31,20 +33,15 @@
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/strided_slice.hpp"
-
+#include "intel_gpu/runtime/engine.hpp"
 #include "pass_manager.h"
+#include "primitive_inst.h"
+#include "primitive_type.h"
 #include "program_helpers.h"
 #include "program_node.h"
-#include "primitive_inst.h"
 #include "program_wrapper.h"
 #include "registry/implementation_manager.hpp"
-#include "primitive_type.h"
-
-#include <cmath>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <sstream>
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -58,12 +55,12 @@ using reason_t = onednn_eltwise_fusing_helpers::sum_downgrade_reason;
 
 const ov::PartialShape kShape{32, 16};
 
-#define REFREEZE_SKIP_IF_NO_IMMAD()                                                       \
-    do {                                                                            \
-        if (!get_test_engine().get_device_info().supports_immad) {                  \
-            GTEST_SKIP() << "the oneDNN in-place sum needs a oneDNN device (supports_immad)"; \
-        }                                                                           \
-    } while (0)
+#    define REFREEZE_SKIP_IF_NO_IMMAD()                                                           \
+        do {                                                                                      \
+            if (!get_test_engine().get_device_info().supports_immad) {                            \
+                GTEST_SKIP() << "the oneDNN in-place sum needs a oneDNN device (supports_immad)"; \
+            }                                                                                     \
+        } while (0)
 
 std::vector<float> to_f32(memory::ptr mem) {
     std::vector<float> r;
@@ -112,8 +109,11 @@ ov::intel_gpu::ImplementationDesc impl_desc(impl_types t, format f = format::bfy
     return ov::intel_gpu::ImplementationDesc{f, "", t};
 }
 
-ExecutionConfig opt_config(engine& eng, const ov::intel_gpu::ImplForcingMap& forced, const std::vector<std::string>& custom_outputs,
-                           QueueTypes q = QueueTypes::in_order, bool new_shape_infer = true) {
+ExecutionConfig opt_config(engine& eng,
+                           const ov::intel_gpu::ImplForcingMap& forced,
+                           const std::vector<std::string>& custom_outputs,
+                           QueueTypes q = QueueTypes::in_order,
+                           bool new_shape_infer = true) {
     ExecutionConfig config = get_test_default_config(eng);
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(new_shape_infer));
@@ -142,13 +142,32 @@ struct refreeze_graph {
     std::vector<std::string> custom_outputs;  // empty: the sink reorder is the only output
     std::vector<std::pair<std::string, layout>> inputs;
     bool new_shape_infer = true;
-    std::vector<std::string> extra_probe;     // node ids whose output buffer is compared after execute() (not network outputs)
+    std::vector<std::string> extra_probe;  // node ids whose output buffer is compared after execute() (not network outputs)
+    // Host memory of the `data` primitives, kept to rebuild from the same topology more than once (see keep_data_alive()).
+    mutable std::map<primitive_id, memory::ptr> saved_data;
 };
+
+// program::transfer_memory_to_device() (run on discrete GPUs) resets the host memory of the topology's shared `data` primitives, so a
+// consumed topology must not feed a second build (null memory in data::calc_output_layouts). Remember the memory on the first build
+// and put it back before every further build of the same topology.
+void keep_data_alive(const refreeze_graph& g) {
+    const bool first = g.saved_data.empty();
+    for (const auto& kv : g.t.get_primitives()) {
+        if (auto dprim = std::dynamic_pointer_cast<data>(kv.second)) {
+            if (first) {
+                g.saved_data[kv.first] = dprim->mem;
+            } else {
+                const_cast<memory::ptr&>(dprim->mem) = g.saved_data.at(kv.first);
+            }
+        }
+    }
+}
 
 using hook_t = std::function<void(program&)>;
 
 // Same stages as program::build_program(), with a hook between the oneDNN attribute freeze + impl selection and post_optimize_graph.
 program::ptr build_staged(engine& eng, const refreeze_graph& g, const hook_t& hook, QueueTypes q = QueueTypes::in_order) {
+    keep_data_alive(g);
     auto cfg = opt_config(eng, g.forced, g.custom_outputs, q, g.new_shape_infer);
     auto prog = program::build_program(eng, g.t, cfg, /*is_internal=*/false, /*no_optimizations=*/true);
     program_wrapper::pre_optimize_graph(*prog, false);
@@ -199,6 +218,7 @@ result_map run_reference(engine& eng, const refreeze_graph& g, const std::vector
             }
         }
     }
+    keep_data_alive(g);
     network net_ref(eng, g.t, ref_config(eng, outputs, g.new_shape_infer));
     return run_net(net_ref, eng, g, probes);
 }
@@ -218,8 +238,7 @@ void expect_match(const result_map& got, const result_map& ref, const std::strin
                 bad++;
             }
         }
-        std::cout << "[CMP " << tag << "] " << kv.first << " max_diff=" << max_diff << " mismatches=" << bad << "/" << g.size() << std::endl;
-        EXPECT_EQ(bad, 0u) << tag << ": output " << kv.first << " does not match the reference";
+        EXPECT_EQ(bad, 0u) << tag << ": output " << kv.first << " does not match the reference (max_diff=" << max_diff << ")";
     }
 }
 
@@ -251,17 +270,15 @@ bool impl_has_sum_at(const program_node& n, int32_t dep) {
     if (!impl || !impl->is_onednn()) {
         return false;
     }
-    const auto slots = get_compiled_post_op_slots(n.get_fused_primitives_onednn(),
-                                                  static_cast<size_t>(dep),
-                                                  {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum});
+    const auto slots =
+        get_compiled_post_op_slots(n.get_fused_primitives_onednn(), static_cast<size_t>(dep), {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum});
     return slots.slot && impl->is_sum_post_op(slots.kinds, *slots.slot);
 }
 
 size_t count_inplace_entries(const program_node& n) {
     size_t c = 0;
     for (const auto& e : n.get_fused_primitives_onednn()) {
-        if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum ||
-            e.op_type == onednn_post_op_type::binary_mul_inplace) {
+        if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum || e.op_type == onednn_post_op_type::binary_mul_inplace) {
             c++;
         }
     }
@@ -271,10 +288,10 @@ size_t count_inplace_entries(const program_node& n) {
 std::string dump_flags(program& prog) {
     std::ostringstream os;
     for (auto* n : prog.get_processing_order()) {
-        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id()
-           << " type=" << n->get_primitive()->type_string() << " can_be_optimized=" << n->can_be_optimized()
-           << " is_output=" << n->is_output() << " fused=" << n->get_fused_primitives().size() << " users=" << n->get_users().size()
-           << " can_share_buffer=" << n->can_share_buffer() << " impl=" << static_cast<int>(n->get_preferred_impl_type()) << "\n";
+        os << "[FLAGS] #" << prog.get_processing_order().get_processing_number(n) << " " << n->id() << " type=" << n->get_primitive()->type_string()
+           << " can_be_optimized=" << n->can_be_optimized() << " is_output=" << n->is_output() << " fused=" << n->get_fused_primitives().size()
+           << " users=" << n->get_users().size() << " can_share_buffer=" << n->can_share_buffer() << " impl=" << static_cast<int>(n->get_preferred_impl_type())
+           << "\n";
     }
     return os.str();
 }
@@ -343,8 +360,13 @@ refreeze_graph build_base(engine& eng, bool with_act = true, bool output_probe_x
 }
 
 // Builds, runs and compares one scenario; returns the program for further inspection.
-program::ptr run_and_compare(engine& eng, const refreeze_graph& g, const hook_t& hook, const std::string& tag, QueueTypes q = QueueTypes::in_order,
-                             const std::vector<std::string>& probes = {}, std::shared_ptr<network>* net_out = nullptr) {
+program::ptr run_and_compare(engine& eng,
+                             const refreeze_graph& g,
+                             const hook_t& hook,
+                             const std::string& tag,
+                             QueueTypes q = QueueTypes::in_order,
+                             const std::vector<std::string>& probes = {},
+                             std::shared_ptr<network>* net_out = nullptr) {
     auto prog = build_staged(eng, g, hook, q);
     auto net = std::make_shared<network>(prog, 0);
     auto res = run_net(*net, eng, g, probes);
@@ -381,9 +403,9 @@ std::vector<dnnl::primitive::kind> attr_kinds(program_node& n) {
 }  // namespace
 
 // =============================================================================================================================
-// T0. White-box mechanics of one downgrade (X becomes a network output after the freeze: dst of the sum would overwrite it).
+// White-box mechanics of one downgrade (X becomes a network output after the freeze: dst of the sum would overwrite it).
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T0_downgrade_mechanics) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_to_binary_add_rewrites_list_attrs_and_impl) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -417,7 +439,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T0_downgrade_mechanics) {
         ASSERT_TRUE(fusing::get_add_fusing_type(W, *op) != add_fusing_type::sum) << "vacuity: the live predicate must now reject the sum";
     };
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, hook, "T0", QueueTypes::in_order, {"X"}, &net);
+    auto prog = run_and_compare(eng, g, hook, "downgrade mechanics", QueueTypes::in_order, {"X"}, &net);
 
     auto& W = prog->get_node("W");
     const auto& list = W.get_fused_primitives_onednn();
@@ -426,7 +448,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T0_downgrade_mechanics) {
     EXPECT_EQ(list[slot].mem_offset, offset_before);
     EXPECT_EQ(list[slot].mem_dep, dep_before);
     EXPECT_FALSE(list[slot].flatten);
-    // all fields written back (MAJOR in the audit): a cache import rebuilds the md from them
+    // all fields written back a cache import rebuilds the md from them
     EXPECT_FALSE(list[slot].dims.empty());
     EXPECT_NE(list[slot].tag, dnnl::memory::format_tag::undef);
     EXPECT_NE(list[slot].dt, dnnl::memory::data_type::undef);
@@ -457,9 +479,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T0_downgrade_mechanics) {
 }
 
 // =============================================================================================================================
-// T1. post_input_reorder-like hop: one more dep(0) hop after the freeze moves the sum beyond max_ancestor_walk_depth.
+// post_input_reorder-like hop: one more dep(0) hop after the freeze moves the sum beyond max_ancestor_walk_depth.
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T1_extra_dep0_hop_after_freeze) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, extra_dependency_hop_after_freeze_exceeds_ancestor_walk_limit) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     // in -> x_proj -> fc_1 .. fc_5 -> p ; res = sum(p, x_proj): 6 dep(0) hops from p to x_proj (the last distance that is a sum)
@@ -507,7 +529,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T1_extra_dep0_hop_after_freeze)
         }
         ASSERT_TRUE(fusing::get_add_fusing_type(P, *op) != add_fusing_type::sum) << "vacuity: 7 hops is not a sum";
     };
-    auto prog = run_and_compare(eng, g, hook, "T1");
+    auto prog = run_and_compare(eng, g, hook, "extra dependency hop");
     auto& P = prog->get_node("p");
     EXPECT_EQ(count_inplace_entries(P), 0u);
     EXPECT_TRUE(P.can_share_buffer());
@@ -515,10 +537,10 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T1_extra_dep0_hop_after_freeze)
 }
 
 // =============================================================================================================================
-// T2. mutable_data output marking after the freeze (single level and cascaded): the sum would write into a user-visible buffer.
+// mutable_data output marking after the freeze (single level and cascaded): the sum would write into a user-visible buffer.
 // =============================================================================================================================
 namespace {
-void run_t2(bool cascaded) {
+void run_mutable_data_output_case(bool cascaded) {
     auto& eng = get_test_engine();
     // The mutable_data hangs off the fused eltwise S: after the fusion the writer W inherits it as a user, and the output marker of the
     // mutable_data (set by the hook after the freeze) makes W a user-visible buffer.
@@ -550,27 +572,33 @@ void run_t2(bool cascaded) {
     auto res = run_net(net, eng, g);
     auto ref = run_reference(eng, g);
     const auto& mdv = ref.at("md_sink");
-    EXPECT_GT(std::count_if(mdv.begin(), mdv.end(), [](float v) { return v != 0.f; }), 0) << "vacuous reference";
+    EXPECT_GT(std::count_if(mdv.begin(),
+                            mdv.end(),
+                            [](float v) {
+                                return v != 0.f;
+                            }),
+              0)
+        << "vacuous reference";
     result_map keyed = ref;
-    expect_match(res, keyed, cascaded ? "T2_cascaded" : "T2_single");
+    expect_match(res, keyed, cascaded ? "mutable_data output cascaded" : "mutable_data output single level");
 }
 }  // namespace
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T2_mutable_data_output_after_freeze_single) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, mutable_data_output_after_freeze_single_level) {
     REFREEZE_SKIP_IF_NO_IMMAD();
-    run_t2(false);
+    run_mutable_data_output_case(false);
 }
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T2_mutable_data_output_after_freeze_cascaded) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, mutable_data_output_after_freeze_cascaded) {
     REFREEZE_SKIP_IF_NO_IMMAD();
-    run_t2(true);
+    run_mutable_data_output_case(true);
 }
 
 // =============================================================================================================================
-// T3. A dependency that only becomes a view after the freeze (static no-op strided_slice of O): freeze and live resolve identically,
+// A dependency that only becomes a view after the freeze (static no-op strided_slice of O): freeze and live resolve identically,
 //     the sum stands (vacuity guard for the post-phase view candidates of resolve_buffer_owner).
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T3_post_freeze_view_dependency_stays_sum) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, post_freeze_view_dependency_keeps_sum) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     refreeze_graph g;
@@ -598,16 +626,16 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T3_post_freeze_view_dependency_
         ASSERT_TRUE(fusing::is_frozen_inplace_post_op(p.get_node("W"), dep, eltwise_mode::sum));
     };
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, hook, "T3", QueueTypes::in_order, {}, &net);
+    auto prog = run_and_compare(eng, g, hook, "post-freeze view dependency", QueueTypes::in_order, {}, &net);
     expect_inplace_consistent(*prog, net.get(), "W", dep, /*expect_inplace=*/true, /*check_can_share=*/false);
 }
 
 // =============================================================================================================================
-// T4/T4b. The output reorder behind a writer with a frozen sum must survive (the sum overwrites the addend; an output without a
+// The output reorder behind a writer with a frozen sum must survive (the sum overwrites the addend; an output without a
 //         reorder would hand the user the addend buffer): directly, and behind a reshape chain.
 // =============================================================================================================================
 namespace {
-void run_t4(bool through_reshapes) {
+void run_output_reorder_case(bool through_reshapes) {
     auto& eng = get_test_engine();
     refreeze_graph g;
     auto& t = g.t;
@@ -636,7 +664,7 @@ void run_t4(bool through_reshapes) {
         ASSERT_TRUE(fusing::is_frozen_inplace_post_op(p.get_node("W"), dep, eltwise_mode::sum));
     };
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, hook, through_reshapes ? "T4b" : "T4", QueueTypes::in_order, {}, &net);
+    auto prog = run_and_compare(eng, g, hook, through_reshapes ? "output reorder behind reshapes" : "output reorder", QueueTypes::in_order, {}, &net);
     auto& W = prog->get_node("W");
     EXPECT_FALSE(W.is_output()) << "W must not have become the output: the output reorder must be kept\n" << dump_flags(*prog);
     EXPECT_TRUE(prog->get_node("out_W").is_output());
@@ -644,21 +672,21 @@ void run_t4(bool through_reshapes) {
 }
 }  // namespace
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T4_output_reorder_kept_behind_frozen_sum) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, output_reorder_kept_behind_frozen_sum) {
     REFREEZE_SKIP_IF_NO_IMMAD();
-    run_t4(false);
+    run_output_reorder_case(false);
 }
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T4b_output_reorder_kept_behind_reshape_chain) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, output_reorder_kept_behind_reshape_chain) {
     REFREEZE_SKIP_IF_NO_IMMAD();
-    run_t4(true);
+    run_output_reorder_case(true);
 }
 
 // =============================================================================================================================
-// T5. Never upgrade, and the runtime gate.
+// Never upgrade, and the runtime gate.
 // =============================================================================================================================
 // [sum, sum]: only the first one was frozen as in-place. When it is downgraded, the second (live: a sum) must stay a binary_add.
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T5_no_upgrade_of_second_sum) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, second_sum_is_not_upgraded_after_first_downgrade) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     refreeze_graph g;
@@ -701,7 +729,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T5_no_upgrade_of_second_sum) {
         ASSERT_TRUE(fusing::get_add_fusing_type(W, *s2) == add_fusing_type::sum) << "vacuity: the live predicate still says sum for the second";
     };
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, hook, "T5", QueueTypes::in_order, {"X1"}, &net);
+    auto prog = run_and_compare(eng, g, hook, "second sum not upgraded", QueueTypes::in_order, {"X1"}, &net);
     auto& W = prog->get_node("W");
     EXPECT_EQ(count_inplace_entries(W), 0u) << "downgrading the first sum must not promote the second";
     EXPECT_EQ(fusing::get_reused_eltwmem_idx(W), -1);
@@ -711,8 +739,8 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T5_no_upgrade_of_second_sum) {
 }
 
 // Runtime gate (static node that re-creates its attributes, e.g. a shape_of subgraph node going through update_impl): after a
-// downgrade for a reason the live predicate does not see (here reason 2), the re-created attributes must not bring the sum back.
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T5b_runtime_gate_keeps_downgrade) {
+// downgrade for a reason the live predicate does not see (here the shape_of subgraph rule), the re-created attributes must not bring the sum back.
+TEST(inplace_alias_conflict_onednn_sum_refreeze, runtime_attribute_recreation_keeps_downgrade) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -722,7 +750,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T5b_runtime_gate_keeps_downgrad
         dep = fused_sum_op(W)->outer_dep_start_idx;
         ASSERT_TRUE(fusing::is_frozen_inplace_post_op(W, dep, eltwise_mode::sum));
         W.set_in_shape_of_subgraph(true);
-        ASSERT_TRUE(fusing::get_add_fusing_type(W, *fused_sum_op(W)) == add_fusing_type::sum) << "vacuity: only reason 2 applies";
+        ASSERT_TRUE(fusing::get_add_fusing_type(W, *fused_sum_op(W)) == add_fusing_type::sum) << "vacuity: only the shape_of subgraph rule applies";
     };
     auto prog = build_staged(eng, g, hook);
     auto& W = prog->get_node("W");
@@ -741,7 +769,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T5b_runtime_gate_keeps_downgrad
 }
 
 // =============================================================================================================================
-// T6. Cache export / import.
+// Cache export / import.
 // =============================================================================================================================
 namespace {
 program::ptr roundtrip(engine& eng, program& prog, const ExecutionConfig& cfg) {
@@ -782,13 +810,15 @@ void expect_same_frozen_lists(program& a, program& b) {
 
 // A legitimate round trip must not throw (a false positive would silently invalidate the cache), keeps the in-place sum and
 // does not recompute the frozen list.
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T6a_cache_roundtrip_consistent_sum) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, cache_roundtrip_keeps_consistent_sum) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
     auto cfg = opt_config(eng, g.forced, g.custom_outputs);
     int32_t dep = -1;
-    auto prog = build_staged(eng, g, [&](program& p) { dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx; });
+    auto prog = build_staged(eng, g, [&](program& p) {
+        dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
+    });
     ASSERT_TRUE(fusing::is_frozen_inplace_post_op(prog->get_node("W"), dep, eltwise_mode::sum));
     program::ptr imported;
     ASSERT_NO_THROW(imported = roundtrip(eng, *prog, cfg));
@@ -799,11 +829,11 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T6a_cache_roundtrip_consistent_
     network net(imported);
     expect_inplace_consistent(*imported, &net, "W", dep, true, /*check_can_share=*/false);
     auto res = run_net(net, eng, g);
-    expect_match(res, run_reference(eng, g), "T6a");
+    expect_match(res, run_reference(eng, g), "cache round trip");
 }
 
 // A downgraded node: the imported list carries the full binary_add entry (tag, dims, dt), the compiled impl is a binary_add.
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T6b_cache_roundtrip_after_downgrade) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, cache_roundtrip_after_downgrade) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -820,11 +850,81 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T6b_cache_roundtrip_after_downg
     network net(imported);
     expect_inplace_consistent(*imported, &net, "W", dep, false, /*check_can_share=*/false);
     auto res = run_net(net, eng, g);
-    expect_match(res, run_reference(eng, g), "T6b");
+    expect_match(res, run_reference(eng, g), "cache round trip after downgrade");
+}
+
+// The frozen list can hold `optimized` entries: when try_optimize_post_ops folds two post-ops into one, the second entry is marked
+// `optimized` and occupies no compiled slot. A list [optimized_eltwise_linear, optimized, sum] then describes the compiled chain
+// [eltwise, sum]. After the sum is downgraded the import has to rebuild the binary post-op from the list entry of the compiled slot, not
+// from the list entry at the same position. The pipeline strips such entries again at the end of the attribute construction, so the
+// folded shape is injected by the test after the freeze (white box) on top of a natural [eltwise_linear, sum] chain.
+TEST(inplace_alias_conflict_onednn_sum_refreeze, cache_roundtrip_after_downgrade_behind_folded_away_post_op) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    auto& eng = get_test_engine();
+    refreeze_graph g;
+    auto& t = g.t;
+    t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
+    t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
+    g.inputs = {{"in1", layout{kShape, data_types::f16, format::bfyx}}, {"in3", layout{kShape, data_types::f16, format::bfyx}}};
+    t.add(data("wX", make_fc_weights(eng, 16, 16, 1)));
+    t.add(fully_connected("X", input_info("in3"), "wX"));
+    t.add(data("wW", make_fc_weights(eng, 16, 16, 0)));
+    t.add(fully_connected("W", input_info("in1"), "wW"));
+    t.add(activation("N1", input_info("W"), activation_func::negative));
+    t.add(eltwise("S", {input_info("N1"), input_info("X")}, eltwise_mode::sum));
+    t.add(data("wZ", make_fc_weights(eng, 16, 16, 2)));
+    t.add(fully_connected("Z", input_info("S"), "wZ"));
+    t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
+    g.forced.emplace("X", impl_desc(impl_types::ocl));
+    g.forced.emplace("W", impl_desc(impl_types::onednn));
+    g.forced.emplace("Z", impl_desc(impl_types::ocl));
+    g.outs = {"out_Z"};
+    auto cfg = opt_config(eng, g.forced, g.custom_outputs);
+
+    int32_t dep = -1;
+    auto prog = build_staged(eng, g, [&](program& p) {
+        auto& W = p.get_node("W");
+        ASSERT_NE(fused_sum_op(W), nullptr) << "the sum did not fuse: topology failure\n" << dump_flags(p);
+        dep = fused_sum_op(W)->outer_dep_start_idx;
+        auto& list = W.get_fused_primitives_onednn();
+        ASSERT_EQ(list.size(), 2u) << "expected the natural chain [eltwise_linear, sum]";
+        ASSERT_EQ(list[0].op_type, onednn_post_op_type::eltwise_linear);
+        // [eltwise_linear, sum] -> [optimized_eltwise_linear, optimized, sum]: same compiled chain, the list is one entry longer
+        list[0].op_type = onednn_post_op_type::optimized_eltwise_linear;
+        const fused_primitive_desc_onednn
+            folded_away{onednn_post_op_type::optimized, 0, 0xff, dnnl::memory::format_tag::undef, false, {}, dnnl::memory::data_type::undef};
+        std::vector<fused_primitive_desc_onednn> folded_list;
+        folded_list.push_back(list[0]);
+        folded_list.push_back(folded_away);
+        folded_list.push_back(list[1]);
+        list = std::move(folded_list);
+        ASSERT_LT(compiled_slot_list_indices(list).size(), list.size());
+        p.get_node("X").set_output(true);  // the sum is downgraded to binary_add by the re-freeze
+    });
+    auto& W = prog->get_node("W");
+    ASSERT_EQ(count_inplace_entries(W), 0u);
+    // the downgraded entry sits behind the `optimized` entry: its list index differs from its compiled slot
+    const auto slot_list_indices = compiled_slot_list_indices(W.get_fused_primitives_onednn());
+    size_t binary_slot = slot_list_indices.size();
+    for (size_t slot = 0; slot < slot_list_indices.size(); slot++) {
+        if (W.get_fused_primitives_onednn()[slot_list_indices[slot]].op_type == onednn_post_op_type::binary_add) {
+            binary_slot = slot;
+        }
+    }
+    ASSERT_LT(binary_slot, slot_list_indices.size());
+    ASSERT_NE(slot_list_indices[binary_slot], binary_slot) << "the list index of the binary_add must differ from its compiled slot";
+
+    program::ptr imported;
+    ASSERT_NO_THROW(imported = roundtrip(eng, *prog, cfg));
+    expect_same_frozen_lists(*prog, *imported);
+    network net(imported);
+    expect_inplace_consistent(*imported, &net, "W", dep, false, /*check_can_share=*/false);
+    auto res = run_net(net, eng, g);
+    expect_match(res, run_reference(eng, g), "cache round trip behind folded-away post-op");
 }
 
 // Inconsistent blobs are rejected at import: frozen entry says sum but the impl is a binary_add, and the reverse.
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T6c_cache_import_rejects_inconsistent_state) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, cache_import_rejects_inconsistent_state) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -847,7 +947,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T6c_cache_import_rejects_incons
     {
         // frozen binary_add, impl compiled as sum
         int32_t dep = -1;
-        auto prog = build_staged(eng, g, [&](program& p) { dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx; });
+        auto prog = build_staged(eng, g, [&](program& p) {
+            dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
+        });
         ASSERT_EQ(count_inplace_entries(prog->get_node("W")), 1u);
         for (auto& e : prog->get_node("W").get_fused_primitives_onednn()) {
             if (e.mem_dep == static_cast<size_t>(dep)) {
@@ -859,7 +961,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T6c_cache_import_rejects_incons
     {
         // a frozen sum that the graph no longer supports (live predicate rejects it) although the impl is a sum
         int32_t dep = -1;
-        auto prog = build_staged(eng, g, [&](program& p) { dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx; });
+        auto prog = build_staged(eng, g, [&](program& p) {
+            dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
+        });
         prog->get_node("X").set_output(true);
         ASSERT_TRUE(fusing::frozen_sum_downgrade_reason(prog->get_node("W"), dep) != reason_t::none);
         EXPECT_THROW(roundtrip(eng, *prog, cfg), ov::Exception) << "frozen sum that the live graph rejects";
@@ -867,7 +971,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T6c_cache_import_rejects_incons
 }
 
 // =============================================================================================================================
-// T7. [mul, sum] / [sum, mul] cascades (a live sum behind a frozen in-place mul is no pool-exempt writer).
+// [mul, sum] / [sum, mul] cascades (a live sum behind a frozen in-place mul is no pool-exempt writer).
 // =============================================================================================================================
 namespace {
 refreeze_graph build_cascade(engine& eng, bool mul_first) {
@@ -904,7 +1008,7 @@ refreeze_graph build_cascade(engine& eng, bool mul_first) {
 }
 }  // namespace
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T7a_mul_first_then_live_sum_is_not_a_pool_exempt_writer) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, mul_first_then_live_sum_is_not_a_pool_exempt_writer) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_cascade(eng, /*mul_first=*/true);
@@ -922,7 +1026,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T7a_mul_first_then_live_sum_is_
         ASSERT_TRUE(fusing::get_add_fusing_type(W, *s) == add_fusing_type::sum) << "vacuity: the live predicate says sum";
     };
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, hook, "T7a", QueueTypes::in_order, {}, &net);
+    auto prog = run_and_compare(eng, g, hook, "mul first then sum", QueueTypes::in_order, {}, &net);
     auto& W = prog->get_node("W");
     // the live sum behind the frozen mul must not take W (and the sum addend's owner) out of the pool
     EXPECT_TRUE(W.can_share_buffer()) << dump_flags(*prog);
@@ -931,7 +1035,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T7a_mul_first_then_live_sum_is_
     expect_inplace_consistent(*prog, net.get(), "W", sum_dep, false);
 }
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T7b_sum_first_then_mul_stays_consistent) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, sum_first_then_mul_stays_consistent) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_cascade(eng, /*mul_first=*/false);
@@ -944,16 +1048,16 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T7b_sum_first_then_mul_stays_co
         ASSERT_TRUE(fusing::is_frozen_inplace_post_op(W, sum_dep, eltwise_mode::sum));
     };
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, hook, "T7b", QueueTypes::in_order, {}, &net);
+    auto prog = run_and_compare(eng, g, hook, "sum first then mul", QueueTypes::in_order, {}, &net);
     auto& W = prog->get_node("W");
     EXPECT_EQ(count_inplace_entries(W), 1u);
     expect_inplace_consistent(*prog, net.get(), "W", sum_dep, true, /*check_can_share=*/false);
 }
 
 // =============================================================================================================================
-// T9. preferred impl is oneDNN but the selected impl is an OCL one: the OCL kernel does not know the oneDNN sum, no alias.
+// Preferred impl is oneDNN but the selected impl is an OCL one: the OCL kernel does not know the oneDNN sum, no alias.
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T9_preferred_onednn_selected_ocl) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, preferred_onednn_selected_ocl_has_no_alias) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -978,7 +1082,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T9_preferred_onednn_selected_oc
         ASSERT_FALSE(W.get_selected_impl()->is_onednn());
     };
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, hook, "T9", QueueTypes::in_order, {}, &net);
+    auto prog = run_and_compare(eng, g, hook, "preferred oneDNN, selected OCL", QueueTypes::in_order, {}, &net);
     auto& W = prog->get_node("W");
     EXPECT_EQ(count_inplace_entries(W), 0u);
     EXPECT_FALSE(W.get_selected_impl()->is_onednn()) << "an OCL impl is not rebuilt as oneDNN";
@@ -988,14 +1092,14 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T9_preferred_onednn_selected_oc
 }
 
 // =============================================================================================================================
-// T9b. A node whose preferred impl is oneDNN but whose selected impl is not (OCL here, same construction as T9; the lazy
+// A node whose preferred impl is oneDNN but whose selected impl is not (OCL here, same construction as the preferred-oneDNN-selected-OCL case; the lazy
 // get_kernel_impl_params() freeze gives such nodes a frozen sum too) must only have the frozen entry relabelled by the re-freeze pass: building a
 // oneDNN md for an addend dtype oneDNN cannot convert (i64) throws. Pre-fix the pass went through downgrade_onednn_sum_to_binary_add ->
 // make_onednn_binary_post_op -> convert_data_type and threw. An i64 addend does not fuse as a sum in a real graph (an OCL-forced FC does
-// not freeze a sum at all), so the addend layout dtype is patched in the hook (white box) and the network is not executed with it;
-// T9 / T9c cover execution with a correct output for the same state with a convertible dtype.
+// not freeze a sum at all), so the addend layout dtype is patched in the hook (white box) and the network is not executed with it.
+// The preferred-oneDNN-selected-OCL case and the OCL-forced case cover execution with a correct output for the same state with a convertible dtype.
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T9b_non_onednn_impl_frozen_sum_unconvertible_dtype_does_not_throw) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, non_onednn_impl_frozen_sum_unconvertible_dtype_does_not_throw) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -1030,57 +1134,82 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T9b_non_onednn_impl_frozen_sum_
     EXPECT_EQ(count_inplace_entries(W), 0u) << "no frozen sum may survive on a non-oneDNN node";
 }
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T9c_ocl_forced_node_runs_correctly) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, ocl_forced_node_runs_correctly) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
     g.forced["W"] = impl_desc(impl_types::ocl);
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, nullptr, "T9c", QueueTypes::in_order, {}, &net);
+    auto prog = run_and_compare(eng, g, nullptr, "OCL forced node", QueueTypes::in_order, {}, &net);
     EXPECT_EQ(count_inplace_entries(prog->get_node("W")), 0u);
 }
 
 // =============================================================================================================================
-// T10. Out-of-order queue variant (the pass is queue independent) and the plain control group.
+// Plain control group, and an out_of_order request: with oneDNN enabled the queue type is forced to in_order, so the run is the in_order one.
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T10a_control_group_in_order) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, control_group_in_order) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
     int32_t dep = -1;
     std::shared_ptr<network> net;
-    auto prog = run_and_compare(eng, g, [&](program& p) { dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx; }, "T10a",
-                                QueueTypes::in_order, {}, &net);
+    auto prog = run_and_compare(
+        eng,
+        g,
+        [&](program& p) {
+            dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
+        },
+        "control group",
+        QueueTypes::in_order,
+        {},
+        &net);
     expect_inplace_consistent(*prog, net.get(), "W", dep, true);
 }
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T10b_out_of_order_control_and_downgrade) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, out_of_order_request_runs_in_order_when_onednn_is_enabled) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
     int32_t dep = -1;
     {
         std::shared_ptr<network> net;
-        auto prog = run_and_compare(eng, g, [&](program& p) { dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx; }, "T10b_ctl",
-                                    QueueTypes::out_of_order, {}, &net);
+        auto prog = run_and_compare(
+            eng,
+            g,
+            [&](program& p) {
+                dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
+            },
+            "out_of_order request, in-place sum",
+            QueueTypes::out_of_order,
+            {},
+            &net);
+        ASSERT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN enabled: the requested out_of_order queue must be forced to in_order";
         expect_inplace_consistent(*prog, net.get(), "W", dep, true);
     }
     {
         std::shared_ptr<network> net;
-        auto prog = run_and_compare(eng, g, [&](program& p) {
-            dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
-            p.get_node("X").set_output(true);
-        }, "T10b_downgrade", QueueTypes::out_of_order, {"X"}, &net);
+        auto prog = run_and_compare(
+            eng,
+            g,
+            [&](program& p) {
+                dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
+                p.get_node("X").set_output(true);
+            },
+            "out_of_order request, downgrade",
+            QueueTypes::out_of_order,
+            {"X"},
+            &net);
+        ASSERT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order);
         expect_inplace_consistent(*prog, net.get(), "W", dep, false);
     }
 }
 
 // =============================================================================================================================
-// T11. Characterization (DISABLED): compile_graph lazily initializes the attributes of a dynamic oneDNN node as empty; if
+// Characterization (DISABLED): compile_graph lazily initializes the attributes of a dynamic oneDNN node as empty; if
 //      propagate_constants later makes the node static and the impl is re-selected, the static oneDNN impl would miss every post-op.
 //      Not reproduced yet: the body states the property that should hold once the attributes of a dynamic node that turns static are rebuilt.
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, DISABLED_T11_dynamic_node_turned_static_keeps_post_ops) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, DISABLED_dynamic_node_turned_static_keeps_post_ops) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -1091,9 +1220,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, DISABLED_T11_dynamic_node_turne
 }
 
 // =============================================================================================================================
-// T12. A static sum in a shape_of subgraph is downgraded (such nodes recompute their attributes at runtime).
+// A static sum in a shape_of subgraph is downgraded (such nodes recompute their attributes at runtime).
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T12_static_sum_in_shape_of_subgraph) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, static_sum_in_shape_of_subgraph_is_downgraded) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -1114,8 +1243,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T12_static_sum_in_shape_of_subg
 }
 
 // =============================================================================================================================
-// T13. Convolution (weights format any in the pd): the downgrade keeps the weights md the weights dependency was reordered to.
-//      Blocked fsv16 (a plain bfyx conv does not freeze a sum: the oneDNN conv output is blocked), also through a cache round trip (the binary post-op md is rebuilt from the list entry).
+// Convolution (weights format any in the pd): the downgrade keeps the weights md the weights dependency was reordered to.
+//      Blocked fsv16 (a plain bfyx conv does not freeze a sum: the oneDNN conv output is blocked), also through a cache round trip (the binary post-op md is
+//      rebuilt from the list entry).
 // =============================================================================================================================
 namespace {
 refreeze_graph build_conv(engine& eng, format fmt) {
@@ -1138,7 +1268,7 @@ refreeze_graph build_conv(engine& eng, format fmt) {
     return g;
 }
 
-void run_t13(format fmt, bool roundtrip_cache) {
+void run_conv_downgrade_case(format fmt, bool roundtrip_cache) {
     auto& eng = get_test_engine();
     auto g = build_conv(eng, fmt);
     auto cfg = opt_config(eng, g.forced, g.custom_outputs, QueueTypes::in_order, g.new_shape_infer);
@@ -1180,29 +1310,31 @@ void run_t13(format fmt, bool roundtrip_cache) {
     network net(run_prog);
     expect_inplace_consistent(*run_prog, &net, "W", dep, false, /*check_can_share=*/false);
     auto res = run_net(net, eng, g);
-    expect_match(res, run_reference(eng, g), roundtrip_cache ? "T13_cache" : "T13");
+    expect_match(res, run_reference(eng, g), roundtrip_cache ? "conv downgrade after cache round trip" : "conv downgrade");
 }
 }  // namespace
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T13a_conv_downgrade_keeps_weights_md_fsv16) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, conv_downgrade_keeps_weights_md_fsv16) {
     REFREEZE_SKIP_IF_NO_IMMAD();
-    run_t13(format::b_fs_yx_fsv16, false);
+    run_conv_downgrade_case(format::b_fs_yx_fsv16, false);
 }
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T13b_conv_downgrade_cache_roundtrip_fsv16_blocked_md) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, conv_downgrade_cache_roundtrip_fsv16_blocked_md) {
     REFREEZE_SKIP_IF_NO_IMMAD();
-    run_t13(format::b_fs_yx_fsv16, true);
+    run_conv_downgrade_case(format::b_fs_yx_fsv16, true);
 }
 
 // =============================================================================================================================
-// T14. Construction-time assertion (Release): an impl compiled with an in-place sum whose dst is not bound to the addend.
+// Construction-time assertion (all builds): an impl compiled with an in-place sum whose dst is not bound to the addend.
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T14_construction_asserts_unbound_sum_dst) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, construction_asserts_unbound_sum_dst) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
     int32_t dep = -1;
-    auto prog = build_staged(eng, g, [&](program& p) { dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx; });
+    auto prog = build_staged(eng, g, [&](program& p) {
+        dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
+    });
     ASSERT_TRUE(impl_has_sum_at(prog->get_node("W"), dep));
     // control: consistent state constructs
     ASSERT_NO_THROW(network(prog, 0));
@@ -1214,13 +1346,12 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T14_construction_asserts_unboun
         FAIL() << "the network must not be constructed over an in-place sum impl with an unbound dst";
     } catch (const std::exception& e) {
         const std::string msg = e.what();
-        // Debug builds stop at the earlier frozen-sum check of the constructor, Release builds at the compiled-impl check
-        EXPECT_TRUE(msg.find("sum post-op frozen") != std::string::npos || msg.find("compiled with an in-place sum") != std::string::npos) << msg;
+        EXPECT_NE(msg.find("compiled with an in-place sum"), std::string::npos) << msg;
     }
 }
 
 // =============================================================================================================================
-// T14b / reason 6. The writer is a slot of an in-place concat (do_allocate_memory returns false: no alias block exists at all).
+// The writer is a slot of an in-place concat (do_allocate_memory returns false: no alias block exists at all).
 // =============================================================================================================================
 namespace {
 refreeze_graph build_concat_slot(engine& eng) {
@@ -1250,7 +1381,7 @@ refreeze_graph build_concat_slot(engine& eng) {
 }
 }  // namespace
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T14b_writer_is_concat_slot_downgraded_reason6) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, writer_that_is_concat_slot_is_downgraded) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_concat_slot(eng);
@@ -1274,13 +1405,13 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T14b_writer_is_concat_slot_down
     expect_inplace_consistent(*prog, nullptr, "W", dep, false, /*check_can_share=*/false);
 
     // This is also the "frozen sum on a node whose allocate_memory is false (can_be_optimized)" case for the Release ctor
-    // assertion in primitive_inst: the writer skips allocation, the re-freeze downgrades its sum (reason 6), and construction above did not throw.
-    // The converse (a frozen sum that survives on a non-allocating node) cannot be built on purpose: reason 6 downgrades it, which is
-    // the invariant under test, so there is nothing left for the assertion to fire on wrongly.
+    // assertion in primitive_inst: the writer skips allocation, the re-freeze downgrades its sum (writer is a concat slot), and construction above did not
+    // throw. The converse (a frozen sum that survives on a non-allocating node) cannot be built on purpose: the concat slot rule downgrades it, which is the
+    // invariant under test, so there is nothing left for the assertion to fire on wrongly.
 }
 
-// Reason 6 in isolation: the live predicate still says sum, only the concat-slot rule applies.
-TEST(inplace_alias_conflict_onednn_sum_refreeze, T14c_reason6_isolated_writer_concat_slot) {
+// The concat slot rule in isolation: the live predicate still says sum, only the concat-slot rule applies.
+TEST(inplace_alias_conflict_onednn_sum_refreeze, concat_slot_rule_alone_downgrades_writer) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_concat_slot(eng);
@@ -1293,17 +1424,17 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, T14c_reason6_isolated_writer_co
         seen = fusing::frozen_sum_downgrade_reason(W, dep);
     };
     auto prog = build_staged(eng, g, hook);
-    EXPECT_TRUE(seen == reason_t::writer_is_concat_slot_or_visible) << "reason " << static_cast<int>(seen);
+    EXPECT_TRUE(seen == reason_t::writer_is_concat_slot_or_visible) << "downgrade reason enumerator value " << static_cast<int>(seen);
     EXPECT_EQ(count_inplace_entries(prog->get_node("W")), 0u);
 }
 
 // =============================================================================================================================
-// T15. The addend is not output port 0 of its producer: the sum dst cannot be bound to a port > 0 (reason 4).
+// The addend is not output port 0 of its producer: the sum dst cannot be bound to a port > 0 (sum_downgrade_reason::dep_port_not_zero).
 //      Needs a multi-output primitive whose port-1 buffer has the writer's byte size; see the end of the file.
 // =============================================================================================================================
 // Not constructed here: building a sum whose addend is a port >0 output needs a multi-output primitive (topk / unique) with a matching
 // byte size, which prepare_primitive_fusing does not fuse as an outer dependency on the available primitives. The decision function
-// covers it (frozen_sum_downgrade_reason, reason 4) and the Debug assertion in primitive_inst::rebind_reused_eltw_output makes the case
+// covers it (frozen_sum_downgrade_reason, dep_port_not_zero) and the Debug assertion in primitive_inst::rebind_reused_eltw_output makes the case
 // loud if it ever becomes reachable.
 
 #endif  // ENABLE_ONEDNN_FOR_GPU
