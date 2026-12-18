@@ -5,8 +5,10 @@
 #include "common_test_utils/node_builders/eltwise.hpp"
 #include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 
@@ -43,6 +45,11 @@ protected:
         targetDevice = ov::test::utils::DEVICE_CPU;
         const auto& [nonConstShape, constShape, prc, nodeType, port, _constNodeNum] = this->GetParam();
         constNodeNum = _constNodeNum;
+    #if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::intel_cpu::hasAvx2Support()) {
+            constNodeNum = 1;
+        }
+    #endif
         OPENVINO_ASSERT(shape_size(constShape) == 1);
 
         const auto param = std::make_shared<ov::op::v0::Parameter>(prc, ov::Shape(nonConstShape));
@@ -60,6 +67,17 @@ protected:
 TEST_P(ConvertToPluginSpecificNode, CompareWithRefs) {
     run();
     CheckNumberOfNodesWithType(compiledModel, "Const", constNodeNum);
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        CheckNumberOfNodesWithType(compiledModel, "Eltwise", 1);
+        for (const auto& node : compiledModel.get_runtime_model()->get_ops()) {
+            const auto& info = node->get_rt_info();
+            if (info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "Eltwise") {
+                ASSERT_EQ(info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(), "ref_f32");
+            }
+        }
+    }
+#endif
 }
 
 namespace {

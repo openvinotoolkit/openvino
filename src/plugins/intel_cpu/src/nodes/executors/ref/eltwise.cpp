@@ -14,6 +14,7 @@
 #include <common/utils.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
@@ -36,6 +37,10 @@
 #include "openvino/reference/floor_mod.hpp"
 #include "openvino/reference/mod.hpp"
 #include "utils/general_utils.h"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "openvino/runtime/system_conf.hpp"
+#    include "utils/precision_support.h"
+#endif
 
 namespace ov::intel_cpu {
 
@@ -81,7 +86,42 @@ bool EltwiseRefKey::operator==(const EltwiseRefKey& rhs) const {
     return result;
 }
 
+static bool isComparisonAlgorithm(Algorithm algorithm) {
+    return any_of(algorithm,
+                  Algorithm::EltwiseEqual,
+                  Algorithm::EltwiseNotEqual,
+                  Algorithm::EltwiseGreater,
+                  Algorithm::EltwiseGreaterEqual,
+                  Algorithm::EltwiseLess,
+                  Algorithm::EltwiseLessEqual);
+}
+
+static bool isIntegerArithmeticAlgorithm(Algorithm algorithm) {
+    const bool isBasicArithmetic =
+        any_of(algorithm, Algorithm::EltwiseAdd, Algorithm::EltwiseSubtract, Algorithm::EltwiseMultiply);
+#if defined(OPENVINO_ARCH_X86_64)
+    return isBasicArithmetic || (!hasAvx2Support() && algorithm == Algorithm::EltwiseSquaredDifference);
+#else
+    return isBasicArithmetic;
+#endif
+}
+
 static EltwiseExecutorPtr createRefExecutorByPrecision(const EltwiseRefKey& key) {
+    if (key.outPrc == ov::element::i32 && key.eltwise_data.front().algo == Algorithm::EltwiseClamp) {
+        OPENVINO_ASSERT(key.eltwise_data.size() == 1 && key.inpDims.size() == 1,
+                        "Integer Clamp reference executor does not support fused operations");
+        return std::make_shared<EltwiseRefExecutor<int32_t>>(key);
+    }
+    if (key.outPrc == ov::element::i32 && isComparisonAlgorithm(key.eltwise_data.front().algo)) {
+        OPENVINO_ASSERT(key.eltwise_data.size() == 1 && key.inpDims.size() == 2,
+                        "Integer comparison reference executor does not support fused operations");
+        return std::make_shared<EltwiseRefExecutor<int32_t>>(key);
+    }
+    if (key.outPrc == ov::element::i32 && isIntegerArithmeticAlgorithm(key.eltwise_data.front().algo)) {
+        OPENVINO_ASSERT(key.eltwise_data.size() == 1 && key.inpDims.size() == 2,
+                        "Integer arithmetic reference executor does not support fused operations");
+        return std::make_shared<EltwiseRefExecutor<int32_t>>(key);
+    }
     if (key.eltwise_data.front().algo == Algorithm::EltwiseDivide) {
         if (key.outPrc.is_integral_number() && (key.eltwise_data.size() != 1 || key.inpDims.size() != 2)) {
             OPENVINO_THROW("Integer Divide reference executor does not support fused operations");
@@ -267,9 +307,21 @@ void EltwiseRefExecutor<T, Enable>::exec(const jit_eltwise_call_args_ptrs& args_
                                          const VectorDims& dims_out,
                                          const CpuParallelPtr& cpu_parallel) {
     if constexpr (std::is_integral_v<T>) {
-        if (this->m_opData.algo != Algorithm::EltwiseDivide || this->m_inputNum != 2) {
-            OPENVINO_THROW("Integer Eltwise reference executor only supports unfused Divide");
+        const bool integerClamp = this->m_opData.algo == Algorithm::EltwiseClamp;
+        if (integerClamp
+                ? this->m_inputNum != 1
+                : ((this->m_opData.algo != Algorithm::EltwiseDivide && !isComparisonAlgorithm(this->m_opData.algo) &&
+                    !(std::is_same_v<T, int32_t> && isIntegerArithmeticAlgorithm(this->m_opData.algo))) ||
+                   this->m_inputNum != 2)) {
+            OPENVINO_THROW("Unsupported integer Eltwise reference operation or fused inputs");
         }
+        const auto clampBound = [](double bound) {
+            return static_cast<T>(std::clamp(static_cast<long double>(bound),
+                                             static_cast<long double>(std::numeric_limits<T>::lowest()),
+                                             static_cast<long double>(std::numeric_limits<T>::max())));
+        };
+        const auto lowerBound = clampBound(this->m_opData.alpha);
+        const auto upperBound = clampBound(this->m_opData.beta);
 
         parallel_nt(0, [&](const int ithr, const int nthr) {
             size_t start = 0;
@@ -281,8 +333,54 @@ void EltwiseRefExecutor<T, Enable>::exec(const jit_eltwise_call_args_ptrs& args_
                 std::vector<T> src_f(this->m_inputNum);
                 T* dst_ptr_f = nullptr;
                 this->init_ptr(args_ptrs, dims_out, counters, iwork, src_f, dst_ptr_f);
-                *dst_ptr_f = this->m_opData.pythondiv ? ov::reference::func::try_python_div(src_f[0], src_f[1])
-                                                      : ov::reference::func::try_div(src_f[0], src_f[1]);
+                switch (this->m_opData.algo) {
+                case Algorithm::EltwiseAdd:
+                case Algorithm::EltwiseSubtract:
+                case Algorithm::EltwiseMultiply:
+                case Algorithm::EltwiseSquaredDifference: {
+                    using Unsigned = std::make_unsigned_t<T>;
+                    const auto left = static_cast<Unsigned>(src_f[0]);
+                    const auto right = static_cast<Unsigned>(src_f[1]);
+                    const auto difference = static_cast<Unsigned>(left - right);
+                    Unsigned value = 0;
+                    if (this->m_opData.algo == Algorithm::EltwiseAdd) {
+                        value = left + right;
+                    } else if (this->m_opData.algo == Algorithm::EltwiseSubtract) {
+                        value = difference;
+                    } else if (this->m_opData.algo == Algorithm::EltwiseMultiply) {
+                        value = left * right;
+                    } else {
+                        value = difference * difference;
+                    }
+                    std::memcpy(dst_ptr_f, &value, sizeof(value));
+                    break;
+                }
+                case Algorithm::EltwiseClamp:
+                    *dst_ptr_f = std::min(std::max(src_f[0], lowerBound), upperBound);
+                    break;
+                case Algorithm::EltwiseEqual:
+                    *dst_ptr_f = src_f[0] == src_f[1];
+                    break;
+                case Algorithm::EltwiseNotEqual:
+                    *dst_ptr_f = src_f[0] != src_f[1];
+                    break;
+                case Algorithm::EltwiseGreater:
+                    *dst_ptr_f = src_f[0] > src_f[1];
+                    break;
+                case Algorithm::EltwiseGreaterEqual:
+                    *dst_ptr_f = src_f[0] >= src_f[1];
+                    break;
+                case Algorithm::EltwiseLess:
+                    *dst_ptr_f = src_f[0] < src_f[1];
+                    break;
+                case Algorithm::EltwiseLessEqual:
+                    *dst_ptr_f = src_f[0] <= src_f[1];
+                    break;
+                default:
+                    *dst_ptr_f = this->m_opData.pythondiv ? ov::reference::func::try_python_div(src_f[0], src_f[1])
+                                                          : ov::reference::func::try_div(src_f[0], src_f[1]);
+                    break;
+                }
             }
         });
     } else {
@@ -296,6 +394,25 @@ void EltwiseRefExecutor<T, Enable>::execFloatingPoint(const jit_eltwise_call_arg
                                                       const VectorDims& dims_out,
                                                       const CpuParallelPtr& cpu_parallel) {
     static_assert(!std::is_integral_v<U>);
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2() && this->m_opData.algo == Algorithm::EltwiseClamp) {
+        const auto* src = reinterpret_cast<const T*>(args_ptrs.src_ptr[0]);
+        auto* dst = reinterpret_cast<T*>(args_ptrs.dst_ptr);
+        using BoundType = std::conditional_t<std::is_floating_point_v<T>, T, float>;
+        const auto lowerBound = static_cast<T>(static_cast<BoundType>(this->m_opData.alpha));
+        const auto upperBound = static_cast<T>(static_cast<BoundType>(this->m_opData.beta));
+        cpu_parallel->parallel_for(this->m_fullWorkAmount, [&](size_t index) {
+            if (src[index] < lowerBound) {
+                dst[index] = lowerBound;
+            } else if (src[index] > upperBound) {
+                dst[index] = upperBound;
+            } else {
+                dst[index] = src[index];
+            }
+        });
+        return;
+    }
+#endif
     // Handle special cases first
     if (this->m_opData.algo == Algorithm::EltwiseLog) {
         const T* src_ptr_f = reinterpret_cast<const T*>(args_ptrs.src_ptr[0]);

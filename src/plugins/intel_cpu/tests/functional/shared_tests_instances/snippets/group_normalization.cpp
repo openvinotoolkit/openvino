@@ -4,6 +4,7 @@
 
 #include "snippets/group_normalization.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
@@ -11,7 +12,6 @@ namespace snippets {
 
 namespace {
 
-// snippets ignore_callback is set in setup, so these tests will always run as snippets
 const std::vector<ov::Shape> inputShape = {
     {3, 8},
     {3, 8, 1},
@@ -30,14 +30,23 @@ const std::vector<size_t> numGroups = {
     2, 4,
 };
 
+std::vector<GroupNormalizationParams> groupNormalizationParams() {
+    bool useSnippets = true;
+#if defined(OPENVINO_ARCH_X86_64)
+    useSnippets = ov::with_cpu_x86_avx2();
+#endif
+    std::vector<GroupNormalizationParams> params;
+    for (const auto& shape : ov::test::static_shapes_to_test_representation(inputShape)) {
+        for (const auto groups : numGroups) {
+            const size_t nodes = useSnippets ? 1 : (shape.second.front().size() == 2 ? 8 : 7);
+            params.emplace_back(shape, groups, 0.0001F, nodes, useSnippets ? 1 : 0, ov::test::utils::DEVICE_CPU);
+        }
+    }
+    return params;
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_GroupNormalization, GroupNormalization,
-                     ::testing::Combine(
-                             ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShape)),
-                             ::testing::ValuesIn(numGroups),    // num_group
-                             ::testing::Values(0.0001),         // eps
-                             ::testing::Values(1),              // expected node number
-                             ::testing::Values(1),              // expected subgraph number
-                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                     ::testing::ValuesIn(groupNormalizationParams()),
                      GroupNormalization::getTestCaseName);
 
 } // namespace
