@@ -25,29 +25,26 @@ bool evaluate_node<ov::op::internal::DSAPrepare>(std::shared_ptr<ov::Node> node,
     const auto& lengths = inputs[Op::InputIdx::KEY_LENGTH];
     const auto& tail = inputs[Op::InputIdx::PAST_INCOMPLETE_RAW_KEYS];
     const auto& bias = inputs[Op::InputIdx::POOL_BIAS];
+    OPENVINO_ASSERT(lengths.get_element_type() == element::i32 || lengths.get_element_type() == element::i64);
+    std::vector<int64_t> values(lengths.get_size());
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = lengths.get_element_type() == element::i32 ? lengths.data<const int32_t>()[i]
+                                                               : lengths.data<const int64_t>()[i];
+    std::vector<PartialShape> shapes;
+    for (const auto& input : inputs)
+        shapes.emplace_back(input.get_shape());
+    const auto inferred = ov::as_type_ptr<Op>(node)->infer_output_shapes(shapes, values);
     const auto shape = raw.get_shape();
-    OPENVINO_ASSERT(shape.size() == 3 && shape[2] % 2 == 0);
     const auto batch = shape[0], count = shape[1], width = shape[2], dim = width / 2;
     const auto cache = past.get_shape();
-    OPENVINO_ASSERT(cache.size() == 3 && cache[0] == batch && cache[2] == dim);
-    OPENVINO_ASSERT(tail.get_shape() == Shape({batch, block - 1, width}));
-    OPENVINO_ASSERT(bias.get_shape() == Shape({dim, block}));
-    OPENVINO_ASSERT(lengths.get_size() == 1 || lengths.get_size() == batch);
     std::vector<size_t> previous(batch);
-    size_t blocks = 0;
-    for (size_t n = 0; n < batch; ++n) {
-        const auto i = lengths.get_size() == 1 ? 0 : n;
-        const auto len = lengths.get_element_type() == element::i32 ? lengths.data<const int32_t>()[i]
-                                                                    : lengths.data<const int64_t>()[i];
-        OPENVINO_ASSERT(len >= 0 && static_cast<size_t>(len) >= count);
-        previous[n] = static_cast<size_t>(len) - count;
-        OPENVINO_ASSERT(previous[n] / block <= cache[1]);
-        blocks = std::max(blocks, static_cast<size_t>(len) / block);
-    }
+    for (size_t n = 0; n < batch; ++n)
+        previous[n] = static_cast<size_t>(values[values.size() == 1 ? 0 : n]) - count;
     auto& pooled = outputs[Op::OutputIdx::BLOCK_INDEX_KEYS];
     auto& remainder = outputs[Op::OutputIdx::INCOMPLETE_RAW_KEYS];
-    pooled.set_shape({batch, blocks, dim});
-    remainder.set_shape(tail.get_shape());
+    pooled.set_shape(inferred[Op::OutputIdx::BLOCK_INDEX_KEYS].to_shape());
+    remainder.set_shape(inferred[Op::OutputIdx::INCOMPLETE_RAW_KEYS].to_shape());
+    const auto blocks = pooled.get_shape()[1];
     std::fill_n(pooled.data<float>(), pooled.get_size(), 0.f);
     std::fill_n(remainder.data<float>(), remainder.get_size(), 0.f);
     std::vector<float> scores(block);
