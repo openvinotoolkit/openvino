@@ -14,7 +14,8 @@
 namespace intel_npu::megakernel {
 
 // The NPU: each kernel is compiled once into a one-op ExternalKernel graph by the NPU compiler, through `core`, and
-// launched with a list of device addresses (launch ABI compiler_list_v1, launch_abi.hpp).
-DeviceFactory npuDeviceFactory(ov::ICore* core);
+// launched with a list of device addresses (launch ABI compiler_list_v1, launch_abi.hpp). `turbo` compiles the kernel
+// graphs with NPU_TURBO.
+DeviceFactory npuDeviceFactory(ov::ICore* core, bool turbo = false);
 
 }  // namespace intel_npu::megakernel

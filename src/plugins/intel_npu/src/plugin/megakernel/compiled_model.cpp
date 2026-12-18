@@ -8,6 +8,7 @@
 
 #include "megakernel/infer_request.hpp"
 #include "megakernel/npu_device.hpp"
+#include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace intel_npu::megakernel {
@@ -67,7 +68,10 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 
     const auto core = plugin->get_core();
     OPENVINO_ASSERT(core, "Megakernel: the plugin has no core (it must be loaded by an ov::Core)");
-    m_package = std::make_shared<Package>(package, npuDeviceFactory(core.get()));
+    const auto turbo = properties.find(ov::intel_npu::turbo.name());
+    m_package = std::make_shared<Package>(
+        package,
+        npuDeviceFactory(core.get(), turbo != properties.end() && turbo->second.as<bool>()));
 
     const auto& manifest = m_package->manifest();
     const std::size_t portVocab = checkPorts(*model);

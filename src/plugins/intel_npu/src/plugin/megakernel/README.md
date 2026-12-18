@@ -19,6 +19,9 @@ ov::AnyMap props{{"MEGAKERNEL_PACKAGE", "path/to/package"}};
 auto compiled = core.compile_model(model, "NPU", props);
 ```
 
+`NPU_TURBO=YES` in the same properties compiles the kernel graphs with turbo. Without it a Nano v5 prefill of 1K
+tokens takes about 25% longer, so set it for performance.
+
 ## Build
 
 | | |

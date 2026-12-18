@@ -38,6 +38,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
+#include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 
@@ -133,6 +134,7 @@ constexpr std::size_t kListBytes = ((1 + launch_abi::kMaxParams) * sizeof(std::u
 // code, so the files the compiler reads are removed when this returns.
 ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec,
                                             ov::ICore& core,
+                                            bool turbo,
                                             const std::uint8_t* elf,
                                             std::size_t size) {
     TempDir dir;
@@ -172,6 +174,9 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec,
     if (spec.compilerBarriers != 0) {
         properties["NPU_MAX_COMPILER_BARRIERS"] = std::to_string(spec.compilerBarriers);
     }
+    if (turbo) {
+        properties[ov::intel_npu::turbo.name()] = true;
+    }
     try {
         return core.compile_model(model, "NPU", properties);
     } catch (const std::exception& e) {
@@ -190,7 +195,7 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec,
 
 class NpuDevice final : public GraphDevice {
 public:
-    explicit NpuDevice(GraphSpec spec, ov::ICore* core) : m_spec(std::move(spec)), m_core(core) {
+    NpuDevice(GraphSpec spec, ov::ICore* core, bool turbo) : m_spec(std::move(spec)), m_core(core), m_turbo(turbo) {
         OPENVINO_ASSERT(
             !m_spec.deviceKey.empty() && m_spec.tiles != 0 && m_spec.shavesPerTile != 0 && m_core != nullptr,
             "Megakernel: the graph device spec is incomplete");
@@ -253,6 +258,7 @@ private:
 
     GraphSpec m_spec;
     ov::ICore* m_core = nullptr;  // graphs are compiled through it
+    bool m_turbo = false;         // NPU_TURBO for the kernel graphs
     ov::SoPtr<ov::IRemoteContext> m_context;
     void* m_level0 = nullptr;
     mutable std::mutex m_mutex;
@@ -292,7 +298,7 @@ std::shared_ptr<GraphKernel> NpuDevice::createKernel(const std::string& name,
     OPENVINO_ASSERT(elf != nullptr && size != 0, "Megakernel: kernel ", name, " has no ELF");
     OPENVINO_ASSERT(m_spec.scratchBytes != 0, "Megakernel: the CMX scratch size of the kernels is not set");
     checkLaunchAbi(name, elf, size);
-    return std::make_shared<NpuKernel>(*this, name, compileKernel(m_spec, *m_core, elf, size));
+    return std::make_shared<NpuKernel>(*this, name, compileKernel(m_spec, *m_core, m_turbo, elf, size));
 }
 
 // ---- launch
@@ -347,9 +353,9 @@ std::unique_ptr<GraphLaunch> NpuKernel::createLaunch() {
 
 }  // namespace
 
-DeviceFactory npuDeviceFactory(ov::ICore* core) {
-    return [core](const GraphSpec& spec) -> std::unique_ptr<GraphDevice> {
-        return std::make_unique<NpuDevice>(spec, core);
+DeviceFactory npuDeviceFactory(ov::ICore* core, bool turbo) {
+    return [core, turbo](const GraphSpec& spec) -> std::unique_ptr<GraphDevice> {
+        return std::make_unique<NpuDevice>(spec, core, turbo);
     };
 }
 
