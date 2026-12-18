@@ -120,6 +120,7 @@
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
+#include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/op_conversions/convert_avgpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_batch_to_space.hpp"
@@ -615,6 +616,7 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSumDivCount);
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::AlignMixedFP32FP16Types);
         CPU_REGISTER_PASS_COMMON(manager,
                                  ov::pass::ConvertPrecision,
