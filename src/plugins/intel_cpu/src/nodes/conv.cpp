@@ -56,6 +56,8 @@
 
 #if defined(OPENVINO_ARCH_ARM64)
 #    include <cpu/aarch64/cpu_isa_traits.hpp>
+
+#    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
 #endif
 
 #if defined(OV_CPU_WITH_ACL)
@@ -597,6 +599,30 @@ static MemoryPtr memoryViewToVector(const std::vector<T>& vec, const dnnl::engin
 }
 
 bool Convolution::canFuse(const NodePtr& node) const {
+#if defined(OPENVINO_ARCH_ARM64)
+    if (aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(getOriginalInputPrecisionAtPort(0),
+                                                                  m_attrs.inputZeroPointsType)) {
+        if (node->getType() == Type::FakeQuantize) {
+            if (node->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
+                return false;
+            }
+        } else {
+            const auto child = node->getChildEdges().size() == 1 ? node->getChildEdgeAt(0)->getChild() : nullptr;
+            bool feedsU8FakeQuantize = child != nullptr && child->getType() == Type::FakeQuantize &&
+                                       child->getOriginalOutputPrecisionAtPort(0) == ov::element::u8;
+#    if defined(OV_CPU_WITH_ACL)
+            if (feedsU8FakeQuantize) {
+                const auto* fq = dynamic_cast<const FakeQuantize*>(child.get());
+                feedsU8FakeQuantize =
+                    fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
+            }
+#    endif
+            if (!feedsU8FakeQuantize) {
+                return false;
+            }
+        }
+    }
+#endif
 #if defined(OV_CPU_WITH_ACL)
     // ACL int8 convolution (u8/i8 activations) applies a fused FakeQuantize only through the destination scale and
     // zero point, so only a FakeQuantize whose output scale/shift folds into them can be fused
@@ -925,8 +951,8 @@ void Convolution::initializeInputZeroPoints(const uint8_t* inputZpData, const si
 }
 
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
-void Convolution::initializeInputZeroPointsACL(int32_t zeroPoint) {
-    CPU_NODE_ASSERT(inputZeroPoints.empty() && legacyInputZeroPoints.empty(), "input zero points are already set");
+void Convolution::initializeArmInputZeroPoint(uint8_t zeroPoint) {
+    CPU_NODE_ASSERT(m_attrs.inputZeroPointsType == ZeroPointsType::None, "input zero points are already set");
     m_attrs.inputZeroPoint = zeroPoint;
     m_attrs.inputZeroPointsType = ZeroPointsType::PerTensor;
 }
