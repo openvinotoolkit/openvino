@@ -83,12 +83,12 @@ void insert_sub128_shifts(const std::shared_ptr<ov::op::v1::Subtract>& subtract)
 
 // Dequantization of a u8 asymmetric vocabulary, shared by the LM head and the embedding matchers:
 //   (Convert(W) - Convert(Z)) * S [-> Convert]
-// W is a 2D u8 table, Z is u8, S is per row ([V, 1]). A vocabulary that is already shifted does not
+// W is a 2D u8 table, Z and S are per row ([V, 1]). A vocabulary that is already shifted does not
 // match: the shifts sit between the Converts and the Subtract.
 struct AsymVocabDQ {
     AsymVocabDQ() {
         weight = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u8) && opp::rank_equals(2));
-        zerop = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u8));
+        zerop = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u8) && opp::shape_matches("?, 1"));
         scale = opp::wrap_type<ov::op::v0::Constant>(opp::shape_matches("?, 1"));
         const auto weight_convert = opp::wrap_type<ov::op::v0::Convert>({weight});
         const auto zerop_convert = opp::wrap_type<ov::op::v0::Convert>({zerop});
