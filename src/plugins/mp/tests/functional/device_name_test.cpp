@@ -66,7 +66,14 @@ TEST(MPDeviceNameTest, TheCoreTreatsItLikeTheOtherVirtualDevices) {
                     HasSubstr("set_property is supported only for MP itself"));
     OV_EXPECT_THROW(core.create_context(name, {}), ov::Exception, HasSubstr("[MP] has no remote context of its own"));
     OV_EXPECT_THROW(core.get_default_context(name), ov::Exception, HasSubstr("[MP] has no remote context of its own"));
-    const auto versions = core.get_versions(name);
+}
+
+TEST(MPDeviceNameTest, ReportsItsVersionAndThoseOfTheRankDevices) {
+    // The core loads the rank device plugin for its version.
+    if (rank_devices().empty())
+        GTEST_SKIP() << "no " << rank_device_type() << " device";
+    ov::Core core;
+    const auto versions = core.get_versions("MP:" + named(0) + "," + named(1));
     EXPECT_EQ(versions.count("MP"), 1u);
     EXPECT_EQ(versions.count(rank_device_type()), 1u);
 }
