@@ -82,8 +82,7 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
         std::shared_ptr<void> probe_so;
         try {
             probe_so = load_plugin_library(lib);
-        } catch (const std::exception& ex) {
-            OPENVINO_WARN("Failed to load ", lib, ": ", ex.what());
+        } catch (const std::exception&) {
             continue;  // unloadable candidate (e.g. missing dependency) is treated as absent
         }
 
