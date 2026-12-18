@@ -253,9 +253,24 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTen
         NPUW_ASSERT(iter_device_registered != device_bank.registered_tensors.end() &&
                     "Tensor should be registered first!");
         auto uid = iter_device_registered->second;
-        auto t = lt.eval();
-
         auto& stored_tensor = device_bank.storage.at(uid);
+
+        // A shared weight is not allocated nor copied: its view over the shared source is the stored tensor.
+        // The view does not own its source: the owner of the shared sources outlives the bank (every compiled model
+        // using this bank holds it, the owner is destroyed after them).
+        if (auto weight_ctx = lt.get_weight_sharing_ctx()) {
+            stored_tensor.tensor = lt.eval();
+            {
+                // TODO/REVIEW: per-weight merge of the shared weight context into the bank context; the uid is
+                // mapped to the IDs of the shared weight, so the bank serializes it as its own tensor
+                std::lock_guard weight_sharing_guard(m_weight_sharing_mutex);
+                this->register_shared_weight(uid, "CPU", stored_tensor.tensor, *weight_ctx);
+            }
+            const_cast<LazyTensor&>(lt).detach();
+            return;
+        }
+
+        auto t = lt.eval();
 
         // Each LazyTensor describes either a shared `constant` or a shared `transformation` of such constants.
         // "Shared" means that, once allocated, the tensor's memory may be reused across different compiled-model
@@ -348,6 +363,14 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         auto transformed = stored_tensor.lt.eval();
         transformed.copy_to(allocated.allocated_tensor);
         stored_tensor.tensor = std::move(allocated.allocated_tensor);
+
+        // TODO/REVIEW: a shared weight is still copied into the device memory here (the view is the source of the
+        // copy). Once eval_meta/eval/copy_to import the shared source into an IRemoteTensor, store the imported
+        // tensor and record the (source_id, constant_id) of the weight like the CPU path does.
+        if (auto weight_ctx = stored_tensor.lt.get_weight_sharing_ctx()) {
+            std::lock_guard weight_sharing_guard(m_weight_sharing_mutex);
+            this->merge_shared_weight_context(*weight_ctx);
+        }
 
         // Detach the evaluated LazyTensor from its memory here - when it is 100%
         // not needed anymore (transformations, if any, and copies are done)

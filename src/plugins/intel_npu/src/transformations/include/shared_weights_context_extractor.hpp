@@ -37,6 +37,17 @@ struct SharedWeightsContextExtractor {
     /// @return A context populated with the supplied sources and constants.
     static WeightSharingContextPtr extract_weight_sharing_context(
         const SharedSourcesWithConstants& collected_sources_with_constants);
+
+    /// Creates a context that registers the supplied shared sources and their constants, and the constants already
+    /// page-aligned in a memory-mapped file with their mappings.
+    /// The copied constants' sources go to the runtime sources, the mappings to the cache sources; every constant
+    /// goes to the weight registry.
+    /// @param collected_sources_with_constants Shared source buffers paired with their constants.
+    /// @param already_shared_constants Constants shared without a copy, with their mappings.
+    /// @return A context populated with both sets.
+    static WeightSharingContextPtr extract_weight_sharing_context(
+        const SharedSourcesWithConstants& collected_sources_with_constants,
+        const AlreadySharedConstants& already_shared_constants);
 };
 
 }  // namespace transformations

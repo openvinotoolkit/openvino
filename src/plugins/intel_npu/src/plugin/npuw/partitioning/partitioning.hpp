@@ -207,6 +207,8 @@ struct PartitioningContext {
     bool use_host_gather_quant = false;
     const ov::npuw::v1::subgraphs::PatternRegistry* subgraph_patterns = nullptr;
     mutable std::unordered_map<std::string, std::shared_ptr<ov::Model>> tagged_models;
+    // Context of the shared weights, given to every Const LazyTensor created by the partitioner (may be empty)
+    std::shared_ptr<ov::weight_sharing::Context> weight_sharing_ctx;
 };
 
 Partitioning getPartitioning(const std::shared_ptr<ov::Model>& model,

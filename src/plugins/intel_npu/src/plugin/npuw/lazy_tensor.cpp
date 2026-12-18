@@ -29,20 +29,77 @@
 
 using ov::npuw::weights::LazyTensor;
 
+namespace {
+ov::weight_sharing::WeightBuffer lock_context_source(const ov::weight_sharing::Context& ctx,
+                                                     ov::weight_sharing::DataID source_id) {
+    for (const auto* sources : {&ctx.m_cache_sources, &ctx.m_runtime_sources}) {
+        if (const auto it = sources->find(source_id); it != sources->end()) {
+            if (auto buffer = it->second.m_weights.lock()) {
+                return buffer;
+            }
+        }
+    }
+    return nullptr;
+}
+
+const ov::weight_sharing::WeightMetaData* find_context_meta(const ov::weight_sharing::Context& ctx,
+                                                            ov::weight_sharing::DataID source_id,
+                                                            ov::weight_sharing::DataID constant_id) {
+    if (const auto metas = ctx.m_weight_registry.find(source_id); metas != ctx.m_weight_registry.end()) {
+        if (const auto meta = metas->second.find(constant_id); meta != metas->second.end()) {
+            return &meta->second;
+        }
+    }
+    return nullptr;
+}
+
+// The constant is shared when the context registers it and it views exactly the registered region of an alive source
+bool is_registered_in_context(const ov::op::v0::Constant& constant,
+                              const ov::weight_sharing::Context& ctx,
+                              ov::weight_sharing::DataID source_id,
+                              ov::weight_sharing::DataID constant_id) {
+    const auto meta = find_context_meta(ctx, source_id, constant_id);
+    if (!meta || meta->m_size != constant.get_byte_size()) {
+        return false;
+    }
+    const auto source = lock_context_source(ctx, source_id);
+    if (!source || meta->m_offset > source->size() || meta->m_size > source->size() - meta->m_offset) {
+        return false;
+    }
+    return source->data_as<const char>() + meta->m_offset == static_cast<const char*>(constant.get_data_ptr());
+}
+}  // namespace
+
 namespace ov {
 namespace npuw {
 namespace weights {
 namespace op {
-Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
+Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n,
+             const std::shared_ptr<ov::weight_sharing::Context>& weight_sharing_ctx)
+    : m_node(n) {
     m_cached_type = m_node->get_element_type();
     m_cached_shape = m_node->get_shape();
     m_cached_ptr = m_node->get_data_ptr();
     m_byte_size = m_node->get_byte_size();
 
+    if (weight_sharing_ctx) {
+        const auto source_id = ov::weight_sharing::Extension::get_constant_source_id(*m_node);
+        const auto constant_id = ov::weight_sharing::Extension::get_constant_id(*m_node);
+        if (source_id != ov::weight_sharing::invalid_source_id &&
+            is_registered_in_context(*m_node, *weight_sharing_ctx, source_id, constant_id)) {
+            m_weight_sharing_ctx = weight_sharing_ctx;
+            m_source_id = source_id;
+            m_constant_id = constant_id;
+        }
+    }
+
     auto rt_info = m_node->get_rt_info();
     auto weightless_cache_attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
     if (weightless_cache_attr != rt_info.end()) {
+        m_has_weightless_cache_attr = true;
         m_offset = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>().bin_offset;
+    } else if (is_shared()) {
+        // The shared source outlives the Const: serialize() writes the weight from the view, no copy is kept here.
     } else {
         // See the comment in serialize() for more details
         LOG_WARN("Some pattern introduced a new Constant node not present in the original weights file. We need to "
@@ -86,7 +143,52 @@ void Const::validate_weight_range(std::size_t weights_size) const {
                     "[NPU] ORC weight offset/size out of range");
 }
 
+bool Const::is_shared() const {
+    return m_weight_sharing_ctx != nullptr;
+}
+
+ov::weight_sharing::WeightBuffer Const::lock_shared_source() const {
+    NPUW_ASSERT(is_shared());
+    auto source = lock_context_source(*m_weight_sharing_ctx, m_source_id);
+    NPUW_ASSERT(source && "The source of a shared weight has been released");
+    return source;
+}
+
+ov::Tensor Const::shared_view() const {
+    // The view does not own its source: the owner of the shared sources (e.g. LLMCompiledModel) keeps it alive
+    // as long as the weights bank, see rule 1 of the plan.
+    const auto meta = find_context_meta(*m_weight_sharing_ctx, m_source_id, m_constant_id);
+    NPUW_ASSERT(meta && "A shared weight is not registered in its context anymore");
+    const auto source = lock_shared_source();
+    return ov::Tensor(m_cached_type, m_cached_shape, source->data_as<char>() + meta->m_offset);
+}
+
+std::shared_ptr<ov::weight_sharing::Context> Const::get_weight_sharing_ctx() const {
+    if (!is_shared()) {
+        return nullptr;
+    }
+    const auto meta = find_context_meta(*m_weight_sharing_ctx, m_source_id, m_constant_id);
+    NPUW_ASSERT(meta && "A shared weight is not registered in its context anymore");
+    auto constant_ctx = std::make_shared<ov::weight_sharing::Context>();
+    constant_ctx->m_weight_registry[m_source_id].emplace(m_constant_id, *meta);
+    // Keep the source in the same registry as in the context of the Const
+    for (const auto& [from, to] :
+         {std::make_pair(&m_weight_sharing_ctx->m_cache_sources, &constant_ctx->m_cache_sources),
+          std::make_pair(&m_weight_sharing_ctx->m_runtime_sources, &constant_ctx->m_runtime_sources)}) {
+        if (const auto it = from->find(m_source_id); it != from->end() && !it->second.m_weights.expired()) {
+            to->emplace(m_source_id, it->second);
+            return constant_ctx;
+        }
+    }
+    NPUW_ASSERT(false && "The source of a shared weight has been released");
+    return nullptr;
+}
+
 ov::Tensor Const::eval() const {
+    if (is_shared()) {
+        return shared_view();
+    }
+
     if (m_node) {
         return ov::npuw::util::copy_tensor_from_const(m_node);
     }
@@ -115,6 +217,10 @@ ov::Tensor Const::eval() const {
 }
 
 LazyTensor::Meta Const::eval_meta() const {
+    if (is_shared()) {
+        return {m_cached_shape, m_cached_type};
+    }
+
     if (m_node) {
         return {m_node->get_shape(), m_node->get_element_type()};
     }
@@ -556,11 +662,19 @@ void Const::serialize(ov::npuw::orc::Stream& stream) {
         m_cached_type = ov::element::Type(type_str);
     }
 
-    bool contains_weight = static_cast<bool>(m_copied_if_not_in_model);
+    ov::Tensor weight_to_write;
+    if (stream.output()) {
+        weight_to_write = m_copied_if_not_in_model;
+        if (!weight_to_write && is_shared() && !m_has_weightless_cache_attr) {
+            // A shared constant not present in the weights file keeps no copy (see the constructor): write the view
+            weight_to_write = shared_view();
+        }
+    }
+    bool contains_weight = static_cast<bool>(weight_to_write);
     stream & contains_weight;
     if (contains_weight) {
         if (stream.output()) {
-            stream & m_copied_if_not_in_model;
+            stream & weight_to_write;
             m_copied_if_not_in_model = ov::Tensor();
         } else {
             stream & m_read_from_bin;
@@ -780,8 +894,9 @@ void LazyTensorImpl::detach() {
                m_transform);
 }
 
-LazyTensor::LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr)
-    : m_impl(std::make_shared<LazyTensorImpl>(op::Const(const_ptr))) {}
+LazyTensor::LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr,
+                       const std::shared_ptr<ov::weight_sharing::Context>& weight_sharing_ctx)
+    : m_impl(std::make_shared<LazyTensorImpl>(op::Const(const_ptr, weight_sharing_ctx))) {}
 LazyTensor::LazyTensor(const std::vector<LazyTensor>& to_concat, const std::size_t axis)
     : m_impl(std::make_shared<LazyTensorImpl>(op::Concat(to_concat, axis))) {}
 LazyTensor::LazyTensor(const LazyTensor& cw,
@@ -872,6 +987,17 @@ void LazyTensor::detach() {
     if (m_impl) {
         m_impl->detach();
     }
+}
+
+std::shared_ptr<ov::weight_sharing::Context> LazyTensor::get_weight_sharing_ctx() const {
+    if (!m_impl) {
+        return nullptr;
+    }
+    // Only a LazyTensor which *is* a shared Const answers: a transformation of shared Consts is a new tensor
+    if (const auto* constant = std::get_if<op::Const>(&m_impl->m_transform)) {
+        return constant->get_weight_sharing_ctx();
+    }
+    return nullptr;
 }
 
 std::size_t LazyTensor::Hash::operator()(const LazyTensor& lt) const {

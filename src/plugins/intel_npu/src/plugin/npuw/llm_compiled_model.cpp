@@ -61,6 +61,7 @@
 #include "partitioning/patterns/pre_compute.hpp"
 #include "partitioning/patterns/sdpa.hpp"
 #include "serialization.hpp"
+#include "shared_weights_producer.hpp"
 #include "transformations/convert_precision.hpp"
 #include "util.hpp"
 #include "whisper/prepare_whisper_model.hpp"
@@ -204,6 +205,14 @@ void assign_model_sharing_context_for_bank(
     }
 
     config[ov::internal::model_sharing_context.name()] = shared_ctxs[bank_name];
+}
+
+// Gives the context of the shared weights (SHARED_WEIGHTS) to a stage, separately from the context of its weights bank
+void assign_shared_weights_context(ov::AnyMap& config,
+                                   const std::shared_ptr<ov::weight_sharing::Context>& shared_weights_ctx) {
+    if (shared_weights_ctx) {
+        config[ov::npuw::shared_weights_context_key] = shared_weights_ctx;
+    }
 }
 
 ov::AnyMap get_default_prefill_config(const std::shared_ptr<ov::Model>& model, const std::optional<NPUDesc>& npudesc) {
@@ -747,6 +756,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     split_llm_properties(properties, npuw_llm_props, other_props);
     const auto npudesc = extract_npu_descriptor(plugin, other_props);
     auto use_eagle_key = pop_option(other_props, std::string("NPUW_EAGLE"));
+    // Devices sharing the weights of the model (e.g. "NPU,GPU"); consumed here, not passed to the stages
+    auto shared_weights_opt = pop_option(other_props, std::string("SHARED_WEIGHTS"));
 
     // Remove map-valued section configs before m_cfg.update(any_copy(...)), since Config expects string options.
     auto prefill_config_opt = pop_option(npuw_llm_props, std::string("NPUW_LLM_PREFILL_CONFIG"));
@@ -860,6 +871,23 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         OPENVINO_ASSERT(m_prefill_chunk_size != 1 || other_dynamic_outputs.empty(),
                         "NPUW_LLM_PREFILL_CHUNK_SIZE=1 is not supported together with non-logits outputs. "
                         "Please use a larger chunk size.");
+    }
+
+    if (shared_weights_opt.has_value()) {
+        // Mutate the model passed to LLMCompiledModel (a clone owned by the plugin) before any stage clone, so that
+        // every stage shares the same constants backed by the shared sources. Constants already page-aligned in a
+        // mapped weights file are registered as they are, the others are copied into page-aligned sources.
+        LOG_DEBUG("Assigning shared weights to the model.");
+        m_shared_weights =
+            ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(model, *shared_weights_opt);
+        if (m_shared_weights.context) {
+            // The cache sources are the mappings: resolve them while the model (their constants) is still alive
+            for (const auto& [source_id, mapped_source] : m_shared_weights.context->m_cache_sources) {
+                if (auto mapped_buffer = mapped_source.m_weights.lock()) {
+                    m_mapped_weight_sources.emplace(source_id, std::move(mapped_buffer));
+                }
+            }
+        }
     }
 
     LOG_DEBUG("Creating kvcache model as clone of passed one.");
@@ -1339,6 +1367,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     LOG_INFO("Prefill config accepts the unique weights bank: " << (prefill_applied ? "yes" : "no")
                                                                 << ", bank name: " << prefill_bank_name);
     assign_model_sharing_context_for_bank(prefill_config, prefill_bank_name, shared_weight_ctx_per_bank);
+    // The context of the shared weights is separate from the context of the bank: the bank merges into its own
+    // context only the shared weights it stores
+    assign_shared_weights_context(prefill_config, m_shared_weights.context);
 
     // Do the same for the generate config to ensure consistent context assignment across submodels.
     auto [generate_applied, generate_bank_name] =
@@ -1346,6 +1377,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     LOG_INFO("Generate config accepts the unique weights bank: " << (generate_applied ? "yes" : "no")
                                                                  << ", bank name: " << generate_bank_name);
     assign_model_sharing_context_for_bank(generate_config, generate_bank_name, shared_weight_ctx_per_bank);
+    assign_shared_weights_context(generate_config, m_shared_weights.context);
     LOG_VERB("Create an OV Weight Sharing Context for weights bank: " << weights_bank_name);
 
     // Handle attention hints. FIXME: Maybe it makes sense to make those
@@ -1624,6 +1656,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         LOG_INFO("LM Head config accepts the unique weights bank: " << (lm_head_applied ? "yes" : "no")
                                                                     << ", bank name: " << lm_head_bank_name);
         assign_model_sharing_context_for_bank(lm_head_config, lm_head_bank_name, shared_weight_ctx_per_bank);
+        assign_shared_weights_context(lm_head_config, m_shared_weights.context);
         m_lm_head_compiled = m_compiled_model_factory(lm_head_model, plugin, lm_head_config);
         NPUW_ASSERT(m_lm_head_compiled);
     }
