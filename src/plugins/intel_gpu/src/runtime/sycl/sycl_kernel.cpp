@@ -213,6 +213,7 @@ void sycl_kernel::launch(::sycl::handler& cgh,
 }
 
 void sycl_kernel::create_kernels(const ::sycl::context& ctx,
+                                 const ::sycl::device& device,
                                  std::shared_ptr<const std::vector<std::byte>> spirv_binary,
                                  std::shared_ptr<const std::string> build_log,
                                  std::vector<kernel::ptr>& out) {
@@ -237,7 +238,9 @@ void sycl_kernel::create_kernels(const ::sycl::context& ctx,
         auto src_bundle = syclex::create_kernel_bundle_from_source(ctx,
                                                                    syclex::source_language::spirv,
                                                                    *spirv_binary);
-        auto exec_bundle = syclex::build(src_bundle);
+        // The SPIR-V is generated for the IP version of this device, and the context may hold other devices
+        // when it is shared by the application, so the bundle is built for this device only.
+        auto exec_bundle = syclex::build(src_bundle, std::vector<::sycl::device>{device});
 
         for (const auto& kernel_name : kernel_names) {
             ::sycl::kernel k = exec_bundle.ext_oneapi_get_kernel(kernel_name);

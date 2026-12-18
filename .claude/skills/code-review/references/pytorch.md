@@ -25,6 +25,28 @@ passes, decoders, and conversion tests.
   symbolic shape calculations into example-input constants, or reorder user
   inputs, parameters, buffers, and flattened container outputs.
 
+## Node naming
+
+- Every node a translator or `NodeContext`-aware helper adds to the graph,
+  including helper subgraphs (bounds, shapes, type conversions, loop/if body
+  ops), must pass through `context.mark_node` (or `mark_nodes`/`mark_output`).
+  The decoder's `mark_node` sets the scoped friendly name
+  (`__module.<path>/aten::<op>/<Type>` for TorchScript,
+  `<module path>/<node>/aten.<op>/<Type>` for FX/`torch.export`); nothing names
+  unmarked nodes later, so they keep auto-generated names such as
+  `Subtract_42`. Name-based tooling (NNCF ignored scopes, debugging, accuracy
+  dumps) then cannot attribute them to a module. Flag new `make_shared` nodes
+  that are neither wrapped nor marked later; marking only the final node does
+  not mark its inputs.
+- Helpers that create nodes should take `const NodeContext&` and mark them.
+  Context-free helpers shared with frontend transformations are an exception
+  and should set names deliberately.
+- For readability, create each node on its own line and pass named variables
+  to the consumer instead of nesting `make_shared`, `Constant::create`, or
+  node-creating helpers (e.g. type conversions) inside another node's
+  constructor or call arguments. Nested creation also makes a missing
+  `mark_node` on the inner node easy to overlook.
+
 ## Type alignment
 
 - Reuse [promotion helpers](../../../../src/frontends/pytorch/src/utils.cpp)

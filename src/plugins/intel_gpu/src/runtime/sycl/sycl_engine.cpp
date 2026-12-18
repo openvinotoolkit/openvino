@@ -209,7 +209,17 @@ memory::ptr sycl_engine::reinterpret_handle(const layout& new_layout, shared_mem
             OPENVINO_THROW("[GPU] SYCL runtime does not support shared_mem_dxbuffer");
 #endif
         } else if (params.mem_type == shared_mem_type::shared_mem_buffer) {
-            OPENVINO_NOT_IMPLEMENTED;
+            // For the SYCL runtime a shared buffer handle is a pointer to a ::sycl::buffer<std::byte, 1>. The memory
+            // object keeps its own copy of the buffer, which refers to the same storage as the user's one.
+            const auto* user_buffer = static_cast<const ::sycl::buffer<std::byte, 1>*>(params.mem);
+            OPENVINO_ASSERT(user_buffer != nullptr, "[GPU] Can't share a SYCL buffer as the user handle is nullptr");
+            OPENVINO_ASSERT(user_buffer->byte_size() >= new_layout.bytes_count(),
+                            "[GPU] The shared SYCL buffer is too small: ",
+                            user_buffer->byte_size(),
+                            " bytes are given, but ",
+                            new_layout.bytes_count(),
+                            " bytes are required");
+            return std::make_shared<sycl::gpu_buffer>(this, new_layout, *user_buffer, nullptr);
         } else if (params.mem_type == shared_mem_type::shared_mem_usm) {
             auto alloc_type = gpu_usm::detect_allocation_type(this, params.mem);
             OPENVINO_ASSERT(memory_capabilities::is_usm_type(alloc_type),
