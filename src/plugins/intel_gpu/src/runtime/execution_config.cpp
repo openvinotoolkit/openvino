@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "intel_gpu/op/gated_delta_net_replay.hpp"
 #include "intel_gpu/op/gated_residual.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
 #include "intel_gpu/op/kv_cache.hpp"
@@ -96,7 +97,7 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
     }
 
     if (ov::is_type<ov::op::internal::GatedDeltaNet>(op) || ov::is_type<ov::op::internal::SelectiveSSM>(op) ||
-        ov::is_type<ov::op::internal::PagedSelectiveSSM>(op)) {
+        ov::is_type<ov::op::internal::PagedSelectiveSSM>(op) || ov::is_type<ov::intel_gpu::op::GatedDeltaNetReplay>(op)) {
         return true;
     }
 

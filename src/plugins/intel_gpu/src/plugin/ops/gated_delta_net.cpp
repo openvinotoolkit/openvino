@@ -6,16 +6,13 @@
 
 #include <intel_gpu/primitives/gated_delta_net.hpp>
 
+#include "intel_gpu/op/gated_delta_net_replay.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 
-namespace ov {
-namespace op {
-namespace internal {
-using GatedDeltaNet = ov::op::internal::GatedDeltaNet;
-}  // namespace internal
-}  // namespace op
-}  // namespace ov
+namespace ov::op::internal {
+using ov::intel_gpu::op::GatedDeltaNetReplay;
+}  // namespace ov::op::internal
 
 namespace ov::intel_gpu {
 
@@ -61,6 +58,15 @@ static void CreateGatedDeltaNetOp(ProgramBuilder& p, const std::shared_ptr<ov::o
     p.add_primitive(*op, gated_delta_net_prim);
 }
 
+static void CreateGatedDeltaNetReplayOp(ProgramBuilder& p, const std::shared_ptr<op::GatedDeltaNetReplay>& op) {
+    validate_inputs_count(op, {12});
+    cldnn::gated_delta_net prim(layer_type_name_ID(op), p.GetInputInfo(op));
+    prim.grouped_heads = op->get_grouped_heads();
+    prim.num_outputs = op->get_output_size();
+    p.add_primitive(*op, prim);
+}
+
 REGISTER_FACTORY_IMPL(internal, GatedDeltaNet);
+REGISTER_FACTORY_IMPL(internal, GatedDeltaNetReplay);
 
 }  // namespace ov::intel_gpu
