@@ -55,6 +55,9 @@ static void scatter_update_exact(const char* input_data,
                                  const Shape& indices_shape) {
     const size_t data_count = shape_size(data_shape);
     if (data_count == 0) {
+        for (size_t k = 0; k < shape_size(indices_shape); ++k) {
+            check_scatter_update_index(indices[k], axis_pos, data_shape[axis_pos]);
+        }
         return;
     }
     std::memcpy(out_buf, input_data, elem_size * data_count);

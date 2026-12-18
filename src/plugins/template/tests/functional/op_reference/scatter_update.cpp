@@ -594,7 +594,23 @@ INSTANTIATE_TEST_SUITE_P(
                       std::vector<int64_t>{1, static_cast<int64_t>(std::numeric_limits<int64_t>::max())}})
             .updates({{1, 2, 3}, ov::element::f32, std::vector<float>{1.0f, 1.1f, 1.2f, 2.0f, 2.1f, 2.2f}})
             .axis({{1}, ov::element::i64, std::vector<int64_t>{0}})
-            .expected({{3, 3}, ov::element::f32, std::vector<float>{0, 0, 0, 0, 0, 0, 0, 0, 0}})),
+            .expected({{3, 3}, ov::element::f32, std::vector<float>{0, 0, 0, 0, 0, 0, 0, 0, 0}}),
+        Builder{}
+            .data({{0}, ov::element::f32, std::vector<float>{}})
+            .indices({{1}, ov::element::i64, std::vector<int64_t>{0}})
+            .updates({{1}, ov::element::f32, std::vector<float>{1.0f}})
+            .axis({{1}, ov::element::i64, std::vector<int64_t>{0}})
+            .expected({{0}, ov::element::f32, std::vector<float>{}})),
     ReferenceScatterUpdate6LayerNegativeTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScatterUpdate_empty_data_empty_indices,
+                         ReferenceScatterUpdate6LayerTest,
+                         ::testing::Values(Builder{}
+                                               .data({{0}, ov::element::f32, std::vector<float>{}})
+                                               .indices({{0}, ov::element::i64, std::vector<int64_t>{}})
+                                               .updates({{0}, ov::element::f32, std::vector<float>{}})
+                                               .axis({{1}, ov::element::i64, std::vector<int64_t>{0}})
+                                               .expected({{0}, ov::element::f32, std::vector<float>{}})),
+                         ReferenceScatterUpdate6LayerTest::getTestCaseName);
 
 }  // namespace reference_tests
