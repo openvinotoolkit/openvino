@@ -512,23 +512,29 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SameUnencryptedBlobAfterDecryption) {
 
 TEST_P(OVCompiledGraphImportExportTestNPU, SameEncryptedBlobViaExportAndManualFunctionCall) {
     ov::Core core;
-    std::stringstream unencrypted_blob_stream, encrypted_blob_stream;
+    std::stringstream plain_blob_stream, encrypted_blob_stream;
 
     auto model = ov::test::utils::make_conv_pool_relu();
-    // metadata is not encrypted, exclude it from blob
-    configuration.insert(ov::intel_npu::import_raw_blob(true));
-    configuration.insert(ov::intel_npu::export_raw_blob(true));
 
     configuration.insert(ov::intel_npu::defer_weights_load(true));
 
-    core.compile_model(model, target_device, configuration).export_model(unencrypted_blob_stream);
+    core.compile_model(model, target_device, configuration).export_model(plain_blob_stream);
     configuration.insert(ov::cache_encryption_callbacks(ov::EncryptionCallbacks{ov::util::codec_xor, nullptr}));
-    core.import_model(unencrypted_blob_stream, target_device, configuration).export_model(encrypted_blob_stream);
+    core.import_model(plain_blob_stream, target_device, configuration).export_model(encrypted_blob_stream);
 
-    std::string manual_encrypted_blob_str = ov::util::codec_xor(unencrypted_blob_stream.str());
-    std::string encrypted_blob_str = encrypted_blob_stream.str();
+    // Only the main schedule should be encrypted. Extract, manually encrypt, and then compare
+    const std::optional<ov::Tensor> plain_schedule = ov::test::utils::extractELFMainSchedule(plain_blob_stream);
+    ASSERT_TRUE(plain_schedule.has_value());
+    const std::optional<ov::Tensor> encrypted_schedule = ov::test::utils::extractELFMainSchedule(encrypted_blob_stream);
+    ASSERT_TRUE(encrypted_schedule.has_value());
 
-    ASSERT_EQ(manual_encrypted_blob_str, encrypted_blob_str);
+    std::string manually_encrypted_schedule(plain_schedule->data<const char>(), plain_schedule->get_byte_size());
+    manually_encrypted_schedule = ov::util::codec_xor(manually_encrypted_schedule);
+
+    ASSERT_EQ(encrypted_schedule->get_byte_size(), manually_encrypted_schedule.size());
+    ASSERT_TRUE(std::memcmp(encrypted_schedule->data(),
+                            manually_encrypted_schedule.data(),
+                            manually_encrypted_schedule.size()) == 0);
 }
 
 TEST_P(OVCompiledGraphImportExportTestNPU, DifferentSizesOfEncryptedVsDecryptedBlobWorks) {
