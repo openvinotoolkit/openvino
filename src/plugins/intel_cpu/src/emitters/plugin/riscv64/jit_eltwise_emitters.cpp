@@ -738,10 +738,13 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     h->vmflt_vf(mask_vreg(), src, ln_flt_min_f);
     h->vmv1r_v(zero_mask, mask_vreg());  // save mask
 
-    h->vfmax_vf(dst, src, ln_flt_min_f);
-
+    // Clamp to [log(FLT_MIN), log(FLT_MAX)] into aux1, then restore NaN lanes from src because RVV vfmin/vfmax
+    // return the numeric operand when the other operand is NaN.
+    h->vfmax_vf(aux1, src, ln_flt_min_f);
     load_table_val("ln_flt_max_f", fp1);
-    h->vfmin_vf(dst, dst, fp1);
+    h->vfmin_vf(aux1, aux1, fp1);
+    h->vmfne_vv(mask_vreg(), src, src);
+    h->vmerge_vvm(dst, aux1, src);
 
     // keep dst = x for further computations
     h->vmv_v_v(aux0, dst);
@@ -766,6 +769,9 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     // x = x - fx * ln2
     load_table_val("ln2f", fp1);
     h->vfnmsac_vf(aux0, fp1, aux1);
+
+    // Restore the < log(FLT_MIN) predicate into mask_vreg() before aux2 (which aliases zero_mask) is overwritten.
+    h->vmv1r_v(mask_vreg(), zero_mask);  // pop mask
 
     // compute polynomial y = exp(r) into aux1, freeing aux0 afterwards
     FReg pol = fp1;
@@ -809,7 +815,6 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
 
     // set zeroes at those points which were < log(FLT_MIN)
     // Note: Xbyak doesn't support vmv_v_i with mask to set zero where masked
-    h->vmv1r_v(mask_vreg(), zero_mask);  // pop mask
     h->vand_vx(dst, dst, zero, VM::masked);
 
     // y = (y * 2^n2) * 2^n1
