@@ -96,6 +96,23 @@ TEST(MegakernelManifest, FirstKernelBarrierRange) {
     EXPECT_THAT(refusal([&] { parseManifest(with("\"12\"")); }), HasSubstr("first_kernel_barrier"));
 }
 
+TEST(MegakernelManifest, ANumberThatIsNotAnExactUnsignedIntegerIsRefused) {
+    const auto with = [](const std::string& value) {
+        return replaceFirst(fixtureJson(), R"("first_kernel_barrier":12)", R"("first_kernel_barrier":)" + value);
+    };
+    for (const char* number : {"12.0", "1.2e1", "1e1", "18446744073709551616", "4294967296"}) {
+        EXPECT_THAT(refusal([&] { parseManifest(with(number)); }), HasSubstr("first_kernel_barrier")) << number;
+    }
+}
+
+TEST(MegakernelManifest, ADuplicateKeyTakesTheLastValue) {
+    // nlohmann/json keeps the last of two equal keys
+    const auto twice = replaceFirst(fixtureJson(),
+                                    R"("first_kernel_barrier":12)",
+                                    R"("first_kernel_barrier":12,"first_kernel_barrier":0)");
+    EXPECT_EQ(parseManifest(twice).firstKernelBarrier, 0u);
+}
+
 TEST(MegakernelManifest, ALogitsHeadSmallerThanTheVocabularyIsRead) {
     const auto partial = replaceFirst(fixtureJson(), R"("max_tokens":16})", R"("max_tokens":16,"logits_rows":4})");
     const auto narrow = replaceAll(partial, R"("bytes":32})", R"("bytes":16})");

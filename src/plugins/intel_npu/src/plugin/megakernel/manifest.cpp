@@ -7,52 +7,62 @@
 #include <algorithm>
 #include <set>
 
-#include "megakernel/json.hpp"
+#include <nlohmann/json.hpp>
+
 #include "openvino/core/except.hpp"
 
 namespace intel_npu::megakernel {
 
 namespace {
 
-using json::value;
+using value = nlohmann::json;
 
 [[noreturn]] void bad(const std::string& field, const std::string& what) {
     OPENVINO_THROW("Megakernel: model.json: ", field, ": ", what);
 }
 
-// The json reader throws std::runtime_error; the caller wants the field in the message.
-template <class F>
-auto read(const std::string& field, F&& f) -> decltype(f()) {
-    try {
-        return f();
-    } catch (const std::runtime_error& e) {
-        bad(field, e.what());
-    }
-}
-
 const value& key(const value& v, const char* name, const std::string& field) {
-    if (!v.is(value::kind::object) || !v.has(name)) {
+    if (!v.is_object() || !v.contains(name)) {
         bad(field, std::string("missing \"") + name + "\"");
     }
     return v.at(name);
 }
 
-std::string text(const value& v, const std::string& field) {
-    return read(field, [&] {
-        return v.str();
-    });
+const value& array(const value& v, const std::string& field) {
+    if (!v.is_array()) {
+        bad(field, "must be an array");
+    }
+    return v;
 }
 
+const value& object(const value& v, const std::string& field) {
+    if (!v.is_object()) {
+        bad(field, "must be an object");
+    }
+    return v;
+}
+
+std::string text(const value& v, const std::string& field) {
+    if (!v.is_string()) {
+        bad(field, "must be a string");
+    }
+    return v.get<std::string>();
+}
+
+// An exact unsigned integer: a fraction, an exponent, a negative number or an overflow is not one.
 std::uint64_t u64(const value& v, const std::string& field) {
-    return read(field, [&] {
-        return v.u64();
-    });
+    if (!v.is_number_unsigned()) {
+        bad(field, "must be an unsigned integer");
+    }
+    return v.get<std::uint64_t>();
 }
 
 std::uint32_t u32(const value& v, const std::string& field) {
-    return read(field, [&] {
-        return v.u32();
-    });
+    const auto n = u64(v, field);
+    if (n > UINT32_MAX) {
+        bad(field, "exceeds 32 bits");
+    }
+    return static_cast<std::uint32_t>(n);
 }
 
 bool safeFileName(const std::string& name) {
@@ -80,7 +90,7 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
     std::set<std::string> names;
     std::set<std::string> binds;
     std::uint32_t end = 0;
-    for (const auto& f : key(v, "config", field).array()) {
+    for (const auto& f : array(key(v, "config", field), field + ".config")) {
         ConfigField c;
         c.name = text(key(f, "name", field + ".config"), field + ".config.name");
         const std::string cf = field + ".config." + c.name;
@@ -88,10 +98,10 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
         if (u32(key(f, "bytes", cf), cf + ".bytes") != 4) {
             bad(cf, "only 32-bit config fields are supported");
         }
-        if (f.has("bind")) {
+        if (f.contains("bind")) {
             c.bind = text(f.at("bind"), cf + ".bind");
         }
-        if (f.has("value")) {
+        if (f.contains("value")) {
             c.hasValue = true;
             c.value = u32(f.at("value"), cf + ".value");
             if (!c.bind.empty()) {
@@ -120,16 +130,16 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
     names.clear();
     std::set<std::string> ioBinds;
     int tables = 0;
-    for (const auto& p : key(v, "params", field).array()) {
+    for (const auto& p : array(key(v, "params", field), field + ".params")) {
         ParamDesc d;
         d.name = text(key(p, "name", field + ".params"), field + ".params.name");
         const std::string pf = field + ".params." + d.name;
         const auto role = text(key(p, "role", pf), pf + ".role");
         d.bytes = u64(key(p, "bytes", pf), pf + ".bytes");
-        if (p.has("dtype")) {
+        if (p.contains("dtype")) {
             d.dtype = text(p.at("dtype"), pf + ".dtype");
         }
-        if (p.has("external")) {
+        if (p.contains("external")) {
             bad(pf, "external parameters are not supported");
         }
         if (!names.insert(d.name).second) {
@@ -208,12 +218,13 @@ const ParamDesc* KernelDesc::ioBind(const std::string& bind) const {
 }
 
 Manifest parseManifest(const std::string& source) {
-    value root = read("document", [&] {
-        return value::parse(source);
-    });
-    if (!root.is(value::kind::object)) {
-        bad("document", "must be an object");
+    value root;
+    try {
+        root = value::parse(source);
+    } catch (const value::exception& e) {
+        bad("document", e.what());
     }
+    object(root, "document");
     if (text(key(root, "format", "format"), "format") != "npudsl-model") {
         bad("format", "is not npudsl-model");
     }
@@ -229,7 +240,7 @@ Manifest parseManifest(const std::string& source) {
     m.tiles = u32(key(target, "tiles", "target"), "target.tiles");
     m.shavesPerTile = u32(key(target, "shaves_per_tile", "target"), "target.shaves_per_tile");
     m.workers = u32(key(target, "workers", "target"), "target.workers");
-    if (target.has("cmx_budget_bytes")) {
+    if (target.contains("cmx_budget_bytes")) {
         m.cmxBudgetBytes = u32(target.at("cmx_budget_bytes"), "target.cmx_budget_bytes");
     }
     // Required: a package without it would hand the compiler every barrier and the kernels' own barrier writes would be
@@ -249,7 +260,7 @@ Manifest parseManifest(const std::string& source) {
     const auto& status = key(root, "status", "status");
     m.statusSlotBytes = u32(key(status, "slot_bytes", "status"), "status.slot_bytes");
     m.statusProfileBytes = u32(key(status, "profile_bytes", "status"), "status.profile_bytes");
-    if (status.has("trace_bytes")) {
+    if (status.contains("trace_bytes")) {
         m.statusTraceBytes = u32(status.at("trace_bytes"), "status.trace_bytes");
     }
     m.statusOk = u32(key(status, "ok", "status"), "status.ok");
@@ -265,22 +276,22 @@ Manifest parseManifest(const std::string& source) {
     if (m.vocab == 0 || m.maxSeq == 0 || m.maxTokens == 0 || m.vocab > INT32_MAX || m.maxSeq > INT32_MAX) {
         bad("limits", "vocab, max_seq and max_tokens must be 1..2^31-1");
     }
-    m.logitsRows = limits.has("logits_rows") ? u32(limits.at("logits_rows"), "limits.logits_rows") : m.vocab;
+    m.logitsRows = limits.contains("logits_rows") ? u32(limits.at("logits_rows"), "limits.logits_rows") : m.vocab;
     if (m.logitsRows == 0 || m.logitsRows > m.vocab) {
         bad("limits.logits_rows", "must be 1..vocab");
     }
 
-    if (root.has("kv_source")) {
+    if (root.contains("kv_source")) {
         bad("kv_source", "layers that share a KV cache are not supported");
     }
-    if (root.has("pipeline")) {
+    if (root.contains("pipeline")) {
         const auto& pipeline = root.at("pipeline");
-        for (const auto& item : pipeline.object()) {
-            if (item.first != "type") {
-                bad("pipeline." + item.first, "is not supported (only a plain llm pipeline is)");
+        for (const auto& item : object(pipeline, "pipeline").items()) {
+            if (item.key() != "type") {
+                bad("pipeline." + item.key(), "is not supported (only a plain llm pipeline is)");
             }
         }
-        if (pipeline.has("type") && text(pipeline.at("type"), "pipeline.type") != "llm") {
+        if (pipeline.contains("type") && text(pipeline.at("type"), "pipeline.type") != "llm") {
             bad("pipeline.type", "only llm is supported");
         }
     }
@@ -293,11 +304,11 @@ Manifest parseManifest(const std::string& source) {
         bad("table.header_words", "must be 1..64");
     }
     std::set<std::string> columnNames;
-    for (const auto& c : key(table, "columns", "table").array()) {
+    for (const auto& c : array(key(table, "columns", "table"), "table.columns")) {
         PerLayerDesc d;
         d.name = text(key(c, "name", "table.columns"), "table.columns.name");
         const std::string cf = "table.columns." + d.name;
-        if (c.has("kind") || c.has("positions")) {
+        if (c.contains("kind") || c.contains("positions")) {
             bad(cf, "a column of one layer kind, or a positional state, is not supported");
         }
         const auto kind = text(key(c, "role", cf), cf + ".role");
@@ -312,7 +323,7 @@ Manifest parseManifest(const std::string& source) {
         if (d.bytes == 0) {
             bad(cf + ".bytes", "must be nonzero");
         }
-        if (c.has("pages")) {
+        if (c.contains("pages")) {
             const std::string pf = cf + ".pages";
             if (d.kind != PerLayerKind::State) {
                 bad(pf, "only a state column has pages");
@@ -352,12 +363,12 @@ Manifest parseManifest(const std::string& source) {
     std::map<std::string, std::size_t> kindIndex;
     std::set<std::uint32_t> kindIds;
     std::set<std::size_t> owned;
-    for (const auto& k : key(root, "kinds", "kinds").array()) {
+    for (const auto& k : array(key(root, "kinds", "kinds"), "kinds")) {
         LayerKindDesc d;
         d.name = text(key(k, "name", "kinds"), "kinds.name");
         const std::string kf = "kinds." + d.name;
         d.id = u32(key(k, "id", kf), kf + ".id");
-        if (k.has("table") || k.has("header") || k.has("file_tag")) {
+        if (k.contains("table") || k.contains("header") || k.contains("file_tag")) {
             bad(kf, "a kind with its own table, header or file tag is not supported");
         }
         if (!kindIndex.emplace(d.name, m.layerKinds.size()).second) {
@@ -367,7 +378,7 @@ Manifest parseManifest(const std::string& source) {
             bad(kf + ".id", "duplicate kind id");
         }
         std::set<std::size_t> seen;
-        for (const auto& c : key(k, "columns", kf).array()) {
+        for (const auto& c : array(key(k, "columns", kf), kf + ".columns")) {
             const auto name = text(c, kf + ".columns");
             const auto it = std::find_if(m.perLayer.begin(), m.perLayer.end(), [&](const PerLayerDesc& column) {
                 return column.name == name;
@@ -392,7 +403,7 @@ Manifest parseManifest(const std::string& source) {
             bad("table.columns." + m.perLayer[c].name, "no layer kind owns it");
         }
     }
-    for (const auto& layer : key(root, "layers", "layers").array()) {
+    for (const auto& layer : array(key(root, "layers", "layers"), "layers")) {
         const auto name = text(layer, "layers");
         const auto it = kindIndex.find(name);
         if (it == kindIndex.end()) {
@@ -405,9 +416,9 @@ Manifest parseManifest(const std::string& source) {
     }
 
     const auto& kernels = key(root, "kernels", "kernels");
-    for (const auto& item : kernels.object()) {
-        if (item.first != "decode" && item.first != "prefill") {
-            bad("kernels." + item.first, "only decode and prefill kernels are supported");
+    for (const auto& item : object(kernels, "kernels").items()) {
+        if (item.key() != "decode" && item.key() != "prefill") {
+            bad("kernels." + item.key(), "only decode and prefill kernels are supported");
         }
     }
     m.decode = parseKernel(key(kernels, "decode", "kernels"), "kernels.decode", m);
@@ -466,7 +477,7 @@ Manifest parseManifest(const std::string& source) {
 
     const auto& package = key(root, "package", "package");
     for (const char* unsupported : {"kinds", "global_files", "generated", "shared_index", "prefix"}) {
-        if (package.has(unsupported)) {
+        if (package.contains(unsupported)) {
             bad(std::string("package.") + unsupported, "is not supported");
         }
     }
@@ -474,7 +485,7 @@ Manifest parseManifest(const std::string& source) {
     p.index = text(key(package, "index", "package"), "package.index");
     p.globals = text(key(package, "globals", "package"), "package.globals");
     p.alignment = u64(key(package, "alignment", "package"), "package.alignment");
-    for (const auto& f : key(package, "layers", "package").array()) {
+    for (const auto& f : array(key(package, "layers", "package"), "package.layers")) {
         p.layers.push_back(text(f, "package.layers"));
     }
     if (p.layers.size() != m.layers.size()) {

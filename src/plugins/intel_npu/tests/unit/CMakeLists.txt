@@ -26,7 +26,10 @@ set(MANDATORY_UNIT_TESTS_LIBS
 )
 
 set(OV_NPU_UNIT_TEST_MEGAKERNEL_OBJECT_FILES)
+set(OV_NPU_UNIT_TEST_MEGAKERNEL_INCLUDES)
 if(ENABLE_INTEL_NPU_MEGAKERNEL)
+    set(OV_NPU_UNIT_TEST_MEGAKERNEL_INCLUDES
+        $<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>)
     set(OV_NPU_UNIT_TEST_MEGAKERNEL_OBJECT_FILES
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package.cpp
@@ -55,6 +58,7 @@ ov_add_test_target(
             ${OpenVINO_SOURCE_DIR}/thirdparty/level_zero/level-zero
             ${OpenVINO_SOURCE_DIR}/thirdparty/level_zero/level-zero/include
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/utils/src/vm_runtime/vm_runtime/src/utils
+            ${OV_NPU_UNIT_TEST_MEGAKERNEL_INCLUDES}
         OBJECT_FILES
             # plugin/src
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/executor.cpp

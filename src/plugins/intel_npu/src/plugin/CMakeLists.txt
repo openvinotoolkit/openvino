@@ -32,6 +32,11 @@ if(ENABLE_INTEL_NPU_MEGAKERNEL)
         message(FATAL_ERROR "ENABLE_INTEL_NPU_MEGAKERNEL: set NPU_KERNEL_WRAPPER_INCLUDE to the generic_compute directory with kernel_wrapper_defines.hpp")
     endif()
     target_include_directories(${TARGET_NAME} SYSTEM PRIVATE "${NPU_KERNEL_WRAPPER_INCLUDE}")
+
+    # model.json is read with nlohmann/json (header-only: its include directory, not a link dependency, so the static
+    # plugin export does not need it installed)
+    target_include_directories(${TARGET_NAME} SYSTEM PRIVATE
+        $<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>)
 endif()
 
 set_target_properties(${TARGET_NAME} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})
