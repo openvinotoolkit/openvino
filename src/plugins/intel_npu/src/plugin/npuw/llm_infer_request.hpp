@@ -100,6 +100,7 @@ protected:
                                ov::SoPtr<ov::ITensor> position_ids,
                                ov::SoPtr<ov::ITensor> token_type_ids,
                                ov::SoPtr<ov::ITensor> per_layer_inputs,
+                               ov::SoPtr<ov::ITensor> ngram_embeddings,
                                ov::SoPtr<ov::ITensor> visual_pos_masks,
                                ov::SoPtr<ov::ITensor> deepstack_visual_embeds);
     PrefixCachingHelper* get_prefix_caching_helper(const ov::SoPtr<ov::ITensor>& position_ids);
@@ -115,6 +116,7 @@ protected:
                              ov::SoPtr<ov::ITensor> position_ids,
                              ov::SoPtr<ov::ITensor> token_type_ids,
                              ov::SoPtr<ov::ITensor> per_layer_inputs,
+                             ov::SoPtr<ov::ITensor> ngram_embeddings,
                              ov::SoPtr<ov::ITensor> visual_pos_masks,
                              ov::SoPtr<ov::ITensor> deepstack_visual_embeds);
 
@@ -123,13 +125,15 @@ protected:
                        ov::SoPtr<ov::ITensor> position_ids,
                        ov::SoPtr<ov::ITensor> token_type_ids,
                        ov::SoPtr<ov::ITensor> per_layer_inputs,
+                       ov::SoPtr<ov::ITensor> ngram_embeddings,
                        ov::SoPtr<ov::ITensor> visual_pos_masks,
                        ov::SoPtr<ov::ITensor> deepstack_visual_embeds);
 
     void infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                         ov::SoPtr<ov::ITensor> attention_mask,
                         ov::SoPtr<ov::ITensor> position_ids,
-                        ov::SoPtr<ov::ITensor> per_layer_inputs);
+                        ov::SoPtr<ov::ITensor> per_layer_inputs,
+                        ov::SoPtr<ov::ITensor> ngram_embeddings);
 
     // Picks the LongRoPE mode for this call from position_ids, points the stage's
     // npuw_lr_cos/npuw_lr_sin inputs at that mode's coefficients, and - when the choice
