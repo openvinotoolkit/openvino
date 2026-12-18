@@ -16,14 +16,6 @@ OpenVINO Release Notes
 
 
 
-Unreleased
-#############################################################################################
-
-* The GGUF frontend now keeps supported packed weights deferred by default. CPU, GPU, NPU,
-  and TEMPLATE lower them during model compilation. Direct ``Model::evaluate()`` decodes them
-  on demand. Third-party plugins that require a lowered graph should run
-  ``ov::pass::ConvertGGUFFileWeights`` before backend compilation.
-
 2026.5 - 30 November 2026
 #############################################################################################
 
