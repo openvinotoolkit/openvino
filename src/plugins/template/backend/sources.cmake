@@ -50,6 +50,7 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/extract_image_patches.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/fft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/gated_delta_net.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/gather_elements.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/gather_nd.cpp
@@ -119,6 +120,7 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/sign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/slice_scatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/softsign.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/dsa_prepare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_attention_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_fill_empty_rows.cpp

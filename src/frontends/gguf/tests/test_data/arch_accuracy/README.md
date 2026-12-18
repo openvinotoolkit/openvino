@@ -7,6 +7,12 @@ Embedding fixtures contain `embeddings` instead of `logits`, and cover causal/bi
 per-token output plus mean, first-token and last-token pooling.
 OpenVINO does not participate in reference generation.
 
+The two GLM5-Next fixtures use llama.cpp CPU at `ce045362e1b7d8ee0302c3f39da47a4e481c9e09`.
+Both use the canonical `glm5-next` oracle. The `glm5next` file replays the same weights with the
+legacy metadata prefix. A three-token prefill leaves a partial two-token pool, the next token
+completes it, and the final pair exercises sparse selection across cached and current blocks.
+The TEMPLATE plugin runs the hybrid MLA/KDA graph and repeats prefill after state reset.
+
 `eagle3-fc-q4_1` and `dflash-fc-q4_1` use packed Q4_1 FC weights with logical
 input width 96. Their integer zero points, binary-exact scales and Q8_0-representable
 hidden features isolate packed-weight geometry from requantization and reference
