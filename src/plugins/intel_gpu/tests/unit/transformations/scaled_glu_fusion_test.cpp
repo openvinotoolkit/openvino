@@ -128,7 +128,14 @@ TEST_F(ScaledGLUFusionTest, GateSecond) {
     model_ref = make_ref(shape, 1, 8.0F);
 }
 
-TEST_F(ScaledGLUFusionTest, Gelu) {
+// GluType::Gelu is the erf form of Gelu, as in ov::pass::GLUFusion.
+TEST_F(ScaledGLUFusionTest, GeluErf) {
+    const PartialShape shape{-1, 256};
+    model = make_scaled_glu(shape, 0, ov::op::v0::Constant::create(element::f16, Shape{}, {4.0F}), Act::GeluErf);
+    model_ref = make_ref(shape, 0, 4.0F, GluType::Gelu);
+}
+
+TEST_F(ScaledGLUFusionTest, GeluTanh) {
     const PartialShape shape{-1, 256};
     model = make_scaled_glu(shape, 0, ov::op::v0::Constant::create(element::f16, Shape{}, {4.0F}), Act::GeluTanh);
     model_ref = make_ref(shape, 0, 4.0F, GluType::Gelu_Tanh);
