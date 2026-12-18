@@ -545,8 +545,8 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     h->fmin(vmm_aux2.s, vmm_src.s, vmm_aux0.s);
 
     h->ld1r(vmm_aux0.s, table_val2("exp_ln_flt_min_f"));
-    // get mask of values lower than log(FLT_MIN) to zero them in the output
-    h->fcmgt(vmm_mask.s, vmm_src.s, vmm_aux0.s);
+    // get mask of values lower than log(FLT_MIN) (false for NaN and values >= log(FLT_MIN))
+    h->fcmgt(vmm_mask.s, vmm_aux0.s, vmm_src.s);
     h->fmax(vmm_dst.s, vmm_aux2.s, vmm_aux0.s);
 
     h->mov(vmm_aux1.b16, vmm_dst.b16);
@@ -599,12 +599,12 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     h->add(vmm_dst.s, vmm_dst.s, vmm_aux0.s);
     h->sqshl(vmm_dst.s, vmm_dst.s, n_mantissa_bits);  // 2^n2
 
-    // set zeroes at those points which were <= log(FLT_MIN) before multiplying by y (preserves NaN)
-    h->and_(vmm_dst.b16, vmm_mask.b16, vmm_dst.b16);
-
     // y = (y * 2^n2) * 2^n1
     h->fmul(vmm_dst.s, vmm_dst.s, vmm_aux2.s);
     h->fmul(vmm_dst.s, vmm_dst.s, vmm_aux1.s);
+
+    // set zeroes at those points which were < log(FLT_MIN); NaN lanes have mask=0 so they stay NaN
+    h->bic(vmm_dst.b16, vmm_dst.b16, vmm_mask.b16);
 }
 
 void jit_exp_emitter::register_table_entries() {
