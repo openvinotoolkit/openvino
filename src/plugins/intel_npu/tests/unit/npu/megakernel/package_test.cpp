@@ -182,5 +182,15 @@ TEST(MegakernelPackage, ADeviceThatCannotBeCreatedIsRefused) {
                 HasSubstr("the NPU is not there"));
 }
 
+TEST(MegakernelPackage, AKernelWithMoreParametersThanTheDeviceTakesIsRefusedAtLoad) {
+    TempPackage dir;
+    EXPECT_THAT(refusal([&] { Package(dir.path(), DeviceFactory([](const GraphSpec& spec) {
+                                         auto device = std::make_unique<MockDevice>(spec);
+                                         device->maxParams = 3;
+                                         return device;
+                                     })); }),
+                HasSubstr("kernel is launched with"));
+}
+
 }  // namespace
 }  // namespace intel_npu::megakernel::test

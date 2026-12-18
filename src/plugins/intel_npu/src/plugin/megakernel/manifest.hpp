@@ -47,6 +47,10 @@ struct KernelDesc {
 
     const ConfigField* configBind(const std::string& bind) const;
     const ParamDesc* ioBind(const std::string& bind) const;
+    // What a launch passes: the config block, the params, the status area.
+    std::size_t launchParameters() const {
+        return params.size() + 2;
+    }
 };
 
 // A paged state column (a KV cache): the column is the page directory, 2 u32 per page; a page is kBytes of K then

@@ -268,6 +268,10 @@ public:
                                               const std::uint8_t* elf,
                                               std::size_t size) override;
 
+    std::size_t maxParameters() const override {
+        return npu::KernelRuntimeMemory::kMaxParams;
+    }
+
 private:
     struct Allocation {
         ov::SoPtr<ov::ITensor> tensor;
@@ -367,6 +371,9 @@ public:
         m_device.release(m_runtime);
     }
 
+    // The wrapper's return code (KernelInOut::wrapperRetCode) is not read: the wrapper writes only 0 to it, and the output
+    // passes through a DMA concat, so a "not written" marker cannot be set beforehand. The kernel's status area says
+    // which SHAVE failed (TableContract::verifyStatus).
     void run(const std::vector<void*>& params) override {
         OPENVINO_ASSERT(params.size() <= npu::KernelRuntimeMemory::kMaxParams, "Megakernel: too many kernel parameters");
         for (std::size_t i = 0; i < params.size(); ++i) {

@@ -61,6 +61,7 @@ BoundKernel bindKernel(Package& package,
     const auto& m = package.manifest();
     BoundKernel bound;
     bound.desc = &kernel;
+    bound.params.reserve(kernel.launchParameters());
     bound.config = static_cast<std::uint8_t*>(allocate(std::max<std::uint32_t>(kernel.configBytes, 64)));
     bound.set("n_layers", m.nLayers());
     for (const auto& f : kernel.config) {

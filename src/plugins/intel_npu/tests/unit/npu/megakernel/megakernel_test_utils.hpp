@@ -230,7 +230,11 @@ public:
     const GraphSpec& spec() const override {
         return m_spec;
     }
+    std::size_t maxParameters() const override {
+        return maxParams;
+    }
 
+    std::size_t maxParams = 128;  // what the device takes in one launch
 private:
     struct Allocation {
         std::vector<std::uint8_t> storage;

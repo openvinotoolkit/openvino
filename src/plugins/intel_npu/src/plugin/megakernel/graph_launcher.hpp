@@ -64,6 +64,9 @@ public:
                                                       const std::uint8_t* elf,
                                                       std::size_t size) = 0;
 
+    // The most parameters a launch can pass to a kernel.
+    virtual std::size_t maxParameters() const = 0;
+
     virtual const GraphSpec& spec() const = 0;
 };
 

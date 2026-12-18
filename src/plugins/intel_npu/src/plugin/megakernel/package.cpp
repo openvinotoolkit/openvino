@@ -97,6 +97,13 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
     const auto& m = m_manifest;
     // Every kernel exists before gigabytes of weights are allocated.
     const auto elf = [&](const KernelDesc& kernel) {
+        OPENVINO_ASSERT(kernel.launchParameters() <= m_device->maxParameters(),
+                        "Megakernel: the ",
+                        kernel.name,
+                        " kernel is launched with ",
+                        kernel.launchParameters(),
+                        " parameters, the device takes at most ",
+                        m_device->maxParameters());
         const auto bytes = readKernel(directory, m, kernel);
         return m_device->createKernel(kernel.name, bytes.data(), bytes.size());
     };
