@@ -415,25 +415,20 @@ TEST(PrepareGGUFWeights, NativeDynamicQ8FcUpdatesRowsAndMatchesCompatibility) {
     check_native_q8_fc(true);
 }
 
-void check_native_k_quant_fc(element::Type weight_type,
-                             decltype(gguf::GGUF_TYPE_Q4_K) gguf_type,
-                             size_t block_bytes,
-                             bool dynamic = false,
-                             bool rank_four = false) {
-    Core core;
-    const auto devices = core.get_available_devices();
-    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
-        GTEST_SKIP() << "No OpenVINO GPU device";
-    }
+struct KQuantWeights {
+    std::shared_ptr<GGUFFileWeight> packed;
+    std::vector<float> dense;
+};
 
-    constexpr size_t channels = 3;
-    constexpr size_t width = 512;
+KQuantWeights make_k_quant_weights(element::Type weight_type,
+                                  decltype(gguf::GGUF_TYPE_Q4_K) gguf_type,
+                                  size_t block_bytes,
+                                  const Shape& weight_shape) {
     constexpr size_t block_elements = 256;
     constexpr size_t group_elements = 32;
     constexpr size_t groups = block_elements / group_elements;
-    const Shape weight_shape{channels, width};
-    std::vector<uint8_t> bytes(channels * width / block_elements * block_bytes);
-    std::vector<float> dense_weights(channels * width);
+    std::vector<float> dense_weights(shape_size(weight_shape));
+    std::vector<uint8_t> bytes(dense_weights.size() / block_elements * block_bytes);
     for (size_t block = 0; block < dense_weights.size() / block_elements; ++block) {
         auto* packed_block = bytes.data() + block * block_bytes;
         const auto scale = block % 2 == 0 ? 0.25f : 0.5f;
@@ -484,11 +479,28 @@ void check_native_k_quant_fc(element::Type weight_type,
     }
 
     const auto packed = std::make_shared<Constant>(weight_type, weight_shape, bytes.data());
-    const auto weight = std::make_shared<GGUFFileWeight>(packed, weight_shape, gguf_type, "k_quant.fc.weight");
+    return {std::make_shared<GGUFFileWeight>(packed, weight_shape, gguf_type, "k_quant.weight"),
+            std::move(dense_weights)};
+}
+
+void check_native_k_quant_fc(element::Type weight_type,
+                             decltype(gguf::GGUF_TYPE_Q4_K) gguf_type,
+                             size_t block_bytes,
+                             bool dynamic = false,
+                             bool rank_four = false) {
+    Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
+        GTEST_SKIP() << "No OpenVINO GPU device";
+    }
+
+    constexpr size_t channels = 3;
+    constexpr size_t width = 512;
+    const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, {channels, width});
     const auto activation_shape = rank_four ? PartialShape{2, 2, 3, width}
                                             : PartialShape{dynamic ? Dimension(1, -1) : Dimension(3), width};
     const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, activation_shape);
-    const auto projection = std::make_shared<ov::op::v0::MatMul>(activation, weight, false, true);
+    const auto projection = std::make_shared<ov::op::v0::MatMul>(activation, weights.packed, false, true);
     const auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{activation});
     ASSERT_TRUE(can_execute_native_gguf_weights(*model, true, true));
     ASSERT_TRUE(lower_native_gguf_weights(model));
@@ -523,7 +535,7 @@ void check_native_k_quant_fc(element::Type weight_type,
             for (size_t channel = 0; channel < channels; ++channel) {
                 float dot = 0.f;
                 for (size_t index = 0; index < width; ++index) {
-                    dot += activation_values[row * width + index] * dense_weights[channel * width + index];
+                    dot += activation_values[row * width + index] * weights.dense[channel * width + index];
                 }
                 EXPECT_FLOAT_EQ(values[row * channels + channel], dot) << "row=" << row << ", channel=" << channel;
             }
@@ -557,6 +569,78 @@ TEST(PrepareGGUFWeights, NativeDynamicQ5KFcUpdatesRowsAndMatchesIndependentFp32R
 
 TEST(PrepareGGUFWeights, NativeDynamicQ6KFcUpdatesRowsAndMatchesIndependentFp32Reference) {
     check_native_k_quant_fc(element::gguf_q6_k, gguf::GGUF_TYPE_Q6_K, 210, true);
+}
+
+void check_native_k_quant_gather(element::Type weight_type,
+                                 decltype(gguf::GGUF_TYPE_Q4_K) gguf_type,
+                                 size_t block_bytes) {
+    Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
+        GTEST_SKIP() << "No OpenVINO GPU device";
+    }
+
+    constexpr size_t vocab_size = 3;
+    constexpr size_t width = 512;
+    const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, {vocab_size, width});
+    const auto axis = Constant::create(element::i64, Shape{}, {0});
+    for (const bool dynamic : {false, true}) {
+        SCOPED_TRACE(dynamic);
+        const auto indices_type = dynamic ? element::i64 : element::i32;
+        const auto indices_shape = dynamic ? PartialShape{2, -1} : PartialShape{3};
+        const auto indices = std::make_shared<ov::op::v0::Parameter>(indices_type, indices_shape);
+        const auto gather = std::make_shared<ov::op::v8::Gather>(weights.packed, indices, axis);
+        const auto model = std::make_shared<Model>(OutputVector{gather}, ParameterVector{indices});
+        ASSERT_TRUE(can_execute_native_gguf_weights(*model, true, false));
+        ASSERT_TRUE(lower_native_gguf_weights(model));
+        auto request = core.compile_model(model, "GPU", ov::enable_profiling(true),
+                                          ov::hint::inference_precision(element::f32)).create_infer_request();
+        const auto input_shapes = dynamic ? std::vector<Shape>{{2, 1}, {2, 3}, {2, 2}} : std::vector<Shape>{{3}};
+        for (const auto& input_shape : input_shapes) {
+            Tensor input(indices_type, input_shape);
+            constexpr std::array<int64_t, 6> tokens{-1, 0, -2, 2, -3, 1};
+            for (size_t row = 0; row < input.get_size(); ++row) {
+                if (dynamic) {
+                    input.data<int64_t>()[row] = tokens[row];
+                } else {
+                    input.data<int32_t>()[row] = static_cast<int32_t>(tokens[row]);
+                }
+            }
+            request.set_input_tensor(input);
+            request.infer();
+            const auto profile = request.get_profiling_info();
+            EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
+                return entry.status == ProfilingInfo::Status::EXECUTED &&
+                       entry.exec_type.find("gather_gguf") != std::string::npos;
+            }));
+            const auto output = request.get_output_tensor();
+            auto output_shape = input_shape;
+            output_shape.push_back(width);
+            ASSERT_EQ(output.get_shape(), output_shape);
+            ASSERT_EQ(output.get_element_type(), element::f32);
+            const auto* values = output.data<const float>();
+            for (size_t row = 0; row < input.get_size(); ++row) {
+                const auto token = tokens[row] < 0 ? tokens[row] + static_cast<int64_t>(vocab_size) : tokens[row];
+                for (size_t column = 0; column < width; ++column) {
+                    const auto reference = float16(weights.dense[static_cast<size_t>(token) * width + column]);
+                    ASSERT_EQ(values[row * width + column], static_cast<float>(reference))
+                        << "row=" << row << ", column=" << column;
+                }
+            }
+        }
+    }
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KGatherMatchesIndependentReference) {
+    check_native_k_quant_gather(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144);
+}
+
+TEST(PrepareGGUFWeights, NativeQ5KGatherMatchesIndependentReference) {
+    check_native_k_quant_gather(element::gguf_q5_k, gguf::GGUF_TYPE_Q5_K, 176);
+}
+
+TEST(PrepareGGUFWeights, NativeQ6KGatherMatchesIndependentReference) {
+    check_native_k_quant_gather(element::gguf_q6_k, gguf::GGUF_TYPE_Q6_K, 210);
 }
 
 }  // namespace
