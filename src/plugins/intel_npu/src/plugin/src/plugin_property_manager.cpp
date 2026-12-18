@@ -63,10 +63,10 @@ ov::CompatibilityCheck validateCompatibilityDescriptor(const ov::SoPtr<intel_npu
         return ov::CompatibilityCheck::UNSUPPORTED;
     }
 
-    const auto descriptorView = metadata->get_compatibility_descriptor();
-    std::string compatibilityDescriptor = descriptorView.has_value() ? std::string(descriptorView.value()) : "";
+    // One descriptor per blob: several for a compiled model holding a blob for each device variant of its target
+    const std::vector<std::string> compatibilityDescriptors = metadata->get_compatibility_descriptors();
 
-    if (compatibilityDescriptor.empty()) {
+    if (compatibilityDescriptors.empty()) {
         return ov::CompatibilityCheck::NOT_APPLICABLE;
     }
 
@@ -75,20 +75,31 @@ ov::CompatibilityCheck validateCompatibilityDescriptor(const ov::SoPtr<intel_npu
     const auto device = backend->getDevice();
     const auto initStructs = backend->getInitStructs();
 
+    // The model is supported if any of its blobs is, as import picks one the device accepts
     if (device != nullptr && initStructs != nullptr && initStructs->getZeDrvApiVersion() >= ZE_MAKE_VERSION(1, 16)) {
-        auto result = device->validateCompatibilityDescriptor(compatibilityDescriptor);
-        return result ? ov::CompatibilityCheck::SUPPORTED : ov::CompatibilityCheck::UNSUPPORTED;
+        const bool supported = std::any_of(compatibilityDescriptors.begin(),
+                                           compatibilityDescriptors.end(),
+                                           [&device](const std::string& compatibilityDescriptor) {
+                                               return device->validateCompatibilityDescriptor(compatibilityDescriptor);
+                                           });
+        return supported ? ov::CompatibilityCheck::SUPPORTED : ov::CompatibilityCheck::UNSUPPORTED;
     }
 
-    // Fallback routed through the option support helper.
-    try {
-        const bool supported = optionSupportHelper.isOptionSupported(ov::intel_npu::CompilerType::PLUGIN,
-                                                                     ov::compatibility_check.name(),
-                                                                     std::make_optional(compatibilityDescriptor));
-        return supported ? ov::CompatibilityCheck::SUPPORTED : ov::CompatibilityCheck::UNSUPPORTED;
-    } catch (...) {
-        return ov::CompatibilityCheck::NOT_APPLICABLE;
+    // Fallback routed through the option support helper. A descriptor it cannot validate leaves the answer open,
+    // unless another one is supported.
+    bool undetermined = false;
+    for (const auto& compatibilityDescriptor : compatibilityDescriptors) {
+        try {
+            if (optionSupportHelper.isOptionSupported(ov::intel_npu::CompilerType::PLUGIN,
+                                                      ov::compatibility_check.name(),
+                                                      std::make_optional(compatibilityDescriptor))) {
+                return ov::CompatibilityCheck::SUPPORTED;
+            }
+        } catch (...) {
+            undetermined = true;
+        }
     }
+    return undetermined ? ov::CompatibilityCheck::NOT_APPLICABLE : ov::CompatibilityCheck::UNSUPPORTED;
 }
 
 // The compiler answers. It is created for an offline compilation, so neither the device descriptor nor the driver is
