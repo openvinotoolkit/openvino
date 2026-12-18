@@ -16,9 +16,30 @@ namespace ov::intel_gpu::ocl {
 namespace {
 
 constexpr size_t subgroup_size = 16;
-constexpr size_t prefill_rows = 256;
-constexpr size_t prefill_channels = 128;
-constexpr size_t prefill_subgroups = 16;
+
+struct PrefillTile {
+    size_t row_groups;
+    size_t token_groups;
+    size_t token_local;
+    size_t row_blocks;
+    bool large_grf;
+
+    constexpr size_t rows() const { return 8 * token_groups * token_local / row_blocks; }
+    constexpr size_t channels() const { return subgroup_size * row_groups * row_blocks; }
+};
+
+constexpr PrefillTile prefill_tile{4, 4, 16, 2, true};
+constexpr PrefillTile small_m_tile{2, 1, 4, 1, false};
+constexpr size_t small_m_threshold = 64;
+
+const PrefillTile& pick_prefill_tile(size_t rows) {
+    return rows <= small_m_threshold ? small_m_tile : prefill_tile;
+}
+
+bool use_prefill_tail(size_t rows) {
+    const auto tail = rows % prefill_tile.rows();
+    return rows > prefill_tile.rows() && rows <= 1024 && tail > 0 && tail <= 32;
+}
 
 const char* gguf_format_flag(element::Type type) {
     if (type == element::gguf_q8_0)
@@ -135,14 +156,16 @@ protected:
         jit.add(make_type_jit_constants("INPUT0", params.get_input_layout(0).data_type));
         jit.add(make_type_jit_constants("OUTPUT", params.get_output_layout(0).data_type));
         jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
-        jit.make("ROW_GROUPS", 4);
-        jit.make("TOKEN_GROUPS", 4);
-        jit.make("TOKEN_LOCAL", prefill_subgroups);
-        jit.make("ROW_BLOCKS", 2);
+        const auto rows = params.get_input_layout(0).get_shape()[0];
+        const auto& tile = pick_prefill_tile(rows);
+        jit.make("ROW_GROUPS", tile.row_groups);
+        jit.make("TOKEN_GROUPS", tile.token_groups);
+        jit.make("TOKEN_LOCAL", tile.token_local);
+        jit.make("ROW_BLOCKS", tile.row_blocks);
         jit.make("SLM_JBLK", 4);
         jit.make("PF_A", 1);
         jit.make("GG_N_BAND", 0);
-        jit.make("GG_SKIP_INACTIVE", 0);
+        jit.make("GG_SKIP_INACTIVE", use_prefill_tail(rows) ? 1 : 0);
         jit.make("GG_A_F32", 0);
         jit.make("GG_OUT_F32", 0);
         jit.make("GG_FMT_Q4_K", 1);
@@ -161,17 +184,22 @@ protected:
     }
 
     [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
-        return KernelGenerator::get_build_options(params) + " -cl-intel-256-GRF-per-thread";
+        auto options = KernelGenerator::get_build_options(params);
+        if (pick_prefill_tile(params.get_input_layout(0).get_shape()[0]).large_grf) {
+            options += " -cl-intel-256-GRF-per-thread";
+        }
+        return options;
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
             const auto activation = params.get_input_layout(0).get_shape();
             const auto weights = params.get_input_layout(1).get_shape();
-            kd.params.workGroups.global = {weights[0] / prefill_channels * subgroup_size,
-                                           activation[0] / prefill_rows * prefill_subgroups,
+            const auto& tile = pick_prefill_tile(activation[0]);
+            kd.params.workGroups.global = {weights[0] / tile.channels() * subgroup_size,
+                                           ((activation[0] + tile.rows() - 1) / tile.rows()) * tile.token_local,
                                            1};
-            kd.params.workGroups.local = {subgroup_size, prefill_subgroups, 1};
+            kd.params.workGroups.local = {subgroup_size, tile.token_local, 1};
             kd.params.scalars.clear();
             for (const auto value : {activation[0], weights[1], weights[0]}) {
                 cldnn::scalar_desc scalar{};
@@ -194,12 +222,18 @@ public:
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
         if (params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
-            if (params.get_input_layout(0).get_shape()[0] == 1) {
+            const auto rows = params.get_input_layout(0).get_shape()[0];
+            if (rows == 1) {
                 add_stage(q4k_decode, params);
                 _kernel_name = "fc_gguf_q4k_sg";
             } else {
                 add_stage(q4k_prefill, params);
                 _kernel_name = "fc_gguf_gemm_q4k";
+                if (rows <= small_m_threshold) {
+                    _kernel_name += "_small_m";
+                } else if (use_prefill_tail(rows)) {
+                    _kernel_name += "_tail";
+                }
             }
         } else {
             add_stage(fc, params);
@@ -224,7 +258,7 @@ public:
 
 bool can_execute_q4k_prefill(const cldnn::engine& engine, size_t rows, size_t channels, size_t width) {
     constexpr auto max_index = static_cast<size_t>(std::numeric_limits<int>::max());
-    if (rows == 0 || rows % prefill_rows != 0 || channels == 0 || channels % prefill_channels != 0 ||
+    if (rows <= 1 || channels == 0 || channels % prefill_tile.channels() != 0 ||
         width == 0 || width % element::gguf_q4_k.block_elem_count() != 0 ||
         channels > max_index / width || rows > max_index / std::max(width, channels)) {
         return false;
@@ -234,7 +268,7 @@ bool can_execute_q4k_prefill(const cldnn::engine& engine, size_t rows, size_t ch
     if (info.gfx_ver.major != 30 || !info.supports_fp16 || !info.supports_immad ||
         !info.supports_intel_required_subgroup_size || !info.supports_intel_subgroups ||
         !info.supports_intel_subgroups_short || !info.supports_intel_subgroups_char ||
-        info.max_work_group_size < subgroup_size * prefill_subgroups) {
+        info.max_work_group_size < subgroup_size * prefill_tile.token_local) {
         return false;
     }
     const auto device = std::dynamic_pointer_cast<cldnn::ocl::ocl_device>(engine.get_device());

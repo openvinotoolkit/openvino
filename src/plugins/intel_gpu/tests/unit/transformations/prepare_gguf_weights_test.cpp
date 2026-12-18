@@ -630,10 +630,23 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
     }
 
     constexpr size_t width = 512;
-    for (const size_t tiles : {1, 2}) {
-        SCOPED_TRACE(tiles);
-        const size_t rows = tiles * 256;
-        const size_t channels = tiles * 128;
+    struct PrefillCase {
+        size_t rows;
+        size_t channels;
+        const char* implementation;
+    };
+    for (const auto& test : {PrefillCase{2, 128, "fc_gguf_gemm_q4k_small_m__"},
+                             PrefillCase{33, 128, "fc_gguf_gemm_q4k_small_m__"},
+                             PrefillCase{64, 128, "fc_gguf_gemm_q4k_small_m__"},
+                             PrefillCase{65, 128, "fc_gguf_gemm_q4k__"},
+                             PrefillCase{256, 128, "fc_gguf_gemm_q4k__"},
+                             PrefillCase{288, 128, "fc_gguf_gemm_q4k_tail__"},
+                             PrefillCase{289, 128, "fc_gguf_gemm_q4k__"},
+                             PrefillCase{512, 256, "fc_gguf_gemm_q4k__"},
+                             PrefillCase{792, 128, "fc_gguf_gemm_q4k_tail__"},
+                             PrefillCase{1025, 128, "fc_gguf_gemm_q4k__"}}) {
+        const auto [rows, channels, expected_impl] = test;
+        SCOPED_TRACE(rows);
         const Shape weight_shape{channels, width};
         const auto weights = make_k_quant_weights(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
         const auto bytes = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
@@ -660,7 +673,7 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
         network.set_input_data("input", input);
         const auto output = network.execute().at("fc").get_memory();
         const auto implementation = network.get_implementation_info("fc");
-        ASSERT_TRUE(implementation.starts_with("fc_gguf_gemm_q4k__")) << implementation;
+        ASSERT_TRUE(implementation.starts_with(expected_impl)) << implementation;
         ASSERT_EQ(output->get_layout().data_type, element::f16);
         ASSERT_EQ(output->get_layout().get_shape(), (Shape{rows, channels}));
         const cldnn::mem_lock<ov::float16> values(output, network.get_stream());
@@ -674,11 +687,6 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
                     << "row=" << row << ", channel=" << channel;
             }
         }
-
-        cldnn::topology unsupported(
-            cldnn::input_layout("input", {PartialShape{2, width}, element::f16, cldnn::format::bfyx}),
-            cldnn::data("weights", shuffled), fc);
-        EXPECT_THROW(static_cast<void>(cldnn::network(engine, unsupported, config)), ov::Exception);
     }
 }
 
@@ -697,11 +705,13 @@ void check_native_q4k_shuffled_graph(bool with_gemm) {
         GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
     }
     const auto weights = make_k_quant_weights(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, {channels, width});
-    const auto row_counts = with_gemm ? std::vector<size_t>{1, 2, 256} : std::vector<size_t>{1, 2};
+    const auto row_counts = with_gemm ? std::vector<size_t>{1, 2, 33, 256, 280} : std::vector<size_t>{1, 2};
+    std::vector<Shape> input_shapes;
     ParameterVector parameters;
     OutputVector outputs;
     for (const auto rows : row_counts) {
-        auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{rows, width});
+        input_shapes.push_back(with_gemm && rows == 2 ? Shape{1, 1, rows, width} : Shape{rows, width});
+        auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, input_shapes.back());
         auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights.packed, false, true);
         projection->set_friendly_name("projection_" + std::to_string(rows));
         parameters.push_back(input);
@@ -712,18 +722,22 @@ void check_native_q4k_shuffled_graph(bool with_gemm) {
     ASSERT_TRUE(lower_native_gguf_weights(raw_model));
     ASSERT_TRUE(lower_native_gguf_weights(model, true, with_gemm ? &engine : nullptr));
     const auto decode_weights = model->get_results()[0]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1);
-    const auto prefill_weights = model->get_results()[1]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1);
+    const auto raw_output = model->get_results()[1]->get_input_node_shared_ptr(0);
+    const auto raw_fc = with_gemm ? raw_output->get_input_node_shared_ptr(0) : raw_output;
+    const auto prefill_weights = raw_fc->get_input_node_shared_ptr(1);
     EXPECT_EQ(decode_weights->get_rt_info().count(gguf_shuffle_pending), 1u);
     EXPECT_EQ(prefill_weights, weights.packed->get_input_node_shared_ptr(0));
     EXPECT_EQ(prefill_weights->get_rt_info().count(gguf_shuffle_pending), 0u);
     if (with_gemm) {
-        const auto output_convert = model->get_results()[2]->get_input_node_shared_ptr(0);
-        const auto gemm = as_type_ptr<op::FullyConnectedCompressed>(output_convert->get_input_node_shared_ptr(0));
-        ASSERT_TRUE(gemm);
-        EXPECT_EQ(gemm->get_input_node_shared_ptr(1), decode_weights);
-        EXPECT_EQ(gemm->get_input_element_type(0), element::f16);
-        EXPECT_EQ(gemm->get_output_element_type(0), element::f16);
-        EXPECT_EQ(output_convert->get_output_element_type(0), element::f32);
+        for (size_t port = 2; port < row_counts.size(); ++port) {
+            const auto output_convert = model->get_results()[port]->get_input_node_shared_ptr(0);
+            const auto gemm = as_type_ptr<op::FullyConnectedCompressed>(output_convert->get_input_node_shared_ptr(0));
+            ASSERT_TRUE(gemm);
+            EXPECT_EQ(gemm->get_input_node_shared_ptr(1), decode_weights);
+            EXPECT_EQ(gemm->get_input_element_type(0), element::f16);
+            EXPECT_EQ(gemm->get_output_element_type(0), element::f16);
+            EXPECT_EQ(output_convert->get_output_element_type(0), element::f32);
+        }
     }
 
     Core core;
@@ -733,7 +747,7 @@ void check_native_q4k_shuffled_graph(bool with_gemm) {
         auto request = executable.create_infer_request();
         std::vector<std::vector<float>> activations(row_counts.size());
         for (size_t port = 0; port < row_counts.size(); ++port) {
-            Tensor input(element::f32, {row_counts[port], width});
+            Tensor input(element::f32, input_shapes[port]);
             auto& activation = activations[port];
             activation.resize(input.get_size());
             auto* values = input.data<float>();
@@ -752,11 +766,15 @@ void check_native_q4k_shuffled_graph(bool with_gemm) {
         };
         EXPECT_EQ(executed("fc_gguf_q4k_sg"), expect_shuffle);
         const bool expect_gemm = with_gemm && expect_shuffle;
-        EXPECT_EQ(executed("fc_gguf_gemm_q4k"), expect_gemm);
+        EXPECT_EQ(executed("fc_gguf_gemm_q4k__"), expect_gemm);
+        EXPECT_EQ(executed("fc_gguf_gemm_q4k_small_m__"), expect_gemm);
+        EXPECT_EQ(executed("fc_gguf_gemm_q4k_tail__"), expect_gemm);
         EXPECT_TRUE(executed("ocl::fc_gguf::opt"));
         for (size_t port = 0; port < row_counts.size(); ++port) {
             const auto output = request.get_output_tensor(port);
-            ASSERT_EQ(output.get_shape(), (Shape{row_counts[port], channels}));
+            auto output_shape = input_shapes[port];
+            output_shape.back() = channels;
+            ASSERT_EQ(output.get_shape(), output_shape);
             ASSERT_EQ(output.get_element_type(), element::f32);
             const auto& activation = activations[port];
             const auto* values = output.data<const float>();
@@ -767,7 +785,7 @@ void check_native_q4k_shuffled_graph(bool with_gemm) {
                         expected += activation[row * width + index] * weights.dense[channel * width + index];
                     }
                     const size_t offset = row * channels + channel;
-                    if (expect_gemm && row_counts[port] == 256) {
+                    if (expect_gemm && port >= 2) {
                         ASSERT_EQ(values[offset], static_cast<float>(ov::float16(expected)))
                             << "port=" << port << ", offset=" << offset;
                     } else {
