@@ -93,6 +93,70 @@ std::uint64_t number(const std::string& s) {
     return n;
 }
 
+// The file that names the kind of every layer: a line is `<kind>`, or `<layer> <kind> <kv source layer>`. It has to say
+// what the manifest says, or the weight files were made for another model.
+void checkLayerKinds(const fs::path& directory, const Manifest& m) {
+    if (m.package.kinds.empty()) {
+        return;
+    }
+    const auto& file = m.package.kinds;
+    std::istringstream in(readText(directory / file));
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        lines.push_back(line);
+    }
+    while (!lines.empty() && lines.back().find_first_not_of(" \t") == std::string::npos) {
+        lines.pop_back();
+    }
+    OPENVINO_ASSERT(lines.size() == m.layers.size(),
+                    "Megakernel: ",
+                    file,
+                    ": ",
+                    lines.size(),
+                    " layers, the model has ",
+                    m.layers.size());
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        std::istringstream row(lines[i]);
+        std::vector<std::string> fields;
+        for (std::string word; row >> word;) {
+            fields.push_back(word);
+        }
+        OPENVINO_ASSERT(fields.size() == 1 || fields.size() == 3,
+                        "Megakernel: ",
+                        file,
+                        ": layer ",
+                        i,
+                        ": expected `<kind>` or `<layer> <kind> <kv source>`");
+        const auto& kind = fields.size() == 1 ? fields[0] : fields[1];
+        if (fields.size() == 3) {
+            OPENVINO_ASSERT(number(fields[0]) == i && number(fields[2]) == m.kvSource[i],
+                            "Megakernel: ",
+                            file,
+                            ": layer ",
+                            i,
+                            " is numbered ",
+                            fields[0],
+                            " and takes its KV state from layer ",
+                            fields[2],
+                            ", the model expects ",
+                            m.kvSource[i]);
+        }
+        const auto& expected = m.layerKinds[m.layers[i]].name;
+        OPENVINO_ASSERT(kind == expected,
+                        "Megakernel: ",
+                        file,
+                        ": layer ",
+                        i,
+                        " is ",
+                        kind,
+                        ", the model expects ",
+                        expected);
+    }
+}
+
 }  // namespace
 
 Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
@@ -100,6 +164,7 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
       m_device(makeDevice(specOf(m_manifest))) {
     OPENVINO_ASSERT(m_device, "Megakernel: no device");
     const auto& m = m_manifest;
+    checkLayerKinds(directory, m);
     // Every kernel exists before gigabytes of weights are allocated.
     const auto elf = [&](const KernelDesc& kernel) {
         OPENVINO_ASSERT(kernel.launchParameters() <= m_device->maxParameters(),

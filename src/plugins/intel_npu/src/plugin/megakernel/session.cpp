@@ -4,6 +4,7 @@
 
 #include "megakernel/session.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 
@@ -63,6 +64,7 @@ void Session::reset() {
                     "Megakernel: cannot reset a session after a device error");
     m_contract->reset();
     m_position = 0;
+    m_ringHigh = 0;
 }
 
 void Session::check(const std::uint32_t* tokens, std::size_t n, std::size_t pos) const {
@@ -94,15 +96,21 @@ void Session::fill(const std::uint32_t* tokens, std::size_t n, std::size_t pos) 
 void Session::eval(const std::uint32_t* tokens, std::size_t n, std::size_t pos, float* logits) {
     check(tokens, n, pos);
     OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");
+    if (n > 1 && m_contract->prefillKvOnly()) {
+        evaluate(tokens, n - 1, pos, nullptr);
+        evaluate(tokens + n - 1, 1, pos + n - 1, logits);
+        return;
+    }
     evaluate(tokens, n, pos, logits);
 }
 
 void Session::evaluate(const std::uint32_t* tokens, std::size_t n, std::size_t pos, float* logits) {
     const std::size_t kernel = m_contract->prepare(tokens, n, pos, logits != nullptr);
+    m_ringHigh = std::max(m_ringHigh, pos + n);  // before the launch: a failed launch may have written too
     run(kernel);
     if (logits) {
         try {
-            m_contract->readLogits(logits);
+            m_contract->readLogits(kernel, logits);
         } catch (...) {
             m_failed = true;  // the state has moved on on the device
             throw;

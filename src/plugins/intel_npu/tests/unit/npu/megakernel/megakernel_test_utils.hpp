@@ -76,6 +76,43 @@ inline std::string fixtureJson() {
            R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin","layer_01.bin"]}})";
 }
 
+// What the kinds fixture below states.
+constexpr std::uint32_t kKindsLayers = 3;  // kinds A, B, A
+constexpr std::uint32_t kTableAWords = 5;  // header, wq (2 words), k (2 words)
+constexpr std::uint32_t kTableBWords = 7;  // header, wq, nb, k (2 words each)
+
+// model.json of a package whose layers are of two kinds (A, B) with a layer table each, a state that is not paged (k)
+// of another size in each kind, a layer that uses the state of an earlier one (layer 2 uses layer 0's k), a `ones`
+// parameter, and the pipeline options: the prefill kernel only fills the state, the logits are soft-capped, k is a
+// ring.
+inline std::string kindsFixtureJson() {
+    return R"({"format":"npudsl-model","version":1,"name":"kinds","arch":"kinds",)"
+           R"("target":{"device_key":"5010","tiles":1,"shaves_per_tile":2,"workers":2,"cmx_free_at_entry":1000,"cmx_budget_bytes":65536,"first_kernel_barrier":12},)"
+           R"("status":{"slot_bytes":16,"ok":1,"cmx_error":3,"profile_bytes":0,"trace_bytes":0},)"
+           R"("limits":{"vocab":8,"max_seq":16,"max_tokens":16},)"
+           R"("table":{"header_words":1,"rows":3,"columns":[{"name":"wq","role":"weight","bytes":64,"kind":"A"},)"
+           R"({"name":"k","role":"state","bytes":16,"kind":"A"},{"name":"wq","role":"weight","bytes":64,"kind":"B"},)"
+           R"({"name":"nb","role":"weight","bytes":16,"kind":"B"},{"name":"k","role":"state","bytes":32,"kind":"B"}]},)"
+           R"("kinds":[{"name":"A","id":1,"table":"tabA","columns":["wq","k"]},)"
+           R"({"name":"B","id":2,"table":"tabB","columns":["wq","nb","k"]}],"layers":["A","B","A"],"kv_source":[0,1,0],)"
+           R"("pipeline":{"type":"llm","prefill_kv_only":true,"logit_softcap":2.0,"kv_ring":{"k":{"length":8,"window":4}}},)"
+           R"("kernels":{)"
+           R"("decode":{"name":"decode","config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"bind":"n_layers"},)"
+           R"({"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"token","offset":8,"bytes":4,"bind":"token"},)"
+           R"({"name":"want_logits","offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":1}],)"
+           R"("params":[{"name":"tabA","role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},)"
+           R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},)"
+           R"({"name":"ones","role":"ones","bytes":8},{"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]},)"
+           R"("prefill":{"name":"prefill","config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"bind":"n_layers"},)"
+           R"({"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
+           R"({"name":"want_logits","offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":2}],)"
+           R"("params":[{"name":"tabA","role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},)"
+           R"({"name":"embed","role":"global","bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":16},)"
+           R"({"name":"scr","role":"scratch","bytes":128},{"name":"ones","role":"ones","bytes":8},)"
+           R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
+           R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin","layer_01.bin","layer_02.bin"]}})";
+}
+
 // `text` with the first `from` replaced by `to`; throws when `from` is not there (the fixture changed).
 inline std::string replaceFirst(std::string text, const std::string& from, const std::string& to) {
     const auto at = text.find(from);
@@ -148,6 +185,18 @@ public:
     void remove(const std::string& file) const {
         std::filesystem::remove(m_dir / file);
     }
+    // The files of the kinds fixture: its kernels, the weights of its three layers and their index.
+    void writeKindsFiles() const {
+        write("npu5010_decode.elf", "decode-elf");
+        write("npu5010_prefill.elf", "prefill-elf");
+        write("globals.bin", std::string(kWeightBytes, static_cast<char>(weightFill(-1, "embed"))));
+        write("layer_00.bin", std::string(kWeightBytes, static_cast<char>(weightFill(0, "wq"))));
+        write("layer_01.bin", std::string(kWeightBytes + 16, static_cast<char>(weightFill(1, "wq"))));
+        write("layer_02.bin", std::string(kWeightBytes, static_cast<char>(weightFill(2, "wq"))));
+        write("index.txt",
+              "globals.bin embed 0 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\nlayer_01.bin nb 64 16\n"
+              "layer_02.bin wq 0 64\n");
+    }
 
 private:
     std::filesystem::path m_dir;
@@ -157,8 +206,9 @@ private:
 struct LaunchRecord {
     std::string kernel;
     std::vector<std::uint32_t> config;  // the config block
-    std::vector<std::uint32_t> table;   // the layer table
+    std::vector<std::uint32_t> table;   // the first layer table
     std::vector<std::uint32_t> tokens;  // the token buffer (the prefill kernel)
+    std::vector<void*> params;          // the parameters, as the device got them (host memory of the mock)
 };
 
 // A device whose memory is host memory at fake device addresses above 4 GiB, and whose kernels are not run: a launch
@@ -250,6 +300,7 @@ private:
             const bool prefill = m_kernel == "prefill";
             LaunchRecord record;
             record.kernel = m_kernel;
+            record.params = params;
             const auto* config = static_cast<const std::uint32_t*>(params.at(0));
             record.config.assign(config, config + kConfigWords);
             const auto* table = static_cast<const std::uint32_t*>(params.at(1));

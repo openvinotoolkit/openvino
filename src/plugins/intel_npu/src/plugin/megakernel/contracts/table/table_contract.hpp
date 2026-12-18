@@ -20,11 +20,11 @@
 namespace intel_npu::megakernel {
 
 // The kernel contract of the whole-model megakernels: the weights and the state of every layer are addressed through
-// one layer table (a row per layer), every other parameter is a named buffer. A step of the model is one launch of the
-// decode kernel (one token) or of the prefill kernel (several), told its position and tokens by config words and a
-// token buffer, and reporting by a status area per SHAVE and by a logits buffer. This file is the only place that knows
-// how such a kernel finds its memory and how a step is asked for and read back; what a session allocates, when it
-// launches and what it does when a launch fails is the session's.
+// a layer table (a row per layer; one table, or one per layer kind), every other parameter is a named buffer. A step
+// of the model is one launch of the decode kernel (one token) or of the prefill kernel (several), told its position and
+// tokens by config words and a token buffer, and reporting by a status area per SHAVE and by a logits buffer. This file
+// is the only place that knows how such a kernel finds its memory and how a step is asked for and read back; what a
+// session allocates, when it launches and what it does when a launch fails is the session's.
 
 using Allocate = std::function<void*(std::uint64_t bytes)>;  // zeroed device memory
 
@@ -52,13 +52,16 @@ public:
     const BoundKernel& kernel(std::size_t index) const {
         return m_kernels[index];
     }
-    // The state can go back to an earlier position only while all of it is paged: the pages below the position stay as
-    // they are. Any other state (a recurrent one, a ring) is overwritten by the tokens that came after.
-    bool rewindable() const {
-        return m_rewindable;
-    }
-    // A new conversation: the KV pages are zeroed.
+    // Whether the state still holds what the first `pos` tokens left in it, after the session went on to a later
+    // position. A paged state does: the pages below `pos` stay as they are. A ring does while no later position
+    // overwrote the window before `pos` (`ringHigh`: the furthest position written). Any other state (a recurrent one)
+    // does not. `ringHigh` is the session's.
+    bool stateHolds(std::size_t pos, std::size_t ringHigh) const;
+    // A new conversation: the KV pages and every other state are zeroed.
     void reset();
+
+    // The prefill kernel only fills the state: the last token of a step that has the logits goes through decode.
+    bool prefillKvOnly() const;
 
     // Throws when a step of `n` tokens cannot be asked for; changes nothing.
     void validate(std::size_t n) const;
@@ -71,8 +74,9 @@ public:
     void armStatus(std::size_t kernel);
     // After the launch: throws when a SHAVE did not report success.
     void verifyStatus(std::size_t kernel) const;
-    // The logits of the last step as floats (vocab of them); throws when one is not finite.
-    void readLogits(float* logits) const;
+    // The logits the launch of `kernel` wrote, as floats (logitsRows of them, soft-capped when the package says so);
+    // throws when one is not finite.
+    void readLogits(std::size_t kernel, float* logits) const;
 
 private:
     static constexpr std::size_t kDecode = 0;
@@ -82,10 +86,11 @@ private:
     }
 
     Package& m_package;
-    bool m_rewindable = true;                    // every state of the model is paged
-    std::unique_ptr<PageDirectory> m_directory;  // how the kernels find the pages of m_kv
-    std::unique_ptr<KvPool> m_kv;                // null when the model has no paged state
-    std::map<std::string, void*> m_io;           // the session's buffers the host reads or writes: tokens, logits
+    std::unique_ptr<PageDirectory> m_directory;                 // how the kernels find the pages of m_kv
+    std::unique_ptr<KvPool> m_kv;                               // null when the model has no paged state
+    std::vector<std::pair<void*, std::uint64_t>> m_flatStates;  // the states that are not paged: memory and bytes
+    void* m_ones = nullptr;                                     // f16 1.0, for the kernels' `ones` parameters
+    std::map<std::string, void*> m_io;  // the session's buffers the host reads or writes: tokens, logits
     std::vector<BoundKernel> m_kernels;
 };
 

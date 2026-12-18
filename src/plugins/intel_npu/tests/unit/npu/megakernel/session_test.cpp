@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -448,6 +449,182 @@ TEST_F(MegakernelSession, ASessionThatCannotBeCreatedReleasesWhatItAllocated) {
     EXPECT_GT(failures, 3) << "the control: the allocations of a session can fail at many points";
     ASSERT_NE(created, nullptr) << "the control: with enough memory the session is created";
     created.reset();
+    EXPECT_EQ(device().liveAllocations(), baseline);
+}
+
+// ---- a model with layer kinds that have a table each, state that is not paged and is shared, and the pipeline options
+
+class MegakernelKinds : public ::testing::Test {
+protected:
+    void SetUp() override {
+        build(kindsFixtureJson());
+    }
+    void build(const std::string& json) {
+        session.reset();
+        loaded = {};
+        dir = std::make_unique<TempPackage>(json, false);
+        dir->writeKindsFiles();
+        loaded = load(*dir);
+        baseline = device().liveAllocations();
+        session = std::make_unique<Session>(loaded.package);
+    }
+
+    MockDevice& device() {
+        return *loaded.device;
+    }
+    const LaunchRecord& lastLaunch() {
+        return device().launches.back();
+    }
+    // The device address a row of a layer table holds at word `first` (low word, high word).
+    static std::uint64_t address(const std::uint32_t* row, std::size_t first) {
+        return row[first] | (std::uint64_t(row[first + 1]) << 32);
+    }
+    std::uint64_t weightAddress(int layer, const char* name) {
+        return device().deviceAddress(loaded.package->weight(layer, name));
+    }
+    void fill(std::size_t n, std::size_t pos) {
+        const auto tokens = ids(static_cast<std::uint32_t>(pos), n);
+        session->fill(tokens.data(), n, pos);
+    }
+
+    std::unique_ptr<TempPackage> dir;
+    Loaded loaded;
+    std::size_t baseline = 0;
+    std::unique_ptr<Session> session;  // last: it goes before the package
+};
+
+TEST_F(MegakernelKinds, EachKindHasATableWithARowForEachOfItsLayers) {
+    fill(1, 0);
+    const auto& launch = lastLaunch();
+    ASSERT_EQ(launch.kernel, "decode");
+    const auto* tableA = static_cast<const std::uint32_t*>(launch.params.at(1));
+    const auto* tableB = static_cast<const std::uint32_t*>(launch.params.at(2));
+    // kind A has layers 0 and 2: header, wq, k
+    EXPECT_EQ(tableA[0], 0u) << "a table of a kind has no kind id";
+    EXPECT_EQ(address(tableA, 1), weightAddress(0, "wq"));
+    EXPECT_EQ(address(tableA + kTableAWords, 1), weightAddress(2, "wq"));
+    // kind B has layer 1: header, wq, nb, k
+    EXPECT_EQ(address(tableB, 1), weightAddress(1, "wq"));
+    EXPECT_EQ(address(tableB, 3), weightAddress(1, "nb"));
+    EXPECT_NE(address(tableA, 1), address(tableB, 1));
+}
+
+TEST_F(MegakernelKinds, ALayerThatSharesStateUsesTheStateOfItsSource) {
+    fill(1, 0);
+    const auto* tableA = static_cast<const std::uint32_t*>(lastLaunch().params.at(1));
+    const auto* tableB = static_cast<const std::uint32_t*>(lastLaunch().params.at(2));
+    const auto k0 = address(tableA, 3);
+    const auto k2 = address(tableA + kTableAWords, 3);
+    const auto k1 = address(tableB, 5);
+    EXPECT_NE(k0, 0u);
+    EXPECT_EQ(k2, k0) << "layer 2 uses the k of layer 0";
+    EXPECT_NE(k1, k0);
+}
+
+TEST_F(MegakernelKinds, TheOnesAreF16OneAndOneBufferOfTheSession) {
+    fill(1, 0);
+    const auto* decodeOnes = static_cast<const std::uint16_t*>(lastLaunch().params.at(5));
+    for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(decodeOnes[i], 0x3C00) << i;
+    }
+    fill(2, 1);
+    EXPECT_EQ(static_cast<const void*>(decodeOnes), lastLaunch().params.at(6)) << "both kernels get the same buffer";
+}
+
+TEST_F(MegakernelKinds, ThePrefillThatOnlyFillsTheStateLeavesTheLastTokenToDecode) {
+    std::vector<float> logits(kVocab);
+    const auto tokens = ids(0, 3);
+    session->eval(tokens.data(), 3, 0, logits.data());
+    ASSERT_EQ(device().launches.size(), 2u);
+    const auto& first = device().launches[0];
+    EXPECT_EQ(first.kernel, "prefill");
+    EXPECT_EQ(first.config.at(kNTokensWord), 2u);
+    EXPECT_EQ(first.config.at(kWantLogitsWord), 0u);
+    const auto& second = device().launches[1];
+    EXPECT_EQ(second.kernel, "decode");
+    EXPECT_EQ(second.config.at(kPositionWord), 2u);
+    EXPECT_EQ(second.config.at(kTokenWord), tokens[2]);
+    EXPECT_EQ(second.config.at(kWantLogitsWord), 1u);
+    EXPECT_EQ(session->position(), 3u);
+}
+
+TEST_F(MegakernelKinds, OneTokenWithLogitsIsOneDecodeAndAFillOfSeveralIsOnePrefill) {
+    std::vector<float> logits(kVocab);
+    const auto one = ids(0, 1);
+    session->eval(one.data(), 1, 0, logits.data());
+    EXPECT_EQ(device().launches.size(), 1u);
+    EXPECT_EQ(lastLaunch().kernel, "decode");
+    fill(3, 1);
+    EXPECT_EQ(device().launches.size(), 2u);
+    EXPECT_EQ(lastLaunch().kernel, "prefill");
+    EXPECT_EQ(lastLaunch().config.at(kNTokensWord), 3u);
+}
+
+TEST_F(MegakernelKinds, TheLogitsAreSoftCapped) {
+    std::vector<float> logits(kVocab);
+    const auto tokens = ids(0, 1);
+    session->eval(tokens.data(), 1, 0, logits.data());
+    for (std::size_t i = 0; i < kVocab; ++i) {
+        EXPECT_NEAR(logits[i], 2.0f * std::tanh(device().logits[i] / 2.0f), 1e-6f) << i;
+    }
+}
+
+TEST_F(MegakernelKinds, ResetZeroesTheStateThatIsNotPaged) {
+    fill(1, 0);
+    const auto* tableA = static_cast<const std::uint32_t*>(lastLaunch().params.at(1));
+    const auto* tableB = static_cast<const std::uint32_t*>(lastLaunch().params.at(2));
+    auto* k0 = device().hostPointer(address(tableA, 3));
+    auto* k1 = device().hostPointer(address(tableB, 5));
+    std::fill(k0, k0 + 16, std::uint8_t{0xAB});
+    std::fill(k1, k1 + 32, std::uint8_t{0xCD});
+    session->reset();
+    for (std::size_t i = 0; i < 16; ++i) {
+        EXPECT_EQ(k0[i], 0u) << i;
+    }
+    for (std::size_t i = 0; i < 32; ++i) {
+        EXPECT_EQ(k1[i], 0u) << i;
+    }
+    EXPECT_EQ(session->position(), 0u);
+}
+
+TEST_F(MegakernelKinds, ARingStateGoesBackWhileNoLaterPositionOverwroteTheWindow) {
+    fill(4, 0);
+    EXPECT_TRUE(session->canRewindTo(2));  // the ring (8 positions) has not wrapped
+    fill(4, 4);
+    fill(2, 8);                              // 10 positions written: the ring of 8 wrapped
+    EXPECT_TRUE(session->canRewindTo(10));   // where it is
+    EXPECT_TRUE(session->canRewindTo(8));    // the window before 8 is positions 4..7, still there
+    EXPECT_FALSE(session->canRewindTo(4));   // the window before 4 is 0..3, overwritten
+    EXPECT_TRUE(session->canRewindTo(0));    // nothing before position 0 is read
+    EXPECT_FALSE(session->canRewindTo(11));  // never forward
+    session->seek(8);
+    EXPECT_EQ(session->position(), 8u);
+    EXPECT_THAT(refusal([&] {
+                    session->seek(4);
+                }),
+                HasSubstr("cannot be rewound"));
+}
+
+TEST_F(MegakernelKinds, AStateThatIsNotARingCannotBeRewound) {
+    build(replaceFirst(kindsFixtureJson(), R"(,"kv_ring":{"k":{"length":8,"window":4}})", ""));
+    fill(2, 0);
+    EXPECT_FALSE(session->canRewindTo(1));
+    EXPECT_FALSE(session->canRewindTo(0));
+    EXPECT_TRUE(session->canRewindTo(2));
+}
+
+TEST_F(MegakernelKinds, ASHAVEThatRunsOutOfCMXIsNamedSo) {
+    device().failingShave = 1;
+    EXPECT_THAT(refusal([&] {
+                    fill(1, 0);
+                }),
+                HasSubstr("SHAVE 1 is out of CMX"));
+}
+
+TEST_F(MegakernelKinds, ASessionReleasesItsMemoryAndTheSharedStateOnlyOnce) {
+    fill(2, 0);
+    EXPECT_GT(device().liveAllocations(), baseline);
+    session.reset();
     EXPECT_EQ(device().liveAllocations(), baseline);
 }
 

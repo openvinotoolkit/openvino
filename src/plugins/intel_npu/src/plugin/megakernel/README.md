@@ -98,32 +98,43 @@ The manifest states, among others:
 
 - `target`: device key, tiles, SHAVEs per tile, `cmx_budget_bytes` (the CMX the kernels were planned with) and
   `first_kernel_barrier` (**required**, see [Launch](#launch)).
-- `status`: the layout of the per-SHAVE status area the kernels write.
+- `status`: the layout of the per-SHAVE status area the kernels write, and optionally the code of a SHAVE that ran out
+  of CMX (`cmx_error`).
 - `limits`: vocabulary, longest context, logits rows.
-- `table`, `kinds`, `layers`: the layer table, its columns (weights and one paged state), the kinds of layer.
+- `table`, `kinds`, `layers`: the layer table, its columns (weights and state), the kinds of layer. A column may belong
+  to one kind (`kind`) and a kind may have a layer table of its own (`table`, then every kind has one).
+- `kv_source`: a layer that uses the state of an earlier layer (a shared KV cache), by layer number.
+- `pipeline`: `prefill_kv_only` (the prefill kernel only fills the state), `logit_softcap` (`cap * tanh(x / cap)` on the
+  logits) and `kv_ring` (a state column that is a ring of `length` positions read through a `window`).
 - `kernels`: the decode and the prefill kernel, each with its config block fields and its parameters.
-- `package`: the weight files.
+- `package`: the weight files, and optionally `kinds`, a file that says the kind of every layer.
 
-Scope today: one decode and one prefill kernel, one layer table, one paged KV column, batch 1. Anything else (shared KV
-between layers, a state that is not paged, other kernels, a partial logits head) is refused with the name of the field.
+Scope today: one decode and one prefill kernel, batch 1, state that is paged (one column) or flat. A model with layers
+that share state, a ring, or a layer table per kind is read as it is; anything else (a positional state, other
+kernels, a partial logits head, pipeline options the plugin does not know) is refused with the name of the field. A
+new model whose manifest uses only what is listed here needs no change of the plugin.
 
 ## Kernel contract: the layer table
 
-A model step is one launch. The weights and the state of every layer are addressed through one **layer table** (a row
+A model step is one launch. The weights and the state of every layer are addressed through a **layer table** (a row
 per layer: the kind id, then the device address of every per-layer entry of that kind, weights from the package and
-state from the session). Every other parameter is a named buffer.
+state from the session; with a table per kind, a row per layer of the kind with the addresses of the kind's columns).
+Every other parameter is a named buffer; `ones` is a buffer of f16 1.0.
 
-- Parameters of a launch, in order: the config block, then the manifest's parameters (table, globals, scratch, io), then
-  the status area.
+- Parameters of a launch, in order: the config block, then the manifest's parameters (table, globals, scratch, ones,
+  io), then the status area.
 - The config block carries the step through binds: `n_layers`, `position`, `token` (decode) or `n_tokens` (prefill),
   `want_logits`, plus constants of the build.
 - A step of one token goes to the decode kernel, a longer one to the prefill kernel; a prompt longer than one prefill
-  launch is cut into chunks whose caches are filled and only the last one returns logits.
+  launch is cut into chunks whose caches are filled and only the last one returns logits. When the prefill kernel only
+  fills the state (`prefill_kv_only`), the last token of a step that has the logits goes through decode.
 - After a launch every SHAVE's status must be the manifest's `ok`; the logits (f16 or f32) are converted to float and
-  must be finite.
-- The KV cache is paged: the pages of every layer are added as the context grows, zeroed when added, and the kernels find
-  them through a directory per layer. A paged cache can be rewound to any position the session holds (chat history); a
-  new conversation zeroes the pages and starts at position 0.
+  must be finite, then soft-capped if the package says so.
+- A paged KV cache grows as the context does: the pages of every layer are added, zeroed when added, and the kernels
+  find them through a directory per layer. A flat state is allocated whole, and a layer that shares state uses its
+  source's. A paged cache can be rewound to any position the session holds (chat history); a ring while no later
+  position overwrote the window before it; any other state cannot. A new conversation zeroes the state and starts at
+  position 0.
 
 ## Launch
 

@@ -28,35 +28,80 @@ void BoundKernel::set(const char* bind, std::uint32_t value) const {
 
 namespace {
 
-// The layer table: per layer a row of the kind id and the device address (low word, high word) of every per-layer
-// entry of the layer's kind (the weights are the package's, the state is the session's).
-std::uint32_t* buildLayerTable(Package& package,
-                               const std::vector<std::vector<void*>>& stateAt,
-                               const Allocate& allocate) {
-    const auto& m = package.manifest();
-    const std::uint32_t words = m.rowWords();
-    auto* table = static_cast<std::uint32_t*>(allocate(std::uint64_t(m.layers.size()) * words * 4));
-    for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
-        std::uint32_t* row = table + layer * words;
-        const auto& kind = m.layerKinds[m.layers[layer]];
-        row[0] = kind.id;
-        for (const auto column : kind.perLayer) {
-            const auto& c = m.perLayer[column];
-            const void* ptr = c.kind == PerLayerKind::State
-                                  ? stateAt[layer][column]
-                                  : static_cast<const void*>(package.weight(static_cast<int>(layer), c.name));
-            const auto address = package.device().deviceAddress(ptr);
-            row[m.headerWords + 2 * column] = static_cast<std::uint32_t>(address);
-            row[m.headerWords + 2 * column + 1] = static_cast<std::uint32_t>(address >> 32);
-        }
-    }
-    return table;
+// The address words of a layer's column in a row of a layer table (low word, high word).
+void writeAddress(std::uint32_t* row, std::uint32_t first, std::uint64_t address) {
+    row[first] = static_cast<std::uint32_t>(address);
+    row[first + 1] = static_cast<std::uint32_t>(address >> 32);
 }
 
-// Wires the parameters of `kernel` to the package's weights and scratch, the session's table and io buffers.
+// The layer tables, by the name of the table parameter that takes them. The weights are the package's, the state is the
+// session's. One table: per layer a row of the kind id and the address of every column of the layer's kind. A table per
+// kind: per layer of the kind a row of the addresses of the kind's own columns, in the order the kind lists them.
+std::map<std::string, std::uint32_t*> buildLayerTables(Package& package,
+                                                       const std::vector<std::vector<void*>>& stateAt,
+                                                       const Allocate& allocate) {
+    const auto& m = package.manifest();
+    const auto address = [&](std::size_t layer, std::size_t column) {
+        const auto& c = m.perLayer[column];
+        const void* ptr = c.kind == PerLayerKind::State
+                              ? stateAt[layer][column]
+                              : static_cast<const void*>(package.weight(static_cast<int>(layer), c.name));
+        return package.device().deviceAddress(ptr);
+    };
+    std::map<std::string, std::uint32_t*> tables;
+    if (!m.kindTables()) {
+        const std::uint32_t words = m.rowWords();
+        auto* table = static_cast<std::uint32_t*>(allocate(std::uint64_t(m.layers.size()) * words * 4));
+        for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
+            std::uint32_t* row = table + layer * words;
+            const auto& kind = m.layerKinds[m.layers[layer]];
+            row[0] = kind.id;
+            for (const auto column : kind.perLayer) {
+                writeAddress(row, m.headerWords + 2 * static_cast<std::uint32_t>(column), address(layer, column));
+            }
+        }
+        for (const auto* kernel : {&m.decode, &m.prefill}) {
+            for (const auto& p : kernel->params) {
+                if (p.role == ParamRole::Table) {
+                    tables[p.name] = table;
+                }
+            }
+        }
+        return tables;
+    }
+    for (std::size_t k = 0; k < m.layerKinds.size(); ++k) {
+        const auto& kind = m.layerKinds[k];
+        std::uint64_t bytes = 0;
+        for (const auto* kernel : {&m.decode, &m.prefill}) {
+            for (const auto& p : kernel->params) {
+                if (p.role == ParamRole::Table && p.name == kind.table) {
+                    bytes = std::max(bytes, p.bytes);
+                }
+            }
+        }
+        const std::uint32_t words = m.rowWords(k);
+        auto* table = static_cast<std::uint32_t*>(allocate(bytes));
+        std::size_t rowIndex = 0;
+        for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
+            if (m.layers[layer] != k) {
+                continue;
+            }
+            std::uint32_t* row = table + rowIndex++ * words;
+            std::uint32_t local = 0;
+            for (const auto column : kind.perLayer) {
+                writeAddress(row, m.headerWords + 2 * local++, address(layer, column));
+            }
+        }
+        tables[kind.table] = table;
+    }
+    return tables;
+}
+
+// Wires the parameters of `kernel` to the package's weights and scratch, the session's tables and io buffers.
 BoundKernel bindKernel(Package& package,
                        const KernelDesc& kernel,
-                       std::uint32_t* table,
+                       const std::map<std::string, std::uint32_t*>& tables,
+                       void* ones,
                        const std::map<std::string, void*>& io,
                        const Allocate& allocate) {
     const auto& m = package.manifest();
@@ -74,7 +119,10 @@ BoundKernel bindKernel(Package& package,
     for (const auto& p : kernel.params) {
         switch (p.role) {
         case ParamRole::Table:
-            bound.params.push_back(table);
+            bound.params.push_back(tables.at(p.name));
+            break;
+        case ParamRole::Ones:
+            bound.params.push_back(ones);
             break;
         case ParamRole::Global:
             bound.params.push_back(package.weight(-1, p.name));
@@ -98,15 +146,31 @@ BoundKernel bindKernel(Package& package,
 
 TableContract::TableContract(Package& package, const Allocate& allocate) : m_package(package) {
     const auto& m = package.manifest();
-    // The state of every layer, zero at the start: here the page directory of the KV cache.
+    // The state of every layer, zero at the start: here the page directory of a paged KV cache, or the whole cache. A
+    // layer that shares the state of an earlier one uses that layer's memory.
     std::vector<std::vector<void*>> stateAt(m.layers.size(), std::vector<void*>(m.perLayer.size(), nullptr));
     const PerLayerDesc* paged = nullptr;
     for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
+        const auto source = m.kvSource[layer];
         for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
-            if (m.perLayer[column].kind == PerLayerKind::State) {
-                stateAt[layer][column] = allocate(m.perLayer[column].bytes);
-                paged = m.perLayer[column].paged ? &m.perLayer[column] : paged;
-                m_rewindable = m_rewindable && m.perLayer[column].paged;
+            const auto& c = m.perLayer[column];
+            if (c.kind != PerLayerKind::State) {
+                continue;
+            }
+            if (source != layer) {
+                for (const auto twin : m.layerKinds[m.layers[source]].perLayer) {
+                    const auto& t = m.perLayer[twin];
+                    if (t.kind == PerLayerKind::State && t.name == c.name && t.bytes == c.bytes) {
+                        stateAt[layer][column] = stateAt[source][twin];
+                    }
+                }
+                continue;
+            }
+            stateAt[layer][column] = allocate(c.bytes);
+            if (c.paged) {
+                paged = &c;
+            } else {
+                m_flatStates.emplace_back(stateAt[layer][column], c.bytes);
             }
         }
     }
@@ -125,6 +189,9 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
             paged->pages.kBytes,
             paged->pages.vBytes);
         for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
+            if (m.kvSource[layer] != layer) {
+                continue;  // it uses the directory of its source
+            }
             for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
                 if (m.perLayer[column].paged) {
                     const auto index = m_kv->addLayer();
@@ -136,26 +203,68 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
     }
 
     std::map<std::string, std::uint64_t> ioBytes;
+    std::uint64_t onesBytes = 0;
     for (const auto* kernel : {&m.decode, &m.prefill}) {
         for (const auto& p : kernel->params) {
             if (p.role == ParamRole::Io) {
                 ioBytes[p.bind] = std::max(ioBytes[p.bind], p.bytes);
+            } else if (p.role == ParamRole::Ones) {
+                onesBytes = std::max(onesBytes, p.bytes);
             }
         }
     }
     for (const auto& io : ioBytes) {
         m_io[io.first] = allocate(io.second);
     }
-    auto* table = buildLayerTable(package, stateAt, allocate);
-    m_kernels.push_back(bindKernel(package, m.decode, table, m_io, allocate));
+    if (onesBytes != 0) {
+        m_ones = allocate(onesBytes);
+        auto* half = static_cast<std::uint16_t*>(m_ones);
+        std::fill(half, half + onesBytes / 2, ov::float16(1.0f).to_bits());
+    }
+    const auto tables = buildLayerTables(package, stateAt, allocate);
+    m_kernels.push_back(bindKernel(package, m.decode, tables, m_ones, m_io, allocate));
     m_kernels.back().compiled = package.decodeKernel();
-    m_kernels.push_back(bindKernel(package, m.prefill, table, m_io, allocate));
+    m_kernels.push_back(bindKernel(package, m.prefill, tables, m_ones, m_io, allocate));
     m_kernels.back().compiled = package.prefillKernel();
+}
+
+bool TableContract::stateHolds(std::size_t pos, std::size_t ringHigh) const {
+    const auto& m = m_package.manifest();
+    for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
+        if (m.kvSource[layer] != layer) {
+            continue;  // the state is its source's
+        }
+        for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
+            const auto& c = m.perLayer[column];
+            if (c.kind != PerLayerKind::State || c.paged) {
+                continue;
+            }
+            const auto ring = m.kvRing.find(c.name);
+            if (ring == m.kvRing.end()) {
+                return false;
+            }
+            if (pos == 0) {
+                continue;  // nothing before position 0 is read
+            }
+            const std::uint64_t low = pos > ring->second.window ? pos - ring->second.window : 0;
+            if (low + ring->second.length < ringHigh) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool TableContract::prefillKvOnly() const {
+    return m_package.manifest().prefillKvOnly;
 }
 
 void TableContract::reset() {
     if (m_kv) {
         m_kv->zeroPages();
+    }
+    for (const auto& state : m_flatStates) {
+        std::memset(state.first, 0, static_cast<std::size_t>(state.second));
     }
 }
 
@@ -207,6 +316,17 @@ void TableContract::verifyStatus(std::size_t kernel) const {
     const std::uint32_t stride = m.statusSlotBytes / 4;
     for (std::uint32_t w = 0; w < m.workers; ++w) {
         const std::uint32_t* s = m_kernels[kernel].status + w * stride;
+        if (m.statusCmx != 0 && s[0] == m.statusCmx) {
+            OPENVINO_THROW("Megakernel: ",
+                           m_kernels[kernel].desc->name,
+                           ": SHAVE ",
+                           w,
+                           " is out of CMX: needs ",
+                           s[1],
+                           " B per tile, ",
+                           s[2],
+                           " B free at entry");
+        }
         OPENVINO_ASSERT(s[0] == m.statusOk,
                         "Megakernel: ",
                         m_kernels[kernel].desc->name,
@@ -219,10 +339,11 @@ void TableContract::verifyStatus(std::size_t kernel) const {
     }
 }
 
-void TableContract::readLogits(float* logits) const {
-    const std::size_t rows = m_package.manifest().logitsRows;
+void TableContract::readLogits(std::size_t kernel, float* logits) const {
+    const auto& m = m_package.manifest();
+    const std::size_t rows = m.logitsRows;
     const void* src = m_io.at("logits");
-    if (m_kernels[kDecode].desc->ioBind("logits")->dtype == "f16") {
+    if (m_kernels[kernel].desc->ioBind("logits")->dtype == "f16") {
         const auto* half = static_cast<const std::uint16_t*>(src);
         for (std::size_t i = 0; i < rows; ++i) {
             logits[i] = static_cast<float>(ov::float16::from_bits(half[i]));
@@ -232,6 +353,12 @@ void TableContract::readLogits(float* logits) const {
     }
     for (std::size_t i = 0; i < rows; ++i) {
         OPENVINO_ASSERT(std::isfinite(logits[i]), "Megakernel: nonfinite logit at index ", i);
+    }
+    if (m.logitSoftcap > 0) {
+        const float cap = m.logitSoftcap;
+        for (std::size_t i = 0; i < rows; ++i) {
+            logits[i] = cap * std::tanh(logits[i] / cap);
+        }
     }
 }
 

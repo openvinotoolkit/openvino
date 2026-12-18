@@ -128,7 +128,7 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
 
     names.clear();
     std::set<std::string> ioBinds;
-    int tables = 0;
+    std::size_t tables = 0;
     for (const auto& p : array(key(v, "params", field), field + ".params")) {
         ParamDesc d;
         d.name = text(key(p, "name", field + ".params"), field + ".params.name");
@@ -150,8 +150,31 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
         if (role == "table") {
             d.role = ParamRole::Table;
             ++tables;
-            if (d.bytes != std::uint64_t(m.layers.size()) * m.rowWords() * 4) {
+            if (m.kindTables()) {
+                // one table per kind: this parameter is the table of the kind that names it, with room for its layers
+                std::size_t kind = m.layerKinds.size();
+                for (std::size_t i = 0; i < m.layerKinds.size(); ++i) {
+                    if (m.layerKinds[i].table == d.name) {
+                        kind = i;
+                    }
+                }
+                if (kind == m.layerKinds.size()) {
+                    bad(pf, "is not the table of any layer kind");
+                }
+                const auto count = std::count(m.layers.begin(), m.layers.end(), kind);
+                const std::uint64_t rowBytes = std::uint64_t(m.rowWords(kind)) * 4;
+                if (d.bytes % rowBytes != 0 || d.bytes < std::uint64_t(count) * rowBytes) {
+                    bad(pf + ".bytes",
+                        "is not a whole number of rows of the kind, or has no room for its " + std::to_string(count) +
+                            " layers");
+                }
+            } else if (d.bytes != std::uint64_t(m.layers.size()) * m.rowWords() * 4) {
                 bad(pf + ".bytes", "is not rows x row_words x 4");
+            }
+        } else if (role == "ones") {
+            d.role = ParamRole::Ones;
+            if (d.bytes % 2 != 0) {
+                bad(pf + ".bytes", "must be whole f16 values");
             }
         } else if (role == "global") {
             d.role = ParamRole::Global;
@@ -180,12 +203,13 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
                 bad(pf + ".bind", "io bind \"" + d.bind + "\" is not supported");
             }
         } else {
-            bad(pf + ".role", "must be table, global, scratch or io (got \"" + role + "\")");
+            bad(pf + ".role", "must be table, global, scratch, ones or io (got \"" + role + "\")");
         }
         k.params.push_back(std::move(d));
     }
-    if (tables != 1) {
-        bad(field + ".params", "a whole-model kernel has exactly one layer table");
+    const std::size_t wantTables = m.kindTables() ? m.layerKinds.size() : 1;
+    if (tables != wantTables) {
+        bad(field + ".params", "a whole-model kernel has exactly one layer table (one per kind with kind tables)");
     }
     if (k.configBind("position") == nullptr) {
         bad(field + ".config", "needs a position bind");
@@ -263,6 +287,9 @@ Manifest parseManifest(const std::string& source) {
         m.statusTraceBytes = u32(status.at("trace_bytes"), "status.trace_bytes");
     }
     m.statusOk = u32(key(status, "ok", "status"), "status.ok");
+    if (status.contains("cmx_error")) {
+        m.statusCmx = u32(status.at("cmx_error"), "status.cmx_error");
+    }
     if (m.statusSlotBytes < 16 || m.statusSlotBytes % 4 != 0 || m.statusProfileBytes % 4 != 0 ||
         m.statusTraceBytes % 4 != 0 || m.statusProfileBytes > (64u << 20) || m.statusTraceBytes > (64u << 20)) {
         bad("status",
@@ -281,21 +308,6 @@ Manifest parseManifest(const std::string& source) {
         bad("limits.logits_rows", "must be 1..vocab");
     }
 
-    if (root.contains("kv_source")) {
-        bad("kv_source", "layers that share a KV cache are not supported");
-    }
-    if (root.contains("pipeline")) {
-        const auto& pipeline = root.at("pipeline");
-        for (const auto& item : object(pipeline, "pipeline").items()) {
-            if (item.key() != "type") {
-                bad("pipeline." + item.key(), "is not supported (only a plain llm pipeline is)");
-            }
-        }
-        if (pipeline.contains("type") && text(pipeline.at("type"), "pipeline.type") != "llm") {
-            bad("pipeline.type", "only llm is supported");
-        }
-    }
-
     // the layer table, its kinds and layers
     const auto& table = key(root, "table", "table");
     m.headerWords = u32(key(table, "header_words", "table"), "table.header_words");
@@ -304,12 +316,16 @@ Manifest parseManifest(const std::string& source) {
         bad("table.header_words", "must be 1..64");
     }
     std::set<std::string> columnNames;
+    std::set<std::pair<std::string, std::string>> columnKeys;  // (scope, name)
     for (const auto& c : array(key(table, "columns", "table"), "table.columns")) {
         PerLayerDesc d;
         d.name = text(key(c, "name", "table.columns"), "table.columns.name");
         const std::string cf = "table.columns." + d.name;
-        if (c.contains("kind") || c.contains("positions")) {
-            bad(cf, "a column of one layer kind, or a positional state, is not supported");
+        if (c.contains("kind")) {
+            d.scope = text(c.at("kind"), cf + ".kind");
+        }
+        if (c.contains("positions")) {
+            bad(cf, "a positional state is not supported");
         }
         const auto kind = text(key(c, "role", cf), cf + ".role");
         d.bytes = u64(key(c, "bytes", cf), cf + ".bytes");
@@ -340,17 +356,22 @@ Manifest parseManifest(const std::string& source) {
             if (d.bytes != std::uint64_t(d.pages.maxPages) * 8) {
                 bad(pf, "the directory is max_pages x 8 bytes");
             }
-        } else if (d.kind == PerLayerKind::State) {
-            // Session::canRewindTo is true only for paged state
-            bad(cf, "only a paged state is supported");
         }
-        if (!columnNames.insert(d.name).second) {
+        if (!columnKeys.insert({d.scope, d.name}).second) {
             bad(cf, "duplicate column");
         }
+        columnNames.insert(d.name);
         m.perLayer.push_back(std::move(d));
     }
     if (m.perLayer.empty()) {
         bad("table.columns", "must not be empty");
+    }
+    for (const auto& c : m.perLayer) {  // a name is one column of every kind, or one column per kind, never both
+        for (const auto& o : m.perLayer) {
+            if (&o != &c && o.name == c.name && (c.scope.empty() || o.scope.empty())) {
+                bad("table.columns." + c.name, "a column of every kind and a column of one kind share the name");
+            }
+        }
     }
     std::size_t pagedColumns = 0;
     for (const auto& c : m.perLayer) {
@@ -368,8 +389,14 @@ Manifest parseManifest(const std::string& source) {
         d.name = text(key(k, "name", "kinds"), "kinds.name");
         const std::string kf = "kinds." + d.name;
         d.id = u32(key(k, "id", kf), kf + ".id");
-        if (k.contains("table") || k.contains("header") || k.contains("file_tag")) {
-            bad(kf, "a kind with its own table, header or file tag is not supported");
+        if (k.contains("header") || k.contains("file_tag")) {
+            bad(kf, "a kind with its own header or file tag is not supported");
+        }
+        if (k.contains("table")) {
+            d.table = text(k.at("table"), kf + ".table");
+            if (d.table.empty()) {
+                bad(kf + ".table", "must not be empty");
+            }
         }
         if (!kindIndex.emplace(d.name, m.layerKinds.size()).second) {
             bad(kf, "duplicate kind");
@@ -380,13 +407,16 @@ Manifest parseManifest(const std::string& source) {
         std::set<std::size_t> seen;
         for (const auto& c : array(key(k, "columns", kf), kf + ".columns")) {
             const auto name = text(c, kf + ".columns");
-            const auto it = std::find_if(m.perLayer.begin(), m.perLayer.end(), [&](const PerLayerDesc& column) {
-                return column.name == name;
-            });
-            if (it == m.perLayer.end()) {
+            std::size_t found = m.perLayer.size();  // the column of this kind, else the one every kind shares
+            for (std::size_t i = 0; i < m.perLayer.size(); ++i) {
+                if (m.perLayer[i].name == name && (m.perLayer[i].scope == d.name || m.perLayer[i].scope.empty())) {
+                    found = i;
+                }
+            }
+            if (found == m.perLayer.size()) {
                 bad(kf + ".columns", "unknown column \"" + name + "\"");
             }
-            const auto index = static_cast<std::size_t>(it - m.perLayer.begin());
+            const auto index = found;
             if (!seen.insert(index).second) {
                 bad(kf + ".columns", "duplicate column \"" + name + "\"");
             }
@@ -397,6 +427,15 @@ Manifest parseManifest(const std::string& source) {
     }
     if (m.layerKinds.empty()) {
         bad("kinds", "must not be empty");
+    }
+    std::set<std::string> kindTableNames;
+    for (const auto& k : m.layerKinds) {
+        if (k.table.empty() != m.layerKinds.front().table.empty()) {
+            bad("kinds." + k.name + ".table", "every kind has its own table, or none does");
+        }
+        if (!k.table.empty() && !kindTableNames.insert(k.table).second) {
+            bad("kinds." + k.name + ".table", "two kinds name one table");
+        }
     }
     for (std::size_t c = 0; c < m.perLayer.size(); ++c) {
         if (owned.count(c) == 0) {
@@ -413,6 +452,93 @@ Manifest parseManifest(const std::string& source) {
     }
     if (m.layers.empty() || m.layers.size() != rows) {
         bad("layers", "must have one entry per table row");
+    }
+
+    // A layer may use the state of an earlier layer of the same columns (a shared KV cache).
+    for (std::size_t i = 0; i < m.layers.size(); ++i) {
+        m.kvSource.push_back(i);
+    }
+    if (root.contains("kv_source")) {
+        const auto& source = array(root.at("kv_source"), "kv_source");
+        if (source.size() != m.layers.size()) {
+            bad("kv_source", "must have one entry per layer");
+        }
+        for (std::size_t i = 0; i < source.size(); ++i) {
+            const auto s = u32(source[i], "kv_source");
+            if (s > i) {
+                bad("kv_source",
+                    "layer " + std::to_string(i) + " shares the state of layer " + std::to_string(s) +
+                        ", which comes later");
+            }
+            m.kvSource[i] = s;
+        }
+    }
+    for (std::size_t i = 0; i < m.layers.size(); ++i) {
+        const auto s = m.kvSource[i];
+        if (s == i) {
+            continue;
+        }
+        for (const auto c : m.layerKinds[m.layers[i]].perLayer) {
+            if (m.perLayer[c].kind != PerLayerKind::State) {
+                continue;
+            }
+            const auto& own = m.layerKinds[m.layers[s]].perLayer;
+            const auto twin = std::find_if(own.begin(), own.end(), [&](std::size_t o) {
+                return m.perLayer[o].kind == PerLayerKind::State && m.perLayer[o].name == m.perLayer[c].name &&
+                       m.perLayer[o].bytes == m.perLayer[c].bytes;
+            });
+            if (twin == own.end()) {
+                bad("kv_source",
+                    "layer " + std::to_string(i) + " shares the state of layer " + std::to_string(s) +
+                        ", which has no state " + m.perLayer[c].name + " of the same size");
+            }
+        }
+    }
+
+    if (root.contains("pipeline")) {
+        const auto& pipeline = root.at("pipeline");
+        for (const auto& item : object(pipeline, "pipeline").items()) {
+            const auto& name = item.key();
+            const std::string pf = "pipeline." + name;
+            if (name == "type") {
+                if (text(item.value(), pf) != "llm") {
+                    bad(pf, "only llm is supported");
+                }
+            } else if (name == "prefill_kv_only") {
+                if (!item.value().is_boolean()) {
+                    bad(pf, "must be a boolean");
+                }
+                m.prefillKvOnly = item.value().get<bool>();
+            } else if (name == "logit_softcap") {
+                if (!item.value().is_number()) {
+                    bad(pf, "must be a positive number");
+                }
+                const double cap = item.value().get<double>();
+                if (!(cap > 0) || cap > 1e6) {
+                    bad(pf, "must be a positive number");
+                }
+                m.logitSoftcap = static_cast<float>(cap);
+            } else if (name == "kv_ring") {
+                for (const auto& ring : object(item.value(), pf).items()) {
+                    const std::string rf = pf + "." + ring.key();
+                    const bool flatState = std::any_of(m.perLayer.begin(), m.perLayer.end(), [&](const auto& c) {
+                        return c.name == ring.key() && c.kind == PerLayerKind::State && !c.paged;
+                    });
+                    if (!flatState) {
+                        bad(rf, ring.key() + " is not a state column that is not paged");
+                    }
+                    KvRing r;
+                    r.length = u64(key(ring.value(), "length", rf), rf + ".length");
+                    r.window = u64(key(ring.value(), "window", rf), rf + ".window");
+                    if (r.window == 0 || r.window > r.length) {
+                        bad(rf, "window must be 1..length");
+                    }
+                    m.kvRing[ring.key()] = r;
+                }
+            } else {
+                bad(pf, "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap and kv_ring are)");
+            }
+        }
     }
 
     const auto& kernels = key(root, "kernels", "kernels");
@@ -476,7 +602,7 @@ Manifest parseManifest(const std::string& source) {
     }
 
     const auto& package = key(root, "package", "package");
-    for (const char* unsupported : {"kinds", "global_files", "generated", "shared_index", "prefix"}) {
+    for (const char* unsupported : {"global_files", "generated", "shared_index", "prefix"}) {
         if (package.contains(unsupported)) {
             bad(std::string("package.") + unsupported, "is not supported");
         }
@@ -484,6 +610,9 @@ Manifest parseManifest(const std::string& source) {
     auto& p = m.package;
     p.index = text(key(package, "index", "package"), "package.index");
     p.globals = text(key(package, "globals", "package"), "package.globals");
+    if (package.contains("kinds")) {
+        p.kinds = text(package.at("kinds"), "package.kinds");
+    }
     p.alignment = u64(key(package, "alignment", "package"), "package.alignment");
     for (const auto& f : array(key(package, "layers", "package"), "package.layers")) {
         p.layers.push_back(text(f, "package.layers"));
@@ -496,6 +625,9 @@ Manifest parseManifest(const std::string& source) {
     }
     std::set<std::string> files;
     std::vector<std::string> names{p.index, p.globals};
+    if (!p.kinds.empty()) {
+        names.push_back(p.kinds);
+    }
     names.insert(names.end(), p.layers.begin(), p.layers.end());
     for (const auto& f : names) {
         if (!safeFileName(f) || !files.insert(f).second) {

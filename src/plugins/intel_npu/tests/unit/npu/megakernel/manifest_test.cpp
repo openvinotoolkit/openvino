@@ -173,10 +173,10 @@ INSTANTIATE_TEST_SUITE_P(
                 R"("name":"tiny",)",
                 R"("name":"tiny","pipeline":{"draft":1},)",
                 "pipeline.draft"},
-        Refused{"a state that is not paged",
-                R"(,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16})",
-                "",
-                "only a paged state"},
+        Refused{"a positional state",
+                R"("name":"kv","role":"state")",
+                R"("name":"kv","role":"state","positions":{})",
+                "positional state"},
         Refused{"a directory of another size", R"("bytes":32,"pages")", R"("bytes":40,"pages")", "max_pages x 8"},
         Refused{"a page with a zero field", R"("k_bytes":16)", R"("k_bytes":0)", "every field must be nonzero"},
         Refused{"a layer of an unknown kind", R"("layers":["L","L"])", R"("layers":["L","M"])", "unknown layer kind"},
@@ -201,7 +201,7 @@ INSTANTIATE_TEST_SUITE_P(
         Refused{"a role that does not exist",
                 R"("role":"scratch")",
                 R"("role":"remote")",
-                "must be table, global, scratch or io"},
+                "must be table, global, scratch, ones or io"},
         Refused{"two kernels of one name", R"("name":"decode")", R"("name":"prefill")", "distinct"},
         Refused{"a package file outside the directory",
                 R"("index":"index.txt")",
@@ -219,6 +219,141 @@ TEST(MegakernelManifest, NotJsonAtAll) {
                 }),
                 HasSubstr("must be an object"));
 }
+
+// ---- layer kinds with a table each, shared state, flat state, ones and the pipeline options
+
+TEST(MegakernelManifestKinds, TheKindsFixtureIsRead) {
+    const Manifest m = parseManifest(kindsFixtureJson());
+    ASSERT_TRUE(m.kindTables());
+    ASSERT_EQ(m.layerKinds.size(), 2u);
+    EXPECT_EQ(m.layerKinds[0].table, "tabA");
+    EXPECT_EQ(m.layerKinds[1].table, "tabB");
+    EXPECT_EQ(m.rowWords(0), kTableAWords);
+    EXPECT_EQ(m.rowWords(1), kTableBWords);
+    EXPECT_EQ(m.kvSource, (std::vector<std::size_t>{0, 1, 0}));
+    // a column is the column of its own kind: wq of A and wq of B are two columns of two sizes
+    ASSERT_EQ(m.perLayer.size(), 5u);
+    EXPECT_EQ(m.perLayer[1].scope, "A");
+    EXPECT_EQ(m.perLayer[4].scope, "B");
+    EXPECT_EQ(m.perLayer[1].bytes, 16u);
+    EXPECT_EQ(m.perLayer[4].bytes, 32u);
+    EXPECT_FALSE(m.perLayer[1].paged);
+    EXPECT_EQ(m.decode.params[4].role, ParamRole::Ones);
+    EXPECT_EQ(m.statusCmx, 3u);
+    EXPECT_TRUE(m.prefillKvOnly);
+    EXPECT_FLOAT_EQ(m.logitSoftcap, 2.0f);
+    ASSERT_EQ(m.kvRing.count("k"), 1u);
+    EXPECT_EQ(m.kvRing.at("k").length, 8u);
+    EXPECT_EQ(m.kvRing.at("k").window, 4u);
+    // the weights a layer has are those of its kind: layer 1 (B) has nb, layers 0 and 2 (A) do not
+    std::size_t nb = 0;
+    for (const auto& w : m.weights) {
+        nb += w.name == "nb" ? 1 : 0;
+    }
+    EXPECT_EQ(nb, 1u);
+}
+
+TEST(MegakernelManifestKinds, OneTableKeepsItsRowOfEveryColumn) {
+    EXPECT_FALSE(parseManifest(fixtureJson()).kindTables());
+    EXPECT_EQ(parseManifest(fixtureJson()).kvSource, (std::vector<std::size_t>{0, 1}));
+    EXPECT_FALSE(parseManifest(fixtureJson()).prefillKvOnly);
+    EXPECT_EQ(parseManifest(fixtureJson()).logitSoftcap, 0.0f);
+}
+
+TEST(MegakernelManifestKinds, AStateThatIsNotPagedIsRead) {
+    const auto flat = replaceFirst(fixtureJson(), R"(,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16})", "");
+    const Manifest m = parseManifest(flat);
+    EXPECT_FALSE(m.perLayer[1].paged);
+}
+
+struct KindsRefused {
+    const char* what;
+    const char* from;
+    const char* to;
+    const char* mentions;
+};
+
+class MegakernelManifestKindsRefused : public ::testing::TestWithParam<KindsRefused> {};
+
+TEST_P(MegakernelManifestKindsRefused, ByTheNameOfTheField) {
+    const auto& c = GetParam();
+    const auto json = replaceFirst(kindsFixtureJson(), c.from, c.to);
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(json);
+                }),
+                HasSubstr(c.mentions))
+        << c.what;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Kinds,
+    MegakernelManifestKindsRefused,
+    ::testing::Values(
+        KindsRefused{"a layer that shares the state of a later one",
+                     R"("kv_source":[0,1,0])",
+                     R"("kv_source":[2,1,0])",
+                     "comes later"},
+        KindsRefused{"a kv_source of another length",
+                     R"("kv_source":[0,1,0])",
+                     R"("kv_source":[0,1])",
+                     "one entry per layer"},
+        KindsRefused{"a layer that shares a state of another size",
+                     R"("kv_source":[0,1,0])",
+                     R"("kv_source":[0,1,1])",
+                     "no state k of the same size"},
+        KindsRefused{"a kv_source that is not a list", R"("kv_source":[0,1,0])", R"("kv_source":1)", "kv_source"},
+        KindsRefused{"a ring of a column that does not exist",
+                     R"("kv_ring":{"k":)",
+                     R"("kv_ring":{"nope":)",
+                     "pipeline.kv_ring.nope"},
+        KindsRefused{"a ring of a weight", R"("kv_ring":{"k":)", R"("kv_ring":{"wq":)", "is not a state column"},
+        KindsRefused{"a ring window longer than the ring",
+                     R"("window":4)",
+                     R"("window":9)",
+                     "window must be 1..length"},
+        KindsRefused{"a ring window of zero", R"("window":4)", R"("window":0)", "window must be 1..length"},
+        KindsRefused{"a soft cap of zero", R"("logit_softcap":2.0)", R"("logit_softcap":0)", "pipeline.logit_softcap"},
+        KindsRefused{"a soft cap that is a string",
+                     R"("logit_softcap":2.0)",
+                     R"("logit_softcap":"2")",
+                     "pipeline.logit_softcap"},
+        KindsRefused{"prefill_kv_only that is not a boolean",
+                     R"("prefill_kv_only":true)",
+                     R"("prefill_kv_only":1)",
+                     "pipeline.prefill_kv_only"},
+        KindsRefused{"a pipeline option the plugin does not know",
+                     R"("prefill_kv_only":true)",
+                     R"("decode_alt":{})",
+                     "pipeline.decode_alt"},
+        KindsRefused{"a kind with no table of its own", R"("table":"tabB",)", "", "every kind has its own table"},
+        KindsRefused{"two kinds that name one table",
+                     R"("table":"tabB")",
+                     R"("table":"tabA")",
+                     "two kinds name one table"},
+        KindsRefused{"a table that has no room for its layers",
+                     R"({"name":"tabA","role":"table","bytes":40})",
+                     R"({"name":"tabA","role":"table","bytes":20})",
+                     "no room for its 2 layers"},
+        KindsRefused{"a table that is not a whole number of rows",
+                     R"({"name":"tabB","role":"table","bytes":28})",
+                     R"({"name":"tabB","role":"table","bytes":30})",
+                     "whole number of rows"},
+        KindsRefused{"a table parameter that no kind names",
+                     R"({"name":"tabB","role":"table","bytes":28})",
+                     R"({"name":"tabZ","role":"table","bytes":28})",
+                     "is not the table of any layer kind"},
+        KindsRefused{"ones that are not whole f16 values",
+                     R"({"name":"ones","role":"ones","bytes":8})",
+                     R"({"name":"ones","role":"ones","bytes":7})",
+                     "whole f16 values"},
+        KindsRefused{"a column of every kind and a column of one kind with one name",
+                     R"({"name":"nb","role":"weight","bytes":16,"kind":"B"})",
+                     R"({"name":"wq","role":"weight","bytes":16})",
+                     "share the name"},
+        KindsRefused{"a column of one kind twice",
+                     R"({"name":"nb","role":"weight","bytes":16,"kind":"B"})",
+                     R"({"name":"wq","role":"weight","bytes":16,"kind":"B"})",
+                     "duplicate column"}));
 
 }  // namespace
 }  // namespace intel_npu::megakernel::test

@@ -14,10 +14,11 @@ namespace intel_npu::megakernel {
 
 // Where a kernel parameter gets its memory from.
 enum class ParamRole {
-    Table,    // the session's layer table: the address of every layer's weights and state
+    Table,    // a layer table: the address of every layer's weights and state (one, or one per layer kind)
     Global,   // a weight of the package that no layer owns
     Scratch,  // memory the sessions share and no launch keeps
-    Io        // a buffer of the session that the host reads or writes (tokens, logits)
+    Io,       // a buffer of the session that the host reads or writes (tokens, logits)
+    Ones      // f16 1.0 in every element
 };
 
 // What a per-layer entry (a column of the layer table) holds.
@@ -64,6 +65,7 @@ struct PagesDesc {
 
 struct PerLayerDesc {
     std::string name;
+    std::string scope;  // the layer kind that has this column; empty: every kind that names it shares it
     PerLayerKind kind = PerLayerKind::Weight;
     std::uint64_t bytes = 0;
     bool paged = false;
@@ -73,6 +75,7 @@ struct PerLayerDesc {
 struct LayerKindDesc {
     std::string name;
     std::uint32_t id = 0;
+    std::string table;                  // the table parameter of the kind's own layer table; empty: one table for all
     std::vector<std::size_t> perLayer;  // indices into Manifest::perLayer
 };
 
@@ -86,13 +89,20 @@ struct WeightDesc {
 struct PackageDesc {
     std::string index;
     std::string globals;
+    std::string kinds;  // optional: a file that names the kind (and the KV source) of every layer, checked at load
     std::uint64_t alignment = 0;
     std::vector<std::string> layers;
 };
 
+// A state ring: the sliding window of a cache that keeps `length` positions and reads the last `window` of them.
+struct KvRing {
+    std::uint64_t length = 0;
+    std::uint64_t window = 0;
+};
+
 // The model.json of a package (written by the package exporter of the npu_dsl repository), validated. Only what a
-// language model with a prefill and a decode kernel, one layer table and a paged KV cache needs; anything else is
-// refused by name.
+// language model with a prefill and a decode kernel and a layer table (one, or one per layer kind) needs; anything else
+// is refused by name.
 struct Manifest {
     std::string name;
     std::string deviceKey;
@@ -107,14 +117,21 @@ struct Manifest {
     std::uint32_t statusProfileBytes = 0;
     std::uint32_t statusTraceBytes = 0;
     std::uint32_t statusOk = 0;
+    std::uint32_t statusCmx = 0;  // a SHAVE that ran out of CMX reports this; 0: the package does not name it
     std::uint32_t vocab = 0;
     std::uint32_t maxSeq = 0;
     std::uint32_t maxTokens = 0;
     std::uint32_t logitsRows = 0;
     std::uint32_t headerWords = 0;
+    // pipeline: the prefill kernel only fills the caches (the last token of a step goes through decode), the logits are
+    // soft-capped (cap * tanh(x / cap); 0: not), and the state columns that are rings, by name
+    bool prefillKvOnly = false;
+    float logitSoftcap = 0;
+    std::map<std::string, KvRing> kvRing;
     std::vector<PerLayerDesc> perLayer;
     std::vector<LayerKindDesc> layerKinds;
-    std::vector<std::size_t> layers;  // the kind of every layer
+    std::vector<std::size_t> layers;    // the kind of every layer
+    std::vector<std::size_t> kvSource;  // the layer whose state a layer uses: itself, or an earlier one that shares
     KernelDesc decode;
     KernelDesc prefill;
     PackageDesc package;
@@ -124,8 +141,16 @@ struct Manifest {
     std::uint32_t nLayers() const {
         return static_cast<std::uint32_t>(layers.size());
     }
+    // Every kind has its own layer table, a row per layer of the kind; else one table has a row per layer.
+    bool kindTables() const {
+        return !layerKinds.empty() && !layerKinds.front().table.empty();
+    }
+    // The words of a row of the one layer table (every column), or of the table of a kind.
     std::uint32_t rowWords() const {
         return headerWords + 2 * static_cast<std::uint32_t>(perLayer.size());
+    }
+    std::uint32_t rowWords(std::size_t kind) const {
+        return headerWords + 2 * static_cast<std::uint32_t>(layerKinds[kind].perLayer.size());
     }
 };
 
