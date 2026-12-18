@@ -464,8 +464,10 @@ public:
                                const Config& config)
         : IBlobFormatImporter(original_model, backend, config, Logger("HSMFormatImporter", config.get<LOG_LEVEL>())),
           m_tensor_source(tensor_source) {
-        std::tie(m_hsm_sections_registry, m_runtime_requirements) =
+        hsm::ReadResult read_result =
             hsm::read_from(base_reader, get_section_readers(), {}, create_instance_evaluators(option_helper));
+        m_hsm_sections_registry = std::move(read_result.registry);
+        m_runtime_requirements = std::move(read_result.runtime_requirements);
 
         if (!m_runtime_requirements.has_value()) {
             // This runtime requirements object contains more than the compiler requirements. But we need it only for
