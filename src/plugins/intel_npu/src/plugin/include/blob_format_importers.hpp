@@ -23,6 +23,10 @@ class ICore;
 
 namespace intel_npu {
 
+/**
+ * @brief Prepare a lowered clone for weightless GGUF compilation or import.
+ * @return The lowered clone if it contains GGUF file weights, otherwise nullptr.
+ */
 std::shared_ptr<ov::Model> prepare_weightless_gguf(const std::shared_ptr<const ov::Model>& model);
 
 /**
