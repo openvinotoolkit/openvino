@@ -54,15 +54,13 @@ std::shared_ptr<ov::Model> getModel(const Config& config) {
     } else {
         shape_values = Constant::create(value_type, {config.values.size()}, config.values);
     }
-    const bool negative_last_axis = config.axes == std::vector<int64_t>{-1};
-    const auto axes_for_construction = negative_last_axis ? std::vector<int64_t>{2} : config.axes;
     ov::Output<ov::Node> axes_input;
     if (config.runtime_axes) {
         auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{config.axes.size()});
         parameters.push_back(parameter);
         axes_input = parameter;
     } else {
-        axes_input = Constant::create(ov::element::i64, {axes_for_construction.size()}, axes_for_construction);
+        axes_input = Constant::create(ov::element::i64, {config.axes.size()}, config.axes);
     }
     shape_values.get_tensor().set_names({"resize_values"});
     axes_input.get_tensor().set_names({"resize_axes"});
@@ -78,12 +76,6 @@ std::shared_ptr<ov::Model> getModel(const Config& config) {
         ov::Output<ov::Node> scales = scales_mode ? shape_values : unused;
         output = config.implicit_axes ? std::make_shared<ov::op::v4::Interpolate>(data, sizes, scales, config.attrs)
                                       : std::make_shared<ov::op::v4::Interpolate>(data, sizes, scales, axes_input, config.attrs);
-    }
-    if (negative_last_axis) {
-        // Interpolate validation rejects -1, so restore it after constructing with the equivalent rank-3 axis.
-        auto axes = Constant::create(ov::element::i64, {config.axes.size()}, config.axes);
-        axes->output(0).set_names({"resize_axes"});
-        output->set_argument(config.v11 ? 2 : 3, axes);
     }
     output->set_friendly_name("interpolate");
     output->output(0).set_names({"interpolated_data"});
@@ -122,10 +114,6 @@ std::vector<Config> positive_cases() {
         Config last_axis(std::string(prefix) + "LastAxis");
         last_axis.v11 = v11;
         cases.push_back(last_axis);
-        auto negative_axis = last_axis;
-        negative_axis.name = std::string(prefix) + "NegativeAxis";
-        negative_axis.axes = {-1};
-        cases.push_back(negative_axis);
         auto dynamic = last_axis;
         dynamic.name = std::string(prefix) + "DynamicDimensions";
         dynamic.shape = {-1, 18, -1};

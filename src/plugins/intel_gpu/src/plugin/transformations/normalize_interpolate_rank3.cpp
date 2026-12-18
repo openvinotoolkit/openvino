@@ -37,13 +37,7 @@ std::vector<int64_t> interpolation_axes(const std::shared_ptr<Interpolate>& op) 
     if (!constant) {
         return {};
     }
-    auto axes = constant->cast_vector<int64_t>();
-    for (auto& axis : axes) {
-        if (axis < 0) {
-            axis += 3;
-        }
-    }
-    return axes;
+    return constant->cast_vector<int64_t>();
 }
 
 bool can_normalize(const ov::Output<ov::Node>& output) {
