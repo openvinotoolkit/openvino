@@ -113,6 +113,7 @@ void register_options(const ov::SoPtr<intel_npu::IEngineBackend>& backend, intel
     REGISTER_OPTION(COMPILER_TYPE);
     REGISTER_OPTION(COMPILER_VERSION);
     REGISTER_OPTION(PLATFORM);
+    REGISTER_OPTION(COMPILATION_TARGET);
     REGISTER_OPTION(CREATE_EXECUTOR);
     REGISTER_OPTION(DYNAMIC_SHAPE_TO_STATIC);
     REGISTER_OPTION(PROFILING_TYPE);
@@ -290,6 +291,17 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), npuwProperties);
     }
 
+    // Offline target-driven mode: resolves ov::compilation_target into NPU_PLATFORM before
+    // platform/device resolution runs below (see utils::resolveCompilationTarget for the throw
+    // conditions). A target set on the plugin is brought into this call's properties first, so it
+    // takes the same path as one passed to compile_model. An empty target means no target.
+    const auto compilationTarget = _propertiesManager->determineCompilationTarget(localProperties);
+    const bool hasCompilationTarget = compilationTarget.has_value() && !compilationTarget->empty();
+    if (compilationTarget.has_value()) {
+        localProperties[ov::compilation_target.name()] = *compilationTarget;
+    }
+    utils::resolveCompilationTarget(localProperties);
+
     // DEVICE_ID can be passed both as an index and as a platform name.
     // Identify the right device object to be taken into account when the target compilation platform is determined
     std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
@@ -303,7 +315,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                                       device == nullptr ? std::move(deviceId) : device->getName());
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform);
+    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform, hasCompilationTarget);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {
@@ -486,6 +498,28 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         if (shouldForceThroughput) {
             _logger.info("Setting performance mode to THROUGHPUT for batched model compilation.");
             compilerConfig.update(ov::hint::performance_mode.name(), ov::hint::PerformanceMode::THROUGHPUT);
+        }
+
+        // The compiler's answer depends on the config the model is compiled with (e.g. a single bundle for
+        // HostCompile or THROUGHPUT), so the bundles are resolved from the final one. The first bundle is merged
+        // into the config the model is compiled with, and into the one of the returned CompiledModel.
+        if (hasCompilationTarget) {
+            const std::vector<std::string> compilationTargetBundles =
+                compiler->resolve_compilation_target_bundles(compilerConfig);
+            // An unknown target already throws inside the resolution; an empty answer means the compiler cannot
+            // resolve targets at all, so compiling the platform as-is would silently skip its device variants.
+            OPENVINO_ASSERT(!compilationTargetBundles.empty(),
+                            "Cannot compile for ov::compilation_target '",
+                            localConfig.get<COMPILATION_TARGET>(),
+                            "': the loaded compiler does not support compilation targets. Update the NPU compiler "
+                            "library, or use ov::intel_npu::platform for a single-blob compilation.");
+            _logger.info("Merging compilation target bundle '%s' into config '%s'",
+                         compilationTargetBundles.front().c_str(),
+                         compilerConfig.toString().c_str());
+            localConfig.mergeFromString(compilationTargetBundles.front());
+            compilerConfig.mergeFromString(compilationTargetBundles.front());
+            // TODO: only the first bundle is compiled for now. The ones of the other device variants of the platform
+            // (e.g. the other tile counts) are compiled and exported along with it in a follow-up change.
         }
 
         graph = compileWithConfig(std::move(modelToCompile), compilerConfig);
