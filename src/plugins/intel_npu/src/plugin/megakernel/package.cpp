@@ -144,7 +144,7 @@ void checkLayerKinds(const fs::path& directory, const Manifest& m) {
                             ", the model expects ",
                             m.kvSource[i]);
         }
-        const auto& expected = m.layerKinds[m.layers[i]].name;
+        const auto& expected = m.layerKinds[m.layers[i]].tag();
         OPENVINO_ASSERT(kind == expected,
                         "Megakernel: ",
                         file,

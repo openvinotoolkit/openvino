@@ -76,7 +76,12 @@ struct LayerKindDesc {
     std::string name;
     std::uint32_t id = 0;
     std::string table;                  // the table parameter of the kind's own layer table; empty: one table for all
+    std::vector<std::uint32_t> header;  // the header words of the kind's rows of the one table; empty: word 0 is `id`
+    std::string fileTag;                // what the package's kinds file calls a layer of this kind; empty: `name`
     std::vector<std::size_t> perLayer;  // indices into Manifest::perLayer
+    const std::string& tag() const {
+        return fileTag.empty() ? name : fileTag;
+    }
 };
 
 // A weight the package provides: a global (layer < 0) or one layer's table column.

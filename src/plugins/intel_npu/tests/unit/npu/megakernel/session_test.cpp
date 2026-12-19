@@ -727,5 +727,17 @@ TEST_F(MegakernelPagedKinds, TheContextGrowsByPagesForBothKinds) {
     }
 }
 
+TEST(MegakernelSessionHeader, AKindWithAHeaderWritesItsWordsInsteadOfTheKindId) {
+    TempPackage dir(headerKindFixtureJson());
+    auto loaded = load(dir);
+    Session session(loaded.package);
+    const std::vector<std::uint32_t> one{3};
+    session.fill(one.data(), 1, 0);
+    const auto& table = loaded.device->launches.back().table;
+    constexpr std::size_t kRow = 5;  // header word, wq (2 words), kv (2 words)
+    EXPECT_EQ(table.at(0), kKindId) << "a kind without a header: its id";
+    EXPECT_EQ(table.at(kRow), 9u) << "a kind with a header: its header words";
+}
+
 }  // namespace
 }  // namespace intel_npu::megakernel::test

@@ -122,6 +122,17 @@ inline std::string replaceFirst(std::string text, const std::string& from, const
     return text.replace(at, from.size(), to);
 }
 
+// The one-table fixture with a second kind, L2, that shares the id of L, has its own header word and is called L in the
+// package's kinds file; layer 1 is of kind L2.
+inline std::string headerKindFixtureJson() {
+    auto json = replaceFirst(fixtureJson(),
+                             R"("kinds":[{"name":"L","id":7,"columns":["wq","kv"]}],"layers":["L","L"])",
+                             R"("kinds":[{"name":"L","id":7,"columns":["wq","kv"]},)"
+                             R"({"name":"L2","id":7,"header":[9],"file_tag":"L","columns":["wq","kv"]}],)"
+                             R"("layers":["L","L2"])");
+    return json;
+}
+
 // The kinds fixture with k a paged column in both kinds (the pages of kPage x kMaxPages, as in the first fixture) and
 // no ring: layers 0 (A) and 1 (B) own a page directory, layer 2 uses that of layer 0.
 inline std::string pagedKindsFixtureJson() {

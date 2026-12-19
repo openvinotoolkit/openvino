@@ -275,6 +275,38 @@ TEST(MegakernelManifestKinds, PagedColumnsOfSeveralKindsAreReadWhenTheirPagesAre
     EXPECT_EQ(paged, 2u);
 }
 
+TEST(MegakernelManifestKinds, AKindWithItsOwnHeaderAndFileTagIsReadAndMayShareAnId) {
+    const Manifest m = parseManifest(headerKindFixtureJson());
+    ASSERT_EQ(m.layerKinds.size(), 2u);
+    EXPECT_TRUE(m.layerKinds[0].header.empty());
+    EXPECT_EQ(m.layerKinds[0].tag(), "L");
+    EXPECT_EQ(m.layerKinds[1].header, (std::vector<std::uint32_t>{9}));
+    EXPECT_EQ(m.layerKinds[1].id, m.layerKinds[0].id);
+    EXPECT_EQ(m.layerKinds[1].tag(), "L") << "the file tag, not the name";
+}
+
+TEST(MegakernelManifestKinds, AHeaderIsRefusedByTheNameOfTheField) {
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(headerKindFixtureJson(), R"("header":[9])", R"("header":[9,1])"));
+                }),
+                HasSubstr("kinds.L2.header: must have table.header_words (1) words"));
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(headerKindFixtureJson(), R"("header":[9],)", ""));
+                }),
+                HasSubstr("duplicate kind id"))
+        << "only a kind with a header may share an id";
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(headerKindFixtureJson(), R"("file_tag":"L")", R"("file_tag":"")"));
+                }),
+                HasSubstr("file_tag"));
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(kindsFixtureJson(),
+                                               R"({"name":"A","id":1,"table":"tabA",)",
+                                               R"({"name":"A","id":1,"table":"tabA","header":[5],)"));
+                }),
+                HasSubstr("kinds.A.header: a kind with a table of its own has no header words"));
+}
+
 TEST(MegakernelManifestKinds, PagedColumnsWithDifferentPagesAreRefusedByName) {
     const auto json = replaceFirst(pagedKindsFixtureJson(),
                                    R"("kind":"B","pages":{"page":4,"max_pages":4)",

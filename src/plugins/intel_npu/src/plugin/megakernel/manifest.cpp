@@ -398,8 +398,19 @@ Manifest parseManifest(const std::string& source) {
         d.name = text(key(k, "name", "kinds"), "kinds.name");
         const std::string kf = "kinds." + d.name;
         d.id = u32(key(k, "id", kf), kf + ".id");
-        if (k.contains("header") || k.contains("file_tag")) {
-            bad(kf, "a kind with its own header or file tag is not supported");
+        if (k.contains("header")) {
+            for (const auto& w : array(k.at("header"), kf + ".header")) {
+                d.header.push_back(u32(w, kf + ".header"));
+            }
+            if (d.header.size() != m.headerWords) {
+                bad(kf + ".header", "must have table.header_words (" + std::to_string(m.headerWords) + ") words");
+            }
+        }
+        if (k.contains("file_tag")) {
+            d.fileTag = text(k.at("file_tag"), kf + ".file_tag");
+            if (d.fileTag.empty()) {
+                bad(kf + ".file_tag", "must not be empty");
+            }
         }
         if (k.contains("table")) {
             d.table = text(k.at("table"), kf + ".table");
@@ -410,7 +421,7 @@ Manifest parseManifest(const std::string& source) {
         if (!kindIndex.emplace(d.name, m.layerKinds.size()).second) {
             bad(kf, "duplicate kind");
         }
-        if (!kindIds.insert(d.id).second) {
+        if (d.header.empty() && !kindIds.insert(d.id).second) {  // kinds with a header may share an id
             bad(kf + ".id", "duplicate kind id");
         }
         std::set<std::size_t> seen;
@@ -444,6 +455,9 @@ Manifest parseManifest(const std::string& source) {
         }
         if (!k.table.empty() && !kindTableNames.insert(k.table).second) {
             bad("kinds." + k.name + ".table", "two kinds name one table");
+        }
+        if (!k.table.empty() && !k.header.empty()) {
+            bad("kinds." + k.name + ".header", "a kind with a table of its own has no header words to set");
         }
     }
     for (std::size_t c = 0; c < m.perLayer.size(); ++c) {

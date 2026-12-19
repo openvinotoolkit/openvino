@@ -81,7 +81,11 @@ std::map<std::string, std::uint32_t*> buildLayerTables(Package& package,
         for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
             std::uint32_t* row = table + layer * words;
             const auto& kind = m.layerKinds[m.layers[layer]];
-            row[0] = kind.id;
+            if (kind.header.empty()) {
+                row[0] = kind.id;
+            } else {
+                std::copy(kind.header.begin(), kind.header.end(), row);
+            }
             for (const auto column : kind.perLayer) {
                 writeAddress(row, m.headerWords + 2 * static_cast<std::uint32_t>(column), address(layer, column));
             }

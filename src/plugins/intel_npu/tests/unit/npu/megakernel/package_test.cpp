@@ -296,5 +296,23 @@ TEST_F(MegakernelPackageKinds, ANonexistentFileIsRefused) {
                 HasSubstr("cannot open"));
 }
 
+TEST_F(MegakernelPackageKinds, AKindIsCalledByItsFileTagInTheFile) {
+    const auto json = replaceFirst(replaceFirst(kindsFixtureJson(), R"("name":"B","id":2,)", R"("name":"B","id":2,"file_tag":"Bfile",)"),
+                                   R"("globals":"globals.bin",)",
+                                   R"("globals":"globals.bin","kinds":"layers.txt",)");
+    const TempPackage dir(json, false);
+    dir.writeKindsFiles();
+    dir.write("layers.txt", "A\nBfile\nA\n");
+    EXPECT_EQ(refusal([&] {
+                  load(dir);
+              }),
+              "<no exception>");
+    dir.write("layers.txt", "A\nB\nA\n");
+    EXPECT_THAT(refusal([&] {
+                    load(dir);
+                }),
+                HasSubstr("layer 1 is B, the model expects Bfile"));
+}
+
 }  // namespace
 }  // namespace intel_npu::megakernel::test
