@@ -21,6 +21,8 @@ class TRANSFORMATIONS_API GroupConvolutionBackpropDataMultiplyFusion;
 }  // namespace pass
 }  // namespace ov
 
+// Folds scalar or channel-wise scaling into Convolution weights, including
+// across a single-consumer Transpose with constant order.
 class ov::pass::ConvolutionMultiplyFusion : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("ConvolutionMultiplyFusion");
