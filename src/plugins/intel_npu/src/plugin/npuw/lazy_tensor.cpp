@@ -5,6 +5,7 @@
 #include "lazy_tensor.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <tuple>
 #include <type_traits>
@@ -15,6 +16,7 @@
 #    include <unistd.h>
 #endif
 
+#include "intel_npu/utils/stable_tensor_view.hpp"
 #include "logging.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -63,6 +65,10 @@ std::size_t Const::hash() const {
 bool Const::operator==(const Const& other) const {
     return (m_cached_type == other.m_cached_type && m_cached_shape == other.m_cached_shape &&
             m_cached_ptr == other.m_cached_ptr);
+}
+
+const void* Const::data_ptr() const {
+    return m_node ? m_cached_ptr : nullptr;
 }
 
 void Const::validate_weight_range(std::size_t weights_size) const {
@@ -117,6 +123,10 @@ ov::Tensor Const::eval() const {
 LazyTensor::Meta Const::eval_meta() const {
     if (m_node) {
         return {m_node->get_shape(), m_node->get_element_type()};
+    }
+
+    if (m_detached) {
+        return {m_cached_shape, m_cached_type};
     }
 
     // Weightless import case
@@ -211,6 +221,7 @@ static void drop_file_range(const std::string& path,
 void Const::detach() {
     m_node.reset();
     m_read_from_bin = ov::Tensor();
+    m_detached = true;
     const bool was_mapped = m_mmaped_weights != nullptr;
     m_mmaped_weights.reset();
     if (was_mapped) {
@@ -460,6 +471,53 @@ void Gather::detach() {
     w.detach();
 }
 
+Reshape::Reshape(const LazyTensor& source, ov::Shape target_shape) : tensor(source), shape(std::move(target_shape)) {
+    OPENVINO_ASSERT(tensor, "Cannot reshape an uninitialized LazyTensor");
+    const auto meta = tensor.eval_meta();
+    const auto source_size = ov::util::get_memory_size_safe(ov::element::u8, meta.shape);
+    const auto target_size = ov::util::get_memory_size_safe(ov::element::u8, shape);
+    OPENVINO_ASSERT(source_size && target_size && *source_size == *target_size,
+                    "LazyTensor reshape must preserve the element count");
+}
+
+std::size_t Reshape::hash() const {
+    auto seed = tensor.get_hash() + 0x9e3779b9;
+    for (const auto dim : shape) {
+        seed ^= std::hash<std::size_t>()(dim) + 0x9e3779b9;
+    }
+    return seed;
+}
+
+bool Reshape::operator==(const Reshape& other) const {
+    return tensor == other.tensor && shape == other.shape;
+}
+
+ov::Tensor Reshape::view(const ov::Tensor& owner) const {
+    const auto meta = eval_meta();
+    OPENVINO_ASSERT(owner && owner.is_continuous() && owner.get_element_type() == meta.type &&
+                        owner.get_size() == ov::shape_size(shape),
+                    "Invalid LazyTensor reshape owner");
+    auto owner_impl = ov::get_tensor_impl(owner);
+    auto result = std::make_shared<intel_npu::StableTensorView>(owner_impl, shape);
+    return ov::make_tensor(ov::SoPtr<ov::ITensor>(result, owner_impl._so));
+}
+
+ov::Tensor Reshape::eval() const {
+    return view(tensor.eval());
+}
+
+LazyTensor::Meta Reshape::eval_meta() const {
+    return {shape, tensor.eval_meta().type};
+}
+
+void Reshape::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
+    tensor.read_weight(ctx);
+}
+
+void Reshape::detach() {
+    tensor.detach();
+}
+
 }  // namespace op
 
 // Stable, permanently assigned op-type IDs.
@@ -483,6 +541,10 @@ struct LazyTensorImpl {
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
     std::size_t get_hash() const;
+    const void* const_data_ptr() const;
+    LazyTensor canonical_source() const;
+    LazyTensor get_source_of_reshape() const;
+    ov::Tensor get_reshaped_view_tensor(const ov::Tensor& owner) const;
     void get_transformations(std::vector<LazyTensor::Transform>& vec) const;
 
     void detach();
@@ -621,9 +683,14 @@ void LazyTensorImpl::serialize(ov::npuw::orc::Stream& stream) {
     if (stream.output()) {
         std::visit(
             [&](auto& op) {
-                const auto type_id = static_cast<ov::npuw::orc::TypeId>(get_transform_type(op));
-                auto section = ov::npuw::orc::make_payload_section(type_id, op.kVersion, op);
-                ov::npuw::orc::serialize(stream, section);
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, op::Reshape>) {
+                    OPENVINO_THROW("Runtime-only LazyTensor Reshape cannot be serialized");
+                } else {
+                    const auto type_id = static_cast<ov::npuw::orc::TypeId>(get_transform_type(op));
+                    auto section = ov::npuw::orc::make_payload_section(type_id, op.kVersion, op);
+                    ov::npuw::orc::serialize(stream, section);
+                }
             },
             m_transform);
         return;
@@ -660,6 +727,8 @@ void LazyTensorImpl::serialize(ov::npuw::orc::Stream& stream) {
 }
 
 void LazyTensor::serialize(ov::npuw::orc::Stream& stream) {
+    OPENVINO_ASSERT(!stream.output() || !m_impl || !std::holds_alternative<op::Reshape>(m_impl->m_transform),
+                    "Runtime-only LazyTensor Reshape cannot be serialized");
     bool is_initialized = static_cast<bool>(m_impl);
     stream & is_initialized;
     if (!is_initialized) {
@@ -733,6 +802,42 @@ std::size_t LazyTensorImpl::get_hash() const {
     return m_hash;
 }
 
+const void* LazyTensorImpl::const_data_ptr() const {
+    const auto* constant = std::get_if<op::Const>(&m_transform);
+    return constant ? constant->data_ptr() : nullptr;
+}
+
+LazyTensor LazyTensorImpl::canonical_source() const {
+    const auto* constant = std::get_if<op::Const>(&m_transform);
+    if (!constant || !constant->m_cached_ptr || (!constant->m_node && !constant->m_detached) ||
+        constant->m_cached_type == ov::element::string) {
+        return {};
+    }
+    const auto size = ov::util::get_memory_size_safe(ov::element::u8, constant->m_cached_shape);
+    OPENVINO_ASSERT(size, "LazyTensor constant shape overflows");
+    auto source = *constant;
+    source.m_cached_shape = {*size};
+    // Export-only data belongs to the original closure, not the runtime key.
+    source.m_copied_if_not_in_model = ov::Tensor();
+    if (source.m_node) {
+        source.m_node = std::make_shared<ov::op::v0::Constant>(*source.m_node, source.m_cached_shape);
+    }
+    LazyTensor result;
+    result.m_impl = std::make_shared<LazyTensorImpl>(std::move(source));
+    return result;
+}
+
+LazyTensor LazyTensorImpl::get_source_of_reshape() const {
+    const auto* reshape = std::get_if<op::Reshape>(&m_transform);
+    return reshape ? reshape->tensor : LazyTensor{};
+}
+
+ov::Tensor LazyTensorImpl::get_reshaped_view_tensor(const ov::Tensor& owner) const {
+    const auto* reshape = std::get_if<op::Reshape>(&m_transform);
+    OPENVINO_ASSERT(reshape, "LazyTensor is not a Reshape");
+    return reshape->view(owner);
+}
+
 void LazyTensorImpl::get_transformations(std::vector<LazyTensor::Transform>& vec) const {
     vec.push_back(m_transform);
     std::visit(overloaded{
@@ -750,6 +855,10 @@ void LazyTensorImpl::get_transformations(std::vector<LazyTensor::Transform>& vec
                        vec.insert(vec.end(), next_tr.begin(), next_tr.end());
                    },
                    [&vec](const op::Subtract128& op) {
+                       auto next_tr = op.tensor.get_transformations();
+                       vec.insert(vec.end(), next_tr.begin(), next_tr.end());
+                   },
+                   [&vec](const op::Reshape& op) {
                        auto next_tr = op.tensor.get_transformations();
                        vec.insert(vec.end(), next_tr.begin(), next_tr.end());
                    },
@@ -814,6 +923,25 @@ LazyTensor LazyTensor::subtract_128() {
     return new_lt;
 }
 
+LazyTensor LazyTensor::reshape(const ov::Shape& shape) const {
+    LazyTensor result;
+    result.m_impl = std::make_shared<LazyTensorImpl>(op::Reshape(*this, shape));
+    return result;
+}
+
+LazyTensor LazyTensor::get_source_of_reshape() const {
+    return m_impl ? m_impl->get_source_of_reshape() : LazyTensor{};
+}
+
+ov::Tensor LazyTensor::get_reshaped_view_tensor(const ov::Tensor& owner) const {
+    OPENVINO_ASSERT(m_impl, "Cannot create a view of an uninitialized LazyTensor");
+    return m_impl->get_reshaped_view_tensor(owner);
+}
+
+LazyTensor LazyTensor::canonical_source() const {
+    return m_impl ? m_impl->canonical_source() : LazyTensor{};
+}
+
 bool LazyTensor::operator==(const LazyTensor& other) const {
     if (!m_impl && !other.m_impl) {
         return true;
@@ -856,6 +984,14 @@ std::size_t LazyTensor::get_hash() const {
         return 0;
     }
     return m_impl->get_hash();
+}
+
+LazyTensor::Identity LazyTensor::identity() const {
+    return m_impl;
+}
+
+const void* LazyTensor::const_data_ptr() const {
+    return m_impl ? m_impl->const_data_ptr() : nullptr;
 }
 
 std::vector<LazyTensor::Transform> LazyTensor::get_transformations() const {

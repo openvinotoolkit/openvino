@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -43,12 +44,17 @@ public:
     using SourceID_Type = ov::weight_sharing::DataID;
     using ConstantID_Type = ov::weight_sharing::DataID;
     using WSContextIDs = std::pair<SourceID_Type, ConstantID_Type>;
+    using RegisteredViews = std::map<WSContextIDs, std::set<UID_Type>>;
 
     std::optional<WSContextIDs> get_ov_context_ids(UID_Type uid) const;
     std::tuple<bool, WSContextIDs> get_or_create_ov_context_ids(UID_Type uid);
     UID_Type get_transformation_uid(const WSContextIDs& context_ids) const;
     WSContextIDs set_ov_context_ids(UID_Type uid);
     UID_Type set_transformation_uid(const WSContextIDs& context_ids);
+    void set_shared_source(UID_Type uid, UID_Type owner_uid);
+    std::optional<UID_Type> get_shared_source_owner(UID_Type uid) const;
+    void mark_shared_view_registered(UID_Type uid);
+    RegisteredViews get_registered_shared_views() const;
 
 private:
     static WSContextIDs create_ov_context_ids(UID_Type uid);
@@ -62,7 +68,7 @@ private:
     };
 
     std::unordered_map<UID_Type, WSContextIDs> m_ov_context_ids;
-    std::unordered_map<WSContextIDs, UID_Type, ContextIDsHash> m_transformation_uids;
+    std::unordered_multimap<WSContextIDs, UID_Type, ContextIDsHash> m_transformation_uids;
 };
 
 // Adapts an OpenVINO weight-sharing context for NPUW transformed weights.
@@ -122,7 +128,8 @@ private:
                                        UID_Type transformation_uid,
                                        const std::string& device,
                                        const element::Type& type,
-                                       const ov::Shape& shape);
+                                       const ov::Shape& shape,
+                                       bool register_metadata = true);
     std::shared_ptr<ov::weight_sharing::Context> m_context = nullptr;
     std::unordered_map<ov::weight_sharing::DataID, ov::weight_sharing::WeightBuffer> m_shared_sources;
 
