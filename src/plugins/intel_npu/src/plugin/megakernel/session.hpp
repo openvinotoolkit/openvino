@@ -13,6 +13,7 @@
 #include "megakernel/contracts/table/table_contract.hpp"
 #include "megakernel/device/graph_device.hpp"
 #include "megakernel/package/package.hpp"
+#include "megakernel/step_planner.hpp"
 
 namespace intel_npu::megakernel {
 
@@ -45,9 +46,9 @@ public:
     void seek(std::size_t pos);
     // A new conversation: position 0, the KV pages zeroed.
     void reset();
-    // For pipeline.long_rope: the sequence will be `end` tokens long. The keys are cached after RoPE, so a sequence that
-    // gets longer than long_rope.from needs the long table from its first position: when it is known up front the table
-    // is switched before the first token, else (a conversation that grows past it) the tokens held are run again.
+    // For pipeline.long_rope: the sequence will be `end` tokens long. The keys are cached after RoPE, so a sequence
+    // that gets longer than long_rope.from needs the long table from its first position: when it is known up front the
+    // table is switched before the first token, else (a conversation that grows past it) the tokens held are run again.
     void expectLength(std::size_t end);
 
     // `n` tokens at `pos`, which must be the position of the session; the state only, no logits.
@@ -71,8 +72,7 @@ private:
     std::size_t m_position = 0;
     std::size_t m_ringHigh = 0;  // the furthest position written since the reset (a seek leaves it)
     bool m_failed = false;       // a launch failed after the state moved on: the session must be reset
-    bool m_longRope = false;     // pipeline.long_rope: the kernels read the long table until the reset
-    std::vector<std::uint32_t> m_history;  // the tokens held, with pipeline.long_rope only
+    LongRopeTracker m_longRope;  // pipeline.long_rope: the table in use and the tokens held
 };
 
 }  // namespace intel_npu::megakernel

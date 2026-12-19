@@ -66,6 +66,8 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package_files.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/session.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/session.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/step_planner.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/step_planner.hpp
 )
 
 set(NPUW_SOURCES

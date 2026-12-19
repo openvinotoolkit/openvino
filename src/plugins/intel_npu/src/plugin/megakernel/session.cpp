@@ -12,7 +12,7 @@
 
 namespace intel_npu::megakernel {
 
-Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package)) {
+Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package)), m_longRope(m_package->manifest()) {
     try {
         m_contract = std::make_unique<TableContract>(*m_package, [this](std::uint64_t bytes) {
             return allocate(bytes);
@@ -57,9 +57,7 @@ void Session::seek(std::size_t pos) {
                     " (a seek only goes back)");
     OPENVINO_ASSERT(canRewindTo(pos), "Megakernel: seek to ", pos, ": the state of this model cannot be rewound");
     m_position = pos;
-    if (manifest().longRope) {
-        m_history.resize(pos);
-    }
+    m_longRope.truncate(pos);
 }
 
 void Session::reset() {
@@ -68,16 +66,14 @@ void Session::reset() {
     m_contract->reset();
     m_position = 0;
     m_ringHigh = 0;
-    if (manifest().longRope) {
-        m_longRope = false;
-        m_history.clear();
+    if (m_longRope.enabled()) {
+        m_longRope.reset();
         m_contract->useLongRope(false);
     }
 }
 
 void Session::expectLength(std::size_t end) {
-    const auto& lr = manifest().longRope;
-    if (lr && !m_longRope && end > lr->from) {
+    if (m_longRope.needsSwitch(end)) {
         enterLongRope();
     }
 }
@@ -85,13 +81,13 @@ void Session::expectLength(std::size_t end) {
 void Session::enterLongRope() {
     OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(),
                     "Megakernel: the session is poisoned by an earlier device error; create a new request");
-    m_longRope = true;
+    m_longRope.enter();
     m_contract->useLongRope(true);
     // The tokens held were cached with the short table: run them again, from position 0, state only.
     const std::size_t chunk = m_contract->maxStepTokens();
     for (std::size_t first = 0; first < m_position; first += chunk) {
         const std::size_t count = std::min(chunk, m_position - first);
-        run(m_contract->prepare(StepInput(m_history.data() + first), count, first, false));
+        run(m_contract->prepare(StepInput(m_longRope.tokens() + first), count, first, false));
     }
 }
 
@@ -125,12 +121,15 @@ void Session::fill(const StepInput& input, std::size_t n, std::size_t pos) {
 void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
     check(input, n, pos);
     OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");
-    if (n > 1 && m_contract->prefillKvOnly()) {
-        evaluate(input, n - 1, pos, nullptr, 0);
-        evaluate(input.from(n - 1, manifest().embedWidth), 1, pos + n - 1, logits, count);
-        return;
+    const auto plan = planStep(n, true, manifest().prefillKvOnly);
+    for (std::size_t i = 0; i < plan.size; ++i) {
+        const auto& part = plan.parts[i];
+        evaluate(input.from(part.first, manifest().embedWidth),
+                 part.count,
+                 pos + part.first,
+                 part.logits ? logits : nullptr,
+                 part.logits ? count : 0);
     }
-    evaluate(input, n, pos, logits, count);
 }
 
 void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
@@ -147,9 +146,7 @@ void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, f
         }
     }
     m_position = pos + n;
-    if (manifest().longRope) {
-        m_history.insert(m_history.end(), input.tokens, input.tokens + n);
-    }
+    m_longRope.append(input.tokens, n);
 }
 
 void Session::run(std::size_t kernel) {

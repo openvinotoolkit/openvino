@@ -280,10 +280,6 @@ bool TableContract::stateHolds(std::size_t pos, std::size_t ringHigh) const {
     });
 }
 
-bool TableContract::prefillKvOnly() const {
-    return m_package.manifest().prefillKvOnly;
-}
-
 void TableContract::reset() {
     if (m_kv) {
         m_kv->zeroPages();
@@ -294,7 +290,7 @@ void TableContract::reset() {
 }
 
 void TableContract::validate(std::size_t n) const {
-    const BoundKernel& kernel = m_kernels[kernelFor(n)];
+    const BoundKernel& kernel = m_kernels[pickKernel(m_package.manifest(), n, 0)];
     if (const auto* ids = kernel.desc->ioBind("tokens")) {
         OPENVINO_ASSERT(n <= ids->bytes / 4,
                         "Megakernel: ",
@@ -315,10 +311,10 @@ void TableContract::validate(std::size_t n) const {
 
 std::size_t TableContract::maxStepTokens() const {
     const auto& m = m_package.manifest();
-    const auto& prefill = *m_kernels[kPrefill].desc;
-    const std::uint64_t capacity =
-        m.embedWidth != 0 ? prefill.ioBind("embeds")->bytes / (std::uint64_t(m.embedWidth) * 2)
-                          : prefill.ioBind("tokens")->bytes / 4;
+    const auto& prefill = *m_kernels[kPrefillKernel].desc;
+    const std::uint64_t capacity = m.embedWidth != 0
+                                       ? prefill.ioBind("embeds")->bytes / (std::uint64_t(m.embedWidth) * 2)
+                                       : prefill.ioBind("tokens")->bytes / 4;
     return static_cast<std::size_t>(
         std::min<std::uint64_t>({capacity, m.maxSeq, std::uint64_t(m_package.prefillChunk())}));
 }
@@ -327,7 +323,7 @@ std::size_t TableContract::prepare(const StepInput& input, std::size_t n, std::s
     if (m_kv) {
         m_kv->ensure(pos + n);
     }
-    const std::size_t index = kernelFor(n, pos);
+    const std::size_t index = pickKernel(m_package.manifest(), n, pos);
     const BoundKernel& kernel = m_kernels[index];
     if (kernel.desc->ioBind("tokens")) {
         std::memcpy(m_io.at("tokens"), input.tokens, n * sizeof(*input.tokens));

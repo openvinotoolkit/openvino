@@ -17,6 +17,7 @@
 #include "megakernel/logits_epilogue.hpp"
 #include "megakernel/manifest/manifest.hpp"
 #include "megakernel/package/package.hpp"
+#include "megakernel/step_planner.hpp"
 
 namespace intel_npu::megakernel {
 
@@ -82,15 +83,13 @@ public:
     // pipeline.long_rope: the kernels read the long table (on) or the one of the weights (off).
     void useLongRope(bool on);
 
-    // The prefill kernel only fills the state: the last token of a step that has the logits goes through decode.
-    bool prefillKvOnly() const;
-
     // Throws when a step of `n` tokens cannot be asked for; changes nothing.
     void validate(std::size_t n) const;
     // The most tokens one step takes: the prefill kernel's token or embeddings buffer.
     std::size_t maxStepTokens() const;
-    // Asks for a step of `n` tokens at `pos`: adds the KV pages the step needs, writes the token or embeddings buffer and
-    // the config words, and returns the kernel to launch. `wantLogits`: the kernel writes the logits of the last token.
+    // Asks for a step of `n` tokens at `pos`: adds the KV pages the step needs, writes the token or embeddings buffer
+    // and the config words, and returns the kernel to launch. `wantLogits`: the kernel writes the logits of the last
+    // token.
     std::size_t prepare(const StepInput& input, std::size_t n, std::size_t pos, bool wantLogits);
     // Before the launch of a kernel: every SHAVE's status is marked as not written.
     void armStatus(std::size_t kernel);
@@ -101,18 +100,6 @@ public:
     void readLogits(std::size_t kernel, float* logits, std::size_t count) const;
 
 private:
-    static constexpr std::size_t kDecode = 0;
-    static constexpr std::size_t kPrefill = 1;
-    static constexpr std::size_t kDecodeAlt = 2;
-    static std::size_t kernelFor(std::size_t n) {
-        return n == 1 ? kDecode : kPrefill;
-    }
-    // A decode step at a position from decode_alt.from on runs the alternative decode kernel.
-    std::size_t kernelFor(std::size_t n, std::size_t pos) const {
-        const auto& alt = m_package.manifest().decodeAlt;
-        return n == 1 && alt && pos >= alt->from ? kDecodeAlt : kernelFor(n);
-    }
-
     Package& m_package;
     std::unique_ptr<PageDirectory> m_directory;                 // how the kernels find the pages of m_kv
     std::unique_ptr<KvPool> m_kv;                               // null when the model has no paged state

@@ -151,6 +151,7 @@ set(OV_NPU_MEGAKERNEL_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/manifest_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/package_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/session_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/step_planner_test.cpp
 )
 
 set(OV_NPU_UNIT_TEST_CHECK_SOURCES_EXCLUDE_FILES)
