@@ -15,6 +15,11 @@
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/pooling.hpp"
 
+namespace arm_compute {
+class IFunction;
+class Tensor;
+}  // namespace arm_compute
+
 namespace ov::intel_cpu {
 
 class AclPoolingExecutor final : public Executor {
@@ -48,9 +53,12 @@ public:
                             bool ignoreOutShapeErrors = false);
 
 private:
-    struct State;
     const std::shared_ptr<const PoolingRuntimeParams> m_runtime;
-    std::unique_ptr<State> m_state;
+    // ACL retains tensor addresses. Destroy the function before the tensors it references.
+    std::unique_ptr<arm_compute::Tensor> m_srcTensor;
+    std::unique_ptr<arm_compute::Tensor> m_dstTensor;
+    std::unique_ptr<arm_compute::Tensor> m_indTensor;
+    std::unique_ptr<arm_compute::IFunction> m_ifunc;
 };
 
 }  // namespace ov::intel_cpu

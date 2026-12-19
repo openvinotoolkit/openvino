@@ -41,18 +41,6 @@ namespace ov::intel_cpu {
 
 using namespace arm_compute;
 
-struct AclPoolingExecutor::State {
-    State() = default;
-    State(const State&) = delete;
-    State& operator=(const State&) = delete;
-
-    // ACL retains tensor addresses. Destroy the function before the tensors it references.
-    arm_compute::Tensor srcTensor;
-    arm_compute::Tensor dstTensor;
-    arm_compute::Tensor indTensor;
-    std::unique_ptr<IFunction> ifunc;
-};
-
 AclPoolingExecutor::AclPoolingExecutor(std::shared_ptr<const PoolingRuntimeParams> runtime)
     : m_runtime(std::move(runtime)) {}
 
@@ -327,9 +315,12 @@ bool AclPoolingExecutor::update(const MemoryArgs& memory) {
             getDstQuantizationInfo(fqInputScale, fqInputShift, dstDesc->getPrecision()));
     }
 
-    auto state = std::make_unique<State>();
-    state->srcTensor.allocator()->init(srcTensorInfo);
-    state->dstTensor.allocator()->init(dstTensorInfo);
+    auto srcTensor = std::make_unique<arm_compute::Tensor>();
+    auto dstTensor = std::make_unique<arm_compute::Tensor>();
+    std::unique_ptr<arm_compute::Tensor> indTensor;
+    std::unique_ptr<IFunction> ifunc;
+    srcTensor->allocator()->init(srcTensorInfo);
+    dstTensor->allocator()->init(dstTensorInfo);
 
     std::function<std::unique_ptr<IFunction>(void)> exec_func;
     if (srcDims.size() == 5U) {
@@ -346,9 +337,9 @@ bool AclPoolingExecutor::update(const MemoryArgs& memory) {
                              &pool_info)) {
                 return false;
             }
-            exec_func = [&state, pool_info]() -> std::unique_ptr<IFunction> {
+            exec_func = [&srcTensor, &dstTensor, pool_info]() -> std::unique_ptr<IFunction> {
                 auto acl_op = std::make_unique<arm_compute::NEPooling3dLayer>();
-                acl_op->configure(&state->srcTensor, &state->dstTensor, pool_info);
+                acl_op->configure(srcTensor.get(), dstTensor.get(), pool_info);
                 return acl_op;
             };
         }
@@ -374,10 +365,11 @@ bool AclPoolingExecutor::update(const MemoryArgs& memory) {
             // U32 is specified since this is the only data type supported by ACL
             TensorInfo indTensorInfo =
                 TensorInfo(indShape, 1, arm_compute::DataType::U32, getAclDataLayoutByMemoryDesc(indDesc));
-            state->indTensor.allocator()->init(indTensorInfo);
-            exec_func = [&state, pool_info]() -> std::unique_ptr<IFunction> {
+            indTensor = std::make_unique<arm_compute::Tensor>();
+            indTensor->allocator()->init(indTensorInfo);
+            exec_func = [&srcTensor, &dstTensor, &indTensor, pool_info]() -> std::unique_ptr<IFunction> {
                 auto acl_op = std::make_unique<arm_compute::NEPoolingLayer>();
-                acl_op->configure(&state->srcTensor, &state->dstTensor, pool_info, &state->indTensor);
+                acl_op->configure(srcTensor.get(), dstTensor.get(), pool_info, indTensor.get());
                 return acl_op;
             };
         } else {
@@ -392,18 +384,22 @@ bool AclPoolingExecutor::update(const MemoryArgs& memory) {
                              nullptr)) {
                 return false;
             }
-            exec_func = [&state, pool_info]() -> std::unique_ptr<IFunction> {
+            exec_func = [&srcTensor, &dstTensor, pool_info]() -> std::unique_ptr<IFunction> {
                 auto acl_op = std::make_unique<arm_compute::NEPoolingLayer>();
-                acl_op->configure(&state->srcTensor, &state->dstTensor, pool_info);
+                acl_op->configure(srcTensor.get(), dstTensor.get(), pool_info);
                 return acl_op;
             };
         }
     }
     configureThreadSafe([&] {
-        state->ifunc = exec_func();
+        ifunc = exec_func();
     });
-    // Publish only after validation and configuration succeed.
-    m_state = std::move(state);
+    // Publish only after validation and configuration succeed; retire the old function first.
+    m_ifunc.reset();
+    m_srcTensor = std::move(srcTensor);
+    m_dstTensor = std::move(dstTensor);
+    m_indTensor = std::move(indTensor);
+    m_ifunc = std::move(ifunc);
     return true;
 }
 
@@ -413,19 +409,18 @@ void AclPoolingExecutor::execute(const MemoryArgs& memory) {
     const auto& dst = *memory.at(ARG_DST);
     const auto indices = memory.find(poolingIndicesArg);
     const auto* ind = indices == memory.end() ? nullptr : indices->second.get();
-    auto& state = *m_state;
-    state.srcTensor.allocator()->import_memory(src.getData());
-    state.dstTensor.allocator()->import_memory(dst.getData());
+    m_srcTensor->allocator()->import_memory(src.getData());
+    m_dstTensor->allocator()->import_memory(dst.getData());
     if (ind) {
-        state.indTensor.allocator()->import_memory(ind->getData());
+        m_indTensor->allocator()->import_memory(ind->getData());
     }
 
-    state.ifunc->run();
+    m_ifunc->run();
 
-    state.srcTensor.allocator()->free();
-    state.dstTensor.allocator()->free();
+    m_srcTensor->allocator()->free();
+    m_dstTensor->allocator()->free();
     if (ind) {
-        state.indTensor.allocator()->free();
+        m_indTensor->allocator()->free();
     }
 }
 

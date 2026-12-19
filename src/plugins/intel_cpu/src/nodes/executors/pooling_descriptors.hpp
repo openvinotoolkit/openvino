@@ -14,6 +14,10 @@
 #include "nodes/node_config.h"
 #include "openvino/core/shape.hpp"
 
+#if defined(OV_CPU_WITH_ACL)
+#    include "nodes/executors/executor_config.hpp"
+#endif
+
 namespace ov::intel_cpu {
 
 struct PoolingPorts {
@@ -76,5 +80,30 @@ impl_desc_type preparePoolingExecutor(const PoolingDescriptor& descriptor,
                                       std::shared_ptr<PoolingRuntimeParams>& runtime,
                                       ExecutorPtr& executor,
                                       MemoryArgs& executionArgs);
+
+// Pooling-only helpers shared by the node and the executor registry.
+namespace pooling_detail {
+
+bool isDnnlDescriptor(const MemoryDesc& src);
+Shape selectionInput(const PoolingAttrs& attrs, const PoolingPorts& ports);
+
+std::vector<PoolingDescriptor> discoverDnnl(const PoolingAttrs& attrs,
+                                            const PoolingPorts& ports,
+                                            const Shape& dummyInput,
+                                            ov::element::Type src,
+                                            ov::element::Type dst,
+                                            ov::element::Type fusedPrecision,
+                                            const ExecutorContext& context,
+                                            bool firstMatch,
+                                            const std::string& name,
+                                            const PoolingShapeInfer& infer,
+                                            const PoolingPostOpsAttr& makeAttr);
+
+#if defined(OV_CPU_WITH_ACL)
+bool supportsAcl(const executor::Config<PoolingExecutorAttrs>& config);
+bool promoteAvgPool(const PoolingAttrs& attrs, const ov::element::Type& srcPrecision);
+#endif
+
+}  // namespace pooling_detail
 
 }  // namespace ov::intel_cpu

@@ -4,6 +4,7 @@
 
 #include "pooling.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -12,7 +13,9 @@
 
 #include "cpu_memory.h"
 #include "fake_quantize.h"
+#include "memory_desc/cpu_memory_desc_utils.h"
 #include "node.h"
+#include "openvino/core/except.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
@@ -20,6 +23,223 @@
 #include "post_ops.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
+
+#if defined(OV_CPU_WITH_ACL)
+#    include "nodes/common/blocked_desc_creator.h"
+#    include "nodes/executors/acl/acl_pooling.hpp"
+#    include "nodes/executors/acl/acl_utils.hpp"
+#    include "nodes/executors/common/common_utils.hpp"
+#    include "utils/debug_capabilities.h"
+#endif
+
+namespace ov::intel_cpu {
+
+Shape pooling_detail::selectionInput(const PoolingAttrs& attrs, const PoolingPorts& ports) {
+    const auto& parentShape = ports.inputShape;
+    if (!ports.dynamic) {
+        return parentShape;
+    }
+    const auto dummyShape = MemoryDescUtils::makeDummyShape(parentShape);
+    const auto& origDims = parentShape.getDims();
+    const auto& origMaxDims = parentShape.getMaxDims();
+
+    auto inDims = dummyShape.getStaticDims();
+    for (size_t i = 0; i < inDims.size() - 2; i++) {
+        if (origDims[i + 2] == Shape::UNDEFINED_DIM) {
+            inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], attrs.kernel[i]));
+        }
+    }
+    return Shape(inDims);
+}
+
+#if defined(OV_CPU_WITH_ACL)
+namespace {
+
+bool supportsAclProposal(const PoolingAttrs& attrs,
+                         const PoolingPorts& ports,
+                         const Shape& srcShape,
+                         const ov::element::Type& srcPrecision,
+                         const ov::element::Type& dstPrecision) {
+    const auto& childShape = ports.outputShapes[0];
+    // WA: we may specify any layout here (NCHW or NHWC) since both are supported by ACL
+    arm_compute::DataLayout dataLayout =
+        (srcShape.getDims().size() == 5) ? arm_compute::DataLayout::NDHWC : arm_compute::DataLayout::NCHW;
+    arm_compute::TensorInfo srcTensorInfo =
+        arm_compute::TensorInfo(shapeCast(srcShape.getDims()),
+                                1,
+                                convertToQuantizedType(precisionToAclDataType(srcPrecision)),
+                                dataLayout);
+    arm_compute::TensorInfo dstTensorInfo = arm_compute::TensorInfo(
+        shapeCast(ports.dynamic ? MemoryDescUtils::makeDummyShape(childShape).getDims() : childShape.getDims()),
+        1,
+        convertToQuantizedType(precisionToAclDataType(dstPrecision)),
+        dataLayout);
+    arm_compute::Pooling3dLayerInfo pool3d_info;
+    arm_compute::PoolingLayerInfo pool_info;
+    VectorDims indDims;
+    if (ports.outputShapes.size() > 1) {
+        if (ports.dynamic) {
+            indDims = MemoryDescUtils::makeDummyShape(ports.outputShapes[1]).getDims();
+        } else {
+            indDims = ports.outputShapes[1].getDims();
+        }
+    }
+
+    bool supported = AclPoolingExecutor::isSupported(srcTensorInfo,
+                                                     dstTensorInfo,
+                                                     attrs,
+                                                     srcShape.getDims().size(),
+                                                     ports.outputShapes.size(),
+                                                     dataLayout,
+                                                     &indDims,
+                                                     &pool_info,
+                                                     &pool3d_info,
+                                                     ports.dynamic);
+    // FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout here
+    // NEPooling3dLayer supports NDHWC only
+    if (srcShape.getDims().size() == 5) {
+        supported = false;
+        DEBUG_LOG("FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout in "
+                  "getSupportedDescriptors()");
+    }
+    return supported;
+}
+
+std::vector<MemoryDescPtr> aclOutputDescs(const MemoryDescArgs& descs) {
+    auto outputs = std::vector<MemoryDescPtr>{descs.at(ARG_DST)};
+    if (const auto it = descs.find(poolingIndicesArg); it != descs.end()) {
+        outputs.push_back(it->second);
+    }
+    return outputs;
+}
+
+PoolingDescriptor blockedProposal(const PoolingPorts& ports,
+                                  LayoutType layout,
+                                  ov::element::Type src,
+                                  ov::element::Type dst,
+                                  impl_desc_type requested) {
+    const auto& creator = BlockedDescCreator::getCommonCreators().at(layout);
+    NodeConfig config;
+    config.inConfs.emplace_back(creator->createSharedDesc(src, ports.inputShape));
+    for (size_t i = 0; i < ports.outputShapes.size(); ++i) {
+        config.outConfs.emplace_back(
+            creator->createSharedDesc(i == 0 ? dst : ports.outputPrecisions[i], ports.outputShapes[i]));
+    }
+    return {std::move(config), requested};
+}
+
+}  // namespace
+
+bool pooling_detail::supportsAcl(const executor::Config<PoolingExecutorAttrs>& config) {
+    return config.attrs.runtime->requestedImpl == impl_desc_type::undef && config.descs.count(ARG_SRC) &&
+           config.descs.count(ARG_DST) && !isDnnlDescriptor(*config.descs.at(ARG_SRC)) &&
+           AclPoolingExecutor::isSupported(config.attrs.runtime->attrs,
+                                           {config.descs.at(ARG_SRC)},
+                                           aclOutputDescs(config.descs));
+}
+
+bool pooling_detail::promoteAvgPool(const PoolingAttrs& attrs, const ov::element::Type& srcPrecision) {
+    // ACL CPU pooling ignores fp_mixed_precision and sums FP16 in FP16. Promote large 2D windows;
+    // keep the existing small-window paths (up to the common 3x3 window area).
+    constexpr ptrdiff_t smallWindowArea = 9;
+    return attrs.algorithm == Algorithm::PoolingAvg && srcPrecision == ov::element::f16 && attrs.kernel.size() == 2 &&
+           attrs.kernel[0] > 0 && attrs.kernel[1] > 0 && attrs.kernel[0] > smallWindowArea / attrs.kernel[1];
+}
+#endif
+
+bool canFusePooling(const PoolingAttrs& attrs,
+                    [[maybe_unused]] const PoolingPorts& ports,
+                    [[maybe_unused]] ov::element::Type dstType,
+                    [[maybe_unused]] bool perTensor,
+                    [[maybe_unused]] const std::vector<float>& outputScale,
+                    [[maybe_unused]] const std::vector<float>& outputShift) {
+    // Dilated pooling is not supported by the x64 JIT; its oneDNN reference path applies AvgPool FQ twice.
+    if (std::any_of(attrs.dilation.begin(), attrs.dilation.end(), [](ptrdiff_t d) {
+            return d != 1;
+        })) {
+        return false;
+    }
+#if defined(OV_CPU_WITH_ACL)
+    return !pooling_detail::promoteAvgPool(attrs, ports.inputPrecision) &&
+           supportsAclProposal(attrs,
+                               ports,
+                               pooling_detail::selectionInput(attrs, ports),
+                               ports.inputPrecision,
+                               dstType) &&
+           perTensor && canFoldFakeQuantizeOutputShift(outputScale, outputShift);
+#else
+    return true;
+#endif
+}
+
+std::vector<PoolingDescriptor> discoverPoolingDescriptors(const PoolingAttrs& attrs,
+                                                          const PoolingPorts& ports,
+                                                          const ExecutorContext::CPtr& context,
+                                                          ov::element::Type fusedPrecision,
+                                                          bool firstMatch,
+                                                          const std::string& name,
+                                                          const PoolingShapeInfer& infer,
+                                                          const PoolingPostOpsAttr& makeAttr) {
+    const auto dummyInput = pooling_detail::selectionInput(attrs, ports);
+    auto src = ports.inputPrecision;
+    auto dst = ports.outputPrecisions.front();
+#if defined(OV_CPU_WITH_ACL)
+    const auto aclProposals = [&](ov::element::Type srcType, ov::element::Type dstType) {
+        return std::vector<PoolingDescriptor>{
+            blockedProposal(ports, LayoutType::ncsp, srcType, dstType, impl_desc_type::undef),
+            blockedProposal(ports, LayoutType::nspc, srcType, dstType, impl_desc_type::undef)};
+    };
+    if (pooling_detail::promoteAvgPool(attrs, src)) {
+        if (attrs.rounding == op::RoundingType::CEIL_TORCH && !attrs.exclude_pad) {
+            // Direct ACL implements CEIL. A dynamic shape needs the guarantee for every concrete input;
+            // validation with only a dummy shape could give a different divisor at runtime.
+            const bool stable =
+                !ports.dynamic || (!attrs.auto_pad && attrs.data_pad_end[0] <= attrs.kernel[0] - attrs.stride[0] &&
+                                   attrs.data_pad_end[1] <= attrs.kernel[1] - attrs.stride[1]);
+            if (stable && supportsAclProposal(attrs, ports, dummyInput, src, dst) &&
+                supportsAclProposal(attrs, ports, dummyInput, ov::element::f32, ov::element::f32)) {
+                return aclProposals(ov::element::f32, ov::element::f32);
+            }
+            return {
+                blockedProposal(ports, LayoutType::ncsp, ov::element::f32, ov::element::f32, impl_desc_type::ref_any)};
+        }
+        // oneDNN may itself select ACL. Negotiating FP32 here also protects that path.
+        src = dst = ov::element::f32;
+    } else if (const auto aclDst = fusedPrecision == ov::element::dynamic ? dst : fusedPrecision;
+               supportsAclProposal(attrs, ports, dummyInput, src, aclDst)) {
+        return aclProposals(src, aclDst);
+    }
+#endif
+    return pooling_detail::discoverDnnl(attrs,
+                                       ports,
+                                       dummyInput,
+                                       src,
+                                       dst,
+                                       fusedPrecision,
+                                       *context,
+                                       firstMatch,
+                                       name,
+                                       infer,
+                                       makeAttr);
+}
+
+const PoolingDescriptor& findPoolingDescriptor(const std::vector<PoolingDescriptor>& descriptors,
+                                               const NodeConfig& selected) {
+    const auto samePorts = [](const auto& lhs, const auto& rhs) {
+        return lhs.size() == rhs.size() &&
+               std::equal(lhs.begin(), lhs.end(), rhs.begin(), [](const auto& a, const auto& b) {
+                   return a.getPortDesc() == b.getPortDesc();
+               });
+    };
+    const auto found = std::find_if(descriptors.begin(), descriptors.end(), [&](const auto& descriptor) {
+        return samePorts(descriptor.config.inConfs, selected.inConfs) &&
+               samePorts(descriptor.config.outConfs, selected.outConfs);
+    });
+    OPENVINO_ASSERT(found != descriptors.end(), "Lost selected Pooling descriptor identity");
+    return *found;
+}
+
+}  // namespace ov::intel_cpu
 
 namespace ov::intel_cpu::node {
 
