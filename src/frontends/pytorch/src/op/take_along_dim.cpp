@@ -8,7 +8,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather_elements.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/scatter_update.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "utils.hpp"
 
@@ -35,8 +35,8 @@ OutputVector translate_take_along_dim(const NodeContext& context) {
         auto const_1 = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {1}));
         auto const_0 = context.mark_node(ov::op::v0::Constant::create(element::i32, Shape{1}, {0}));
         auto x_shape = context.mark_node(std::make_shared<ov::op::v3::ShapeOf>(x, element::i32));
-        auto broadcast_shape =
-            context.mark_node(std::make_shared<ov::op::v3::ScatterUpdate>(x_shape, axis_node, const_1, const_0));
+        auto broadcast_shape = context.mark_node(
+            std::make_shared<ov::op::v12::ScatterElementsUpdate>(x_shape, axis_node, const_1, const_0));
         index = context.mark_node(
             std::make_shared<ov::op::v3::Broadcast>(index, broadcast_shape, ov::op::BroadcastType::BIDIRECTIONAL));
     }
