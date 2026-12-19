@@ -11,11 +11,20 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_mean.hpp"
+#include "ov_ops/rms.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <vector>
 
 namespace {
 using ov::test::InputShape;
@@ -152,6 +161,88 @@ TEST_P(RMSNormDecomposition, Inference_cached) {
         ov::test::utils::removeFilesWithExt(cacheDirName, "cl_cache");
         ov::test::utils::removeDir(cacheDirName);
     }
+}
+
+TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
+    auto core = ov::test::utils::PluginCache::get().core();
+    const auto input_shape = ov::Shape{1, 1, 2, 4};
+    auto previous_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    auto residual_input_1 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    auto residual_input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    auto attention_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+
+    auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4}, {1.0f});
+    auto previous_rms = std::make_shared<ov::op::internal::RMS>(previous_input, scale, 1e-5);
+    auto previous_add = std::make_shared<ov::op::v1::Add>(residual_input_1, residual_input_2);
+    auto previous_residual_add = std::make_shared<ov::op::v1::Add>(previous_rms, previous_add);
+
+    auto data_shape = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {2, 4});
+    auto data_reshape = std::make_shared<ov::op::v1::Reshape>(previous_residual_add, data_shape, false);
+    auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1, 2}, {1, 0});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto gather = std::make_shared<ov::op::v8::Gather>(data_reshape, indices, axis);
+
+    auto unsqueeze_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto gather_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(gather, unsqueeze_axis);
+
+    auto attention_rms = std::make_shared<ov::op::internal::RMS>(attention_input, scale, 1e-5);
+    auto final_add = std::make_shared<ov::op::v1::Add>(attention_rms, gather_unsqueeze);
+    auto final_rms = std::make_shared<ov::op::internal::RMS>(final_add, scale, 1e-5);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{final_rms},
+                                             ov::ParameterVector{previous_input,
+                                                                 residual_input_1,
+                                                                 residual_input_2,
+                                                                 attention_input});
+
+    auto fp32_reference_model = model->clone();
+    auto compiled_model = core->compile_model(model,
+                                              ov::test::utils::DEVICE_GPU,
+                                              ov::hint::inference_precision(ov::element::f16));
+    auto fp32_reference = core->compile_model(fp32_reference_model,
+                                              ov::test::utils::DEVICE_GPU,
+                                              ov::hint::inference_precision(ov::element::f32));
+    const std::vector<ov::Shape> input_shapes(4, input_shape);
+    // Residual sums exceed the FP16 maximum of 65504, while individual inputs remain in FP16 range.
+    const std::vector<std::vector<float>> input_values = {
+        {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f},
+        {40000.0f, 35000.0f, 42000.0f, 30000.0f, 39000.0f, 37000.0f, 31000.0f, 45000.0f},
+        {30000.0f, 32000.0f, 25000.0f, 36000.0f, 27000.0f, 29000.0f, 35000.0f, 21000.0f},
+        {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f}
+    };
+    std::vector<ov::Tensor> inputs;
+    for (size_t input_idx = 0; input_idx < input_shapes.size(); ++input_idx) {
+        inputs.emplace_back(ov::element::f32, input_shapes[input_idx]);
+        std::copy(input_values[input_idx].begin(), input_values[input_idx].end(), inputs.back().data<float>());
+    }
+
+    auto infer = [&inputs](ov::CompiledModel& compiled) {
+        auto request = compiled.create_infer_request();
+        for (size_t input_idx = 0; input_idx < inputs.size(); ++input_idx) {
+            request.set_input_tensor(input_idx, inputs[input_idx]);
+        }
+        request.infer();
+        return request.get_output_tensor();
+    };
+
+    const auto reference_output_tensor = infer(fp32_reference);
+    const auto output_tensor = infer(compiled_model);
+    const ov::Shape expected_output_shape = {1, 1, 2, 4};
+    ASSERT_EQ(output_tensor.get_element_type(), ov::element::f32);
+    ASSERT_EQ(output_tensor.get_shape(), expected_output_shape);
+    ASSERT_EQ(reference_output_tensor.get_element_type(), ov::element::f32);
+    ASSERT_EQ(reference_output_tensor.get_shape(), output_tensor.get_shape());
+
+    const auto reference_output = std::vector<float>(reference_output_tensor.data<const float>(),
+                                                      reference_output_tensor.data<const float>() + reference_output_tensor.get_size());
+    const auto output = std::vector<float>(output_tensor.data<const float>(),
+                                           output_tensor.data<const float>() + output_tensor.get_size());
+    ASSERT_EQ(output.size(), reference_output.size());
+    for (size_t idx = 0; idx < output.size(); ++idx) {
+        ASSERT_TRUE(std::isfinite(reference_output[idx])) << "Non-finite FP32 reference output at " << idx;
+        ASSERT_TRUE(std::isfinite(output[idx])) << "Non-finite FP16-hinted output at " << idx;
+        EXPECT_NEAR(output[idx], reference_output[idx], 1e-4f) << "Mismatch at " << idx;
+    }
+
 }
 
 const std::vector<ov::element::Type> input_precisions = {ov::element::f32, ov::element::f16};
