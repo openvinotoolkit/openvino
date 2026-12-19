@@ -515,6 +515,15 @@ bool layout::compatible(const layout& other) const {
                (l2.format == format && l1.format != format);
     };
 
+    // With exactly 16 features, channels-last and single-block fsv16 share the same memory order.
+    auto is_pair = [&l1, &l2](cldnn::format a, cldnn::format b) {
+        return (l1.format == a && l2.format == b) || (l1.format == b && l2.format == a);
+    };
+    if ((is_pair(format::bzyxf, format::b_fs_zyx_fsv16) || is_pair(format::byxf, format::b_fs_yx_fsv16)) &&
+        l1.feature() == 16 && !l1.data_padding && !l2.data_padding) {
+        return true;
+    }
+
     const auto& blocks1 = format::block_sizes(l1.format);
     const auto& blocks2 = format::block_sizes(l2.format);
 

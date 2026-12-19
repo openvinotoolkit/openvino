@@ -440,6 +440,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/mvn/mvn_kernel_bfyx_opt.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/mvn/mvn_kernel_bs_fs_yx_bsv32.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/mvn/mvn_kernel_bs_fs_yx_bsv32.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/mvn/mvn_kernel_bzyxf.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/mvn/mvn_kernel_bzyxf.hpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/mvn/mvn_kernel_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/mvn/mvn_kernel_ref.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/mvn/mvn_kernel_selector.cpp
@@ -931,7 +933,9 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_b_fs_yx_fsv16.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_b_fs_yx_fsv16_accumulate.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_b_fs_yx_fsv16_reduce.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_b_fs_yx_fsv16_stats.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_bfyx_opt.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_bzyxf.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_ref_across_channels.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_ref_within_channels.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/non_max_suppression_gpu_ref.cl

@@ -243,9 +243,89 @@ MVNKernel_b_fs_yx_fsv16::MultiDispatchData MVNKernel_b_fs_yx_fsv16::SetDefaultFo
     return dispatchData;
 }
 
+bool MVNKernel_b_fs_yx_fsv16::CanUseSinglePassStats(const mvn_params& params) {
+    const auto& in = params.inputs[0];
+    const auto in_dt = in.GetDType();
+    return !params.has_dynamic_tensors() && params.mvnNormalizeVariance &&
+           (in_dt == Datatype::F16 || in_dt == Datatype::F32) &&
+           (in.GetLayout() == DataLayout::b_fs_yx_fsv16 || in.GetLayout() == DataLayout::b_fs_zyx_fsv16);
+}
+
+KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_params& params) const {
+    constexpr size_t rows_per_sg = 8;
+    constexpr size_t max_stats_groups = 1024;
+    const std::string stats_kernel_name = "mvn_gpu_b_fs_yx_fsv16_stats";
+
+    auto dispatchData = SetDefaultForMulti(params);
+    const size_t items_num = params.outputs[0].X().v * params.outputs[0].Y().v * params.outputs[0].Z().v;
+    const size_t f_blocks = CeilDiv(params.outputs[0].Feature().v, fsv);
+    const size_t batch = params.outputs[0].Batch().v;
+    const size_t lws = dispatchData.stage_1.lws[0];
+    const size_t groups = std::max<size_t>(1, std::min(max_stats_groups, CeilDiv(items_num, lws / simd * rows_per_sg * 4)));
+
+    DispatchData stats = dispatchData.stage_1;
+    stats.gws = {lws * groups, f_blocks, batch};
+    DispatchData finalize = dispatchData.stage_1;
+    finalize.gws = {f_blocks * fsv, batch, 1};
+    finalize.lws = {fsv, 1, 1};
+
+    KernelData kd = KernelData::Default<mvn_params>(params, 3);
+    const auto final_kernel_name = GetKernelName(params);
+    const size_t set_floats = batch * f_blocks * fsv;
+
+    {
+        auto jit = GetJitConstants(params, stats);
+        jit.AddConstant(MakeJitConstant("MVN_KERNEL_STATS", 1));
+        jit.AddConstant(MakeJitConstant("GROUPS", groups));
+        auto entry_point = GetEntryPoint(stats_kernel_name, params.layerID, params, 0);
+        auto& kernel = kd.kernels[0];
+        FillCLKernelData(kernel, stats, params.engineInfo, stats_kernel_name, CreateJit(stats_kernel_name, jit, entry_point),
+                         entry_point, "", false, false, 0, 0);
+        kernel.params.arguments.clear();
+        kernel.params.arguments.push_back({ArgumentDescriptor::Types::INPUT, 0});
+        kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
+        kd.internalBuffers.push_back(set_floats * groups * 2 * sizeof(float));
+    }
+    {
+        auto jit = GetJitConstants(params, finalize);
+        jit.AddConstant(MakeJitConstant("MVN_KERNEL_STATS_FINALIZE", 1));
+        jit.AddConstant(MakeJitConstant("GROUPS", groups));
+        auto entry_point = GetEntryPoint(stats_kernel_name, params.layerID, params, 1);
+        auto& kernel = kd.kernels[1];
+        FillCLKernelData(kernel, finalize, params.engineInfo, stats_kernel_name, CreateJit(stats_kernel_name, jit, entry_point),
+                         entry_point, "", false, false, 0, 0);
+        kernel.params.arguments.clear();
+        kernel.params.arguments.push_back({ArgumentDescriptor::Types::INPUT, 0});
+        kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
+        kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
+        kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});
+        kd.internalBuffers.push_back(set_floats * sizeof(float));
+        kd.internalBuffers.push_back(set_floats * sizeof(float));
+    }
+    {
+        auto jit = GetJitConstants(params, dispatchData.stage_final);
+        jit.AddConstant(MakeJitConstant("MVN_KERNEL_MAIN", 1));
+        jit.AddConstant(MakeJitConstant("PRECALC_MEAN", 1));
+        jit.AddConstant(MakeJitConstant("PRECALC_VARIANCE", 1));
+        auto entry_point = GetEntryPoint(final_kernel_name, params.layerID, params, 2);
+        auto& kernel = kd.kernels[2];
+        FillCLKernelData(kernel, dispatchData.stage_final, params.engineInfo, final_kernel_name,
+                         CreateJit(final_kernel_name, jit, entry_point), entry_point, "", false, false, 1,
+                         GetFusedPrimitiveInputsCount(params));
+        kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});
+        kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});
+    }
+    kd.internalBufferDataType = Datatype::F32;
+    return {kd};
+}
+
 KernelsData MVNKernel_b_fs_yx_fsv16::GetMultiStageKernelsData(const mvn_params& params) const {
     if (!Validate(params)) {
         return {};
+    }
+    // The stats kernel reduces 2 * fsv values per work-group in one pass over the local ids.
+    if (CanUseSinglePassStats(params) && SetDefaultForMulti(params).stage_1.lws[0] >= 2 * fsv) {
+        return GetSinglePassStatsKernelsData(params);
     }
 
     constexpr size_t intermidiate_bytes = 4;
