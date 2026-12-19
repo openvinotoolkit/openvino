@@ -2070,6 +2070,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                !disable_fc_swiglu_fusion;
         // Not bound by the 128-EU floor: on the 64-EU integrated Xe2 the merged int2 projection is still faster.
         fuse_mlp_swiglu |= int2_merge_mlp;
+        // On XMX/oneDNN GPUs, merge 2-FC gated-MLP pairs (gate_proj + up_proj) so GLUFusion lowers
+        // VariadicSplit + Swish/Gelu + Multiply into a single OpenCL SwiGLU primitive after the merged oneDNN FC.
+        const bool fuse_2fc_gated_mlp = config.get_use_onednn() &&
+                                        device_info.supports_immad &&
+                                        !disable_fc_swiglu_fusion;
         if (!disable_horizontal_fc_fusion) {
 #ifdef _WIN32
             // CVS-200876
@@ -2077,7 +2082,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 #else
             const bool evict_folded_weights = config.get_offload_ratio() == 0;
 #endif
-            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, evict_folded_weights);
+            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu,
+                                                                                 evict_folded_weights,
+                                                                                 fuse_2fc_gated_mlp);
 
             if (config.get_enable_lora_operation()) {
                 manager.register_pass<ov::intel_gpu::LoRASubgraphHorizontalFusion>();
