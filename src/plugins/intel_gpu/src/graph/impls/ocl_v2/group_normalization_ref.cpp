@@ -56,6 +56,7 @@ protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = GroupNormalizationGeneratorRefBase::get_jit_constants(params);
         jit.make("GROUP_NORM_KERNEL_CALC_STATS", 1);
+        jit.make("GROUP_NORM_USE_WORK_GROUP_COLLECTIVES", params.get_device_info().supports_work_group_collective_functions);
         jit.make("LWS", get_calc_stats_lws(params));
         return jit;
     }

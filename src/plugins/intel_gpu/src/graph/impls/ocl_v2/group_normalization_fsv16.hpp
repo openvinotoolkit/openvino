@@ -39,6 +39,10 @@ struct GroupNormalizationFsv16Opt : public GroupNormalizationBase {
 
         const auto& in0_layout = node.get_input_layout(0);
         const auto& out_layout = node.get_output_layout(0);
+        if (!node.get_program().get_engine().get_device_info().supports_work_group_collective_functions) {
+            return false;
+        }
+
         if (!one_of(in0_layout.format, supported_input_fmts) || !one_of(out_layout.format, supported_output_fmts)) {
             return false;
         }

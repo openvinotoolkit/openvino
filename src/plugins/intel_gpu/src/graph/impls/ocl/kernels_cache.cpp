@@ -129,7 +129,8 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
 
-            if (!is_cm && options.find("-cl-uniform-work-group-size") == std::string::npos) {
+            const auto vendor_id = _device->get_info().vendor_id;
+            if (!is_cm && vendor_id != APPLE_VENDOR_ID && vendor_id != NVIDIA_VENDOR_ID && options.find("-cl-uniform-work-group-size") == std::string::npos) {
                 options += " -cl-uniform-work-group-size";
             }
 
