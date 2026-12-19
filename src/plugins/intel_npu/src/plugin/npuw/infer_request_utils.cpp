@@ -4,9 +4,12 @@
 
 #include "infer_request_utils.hpp"
 
+#include <climits>
 #include <limits>
 
 #include "logging.hpp"
+#include "openvino/core/memory_util.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/runtime/make_tensor.hpp"  // get_tensor_impl
 #include "util.hpp"
 #include "util_xarch.hpp"
@@ -36,11 +39,67 @@ ov::SoPtr<ov::ITensor> ov::npuw::util::make_tensor_slice(ov::SoPtr<ov::ITensor> 
 }
 
 void ov::npuw::util::copy_to_right(const ov::SoPtr<ov::ITensor>& src, const ov::SoPtr<ov::ITensor>& dst) {
-    OPENVINO_ASSERT(src->get_byte_size() <= dst->get_byte_size());
-    std::copy_n(reinterpret_cast<uint8_t*>(src->data()),
-                src->get_byte_size(),
-                reinterpret_cast<uint8_t*>(dst->data()) + dst->get_byte_size() - src->get_byte_size());
+    if (src->get_element_type() == dst->get_element_type()) {
+        OPENVINO_ASSERT(src->get_byte_size() <= dst->get_byte_size());
+        std::copy_n(reinterpret_cast<uint8_t*>(src->data()),
+                    src->get_byte_size(),
+                    reinterpret_cast<uint8_t*>(dst->data()) + dst->get_byte_size() - src->get_byte_size());
+        return;
+    }
+    OPENVINO_ASSERT(src->get_size() <= dst->get_size());
+    copy_tensor_elements(src, dst, 0, dst->get_size() - src->get_size(), src->get_size());
 }
+
+void ov::npuw::util::copy_tensor_elements(const ov::SoPtr<ov::ITensor>& src,
+                                          const ov::SoPtr<ov::ITensor>& dst,
+                                          size_t src_offset,
+                                          size_t dst_offset,
+                                          size_t count) {
+    OPENVINO_ASSERT(src_offset <= src->get_size() && count <= src->get_size() - src_offset,
+                    "Source element range exceeds tensor size");
+    OPENVINO_ASSERT(dst_offset <= dst->get_size() && count <= dst->get_size() - dst_offset,
+                    "Destination element range exceeds tensor size");
+    const auto src_type = src->get_element_type();
+    const auto dst_type = dst->get_element_type();
+    OPENVINO_ASSERT(src_type == dst_type || (src_type == ov::element::f32 && dst_type == ov::element::f16),
+                    "Unsupported staging conversion from ",
+                    src_type,
+                    " to ",
+                    dst_type);
+    if (src_type == dst_type && src_type.bitwidth() < CHAR_BIT) {
+        const auto is_byte_aligned = [&](size_t elements) {
+            return (elements % CHAR_BIT) * src_type.bitwidth() % CHAR_BIT == 0;
+        };
+        OPENVINO_ASSERT(is_byte_aligned(src_offset) && is_byte_aligned(dst_offset) && is_byte_aligned(count),
+                        "Sub-byte tensor copy requires byte-aligned source offset, destination offset and count");
+    }
+    if (count == 0) {
+        return;
+    }
+    if (src_type == dst_type) {
+        std::copy_n(static_cast<const uint8_t*>(src->data()) + ov::util::get_memory_size(src_type, src_offset),
+                    ov::util::get_memory_size(src_type, count),
+                    static_cast<uint8_t*>(dst->data()) + ov::util::get_memory_size(dst_type, dst_offset));
+    } else {
+        OPENVINO_ASSERT(src->is_continuous() && dst->is_continuous(), "Staging conversion requires continuous tensors");
+        const auto* src_data = src->data<float>() + src_offset;
+        auto* dst_data = dst->data<ov::float16>() + dst_offset;
+        ov::npuw::util::XARCH::to_f16_buffer(src_data, dst_data, count);
+    }
+}
+
+namespace {
+void copy_strided_elements(const uint8_t* src,
+                           size_t src_stride,
+                           uint8_t* dst,
+                           size_t dst_stride,
+                           size_t count,
+                           size_t elem_size) {
+    for (size_t e = 0; e < count; ++e) {
+        std::copy_n(src + e * src_stride, elem_size, dst + e * dst_stride);
+    }
+}
+}  // namespace
 
 void ov::npuw::util::copy_by_planes(ov::SoPtr<ov::ITensor> src_tensor, ov::SoPtr<ov::ITensor> dst_tensor) {
     // [1, H, S1, E] -> [1, H, S2, E]
@@ -52,6 +111,7 @@ void ov::npuw::util::copy_by_planes(ov::SoPtr<ov::ITensor> src_tensor, ov::SoPtr
     OPENVINO_ASSERT(src_tensor->get_shape()[N] == dst_tensor->get_shape()[N]);
     OPENVINO_ASSERT(src_tensor->get_shape()[H] == dst_tensor->get_shape()[H]);
     OPENVINO_ASSERT(src_tensor->get_shape()[E] == dst_tensor->get_shape()[E]);
+    OPENVINO_ASSERT(src_tensor->get_shape()[S] <= dst_tensor->get_shape()[S]);
     OPENVINO_ASSERT(src_tensor->get_element_type() == dst_tensor->get_element_type());
     OPENVINO_ASSERT(src_tensor->get_shape()[N] == 1u);
     OPENVINO_ASSERT(src_tensor->get_shape().size() == 4u);
@@ -59,15 +119,40 @@ void ov::npuw::util::copy_by_planes(ov::SoPtr<ov::ITensor> src_tensor, ov::SoPtr
     const auto* src_tensor_data = reinterpret_cast<uint8_t*>(src_tensor->data());
     auto* dst_tensor_data = reinterpret_cast<uint8_t*>(dst_tensor->data());
 
+    const auto& src_strides = src_tensor->get_strides();
+    const auto& dst_strides = dst_tensor->get_strides();
     const auto num_planes = src_tensor->get_shape()[H];
-    const auto src_plane_stride = src_tensor->get_strides()[H];
-    const auto dst_plane_stride = dst_tensor->get_strides()[H];
-    const auto plane_size_in_bytes = src_tensor->get_strides()[S] * src_tensor->get_shape()[S];
+    const auto num_rows = src_tensor->get_shape()[S];
+    const auto num_elems = src_tensor->get_shape()[E];
+    const auto& src_type = src_tensor->get_element_type();
+    const auto row_bytes = ov::util::get_memory_size(src_type, num_elems);
 
-    for (size_t i = 0; i < num_planes; ++i) {
-        std::copy_n(src_tensor_data, plane_size_in_bytes, dst_tensor_data);
-        dst_tensor_data += dst_plane_stride;
-        src_tensor_data += src_plane_stride;
+    const auto elem_size = src_type.size();
+    const bool dense_inner = src_strides[E] == elem_size && dst_strides[E] == elem_size;
+    OPENVINO_ASSERT(dense_inner || src_type.bitwidth() >= CHAR_BIT,
+                    "Sub-byte tensors must have a dense innermost axis");
+
+    if (dense_inner && src_strides[S] == row_bytes && dst_strides[S] == row_bytes) {
+        // Rows are packed back to back in both tensors, so a whole plane is one contiguous run
+        const auto plane_bytes = row_bytes * num_rows;
+        for (size_t i = 0; i < num_planes; ++i) {
+            dst_tensor_data = std::copy_n(src_tensor_data, plane_bytes, dst_tensor_data);
+            dst_tensor_data += dst_strides[H] - plane_bytes;
+            src_tensor_data += src_strides[H];
+        }
+    } else {
+        // Padded rows and/or gaps between elements: copy only the viewed data
+        for (size_t i = 0; i < num_planes; ++i) {
+            for (size_t r = 0; r < num_rows; ++r) {
+                const auto* src_row = src_tensor_data + i * src_strides[H] + r * src_strides[S];
+                auto* dst_row = dst_tensor_data + i * dst_strides[H] + r * dst_strides[S];
+                if (dense_inner) {
+                    std::copy_n(src_row, row_bytes, dst_row);
+                } else {
+                    copy_strided_elements(src_row, src_strides[E], dst_row, dst_strides[E], num_elems, elem_size);
+                }
+            }
+        }
     }
 }
 
@@ -93,24 +178,34 @@ void ov::npuw::util::copy_columns_by_row_chunks(ov::SoPtr<ov::ITensor> src, ov::
 
     const auto& src_strides = src->get_strides();
     const auto& dst_strides = dst->get_strides();
-    const auto elem_size = src->get_byte_size() / src->get_size();
 
+    const auto N = src_shape[0];
     const auto C = src_shape[1];
     const auto H = src_shape[2];
     const auto W = src_shape[3];
 
-    const auto IS_H = src_strides[2];
-    const auto OS_H = dst_strides[2];
-
-    const size_t chunk_byte_size = W * elem_size;
+    const auto& src_type = src->get_element_type();
+    const auto elem_size = src_type.size();
+    const bool dense_inner = src_strides[3] == elem_size && dst_strides[3] == elem_size;
+    OPENVINO_ASSERT(dense_inner || src_type.bitwidth() >= CHAR_BIT,
+                    "Sub-byte tensors must have a dense innermost axis");
+    const size_t chunk_byte_size = ov::util::get_memory_size(src_type, W);
 
     const auto* src_p = static_cast<uint8_t*>(src->data());
     auto* dst_p = static_cast<uint8_t*>(dst->data());
 
-    for (size_t i = 0; i < C * H; ++i) {
-        const size_t src_offset = i * IS_H;
-        const size_t dst_offset = i * OS_H;
-        std::copy_n(src_p + src_offset, chunk_byte_size, dst_p + dst_offset);
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t c = 0; c < C; ++c) {
+            for (size_t h = 0; h < H; ++h) {
+                const auto* src_row = src_p + n * src_strides[0] + c * src_strides[1] + h * src_strides[2];
+                auto* dst_row = dst_p + n * dst_strides[0] + c * dst_strides[1] + h * dst_strides[2];
+                if (dense_inner) {
+                    std::copy_n(src_row, chunk_byte_size, dst_row);
+                } else {
+                    copy_strided_elements(src_row, src_strides[3], dst_row, dst_strides[3], W, elem_size);
+                }
+            }
+        }
     }
 }
 
@@ -261,43 +356,33 @@ void ov::npuw::util::copy_per_layer_inputs_chunk_to_right(const ov::SoPtr<ov::IT
                     ", dst_seq_len=",
                     dst_seq_len);
 
-    const auto src_seq_len_bytes = src->get_byte_size();
-    const auto dst_seq_len_bytes = dst->get_byte_size();
+    const auto src_elements = src->get_size();
+    const auto dst_elements = dst->get_size();
     OPENVINO_ASSERT(src_seq_len > 0u, "per_layer_inputs src has zero seq_len");
     OPENVINO_ASSERT(dst_seq_len > 0u, "per_layer_inputs dst has zero seq_len");
-    OPENVINO_ASSERT(src_seq_len_bytes % src_seq_len == 0u,
-                    "per_layer_inputs src byte size is not divisible by seq_len. byte_size=",
-                    src_seq_len_bytes,
+    OPENVINO_ASSERT(src_elements % src_seq_len == 0u,
+                    "per_layer_inputs src size is not divisible by seq_len. size=",
+                    src_elements,
                     ", seq_len=",
                     src_seq_len);
-    OPENVINO_ASSERT(dst_seq_len_bytes % dst_seq_len == 0u,
-                    "per_layer_inputs dst byte size is not divisible by seq_len. byte_size=",
-                    dst_seq_len_bytes,
+    OPENVINO_ASSERT(dst_elements % dst_seq_len == 0u,
+                    "per_layer_inputs dst size is not divisible by seq_len. size=",
+                    dst_elements,
                     ", seq_len=",
                     dst_seq_len);
-    const auto src_per_token_bytes = src_seq_len_bytes / src_seq_len;
-    const auto dst_per_token_bytes = dst_seq_len_bytes / dst_seq_len;
-    OPENVINO_ASSERT(src_per_token_bytes == dst_per_token_bytes,
-                    "per-token byte size mismatch between src and dst. src=",
-                    src_per_token_bytes,
+    const auto src_per_token_elements = src_elements / src_seq_len;
+    const auto dst_per_token_elements = dst_elements / dst_seq_len;
+    OPENVINO_ASSERT(src_per_token_elements == dst_per_token_elements,
+                    "per-token element count mismatch between src and dst. src=",
+                    src_per_token_elements,
                     ", dst=",
-                    dst_per_token_bytes);
+                    dst_per_token_elements);
 
-    OPENVINO_ASSERT(static_cast<size_t>(chunk_tokens) <= std::numeric_limits<size_t>::max() / src_per_token_bytes,
-                    "chunk byte size overflow. chunk_tokens=",
-                    chunk_tokens,
-                    ", per_token_bytes=",
-                    src_per_token_bytes);
-    OPENVINO_ASSERT(static_cast<size_t>(src_offset_tokens) <= std::numeric_limits<size_t>::max() / src_per_token_bytes,
-                    "offset byte size overflow. src_offset_tokens=",
-                    src_offset_tokens,
-                    ", per_token_bytes=",
-                    src_per_token_bytes);
-
-    const size_t chunk_bytes = static_cast<size_t>(chunk_tokens) * src_per_token_bytes;
-    const size_t offset_bytes = static_cast<size_t>(src_offset_tokens) * src_per_token_bytes;
-
-    std::copy_n(reinterpret_cast<const uint8_t*>(src->data()) + offset_bytes,
-                chunk_bytes,
-                reinterpret_cast<uint8_t*>(dst->data()) + dst->get_byte_size() - chunk_bytes);
+    OPENVINO_ASSERT(chunk_tokens <= std::numeric_limits<size_t>::max() / src_per_token_elements,
+                    "per_layer_inputs chunk element count overflows size_t");
+    OPENVINO_ASSERT(src_offset_tokens <= std::numeric_limits<size_t>::max() / src_per_token_elements,
+                    "per_layer_inputs source element offset overflows size_t");
+    const size_t chunk_elements = static_cast<size_t>(chunk_tokens) * src_per_token_elements;
+    const size_t offset_elements = static_cast<size_t>(src_offset_tokens) * src_per_token_elements;
+    copy_tensor_elements(src, dst, offset_elements, dst_elements - chunk_elements, chunk_elements);
 }
