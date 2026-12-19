@@ -40,6 +40,7 @@ if(ENABLE_INTEL_NPU_MEGAKERNEL)
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/logits_epilogue.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package/package.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package/package_files.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/make_contract.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/table/kinds_file.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/session.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/step_planner.cpp

@@ -8,17 +8,22 @@
 #include <cstring>
 #include <mutex>
 
+#include "megakernel/contracts/make_contract.hpp"
 #include "openvino/core/except.hpp"
 
 namespace intel_npu::megakernel {
 
-Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package)), m_longRope(m_package->manifest()) {
+Session::Session(std::shared_ptr<Package> package) : Session(std::move(package), ContractFactory(makeContract)) {}
+
+Session::Session(std::shared_ptr<Package> package, const ContractFactory& factory)
+    : m_package(std::move(package)),
+      m_longRope(m_package->manifest()) {
     try {
-        m_contract = std::make_unique<TableContract>(*m_package, [this](std::uint64_t bytes) {
+        m_contract = factory(*m_package, [this](std::uint64_t bytes) {
             return allocate(bytes);
         });
         for (std::size_t k = 0; k < m_contract->kernelCount(); ++k) {
-            m_launches.push_back(m_contract->kernel(k).compiled->createLaunch());
+            m_launches.push_back(m_contract->compiled(k)->createLaunch());
         }
     } catch (...) {
         m_launches.clear();
@@ -155,7 +160,7 @@ void Session::run(std::size_t kernel) {
                     "Megakernel: a launch on this device ended with its completion unknown; create a new request");
     m_contract->armStatus(kernel);
     try {
-        m_launches[kernel]->run(m_contract->kernel(kernel).params);
+        m_launches[kernel]->run(m_contract->params(kernel));
     } catch (...) {
         m_package->unsafe().store(true);  // queued or not, the launch may still be running
         m_failed = true;

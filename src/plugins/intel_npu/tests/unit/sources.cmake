@@ -147,6 +147,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
 # The tests of the megakernel model path (src/plugin/megakernel); they are part of the target only when the plugin has that path.
 set(OV_NPU_MEGAKERNEL_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/megakernel_test_utils.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/kernel_contract_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/kv_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/manifest_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/package_test.cpp
