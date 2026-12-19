@@ -36,6 +36,8 @@ struct InnerProductKey {
     VectorDims zp_shape;
     dnnl::memory::data_type zp_dt = dnnl::memory::data_type::f32;
     size_t src_dyn_quant_group_size = 0;
+    // f32, or e8m0 for MXFP4 (f4e2m1 weights with f8e8m0 scales, decoded in the kernel)
+    dnnl::memory::data_type scale_dt = dnnl::memory::data_type::f32;
 
     [[nodiscard]] size_t hash() const;
     bool operator==(const InnerProductKey& rhs) const;
@@ -76,7 +78,7 @@ public:
     }
 
 private:
-    void init_w_scales(const VectorDims& scale_shape);
+    void init_w_scales(const VectorDims& scale_shape, dnnl::memory::data_type data_type);
     void init_w_zp(const VectorDims& zp_shape, dnnl::memory::data_type data_type);
 
     static std::unordered_map<int, dnnl::memory> make_args(dnnl::memory& src,
@@ -108,7 +110,7 @@ dnnl::memory::desc make_bias_md(dnnl::memory::dim N, const MemoryPtr& bias_mem);
 DnnlMemoryDescPtr add_batch_dim(const BlockedMemoryDescPtr& desc, size_t batch_dim);
 
 // Whether the oneDNN inner_product based executors can handle the given source / weights descriptors:
-// f32 / bf16 source, and AVX2 for compressed (u3 / u4 / i4 / u8 / i8) weights. Empty (dynamic)
+// f32 / bf16 source, and AVX2 for compressed (u3 / u4 / i4 / u8 / i8 / f4e2m1) weights. Empty (dynamic)
 // descriptors are accepted, they are resolved at createPrimitive time.
 bool supports_inner_product(const MemoryDescArgs& descs);
 
@@ -181,7 +183,7 @@ GemvInnerProduct prepare_gemv_inner_product(const MemoryArgs& memory,
 // accept on x64. Used by the nodes, supports_inner_product() and the executors' type mappings.
 inline ov::element::TypeVector supported_compressed_weights_types() {
     using ov::element::Type_t;
-    return {Type_t::u8, Type_t::i8, Type_t::u4, Type_t::i4, Type_t::u3};
+    return {Type_t::u8, Type_t::i8, Type_t::u4, Type_t::i4, Type_t::u3, Type_t::f4e2m1};
 }
 
 // @todo enable for bf16 as well

@@ -4,6 +4,12 @@
 
 #include "custom/single_layer_tests/classes/grouped_matmul.hpp"
 
+#include "openvino/op/convert.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
+#include "transformations/rt_info/decompression.hpp"
+
 namespace ov::test::grouped_matmul {
 
 using CPUTestUtils::CPUSpecificParams;
@@ -323,5 +329,145 @@ INSTANTIATE_TEST_SUITE_P(smoke_Compressed_Chunking,
                                             ::testing::Values(empty_plugin_config),
                                             ::testing::ValuesIn(filter_specific_params_brgemm())),
                          GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
+
+// MXFP4 (OCP MX): f4e2m1 weights with one f8e8m0 scale per 32 weights, no zero point.
+INSTANTIATE_TEST_SUITE_P(smoke_Compressed_mxfp4_3D,
+                         GroupedMatMulCompressedLayerCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes_3d),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(ov::element::f4e2m1),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(ov::element::f8e8m0),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::Values(32),
+                                            ::testing::Values(true),
+                                            ::testing::Values(empty_plugin_config),
+                                            ::testing::ValuesIn(filter_specific_params_brgemm())),
+                         GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Compressed_mxfp4_2D,
+                         GroupedMatMulCompressedLayerCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes_2d),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(ov::element::f4e2m1),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(ov::element::f8e8m0),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::Values(32),
+                                            ::testing::Values(true),
+                                            ::testing::Values(empty_plugin_config),
+                                            ::testing::ValuesIn(filter_specific_params_brgemm())),
+                         GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
+
+namespace {
+// Graphs coming from the IR and GGUF readers carry no decompression mark on the f8e8m0 scale Convert,
+// while the test builders add one. Clear it so the model matches what those readers produce.
+void unmark_e8m0_scale_converts(const std::shared_ptr<ov::Node>& node) {
+    if (ov::is_type<ov::op::v0::Convert>(node) && node->get_input_element_type(0) == ov::element::f8e8m0) {
+        ov::unmark_as_decompression(node);
+    }
+    for (const auto& input : node->input_values()) {
+        unmark_e8m0_scale_converts(input.get_node_shared_ptr());
+    }
+}
+
+// Number of tensors of the compiled model held as f8e8m0 (scales that were not widened).
+size_t count_e8m0_tensors(const std::shared_ptr<const ov::Model>& runtime_model) {
+    size_t count = 0;
+    for (const auto& op : runtime_model->get_ordered_ops()) {
+        for (const auto& output : op->outputs()) {
+            count += output.get_element_type() == ov::element::f8e8m0;
+        }
+        for (const auto& input : op->inputs()) {
+            count += input.get_element_type() == ov::element::f8e8m0;
+        }
+    }
+    return count;
+}
+}  // namespace
+
+// Expert MXFP4 weights: the f8e8m0 scales must reach the compiled GroupedMatMul node unwidened.
+class GroupedMatMulMXFP4ScalesCPUTest : public GroupedMatMulCompressedLayerCPUTest {
+protected:
+    std::shared_ptr<ov::Node> build_weights() override {
+        auto weights = GroupedMatMulCompressedLayerCPUTest::build_weights();
+        if (clear_decompression_mark()) {
+            unmark_e8m0_scale_converts(weights);
+        }
+        return weights;
+    }
+
+    virtual bool clear_decompression_mark() const {
+        return true;
+    }
+
+    void validate() override {
+        GroupedMatMulCompressedLayerCPUTest::validate();
+        EXPECT_GT(count_e8m0_tensors(compiledModel.get_runtime_model()), 0u)
+            << "MXFP4 expert scales were widened instead of staying f8e8m0";
+    }
+};
+
+// Same, with the decompression mark on the scale Convert kept (as the shared builders and FuseMOEExperts produce it).
+class GroupedMatMulMXFP4MarkedScalesCPUTest : public GroupedMatMulMXFP4ScalesCPUTest {
+    bool clear_decompression_mark() const override {
+        return false;
+    }
+};
+
+TEST_P(GroupedMatMulMXFP4ScalesCPUTest, CompareWithRefs) {
+    run();
+}
+
+TEST_P(GroupedMatMulMXFP4MarkedScalesCPUTest, CompareWithRefs) {
+    run();
+}
+
+const auto mxfp4_e8m0_scales_params = ::testing::Combine(::testing::ValuesIn(shapes_3d),
+                                                         ::testing::Values(ov::element::f32),
+                                                         ::testing::Values(ov::element::f4e2m1),
+                                                         ::testing::Values(ov::element::f16),
+                                                         ::testing::Values(ov::element::f8e8m0),
+                                                         ::testing::Values(DecompressionType::full),
+                                                         ::testing::Values(DecompressionType::empty),
+                                                         ::testing::Values(false),
+                                                         ::testing::Values(32),
+                                                         ::testing::Values(true),
+                                                         ::testing::Values(empty_plugin_config),
+                                                         ::testing::ValuesIn(filter_specific_params_brgemm()));
+
+INSTANTIATE_TEST_SUITE_P(smoke_Compressed_mxfp4_scales_e8m0,
+                         GroupedMatMulMXFP4ScalesCPUTest,
+                         mxfp4_e8m0_scales_params,
+                         GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Compressed_mxfp4_marked_scales_e8m0,
+                         GroupedMatMulMXFP4MarkedScalesCPUTest,
+                         mxfp4_e8m0_scales_params,
+                         GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
+
+// FullyConnected (2D weights) is unchanged: its scales are still widened, no f8e8m0 tensor in the compiled model.
+TEST(smoke_FullyConnected_mxfp4_scales, WidenedForFullyConnected) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4, 128});
+    auto weights = ov::test::utils::initMatMulDecompressionSubgraphQuantization(ov::Shape{128, 64},  // [K, N]
+                                                                                32,
+                                                                                ov::element::f32,
+                                                                                ov::element::f4e2m1,
+                                                                                ov::element::f16,
+                                                                                ov::element::f8e8m0,
+                                                                                false,
+                                                                                DecompressionType::full,
+                                                                                DecompressionType::empty,
+                                                                                false);
+    unmark_e8m0_scale_converts(weights);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(param, weights);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{param});
+    auto compiled = ov::Core().compile_model(model, ov::test::utils::DEVICE_CPU);
+    EXPECT_EQ(count_e8m0_tensors(compiled.get_runtime_model()), 0u);
+}
 
 }  // namespace ov::test::grouped_matmul

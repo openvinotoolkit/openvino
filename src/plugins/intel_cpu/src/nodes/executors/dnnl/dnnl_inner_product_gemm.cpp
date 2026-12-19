@@ -56,6 +56,7 @@ size_t InnerProductKey::hash() const {
     seed = get_vector_hash(seed, zp_shape);
     seed = hash_combine(seed, static_cast<size_t>(zp_dt));
     seed = hash_combine(seed, src_dyn_quant_group_size);
+    seed = hash_combine(seed, static_cast<size_t>(scale_dt));
 
     return seed;
 }
@@ -63,7 +64,7 @@ size_t InnerProductKey::hash() const {
 bool InnerProductKey::operator==(const InnerProductKey& rhs) const {
     return src_md == rhs.src_md && weights_md == rhs.weights_md && bias_md == rhs.bias_md &&
            dst_data_type == rhs.dst_data_type && scale_shape == rhs.scale_shape && zp_shape == rhs.zp_shape &&
-           zp_dt == rhs.zp_dt && src_dyn_quant_group_size == rhs.src_dyn_quant_group_size;
+           zp_dt == rhs.zp_dt && src_dyn_quant_group_size == rhs.src_dyn_quant_group_size && scale_dt == rhs.scale_dt;
 }
 
 InnerProduct::InnerProduct(const dnnl::engine& eng,
@@ -87,7 +88,7 @@ InnerProduct::InnerProduct(const dnnl::engine& eng,
         OPENVINO_ASSERT(scale_shape.size() == 2, "Unsupported scale shape ", vec2str(scale_shape));
         const auto K_groups = scale_shape.back();
         OPENVINO_ASSERT((K % K_groups) == 0, "Incompatible number of groups ", K_groups, " for K ", K);
-        init_w_scales(scale_shape);
+        init_w_scales(scale_shape, key.scale_dt);
         if (!zp_shape.empty()) {
             if (all_of(1U, zp_shape.size(), zp_shape[0])) {
                 zp_shape.push_back(1);
@@ -152,8 +153,7 @@ void InnerProduct::exec(void* src, void* dst, void* weight, void* bias, void* sc
     m_prim.execute(m_stream, m_args);
 }
 
-void InnerProduct::init_w_scales(const VectorDims& scale_shape) {
-    constexpr auto data_type = dnnl::memory::data_type::f32;
+void InnerProduct::init_w_scales(const VectorDims& scale_shape, dnnl::memory::data_type data_type) {
     const auto scale_dims = DnnlExtensionUtils::convertToDnnlDims(scale_shape);
     m_attr.set_scales_dims(DNNL_ARG_WEIGHTS, scale_dims, data_type);
     m_scale_md = dnnl::memory::desc(scale_dims, data_type, dnnl::memory::format_tag::ba);
@@ -309,6 +309,22 @@ MemoryPtr prepare_decompression_memory(const MemoryPtr& mem,
         return src;
     }
     auto result = std::make_shared<Memory>(eng, expected_desc);
+    const auto& src_dims = src->getShape().getStaticDims();
+    if (src->getPrecision() == ov::element::f8e8m0 && src_dims.size() == 3) {
+        // There is no oneDNN reorder for e8m0, so transpose the one-byte scales [G, N, K_groups] ->
+        // [G, K_groups, N] directly.
+        const auto* in = static_cast<const uint8_t*>(src->getData());
+        auto* out = static_cast<uint8_t*>(result->getData());
+        const size_t G = src_dims[0], N = src_dims[1], KG = src_dims[2];
+        for (size_t g = 0; g < G; g++) {
+            for (size_t n = 0; n < N; n++) {
+                for (size_t k = 0; k < KG; k++) {
+                    out[(g * KG + k) * N + n] = in[(g * N + n) * KG + k];
+                }
+            }
+        }
+        return result;
+    }
     result->load(*src, false, false);
     return result;
 }
@@ -420,6 +436,12 @@ GemvInnerProduct prepare_gemv_inner_product(const MemoryArgs& memory,
                                  zp_shape,
                                  zp_dt,
                                  src_dyn_quant_group_size};
+    // MXFP4: f4e2m1 weights keep their per-32 f8e8m0 scales as e8m0 (4.25 bits/weight, decoded in the brgemm
+    // kernel) instead of a widened f32 copy.
+    if (scales_mem && !scales_mem->getDesc().empty() && weights_precision == ov::element::f4e2m1 &&
+        scales_mem->getDesc().getPrecision() == ov::element::f8e8m0 && src_dyn_quant_group_size == 0) {
+        result.key.scale_dt = dnnl::memory::data_type::e8m0;
+    }
 
     const auto& eng = context->getEngine();
     const auto thread_pool = context->getThreadPool();
