@@ -133,9 +133,14 @@ Per-node scratch is allocated at execution and grown with M: the rotated
 activation `f16 [M, K]` (rotated checkpoints) and, for the int8 prefill, the
 activation scales `f16 [K/128, (M+31) & ~31]`.
 
-The impl keeps no per-node buffers: weights and scales come from the node's
-inputs, so one impl object can serve every node with equal `kernel_impl_params`.
-`save()` / `load()` serialize its stages like the other `ocl_v2` impls.
+By default the impl keeps no per-node buffers: weights and scales come from the
+node's inputs, so one impl object can serve every node with equal
+`kernel_impl_params`. The opt-in int8 prefill is the exception. At its first
+execution it builds a row-major copy of the node's weights on the network
+stream and keeps it in a map that the impl and its clones share, keyed by the
+device buffer, so a constant shared by several nodes has one copy.
+`save()` / `load()` serialize its stages like the other `ocl_v2` impls; the
+copies are rebuilt at the first execution after import.
 
 ---
 

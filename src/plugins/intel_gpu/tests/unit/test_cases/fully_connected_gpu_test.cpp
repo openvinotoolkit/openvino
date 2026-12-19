@@ -10291,11 +10291,15 @@ struct ternary_fc_params {
     bool out_f32;
     bool int8_prefill;
     int64_t hadamard;  // block size, 0 = none
+    bool legacy_shape_infer = false;  // static network without allow_new_shape_infer (simple static models)
+    bool prequant = false;            // ternocl_prequant_prefill_min_m = 9: M > 8 on the pre-quantized int8 DPAS GEMM
 };
 
 std::ostream& operator<<(std::ostream& os, const ternary_fc_params& p) {
     static const char* epi[] = {"none", "bias", "sigmoid", "residual"};
     os << "m" << p.m << "_n" << p.n << "_k" << p.k << "_" << epi[static_cast<int>(p.epilogue)] << (p.out_f32 ? "_f32" : "") << (p.int8_prefill ? "_int8" : "");
+    if (p.prequant)
+        os << "_prequant";
     return p.hadamard ? os << "_had" << p.hadamard : os;
 }
 
@@ -10345,11 +10349,12 @@ public:
 
         // About 40% zeros, as in the ternary checkpoints.
         auto u = rg.generate_random_1d<float>(p.n * p.k, 0.0f, 1.0f, 100);
-        std::vector<int8_t> w(p.n * p.k);
+        std::vector<float> w(p.n * p.k);
         std::vector<uint8_t> packed(p.n * p.k / 4, 0);
         for (int64_t i = 0; i < p.n * p.k; ++i) {
-            w[i] = u[i] < 0.4f ? 0 : (u[i] < 0.7f ? 1 : -1);
-            packed[i / 4] |= static_cast<uint8_t>((w[i] + 1) << (2 * (i % 4)));
+            const int t = u[i] < 0.4f ? 0 : (u[i] < 0.7f ? 1 : -1);
+            w[i] = static_cast<float>(t);
+            packed[i / 4] |= static_cast<uint8_t>((t + 1) << (2 * (i % 4)));
         }
         auto scales = rg.generate_random_1d<ov::float16>(p.n * groups, 0.01f, 0.1f, 1000);
         auto bias = rg.generate_random_1d<ov::float16>(p.n, -1.0f, 1.0f);
@@ -10406,9 +10411,10 @@ public:
         const bool read_f32 = p.out_f32 || fused_epilogue;
 
         auto config = get_test_default_config(engine);
-        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(!p.legacy_shape_infer));
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::ternocl_int2_int8_prefill(p.int8_prefill));
+        config.set_property(ov::intel_gpu::ternocl_prequant_prefill_min_m(p.prequant ? 9 : 0));
         config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
         network::ptr net = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
 
@@ -10463,7 +10469,8 @@ public:
             }
 
             // int8 prefill quantizes the activations per 128-group (~1/127 relative per element).
-            const float tol = (p.int8_prefill && m > 8 ? 0.02f : 0.005f) * std::max(max_abs, 1.0f);
+            const bool int8_acts = (p.int8_prefill || p.prequant) && m > 8;
+            const float tol = (int8_acts ? 0.02f : 0.005f) * std::max(max_abs, 1.0f);
             // A dynamic network may hand back a buffer larger than the current shape; only m * n values are valid.
             ASSERT_EQ(outputs.at(out_id).get_layout().count(), ref.size());
             auto out_mem = outputs.at(out_id).get_memory();
@@ -10503,6 +10510,10 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              ternary_fc_params{12, 256, 1024, ternary_epilogue::none, false, false, 0},
                              ternary_fc_params{33, 512, 512, ternary_epilogue::none, false, false, 0},
                              ternary_fc_params{70, 256, 1024, ternary_epilogue::none, false, false, 0},
+                             // a static batch of 16 without new shape infer (the FC shape rule otherwise picks a yxfb output)
+                             ternary_fc_params{16, 256, 1024, ternary_epilogue::none, false, false, 0, true},
+                             ternary_fc_params{16, 256, 1024, ternary_epilogue::none, false, true, 0, true},
+                             ternary_fc_params{32, 256, 1024, ternary_epilogue::none, false, false, 0, true},
                              // as many groups as output columns: [N, groups] and [groups, N] scales have equal shapes
                              ternary_fc_params{1, 16, 2048, ternary_epilogue::none, false, false, 0},
                              // epilogues and output type
@@ -10525,7 +10536,15 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              ternary_fc_params{1, 256, 1024, ternary_epilogue::none, false, false, 256},
                              ternary_fc_params{1, 256, 2048, ternary_epilogue::none, false, false, 2048},
                              ternary_fc_params{1, 256, 8192, ternary_epilogue::none, false, false, 4096},
-                             ternary_fc_params{20, 256, 4096, ternary_epilogue::none, false, true, 4096}),
+                             ternary_fc_params{20, 256, 4096, ternary_epilogue::none, false, true, 4096},
+                             // pre-quantized int8 DPAS prefill: padded M, both tiles (long K takes the tall one from M 512), epilogues
+                             ternary_fc_params{12, 256, 1024, ternary_epilogue::none, false, false, 0, false, true},
+                             ternary_fc_params{70, 512, 2048, ternary_epilogue::none, false, false, 0, false, true},
+                             ternary_fc_params{520, 128, 1024, ternary_epilogue::none, false, false, 0, false, true},
+                             ternary_fc_params{20, 256, 1024, ternary_epilogue::bias, false, false, 0, false, true},
+                             ternary_fc_params{40, 256, 1024, ternary_epilogue::none, true, false, 0, false, true},
+                             ternary_fc_params{17, 256, 1024, ternary_epilogue::residual, false, false, 0, false, true},
+                             ternary_fc_params{20, 256, 1024, ternary_epilogue::none, false, false, 1024, false, true}),
                          fully_connected_gpu_ternocl_int2::GetTestCaseName);
 
 TEST(fully_connected_gpu_ternocl_int2_dynamic, gemv_and_gemm_on_one_network) {
@@ -10583,6 +10602,22 @@ TEST(fully_connected_gpu_ternocl_int2_cached, dynamic_hadamard_int8_prefill) {
     if (!ternocl_int2_supported(get_test_engine()))
         GTEST_SKIP();
     fully_connected_gpu_ternocl_int2::run(ternary_fc_params{1, 256, 1024, ternary_epilogue::none, false, true, 1024}, true, {1, 8, 9, 20, 40, 70, 4, 1}, true);
+}
+
+// A dynamic impl with the pre-quantized prefill (min M 9) switches between the GEMV stage, the wide tile and, from
+// M 512 on this long-K FC, the tall tile; the weight and scale copies are built once.
+TEST(fully_connected_gpu_ternocl_int2_dynamic, prequant_prefill) {
+    if (!ternocl_int2_supported(get_test_engine()))
+        GTEST_SKIP();
+    fully_connected_gpu_ternocl_int2::run(ternary_fc_params{1, 256, 1024, ternary_epilogue::none, false, false, 0, false, true},
+                                          true,
+                                          {1, 8, 9, 20, 520, 40, 4, 1});
+}
+
+TEST(fully_connected_gpu_ternocl_int2_cached, dynamic_prequant_prefill) {
+    if (!ternocl_int2_supported(get_test_engine()))
+        GTEST_SKIP();
+    fully_connected_gpu_ternocl_int2::run(ternary_fc_params{1, 256, 1024, ternary_epilogue::none, false, false, 0, false, true}, true, {1, 9, 20, 4}, true);
 }
 
 // Two FCs on one weight constant: both run the TernOCL impl on the same packed weights.
