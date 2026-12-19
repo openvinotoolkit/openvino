@@ -84,13 +84,16 @@ std::shared_ptr<ov::ICompiledModel> import_model_npuw(std::istream& stream,
     return nullptr;
 }
 
+// A function instead of a multi-line macro body keeps gcov line attribution per statement.
+template <typename OPT_TYPE>
+void register_option(intel_npu::OptionsDesc& options) {
+    options.add<OPT_TYPE>();
+}
+
 void register_options(const ov::SoPtr<intel_npu::IEngineBackend>& backend, intel_npu::OptionsDesc& options) {
     options.reset();
 
-#define REGISTER_OPTION(OPT_TYPE) \
-    do {                          \
-        options.add<OPT_TYPE>();  \
-    } while (0)
+#define REGISTER_OPTION(OPT_TYPE) register_option<OPT_TYPE>(options)
 
     REGISTER_OPTION(LOG_LEVEL);
     REGISTER_OPTION(COMPILE_LOG_LEVEL);

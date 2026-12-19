@@ -43,11 +43,6 @@ ov_coverage_extract(INPUT "openvino" OUTPUT "low_precision_transformations"
 ov_coverage_genhtml(INFO_FILE "low_precision_transformations"
                     PREFIX "${OV_COVERAGE_BASE_DIRECTORY}")
 
-ov_coverage_extract(INPUT "openvino" OUTPUT "preprocessing"
-                    PATTERNS "${OV_COVERAGE_BASE_DIRECTORY}src/common/preprocessing/src/*")
-ov_coverage_genhtml(INFO_FILE "preprocessing"
-                    PREFIX "${OV_COVERAGE_BASE_DIRECTORY}")
-
 ov_coverage_extract(INPUT "openvino" OUTPUT "snippets"
                     PATTERNS "${OV_COVERAGE_BASE_DIRECTORY}/src/common/snippets/*")
 ov_coverage_genhtml(INFO_FILE "snippets"
