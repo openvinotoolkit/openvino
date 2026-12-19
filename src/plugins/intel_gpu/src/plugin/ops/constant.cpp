@@ -335,6 +335,7 @@ static void CreateConstantOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0
             // PReLU slope tensor reshape policy
             //
             // 1. 1-dim slope is handled by 'getConstTensor' (if slope dimension is equal to the feature dimension of input).
+            //    With the new shape inference and for ranks above 4, ops/unary.cpp aligns it for each PRelu instead.
             //   ex) [1] --> [1, 1, 1, 1]
             //       [N] --> [1, N, 1, 1]
             //
