@@ -47,7 +47,7 @@ std::string sparse_attention(GraphEmitter& e,
     if (!graph.values->count("qsa_key_length"))
         e.add_op("GGUF_OP_ATTENTION_KEY_LENGTH", "qsa_key_length", {"self_kq_mask"});
     if (!graph.values->count("qsa_rope_cos"))
-        e.add_op("GGUF_OP_ROPE_CACHE", "qsa_rope_cos", {"inp_pos"}, 0, {{"rope_config", rope}}, {"qsa_rope_sin"});
+        e.add_op("GGUF_OP_ROPE_CACHE", "qsa_rope_cos", {"inp_pos"}, {{"rope_config", rope}}, {"qsa_rope_sin"});
 
     for (const auto* name :
          {"indexer.q_proj.weight", "indexer.k_proj.weight", "indexer.q_norm.weight", "indexer.k_norm.weight"})
@@ -77,7 +77,6 @@ std::string sparse_attention(GraphEmitter& e,
                   block_keys,
                   pending_keys,
                   pending_rope},
-                 0,
                  {{"heads", int64_t{sparse.index_heads}},
                   {"key_block_size", block},
                   {"token_budget", int64_t{sparse.token_budget}},
@@ -95,15 +94,14 @@ std::string sparse_attention(GraphEmitter& e,
         const std::string cache = (i == 0 ? "qsa_cache_k" : "qsa_cache_v") + l;
         e.add_input(cache, f32, ps({1, kv_heads, D, head_size}));
         const auto head_major =
-            e.add_op("GGML_OP_PERMUTE", cache + "_cur", {current[i]}, 1, {{"perm", std::vector<int64_t>{0, 2, 1, 3}}});
-        caches[i] = e.add_op("GGML_OP_CONCAT", cache + "_out", {cache, head_major}, 0, {{"concat_axis", int{1}}});
+            e.add_op("GGML_OP_PERMUTE", cache + "_cur", {current[i]}, {{"perm", std::vector<int64_t>{0, 2, 1, 3}}});
+        caches[i] = e.add_op("GGML_OP_CONCAT", cache + "_out", {cache, head_major}, {{"concat_axis", int{1}}});
         graph.model_output_names.push_back(caches[i]);
         graph.recurrent_states.emplace_back(cache, caches[i]);
     }
     return e.add_op("GGUF_OP_SPARSE_ATTENTION",
                     p + "kqv",
                     {q, caches[0], caches[1], selected, p + "qsa_block_count", "qsa_key_length"},
-                    0,
                     {{"key_block_size", block}, {"scale", kq_scale}});
 }
 }  // namespace
@@ -220,7 +218,7 @@ std::string attention(GraphEmitter& e,
         qk_norm();
     // gemma4: V gets a plain RMSNorm (no multiplicative weight, just normalize).
     if ((cfg.has_v_norm || (cfg.arch == "dflash" && shared_v)) && has_own_kv)
-        v = e.add_op("GGML_OP_RMS_NORM", p + "Vcur_normed", {v}, 0, {{"eps", cfg.rms_eps}});
+        v = e.add_op("GGML_OP_RMS_NORM", p + "Vcur_normed", {v}, {{"eps", cfg.rms_eps}});
 
     // RoPE. rope_freqs.weight (per-dim frequency factor) is an optional 3rd input.
     // For gemma4: global layers use rope_freqs (proportional/NTK scaling), SWA layers don't.
@@ -230,7 +228,10 @@ std::string attention(GraphEmitter& e,
             std::vector<std::string> inputs{x, "inp_pos"};
             if (use_rope_freqs)
                 inputs.emplace_back("rope_freqs.weight");
-            return e.add_op("GGML_OP_ROPE", name, inputs, cfg.rope_op_case, {{"rope_config", rope_config_l}});
+            return e.add_op("GGML_OP_ROPE",
+                            name,
+                            inputs,
+                            {{"rope_config", rope_config_l}, {"rope_mode", cfg.rope_mode}});
         };
         q = rope(q, p + "Qcur_rope");
         if (has_own_kv)
@@ -241,17 +242,16 @@ std::string attention(GraphEmitter& e,
         qk_norm();
 
     if (cfg.attention_temperature_scale != 0.0f) {
-        auto temp = e.add_op("GGML_OP_CPY", p + "temp_pos", {"inp_pos"}, 0, {{"dst_type", f32}});
+        auto temp = e.add_op("GGML_OP_CPY", p + "temp_pos", {"inp_pos"}, {{"dst_type", f32}});
         temp = scale(e, temp, 1.0f / cfg.rope_config.n_ctx_orig, p + "temp_window");
         // Positions are nonnegative: integer conversion implements floor(position / context).
-        temp = e.add_op("GGML_OP_CPY", p + "temp_floor", {temp}, 0, {{"dst_type", ov::element::i32}});
-        temp = e.add_op("GGML_OP_CPY", p + "temp_float", {temp}, 0, {{"dst_type", f32}});
-        temp = e.add_op("GGML_OP_SCALE", p + "temp_offset", {temp}, 0, {{"bias", 1.0f}});
+        temp = e.add_op("GGML_OP_CPY", p + "temp_floor", {temp}, {{"dst_type", ov::element::i32}});
+        temp = e.add_op("GGML_OP_CPY", p + "temp_float", {temp}, {{"dst_type", f32}});
+        temp = e.add_op("GGML_OP_SCALE", p + "temp_offset", {temp}, {{"bias", 1.0f}});
         temp = e.add_op("GGML_OP_LOG", p + "temp_log", {temp});
         temp = e.add_op("GGML_OP_SCALE",
                         p + "temp_scale",
                         {temp},
-                        0,
                         {{"scale", cfg.attention_temperature_scale}, {"bias", 1.0f}});
         temp = reshape(e, temp, {0, -1, 1, 1}, p + "temp_broadcast");
         q = e.add_op("GGML_OP_MUL", p + "Qcur_temp_scaled", {q, temp});
@@ -300,29 +300,35 @@ std::string attention(GraphEmitter& e,
                 // layer sharing a wider global anchor's cache slices it to its own head size, mirroring
                 // llama.cpp's ggml_view_4d with n_embd_head_k(il).
                 const std::vector<int64_t> hs_slice{3, 0, head_size_l};
-                k = e.add_op("GGML_OP_VIEW", p + "k_hslice", {kc}, 3, {{"view_slice", hs_slice}});
-                v = e.add_op("GGML_OP_VIEW", p + "v_hslice", {vc}, 3, {{"view_slice", hs_slice}});
+                k = e.add_op("GGML_OP_VIEW", p + "k_hslice", {kc}, {{"view_slice", hs_slice}});
+                v = e.add_op("GGML_OP_VIEW", p + "v_hslice", {vc}, {{"view_slice", hs_slice}});
             } else {
                 k = kc;
                 v = vc;
             }
         }
 
-        // q/k/v stay in the ggml-natural [1, n_tokens, n_head(_kv), head_size] layout: the FLASH_ATTN
-        // translator permutes AFTER the GQA broadcast of K/V, so Concat -> GQA tile -> Transpose -> SDPA
-        // matches the CPU plugin's stateful_sdpa_fusion (ScaledDotProductAttentionWithKVCache).
+        // FLASH_ATTN_EXT takes ggml's operand layout [1, n_head(_kv), n_tokens, head_size], as llama.cpp
+        // builds it: q/k/v are PERMUTEd from [1, n_tokens, n_head(_kv), head_size] first.
+        const auto to_heads_major = [&](const std::string& value, const std::string& name) {
+            return e.add_op("GGML_OP_PERMUTE", name, {value}, {{"perm", std::vector<int64_t>{0, 2, 1, 3}}});
+        };
+        q = to_heads_major(q, p + "q_perm");
+        k = to_heads_major(k, p + "k_perm");
+        v = to_heads_major(v, p + "v_perm");
 
         // FLASH_ATTN_EXT(q, k, v, mask[, sinks]) -> [1, n_tokens, n_head, head_size].
         // gpt-oss: SWA layers use the sliding-window mask; plus a per-head sink logit.
         std::vector<std::string> attn_in = {q, k, v};
         // Stateless noncausal models keep a mask only on sliding-window layers (LFM3 D1).
-        if (!cfg.embedding_model || cfg.causal_attention || is_swa_layer)
+        const bool has_mask = !cfg.embedding_model || cfg.causal_attention || is_swa_layer;
+        if (has_mask)
             attn_in.emplace_back(is_swa_layer ? "self_kq_mask_swa" : "self_kq_mask");
         if (cfg.has_sinks) {
             e.add_weight(p + "attn_sinks.weight");
             attn_in.push_back(p + "attn_sinks.weight");
         }
-        std::map<std::string, ov::Any> attn_attrs = {{"scale", kq_scale}};
+        std::map<std::string, ov::Any> attn_attrs = {{"scale", kq_scale}, {"has_mask", has_mask}};
         if (cfg.embedding_model)
             attn_attrs["f32_attention"] = true;
         if (cfg.attn_soft_cap != 0.0f) {
@@ -330,11 +336,7 @@ std::string attention(GraphEmitter& e,
             if (cfg.arch == "gemma2")
                 attn_attrs[genai_soft_cap_removal_key] = true;
         }
-        attn = e.add_op("GGML_OP_FLASH_ATTN_EXT",
-                        p + "kqv",
-                        attn_in,
-                        100,  // builder layout: q/k/v are ggml-natural [1, T, n_head, head_size]
-                        std::move(attn_attrs));
+        attn = e.add_op("GGML_OP_FLASH_ATTN_EXT", p + "kqv", attn_in, std::move(attn_attrs));
     }
 
     // reshape back to [1, 1, n_tokens, n_head*head_size]
@@ -360,7 +362,6 @@ std::string attention(GraphEmitter& e,
             gate = e.add_op("GGML_OP_MUL_MAT",
                             p + "attn_gate",
                             {p + "attn_gate.weight", attn_norm},
-                            0,
                             {{"activation_rank", rank3_gate ? 3 : 4}});
         }
         gate = e.add_op("GGML_UNARY_OP_SIGMOID", p + "attn_gate_sig", {gate});

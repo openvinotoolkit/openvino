@@ -180,13 +180,12 @@ private:
 
     Value operation(const std::string& type,
                     const std::vector<Value>& inputs,
-                    int op_case = 0,
                     const std::map<std::string, ov::Any>& attrs = {}) {
         std::vector<std::string> names;
         for (const auto& input : inputs)
             names.push_back(save(input));
         const auto name = next_name();
-        e.add_op(type, name, names, op_case, attrs);
+        e.add_op(type, name, names, attrs);
         return e.value(name);
     }
 
@@ -217,27 +216,27 @@ private:
     }
 
     Value reshape(const Value& value, const std::vector<int64_t>& shape, bool special_zero = false) {
-        return operation("GGML_OP_RESHAPE", {value}, 6, {{"reshape_target", shape}, {"special_zero", special_zero}});
+        return operation("GGML_OP_RESHAPE", {value}, {{"reshape_target", shape}, {"special_zero", special_zero}});
     }
 
     Value transpose(const Value& value, const std::vector<int64_t>& order) {
-        return operation("GGML_OP_PERMUTE", {value}, 1, {{"perm", order}});
+        return operation("GGML_OP_PERMUTE", {value}, {{"perm", order}});
     }
 
     // A negative start selects the tail from that offset.
     Value slice(const Value& value, int64_t axis, int64_t start, int64_t length) {
-        return operation("GGML_OP_VIEW", {value}, 3, {{"view_slice", std::vector<int64_t>{axis, start, length}}});
+        return operation("GGML_OP_VIEW", {value}, {{"view_slice", std::vector<int64_t>{axis, start, length}}});
     }
 
     Value concat(const std::vector<Value>& values, int64_t axis) {
         if (values.size() == 1)
             return values.front();
         const auto rank = values.front().get_partial_shape().rank().get_length();
-        return operation("GGML_OP_CONCAT", values, 0, {{"concat_axis", static_cast<int>(rank - 1 - axis)}});
+        return operation("GGML_OP_CONCAT", values, {{"concat_axis", static_cast<int>(rank - 1 - axis)}});
     }
 
     Value cast(const Value& value, ov::element::Type type) {
-        return operation("GGML_OP_CPY", {value}, 0, {{"dst_type", type}});
+        return operation("GGML_OP_CPY", {value}, {{"dst_type", type}});
     }
 
     Value add(const Value& a, const Value& b) {
@@ -253,7 +252,7 @@ private:
     }
 
     Value scale(const Value& value, float factor, float bias = 0.f) {
-        return operation("GGML_OP_SCALE", {value}, 0, {{"scale", factor}, {"bias", bias}});
+        return operation("GGML_OP_SCALE", {value}, {{"scale", factor}, {"bias", bias}});
     }
 
     Value unary(const std::string& type, const Value& value) {
@@ -289,7 +288,7 @@ private:
     }
 
     Value norm(const Value& value, const Value& w, float epsilon) {
-        auto normalized = operation("GGML_OP_RMS_NORM", {value}, 0, {{"eps", epsilon}});
+        auto normalized = operation("GGML_OP_RMS_NORM", {value}, {{"eps", epsilon}});
         return w.get_node() ? mul(normalized, w) : normalized;
     }
 
@@ -300,7 +299,6 @@ private:
         // the chain to f32 on GPU, so it is kept only for thresholds below 1.
         return operation("GGML_OP_L2_NORM",
                          {value},
-                         100,
                          {{"threshold", threshold}, {"eps", threshold < 1.f ? 1e-6f : 0.f}});
     }
 
@@ -319,9 +317,9 @@ private:
         const auto values = concat(states, 2);
         auto scores = mm(values, reshape(query, {1, 1, -1, width}));
         auto probabilities =
-            operation("GGML_OP_SOFT_MAX", {scores}, 0, {{"scale", 1.f / std::sqrt(static_cast<float>(width))}});
-        // ggml_mul_mat(transpose(v), p): case 2 consumes the transposed operand.
-        return operation("GGML_OP_MUL_MAT", {transpose(values, {0, 1, 3, 2}), probabilities}, 2);
+            operation("GGML_OP_SOFT_MAX", {scores}, {{"scale", 1.f / std::sqrt(static_cast<float>(width))}});
+        // ggml_mul_mat(transpose(v), p).
+        return operation("GGML_OP_MUL_MAT", {transpose(values, {0, 1, 3, 2}), probabilities});
     }
 
     Value control(const Value& cur, const Value& message, const std::string& prefix) {
@@ -350,10 +348,10 @@ private:
         }
         const auto state = e.add_input(name, ov::element::f32, ps({1, 1, channels * copies, kernel - 1}));
         auto history = concat({state, transpose(input, {0, 1, 3, 2})}, 3);
-        const auto update = save(slice(history, 3, -(kernel - 1), -1));
+        const auto update = save(slice(history, 3, -(kernel - 1), kernel - 1));
         e.graph()->recurrent_states.emplace_back(name, update);
         e.graph()->model_output_names.push_back(update);
-        Value out = operation("GGML_OP_SSM_CONV", {history, filters}, 0, {{"batch_major", true}});
+        Value out = operation("GGML_OP_SSM_CONV", {history, filters}, {{"batch_major", true}});
         if (copies > 1) {
             const auto heads = dynamic.get_partial_shape()[3].get_length() / kernel;
             auto taps = reshape(dynamic, {0, -1, heads, kernel}, true);
@@ -417,21 +415,23 @@ private:
         // The fallback row past the window holds the zero bias of distances outside it.
         auto padded = operation("GGML_OP_PAD",
                                 {reshape(weight(p + "attn_rel_bias.weight", {span, relative}), {span, relative})},
-                                0,
                                 {{"pads_begin", std::vector<int64_t>{0, 0}}, {"pads_end", std::vector<int64_t>{1, 0}}});
         auto table = mm(padded, transpose(r, {0, 2, 1, 3}));
-        auto bias = operation("GGML_OP_GET_REL_POS", {table, distance}, 2, {{"relative_extent", span}});
+        auto bias = operation("GGML_OP_GET_REL_POS", {table, distance}, {{"relative_extent", span}});
         auto sinks = mm(weight(p + "attn_sink_proj.weight", {heads, width}), inputs[0]);
         bias = sub(bias, transpose(sinks, {0, 3, 2, 1}));
         bias = add(bias, half_masks[swa]);
         // The zero sink represents the removed query-dependent sink logit.
         auto sinks_zero =
             constant(ov::element::f32, {1, 1, 1, static_cast<size_t>(heads)}, std::vector<float>(heads, 0.f));
-        auto out =
-            operation("GGML_OP_FLASH_ATTN_EXT",
-                      {q, k, v, bias, sinks_zero},
-                      100,
-                      {{"scale", 1.f / std::sqrt(static_cast<float>(head))}, {"is_swa", swa}, {"explicit_mask", true}});
+        // FLASH_ATTN_EXT takes ggml's operand layout [B, n_head, n_tokens, head_size].
+        auto out = operation("GGML_OP_FLASH_ATTN_EXT",
+                             {transpose(q, {0, 2, 1, 3}), transpose(k, {0, 2, 1, 3}), transpose(v, {0, 2, 1, 3}), bias,
+                              sinks_zero},
+                             {{"scale", 1.f / std::sqrt(static_cast<float>(head))},
+                              {"has_mask", true},
+                              {"is_swa", swa},
+                              {"explicit_mask", true}});
         out = reshape(out, {0, 1, -1, heads * head}, true);
         out = mul(out, unary("SIGMOID", mm(weight(p + "attn_gate.weight", {heads * head, width}), inputs[0])));
         out = mm(weight(p + "attn_output.weight", {width, heads * head}), out);
@@ -446,14 +446,13 @@ private:
         Value selection = probs;
         if (e.has_weight(p + "exp_probs_b.bias"))
             selection = add(probs, weight(p + "exp_probs_b.bias", {experts}));
-        auto selected = operation("GGML_OP_TOP_K", {selection}, 0, {{"k", used}});
-        auto weights = operation("GGML_OP_GET_ROWS", {probs, selected}, 10);
+        auto selected = operation("GGML_OP_TOP_K", {selection}, {{"k", used}});
+        auto weights = operation("GGML_OP_GET_ROWS", {probs, selected}, {{"gather_row_elements", true}});
         // Same floor as llama.cpp; Clamp rather than Maximum keeps this chain out of GPU f32 islands.
         auto sum = operation("GGML_OP_CLAMP",
-                             {operation("GGML_OP_SUM_ROWS", {weights}, 0, {{"axes", std::vector<int64_t>{2}}})},
-                             0,
+                             {operation("GGML_OP_SUM_ROWS", {weights}, {{"axes", std::vector<int64_t>{2}}})},
                              {{"clamp_min", 6.103515625e-5f}, {"clamp_max", std::numeric_limits<float>::infinity()}});
-        weights = mul(weights, operation("GGML_OP_DIV", {scalar(route_scale), sum}, 0, {{"allow_f16", true}}));
+        weights = mul(weights, operation("GGML_OP_DIV", {scalar(route_scale), sum}, {{"allow_f16", true}}));
         // Expert-major [K, T, *] throughout: the activation is elementwise, so neither expert
         // product needs a transpose back to token-major.
         auto ids = cast(reshape(selected, {-1, used}), ov::element::i32);
@@ -464,7 +463,7 @@ private:
             return w;
         };
         const auto expert_mm = [&](const Value& w, const Value& value) {
-            return operation("GGML_OP_MUL_MAT_ID", {w, value, ids}, 100);
+            return operation("GGML_OP_MUL_MAT_ID", {w, value, ids}, {{"expert_major", true}});
         };
         auto joint = expert_mm(experts_value(p + "ffn_gate_up_exps.weight", {1, experts, 2 * hidden, width}),
                                reshape(cur, {1, -1, width}));
@@ -475,14 +474,12 @@ private:
         if (e.has_weight(p + "ffn_down_exps.scale")) {
             auto scales = operation("GGML_OP_GET_ROWS",
                                     {reshape(weight(p + "ffn_down_exps.scale"), {1, 1, 1, experts}), selected},
-                                    10,
-                                    {{"shared_row", true}});
+                                    {{"gather_row_elements", true}, {"shared_row", true}});
             weights = mul(weights, scales);
         }
         auto slot_weights = reshape(transpose(reshape(weights, {-1, used}), {1, 0}), {0, -1, 1}, true);
         auto combined = operation("GGML_OP_SUM_ROWS",
                                   {mul(out, slot_weights)},
-                                  0,
                                   {{"axes", std::vector<int64_t>{0}}, {"keep_dims", false}});
         return operation("GGML_OP_RESHAPE", {combined, cur});
     }

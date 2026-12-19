@@ -475,9 +475,9 @@ OutputVector translate_mul_mat_id(const NodeContext& context) {
         ids = std::make_shared<ov::op::v0::Convert>(ids, ov::element::i32);
     }
     const bool has_weight_scale = context.get_input_size() > 3;
-    if (context.get_op_case() == 100) {
+    if (context.get_attribute<bool>("expert_major", false)) {
         FRONT_END_OP_CONVERSION_CHECK(!has_weight_scale, "Expert-major MUL_MAT_ID does not take a weight scale");
-        // Builder expert-major layout: experts [E, rows, cols], activations [1 or K, T, cols] and
+        // Expert-major layout: experts [E, rows, cols], activations [1 or K, T, cols] and
         // valid expert ids [T, K]; the result stays expert-major [K, T, rows] for elementwise consumers.
         FRONT_END_OP_CONVERSION_CHECK(expert_weights.get_partial_shape().rank() == 3 &&
                                           activations.get_partial_shape().rank() == 3 &&

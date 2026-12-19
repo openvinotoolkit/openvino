@@ -131,13 +131,23 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rop
 
 ov::Output<ov::Node> process_view_input(const NodeContext& context, int input_index, int slice_len = 0);
 
-// An in-place SCALE or FILL of the slot block [cache_rs_reset_idx, +cache_rs_reset_len) on axis 2 of a
-// recurrent-state cache (op_case 1). The decoder supplies the block bounds as graph inputs.
-bool is_recurrent_cache_reset(const NodeContext& context);
-ov::Output<ov::Node> update_recurrent_cache_slots(
-    const NodeContext& context,
-    const ov::Output<ov::Node>& cache,
-    const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update);
+// Applies update to the block [begin, begin + length) of data along axis and keeps the rest, e.g. an in-place
+// SCALE or FILL of the recurrent-state slots reset for a new sequence. begin and length are [1] i64 tensors.
+ov::Output<ov::Node> update_axis_range(const ov::Output<ov::Node>& data,
+                                       const ov::Output<ov::Node>& begin,
+                                       const ov::Output<ov::Node>& length,
+                                       int64_t axis,
+                                       const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update);
+
+// expm1(x) like expm1f: exp(x) - 1 loses the digits of a small x, so |x| <= 0.5 takes the Taylor series.
+ov::Output<ov::Node> accurate_expm1(const ov::Output<ov::Node>& x);
+
+// A stateless KV cache in the [1, ctx, n_heads_kv, head_size] layout (the decoder gives caches that qualify this
+// shape, one token per row), as opposed to [1, 1, ctx, n_heads_kv * head_size]. The stateful path uses it too.
+inline bool is_kvcache_4d_shape(const ov::PartialShape& shape) {
+    return shape.rank().is_static() && shape.rank().get_length() == 4 && shape[1].is_dynamic() &&
+           shape[2].is_static() && shape[3].is_static();
+}
 
 namespace op {
 template <typename T>
