@@ -54,29 +54,32 @@ safe-outputs:
           description: "How many times this same issue has been recorded in this CI Doctor's database, including the current investigation. Compute by matching the current failure signature (normalized error message + failure category, job-agnostic) against prior investigation/pattern files under the doctor's own store, `/tmp/gh-aw/repo-memory/default/<slug>/` (`<slug>` = `mq` or `post-commit`). Must be >= 1. Report as a positive integer encoded as a string."
           required: true
           type: string
-        statistics:
-          description: "Markdown-formatted statistics summary of this CI Doctor's pattern database, uploaded as the statistics workflow artifact (NOT rendered in the Teams card). Must include a table (or list) of every known failure pattern with: pattern signature/title, total reproduction count, first-seen timestamp (UTC, ISO 8601), and last-seen timestamp (UTC, ISO 8601). Sort patterns by reproduction count descending. Compute from files under the doctor's own store, `/tmp/gh-aw/repo-memory/default/<slug>/investigations/` and `/tmp/gh-aw/repo-memory/default/<slug>/patterns/` (`<slug>` = `mq` or `post-commit`). Keep concise (top 20 patterns max)."
-          required: true
-          type: string
-        statistics_json:
-          description: "Full statistics database serialized as a compact JSON string. Must be a JSON object of the form {\"generated_at\": <ISO8601 UTC>, \"total_patterns\": <int>, \"total_investigations\": <int>, \"patterns\": [{\"signature\": <str>, \"title\": <str>, \"category\": <str>, \"count\": <int>, \"first_seen\": <ISO8601 UTC>, \"last_seen\": <ISO8601 UTC>, \"recent_run_urls\": [<str>, ...]}]}. Include ALL known patterns, not just the top N. This payload is uploaded as a workflow artifact for offline analysis."
-          required: true
-          type: string
       steps:
         - name: Checkout agentic-workflow scripts
           uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
           with:
-            sparse-checkout: .github/scripts/agentic-workflows
+            sparse-checkout: |
+              .github/scripts/agentic-workflows
+              .github/ci-doctor-mq/schemas
+              .github/ci-doctor-post-commit/schemas
             persist-credentials: false
         - name: Set up Python
           uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
           with:
             python-version: '3.13'
+        - name: Install schema validator
+          run: python -m pip install --quiet 'jsonschema[format-nongpl]==4.19.1'
+        - name: Download CI Doctor knowledge base
+          uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+          with:
+            pattern: ci-doctor-*-investigations
+            path: ${{ runner.temp }}/ci-doctor-knowledge-base
         - name: Send Teams notification
           id: notify
           env:
             TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
             RUN_URL: ${{ github.event.workflow_run.html_url || github.event.inputs.link || '' }}
+            CI_DOCTOR_ARTIFACTS: ${{ runner.temp }}/ci-doctor-knowledge-base
           run: |
             export PYTHONPATH=.github/scripts/agentic-workflows/:${PYTHONPATH}
             python .github/scripts/agentic-workflows/notify_teams.py
