@@ -2072,12 +2072,17 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                                             comp_model_desc.zerops.size());
 
             std::string preferred_device = submodel_device(real_idx);
+            // NPUW_WEIGHTS_BANK_NONCOHERENT (default YES): allocate NPU-only weights as write-combined
+            // (non-snooped) memory.
+            // Set NPUW_WEIGHTS_BANK_NONCOHERENT=NO to keep them in regular cacheable memory.
+            const bool noncoherent_weights = m_cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_NONCOHERENT>();
             for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
                     continue;  // host-side closure
                 }
                 ov::AnyMap params;
-                if (!this->is_read_by_host(idx, tidx) && ov::npuw::util::starts_with(preferred_device, "NPU")) {
+                if (noncoherent_weights && !this->is_read_by_host(idx, tidx) &&
+                    ov::npuw::util::starts_with(preferred_device, "NPU")) {
                     params.insert(ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT));
                 }
                 comp_model_desc.closure.unsafe_get().closure_uid[tidx] =
@@ -3321,6 +3326,7 @@ void ov::npuw::CompiledModel::implement_properties() {
                           BIND(npuw::unfold_ireqs, NPUW_UNFOLD_IREQS),
                           BIND(npuw::weights_bank, NPUW_WEIGHTS_BANK),
                           BIND(npuw::weights_bank_alloc, NPUW_WEIGHTS_BANK_ALLOC),
+                          BIND(npuw::weights_bank_noncoherent, NPUW_WEIGHTS_BANK_NONCOHERENT),
                           BIND(npuw::cache_dir, NPUW_CACHE_DIR),
                           BIND(npuw::accuracy::check, NPUW_ACC_CHECK),
                           BIND(npuw::accuracy::threshold, NPUW_ACC_THRESH),
