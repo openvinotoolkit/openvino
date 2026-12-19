@@ -37,6 +37,8 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_directory.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kinds_file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kinds_file.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_pool.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.hpp
@@ -49,10 +51,19 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/logits_epilogue.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/logits_epilogue.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/json_reader.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/kernel.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/manifest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/manifest.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/package_section.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/parse.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/pipeline.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/table.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/target.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package_files.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package_files.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/session.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/session.hpp
 )

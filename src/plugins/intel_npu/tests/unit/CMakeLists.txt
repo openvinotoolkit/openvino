@@ -31,9 +31,16 @@ if(ENABLE_INTEL_NPU_MEGAKERNEL)
     set(OV_NPU_UNIT_TEST_MEGAKERNEL_INCLUDES
         $<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>)
     set(OV_NPU_UNIT_TEST_MEGAKERNEL_OBJECT_FILES
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/kernel.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/manifest.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/package_section.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/pipeline.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/table.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/target.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/logits_epilogue.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package/package.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package/package_files.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/table/kinds_file.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/session.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/table/table_contract.cpp
     )

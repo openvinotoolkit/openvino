@@ -65,8 +65,8 @@ public:
         return m_unsafe;
     }
 
-    // The most tokens one prefill launch takes: a launch of tens of seconds hangs the device, so a long prompt is several
-    // launches whatever the kernel's buffer holds.
+    // The most tokens one prefill launch takes: a launch of tens of seconds hangs the device, so a long prompt is
+    // several launches whatever the kernel's buffer holds.
     static constexpr std::size_t kDefaultPrefillChunk = 4096;
     std::size_t prefillChunk() const {
         return m_prefillChunk;
@@ -76,8 +76,6 @@ public:
     }
 
 private:
-    void loadWeights(const std::filesystem::path& directory);
-
     std::size_t m_prefillChunk = kDefaultPrefillChunk;
     Manifest m_manifest;
     std::unique_ptr<GraphDevice> m_device;  // before the kernels: they are compiled on it
