@@ -2932,3 +2932,86 @@ TEST(concat_gpu_dynamic, shape_agnostic_fsv16_misaligned_features_f16) {
         }
     }
 }
+
+// 5D feature-axis concat through a forced kernel, including
+// channel splits that are not multiples of 16; the result must equal the plain bfzyx concat.
+struct concat_5d_forced_params {
+    data_types dt;
+    format fmt;
+    std::string kernel;
+    std::vector<size_t> features;
+    ov::Shape spatial;  // z, y, x
+    size_t batch;
+};
+
+class concat_5d_forced_kernel_test : public ::testing::TestWithParam<concat_5d_forced_params> {};
+
+TEST_P(concat_5d_forced_kernel_test, run) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    topology topo;
+    std::vector<input_info> concat_inputs;
+    std::vector<std::vector<float>> data;
+    std::vector<memory::ptr> mems;
+    size_t total_f = 0;
+    for (size_t i = 0; i < p.features.size(); ++i) {
+        const ov::Shape shape{p.batch, p.features[i], p.spatial[0], p.spatial[1], p.spatial[2]};
+        const layout l{ov::PartialShape(shape), p.dt, format::bfzyx};
+        auto vals = rg.generate_random_1d<float>(ov::shape_size(shape), -8.f, 8.f);
+        auto mem = engine.allocate_memory(l);
+        if (p.dt == data_types::f16) {
+            std::vector<ov::float16> h(vals.begin(), vals.end());
+            set_values(mem, h);
+            for (size_t k = 0; k < vals.size(); ++k)
+                vals[k] = static_cast<float>(h[k]);
+        } else {
+            set_values(mem, vals);
+        }
+        const std::string in_id = "input" + std::to_string(i);
+        const std::string re_id = "to_fmt" + std::to_string(i);
+        topo.add(input_layout(in_id, l));
+        topo.add(reorder(re_id, input_info(in_id), p.fmt, p.dt));
+        concat_inputs.emplace_back(re_id);
+        data.push_back(std::move(vals));
+        mems.push_back(mem);
+        total_f += p.features[i];
+    }
+    topo.add(concatenation("concat", concat_inputs, 1));
+    topo.add(reorder("out", input_info("concat"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    // Forcing an impl re-enables optimize_data; an output concat is never fused in place.
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"concat", "out"}));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"concat", {p.fmt, p.kernel, impl_types::ocl}}}));
+    network net(engine, topo, config);
+    for (size_t i = 0; i < mems.size(); ++i)
+        net.set_input_data("input" + std::to_string(i), mems[i]);
+    const auto concat_inst = net.get_primitive("concat");
+    const auto kernel_name = concat_inst->get_impl()->get_kernel_name();
+    ASSERT_EQ(kernel_name.find(p.kernel), 0u) << "selected kernel: " << kernel_name;
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+
+    const size_t S = ov::shape_size(p.spatial);
+    for (size_t b = 0; b < p.batch; ++b) {
+        size_t f_out = 0;
+        for (size_t i = 0; i < p.features.size(); ++i) {
+            for (size_t f = 0; f < p.features[i]; ++f, ++f_out) {
+                for (size_t s = 0; s < S; ++s) {
+                    const float ref = data[i][(b * p.features[i] + f) * S + s];
+                    ASSERT_EQ(out[(b * total_f + f_out) * S + s], ref) << "input " << i << " f " << f << " s " << s;
+                }
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(concat_5d_forced_kernel, concat_5d_forced_kernel_test,
+    ::testing::Values(
+        concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {32, 24}, {6, 10, 8}, 1},
+        concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 8}, {5, 7, 9}, 2},
+        concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {16, 5, 19}, {3, 4, 6}, 1}));
