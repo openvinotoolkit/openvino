@@ -1,16 +1,22 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+// Copyright (C) 2026 FUJITSU LIMITED
+//
 
 #include "paged_attention_gpu_test.h"
 
-#include "dpas_backend_test_helper.h"
-
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
-class paged_attention_test: public PagedAttentionTest<paged_attention_test_params> {};
+#include "dpas_backend_test_helper.h"
+
+class paged_attention_test : public PagedAttentionTest<paged_attention_test_params> {};
 TEST_P(paged_attention_test, basic) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
 
     execute(p, p.run_reference);
 }
@@ -153,6 +159,9 @@ INSTANTIATE_TEST_SUITE_P(
 class paged_attention_u4_swa_tail_test : public PagedAttentionTest<paged_attention_test_params> {};
 
 TEST_P(paged_attention_u4_swa_tail_test, ignores_invalid_value_cache_rows) {
+    if (!has_ocl_paged_attention())
+        GTEST_SKIP() << "This suite exercises the OCL paged attention kernels, which the NVIDIA target does not build";
+
     auto p = GetParam();
     ASSERT_TRUE(this->pam.has_value());
     auto& pam = *this->pam;
@@ -190,6 +199,9 @@ class paged_attention_swa_partition_finalization_test : public PagedAttentionTes
 
 TEST_P(paged_attention_swa_partition_finalization_test, ignores_inactive_partition) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     execute(p, true);
 }
 
@@ -213,6 +225,9 @@ struct paged_attention_fa2_partition_scores_params : paged_attention_test_params
 class paged_attention_fa2_partition_scores_test : public PagedAttentionTest<paged_attention_fa2_partition_scores_params> {};
 
 TEST_P(paged_attention_fa2_partition_scores_test, matches_reference) {
+    if (!has_ocl_paged_attention())
+        GTEST_SKIP() << "This suite exercises the OCL paged attention kernels, which the NVIDIA target does not build";
+
     auto p = GetParam();
     ASSERT_TRUE(this->pam.has_value());
     auto& pam = *this->pam;
@@ -372,6 +387,9 @@ class paged_attention_runtime_scale_test : public PagedAttentionTest<paged_atten
 
 TEST_P(paged_attention_runtime_scale_test, matches_reference) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     const auto& info = tests::get_test_engine().get_device_info();
     const bool generate = std::all_of(p.subsequences.begin(), p.subsequences.end(), [](const SubsequenceDescriptor& s) {
         return s.num_tokens == 1;
@@ -483,6 +501,9 @@ TEST_P(paged_attention_feature_pad_test, matches_reference) {
     if (!sdpa_ocl_serves_prefill_mixed())
         GTEST_SKIP() << "the block2d gate belongs to sdpa_ocl, which serves PREFILL / MIXED on Xe2 only";
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     execute(p, true);
 }
 
@@ -622,6 +643,9 @@ class paged_attention_key_pad_cache_test : public PagedAttentionTest<paged_atten
 
 TEST_P(paged_attention_key_pad_cache_test, cache_matches_input) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     // The output check belongs to sdpa_ocl's padded-input gates (as in paged_attention_feature_pad_test); the cache check
     // holds on every device.
     execute(p, sdpa_ocl_serves_prefill_mixed());
@@ -690,6 +714,8 @@ public:
         // As in paged_attention_feature_pad_test: the padded rows check sdpa_ocl's gates.
         if (p.input_pads.has_value() && !sdpa_ocl_serves_prefill_mixed())
             GTEST_SKIP() << "the padded cases check the gates of sdpa_ocl, which does not serve this op here";
+        if (const auto reason = unrunnable_reason(p); !reason.empty())
+            GTEST_SKIP() << reason;
         execute(p, true);
     }
 };
@@ -786,6 +812,9 @@ class paged_attention_feature_pad_residual_test : public PagedAttentionTest<page
 
 TEST_P(paged_attention_feature_pad_residual_test, DISABLED_matches_reference) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     execute(p, true);
 }
 
@@ -802,6 +831,9 @@ class paged_attention_kv_head_size_test : public PagedAttentionTest<paged_attent
 
 TEST_P(paged_attention_kv_head_size_test, matches_reference) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     execute(p, true);
 }
 
@@ -866,6 +898,9 @@ class paged_attention_by_channel_tm_any_reader_test : public PagedAttentionTest<
 
 TEST_P(paged_attention_by_channel_tm_any_reader_test, matches_reference) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     ASSERT_TRUE(this->pam.has_value());
     execute(p, true);
 }
@@ -890,6 +925,9 @@ class paged_attention_tm_opt_reader_scores_test : public PagedAttentionTest<page
 
 TEST_P(paged_attention_tm_opt_reader_scores_test, matches_reference) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     ASSERT_TRUE(this->pam.has_value());
     execute(p, true);
 }
@@ -929,6 +967,9 @@ TEST_P(xattention_test, basic) {
     if (!check_cm_available())
         GTEST_SKIP() << "CM JIT support is required for XAttention tests, and the device must be Xe1 or later";
 
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     execute(p, p.run_reference);
 }
 
@@ -942,6 +983,9 @@ TEST_P(cm_small_q_test, basic) {
     if (!check_cm_available())
         GTEST_SKIP() << "CM JIT support is required for CM paged attention tests, and the device must be Xe1 or later";
 
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     execute(p, p.run_reference);
 }
 
@@ -954,6 +998,9 @@ TEST_P(cm_qq_bias_test, basic) {
     if (!check_cm_available())
         GTEST_SKIP() << "CM JIT support is required for CM paged attention tests, and the device must be Xe1 or later";
 
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
     execute(p, p.run_reference);
 }
 
@@ -962,6 +1009,9 @@ TEST_P(xattention_invalid_test, throws_on_invalid_xattention_inputs) {
     auto p = GetParam();
     if (!check_cm_available())
         GTEST_SKIP() << "CM JIT support is required for XAttention tests, and the device must be Xe1 or later";
+
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
 
     std::string expected_error_substr;
     if (!p.xattention_block_size.has_value() || p.xattention_block_size->empty()) {
@@ -989,6 +1039,8 @@ TEST_P(xattention_invalid_test, throws_on_invalid_xattention_inputs) {
 class adaptive_rkv_diversity_test : public PagedAttentionTest<paged_attention_test_params> {};
 TEST_P(adaptive_rkv_diversity_test, basic) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
 
     execute(p);
 }
@@ -996,6 +1048,8 @@ TEST_P(adaptive_rkv_diversity_test, basic) {
 class qq_bias_test : public PagedAttentionTest<paged_attention_test_params> {};
 TEST_P(qq_bias_test, basic) {
     auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
 
     execute(p);
 }
@@ -1003,6 +1057,20 @@ TEST_P(qq_bias_test, basic) {
 
 static paged_attention_test_params disable_reference_compare(paged_attention_test_params p) {
     p.run_reference = false;
+    return p;
+}
+
+// Runs the same case with the query bound as a SYCL buffer instead of USM memory.
+static paged_attention_test_params with_buffer_backed_query(paged_attention_test_params p) {
+    p.buffer_backed_query = true;
+    return p;
+}
+
+// Runs the same case with the block index metadata bound as SYCL buffers instead of USM memory, and with
+// more block index entries than physical pages, as a shared prefix produces.
+static paged_attention_test_params with_buffer_backed_metadata(paged_attention_test_params p) {
+    p.buffer_backed_metadata = true;
+    p.extra_block_indices = 1;
     return p;
 }
 
@@ -1064,6 +1132,8 @@ TEST_P(paged_attention_sink_v2_effect_test, verify_sink_changes_v2_output) {
     auto p = GetParam();
     p.has_sink_input = true;
     p.force_flashattn_v2 = true;
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
 
     // Run FlashAttnV2 multi-token path with non-zero sinks
     std::vector<ov::float16> nonzero_sinks(p.num_heads);
@@ -2029,6 +2099,9 @@ private:
 // candidate and the thresholds differ (select_gqa_multi_tokens_kernel()).
 class paged_attention_gqa_multi_tokens_test : public paged_attention_gqa_multi_tokens_test_base {};
 TEST_P(paged_attention_gqa_multi_tokens_test, basic) {
+    if (!has_ocl_paged_attention())
+        GTEST_SKIP() << "This suite exercises the OCL paged attention kernels, which the NVIDIA target does not build";
+
     auto p = GetParam();
     ASSERT_TRUE(this->pam.has_value());
     auto& pam = *this->pam;
@@ -2314,6 +2387,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
 // whichever kernel the current device selects (pa_small_q_opt DPAS variant or the OCL fallback).
 class paged_attention_gqa_multi_tokens_accuracy_test : public paged_attention_gqa_multi_tokens_test_base {};
 TEST_P(paged_attention_gqa_multi_tokens_accuracy_test, matches_reference) {
+    if (!has_ocl_paged_attention())
+        GTEST_SKIP() << "This suite exercises the OCL paged attention kernels, which the NVIDIA target does not build";
+
     auto p = GetParam();
     ASSERT_TRUE(this->pam.has_value());
     auto& pam = *this->pam;
@@ -2524,6 +2600,797 @@ INSTANTIATE_TEST_SUITE_P(DISABLED_smoke_paged_attention_perf_token_ids_ocl, page
     disable_reference_compare(paged_attention_test_params{ {{TOKEN_IDS_SEQ_LEN, 0}}, 1, 1, 128, 128, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, false, {}, true, gen_tokens_ids_test_data(TOKEN_IDS_SEQ_LEN, 1, TOKEN_IDS_SEQ_LEN) }),
 }));
 
+// cuDNN implementation tests.
+//
+// Only configurations that cudnn::PagedAttentionImplementationManager::validate_impl accepts are used:
+// no scores output, no rotation, no xattention, no sinks, no qq_bias, no token_type_ids, no padding,
+// f16 inputs and an explicit scale. The shared PagedAttentionReference applies the same bottom-right
+// causal mask as the cuDNN graph, so these suites compare against it like the OCL suites do.
+class paged_attention_cudnn_test : public PagedAttentionTest<paged_attention_test_params> {
+protected:
+    // Host-side double-precision reference on the f16 inputs. It keeps the cuDNN suites independent of
+    // the GPU ops the shared PagedAttentionReference builds its network from.
+    // Input data layout (from PagedAttentionManager): [tokens, num_heads, head_size] row-major.
+    // Output layout: the same order, concatenated over subsequences.
+    std::tuple<std::vector<ov::float16>, std::vector<ov::float16>, std::vector<ov::float16>> get_reference(PagedAttentionManager& pam,
+                                                                                                           cldnn::memory::ptr,
+                                                                                                           cldnn::memory::ptr) override {
+        const int num_heads = pam.num_heads;
+        const int num_kv_heads = pam.num_kv_heads;
+        const int k_head_size = pam.k_head_size;
+        const int v_head_size = pam.v_head_size;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(k_head_size));
+
+        std::vector<ov::float16> ref_output;
+        for (size_t sequence = 0; sequence < pam.subsequence_descs.size(); sequence++) {
+            const auto& desc = pam.subsequence_descs[sequence];
+            const auto& query = pam.query_data[sequence];
+            const auto& key = pam.key_data[sequence];
+            const auto& value = pam.value_data[sequence];
+
+            for (int query_idx = 0; query_idx < desc.num_tokens; query_idx++) {
+                // Bottom-right causal mask: the query at past_len + query_idx attends to keys 0 .. past_len + query_idx,
+                // or only to the keys inside the sliding window when one is set. The cuDNN graph applies the same
+                // window, aligned to the end of the KV range, so the reference can always be exact.
+                const int attend_len = desc.past_len + query_idx + 1;
+                const int first_key = pam.sliding_window_size > 0 ? std::max(0, attend_len - pam.sliding_window_size) : 0;
+                for (int head = 0; head < num_heads; head++) {
+                    const int kv_head = head / (num_heads / num_kv_heads);
+                    const int query_base = (query_idx * num_heads + head) * k_head_size;
+
+                    std::vector<float> scores(static_cast<size_t>(attend_len - first_key), 0.0f);
+                    for (int key_idx = first_key; key_idx < attend_len; key_idx++) {
+                        const int key_base = (key_idx * num_kv_heads + kv_head) * k_head_size;
+                        float dot = 0.0f;
+                        for (int dim = 0; dim < k_head_size; dim++)
+                            dot += static_cast<float>(query[query_base + dim]) * static_cast<float>(key[key_base + dim]);
+                        scores[static_cast<size_t>(key_idx - first_key)] = dot * scale;
+                    }
+
+                    const float max_score = *std::max_element(scores.begin(), scores.end());
+                    float sum = 0.0f;
+                    for (auto& score : scores) {
+                        score = std::exp(score - max_score);
+                        sum += score;
+                    }
+                    for (auto& score : scores)
+                        score /= sum;
+
+                    for (int dim = 0; dim < v_head_size; dim++) {
+                        float output = 0.0f;
+                        for (int key_idx = first_key; key_idx < attend_len; key_idx++) {
+                            output += scores[static_cast<size_t>(key_idx - first_key)] *
+                                      static_cast<float>(value[(key_idx * num_kv_heads + kv_head) * v_head_size + dim]);
+                        }
+                        ref_output.push_back(ov::float16(output));
+                    }
+                }
+            }
+        }
+        return {ref_output, {}, {}};
+    }
+
+    void SetUp() override {
+        PagedAttentionTest<paged_attention_test_params>::SetUp();
+        if (has_cudnn_backend() && is_nvidia_device()) {
+            // These suites only use configurations the cuDNN implementation accepts; a mismatch means the
+            // validation rules and the test cases drifted apart.
+            ASSERT_TRUE(is_handled_by_cudnn(GetParam())) << "cuDNN paged attention should accept this configuration";
+        }
+    }
+
+    static bool is_nvidia_device() {
+        return tests::get_test_engine().get_device_info().vendor_id == cldnn::NVIDIA_VENDOR_ID;
+    }
+
+    // The backend is built only when ENABLE_CUDNN_FOR_GPU is on and cudnn-frontend is available, so an
+    // NVIDIA device alone does not mean the cuDNN implementation is registered.
+    static bool has_cudnn_backend() {
+        return OV_GPU_WITH_CUDNN != 0;
+    }
+};
+
+class paged_attention_cudnn_scalar_scatter_test : public paged_attention_cudnn_test {};
+
+class paged_attention_cudnn_gqa_scatter_test : public paged_attention_cudnn_test {};
+
+class paged_attention_cudnn_caching_test : public paged_attention_cudnn_test {};
+
+class paged_attention_cudnn_selection_test : public paged_attention_cudnn_test {};
+
+template <typename TestFixture>
+static void verify_fused_scatter_cache(TestFixture& test, paged_attention_test_params p, size_t input_byte_offset = 0) {
+    ASSERT_TRUE(test.pam.has_value());
+    auto& pam = *test.pam;
+    auto result = test.run_gpu_inference(pam, p, input_byte_offset, true);
+
+    if (input_byte_offset != 0) {
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(result.key_mem->buffer_ptr()) % alignof(ov::float16), 0u);
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(result.value_mem->buffer_ptr()) % alignof(ov::float16), 0u);
+        ASSERT_NE(reinterpret_cast<uintptr_t>(result.key_mem->buffer_ptr()) % 16, 0u);
+        ASSERT_NE(reinterpret_cast<uintptr_t>(result.value_mem->buffer_ptr()) % 16, 0u);
+    }
+
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    ASSERT_NE(pa_inst, nullptr);
+    ASSERT_NE(pa_inst->get_impl(), nullptr);
+    ASSERT_NE(pa_inst->get_impl()->m_manager, nullptr);
+    ASSERT_EQ(pa_inst->get_impl()->m_manager->get_impl_type(), cldnn::impl_types::cudnn);
+
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> key_input(result.key_mem, tests::get_test_stream());
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> value_input(result.value_mem, tests::get_test_stream());
+    auto expected_key_cache = result.key_cache_before;
+    auto expected_value_cache = result.value_cache_before;
+    int64_t sequence_start = 0;
+
+    for (size_t sequence_index = 0; sequence_index < pam.subsequence_descs.size(); ++sequence_index) {
+        const auto& sequence = pam.subsequence_descs[sequence_index];
+        const int64_t block_begin = pam.block_indices_begins[sequence_index];
+        for (int64_t token = 0; token < sequence.num_tokens; ++token) {
+            const int64_t cache_pos = sequence.past_len + token;
+            const int64_t physical_block = pam.block_indices[block_begin + cache_pos / p.block_size];
+            const int64_t slot = cache_pos % p.block_size;
+            for (int64_t head = 0; head < p.num_kv_heads; ++head) {
+                for (int64_t dim = 0; dim < p.k_head_size; ++dim) {
+                    const size_t source = static_cast<size_t>(((sequence_start + token) * p.num_kv_heads + head) * p.k_head_size + dim);
+                    const size_t destination = static_cast<size_t>(((physical_block * p.num_kv_heads + head) * p.block_size + slot) * p.k_head_size + dim);
+                    expected_key_cache[destination] = key_input[source];
+                }
+                for (int64_t dim = 0; dim < p.v_head_size; ++dim) {
+                    const size_t source = static_cast<size_t>(((sequence_start + token) * p.num_kv_heads + head) * p.v_head_size + dim);
+                    const size_t destination = static_cast<size_t>(((physical_block * p.num_kv_heads + head) * p.block_size + slot) * p.v_head_size + dim);
+                    expected_value_cache[destination] = value_input[source];
+                }
+            }
+        }
+        sequence_start += sequence.num_tokens;
+    }
+
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> actual_key_cache(result.key_cache_mem, tests::get_test_stream());
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> actual_value_cache(result.value_cache_mem, tests::get_test_stream());
+    ASSERT_EQ(actual_key_cache.size(), expected_key_cache.size());
+    ASSERT_EQ(actual_value_cache.size(), expected_value_cache.size());
+    for (size_t index = 0; index < expected_key_cache.size(); ++index)
+        ASSERT_EQ(actual_key_cache[index], expected_key_cache[index]) << "K cache index " << index;
+    for (size_t index = 0; index < expected_value_cache.size(); ++index)
+        ASSERT_EQ(actual_value_cache[index], expected_value_cache[index]) << "V cache index " << index;
+}
+
+TEST_P(paged_attention_cudnn_scalar_scatter_test, preserves_cache_across_block_boundary) {
+    if (!has_cudnn_backend() || !is_nvidia_device())
+        GTEST_SKIP() << "cuDNN paged attention tests require an NVIDIA (CUDA) backend with the cuDNN implementation";
+    if (!engine.supports_allocation(cldnn::allocation_type::usm_device))
+        GTEST_SKIP() << "Scalar scatter regression requires USM device allocations";
+
+    constexpr size_t input_byte_offset = sizeof(ov::float16);
+    verify_fused_scatter_cache(*this, GetParam(), input_byte_offset);
+}
+
+TEST_P(paged_attention_cudnn_gqa_scatter_test, writes_complete_kv_cache) {
+    if (!has_cudnn_backend() || !is_nvidia_device())
+        GTEST_SKIP() << "cuDNN paged attention tests require an NVIDIA (CUDA) backend with the cuDNN implementation";
+
+    verify_fused_scatter_cache(*this, GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(regression_paged_attention_cudnn_scalar_scatter,
+                         paged_attention_cudnn_scalar_scatter_test,
+                         ::testing::Values(paged_attention_test_params{{{2, 15}},
+                                                                       2,
+                                                                       2,
+                                                                       64,
+                                                                       64,
+                                                                       16,
+                                                                       0,
+                                                                       DISABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_TOKEN,
+                                                                       STATIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2}));
+
+INSTANTIATE_TEST_SUITE_P(regression_paged_attention_cudnn_gqa_scatter,
+                         paged_attention_cudnn_gqa_scatter_test,
+                         ::testing::Values(paged_attention_test_params{{{10, 0}},
+                                                                       8,
+                                                                       2,
+                                                                       64,
+                                                                       64,
+                                                                       16,
+                                                                       0,
+                                                                       DISABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_TOKEN,
+                                                                       STATIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2}));
+
+TEST_P(paged_attention_cudnn_test, basic) {
+    if (!has_cudnn_backend() || !is_nvidia_device())
+        GTEST_SKIP() << "cuDNN paged attention tests require an NVIDIA (CUDA) backend with the cuDNN implementation";
+    auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
+    execute(p, p.run_reference);
+}
+
+// The query comes from a SYCL buffer rather than USM memory, which a remote tensor can be.
+static const std::vector<paged_attention_test_params> cudnn_buffer_backed_query_cases = {
+    // prefill
+    with_buffer_backed_query(paged_attention_test_params{{{10, 0}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2}),
+    // single-token decode
+    with_buffer_backed_query(paged_attention_test_params{{{1, 10}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2}),
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_cudnn_buffer_backed_query, paged_attention_cudnn_test, ::testing::ValuesIn(cudnn_buffer_backed_query_cases));
+
+// The block index metadata comes from SYCL buffers, which the implementation stages before the kernels.
+static const std::vector<paged_attention_test_params> cudnn_buffer_backed_metadata_cases = {
+    // prefill
+    with_buffer_backed_metadata(paged_attention_test_params{{{10, 0}},
+                                                            2,
+                                                            2,
+                                                            64,
+                                                            64,
+                                                            16,
+                                                            0,
+                                                            DISABLE_CACHE_COMPRESSION,
+                                                            ov::internal::CacheQuantMode::BY_TOKEN,
+                                                            STATIC_INPUT_PAD,
+                                                            DISABLE_SCORES,
+                                                            DISABLE_ROTATION,
+                                                            DISABLE_FA_V2}),
+    // single-token decode
+    with_buffer_backed_metadata(paged_attention_test_params{{{1, 10}},
+                                                            2,
+                                                            2,
+                                                            64,
+                                                            64,
+                                                            16,
+                                                            0,
+                                                            DISABLE_CACHE_COMPRESSION,
+                                                            ov::internal::CacheQuantMode::BY_TOKEN,
+                                                            STATIC_INPUT_PAD,
+                                                            DISABLE_SCORES,
+                                                            DISABLE_ROTATION,
+                                                            DISABLE_FA_V2}),
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_cudnn_buffer_backed_metadata,
+                         paged_attention_cudnn_test,
+                         ::testing::ValuesIn(cudnn_buffer_backed_metadata_cases));
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_cudnn,
+                         paged_attention_cudnn_test,
+                         ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+                             paged_attention_test_params{{{10, 0}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // prefill
+                             paged_attention_test_params{{{36, 0}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{1024, 0}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // long prefill
+                             paged_attention_test_params{{{10, 0}, {30, 0}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // two prefills
+                             paged_attention_test_params{{{1, 10}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // decode
+                             paged_attention_test_params{{{1, 34}, {1, 515}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // batch decode
+                             // dqk != dv: the V cache copy must use dv
+                             paged_attention_test_params{{{10, 0}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         32,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{1, 10}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         32,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{10, 0}, {30, 0}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         32,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{1024, 0}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         32,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // long prefill
+                             paged_attention_test_params{{{1, 34}, {1, 515}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         32,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // batch decode
+                             // Scatter coverage: GQA, many chunks per token, non-aligned past length, larger batch decode
+                             paged_attention_test_params{{{10, 0}},
+                                                         8,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // GQA
+                             paged_attention_test_params{{{10, 0}},
+                                                         16,
+                                                         16,
+                                                         128,
+                                                         128,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // 256 chunks per token
+                             paged_attention_test_params{{{20, 7}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // non-aligned past_len
+                             paged_attention_test_params{{{1, 16}, {1, 32}, {1, 48}, {1, 64}, {1, 80}, {1, 96}, {1, 112}, {1, 128}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // 8-sequence batch decode
+                             // Bottom-right causal alignment: mixed mode (seq_q > 1 and past_len > 0)
+                             paged_attention_test_params{{{10, 16}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{36, 32}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{5, 48}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{10, 16}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         32,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{10, 0}, {10, 30}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             paged_attention_test_params{{{8, 16}, {12, 32}},
+                                                         2,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},
+                             // Head size at the bound the cuDNN graph builder accepts
+                             paged_attention_test_params{{{10, 0}},
+                                                         2,
+                                                         2,
+                                                         512,
+                                                         512,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // d=512 prefill
+                             paged_attention_test_params{{{1, 512}},
+                                                         2,
+                                                         2,
+                                                         512,
+                                                         512,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // d=512 decode
+                             paged_attention_test_params{{{10, 0}},
+                                                         8,
+                                                         2,
+                                                         512,
+                                                         512,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // d=512 GQA
+                             // Sliding window at decode. seq_kv - window is a multiple of the block
+                             // size for past lengths 1023/2047 but not for 1000/1031, so the block-level
+                             // page-table skip leaves tokens in front of the window that the graph has
+                             // to mask exactly.
+                             paged_attention_test_params{{{1, 1023}},
+                                                         8,
+                                                         2,
+                                                         128,
+                                                         128,
+                                                         16,
+                                                         512,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // decode sw=512, Gemma4-like
+                             paged_attention_test_params{{{1, 1000}},
+                                                         8,
+                                                         2,
+                                                         128,
+                                                         128,
+                                                         16,
+                                                         512,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // decode sw=512, window edge inside a block
+                             paged_attention_test_params{{{1, 1023}, {1, 2047}},
+                                                         8,
+                                                         2,
+                                                         128,
+                                                         128,
+                                                         16,
+                                                         512,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // multi-sequence decode sw=512
+                             paged_attention_test_params{{{1, 1000}, {1, 1031}},
+                                                         8,
+                                                         2,
+                                                         128,
+                                                         128,
+                                                         16,
+                                                         512,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         DISABLE_FA_V2},  // multi-seq decode, unaligned edges
+                         }));
+
+// Which implementation a configuration selects, without running it: the implementation is fixed when the
+// program is compiled.
+TEST_P(paged_attention_cudnn_selection_test, rejects_f32_and_missing_scale) {
+    if (!has_cudnn_backend() || !is_nvidia_device())
+        GTEST_SKIP() << "cuDNN paged attention tests require an NVIDIA (CUDA) backend with the cuDNN implementation";
+
+    auto impl_type = [&](PagedAttentionManager& man, paged_attention_test_params& params) {
+        auto result = run_gpu_inference(man, params, 0, false, /*skip_execution=*/true);
+        auto pa_inst = result.network->get_primitive("paged_attention");
+        EXPECT_NE(pa_inst, nullptr);
+        EXPECT_NE(pa_inst->get_impl(), nullptr);
+        EXPECT_NE(pa_inst->get_impl()->m_manager, nullptr);
+        return pa_inst->get_impl()->m_manager->get_impl_type();
+    };
+
+    // f16 with an explicit scale is offloaded to cuDNN.
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    EXPECT_EQ(impl_type(*this->pam, p), cldnn::impl_types::cudnn) << "f16 with scale_val";
+
+    // The rejected configurations fall back to the OCL implementation. Those kernels do not compile on
+    // the NVIDIA target, so the fallback can only be checked where the OCL paged attention is available.
+    if (!has_ocl_paged_attention())
+        return;
+
+    // f32 inputs are not supported by the cuDNN SDPA graphs, so the OCL implementation is used.
+    PagedAttentionManager f32_pam(rg,
+                                  tests::get_test_engine(),
+                                  tests::get_test_stream(),
+                                  p.subsequences,
+                                  p.num_heads,
+                                  p.num_kv_heads,
+                                  p.k_head_size,
+                                  p.v_head_size,
+                                  p.block_size,
+                                  p.sliding_window_size,
+                                  p.kv_cache_compression,
+                                  p.key_cache_quant_mode,
+                                  p.scores_mode == ScoresMode::SNAPKV,
+                                  p.has_xattention,
+                                  p.rotation_config,
+                                  ov::element::f32,
+                                  ov::element::f32);
+    auto f32_params = p;
+    f32_params.qkv_precision = ov::element::f32;
+    f32_params.kv_cache_precision = ov::element::f32;
+    EXPECT_NE(impl_type(f32_pam, f32_params), cldnn::impl_types::cudnn) << "f32 inputs";
+
+    // Without scale_val the implementation would ignore the scale input, so it must not be selected.
+    auto no_scale_params = p;
+    no_scale_params.omit_scale_val = true;
+    PagedAttentionManager no_scale_pam(rg,
+                                       tests::get_test_engine(),
+                                       tests::get_test_stream(),
+                                       p.subsequences,
+                                       p.num_heads,
+                                       p.num_kv_heads,
+                                       p.k_head_size,
+                                       p.v_head_size,
+                                       p.block_size,
+                                       p.sliding_window_size,
+                                       p.kv_cache_compression,
+                                       p.key_cache_quant_mode,
+                                       p.scores_mode == ScoresMode::SNAPKV,
+                                       p.has_xattention,
+                                       p.rotation_config);
+    EXPECT_NE(impl_type(no_scale_pam, no_scale_params), cldnn::impl_types::cudnn) << "missing scale_val";
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_cudnn_selection,
+                         paged_attention_cudnn_selection_test,
+                         ::testing::Values(paged_attention_test_params{{{10, 0}},
+                                                                       2,
+                                                                       2,
+                                                                       64,
+                                                                       64,
+                                                                       16,
+                                                                       0,
+                                                                       DISABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_TOKEN,
+                                                                       STATIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2}));
+
+// Model cache: the compiled program is saved and loaded again, and the cuDNN implementation must produce
+// the same output from the imported program. The imported implementation starts without a cuDNN context and
+// builds its graph on the first execution, so both the prefill and the decode input are covered.
+TEST_P(paged_attention_cudnn_caching_test, exported_program_matches_reference) {
+    if (!has_cudnn_backend() || !is_nvidia_device())
+        GTEST_SKIP() << "cuDNN paged attention tests require an NVIDIA (CUDA) backend with the cuDNN implementation";
+    auto p = GetParam();
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+
+    ASSERT_TRUE(pam.has_value());
+    pam->is_caching_test = true;
+    execute(p, p.run_reference);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_cudnn_caching,
+                         paged_attention_cudnn_caching_test,
+                         ::testing::Values(paged_attention_test_params{{{10, 0}},
+                                                                       2,
+                                                                       2,
+                                                                       64,
+                                                                       64,
+                                                                       16,
+                                                                       0,
+                                                                       DISABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_TOKEN,
+                                                                       STATIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2},  // prefill
+                                           paged_attention_test_params{{{1, 10}},
+                                                                       2,
+                                                                       2,
+                                                                       64,
+                                                                       64,
+                                                                       16,
+                                                                       0,
+                                                                       DISABLE_CACHE_COMPRESSION,
+                                                                       ov::internal::CacheQuantMode::BY_TOKEN,
+                                                                       STATIC_INPUT_PAD,
+                                                                       DISABLE_SCORES,
+                                                                       DISABLE_ROTATION,
+                                                                       DISABLE_FA_V2}));  // single-token decode
+
 // Shared KV-cache test: simulates writer (write_kv_cache=true) + reader (write_kv_cache=false)
 // sharing the same KV cache. Verifies the reader produces correct attention output by comparing
 // against a reference SDPA computed with the writer's K,V data.
@@ -2533,6 +3400,18 @@ TEST_P(shared_kv_cache_test, reader_output_matches_reference) {
 
     if (p.has_xattention && !check_cm_available())
         GTEST_SKIP() << "CM JIT support is required for XAttention tests";
+    // The writer and reader networks are built here rather than through execute(), so an unavailable
+    // implementation has to be rejected before the first network is compiled.
+    if (const auto reason = unrunnable_reason(p); !reason.empty())
+        GTEST_SKIP() << reason;
+    // The reader zeroes its direct K/V, so a sequence whose tokens all sit in the cache (past_len == 0)
+    // can only be correct if the implementation reads the cache for the new tokens as well. The OCL
+    // prefill reads them from the K/V inputs instead, which the cuDNN implementation does not.
+    const bool cache_only_prefill = std::any_of(p.subsequences.begin(), p.subsequences.end(), [](const SubsequenceDescriptor& sd) {
+        return sd.past_len == 0 && sd.num_tokens > 1;
+    });
+    if (cache_only_prefill && !is_handled_by_cudnn(p))
+        GTEST_SKIP() << "A cache-only prefill reader is only handled by the cuDNN implementation";
 
     // --- Step 1: Create writer PAM and run writer PA (write_kv_cache=true) to fill cache ---
     PagedAttentionManager pam(rg,
@@ -2566,7 +3445,8 @@ TEST_P(shared_kv_cache_test, reader_output_matches_reference) {
     auto writer_query_mem = pam.get_query_memory();
     auto key_mem = pam.get_key_memory();
     auto value_mem = pam.get_value_memory();
-    auto key_cache_mem = p.has_xattention ? pam.get_key_cache_memory_cm() : pam.get_key_cache_memory();
+    // The fixture decides the K cache layout: cuDNN reads it as [block, head, slot, dim].
+    auto key_cache_mem = prepare_key_cache_memory(pam);
     auto value_cache_mem = pam.get_value_cache_memory();
     auto past_lens_mem = pam.get_past_lens_memory();
     auto subsequence_begins_mem = pam.get_subsequence_begins_memory();
@@ -2771,14 +3651,92 @@ TEST_P(shared_kv_cache_test, reader_output_matches_reference) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_shared_kv_cache, shared_kv_cache_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
-    // Decode: 1 token, past=32 (cache already populated by writer)
-    paged_attention_test_params{ {{1, 32}}, 4, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2 },
-    // Decode: 1 token, past=64 (longer context)
-    paged_attention_test_params{ {{1, 64}}, 4, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2 },
-    // Multi-sequence decode
-    paged_attention_test_params{ {{1, 32}, {1, 64}}, 4, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2 },
-}));
+INSTANTIATE_TEST_SUITE_P(smoke_shared_kv_cache,
+                         shared_kv_cache_test,
+                         ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+                             // Decode: 1 token, past=32 (cache already populated by writer)
+                             paged_attention_test_params{{{1, 32}},
+                                                         4,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         ENABLE_FA_V2},
+                             // Decode: 1 token, past=64 (longer context)
+                             paged_attention_test_params{{{1, 64}},
+                                                         4,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         ENABLE_FA_V2},
+                             // Multi-sequence decode
+                             paged_attention_test_params{{{1, 32}, {1, 64}},
+                                                         4,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         ENABLE_FA_V2},
+                             // Multi-token readers: prefill and prefix-cache hit
+                             paged_attention_test_params{{{10, 0}},
+                                                         4,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         ENABLE_FA_V2},
+                             paged_attention_test_params{{{8, 32}},
+                                                         4,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         ENABLE_FA_V2},
+                             paged_attention_test_params{{{8, 16}, {12, 32}},
+                                                         4,
+                                                         2,
+                                                         64,
+                                                         64,
+                                                         16,
+                                                         0,
+                                                         DISABLE_CACHE_COMPRESSION,
+                                                         ov::internal::CacheQuantMode::BY_TOKEN,
+                                                         STATIC_INPUT_PAD,
+                                                         DISABLE_SCORES,
+                                                         DISABLE_ROTATION,
+                                                         ENABLE_FA_V2},
+                         }));
 
 // CM (XAttention) path
 INSTANTIATE_TEST_SUITE_P(smoke_cm_shared_kv_cache, shared_kv_cache_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
@@ -2799,6 +3757,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_cm_shared_kv_cache, shared_kv_cache_test, ::testi
 // verifies against the original input key data.
 class kv_cache_by_channel_large_head_test : public PagedAttentionTest<paged_attention_test_params> {};
 TEST_P(kv_cache_by_channel_large_head_test, verify_kv_cache_content) {
+    if (!has_ocl_paged_attention())
+        GTEST_SKIP() << "This suite exercises the OCL paged attention kernels, which the NVIDIA target does not build";
+
     auto p = GetParam();
 
     ASSERT_TRUE(this->pam.has_value());
