@@ -313,6 +313,9 @@ TEST(MegakernelManifestKinds, TheDecodeAltKernelIsReadAndSharesTheBuffersOfTheOt
     EXPECT_EQ(m.decodeAlt->from, 8u);
     EXPECT_EQ(m.decodeAlt->kernel.name, "decode_alt");
     EXPECT_EQ(m.kernels().size(), 3u);
+    EXPECT_EQ(m.kernels()[kDecodeKernel], &m.decode);
+    EXPECT_EQ(m.kernels()[kPrefillKernel], &m.prefill);
+    EXPECT_EQ(m.kernels()[kDecodeAltKernel], &m.decodeAlt->kernel);
     EXPECT_FALSE(parseManifest(fixtureJson()).decodeAlt.has_value());
 }
 

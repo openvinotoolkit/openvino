@@ -46,32 +46,6 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiledM
     }));
 }
 
-void InferRequest::run(Session& session,
-                       const std::function<StepInput(std::size_t first, std::size_t count)>& input,
-                       std::size_t n,
-                       std::size_t pos0,
-                       float* logits,
-                       std::size_t vocab) {
-    const std::size_t length = session.position();
-    if (pos0 != length) {
-        OPENVINO_ASSERT(pos0 < length && session.canRewindTo(pos0),
-                        "Megakernel: the request continues at position ",
-                        pos0,
-                        " but the KV cache holds ",
-                        length,
-                        " and cannot be rewound to it");
-        session.seek(pos0);
-    }
-    session.expectLength(pos0 + n);
-    const auto chunk = session.maxStepTokens();
-    std::size_t done = 0;
-    while (n - done > chunk) {  // a prompt longer than one prefill launch: the earlier chunks only fill the caches
-        session.fill(input(done, chunk), chunk, pos0 + done);
-        done += chunk;
-    }
-    session.eval(input(done, n - done), n - done, pos0 + done, logits, vocab);
-}
-
 void InferRequest::checkTextPositions(std::size_t pos0, std::size_t n) const {
     for (const char* name : kPictureInputs) {
         const auto tensor = findTensor(get_inputs(), name);
@@ -141,8 +115,7 @@ void InferRequest::infer() {
         std::transform(ids, ids + n, tokens.begin(), [](std::int64_t id) {
             return static_cast<std::uint32_t>(id);
         });
-        run(
-            session,
+        session.process(
             [&tokens](std::size_t first, std::size_t) {
                 return StepInput(tokens.data() + first);
             },
@@ -155,8 +128,7 @@ void InferRequest::infer() {
     const std::size_t width = manifest.embedWidth;
     const bool half = input->get_element_type() == ov::element::f16;
     std::vector<std::uint16_t> rows;  // the f16 bits of the rows of one launch
-    run(
-        session,
+    session.process(
         [&](std::size_t first, std::size_t count) {
             rows.resize(count * width);
             if (half) {

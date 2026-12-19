@@ -47,14 +47,6 @@ private:
     // Throws unless the request is text from position `pos0`: no picture inputs, and position_ids (when the model has
     // them) the consecutive positions pos0 .. pos0 + n - 1 in every row.
     void checkTextPositions(std::size_t pos0, std::size_t n) const;
-    // Evaluates the `n` tokens at `pos0`, whose input `input(first, count)` gives for the launch of tokens
-    // [first, first + count), and writes the first `vocab` logits of the last token to `logits`.
-    static void run(Session& session,
-                    const std::function<StepInput(std::size_t first, std::size_t count)>& input,
-                    std::size_t n,
-                    std::size_t pos0,
-                    float* logits,
-                    std::size_t vocab);
 
     std::shared_ptr<const CompiledModel> m_compiledModel;
     std::shared_ptr<Session> m_session;

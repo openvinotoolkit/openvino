@@ -17,11 +17,6 @@
 
 namespace intel_npu::megakernel {
 
-// The kernels of a package, in the order of Manifest::kernels().
-constexpr std::size_t kDecodeKernel = 0;
-constexpr std::size_t kPrefillKernel = 1;
-constexpr std::size_t kDecodeAltKernel = 2;
-
 // A step of `n` tokens that asks for the logits of its last token, cut into launches.
 struct StepPlan {
     struct Part {
@@ -32,6 +27,16 @@ struct StepPlan {
     std::array<Part, 2> parts;
     std::size_t size = 0;
 };
+
+// A request of `n` tokens cut into launches of at most `chunk` tokens (a launch of tens of seconds hangs the device):
+// calls `launch(first, count, last)` for each; only the `last` one is the step that may have the logits.
+template <class Launch>
+void forEachChunk(std::size_t n, std::size_t chunk, Launch&& launch) {
+    for (std::size_t first = 0; first < n; first += chunk) {
+        const std::size_t count = n - first < chunk ? n - first : chunk;
+        launch(first, count, first + count == n);
+    }
+}
 
 // One launch, or (pipeline.prefill_kv_only: the prefill kernel only fills the state and returns no logits, whether or
 // not the layers share a KV cache) the first n - 1 tokens through the prefill kernel and the last one, which has the

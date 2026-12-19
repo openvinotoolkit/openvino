@@ -325,6 +325,7 @@ TEST(MegakernelPackage, TheDecodeAltKernelIsCompiledAndItsFileIsRequired) {
     dir.write("npu5010_decode_alt.elf", "alt-elf");
     const auto loaded = load(dir);
     EXPECT_EQ(loaded.device->kernels, (std::vector<std::string>{"decode", "prefill", "decode_alt"}));
+    EXPECT_EQ(loaded.package->kernel(kDecodeAltKernel)->name(), "decode_alt");
 }
 
 TEST(MegakernelPackage, TheLongRopeFileIsRequiredAndHasTheSizeOfItsTable) {

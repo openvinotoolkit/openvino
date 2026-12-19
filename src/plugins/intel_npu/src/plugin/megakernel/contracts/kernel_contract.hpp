@@ -40,7 +40,7 @@ struct StepInput {
 // What the session needs of a kernel contract: how a kernel finds its memory, how a step is asked for and how it is
 // read back. The contract owns the state the kernels address beside the package's weights (zero at the start); the
 // session owns when to launch, the position and what to do when a launch fails. Kernel indices are those of
-// Manifest::kernels() (step_planner.hpp).
+// Manifest::kernels() (the kernel indices of manifest.hpp).
 class KernelContract {
 public:
     virtual ~KernelContract() = default;

@@ -132,6 +132,12 @@ struct LayerTable {
     }
 };
 
+// The index of each kernel in Manifest::kernels(), and so in the kernels of the package and of a contract.
+constexpr std::size_t kDecodeKernel = 0;
+constexpr std::size_t kPrefillKernel = 1;
+constexpr std::size_t kDecodeAltKernel = 2;  // only when the manifest has pipeline.decode_alt
+static_assert(kDecodeKernel == 0 && kPrefillKernel == 1 && kDecodeAltKernel == 2, "kernels() fills the vector densely");
+
 // The model.json of a package (written by the package exporter of the npu_dsl repository), validated. Only what a
 // language model with a prefill and a decode kernel and a layer table (one, or one per layer kind) needs; anything else
 // is refused by name.
@@ -178,11 +184,14 @@ struct Manifest {
         std::string file;
     };
     std::optional<LongRope> longRope;
-    // Every kernel the plugin launches: decode, prefill, and the alternative decode when there is one.
+    // Every kernel the plugin launches, at the indices kDecodeKernel, kPrefillKernel and (if any) kDecodeAltKernel. The
+    // package and the contracts hold their kernels in this order and are indexed by these constants.
     std::vector<const KernelDesc*> kernels() const {
-        std::vector<const KernelDesc*> all{&decode, &prefill};
+        std::vector<const KernelDesc*> all(decodeAlt ? kDecodeAltKernel + 1 : kDecodeAltKernel);
+        all[kDecodeKernel] = &decode;
+        all[kPrefillKernel] = &prefill;
         if (decodeAlt) {
-            all.push_back(&decodeAlt->kernel);
+            all[kDecodeAltKernel] = &decodeAlt->kernel;
         }
         return all;
     }

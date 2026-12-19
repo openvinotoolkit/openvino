@@ -88,13 +88,31 @@ void Session::enterLongRope() {
     m_longRope.enter();
     m_contract->useLongRope(true);
     // The tokens held were cached with the short table: run them again, from position 0, state only.
-    const std::size_t chunk = m_contract->maxStepTokens();
-    for (std::size_t first = 0; first < m_position; first += chunk) {
-        const std::size_t count = std::min(chunk, m_position - first);
+    forEachChunk(m_position, m_contract->maxStepTokens(), [&](std::size_t first, std::size_t count, bool) {
         const std::size_t kernel = pickKernel(manifest(), count, first);
         m_contract->prepare(kernel, StepInput(m_longRope.tokens() + first), count, first, false);
         run(kernel);
+    });
+}
+
+void Session::process(const InputAt& input, std::size_t n, std::size_t pos0, float* logits, std::size_t count) {
+    if (pos0 != m_position) {
+        OPENVINO_ASSERT(pos0 < m_position && canRewindTo(pos0),
+                        "Megakernel: the request continues at position ",
+                        pos0,
+                        " but the KV cache holds ",
+                        m_position,
+                        " and cannot be rewound to it");
+        seek(pos0);
     }
+    expectLength(pos0 + n);  // before the first launch: the long table applies from position 0
+    forEachChunk(n, maxStepTokens(), [&](std::size_t first, std::size_t chunk, bool last) {
+        if (last) {
+            eval(input(first, chunk), chunk, pos0 + first, logits, count);
+        } else {
+            fill(input(first, chunk), chunk, pos0 + first);
+        }
+    });
 }
 
 void Session::ensureUsable() const {

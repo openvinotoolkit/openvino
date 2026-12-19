@@ -164,7 +164,8 @@ TEST(MegakernelSessionLogits, AnF16LogitsBufferKeepsSubnormalsExtremesAndSigns) 
     TempPackage dir(replaceAll(fixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
     auto loaded = load(dir);
     loaded.device->logitsAsF16 = true;
-    loaded.device->logits = {0.0f, -0.0f, 65504.0f, -65504.0f, 6.103515625e-05f, 5.9604645e-08f, -3.0517578e-05f, -1.5f};
+    loaded.device
+        ->logits = {0.0f, -0.0f, 65504.0f, -65504.0f, 6.103515625e-05f, 5.9604645e-08f, -3.0517578e-05f, -1.5f};
     Session session(loaded.package);
     std::vector<float> logits(kVocab, 9.0f);
     const std::vector<std::uint32_t> one{3};
@@ -329,6 +330,66 @@ TEST_F(MegakernelSession, TwoSessionsOfOnePackageShareTheWeightsAndNothingElse) 
     EXPECT_EQ(mine[2], theirs[2]);
     EXPECT_NE(mine[3] | (std::uint64_t(mine[4]) << 32), theirs[3] | (std::uint64_t(theirs[4]) << 32))
         << "the KV cache is the session's";
+}
+
+// ---- a request
+
+TEST_F(MegakernelSession, ARequestLongerThanAPrefillLaunchIsCutAndOnlyTheLastLaunchHasLogits) {
+    const auto tokens = ids(0, 10);
+    std::vector<float> logits(kVocab);
+    session->process(
+        [&](std::size_t first, std::size_t) {
+            return StepInput(tokens.data() + first);
+        },
+        10,
+        0,
+        logits.data(),
+        kVocab);
+
+    ASSERT_EQ(device().launches.size(), 3u);
+    const std::size_t counts[] = {kPrefillTokens, kPrefillTokens, 2};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto& config = device().launches[i].config;
+        EXPECT_EQ(config.at(kPositionWord), i * kPrefillTokens);
+        EXPECT_EQ(config.at(kNTokensWord), counts[i]);
+    }
+    EXPECT_EQ(session->position(), 10u);
+}
+
+TEST_F(MegakernelSession, ARequestThatContinuesBeforeThePositionOfTheSessionGoesBackToIt) {
+    step(kPrefillTokens, 0);
+    step(2, kPrefillTokens);
+    const auto tokens = ids(3, 1);
+    std::vector<float> logits(kVocab);
+    session->process(
+        [&](std::size_t first, std::size_t) {
+            return StepInput(tokens.data() + first);
+        },
+        1,
+        3,
+        logits.data(),
+        kVocab);
+    EXPECT_EQ(lastLaunch().config.at(kPositionWord), 3u);
+    EXPECT_EQ(session->position(), 4u);
+}
+
+TEST_F(MegakernelSession, ARequestBeyondThePositionOfTheSessionIsRefused) {
+    step(2, 0);
+    const auto tokens = ids(5, 1);
+    std::vector<float> logits(kVocab);
+    try {
+        session->process(
+            [&](std::size_t first, std::size_t) {
+                return StepInput(tokens.data() + first);
+            },
+            1,
+            5,
+            logits.data(),
+            kVocab);
+        FAIL() << "no exception";
+    } catch (const std::exception& e) {
+        EXPECT_THAT(e.what(), HasSubstr("the request continues at position 5"));
+    }
 }
 
 // ---- what a step refuses
@@ -773,7 +834,8 @@ TEST(MegakernelSessionDecodeAlt, ADecodeStepFromThePositionOnRunsTheAlternativeK
 }
 
 TEST(MegakernelSessionDecodeAlt, TheLastTokenOfAStepThatOnlyFillsTheStateIsDecodedByThePositionOfThatToken) {
-    TempPackage dir(replaceFirst(decodeAltFixtureJson(), R"("type":"llm",)", R"("type":"llm","prefill_kv_only":true,)"));
+    TempPackage dir(
+        replaceFirst(decodeAltFixtureJson(), R"("type":"llm",)", R"("type":"llm","prefill_kv_only":true,)"));
     dir.write("npu5010_decode_alt.elf", "alt-elf");
     auto loaded = load(dir);
     Session session(loaded.package);
@@ -786,7 +848,8 @@ TEST(MegakernelSessionDecodeAlt, TheLastTokenOfAStepThatOnlyFillsTheStateIsDecod
     EXPECT_EQ(loaded.device->launches.back().kernel, "decode_alt");
 }
 
-// ---- pipeline.long_rope: from position 6 on the kernels read rope_long.bin (every byte 0x5A) in place of the global embed
+// ---- pipeline.long_rope: from position 6 on the kernels read rope_long.bin (every byte 0x5A) in place of the global
+// embed
 
 class MegakernelLongRope : public ::testing::Test {
 protected:
@@ -862,7 +925,8 @@ TEST_F(MegakernelLongRope, ASeekBackKeepsTheLongTableAndAResetGoesBackToTheShort
     fill(4, 4);
     session->seek(2);
     fill(1, 2);
-    EXPECT_TRUE(longTable(device().launches.size() - 1)) << "the cache of the first 2 tokens was made with the long table";
+    EXPECT_TRUE(longTable(device().launches.size() - 1))
+        << "the cache of the first 2 tokens was made with the long table";
     session->reset();
     fill(1, 0);
     EXPECT_FALSE(longTable(device().launches.size() - 1));
