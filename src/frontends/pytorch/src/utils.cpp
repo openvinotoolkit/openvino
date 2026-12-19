@@ -1408,8 +1408,10 @@ bool index_tensor_on_list(ov::pass::NodeRegistry& rg,
     return true;
 }
 
-Output<Node> get_complex_shape(const NodeContext& context, const Output<Node>& complex_input) {
-    auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(complex_input, element::i32));
+Output<Node> get_complex_shape(const NodeContext& context,
+                               const Output<Node>& complex_input,
+                               element::Type output_type) {
+    auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(complex_input, output_type));
 
     auto zero = v0::Constant::create(element::i32, Shape{1}, {0});
     auto stop = v0::Constant::create(element::i32, Shape{1}, {-1});

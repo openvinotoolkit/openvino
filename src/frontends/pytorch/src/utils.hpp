@@ -277,7 +277,9 @@ bool index_tensor_on_list(ov::pass::NodeRegistry& rg,
                           Output<Node>& new_output,
                           bool& use_input_as_output);
 
-Output<Node> get_complex_shape(const NodeContext& context, const Output<Node>& complex_input);
+Output<Node> get_complex_shape(const NodeContext& context,
+                               const Output<Node>& complex_input,
+                               element::Type output_type = element::i32);
 
 /// \brief Unwraps ComplexTypeMark node if present.
 /// \param input Input node to check.
