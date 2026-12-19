@@ -241,13 +241,10 @@ TableContract::TableContract(Package& package, const Allocate& allocate)
         std::fill(half, half + onesBytes / 2, ov::float16(1.0f).to_bits());
     }
     const auto tables = buildLayerTables(package, stateAt, allocate);
-    m_kernels.push_back(bindKernel(package, m.decode, tables, m_ones, m_io, allocate));
-    m_kernels.back().compiled = package.decodeKernel();
-    m_kernels.push_back(bindKernel(package, m.prefill, tables, m_ones, m_io, allocate));
-    m_kernels.back().compiled = package.prefillKernel();
-    if (m.decodeAlt) {
-        m_kernels.push_back(bindKernel(package, m.decodeAlt->kernel, tables, m_ones, m_io, allocate));
-        m_kernels.back().compiled = package.decodeAltKernel();
+    const auto kernels = m.kernels();
+    for (std::size_t k = 0; k < kernels.size(); ++k) {
+        m_kernels.push_back(bindKernel(package, *kernels[k], tables, m_ones, m_io, allocate));
+        m_kernels.back().compiled = package.kernel(k);
     }
     if (m.longRope) {
         for (std::size_t k = 0; k < m_kernels.size(); ++k) {

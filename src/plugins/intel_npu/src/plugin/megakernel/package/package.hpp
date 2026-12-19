@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "megakernel/device/graph_device.hpp"
 #include "megakernel/manifest/manifest.hpp"
@@ -35,15 +36,12 @@ public:
     GraphDevice& device() {
         return *m_device;
     }
-    const std::shared_ptr<GraphKernel>& decodeKernel() const {
-        return m_decode;
+    // The compiled kernels, in the order of Manifest::kernels() (decode, prefill, decode_alt if any).
+    std::size_t kernelCount() const {
+        return m_kernels.size();
     }
-    const std::shared_ptr<GraphKernel>& prefillKernel() const {
-        return m_prefill;
-    }
-    // Null unless the manifest has pipeline.decode_alt.
-    const std::shared_ptr<GraphKernel>& decodeAltKernel() const {
-        return m_decodeAlt;
+    const std::shared_ptr<GraphKernel>& kernel(std::size_t index) const {
+        return m_kernels[index];
     }
     // A weight of a layer (layer < 0: a global).
     std::uint8_t* weight(int layer, const std::string& name) const;
@@ -79,9 +77,7 @@ private:
     std::size_t m_prefillChunk = kDefaultPrefillChunk;
     Manifest m_manifest;
     std::unique_ptr<GraphDevice> m_device;  // before the kernels: they are compiled on it
-    std::shared_ptr<GraphKernel> m_decode;
-    std::shared_ptr<GraphKernel> m_prefill;
-    std::shared_ptr<GraphKernel> m_decodeAlt;
+    std::vector<std::shared_ptr<GraphKernel>> m_kernels;
     std::map<std::pair<int, std::string>, std::uint8_t*> m_weights;
     std::vector<std::uint8_t*> m_weightPointers;  // per Manifest::weights entry
     std::map<std::string, void*> m_scratch;

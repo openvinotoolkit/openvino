@@ -73,10 +73,8 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
         const auto bytes = readKernel(directory, m, kernel);
         return m_device->createKernel(kernel.name, bytes.data(), bytes.size());
     };
-    m_decode = elf(m.decode);
-    m_prefill = elf(m.prefill);
-    if (m.decodeAlt) {
-        m_decodeAlt = elf(m.decodeAlt->kernel);
+    for (const auto* kernel : m.kernels()) {
+        m_kernels.push_back(elf(*kernel));
     }
 
     // One arena per scope (the globals, then each layer); every weight is 4 KiB aligned within it.

@@ -37,8 +37,9 @@ TEST(MegakernelPackage, CompilesTheDecodeAndThePrefillKernel) {
     const auto loaded = load(dir);
     EXPECT_EQ(loaded.device->kernels, (std::vector<std::string>{"decode", "prefill"}));
     EXPECT_EQ(loaded.device->kernelSizes, (std::vector<std::size_t>{10, 11})) << "the bytes of the kernel files";
-    EXPECT_EQ(loaded.package->decodeKernel()->name(), "decode");
-    EXPECT_EQ(loaded.package->prefillKernel()->name(), "prefill");
+    EXPECT_EQ(loaded.package->kernelCount(), 2u);
+    EXPECT_EQ(loaded.package->kernel(kDecodeKernel)->name(), "decode");
+    EXPECT_EQ(loaded.package->kernel(kPrefillKernel)->name(), "prefill");
 }
 
 TEST(MegakernelPackage, LoadsEveryWeightIntoItsOwnMemory) {
@@ -297,9 +298,10 @@ TEST_F(MegakernelPackageKinds, ANonexistentFileIsRefused) {
 }
 
 TEST_F(MegakernelPackageKinds, AKindIsCalledByItsFileTagInTheFile) {
-    const auto json = replaceFirst(replaceFirst(kindsFixtureJson(), R"("name":"B","id":2,)", R"("name":"B","id":2,"file_tag":"Bfile",)"),
-                                   R"("globals":"globals.bin",)",
-                                   R"("globals":"globals.bin","kinds":"layers.txt",)");
+    const auto json = replaceFirst(
+        replaceFirst(kindsFixtureJson(), R"("name":"B","id":2,)", R"("name":"B","id":2,"file_tag":"Bfile",)"),
+        R"("globals":"globals.bin",)",
+        R"("globals":"globals.bin","kinds":"layers.txt",)");
     const TempPackage dir(json, false);
     dir.writeKindsFiles();
     dir.write("layers.txt", "A\nBfile\nA\n");

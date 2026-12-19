@@ -25,9 +25,8 @@ public:
     };
 
     RecordingContract(Package& package, const Allocate& allocate, std::vector<std::string>& calls) : m_calls(calls) {
-        const std::vector<std::shared_ptr<GraphKernel>> kernels{package.decodeKernel(), package.prefillKernel()};
-        for (const auto& kernel : kernels) {
-            m_kernels.push_back(kernel);
+        for (std::size_t k = 0; k < package.kernelCount(); ++k) {
+            m_kernels.push_back(package.kernel(k));
             m_params.push_back({allocate(kConfigWords * 4),
                                 allocate(kTableWords * 4),
                                 allocate(16),
