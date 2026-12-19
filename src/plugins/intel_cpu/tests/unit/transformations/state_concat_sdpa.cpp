@@ -40,6 +40,8 @@ namespace {
     enum InsertPoint : uint8_t {
         At_None,
         At_Convert,
+        At_ConvertShape,
+        At_ConvertShapeAndValue,
         At_Gather,
         At_MQ_Unsqueeze,
         At_MQ_Broadcast,
@@ -87,30 +89,43 @@ namespace {
 } // namespace
 
 static std::shared_ptr<ov::Model> makeSDPA(const ov::PartialShape& inputShape, bool isRef = false, bool hasConvert = false, bool hasMultiquery = false,
-    InsertPoint at = InsertPoint::At_None) {
+    InsertPoint at = InsertPoint::At_None, const ov::element::Type& precision = element::f32) {
     std::shared_ptr<ov::op::v0::Result> insert_result;
-    auto q = std::make_shared<ov::op::v0::Parameter>(element::f32, inputShape);
+    ResultVector shape_results;
+    auto q = std::make_shared<ov::op::v0::Parameter>(precision, inputShape);
     auto kvInputShape = inputShape;
     if (hasMultiquery) {
         kvInputShape[1] = inputShape[1] / 4;
     }
-    auto k = std::make_shared<ov::op::v0::Parameter>(element::f32, kvInputShape);
-    auto v = std::make_shared<ov::op::v0::Parameter>(element::f32, kvInputShape);
+    auto k = std::make_shared<ov::op::v0::Parameter>(precision, kvInputShape);
+    auto v = std::make_shared<ov::op::v0::Parameter>(precision, kvInputShape);
     auto init = std::make_shared<ov::op::v0::Parameter>(element::f32, inputShape);
     auto beam_idx = std::make_shared<ov::op::v0::Parameter>(element::i32, ov::PartialShape{-1});
     auto var_k = std::make_shared<ov::op::util::Variable>(
         ov::op::util::VariableInfo{kvInputShape, element::f32, "pastk"});
-    std::shared_ptr<ov::Node> pastk = std::make_shared<ov::op::v6::ReadValue>(k, var_k);
+    ov::Output<ov::Node> init_k = k;
+    ov::Output<ov::Node> init_v = v;
+    if (precision != element::f32) {
+        init_k = std::make_shared<ov::op::v0::Convert>(k, element::f32);
+        init_v = std::make_shared<ov::op::v0::Convert>(v, element::f32);
+    }
+    std::shared_ptr<ov::Node> pastk = std::make_shared<ov::op::v6::ReadValue>(init_k, var_k);
     auto var_v = std::make_shared<ov::op::util::Variable>(
         ov::op::util::VariableInfo{kvInputShape, element::f32, "pastv"});
-    std::shared_ptr<ov::Node> pastv = std::make_shared<ov::op::v6::ReadValue>(v, var_v);
+    std::shared_ptr<ov::Node> pastv = std::make_shared<ov::op::v6::ReadValue>(init_v, var_v);
     Output<ov::Node> concatK, concatV, sdp;
     if (hasConvert) {
-        pastk = std::make_shared<ov::op::v0::Convert>(pastk, element::f32);
-        pastv = std::make_shared<ov::op::v0::Convert>(pastv, element::f32);
-        if (at == InsertPoint::At_Convert) {
+        pastk = std::make_shared<ov::op::v0::Convert>(pastk, precision);
+        pastv = std::make_shared<ov::op::v0::Convert>(pastv, precision);
+        if (at == InsertPoint::At_Convert || at == InsertPoint::At_ConvertShapeAndValue) {
             // insert one should be enough to cover the 'convert' case
             insert_result = std::make_shared<ov::op::v0::Result>(pastk);
+        }
+        if (at == InsertPoint::At_ConvertShape || at == InsertPoint::At_ConvertShapeAndValue) {
+            shape_results.push_back(std::make_shared<ov::op::v0::Result>(
+                std::make_shared<ov::op::v0::ShapeOf>(pastk)));
+            shape_results.push_back(std::make_shared<ov::op::v0::Result>(
+                std::make_shared<ov::op::v3::ShapeOf>(pastv, element::i64)));
         }
     }
     if (isRef) {
@@ -172,11 +187,12 @@ static std::shared_ptr<ov::Model> makeSDPA(const ov::PartialShape& inputShape, b
     }
     auto pastk_assign = std::make_shared<op::v6::Assign>(concatK, var_k);
     auto pastv_assign = std::make_shared<op::v6::Assign>(concatV, var_v);
-    auto add = std::make_shared<op::v1::Add>(sdp, op::v0::Constant::create(element::f32, {1}, {1.0f}));
+    auto add = std::make_shared<op::v1::Add>(sdp, op::v0::Constant::create(precision, {1}, {1.0f}));
 
     ResultVector results{std::make_shared<ov::op::v0::Result>(add)};
     if (insert_result)
         results.push_back(insert_result);
+    results.insert(results.end(), shape_results.begin(), shape_results.end());
     SinkVector sinks{pastk_assign, pastv_assign};
     return std::make_shared<Model>(results, sinks, ParameterVector{q, k, v, init, beam_idx}, "ConcatSDP");
 }
@@ -200,6 +216,29 @@ TEST_F(TransformationTestsF, StateConcatSDPAWithConvert) {
     auto inputShape = ov::PartialShape{-1, 8, -1, 64};
     model = makeSDPA(inputShape, false, true);
     model_ref = makeSDPA(inputShape, true, true);
+    manager.register_pass<StatefulSDPAFusion>();
+}
+
+TEST_F(TransformationTestsF, StateConcatSDPAWithShapeOfOnConvertedState) {
+#if defined(OPENVINO_ARCH_X86_64) && (defined(__ANDROID__) || defined(ANDROID))
+    test_skipped = true;
+    GTEST_SKIP() << "Skipping StateConcatSDPAWithShapeOfOnConvertedState test on Android X64";
+#endif
+    const ov::PartialShape input_shape{-1, 8, -1, 64};
+    model = makeSDPA(input_shape, false, true, false, At_ConvertShape, element::f16);
+    model_ref = makeSDPA(input_shape, true, true, false, At_ConvertShape, element::f16);
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    manager.register_pass<StatefulSDPAFusion>();
+}
+
+TEST_F(TransformationTestsF, StateConcatSDPAWithShapeAndValueConsumersOnConvertedState) {
+#if defined(OPENVINO_ARCH_X86_64) && (defined(__ANDROID__) || defined(ANDROID))
+    test_skipped = true;
+    GTEST_SKIP() << "Skipping StateConcatSDPAWithShapeAndValueConsumersOnConvertedState test on Android X64";
+#endif
+    const ov::PartialShape input_shape{-1, 8, -1, 64};
+    model = makeSDPA(input_shape, false, true, false, At_ConvertShapeAndValue, element::f16);
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
     manager.register_pass<StatefulSDPAFusion>();
 }
 
