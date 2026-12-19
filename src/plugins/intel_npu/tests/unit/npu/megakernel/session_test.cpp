@@ -739,5 +739,37 @@ TEST(MegakernelSessionHeader, AKindWithAHeaderWritesItsWordsInsteadOfTheKindId) 
     EXPECT_EQ(table.at(kRow), 9u) << "a kind with a header: its header words";
 }
 
+TEST(MegakernelSessionDecodeAlt, ADecodeStepFromThePositionOnRunsTheAlternativeKernel) {
+    TempPackage dir(decodeAltFixtureJson());
+    dir.write("npu5010_decode_alt.elf", "alt-elf");
+    auto loaded = load(dir);
+    Session session(loaded.package);
+    const auto step = [&](std::size_t n, std::size_t pos) {
+        const auto tokens = ids(static_cast<std::uint32_t>(pos), n);
+        session.fill(tokens.data(), n, pos);
+        return loaded.device->launches.back().kernel;
+    };
+    EXPECT_EQ(step(1, 0), "decode");
+    EXPECT_EQ(step(4, 1), "prefill");
+    EXPECT_EQ(step(3, 5), "prefill");
+    EXPECT_EQ(step(1, 8), "decode_alt") << "position 8 is where decode_alt starts";
+    EXPECT_EQ(step(4, 9), "prefill") << "a prefill step is not a decode step";
+    EXPECT_EQ(step(1, 13), "decode_alt");
+}
+
+TEST(MegakernelSessionDecodeAlt, TheLastTokenOfAStepThatOnlyFillsTheStateIsDecodedByThePositionOfThatToken) {
+    TempPackage dir(replaceFirst(decodeAltFixtureJson(), R"("type":"llm",)", R"("type":"llm","prefill_kv_only":true,)"));
+    dir.write("npu5010_decode_alt.elf", "alt-elf");
+    auto loaded = load(dir);
+    Session session(loaded.package);
+    std::vector<float> logits(kVocab);
+    const auto tokens = ids(0, 4);
+    session.eval(tokens.data(), 4, 0, logits.data());  // positions 0..3, the last through decode: before from
+    EXPECT_EQ(loaded.device->launches.back().kernel, "decode");
+    session.eval(ids(4, 4).data(), 4, 4, logits.data());
+    session.eval(ids(8, 2).data(), 2, 8, logits.data());  // the last token is at position 9
+    EXPECT_EQ(loaded.device->launches.back().kernel, "decode_alt");
+}
+
 }  // namespace
 }  // namespace intel_npu::megakernel::test

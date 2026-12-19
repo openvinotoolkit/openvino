@@ -100,8 +100,14 @@ public:
 private:
     static constexpr std::size_t kDecode = 0;
     static constexpr std::size_t kPrefill = 1;
+    static constexpr std::size_t kDecodeAlt = 2;
     static std::size_t kernelFor(std::size_t n) {
         return n == 1 ? kDecode : kPrefill;
+    }
+    // A decode step at a position from decode_alt.from on runs the alternative decode kernel.
+    std::size_t kernelFor(std::size_t n, std::size_t pos) const {
+        const auto& alt = m_package.manifest().decodeAlt;
+        return n == 1 && alt && pos >= alt->from ? kDecodeAlt : kernelFor(n);
     }
 
     Package& m_package;

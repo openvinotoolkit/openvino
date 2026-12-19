@@ -519,6 +519,8 @@ Manifest parseManifest(const std::string& source) {
     }
 
     std::set<std::string> unusedStages;  // kernels of pipeline.prefill_full: in the package, not run by the plugin
+    std::string altStage;                // pipeline.decode_alt
+    std::uint32_t altFrom = 0;
     if (root.contains("pipeline")) {
         const auto& pipeline = root.at("pipeline");
         for (const auto& item : object(pipeline, "pipeline").items()) {
@@ -533,6 +535,15 @@ Manifest parseManifest(const std::string& source) {
                 // does not read the stages
                 for (const auto& stage : array(key(item.value(), "stages", pf), pf + ".stages")) {
                     unusedStages.insert(text(stage, pf + ".stages"));
+                }
+            } else if (name == "decode_alt") {
+                altStage = text(key(item.value(), "stage", pf), pf + ".stage");
+                altFrom = u32(key(item.value(), "from", pf), pf + ".from");
+                if (altStage == "decode" || altStage == "prefill") {
+                    bad(pf + ".stage", "must be a kernel of its own");
+                }
+                if (altFrom == 0 || altFrom >= m.maxSeq) {
+                    bad(pf + ".from", "must be 1..max_seq - 1");
                 }
             } else if (name == "prefill_kv_only") {
                 if (!item.value().is_boolean()) {
@@ -567,20 +578,34 @@ Manifest parseManifest(const std::string& source) {
                 }
             } else {
                 bad(pf,
-                    "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap, kv_ring and prefill_full "
-                    "are)");
+                    "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap, kv_ring, decode_alt and "
+                    "prefill_full are)");
             }
         }
     }
 
     const auto& kernels = key(root, "kernels", "kernels");
     for (const auto& item : object(kernels, "kernels").items()) {
-        if (item.key() != "decode" && item.key() != "prefill" && unusedStages.count(item.key()) == 0) {
-            bad("kernels." + item.key(), "only decode and prefill kernels are supported");
+        if (item.key() != "decode" && item.key() != "prefill" && item.key() != altStage &&
+            unusedStages.count(item.key()) == 0) {
+            bad("kernels." + item.key(), "only decode, prefill and the decode_alt kernels are supported");
         }
     }
     m.decode = parseKernel(key(kernels, "decode", "kernels"), "kernels.decode", m);
     m.prefill = parseKernel(key(kernels, "prefill", "kernels"), "kernels.prefill", m);
+    if (!altStage.empty()) {
+        Manifest::DecodeAlt alt;
+        alt.kernel = parseKernel(key(kernels, altStage.c_str(), "kernels"), "kernels." + altStage, m);
+        alt.from = altFrom;
+        if (alt.kernel.configBind("token") == nullptr || alt.kernel.configBind("position") == nullptr ||
+            alt.kernel.ioBind("logits") == nullptr) {
+            bad("kernels." + altStage, "the decode_alt kernel needs token and position binds and a logits io");
+        }
+        if (alt.kernel.name == m.decode.name || alt.kernel.name == m.prefill.name) {
+            bad("kernels." + altStage, "decode_alt must be a kernel of its own");
+        }
+        m.decodeAlt = std::move(alt);
+    }
     const auto* decodeEmbeds = m.decode.ioBind("embeds");
     const auto* prefillEmbeds = m.prefill.ioBind("embeds");
     if ((decodeEmbeds != nullptr) != (prefillEmbeds != nullptr)) {
@@ -611,18 +636,16 @@ Manifest parseManifest(const std::string& source) {
         bad("kernels", "decode and prefill must be distinct kernels");
     }
 
-    // One buffer per name across the two kernels: a name keeps one role and one size.
-    for (const auto* k : {&m.decode, &m.prefill}) {
-        const auto* other = k == &m.decode ? &m.prefill : &m.decode;
+    if (m.decodeAlt && m.embedWidth != 0) {
+        bad("pipeline.decode_alt", "is not supported with embeddings");
+    }
+
+    // One buffer per name across the kernels: a name keeps one role and one size.
+    const auto allKernels = m.kernels();
+    for (const auto* k : allKernels) {
         for (const auto& p : k->params) {
             if (columnNames.count(p.name) != 0) {
                 bad("kernels." + k->name + "." + p.name, "collides with a layer-table column name");
-            }
-            const auto twin = std::find_if(other->params.begin(), other->params.end(), [&](const ParamDesc& o) {
-                return o.name == p.name;
-            });
-            if (twin != other->params.end() && twin->role != p.role) {
-                bad("kernels." + k->name + "." + p.name, "has different roles in the two kernels");
             }
             if (p.role == ParamRole::Global) {
                 const auto g = m.globals.emplace(p.name, p.bytes);
@@ -630,10 +653,21 @@ Manifest parseManifest(const std::string& source) {
                     bad("kernels." + k->name + "." + p.name, "global size differs between kernels");
                 }
             }
-            if (p.role == ParamRole::Io && p.bind != "embeds") {  // the embeds buffer of decode is one row of prefill's
-                const auto* same = other->ioBind(p.bind);
-                if (same != nullptr && same->bytes != p.bytes) {
-                    bad("kernels." + k->name + "." + p.name, "io size differs between kernels");
+            for (const auto* other : allKernels) {
+                if (other == k) {
+                    continue;
+                }
+                const auto twin = std::find_if(other->params.begin(), other->params.end(), [&](const ParamDesc& o) {
+                    return o.name == p.name;
+                });
+                if (twin != other->params.end() && twin->role != p.role) {
+                    bad("kernels." + k->name + "." + p.name, "has different roles in the two kernels");
+                }
+                if (p.role == ParamRole::Io && p.bind != "embeds") {  // the embeds buffer of decode is one row of prefill's
+                    const auto* same = other->ioBind(p.bind);
+                    if (same != nullptr && same->bytes != p.bytes) {
+                        bad("kernels." + k->name + "." + p.name, "io size differs between kernels");
+                    }
                 }
             }
         }

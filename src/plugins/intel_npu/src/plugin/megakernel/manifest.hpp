@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -142,6 +143,20 @@ struct Manifest {
     std::vector<std::size_t> kvSource;  // the layer whose state a layer uses: itself, or an earlier one that shares
     KernelDesc decode;
     KernelDesc prefill;
+    // pipeline.decode_alt: a decode step at a position from `from` on runs this kernel instead of `decode`
+    struct DecodeAlt {
+        KernelDesc kernel;
+        std::uint32_t from = 0;
+    };
+    std::optional<DecodeAlt> decodeAlt;
+    // Every kernel the plugin launches: decode, prefill, and the alternative decode when there is one.
+    std::vector<const KernelDesc*> kernels() const {
+        std::vector<const KernelDesc*> all{&decode, &prefill};
+        if (decodeAlt) {
+            all.push_back(&decodeAlt->kernel);
+        }
+        return all;
+    }
     PackageDesc package;
     std::map<std::string, std::uint64_t> globals;  // name -> bytes, union of both kernels
     std::vector<WeightDesc> weights;               // globals first, then the layers' per-layer weights in table order

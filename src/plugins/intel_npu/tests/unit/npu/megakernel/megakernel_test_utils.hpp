@@ -133,6 +133,23 @@ inline std::string headerKindFixtureJson() {
     return json;
 }
 
+// The one-table fixture with a third kernel, decode_alt (the decode kernel under another name), that decode steps from
+// position 8 on run.
+inline std::string decodeAltFixtureJson() {
+    auto json = fixtureJson();
+    const auto begin = json.find(R"("decode":{)");
+    const auto end = json.find(R"(,"prefill":{)");
+    if (begin == std::string::npos || end == std::string::npos) {
+        throw std::logic_error("the fixture has no decode and prefill kernels");
+    }
+    auto alt = json.substr(begin, end - begin);
+    alt = replaceFirst(alt, R"("decode":{"name":"decode")", R"("alt":{"name":"decode_alt")");
+    json.insert(end, "," + alt);
+    return replaceFirst(json,
+                        R"("kernels":{)",
+                        R"("pipeline":{"type":"llm","decode_alt":{"stage":"alt","from":8}},"kernels":{)");
+}
+
 // The kinds fixture with k a paged column in both kinds (the pages of kPage x kMaxPages, as in the first fixture) and
 // no ring: layers 0 (A) and 1 (B) own a page directory, layer 2 uses that of layer 0.
 inline std::string pagedKindsFixtureJson() {

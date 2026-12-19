@@ -314,5 +314,16 @@ TEST_F(MegakernelPackageKinds, AKindIsCalledByItsFileTagInTheFile) {
                 HasSubstr("layer 1 is B, the model expects Bfile"));
 }
 
+TEST(MegakernelPackage, TheDecodeAltKernelIsCompiledAndItsFileIsRequired) {
+    TempPackage dir(decodeAltFixtureJson());
+    EXPECT_THAT(refusal([&] {
+                    load(dir);
+                }),
+                HasSubstr("npu5010_decode_alt.elf"));
+    dir.write("npu5010_decode_alt.elf", "alt-elf");
+    const auto loaded = load(dir);
+    EXPECT_EQ(loaded.device->kernels, (std::vector<std::string>{"decode", "prefill", "decode_alt"}));
+}
+
 }  // namespace
 }  // namespace intel_npu::megakernel::test

@@ -307,6 +307,29 @@ TEST(MegakernelManifestKinds, AHeaderIsRefusedByTheNameOfTheField) {
                 HasSubstr("kinds.A.header: a kind with a table of its own has no header words"));
 }
 
+TEST(MegakernelManifestKinds, TheDecodeAltKernelIsReadAndSharesTheBuffersOfTheOthers) {
+    const Manifest m = parseManifest(decodeAltFixtureJson());
+    ASSERT_TRUE(m.decodeAlt.has_value());
+    EXPECT_EQ(m.decodeAlt->from, 8u);
+    EXPECT_EQ(m.decodeAlt->kernel.name, "decode_alt");
+    EXPECT_EQ(m.kernels().size(), 3u);
+    EXPECT_FALSE(parseManifest(fixtureJson()).decodeAlt.has_value());
+}
+
+TEST(MegakernelManifestKinds, ADecodeAltIsRefusedByTheNameOfTheField) {
+    const auto parse = [](const std::string& from, const std::string& to) {
+        return refusal([&] {
+            parseManifest(replaceFirst(decodeAltFixtureJson(), from, to));
+        });
+    };
+    EXPECT_THAT(parse(R"("from":8)", R"("from":0)"), HasSubstr("pipeline.decode_alt.from: must be 1..max_seq - 1"));
+    EXPECT_THAT(parse(R"("from":8)", R"("from":16)"), HasSubstr("pipeline.decode_alt.from"));
+    EXPECT_THAT(parse(R"("stage":"alt")", R"("stage":"decode")"), HasSubstr("must be a kernel of its own"));
+    EXPECT_THAT(parse(R"("stage":"alt")", R"("stage":"missing")"), HasSubstr("only decode, prefill"))
+        << "the stage is not a kernel the pipeline names, so the kernel that is there is unexpected";
+    EXPECT_THAT(parse(R"("name":"decode_alt")", R"("name":"decode")"), HasSubstr("decode_alt must be a kernel"));
+}
+
 TEST(MegakernelManifestKinds, PagedColumnsWithDifferentPagesAreRefusedByName) {
     const auto json = replaceFirst(pagedKindsFixtureJson(),
                                    R"("kind":"B","pages":{"page":4,"max_pages":4)",

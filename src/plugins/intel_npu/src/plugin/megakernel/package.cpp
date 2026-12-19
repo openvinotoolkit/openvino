@@ -179,6 +179,9 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
     };
     m_decode = elf(m.decode);
     m_prefill = elf(m.prefill);
+    if (m.decodeAlt) {
+        m_decodeAlt = elf(m.decodeAlt->kernel);
+    }
 
     // One arena per scope (the globals, then each layer); every weight is 4 KiB aligned within it.
     std::vector<std::uint64_t> offsets(m.weights.size());
@@ -204,7 +207,7 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
     loadWeights(directory);
 
     std::map<std::string, std::uint64_t> scratchBytes;
-    for (const auto* kernel : {&m.decode, &m.prefill}) {
+    for (const auto* kernel : m.kernels()) {
         for (const auto& p : kernel->params) {
             if (p.role == ParamRole::Scratch) {
                 scratchBytes[p.name] = std::max(scratchBytes[p.name], p.bytes);

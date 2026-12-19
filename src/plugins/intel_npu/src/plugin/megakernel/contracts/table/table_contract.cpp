@@ -90,7 +90,7 @@ std::map<std::string, std::uint32_t*> buildLayerTables(Package& package,
                 writeAddress(row, m.headerWords + 2 * static_cast<std::uint32_t>(column), address(layer, column));
             }
         }
-        for (const auto* kernel : {&m.decode, &m.prefill}) {
+        for (const auto* kernel : m.kernels()) {
             for (const auto& p : kernel->params) {
                 if (p.role == ParamRole::Table) {
                     tables[p.name] = table;
@@ -102,7 +102,7 @@ std::map<std::string, std::uint32_t*> buildLayerTables(Package& package,
     for (std::size_t k = 0; k < m.layerKinds.size(); ++k) {
         const auto& kind = m.layerKinds[k];
         std::uint64_t bytes = 0;
-        for (const auto* kernel : {&m.decode, &m.prefill}) {
+        for (const auto* kernel : m.kernels()) {
             for (const auto& p : kernel->params) {
                 if (p.role == ParamRole::Table && p.name == kind.table) {
                     bytes = std::max(bytes, p.bytes);
@@ -176,7 +176,11 @@ BoundKernel bindKernel(Package& package,
 
 TableContract::TableContract(Package& package, const Allocate& allocate) : m_package(package) {
     const auto& m = package.manifest();
-    if (m.logitSoftcap > 0 && (m.decode.ioBind("logits")->dtype == "f16" || m.prefill.ioBind("logits")->dtype == "f16")) {
+    const auto kernelList = m.kernels();
+    const bool f16Logits = std::any_of(kernelList.begin(), kernelList.end(), [](const KernelDesc* k) {
+        return k->ioBind("logits")->dtype == "f16";
+    });
+    if (m.logitSoftcap > 0 && f16Logits) {
         std::vector<std::uint16_t> all(65536);
         for (std::size_t i = 0; i < all.size(); ++i) {
             all[i] = static_cast<std::uint16_t>(i);
@@ -251,7 +255,7 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
 
     std::map<std::string, std::uint64_t> ioBytes;
     std::uint64_t onesBytes = 0;
-    for (const auto* kernel : {&m.decode, &m.prefill}) {
+    for (const auto* kernel : m.kernels()) {
         for (const auto& p : kernel->params) {
             if (p.role == ParamRole::Io) {
                 ioBytes[p.bind] = std::max(ioBytes[p.bind], p.bytes);
@@ -273,6 +277,10 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
     m_kernels.back().compiled = package.decodeKernel();
     m_kernels.push_back(bindKernel(package, m.prefill, tables, m_ones, m_io, allocate));
     m_kernels.back().compiled = package.prefillKernel();
+    if (m.decodeAlt) {
+        m_kernels.push_back(bindKernel(package, m.decodeAlt->kernel, tables, m_ones, m_io, allocate));
+        m_kernels.back().compiled = package.decodeAltKernel();
+    }
 }
 
 bool TableContract::stateHolds(std::size_t pos, std::size_t ringHigh) const {
@@ -335,7 +343,7 @@ std::size_t TableContract::prepare(const StepInput& input, std::size_t n, std::s
     if (m_kv) {
         m_kv->ensure(pos + n);
     }
-    const std::size_t index = kernelFor(n);
+    const std::size_t index = kernelFor(n, pos);
     const BoundKernel& kernel = m_kernels[index];
     if (kernel.desc->ioBind("tokens")) {
         std::memcpy(m_io.at("tokens"), input.tokens, n * sizeof(*input.tokens));

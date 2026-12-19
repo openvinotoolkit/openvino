@@ -41,6 +41,10 @@ public:
     const std::shared_ptr<GraphKernel>& prefillKernel() const {
         return m_prefill;
     }
+    // Null unless the manifest has pipeline.decode_alt.
+    const std::shared_ptr<GraphKernel>& decodeAltKernel() const {
+        return m_decodeAlt;
+    }
     // A weight of a layer (layer < 0: a global).
     std::uint8_t* weight(int layer, const std::string& name) const;
     void* scratch(const std::string& name) const;
@@ -75,6 +79,7 @@ private:
     std::unique_ptr<GraphDevice> m_device;  // before the kernels: they are compiled on it
     std::shared_ptr<GraphKernel> m_decode;
     std::shared_ptr<GraphKernel> m_prefill;
+    std::shared_ptr<GraphKernel> m_decodeAlt;
     std::map<std::pair<int, std::string>, std::uint8_t*> m_weights;
     std::vector<std::uint8_t*> m_weightPointers;  // per Manifest::weights entry
     std::map<std::string, void*> m_scratch;
