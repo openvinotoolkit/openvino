@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-19-18-54-32-296-50516316165",
+  "timestamp": "2026-12-19T18:54:32Z",
+  "run_id": "50516316165",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50516316165",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41007",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41007",
+  "author": "Kotomi-Du",
+  "category": "Network",
+  "title": "NPU Models Tests fail downloading Keras ResNet50 weights - DNS resolution failure (getaddrinfo failed)",
+  "signature": "keras url fetch failure getaddrinfo failed errno 11001|Network",
+  "signature_hash": "cdd9e42c945f8586",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 6010",
+      "conclusion": "failure",
+      "symptom": "Step 'TensorFlow Models Tests - NPU compile-only (convert_model)' failed: test_convert_model_precommit[NPU-ResNet50-tf_keras_applications-None-None] could not download ResNet50 weights (getaddrinfo failed, Errno 11001); 1 failed, 7 passed, 7 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregator step 'Check status of all jobs' exited 1 because the NPU Models Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "Exception: URL fetch failure on https://storage.googleapis.com/tensorflow/keras-applications/resnet/resnet50_weights_tf_dim_ordering_tf_kernels.h5: None -- [Errno 11001] getaddrinfo failed",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-ResNet50-tf_keras_applications-None-None] - multiprocessing.context.ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 204.11s (0:03:24) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "test_convert_model_precommit[NPU-ResNet50-tf_keras_applications-None-None] calls keras.applications.ResNet50() with default weights='imagenet'. Keras then downloads resnet50_weights_tf_dim_ordering_tf_kernels.h5 from storage.googleapis.com at runtime (keras/src/applications/resnet.py:206, keras/src/utils/file_utils.py:358). On this Windows NPU runner (aks-win-4-cores-8gb-test) DNS resolution for that host failed with [Errno 11001] getaddrinfo failed, so the test raised before any NPU compilation. The same job's other convert/read/JAX/PyTorch cases passed on the same runner, and the PyTorch step logged HF proxy 'Read timed out' errors, which points to transient network instability rather than a code defect. PR #41007 changes only src/plugins/intel_gpu/src/graph/network.cpp and src/plugins/intel_gpu/tests/unit/dynamic_execution/stateless_kv.cpp (the changed-file list in pr-info.json); neither file is on the NPU convert-model code path that failed, and the failure occurs in a DNS lookup before any model compilation. The overall-status job failed only because it aggregates the failed NPU job.",
+  "reproduction_steps": "N/A (requires the Windows NPU runner and a DNS failure for storage.googleapis.com; the failing test id is tests/model_hub_tests/tensorflow/test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-ResNet50-tf_keras_applications-None-None])",
+  "recommended_actions": [
+    "No code change is needed for PR #41007; attempt 2 of run 50516316165 was already in progress at 2026-12-19T18:51:29Z (triggered by github-actions[bot]).",
+    "If attempt 2 fails the same way, check DNS and egress from aks-win-4-cores-8gb-test to storage.googleapis.com and re-run the job.",
+    "Remove the runtime download dependency: pre-cache resnet50_weights_tf_dim_ordering_tf_kernels.h5 in the Keras cache on the runner image, or use weights=None in compile-only conversion tests (weights do not affect conversion coverage)."
+  ],
+  "prevention_strategies": "Pre-cache pretrained weights used by model-hub tests on the NPU runner image, or make compile-only tests build models without downloading weights. Add retry with backoff for test-time downloads in models_hub_common so transient DNS failures are retried before a test fails.",
+  "historical_context": "Same signature (pattern cdd9e42c945f8586) seen earlier: 2026-12-05 run 47485980540 on PR #40180; count is now 2. Related DNS 11001 failures in NPU Models Tests: pattern 688d70acdbdfc8ce (TF Hub Kaggle model, count 4), pattern dfd265b1c0ea3af5 (EasyOCR detector model, count 1). No resolution is recorded in the pattern record."
+}

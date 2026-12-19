@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 705,
+  "total": 706,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7630,6 +7630,17 @@
       "category": "Code Issue",
       "signature_hash": "72106ca6f042ea40",
       "pr_number": "41175"
+    },
+    {
+      "investigation_id": "2026-12-19-18-54-32-296-50516316165",
+      "run_id": "50516316165",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50516316165",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-19T18:54:32Z",
+      "title": "NPU Models Tests fail downloading Keras ResNet50 weights - DNS resolution failure (getaddrinfo failed)",
+      "category": "Network",
+      "signature_hash": "cdd9e42c945f8586",
+      "pr_number": "41007"
     }
   ]
 }
