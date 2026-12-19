@@ -19,6 +19,8 @@ static constexpr size_t input_load_size = 4;
 static constexpr size_t min_quantize_grp_size = (simd * 2);  // SIMD * (min value of tile_ifm)
 static constexpr size_t default_max_tile_b = 8;
 static constexpr size_t limited_max_tile_b = 4;
+static constexpr size_t horizontal_dq_max_tile_b = 5;
+static constexpr size_t min_output_f_for_horizontal_dq_tile_b5 = 16384;
 // Smaller DQ groups retain wider batch reuse to amortize frequent scale and zero-point loads.
 static constexpr size_t min_scale_group_for_tile_b_limit = 128;
 static constexpr size_t min_slm_size = 256;
@@ -223,7 +225,11 @@ size_t get_max_tile_b(const fully_connected_params& params) {
     }
 
     const auto output_f = get_output_aligned_bf_size(params, false).second;
-    return is_weight_horizontal(params, output_f) ? limited_max_tile_b : default_max_tile_b;
+    if (!is_weight_horizontal(params, output_f)) {
+        return default_max_tile_b;
+    }
+
+    return output_f > min_output_f_for_horizontal_dq_tile_b5 ? horizontal_dq_max_tile_b : limited_max_tile_b;
 }
 
 bool is_weight_vertical(const fully_connected_params& params, size_t output_f) {
