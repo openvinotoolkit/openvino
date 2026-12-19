@@ -109,6 +109,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ref.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_sage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_sage.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/segment_max.cpp
     ${CMAKE_CURRENT_LIST_DIR}/segment_max.hpp
@@ -194,6 +196,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/qsa_indexer_score_partition.cl
     ${CMAKE_CURRENT_LIST_DIR}/qsa_indexer_topk.cl
     ${CMAKE_CURRENT_LIST_DIR}/rope_opt.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sage_attention.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_copy.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_ref.cl
