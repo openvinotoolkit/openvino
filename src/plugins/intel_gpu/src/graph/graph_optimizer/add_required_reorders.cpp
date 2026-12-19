@@ -43,7 +43,7 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
         if (!input.is_in_data_flow() || input.is_constant()) {
             continue;
         }
-        if (input.get_output_layout().data_padding) {
+        if (node.get_input_layout(idx).data_padding) {
             has_paddings = true;
             break;
         }

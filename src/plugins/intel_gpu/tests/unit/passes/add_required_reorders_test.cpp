@@ -9,6 +9,9 @@
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/primitives/dynamic_quantize.hpp"
+#include "intel_gpu/primitives/gemm.hpp"
+#include "primitive_inst.h"
 #include "concatenation_inst.h"
 #include "crop_inst.h"
 #include "data_inst.h"
@@ -438,4 +441,58 @@ INSTANTIATE_TEST_SUITE_P(add_required_reorders,
                          [](const ::testing::TestParamInfo<onednn_reader_of_concat_input_params>& info) {
                              return "b" + std::to_string(info.param.batch) + (info.param.reorder_producers ? "_reorder" : "_pooling");
                          });
+
+TEST(add_required_reorders, onednn_gemm_only_second_output_padded) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN GEMM requires IMMAD support";
+
+    // Only the scales (port 1) have spatial padding. GEMM multiplies a column of ones by each row of scales.
+    auto a = engine.allocate_memory({ov::PartialShape{1, 16, 8, 1}, data_types::f16, format::bfyx});
+    auto b = engine.allocate_memory({ov::PartialShape{1, 16, 8, 64}, data_types::f16, format::bfyx});
+    set_values(a, std::vector<ov::float16>(a->get_layout().count(), ov::float16(1.f)));
+    std::vector<ov::float16> values(b->get_layout().count());
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = ov::float16(127.f * static_cast<float>(1 + (i / 64) % 8));
+    }
+    set_values(b, values);
+
+    dynamic_quantize::Attributes attrs;
+    attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+    attrs.quantization_dt = data_types::i8;
+    attrs.scale_dt = data_types::f16;
+    attrs.zp_dt = data_types::dynamic;
+    attrs.group_sizes = {1, 1, 1, UINT64_MAX};
+    attrs.scales_zp_output_order = {0, 1, 2, 3};
+    attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+    auto quant = dynamic_quantize("quant", input_info("b"), attrs, 4, 64);
+    quant.output_paddings = {padding(), padding({0, 0, 8, 0}, {0, 0, 0, 0})};
+    topology topo(input_layout("a", a->get_layout()),
+                  input_layout("b", b->get_layout()),
+                  quant,
+                  gemm("gemm", {input_info("a"), input_info("quant", 1)}, data_types::f16, false, true));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(
+        ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"quant", {format::bfyx, "dynamic_quantize_gpu_ref", impl_types::ocl}},
+                                                                           {"gemm", {format::bfyx, "", impl_types::onednn}}}));
+    network net(engine, topo, config);
+    net.set_input_data("a", a);
+    net.set_input_data("b", b);
+    auto outputs = net.execute();
+    ASSERT_TRUE(net.get_primitive("gemm")->get_impl()->is_onednn());
+    const auto& node = net.get_program()->get_node("gemm");
+    const auto& copy = node.get_dependency(1);
+    ASSERT_TRUE(copy.is_type<reorder>());
+    ASSERT_EQ(copy.get_dependency(0).id(), "quant");
+    EXPECT_EQ(copy.get_dependency_with_port(0).second, 1);
+    EXPECT_FALSE(node.get_input_layout(1).data_padding);
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out(outputs.at("gemm").get_memory(), get_test_stream());
+    ASSERT_EQ(out.size(), 16 * 8 * 8);
+    for (size_t i = 0; i < out.size(); ++i) {
+        ASSERT_NEAR(static_cast<float>(out[i]), static_cast<float>(1 + i % 8), 0.01f) << i;
+    }
+}
 #endif  // ENABLE_ONEDNN_FOR_GPU
