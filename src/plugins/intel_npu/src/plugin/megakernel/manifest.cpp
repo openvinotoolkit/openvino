@@ -377,12 +377,17 @@ Manifest parseManifest(const std::string& source) {
             }
         }
     }
-    std::size_t pagedColumns = 0;
+    const PerLayerDesc* firstPaged = nullptr;  // one KvPool serves every paged column, so their pages must be alike
     for (const auto& c : m.perLayer) {
-        pagedColumns += c.paged ? 1 : 0;
-    }
-    if (pagedColumns > 1) {
-        bad("table.columns", "one paged state column is supported");
+        if (!c.paged) {
+            continue;
+        }
+        if (!firstPaged) {
+            firstPaged = &c;
+        } else if (c.pages.page != firstPaged->pages.page || c.pages.maxPages != firstPaged->pages.maxPages ||
+                   c.pages.kBytes != firstPaged->pages.kBytes || c.pages.vBytes != firstPaged->pages.vBytes) {
+            bad("table.columns." + c.name, "paged columns must have the same pages as " + firstPaged->name);
+        }
     }
 
     std::map<std::string, std::size_t> kindIndex;

@@ -122,6 +122,15 @@ inline std::string replaceFirst(std::string text, const std::string& from, const
     return text.replace(at, from.size(), to);
 }
 
+// The kinds fixture with k a paged column in both kinds (the pages of kPage x kMaxPages, as in the first fixture) and
+// no ring: layers 0 (A) and 1 (B) own a page directory, layer 2 uses that of layer 0.
+inline std::string pagedKindsFixtureJson() {
+    const std::string pages = R"(,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16})";
+    auto json = replaceFirst(kindsFixtureJson(), R"("bytes":16,"kind":"A"})", R"("bytes":32,"kind":"A")" + pages + "}");
+    json = replaceFirst(json, R"("bytes":32,"kind":"B"})", R"("bytes":32,"kind":"B")" + pages + "}");
+    return replaceFirst(json, R"(,"kv_ring":{"k":{"length":8,"window":4}})", "");
+}
+
 inline std::string replaceAll(std::string text, const std::string& from, const std::string& to) {
     if (text.find(from) == std::string::npos) {
         throw std::logic_error("the fixture has no \"" + from + "\"");

@@ -266,6 +266,22 @@ TEST(MegakernelManifestKinds, AStateThatIsNotPagedIsRead) {
     EXPECT_FALSE(m.perLayer[1].paged);
 }
 
+TEST(MegakernelManifestKinds, PagedColumnsOfSeveralKindsAreReadWhenTheirPagesAreAlike) {
+    const Manifest m = parseManifest(pagedKindsFixtureJson());
+    std::size_t paged = 0;
+    for (const auto& c : m.perLayer) {
+        paged += c.paged ? 1 : 0;
+    }
+    EXPECT_EQ(paged, 2u);
+}
+
+TEST(MegakernelManifestKinds, PagedColumnsWithDifferentPagesAreRefusedByName) {
+    const auto json = replaceFirst(pagedKindsFixtureJson(),
+                                   R"("kind":"B","pages":{"page":4,"max_pages":4)",
+                                   R"("kind":"B","pages":{"page":8,"max_pages":4)");
+    EXPECT_THAT(refusal([&] { parseManifest(json); }), HasSubstr("same pages as k"));
+}
+
 TEST(MegakernelManifestKinds, TheStagesOfAnOptionalFullPrefillAreInThePackageAndNotRun) {
     const auto withStages = replaceFirst(
         replaceFirst(kindsFixtureJson(),

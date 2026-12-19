@@ -113,6 +113,9 @@ private:
     void* m_ones = nullptr;                 // f16 1.0, for the kernels' `ones` parameters
     std::map<std::string, void*> m_io;      // the session's buffers the host reads or writes: tokens, logits
     std::vector<BoundKernel> m_kernels;
+    // The soft-capped value of every f16 bit pattern, when the logits are f16 and soft-capped: one lookup per logit
+    // instead of a tanh (a vocabulary is up to 262144 logits per token). Empty otherwise.
+    std::vector<float> m_softcapOfHalf;
 };
 
 }  // namespace intel_npu::megakernel

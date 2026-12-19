@@ -160,6 +160,35 @@ TEST(MegakernelSessionLogits, AnF16LogitsBufferIsConverted) {
     EXPECT_EQ(logits, loaded.device->logits);
 }
 
+TEST(MegakernelSessionLogits, AnF16LogitsBufferKeepsSubnormalsExtremesAndSigns) {
+    TempPackage dir(replaceAll(fixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
+    auto loaded = load(dir);
+    loaded.device->logitsAsF16 = true;
+    loaded.device->logits = {0.0f, -0.0f, 65504.0f, -65504.0f, 6.103515625e-05f, 5.9604645e-08f, -3.0517578e-05f, -1.5f};
+    Session session(loaded.package);
+    std::vector<float> logits(kVocab, 9.0f);
+    const std::vector<std::uint32_t> one{3};
+    session.eval(one.data(), 1, 0, logits.data());
+    for (std::size_t i = 0; i < kVocab; ++i) {
+        EXPECT_EQ(std::signbit(logits[i]), std::signbit(loaded.device->logits[i])) << i;
+        EXPECT_EQ(logits[i], loaded.device->logits[i]) << i;
+    }
+}
+
+TEST(MegakernelSessionLogits, AnInfiniteF16LogitIsNamedByItsIndex) {
+    TempPackage dir(replaceAll(fixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
+    auto loaded = load(dir);
+    loaded.device->logitsAsF16 = true;
+    loaded.device->logits[5] = -std::numeric_limits<float>::infinity();
+    Session session(loaded.package);
+    std::vector<float> logits(kVocab);
+    const std::vector<std::uint32_t> one{3};
+    EXPECT_THAT(refusal([&] {
+                    session.eval(one.data(), 1, 0, logits.data());
+                }),
+                HasSubstr("nonfinite logit at index 5"));
+}
+
 TEST_F(MegakernelSession, TheTokenBufferHoldsTheTokensOfThePrefillStep) {
     const std::vector<std::uint32_t> tokens{7, 6, 5};
     session->fill(tokens.data(), 3, 0);
@@ -576,6 +605,30 @@ TEST_F(MegakernelKinds, TheLogitsAreSoftCapped) {
     }
 }
 
+TEST_F(MegakernelKinds, SoftCappedF16LogitsAreThoseOfTheF16ValuesTheKernelWrote) {
+    build(replaceAll(kindsFixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
+    device().logitsAsF16 = true;
+    device().logits = {0.0f, 1.5f, -1.5f, 65504.0f, -65504.0f, 5.9604645e-08f, 20.0f, -0.25f};
+    std::vector<float> logits(kVocab);
+    const auto tokens = ids(0, 1);
+    session->eval(tokens.data(), 1, 0, logits.data());
+    for (std::size_t i = 0; i < kVocab; ++i) {
+        EXPECT_FLOAT_EQ(logits[i], 2.0f * std::tanh(device().logits[i] / 2.0f)) << i;
+    }
+}
+
+TEST_F(MegakernelKinds, AnInfiniteF16LogitIsNamedEvenWhenSoftCapWouldHideIt) {
+    build(replaceAll(kindsFixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
+    device().logitsAsF16 = true;
+    device().logits[6] = std::numeric_limits<float>::infinity();
+    std::vector<float> logits(kVocab);
+    const auto tokens = ids(0, 1);
+    EXPECT_THAT(refusal([&] {
+                    session->eval(tokens.data(), 1, 0, logits.data());
+                }),
+                HasSubstr("nonfinite logit at index 6"));
+}
+
 TEST_F(MegakernelKinds, ResetZeroesTheStateThatIsNotPaged) {
     fill(1, 0);
     const auto* tableA = static_cast<const std::uint32_t*>(lastLaunch().params.at(1));
@@ -633,6 +686,45 @@ TEST_F(MegakernelKinds, ASessionReleasesItsMemoryAndTheSharedStateOnlyOnce) {
     EXPECT_GT(device().liveAllocations(), baseline);
     session.reset();
     EXPECT_EQ(device().liveAllocations(), baseline);
+}
+
+// ---- a paged state column in several kinds: one pool, a directory for each layer that owns its state
+
+class MegakernelPagedKinds : public MegakernelKinds {
+protected:
+    void SetUp() override {
+        build(pagedKindsFixtureJson());
+    }
+    // The directory of the k column, from the row of a layer of a kind (table A: layers 0 and 2, table B: layer 1).
+    const std::uint32_t* directoryOf(const std::uint32_t* row, std::size_t first) {
+        return reinterpret_cast<const std::uint32_t*>(device().hostPointer(address(row, first)));
+    }
+};
+
+TEST_F(MegakernelPagedKinds, EveryLayerThatOwnsItsStateGetsADirectoryWithPages) {
+    fill(1, 0);
+    const auto* tableA = static_cast<const std::uint32_t*>(lastLaunch().params.at(1));
+    const auto* tableB = static_cast<const std::uint32_t*>(lastLaunch().params.at(2));
+    const auto* dir0 = directoryOf(tableA, 3);
+    const auto* dir1 = directoryOf(tableB, 5);
+    EXPECT_NE(dir0, dir1);
+    EXPECT_EQ(directoryOf(tableA + kTableAWords, 3), dir0) << "layer 2 uses the directory of layer 0";
+    const auto page0 = dir0[0] | (std::uint64_t(dir0[1]) << 32);
+    const auto page1 = dir1[0] | (std::uint64_t(dir1[1]) << 32);
+    EXPECT_NE(page0, 0u);
+    EXPECT_NE(page1, 0u);
+    EXPECT_NE(page0, page1) << "the layers do not share pages";
+}
+
+TEST_F(MegakernelPagedKinds, TheContextGrowsByPagesForBothKinds) {
+    fill(kPage, 0);
+    fill(1, kPage);
+    const auto* tableA = static_cast<const std::uint32_t*>(lastLaunch().params.at(1));
+    const auto* tableB = static_cast<const std::uint32_t*>(lastLaunch().params.at(2));
+    for (const auto* dir : {directoryOf(tableA, 3), directoryOf(tableB, 5)}) {
+        EXPECT_NE(dir[0] | dir[1], 0u);
+        EXPECT_NE(dir[2] | dir[3], 0u) << "position kPage is in the second page";
+    }
 }
 
 }  // namespace
