@@ -76,6 +76,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/bucketize/bucketize_kernel_selector.hpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_b_fs_yx_fsv16.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_b_fs_yx_fsv16.h
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_channels_last.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_channels_last.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_b_fs_yx_fsv32.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_b_fs_yx_fsv32.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_base.cpp
@@ -765,6 +767,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/bucketize_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_b_fs_yx_fsv32.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_blocked.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_channels_last.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_depth_bfyx_no_pitch.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_fs_b_yx_fsv32.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_ref.cl

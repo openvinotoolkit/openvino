@@ -70,4 +70,19 @@ INSTANTIATE_TEST_SUITE_P(smoke_Concat8D, ConcatLayerTest,
                                 ::testing::ValuesIn(netPrecisions),
                                 ::testing::Values(ov::test::utils::DEVICE_GPU)),
                         ConcatLayerTest::getTestCaseName);
+
+// 5D feature-axis concat with aligned and misaligned channel splits (blocked and channels-last paths).
+std::vector<std::vector<ov::Shape>> inShapes5DFeature = {
+        {{1, 32, 6, 10, 8}, {1, 24, 6, 10, 8}},
+        {{1, 8, 12, 10, 8}, {1, 8, 12, 10, 8}},
+        {{2, 16, 3, 5, 7}, {2, 5, 3, 5, 7}, {2, 19, 3, 5, 7}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_Concat5D_Feature, ConcatLayerTest,
+                        ::testing::Combine(
+                                ::testing::Values(1),
+                                ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inShapes5DFeature)),
+                                ::testing::Values(ov::element::f32, ov::element::f16),
+                                ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                        ConcatLayerTest::getTestCaseName);
 }  // namespace
