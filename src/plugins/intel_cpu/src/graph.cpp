@@ -1576,10 +1576,9 @@ public:
         if (origin_nested_levels < 2) {
             parallel_set_max_nested_levels(2);
         }
-        // In OpenMP, an exception that is thrown in a parallel region must be caught and handled in the same region by
-        // the same thread. Therefore, need to pass the error message and throw a new exception outside the parallel
-        // region.
-        const char* what = nullptr;
+        // Capture exceptions separately in each OpenMP section and rethrow after both sections finish.
+        std::exception_ptr paramsError;
+        std::exception_ptr shapesError;
 
 #        pragma omp parallel
 #        pragma omp sections
@@ -1588,20 +1587,16 @@ public:
             {
                 try {
                     updateDynParams(startCounter, stopIndx);
-                } catch (std::exception& e) {
-                    what = e.what();
                 } catch (...) {
-                    what = "[ CPU ] Could not update dynamic parameters.";
+                    paramsError = std::current_exception();
                 }
             }
 #        pragma omp section
             {
                 try {
                     updateShapes(startCounter, stopIndx);
-                } catch (std::exception& e) {
-                    what = e.what();
                 } catch (...) {
-                    what = "[ CPU ] Could not update shapes.";
+                    shapesError = std::current_exception();
                 }
             }
         }
@@ -1610,7 +1605,13 @@ public:
             parallel_set_max_nested_levels(origin_nested_levels);
         }
 
-        OPENVINO_ASSERT(what == nullptr, what);
+        // If both sections fail, propagate only the shape error and discard the parameter error.
+        if (shapesError) {
+            std::rethrow_exception(shapesError);
+        }
+        if (paramsError) {
+            std::rethrow_exception(paramsError);
+        }
     }
 };
 #    endif
@@ -1651,12 +1652,22 @@ template <typename UpdateStrategy>
 void Graph::InferDynamic(SyncInferRequest* request, int numaId, UpdateStrategy&& update) {
     size_t inferCounter = 0;
     for (auto stopIndx : m_executableSyncNodesInds) {
-        std::forward<UpdateStrategy>(update)(stopIndx);
+        try {
+            std::forward<UpdateStrategy>(update)(stopIndx);
 
-        for (; inferCounter < stopIndx; ++inferCounter) {
-            auto& node = m_executableGraphNodes[inferCounter];
-
-            ExecuteNodeWithCatch(node, request, numaId);
+            for (; inferCounter < stopIndx; ++inferCounter) {
+                ExecuteNodeWithCatch(m_executableGraphNodes[inferCounter], request, numaId);
+            }
+        } catch (...) {
+            // Preparation may have changed node state, but cached input shapes are updated only after execution.
+            // Invalidate the remaining nodes so the next inference prepares them even for the same input shapes.
+            for (; inferCounter < stopIndx; ++inferCounter) {
+                const auto& node = m_executableGraphNodes[inferCounter];
+                if (node->isDynamicNode()) {
+                    node->invalidateDynamicPreparationCache();
+                }
+            }
+            throw;
         }
     }
 }
