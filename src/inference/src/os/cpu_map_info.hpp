@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dev/threading/parallel_custom_arena.hpp"
@@ -103,6 +104,13 @@ TbbCoreKindTopology collect_tbb_core_kind_topology(const std::vector<std::vector
                                                    int process_mask_ncpus,
                                                    bool collect_frequencies,
                                                    const std::function<int(int)>& read_max_frequency);
+
+/**
+ * @brief      Parse a Linux CPU list such as "0-3,8,10-11" (the format of /sys/devices/system/cpu/online)
+ * @param[in]  cpu_list CPU list string
+ * @return     inclusive [first, last] CPU ranges in the order they are listed
+ */
+std::vector<std::pair<int, int>> parse_cpu_list_linux(const std::string& cpu_list);
 
 /**
  * @brief      Parse nodes information to update _sockets, proc_type_table and cpu_mapping_table on Linux
