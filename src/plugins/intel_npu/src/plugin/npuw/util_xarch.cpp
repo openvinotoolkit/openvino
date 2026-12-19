@@ -6,6 +6,10 @@
 #    include <immintrin.h>
 #endif
 
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <openvino/core/parallel.hpp>
 
 #include "openvino/core/type/float16.hpp"
@@ -2090,6 +2094,149 @@ void ov::npuw::util::XARCH::rerotate_f16_rows(uint16_t* plane,
                 const float b = static_cast<float>(ov::float16::from_bits(row[j + half]));
                 row[j] = ov::float16(a * dcos[j] - b * dsin[j]).to_bits();
                 row[j + half] = ov::float16(b * dcos[j] + a * dsin[j]).to_bits();
+            }
+        }
+    }
+}
+
+namespace {
+// Fixed-point 2/pi reduction for angles outside the Cody-Waite range.
+// The 192 fraction bits cover every finite f32 exponent.
+float rope_reduce_large(float x, int& quadrant) {
+    constexpr std::array<uint32_t, 6> two_over_pi{0x3c439041,
+                                                  0xdb629599,
+                                                  0xf534ddc0,
+                                                  0xfc2757d1,
+                                                  0x4e441529,
+                                                  0xa2f9836e};
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const uint32_t mantissa = (bits & 0x7fffff) | 0x800000;
+    const int exponent = static_cast<int>((bits >> 23) & 0xff) - 127;
+    std::array<uint32_t, 7> product{};
+    uint64_t carry = 0;
+    for (size_t i = 0; i < two_over_pi.size(); ++i) {
+        const uint64_t word = static_cast<uint64_t>(two_over_pi[i]) * mantissa + carry;
+        product[i] = static_cast<uint32_t>(word);
+        carry = word >> 32;
+    }
+    product.back() = static_cast<uint32_t>(carry);
+    const int shift = 192 + 23 - exponent;
+    auto bit = [&](int index) {
+        return (product[index / 32] >> (index % 32)) & 1u;
+    };
+    quadrant = static_cast<int>(bit(shift) | (bit(shift + 1) << 1));
+    double fraction = 0;
+    double weight = 0.5;
+    for (int i = 1; i <= 53; ++i) {
+        fraction += bit(shift - i) * weight;
+        weight *= 0.5;
+    }
+    if (bit(shift - 1)) {
+        fraction -= 1.0;
+        quadrant = (quadrant + 1) & 3;
+    }
+    if (std::signbit(x)) {
+        fraction = -fraction;
+        quadrant = (-quadrant) & 3;
+    }
+    return static_cast<float>(fraction * 1.57079632679489661923);
+}
+
+// Above this |x| the f32 Cody-Waite reduction loses accuracy; use rope_reduce_large().
+constexpr float rope_fast_reduce_limit = 1048576.0f;
+
+void rope_scalar(float x, uint16_t& cos, uint16_t& sin) {
+    if (!std::isfinite(x)) {
+        cos = sin = ov::float16(std::numeric_limits<float>::quiet_NaN()).to_bits();
+        return;
+    }
+    constexpr double half_pi = 1.57079632679489661923;
+    const double q = std::nearbyint(static_cast<double>(x) * 0.63661977236758134308);
+    int quadrant;
+    float r;
+    if (std::abs(x) <= rope_fast_reduce_limit) {
+        r = static_cast<float>(static_cast<double>(x) - q * half_pi);
+        quadrant = static_cast<int>(q) & 3;
+    } else {
+        r = rope_reduce_large(x, quadrant);
+    }
+    const float z = r * r;
+    const float s = r + r * z * (-1.6666654611e-1f + z * (8.3321608736e-3f + z * -1.9515295891e-4f));
+    const float c = 1.0f - 0.5f * z + z * z * (4.1666645683e-2f + z * (-1.3887316255e-3f + z * 2.4433157118e-5f));
+    const float sr = quadrant & 1 ? c : s;
+    const float cr = quadrant & 1 ? s : c;
+    sin = ov::float16(quadrant & 2 ? -sr : sr).to_bits();
+    cos = ov::float16((quadrant + 1) & 2 ? -cr : cr).to_bits();
+}
+}  // namespace
+
+void ov::npuw::util::XARCH::rope_cos_sin_f16_rows(const int64_t* positions,
+                                                  size_t num_rows,
+                                                  const float* inv_freq,
+                                                  size_t n_freq,
+                                                  bool duplicate,
+                                                  uint16_t* cos,
+                                                  uint16_t* sin) {
+    const size_t width = n_freq * (duplicate ? 2 : 1);
+    for (size_t row = 0; row < num_rows; ++row) {
+        const float pos = static_cast<float>(positions[row]);
+        size_t k = 0;
+#if defined(HAVE_AVX2)
+        for (; k + 8 <= n_freq; k += 8) {
+            const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(inv_freq + k), _mm256_set1_ps(pos));
+            const __m256 abs_x = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+            if (_mm256_movemask_ps(_mm256_cmp_ps(abs_x, _mm256_set1_ps(rope_fast_reduce_limit), _CMP_NLE_UQ))) {
+                alignas(32) float values[8];
+                _mm256_store_ps(values, x);
+                for (size_t lane = 0; lane < 8; ++lane) {
+                    rope_scalar(values[lane], cos[row * width + k + lane], sin[row * width + k + lane]);
+                    if (duplicate) {
+                        cos[row * width + k + lane + n_freq] = cos[row * width + k + lane];
+                        sin[row * width + k + lane + n_freq] = sin[row * width + k + lane];
+                    }
+                }
+                continue;
+            }
+            const __m256 q = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(0.63661977236758134308f)),
+                                             _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            __m256 r = _mm256_fnmadd_ps(q, _mm256_set1_ps(1.5703125f), x);
+            r = _mm256_fnmadd_ps(q, _mm256_set1_ps(4.837512969970703125e-4f), r);
+            r = _mm256_fnmadd_ps(q, _mm256_set1_ps(7.549789415861596e-8f), r);
+            const __m256 z = _mm256_mul_ps(r, r);
+            auto sp = _mm256_fmadd_ps(z, _mm256_set1_ps(-1.9515295891e-4f), _mm256_set1_ps(8.3321608736e-3f));
+            sp = _mm256_fmadd_ps(z, sp, _mm256_set1_ps(-1.6666654611e-1f));
+            const auto sv = _mm256_fmadd_ps(_mm256_mul_ps(r, z), sp, r);
+            auto cp = _mm256_fmadd_ps(z, _mm256_set1_ps(2.4433157118e-5f), _mm256_set1_ps(-1.3887316255e-3f));
+            cp = _mm256_fmadd_ps(z, cp, _mm256_set1_ps(4.1666645683e-2f));
+            const auto cv = _mm256_fmadd_ps(_mm256_mul_ps(z, z),
+                                            cp,
+                                            _mm256_fnmadd_ps(_mm256_set1_ps(0.5f), z, _mm256_set1_ps(1.0f)));
+            const auto qi = _mm256_cvtps_epi32(q);
+            const auto odd = _mm256_castsi256_ps(_mm256_slli_epi32(qi, 31));
+            const auto sin_sign =
+                _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(qi, _mm256_set1_epi32(2)), 30));
+            const auto cos_sign = _mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_and_si256(_mm256_add_epi32(qi, _mm256_set1_epi32(1)), _mm256_set1_epi32(2)),
+                                  30));
+            const auto sr = _mm256_xor_ps(_mm256_blendv_ps(sv, cv, odd), sin_sign);
+            const auto cr = _mm256_xor_ps(_mm256_blendv_ps(cv, sv, odd), cos_sign);
+            const auto sh = _mm256_cvtps_ph(sr, _MM_FROUND_TO_NEAREST_INT);
+            const auto ch = _mm256_cvtps_ph(cr, _MM_FROUND_TO_NEAREST_INT);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(sin + row * width + k), sh);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(cos + row * width + k), ch);
+            if (duplicate) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(sin + row * width + k + n_freq), sh);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(cos + row * width + k + n_freq), ch);
+            }
+        }
+#endif
+        for (; k < n_freq; ++k) {
+            const float x = inv_freq[k] * pos;
+            rope_scalar(x, cos[row * width + k], sin[row * width + k]);
+            if (duplicate) {
+                cos[row * width + k + n_freq] = cos[row * width + k];
+                sin[row * width + k + n_freq] = sin[row * width + k];
             }
         }
     }

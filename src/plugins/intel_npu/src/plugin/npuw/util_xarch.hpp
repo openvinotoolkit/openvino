@@ -118,6 +118,14 @@ void rerotate_f16_rows(uint16_t* plane,
                        const float* delta_sin,
                        size_t half);
 
+void rope_cos_sin_f16_rows(const int64_t* positions,
+                           size_t num_rows,
+                           const float* inv_freq,
+                           size_t n_freq,
+                           bool duplicate,
+                           uint16_t* cos,
+                           uint16_t* sin);
+
 }  // namespace XARCH
 }  // namespace util
 }  // namespace npuw

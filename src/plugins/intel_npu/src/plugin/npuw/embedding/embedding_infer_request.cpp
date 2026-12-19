@@ -18,18 +18,22 @@ ov::SoPtr<ov::ITensor> ov::npuw::EmbeddingInferRequest::create_prefill_output_te
 }
 
 ov::npuw::EmbeddingInferRequest::EmbeddingInferRequest(const std::shared_ptr<LLMCompiledModel>& compiled_model)
-    : ov::npuw::LLMInferBaseRequest(compiled_model) {
+    : ov::npuw::LLMInferBaseRequest(compiled_model),
+      m_rope_filler(compiled_model->m_rope) {
     init_ports();
 
     m_prefill_base_request = m_npuw_llm_compiled_model->m_prefill_compiled->create_base_infer_request();
     m_prefill_request = m_npuw_llm_compiled_model->m_prefill_compiled->wrap_async_infer_request(m_prefill_base_request);
     for (const auto& input_port : m_prefill_request->get_compiled_model()->inputs()) {
-        m_prefill_in_ports.emplace(input_port.get_any_name(), input_port);
+        for (const auto& name : input_port.get_names()) {
+            m_prefill_in_ports.emplace(name, input_port);
+        }
         // Cache past_key_values ports for efficient clearing
         if (input_port.get_any_name().find(layer_names::past_key_values) != std::string::npos) {
             m_prefill_past_kv_ports.push_back(input_port);
         }
     }
+    m_rope_filler.validate_ports(m_prefill_in_ports);
     for (const auto& output_port : m_prefill_request->get_compiled_model()->outputs()) {
         m_prefill_out_ports.emplace(output_port.get_any_name(), output_port);
     }
@@ -125,6 +129,7 @@ void ov::npuw::EmbeddingInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITenso
 
         m_prefill_base_request->update_history_size(kvcache_desc.num_stored_tokens);
 
+        m_rope_filler.fill(m_prefill_request, m_prefill_in_ports, m_rope_mode);
         m_prefill_request->infer();
 
         auto src = ov::npuw::util::make_tensor_slice(output_tensor,
@@ -187,6 +192,7 @@ void ov::npuw::EmbeddingInferRequest::infer_whole_prefill(ov::SoPtr<ov::ITensor>
         attention_mask->get_size(),
         m_attn_mask_in_tensor->data<int64_t>() + m_attn_mask_in_tensor->get_size() - attention_mask->get_size());
 
+    m_rope_filler.fill(m_prefill_request, m_prefill_in_ports, m_rope_mode);
     m_prefill_request->infer();
 
     auto& kvcache_desc = m_npuw_llm_compiled_model->m_kvcache_desc;
@@ -223,6 +229,10 @@ void ov::npuw::EmbeddingInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input
     }
 
     prepare_for_new_conversation();
+    m_rope_mode = prompt_length > 0
+                      ? m_npuw_llm_compiled_model->m_rope.mode(static_cast<int64_t>(prompt_length - 1),
+                                                               m_npuw_llm_compiled_model->m_longrope_context_limit)
+                      : rope::RopeMode::Short;
 
     const bool use_chunk_prefill = m_npuw_llm_compiled_model->m_use_chunk_prefill;
     if (use_chunk_prefill) {

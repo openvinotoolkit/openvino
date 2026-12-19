@@ -8,6 +8,7 @@
 #include <memory>
 
 #include "llm_infer_base_request.hpp"
+#include "llm_rope_filler.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
 
 namespace ov {
@@ -97,7 +98,7 @@ public:
     virtual void rerotate_longrope_keys(const std::shared_ptr<ov::IAsyncInferRequest>& request,
                                         const PortsMap& in_ports,
                                         uint32_t num_cached_tokens,
-                                        bool to_long) = 0;
+                                        rope::RopeMode mode) = 0;
 
     // Continuous prefill support.
 

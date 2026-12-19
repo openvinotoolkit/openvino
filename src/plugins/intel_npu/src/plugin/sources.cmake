@@ -92,6 +92,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_lora_states.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_prefix_caching.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_prefix_caching.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_rope_filler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_rope_filler.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_stored_tokens_state.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_swa_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_swa_cache.hpp
