@@ -165,14 +165,8 @@ TEST_P(OVCompiledGraphImportExportTestNPU, CanImportModelWithApplicationHeaderAn
         tensor = ov::make_tensor(impl);
         sstream.seekg(headerView.size(), std::ios::beg);
 
-        configuration.emplace(ov::intel_npu::disable_version_check(true));
         OV_ASSERT_NO_THROW(auto compiledModel = core.import_model(sstream, target_device, configuration));
-        configuration.erase(ov::intel_npu::disable_version_check.name());
         OV_ASSERT_NO_THROW(auto compiledModel = core.import_model(tensor, target_device, configuration));
-        sstream.seekg(headerView.size(), std::ios::beg);
-        OV_EXPECT_THROW(auto compiledModel = core.import_model(sstream, target_device, configuration),
-                        ov::Exception,
-                        testing::HasSubstr("metadata"));  // OVNPU suffix cannot be parsed from metadata
     }
 }
 
@@ -219,7 +213,7 @@ TEST_P(OVCompiledGraphImportExportTestNPU, ExportRawBlobSetAtCompilationOnWeight
     ASSERT_TRUE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
     OV_EXPECT_THROW(compiledModel.export_model(sstream),
                     ov::Exception,
-                    testing::HasSubstr("requires metadata to be exported"));
+                    testing::HasSubstr("requires an HSM container to be exported"));
 }
 
 // A HostCompile graph is not an ELF one, so it cannot be exported as a raw blob
@@ -262,7 +256,7 @@ TEST_P(OVCompiledGraphImportExportTestNPU, ExportRawBlobSetAtCompilationOnPlugin
     ASSERT_TRUE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
     OV_EXPECT_THROW(compiledModel.export_model(sstream),
                     ov::Exception,
-                    testing::HasSubstr("holds batch information that requires metadata to be exported"));
+                    testing::HasSubstr("holds batch information that requires an HSM container to be exported"));
 }
 
 TEST_P(OVCompiledGraphImportExportTestNPU, SetExportRawBlobOnCompiledModel) {
@@ -319,7 +313,11 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SetExportRawBlobOnCompiledModelIsRegu
 
     ASSERT_NE(rawBlob.size(), 0u) << "Size of the raw blob should be different from 0";
     ASSERT_GT(fullBlob.size(), rawBlob.size()) << "The regular export should also contain metadata";
-    ASSERT_EQ(rawBlob, fullBlob.substr(0, rawBlob.size()));
+
+    const std::optional<ov::Tensor> extractedElfMainSchedule = ov::test::utils::extractELFMainSchedule(fullBlobStream);
+    ASSERT_TRUE(extractedElfMainSchedule.has_value());
+    ASSERT_EQ(rawBlob,
+              std::string_view(extractedElfMainSchedule->data<char>(), extractedElfMainSchedule->get_byte_size()));
 }
 
 // A weightless graph needs metadata (e.g. the init blob sizes) to be imported, which a raw blob does not contain
@@ -343,7 +341,7 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SetExportRawBlobOnWeightlessCompiledM
     auto compiledModel = core.compile_model(model, target_device, config);
     OV_EXPECT_THROW(compiledModel.set_property({ov::intel_npu::export_raw_blob(true)}),
                     ov::Exception,
-                    testing::HasSubstr("requires metadata to be exported"));
+                    testing::HasSubstr("requires an HSM container to be exported"));
     ASSERT_FALSE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
 }
 
@@ -387,25 +385,8 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SetExportRawBlobOnPluginBatchedCompil
     auto compiledModel = core.compile_model(model, target_device, config);
     OV_EXPECT_THROW(compiledModel.set_property({ov::intel_npu::export_raw_blob(true)}),
                     ov::Exception,
-                    testing::HasSubstr("holds batch information that requires metadata to be exported"));
+                    testing::HasSubstr("holds batch information that requires an HSM container to be exported"));
     ASSERT_FALSE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
-}
-
-TEST_P(OVCompiledGraphImportExportTestNPU, CheckSizeOfExportedModelIfMultipleOfPageSize) {
-    ov::Core core;
-    std::stringstream sstream;
-
-    auto model = ov::test::utils::make_conv_pool_relu();
-    core.compile_model(model, target_device, configuration).export_model(sstream);
-
-    uint64_t size_of_blob;
-    std::size_t size = sstream.str().size();
-
-    sstream.seekg(size - std::streampos(5) /*MAGIC_BYTES*/ - sizeof(size_of_blob), std::ios::cur);
-    sstream.read(reinterpret_cast<char*>(&size_of_blob), sizeof(size_of_blob));
-
-    ASSERT_TRUE(size_of_blob != 0) << "Size of the blob shall be different from 0";
-    ASSERT_TRUE(size_of_blob % 4096 == 0) << "Size of the blob shall be multiple of 4096";
 }
 
 TEST_P(OVCompiledGraphImportExportTestNPU, SameBlobAfterImportExport) {
@@ -422,6 +403,7 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SameBlobAfterImportExport) {
     auto blob_str = blob_stream.str();
     ov::Tensor blob_tensor(ov::element::u8, ov::Shape{blob_str.size()}, blob_str.c_str());
     core.import_model(blob_tensor, target_device, configuration).export_model(test_blob_stream_2);
+
     ASSERT_EQ(blob_stream.str(), test_blob_stream_2.str());
 }
 
@@ -530,23 +512,32 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SameUnencryptedBlobAfterDecryption) {
 
 TEST_P(OVCompiledGraphImportExportTestNPU, SameEncryptedBlobViaExportAndManualFunctionCall) {
     ov::Core core;
-    std::stringstream unencrypted_blob_stream, encrypted_blob_stream;
+    std::stringstream plain_blob_stream, encrypted_blob_stream;
 
     auto model = ov::test::utils::make_conv_pool_relu();
-    // metadata is not encrypted, exclude it from blob
-    configuration.insert(ov::intel_npu::import_raw_blob(true));
-    configuration.insert(ov::intel_npu::export_raw_blob(true));
 
     configuration.insert(ov::intel_npu::defer_weights_load(true));
 
-    core.compile_model(model, target_device, configuration).export_model(unencrypted_blob_stream);
+    core.compile_model(model, target_device, configuration).export_model(plain_blob_stream);
     configuration.insert(ov::cache_encryption_callbacks(ov::EncryptionCallbacks{ov::util::codec_xor, nullptr}));
-    core.import_model(unencrypted_blob_stream, target_device, configuration).export_model(encrypted_blob_stream);
+    core.import_model(plain_blob_stream, target_device, configuration).export_model(encrypted_blob_stream);
 
-    std::string manual_encrypted_blob_str = ov::util::codec_xor(unencrypted_blob_stream.str());
-    std::string encrypted_blob_str = encrypted_blob_stream.str();
+    plain_blob_stream.seekg(0, std::ios::beg);
+    encrypted_blob_stream.seekg(0, std::ios::beg);
 
-    ASSERT_EQ(manual_encrypted_blob_str, encrypted_blob_str);
+    // Only the main schedule should be encrypted. Extract, manually encrypt, and then compare
+    const std::optional<ov::Tensor> plain_schedule = ov::test::utils::extractELFMainSchedule(plain_blob_stream);
+    ASSERT_TRUE(plain_schedule.has_value());
+    const std::optional<ov::Tensor> encrypted_schedule = ov::test::utils::extractELFMainSchedule(encrypted_blob_stream);
+    ASSERT_TRUE(encrypted_schedule.has_value());
+
+    std::string manually_encrypted_schedule(plain_schedule->data<const char>(), plain_schedule->get_byte_size());
+    manually_encrypted_schedule = ov::util::codec_xor(manually_encrypted_schedule);
+
+    ASSERT_EQ(encrypted_schedule->get_byte_size(), manually_encrypted_schedule.size());
+    ASSERT_TRUE(std::memcmp(encrypted_schedule->data(),
+                            manually_encrypted_schedule.data(),
+                            manually_encrypted_schedule.size()) == 0);
 }
 
 TEST_P(OVCompiledGraphImportExportTestNPU, DifferentSizesOfEncryptedVsDecryptedBlobWorks) {
