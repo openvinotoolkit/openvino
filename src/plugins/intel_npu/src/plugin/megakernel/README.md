@@ -5,7 +5,7 @@ The megakernel path runs a language model on the NPU from a **package of prebuil
 weights and a `model.json` that describes them. One launch of a kernel is one step of the model.
 
 It is an optional part of the NPU plugin: `ENABLE_INTEL_NPU_MEGAKERNEL` (default `OFF`). Status: draft, validated on
-one platform and one model (see [Validation](#validation)).
+one platform (PTL, NPU5010) with a dozen models through GenAI (see [Validation](#validation)).
 
 ## Selecting the path
 
@@ -21,6 +21,9 @@ auto compiled = core.compile_model(model, "NPU", props);
 
 `NPU_TURBO=YES` in the same properties compiles the kernel graphs with turbo. Without it a Nano v5 prefill of 1K
 tokens takes about 25% longer, so set it for performance.
+
+`MEGAKERNEL_PREFILL_CHUNK` (default 4096) is the most tokens one prefill launch takes. A launch of tens of seconds
+hangs the device, so a longer prompt is several launches whatever the kernel's token buffer holds.
 
 ## Build
 
@@ -54,6 +57,7 @@ flowchart TB
 | `Package` | `package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per layer), shared scratch. Shared by the requests of a compiled model. |
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
 | `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
+| `LogitsEpilogue` | `logits_epilogue.*` | Turns the logits a kernel wrote into those of the output port: f16 to f32, the check that each is finite, the soft-cap and the cut to the model's vocabulary. Only a function of one logit and a cut-off of the rows: no sampling. |
 | `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
 | `GraphDevice`, `GraphKernel`, `GraphLaunch` | `graph_device.hpp` | The device as the path uses it. The NPU implementation is in `npu_device.*` (it launches kernels built for the launch ABI `compiler_list_v1`); everything above it runs on any implementation (the unit tests use one on the host). |
 | `Manifest` | `manifest.*` | A strict `model.json` reader (nlohmann/json): whatever the plugin cannot run is refused by the field's name. |
@@ -105,17 +109,25 @@ The manifest states, among others:
   of CMX (`cmx_error`).
 - `limits`: vocabulary, longest context, logits rows.
 - `table`, `kinds`, `layers`: the layer table, its columns (weights and state), the kinds of layer. A column may belong
-  to one kind (`kind`) and a kind may have a layer table of its own (`table`, then every kind has one).
+  to one kind (`kind`) and a kind may have a layer table of its own (`table`, then every kind has one). A kind of the
+  one layer table may set its own header words (`header`, as many as `table.header_words`; a variant of another kind,
+  such as a layer with another quantization of its experts, shares its id) and be called by another name in the
+  package's kinds file (`file_tag`). Several kinds may have a paged column when their pages are alike.
 - `kv_source`: a layer that uses the state of an earlier layer (a shared KV cache), by layer number.
 - `pipeline`: `prefill_kv_only` (the prefill kernel only fills the state), `logit_softcap` (`cap * tanh(x / cap)` on the
-  logits) and `kv_ring` (a state column that is a ring of `length` positions read through a `window`).
-- `kernels`: the decode and the prefill kernel, each with its config block fields and its parameters.
+  logits), `kv_ring` (a state column that is a ring of `length` positions read through a `window`), `decode_alt` (a
+  decode step from position `from` on runs another kernel, `stage`) and `long_rope` (a sequence longer than `from`
+  tokens reads the global `table` from the package file `file`: the keys are cached after RoPE, so the long table
+  applies from the first position; a request knows its length up front and switches before its first token, a
+  conversation that grows past it runs the tokens it holds again, in launches of at most the token buffer).
+- `kernels`: the decode and the prefill kernel (and the `decode_alt` stage), each with its config block fields and its
+  parameters. A kernel that takes `embeds` instead of token ids makes the model take `inputs_embeds` (text only).
 - `package`: the weight files, and optionally `kinds`, a file that says the kind of every layer.
 
-Scope today: one decode and one prefill kernel, batch 1, state that is paged (one column) or flat. A model with layers
-that share state, a ring, or a layer table per kind is read as it is; anything else (a positional state, other
-kernels, a partial logits head, pipeline options the plugin does not know) is refused with the name of the field. A
-new model whose manifest uses only what is listed here needs no change of the plugin.
+Scope today: a decode and a prefill kernel (and a decode stage), batch 1, state that is paged, flat or a ring. A model
+whose manifest uses only what is listed here needs no change of the plugin; anything else (a positional state, other
+kernels, a staged or one-shot pipeline, a drafter, a partial logits head, pipeline options the plugin does not know) is
+refused with the name of the field.
 
 ## Kernel contract: the layer table
 
@@ -131,8 +143,10 @@ Every other parameter is a named buffer; `ones` is a buffer of f16 1.0.
 - A step of one token goes to the decode kernel, a longer one to the prefill kernel; a prompt longer than one prefill
   launch is cut into chunks whose caches are filled and only the last one returns logits. When the prefill kernel only
   fills the state (`prefill_kv_only`), the last token of a step that has the logits goes through decode.
-- After a launch every SHAVE's status must be the manifest's `ok`; the logits (f16 or f32) are converted to float and
-  must be finite, then soft-capped if the package says so.
+- After a launch every SHAVE's status must be the manifest's `ok`; the first `vocab` logits (f16 or f32) go through the
+  `LogitsEpilogue`: converted to float, each finite, then soft-capped if the package says so. A package may write more
+  rows than the model's output port has (a padded vocabulary, fewer than 1024 more): the rows past the port are not
+  read.
 - A paged KV cache grows as the context does: the pages of every layer are added, zeroed when added, and the kernels
   find them through a directory per layer. A flat state is allocated whole, and a layer that shares state uses its
   source's. A paged cache can be rewound to any position the session holds (chat history); a ring while no later
@@ -158,8 +172,9 @@ Each kernel is compiled **once**, by the NPU compiler, into a one-op graph aroun
 
 | | |
 |---|---|
-| Ports of the `ov::Model` | Inputs `input_ids`, `attention_mask` (`i64`, batch 1), output `logits`. Other ports (`position_ids`, `beam_idx`) are allowed and ignored. |
-| Compiled-model properties | `EXECUTION_DEVICES` is `NPU`; `NPUW_LLM_MAX_PROMPT_LEN` (longest context less 512) and `NPUW_LLM_MIN_RESPONSE_LEN` (512) bound the KV cache for `StatefulLLMPipeline`. |
+| Ports of the `ov::Model` | Inputs `input_ids` (or `inputs_embeds`, `f32` or `f16`, for a package whose kernels take embeddings: text only, `position_ids` must be the consecutive positions, no visual inputs) and `attention_mask` (`i64`, batch 1), output `logits`. Other ports (`position_ids`, `beam_idx`) are allowed and ignored. |
+| Compiled-model properties | `EXECUTION_DEVICES` is `NPU`; `NPUW_LLM_MAX_PROMPT_LEN` (longest context less 512) and `NPUW_LLM_MIN_RESPONSE_LEN` (512) bound the KV cache for `StatefulLLMPipeline`. GenAI takes the longest prompt from its own `MAX_PROMPT_LEN` property (default 1024): set it for long prompts. |
+| VLMPipeline | The language model of a `VLMPipeline` takes `inputs_embeds` from the embedding models, which GenAI places on AUTO on the NPU: pass the package as `MODEL_PROPERTIES={"language_model": {"MEGAKERNEL_PACKAGE": ...}}` and build with the AUTO plugin. Pictures are not supported. |
 | State | One state, `megakernel_kv`; `reset_state()` starts the next conversation. |
 | Not implemented | `export_model`, `set_property` on a compiled model, batch above 1, profiling info. |
 
@@ -180,18 +195,37 @@ release of memory when a session cannot be created. No NPU is needed.
 
 ## Validation
 
-Platform NPU5010 (PTL), Qwen3-4B int4 (group size 128), through the public `ov::Core` API with greedy decoding
-(not through GenAI). Measurements are not profiled, one session, a few runs each:
+Platform NPU5010 (PTL), `NPU_TURBO=YES`, GenAI `llm_bench` (`LLMPipeline`, text prompts of about 1K to 32K tokens as the
+package's context allows, 64 new tokens, a few runs). The reference is the exporter repository's own measurement of the
+same model (its "model case", made with its runner, a kernel generation that may be older or newer than the package's).
+A negative prefill number is faster, a positive decode number is faster:
 
-| | |
-|---|---|
-| decode, steady state | 37-39 ms/token (about 26-27 tokens/s) |
-| prefill, 1320 tokens | about 1.0 s (about 1270 tokens/s) |
-| `compile_model` (two kernels) | about 2.4 s |
-| sessions | two sessions of one package give the same token ids as alone; two threads with one request each too |
+| Model | prefill per token | decode |
+|---|---|---|
+| Qwen3-30B-A3B (MoE) | -9 to -18 % | +12 to +17 % |
+| Gemma4-26B-A4B CW (MoE) | -9 to -17 % | +11 to +16 % |
+| Qwen3.6-35B-A3B INT2 (mixed quantization per layer) | -6 to -12 % | -1 to +1 % |
+| Qwen4-4B (`decode_alt` at 8192) | -5 to -11 % | +1 to +10 % |
+| Phi-4-mini (`long_rope` at 4096, up to 8K) | 0 to +2 % (1K: +5 %) | -1 to +2 % (1K: -8 %) |
+| Gemma4-E2B (shared KV, SWA) | -9 to +2 % | -5 to +3 % |
+| Gemma4-12B | -4 to +4 % | -3 to -1 % |
+| Llama-3.1-8B g128 / g32 | -10 to -4 % (1K, 2K: up to +18 %) | -7 to +12 % |
 
-Not measured yet: GenAI `LLMPipeline`, prompt lengths from 1K to 32K, a comparison with NPUW, other platforms and
-models.
+Also run from 1K to 32K: Qwen3-4B (g128 and g32), Qwen3-8B and Llama-3.1-8B (channel-wise), Hy-MT2, MiniCPM5 and Qwen3.5-4B (on
+`input_ids` and, through `VLMPipeline`, on `inputs_embeds`). Their decode is at or above the case and their prefill per
+token mostly at or below it; the long-context prefill of the Qwen3 packages is 2 to 8 % slower and is not attributed.
+
+Gemma4-26B g32 and g64, exported with an older kernel generation than the one the cases were measured with, prefill
+slower than the cases (+43 to +69 %); the exporter's runner on the same package and kernels is as fast as the plugin
+(4K prompt: 4.37 against 4.56 ms per token; decode equal), so the gap is the kernels'.
+
+Checks that are not speed: a sequence of 5200 tokens given in two steps (the second runs the first 3000 again with the
+long table) has bit-identical logits to one step; Qwen3.5-4B on `input_ids` gives the token ids of the exporter's
+runner; two sessions of one package give the same token ids as alone, and so do two threads with one request each
+(Qwen3-4B). Before the logits path was one pass, a Gemma4 step spent 1.5 ms in the soft-cap of 262144 logits; it is
+0.14 ms now.
+
+Not measured yet: a comparison with NPUW, other platforms.
 
 ## Limits and open points
 
