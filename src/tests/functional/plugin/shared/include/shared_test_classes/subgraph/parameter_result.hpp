@@ -23,8 +23,16 @@ public:
     static std::string getTestCaseName(const testing::TestParamInfo<parameterResultParams>& obj);
 
 protected:
+    // Default sets inputs on a new request; the others reuse one request for all target shapes and set tensors.
+    enum class Binding { Default, InputsThenOutputs, OutputsThenInputs, InputsOnly };
+
     void SetUp() override;
-    std::shared_ptr<ov::Model> createModel(const ov::PartialShape& shape);
+    void infer() override;
+    // outputs: 0 = x (Parameter -> Result), 1 = sin(x) if with_sin
+    std::shared_ptr<ov::Model> createModel(const ov::PartialShape& shape, bool with_sin = false);
+    void run_with_binding(Binding binding, bool with_sin);
+
+    Binding binding = Binding::Default;
 };
 
 }  // namespace test

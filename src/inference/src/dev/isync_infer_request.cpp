@@ -21,8 +21,19 @@
 #include "openvino/runtime/plugin_itt.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/util/hash_util.hpp"
+#include "openvino/util/log.hpp"
 
 namespace {
+bool is_same_memory(const ov::SoPtr<ov::ITensor>& lhs, const ov::SoPtr<ov::ITensor>& rhs) {
+    if (lhs._ptr == rhs._ptr) {
+        return true;
+    }
+    if (std::dynamic_pointer_cast<ov::IRemoteTensor>(lhs._ptr) ||
+        std::dynamic_pointer_cast<ov::IRemoteTensor>(rhs._ptr)) {
+        return false;
+    }
+    return lhs->data() == rhs->data();
+}
 void check_batched_tensors(const ov::Output<const ov::Node>& input,
                            const std::vector<ov::SoPtr<ov::ITensor>>& tensors) {
     OPENVINO_ASSERT(!tensors.empty(), "set_input_tensors/set_tensors can't be called with empty tensors");
@@ -95,11 +106,25 @@ void check_batched_tensors(const ov::Output<const ov::Node>& input,
 ov::IInferRequest::~IInferRequest() = default;
 
 ov::ISyncInferRequest::ISyncInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model)
-    : m_compiled_model(compiled_model) {
+    : m_compiled_model(compiled_model),
+      m_passthrough_copy_reported(false) {
     OPENVINO_ASSERT(m_compiled_model);
+    const auto& inputs = get_inputs();
+    const auto& outputs = get_outputs();
+
+    const ov::descriptor::TensorExtension::Equal is_same_descriptor;
+    for (size_t out_idx = 0; out_idx < outputs.size(); ++out_idx) {
+        for (size_t in_idx = 0; in_idx < inputs.size(); ++in_idx) {
+            if (is_same_descriptor(outputs[out_idx].get_tensor_ptr(), inputs[in_idx].get_tensor_ptr())) {
+                m_passthrough_outputs.emplace(out_idx, PassThroughOutput{in_idx, {}});
+                break;
+            }
+        }
+    }
+
     // Create map of empty tensors and cache ports from the compiled model
     auto port_type = ov::ISyncInferRequest::FoundPort::Type::INPUT;
-    for (const auto& ports : {get_inputs(), get_outputs()}) {
+    for (const auto& ports : {inputs, outputs}) {
         for (size_t i = 0; i < ports.size(); i++) {
             const auto& port = ports[i];
             if (m_tensors.find(port.get_tensor_ptr()) == m_tensors.end())
@@ -217,11 +242,24 @@ void ov::ISyncInferRequest::convert_batched_tensors() {
 ov::SoPtr<ov::ITensor>& ov::ISyncInferRequest::get_tensor_ptr(const ov::Output<const ov::Node>& port) const {
     auto found_port = find_port(port);
     OPENVINO_ASSERT(found_port.found(), "Cannot find tensor for port ", port);
+    if (found_port.is_output()) {
+        if (auto it = m_passthrough_outputs.find(found_port.idx);
+            it != m_passthrough_outputs.end() && it->second.tensor) {
+            return it->second.tensor;
+        }
+    }
     const auto& ports = found_port.is_input() ? get_inputs() : get_outputs();
     auto it = m_tensors.find(ports.at(found_port.idx).get_tensor_ptr());
     OPENVINO_ASSERT(it != m_tensors.end(), "Cannot find tensor for port: ", port);
 
     return it->second;
+}
+
+std::optional<size_t> ov::ISyncInferRequest::get_passthrough_input(size_t output_idx) const {
+    if (auto it = m_passthrough_outputs.find(output_idx); it != m_passthrough_outputs.end()) {
+        return it->second.input_idx;
+    }
+    return std::nullopt;
 }
 
 ov::SoPtr<ov::ITensor> ov::ISyncInferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {
@@ -241,6 +279,8 @@ void ov::ISyncInferRequest::set_tensor(const ov::Output<const ov::Node>& port, c
     if (found_port.is_input()) {
         m_tensors.at(get_inputs().at(found_port.idx).get_tensor_ptr()) = tensor;
         m_batched_tensors.erase(get_inputs().at(found_port.idx).get_tensor_ptr());
+    } else if (auto it = m_passthrough_outputs.find(found_port.idx); it != m_passthrough_outputs.end()) {
+        it->second.tensor = tensor;
     } else {
         m_tensors.at(get_outputs().at(found_port.idx).get_tensor_ptr()) = tensor;
     }
@@ -315,6 +355,18 @@ void ov::ISyncInferRequest::check_tensors() const {
     }
     const auto& outputs = m_compiled_model->outputs();
     for (size_t i = 0; i < outputs.size(); i++) {
-        check_tensor(outputs[i], m_tensors.at(outputs[i].get_tensor_ptr()));
+        check_tensor(outputs[i], get_tensor_ptr(outputs[i]));
+    }
+    for (const auto& [out_idx, passthrough] : m_passthrough_outputs) {
+        const auto& input_tensor = m_tensors.at(inputs[passthrough.input_idx].get_tensor_ptr());
+        if (passthrough.tensor && input_tensor && !is_same_memory(passthrough.tensor, input_tensor) &&
+            !m_passthrough_copy_reported.exchange(true)) {
+            OPENVINO_WARN("Output ",
+                          out_idx,
+                          " is directly connected to input ",
+                          passthrough.input_idx,
+                          " and has a different tensor set, so the input data is copied on each inference."
+                          " Do not set the output tensor to avoid the copy.");
+        }
     }
 }

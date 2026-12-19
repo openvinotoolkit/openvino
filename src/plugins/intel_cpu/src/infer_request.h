@@ -113,6 +113,7 @@ private:
     void push_input_data(Graph& graph);
     void redefine_memory_for_input_nodes(Graph& graph);
     void update_external_tensor_ptrs();
+    void update_passthrough_outputs();
     void change_default_ptr(Graph& graph);
 
     const ov::Output<const ov::Node>& get_internal_port(const ov::Output<const ov::Node>& port) const;

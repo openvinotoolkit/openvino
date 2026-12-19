@@ -605,6 +605,11 @@ export interface InferRequest {
   getOutputTensor(): Tensor;
   /**
    * It gets the output tensor for inference.
+   * @remarks
+   * If the output is connected directly to an input (Parameter -> Result) and
+   * no output tensor was set, the input tensor is returned. Outputs produced by
+   * the same operation output share one tensor. See
+   * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
    * @param idx An index of the tensor to get.
    * @returns A tensor at the specified index. If the tensor with the specified
    * idx is not found, an exception is thrown.
@@ -643,6 +648,12 @@ export interface InferRequest {
   setOutputTensor(tensor: Tensor): void;
   /**
    * It sets the output tensor to infer.
+   * @remarks
+   * If the output is connected directly to an input (Parameter -> Result),
+   * setting it is not required: by default the output is the input tensor;
+   * a different tensor gets a copy of the input data. Outputs produced by the
+   * same operation output share one tensor. See
+   * https://docs.openvino.ai/2026/openvino-workflow/running-inference/inference-request.html#outputs-connected-directly-to-inputs
    * @param idx The output tensor index.
    * @param tensor The output tensor. The element type and shape of the tensor
    * must match the output element type and size of the model.

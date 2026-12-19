@@ -5,6 +5,7 @@
 #include "openvino/runtime/isync_infer_request.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -50,6 +52,9 @@ public:
     void run_convert_batched_tensors() {
         convert_batched_tensors();
     }
+
+    using ov::ISyncInferRequest::check_tensors;
+    using ov::ISyncInferRequest::get_passthrough_input;
 };
 
 class TrackingRemoteContext : public ov::IRemoteContext {
@@ -191,6 +196,101 @@ TEST_F(ISyncInferRequestStringBatchTest, ConvertBatchedNumericTensorsStillUsesFa
     EXPECT_EQ(merged_data[0], 1.0f);
     EXPECT_EQ(merged_data[1], 2.0f);
     EXPECT_EQ(remote_context->host_tensor_creation_count(), 1);
+}
+
+class ISyncInferRequestPassThroughTest : public ::testing::Test {
+protected:
+    std::shared_ptr<const ov::Model> model;
+    std::shared_ptr<ov::MockIPlugin> mock_plugin_impl;
+    std::shared_ptr<ov::MockICompiledModel> mock_compiled_model;
+    std::shared_ptr<TestSyncInferRequest> request;
+
+    void SetUp() override {
+        // outputs: 0 = x, 1 = relu(x), 2 = relu(x)
+        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2});
+        param->set_layout("N");
+        auto relu = std::make_shared<ov::op::v0::Relu>(param);
+        model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(param),
+                                                             std::make_shared<ov::op::v0::Result>(relu),
+                                                             std::make_shared<ov::op::v0::Result>(relu)},
+                                            ov::ParameterVector{param});
+
+        mock_plugin_impl = std::make_shared<ov::MockIPlugin>();
+        mock_plugin_impl->set_device_name("TEST");
+        ON_CALL(*mock_plugin_impl, get_default_context(testing::_))
+            .WillByDefault(Return(ov::SoPtr<ov::IRemoteContext>()));
+        mock_compiled_model = std::make_shared<ov::MockICompiledModel>(model, mock_plugin_impl);
+        ON_CALL(*mock_compiled_model, inputs()).WillByDefault(ReturnRefOfCopy(model->inputs()));
+        ON_CALL(*mock_compiled_model, outputs()).WillByDefault(ReturnRefOfCopy(model->outputs()));
+        request = std::make_shared<TestSyncInferRequest>(mock_compiled_model);
+    }
+
+    static ov::SoPtr<ov::ITensor> make_f32_tensor() {
+        return ov::make_tensor(ov::element::f32, ov::Shape{2});
+    }
+};
+
+TEST_F(ISyncInferRequestPassThroughTest, DetectsOnlyParameterToResultOutputs) {
+    EXPECT_EQ(request->get_passthrough_input(0), std::optional<size_t>{0});
+    EXPECT_EQ(request->get_passthrough_input(1), std::nullopt);
+    EXPECT_EQ(request->get_passthrough_input(2), std::nullopt);
+}
+
+TEST_F(ISyncInferRequestPassThroughTest, UnsetOutputIsInputTensor) {
+    const auto input = make_f32_tensor();
+    request->set_tensor(model->input(0), input);
+
+    EXPECT_EQ(request->get_tensor(model->output(0))._ptr, input._ptr);
+    EXPECT_EQ(request->get_tensor(model->input(0))._ptr, input._ptr);
+}
+
+TEST_F(ISyncInferRequestPassThroughTest, OutputFollowsInputRebind) {
+    request->set_tensor(model->input(0), make_f32_tensor());
+    const auto input = make_f32_tensor();
+    request->set_tensor(model->input(0), input);
+
+    EXPECT_EQ(request->get_tensor(model->output(0))._ptr, input._ptr);
+}
+
+TEST_F(ISyncInferRequestPassThroughTest, InputThenOutputKeepsBothTensors) {
+    const auto input = make_f32_tensor();
+    const auto output = make_f32_tensor();
+    request->set_tensor(model->input(0), input);
+    request->set_tensor(model->output(0), output);
+
+    EXPECT_EQ(request->get_tensor(model->input(0))._ptr, input._ptr);
+    EXPECT_EQ(request->get_tensor(model->output(0))._ptr, output._ptr);
+}
+
+TEST_F(ISyncInferRequestPassThroughTest, OutputThenInputKeepsBothTensors) {
+    const auto input = make_f32_tensor();
+    const auto output = make_f32_tensor();
+    request->set_tensor(model->output(0), output);
+    request->set_tensor(model->input(0), input);
+
+    EXPECT_EQ(request->get_tensor(model->input(0))._ptr, input._ptr);
+    EXPECT_EQ(request->get_tensor(model->output(0))._ptr, output._ptr);
+}
+
+TEST_F(ISyncInferRequestPassThroughTest, UnsetOutputIsConvertedBatchedInput) {
+    std::vector<ov::SoPtr<ov::ITensor>> items{ov::make_tensor(ov::element::f32, ov::Shape{1}),
+                                              ov::make_tensor(ov::element::f32, ov::Shape{1})};
+    request->set_tensors(model->input(0), items);
+    request->run_convert_batched_tensors();
+
+    const auto merged = request->get_tensor(model->input(0));
+    ASSERT_TRUE(merged);
+    EXPECT_EQ(request->get_tensor(model->output(0))._ptr, merged._ptr);
+}
+
+TEST_F(ISyncInferRequestPassThroughTest, CheckTensorsAcceptsAnyBindingOrder) {
+    request->set_tensor(model->output(1), make_f32_tensor());
+    request->set_tensor(model->output(2), make_f32_tensor());
+    request->set_tensor(model->input(0), make_f32_tensor());
+    OV_ASSERT_NO_THROW(request->check_tensors());
+
+    request->set_tensor(model->output(0), make_f32_tensor());
+    OV_ASSERT_NO_THROW(request->check_tensors());
 }
 
 }  // namespace ov::test
