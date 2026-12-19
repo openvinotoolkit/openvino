@@ -181,7 +181,7 @@ Key Features
 .. grid:: 2 2 2 2
    :class-container: homepage_begin_container
 
-   .. grid-item-card:: Model Compression
+   .. grid-item-card:: Local or Remote Deployment
       :img-top: ./assets/images/home_key_feature_01.png
       :class-card: homepage_begin_key
       :shadow: none
