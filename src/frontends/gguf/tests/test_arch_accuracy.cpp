@@ -52,6 +52,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gated_delta_net.hpp"
+#include "openvino/op/log.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/moe.hpp"
 #include "openvino/op/multiply.hpp"
@@ -931,6 +932,66 @@ TEST(GGUFInkling, PaddedVocabularyAndIntegerPositionState) {
                 EXPECT_EQ(cached.data<const int32_t>()[i], large_positions[i]);
         }
         EXPECT_TRUE(found_positions);
+    }
+}
+
+TEST(GGUFInkling, LogScalePreservedInFP32UnderFP16Lowering) {
+    using namespace ov::frontend::gguf;
+    const std::vector<int64_t> positions{10, 32767, 65503, 65520, 65535, 131071, 1048575};
+    for (const char* family : {"inkling2", "inkling2-loop"}) {
+        SCOPED_TRACE(family);
+        const auto arrays =
+            cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + std::string(family) + ".npz");
+        const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+        const auto loaded = get_gguf_data(temporary.path);
+        const std::string arch = std::string(family) == "inkling2" ? "inkling2" : "inkling2_loop";
+        detail::MetadataStore store{std::get<0>(loaded)};
+        const auto floor_opt = GgufMetadata(store).get_int(arch + ".attention.log_scale_floor");
+        ASSERT_TRUE(floor_opt.has_value());
+        const double floor_val = static_cast<double>(*floor_opt);
+
+        FrontEnd frontend;
+        frontend.add_extension(std::make_shared<GenAIExtension>());
+        auto model = frontend.convert(frontend.load(temporary.path));
+
+        // Lower FP32 ops to FP16 the same way GPU compilation does under default INFERENCE_PRECISION_HINT=f16.
+        ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true).run_on_model(model);
+
+        std::shared_ptr<ov::Node> log_node;
+        for (const auto& op : model->get_ops()) {
+            if (ov::is_type<ov::op::v0::Log>(op)) {
+                log_node = op;
+                break;
+            }
+        }
+        ASSERT_NE(log_node, nullptr);
+
+        std::shared_ptr<ov::op::v0::Parameter> pos_param;
+        for (const auto& param : model->get_parameters()) {
+            if (param->get_friendly_name() == "position_ids") {
+                pos_param = param;
+                break;
+            }
+        }
+        ASSERT_NE(pos_param, nullptr);
+        auto subgraph =
+            std::make_shared<ov::Model>(ov::OutputVector{log_node->output(0)}, ov::ParameterVector{pos_param});
+
+        ov::Tensor pos_tensor(ov::element::i64, {1, positions.size()});
+        std::memcpy(pos_tensor.data<int64_t>(), positions.data(), positions.size() * sizeof(int64_t));
+        ov::TensorVector outputs(1);
+        ASSERT_TRUE(subgraph->evaluate(outputs, ov::TensorVector{pos_tensor}));
+
+        const auto& out = outputs[0];
+        ASSERT_EQ(out.get_size(), positions.size());
+        for (size_t i = 0; i < positions.size(); ++i) {
+            const float val = out.get_element_type() == ov::element::f16
+                                  ? static_cast<float>(out.data<const ov::float16>()[i])
+                                  : out.data<const float>()[i];
+            const double expected = std::log(std::max(1.0, static_cast<double>(positions[i] + 1) / floor_val));
+            EXPECT_TRUE(std::isfinite(val)) << "position=" << positions[i] << " overflowed to " << val;
+            EXPECT_NEAR(static_cast<double>(val), expected, 1e-4) << "position=" << positions[i];
+        }
     }
 }
 
