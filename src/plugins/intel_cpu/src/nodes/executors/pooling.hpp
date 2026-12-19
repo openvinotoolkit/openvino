@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -14,6 +15,7 @@
 #include "cpu_types.h"
 #include "executor.hpp"
 #include "memory_desc/cpu_memory_desc.h"
+#include "memory_arguments.hpp"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/op/util/attr_types.hpp"
 #include "post_ops.hpp"
@@ -48,6 +50,27 @@ struct PoolingAttrs {
 
     PostOps postOps;
 };
+
+// The node refreshes this snapshot before update(), after shape inference and memory allocation.
+struct PoolingRuntimeParams {
+    PoolingAttrs attrs;
+    dnnl::primitive_attr dnnlAttr;
+    dnnl::algorithm dnnlAlgorithm = dnnl::algorithm::undef;
+    impl_desc_type requestedImpl = impl_desc_type::undef;
+#ifdef CPU_DEBUG_CAPS
+    std::string nodeName;
+#endif
+};
+
+struct PoolingExecutorAttrs {
+    std::shared_ptr<const PoolingRuntimeParams> runtime;
+    DnnlScratchPadPtr scratchPad;
+};
+
+inline constexpr char poolingAclExecutorName[] = "pooling_acl";
+inline constexpr char poolingDnnlExecutorName[] = "pooling_dnnl";
+inline constexpr char poolingRefExecutorName[] = "pooling_ref";
+inline constexpr int poolingIndicesArg = ARG_DST + 1;
 
 class PoolingExecutor {
 public:

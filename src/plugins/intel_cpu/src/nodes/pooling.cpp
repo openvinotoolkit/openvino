@@ -18,9 +18,6 @@
 #include <utility>
 #include <vector>
 
-#include "common/primitive_attr.hpp"
-#include "common/primitive_hashing.hpp"
-#include "common/primitive_hashing_utils.hpp"
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
@@ -28,12 +25,11 @@
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/dnnl_blocked_memory_desc.h"
-#include "memory_desc/dnnl_memory_desc.h"
 #include "node.h"
 #include "nodes/common/blocked_desc_creator.h"
-#include "nodes/common/dnnl_executor.h"
+#include "nodes/executors/dnnl/dnnl_pooling.hpp"
 #include "nodes/executors/executor.hpp"
-#include "nodes/executors/pooling_list.hpp"
+#include "nodes/executors/executor_factory.hpp"
 #include "nodes/node_config.h"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
@@ -76,131 +72,7 @@ bool needsF32AvgPool(const PoolingAttrs& attrs, const ov::element::Type& srcPrec
            attrs.kernel[0] > 0 && attrs.kernel[1] > 0 && attrs.kernel[0] > smallWindowArea / attrs.kernel[1];
 }
 
-struct AvgPoolWindow {
-    ptrdiff_t start;
-    ptrdiff_t begin;
-    ptrdiff_t end;
-    ptrdiff_t divisor;
-};
-
-AvgPoolWindow getAvgPoolWindow(const PoolingAttrs& attrs, size_t axis, size_t output, size_t input) {
-    const auto start = static_cast<ptrdiff_t>(output) * attrs.stride[axis] - attrs.data_pad_begin[axis];
-    const auto dilation = attrs.dilation[axis];
-    const auto kernel = attrs.kernel[axis];
-    const auto inputEnd = static_cast<ptrdiff_t>(input);
-    // Convert an exclusive coordinate limit to a kernel tap index, clamped to the window.
-    const auto tapAtOrAfter = [&](ptrdiff_t limit) {
-        return limit > start ? std::min(kernel, 1 + (limit - start - 1) / dilation) : 0;
-    };
-    return {start,
-            tapAtOrAfter(0),
-            tapAtOrAfter(inputEnd),
-            tapAtOrAfter(inputEnd + attrs.data_pad_end[axis])};
-}
 #endif
-
-struct PoolingKey {
-    DnnlMemoryDescCPtr inp;
-    DnnlMemoryDescCPtr out;
-    std::vector<ptrdiff_t> stride;
-    std::vector<ptrdiff_t> kernel;
-    /// Effective padding. Used to define correct output shape by oneDNN
-    /// reshape formula: (iw - kernel + pad_l + pad_r) / strides[i - 2] + 1
-    /// should be passed into pooling desc constructor.
-    std::vector<ptrdiff_t> effective_pad_begin;
-    std::vector<ptrdiff_t> effective_pad_end;
-    /// Effective dilation. Used to define correct dilation for OneDNN.
-    /// For OneDNN default dilation is vector of zero
-    std::vector<ptrdiff_t> effective_dilation;
-    std::vector<ptrdiff_t> data_pad_end;
-    dnnl::primitive_attr attr;
-    dnnl::algorithm alg;
-    impl_desc_type implType;
-
-    [[nodiscard]] size_t hash() const {
-        using namespace dnnl::impl;
-        using namespace dnnl::impl::primitive_hashing;
-        size_t seed = 0;
-        seed = hash_combine(seed, get_md_hash(*inp->getDnnlDesc().get()));
-        seed = get_vector_hash(seed, stride);
-        seed = get_vector_hash(seed, kernel);
-        seed = get_vector_hash(seed, effective_pad_begin);
-        seed = get_vector_hash(seed, effective_pad_end);
-        seed = get_vector_hash(seed, effective_dilation);
-        seed = get_vector_hash(seed, data_pad_end);
-        seed = hash_combine(seed, get_md_hash(*out->getDnnlDesc().get()));
-        seed = hash_combine(seed, get_attr_hash(*attr.get()));
-        seed = hash_combine(seed, alg);
-        seed = hash_combine(seed, implType);
-        return seed;
-    }
-
-    bool operator==(const PoolingKey& rhs) const {
-        bool result = true;
-        if (inp != rhs.inp) {
-            result = result && inp && rhs.inp && (inp->getDnnlDesc() == rhs.inp->getDnnlDesc());
-        }
-
-        if (out != rhs.out) {
-            result = result && out && rhs.out && (out->getDnnlDesc() == rhs.out->getDnnlDesc());
-        }
-
-        result = result && stride == rhs.stride && kernel == rhs.kernel &&
-                 effective_pad_begin == rhs.effective_pad_begin && effective_pad_end == rhs.effective_pad_end &&
-                 effective_dilation == rhs.effective_dilation && data_pad_end == rhs.data_pad_end &&
-                 *attr.get() == *rhs.attr.get() && alg == rhs.alg && implType == rhs.implType;
-        return result;
-    }
-};
-
-dnnl::pooling_forward::primitive_desc createDescriptorHelper(const dnnl::engine& engine,
-                                                             const dnnl::memory::desc& in_candidate,
-                                                             const dnnl::memory::desc& out_candidate,
-                                                             const dnnl::algorithm alg,
-                                                             const std::vector<ptrdiff_t>& stride,
-                                                             const std::vector<ptrdiff_t>& kernel,
-                                                             const std::vector<ptrdiff_t>& effective_pad_begin,
-                                                             const std::vector<ptrdiff_t>& effective_pad_end,
-                                                             const std::vector<ptrdiff_t>& effective_dilation,
-                                                             const dnnl::primitive_attr& attr) {
-    OPENVINO_ASSERT(alg != dnnl::algorithm::undef, "Unsupported pooling type");
-
-    auto convert = [](std::vector<ptrdiff_t> orig_dims) {
-        return memory::dims(orig_dims.begin(), orig_dims.end());
-    };
-
-    auto desc = dnnl::pooling_forward::primitive_desc(engine,
-                                                      prop_kind::forward_inference,
-                                                      alg,
-                                                      in_candidate,
-                                                      out_candidate,
-                                                      convert(stride),
-                                                      convert(kernel),
-                                                      convert(effective_dilation),
-                                                      convert(effective_pad_begin),
-                                                      convert(effective_pad_end),
-                                                      attr,
-                                                      true);
-
-    // @ TODO Since oneDNN 3.0 for primitives it is impossible to udpate internal fields of the particular primitive
-    // if (alg == dnnl::algorithm::pooling_avg_include_padding) {
-    // In case of AVG including paddings the norm coeff should be calculated
-    // with tacking into account original pads. So we need to restore
-    // original values for end paddings.
-    //
-    // WA. Because onednn uses different formula to calculate AVG norm coeff
-    //     in compare with Caffe. In onednn coeff is always 1/(KH*KW)
-    //
-    // for (int i = 0; i < data_pad_end.size(); i++) {
-    //     if (data_pad_end[i] != effective_pad_end[i]) {
-    //         auto pooling_pd = static_cast<dnnl::impl::pooling_pd_t*>(desc_ptr->get());;
-    //         pooling_pd->desc()->padding[1][i] = static_cast<ptrdiff_t>(data_pad_end[i]);
-    //     }
-    // }
-    // }
-
-    return desc;
-}
 
 }  // namespace
 
@@ -553,21 +425,13 @@ void Pooling::getSupportedDescriptors() {
 }
 
 void Pooling::prepareParams() {
-#if defined(OV_CPU_WITH_ACL)
-    if (useCeilTorchReference) {
-        if (isDynamicNode() && poolingAttrs.auto_pad) {
-            poolingAttrs.data_pad_begin = shapeInference->get_pads_begin();
-            poolingAttrs.data_pad_end = shapeInference->get_pads_end();
-        }
-        return;
-    }
-#endif
-
     auto* selected_pd = getSelectedPrimitiveDescriptor();
     CPU_NODE_ASSERT(selected_pd, "did not set preferable primitive descriptor");
 
     AttrPtr attr;
-    if (isDynamicNode()) {
+    if (useCeilTorchReference) {
+        CPU_NODE_ASSERT(fusedWith.empty(), "Reference Pooling does not support fused operations");
+    } else if (isDynamicNode()) {
         if (!pAttr) {
             pAttr = initPrimitiveAttr();
         }
@@ -575,153 +439,77 @@ void Pooling::prepareParams() {
     } else {
         attr = initPrimitiveAttr();
     }
-    if (isDynamicNode()) {
-        if (poolingAttrs.auto_pad) {
-            poolingAttrs.data_pad_begin = shapeInference->get_pads_begin();
-            poolingAttrs.data_pad_end = shapeInference->get_pads_end();
-        }
+    if (isDynamicNode() && poolingAttrs.auto_pad) {
+        poolingAttrs.data_pad_begin = shapeInference->get_pads_begin();
+        poolingAttrs.data_pad_end = shapeInference->get_pads_end();
     }
     poolingAttrs.postOps = getPostOps(fusedWith, ov::element::dynamic);
 
-    if (useACL) {
-        auto dstMemPtr = getDstMemoryAtPort(0);
-        auto srcMemPtr = getSrcMemoryAtPort(0);
-        CPU_NODE_ASSERT(dstMemPtr && dstMemPtr->isDefined(), "Destination memory is undefined.");
-        CPU_NODE_ASSERT(srcMemPtr && srcMemPtr->isDefined(), "Input memory is undefined.");
-
-        std::vector<MemoryDescPtr> srcMemoryDescs;
-        for (size_t i = 0; i < getOriginalInputsNumber(); i++) {
-            srcMemoryDescs.push_back(getSrcMemoryAtPort(i)->getDescPtr());
-        }
-        std::vector<MemoryDescPtr> dstMemoryDescs;
-        for (size_t i = 0; i < getOriginalOutputsNumber(); i++) {
-            dstMemoryDescs.push_back(getDstMemoryAtPort(i)->getDescPtr());
-        }
-
-        execPtr = selected_pd->getExecutorFactoryAs<PoolingExecutorFactory>()->makeExecutor(poolingAttrs,
-                                                                                            srcMemoryDescs,
-                                                                                            dstMemoryDescs,
-                                                                                            *attr);
-        selected_pd->setImplementationType(execPtr->getImplType());
-    } else {
-        auto inDesc = getParentEdgeAt(0)->getMemory().getDescWithType<DnnlMemoryDesc>();
-        auto outDesc = getChildEdgeAt(0)->getMemory().getDescWithType<DnnlMemoryDesc>();
-
+    const auto src = getSrcMemoryAtPort(0);
+    const auto dst = getDstMemoryAtPort(0);
+    CPU_NODE_ASSERT(src && src->isDefined(), "Input memory is undefined.");
+    CPU_NODE_ASSERT(dst && dst->isDefined(), "Destination memory is undefined.");
+    MemoryArgs memory{{ARG_SRC, src}, {ARG_DST, dst}};
+    if (useACL && getOriginalOutputsNumber() > 1) {
+        const auto indicesEdges = getChildEdgesAtPort(1);
+        CPU_NODE_ASSERT(!indicesEdges.empty(), "Missing indices output edge");
+        memory.emplace(poolingIndicesArg, indicesEdges.front()->getMemoryPtr());
+    }
+    if (!useACL && !useCeilTorchReference) {
         if (isDynamicNode()) {
-            initEffectiveAttributes(inDesc->getShape(), outDesc->getShape());
+            initEffectiveAttributes(src->getDesc().getShape(), dst->getDesc().getShape());
         }
+        memory.insert(postOpsArgs.begin(), postOpsArgs.end());
+    }
 
-        dnnl::algorithm alg = getPoolingAlgorithm();
-        PoolingKey key = {inDesc,
-                          outDesc,
-                          poolingAttrs.stride,
-                          poolingAttrs.kernel,
-                          poolingAttrs.effective_pad_begin,
-                          poolingAttrs.effective_pad_end,
-                          poolingAttrs.effective_dilation,
-                          poolingAttrs.data_pad_end,
-                          *attr,
-                          alg,
-                          selected_pd->getImplementationType()};
-        auto engine = getEngine();
-        auto builder = [&engine](const PoolingKey& key) -> executorPtr {
-            auto prim_desc = createDescriptorHelper(engine,
-                                                    key.inp->getDnnlDesc(),
-                                                    key.out->getDnnlDesc(),
-                                                    key.alg,
-                                                    key.stride,
-                                                    key.kernel,
-                                                    key.effective_pad_begin,
-                                                    key.effective_pad_end,
-                                                    key.effective_dilation,
-                                                    key.attr);
-
-            auto first_desc = dnnl::pooling_forward::primitive_desc(prim_desc.get());
-            const bool found = DnnlExtensionUtils::find_implementation(prim_desc, key.implType);
-
-            if (found) {
-                return std::make_shared<DnnlExecutorLegacy>(prim_desc);
-            }
-
-            // use the first available
-            return std::make_shared<DnnlExecutorLegacy>(first_desc);
-        };
-
-        auto cache = context->getParamsCache();
-        auto result = cache->getOrCreate(key, builder);
-
-        dnnlExecPtr = result.first;
-
-        CPU_NODE_ASSERT(dnnlExecPtr, "Primitive descriptor was not found.");
-
-        auto scratchpadMem = getScratchPadMem(dnnlExecPtr->getScratchPadDesc());
-        primArgs[DNNL_ARG_SCRATCHPAD] = scratchpadMem->getPrimitive();
-        primArgs[DNNL_ARG_SRC] = getSrcMemoryAtPort(0)->getPrimitive();
-        primArgs[DNNL_ARG_DST] = getDstMemoryAtPort(0)->getPrimitive();
-
-        Node::appendPostOpArgs(*attr, primArgs, postOpsArgs);
-
+    if (!runtimeParams) {
+        runtimeParams = std::make_shared<PoolingRuntimeParams>();
 #ifdef CPU_DEBUG_CAPS
-        const auto* pd = dnnlExecPtr->getPrimitiveDesc();
-        DEBUG_LOG("verbose##", getName(), "##", DnnlExtensionUtils::query_pd_info(pd), "\n");
+        runtimeParams->nodeName = getName();
 #endif
+    }
+    runtimeParams->attrs = poolingAttrs;
+    runtimeParams->requestedImpl = selected_pd->getImplementationType();
+    if (attr) {
+        runtimeParams->dnnlAttr = *attr;
+        runtimeParams->dnnlAlgorithm = useACL ? dnnl::algorithm::undef : getPoolingAlgorithm();
+    }
+
+    if (!executor) {
+        const auto& config = selected_pd->getConfig();
+        MemoryDescArgs descriptors{{ARG_SRC, config.inConfs[0].getMemDesc()},
+                                   {ARG_DST, config.outConfs[0].getMemDesc()}};
+        if (useACL && config.outConfs.size() > 1) {
+            descriptors.emplace(poolingIndicesArg, config.outConfs[1].getMemDesc());
+        }
+        // The graph has already selected the route and layout. No executor may change them.
+        const auto* implementation = useACL ? poolingAclExecutorName
+                                             : useCeilTorchReference ? poolingRefExecutorName : poolingDnnlExecutorName;
+        ExecutorFactory<PoolingExecutorAttrs> factory({runtimeParams,
+                                                       useCeilTorchReference ? nullptr : context->getScratchPad()},
+                                                      std::make_shared<ExecutorContext>(context, getImplPriority()),
+                                                      descriptors,
+                                                      {},
+                                                      implementation);
+        executor = factory.make(memory);
+    }
+    CPU_NODE_ASSERT(executor && executor->update(memory), "Supported Pooling executor is not found");
+    // Keep the graph's requested oneDNN tag even when the concrete shape requires first-PD fallback.
+    if (useACL) {
+        selected_pd->setImplementationType(executor->implType());
     }
 }
 
-void Pooling::execute(const dnnl::stream& strm) {
-#if defined(OV_CPU_WITH_ACL)
-    if (useCeilTorchReference) {
-        executeCeilTorchReference();
-        return;
-    }
-#endif
-    if (dnnlExecPtr) {
-        dnnlExecPtr->exec(primArgs, strm);
-    } else if (execPtr) {
-        std::vector<MemoryCPtr> srcMemory;
-        for (size_t i = 0; i < getOriginalInputsNumber(); i++) {
-            srcMemory.push_back(getSrcMemoryAtPort(i));
-        }
-        std::vector<MemoryPtr> dstMemory;
-        for (size_t i = 0; i < getOriginalOutputsNumber(); i++) {
-            dstMemory.push_back(getDstMemoryAtPort(i));
-        }
-
-        execPtr->exec(srcMemory, dstMemory, postOpsArgs);
-    } else {
-        CPU_NODE_THROW("doesn't have an initialized executor");
+void Pooling::toNumaNodeImpl(int numaNodeID) {
+    if (executor && !useACL && !useCeilTorchReference) {
+        executor->moveMemToNumaNode(numaNodeID);
     }
 }
 
-#if defined(OV_CPU_WITH_ACL)
-void Pooling::executeCeilTorchReference() {
-    const auto& in = getSrcMemoryAtPort(0)->getStaticDims();
-    const auto& out = getDstMemoryAtPort(0)->getStaticDims();
-    const auto* src = getSrcDataAtPortAs<const float>(0);
-    auto* dst = getDstDataAtPortAs<float>(0);
-    const auto& cpuParallel = context->getCpuParallel();
-
-    cpuParallel->parallel_for3d(out[0], out[1], out[2], [&](size_t n, size_t c, size_t h) {
-        const auto y = getAvgPoolWindow(poolingAttrs, 0, h, in[2]);
-        const auto channel = n * out[1] + c;
-        const auto* srcPlane = src + channel * in[2] * in[3];
-        auto* dstRow = dst + (channel * out[2] + h) * out[3];
-        for (size_t w = 0; w < out[3]; ++w) {
-            const auto x = getAvgPoolWindow(poolingAttrs, 1, w, in[3]);
-            float sum = 0;
-            for (auto ky = y.begin; ky < y.end; ++ky) {
-                const auto* srcRow = srcPlane + (y.start + ky * poolingAttrs.dilation[0]) * in[3];
-                for (auto kx = x.begin; kx < x.end; ++kx) {
-                    sum += srcRow[x.start + kx * poolingAttrs.dilation[1]];
-                }
-            }
-            // Include taps in the explicit padded extent, not the implicit extension used for ceil rounding.
-            const auto divisor = static_cast<float>(y.divisor) * static_cast<float>(x.divisor);
-            dstRow[w] = divisor != 0 ? sum / divisor : 0.F;
-        }
-    });
+void Pooling::execute([[maybe_unused]] const dnnl::stream& strm) {
+    CPU_NODE_ASSERT(executor, "doesn't have an initialized executor");
+    executor->execute();
 }
-#endif
 
 void Pooling::executeDynamicImpl(const dnnl::stream& strm) {
     execute(strm);
@@ -791,16 +579,16 @@ dnnl::pooling_forward::primitive_desc Pooling::createDescriptorInternal(const dn
                                                                         const dnnl::algorithm alg) {
     auto attr = initPrimitiveAttr();
 
-    return createDescriptorHelper(getEngine(),
-                                  in_candidate,
-                                  out_candidate,
-                                  alg,
-                                  poolingAttrs.stride,
-                                  poolingAttrs.kernel,
-                                  poolingAttrs.effective_pad_begin,
-                                  poolingAttrs.effective_pad_end,
-                                  poolingAttrs.effective_dilation,
-                                  *attr);
+    return createDnnlPoolingDescriptor(getEngine(),
+                                       in_candidate,
+                                       out_candidate,
+                                       alg,
+                                       poolingAttrs.stride,
+                                       poolingAttrs.kernel,
+                                       poolingAttrs.effective_pad_begin,
+                                       poolingAttrs.effective_pad_end,
+                                       poolingAttrs.effective_dilation,
+                                       *attr);
 }
 
 void Pooling::createDescriptor(const std::vector<MemoryDescPtr>& inputDesc,
@@ -855,14 +643,11 @@ void Pooling::initSupportedPrimitiveDescriptors() {
             config.inConfs.resize(getParentEdges().size());
             config.outConfs.resize(getOriginalOutputsNumber());
 
-            std::vector<MemoryDescPtr> srcMemoryDescs;
             for (size_t i = 0; i < config.inConfs.size(); i++) {
                 const auto inputPrecision = promoteAvgPool ? ov::element::f32 : getOriginalInputPrecisionAtPort(i);
                 config.inConfs[i].setMemDesc(
                     creatorsMap.at(format)->createSharedDesc(inputPrecision, getInputShapeAtPort(i)));
-                srcMemoryDescs.push_back(config.inConfs[i].getMemDesc());
             }
-            std::vector<MemoryDescPtr> dstMemoryDescs;
             for (size_t i = 0; i < config.outConfs.size(); i++) {
                 auto outputPrecision = (i == 0 && !fusedWith.empty())
                                            ? fusedWith.back()->getOriginalOutputPrecisionAtPort(0)
@@ -872,15 +657,9 @@ void Pooling::initSupportedPrimitiveDescriptors() {
                 }
                 config.outConfs[i].setMemDesc(
                     creatorsMap.at(format)->createSharedDesc(outputPrecision, getOutputShapeAtPort(i)));
-                dstMemoryDescs.push_back(config.outConfs[i].getMemDesc());
             }
 
-            auto factory =
-                std::make_shared<PoolingExecutorFactory>(poolingAttrs,
-                                                         srcMemoryDescs,
-                                                         dstMemoryDescs,
-                                                         std::make_shared<ExecutorContext>(context, getImplPriority()));
-            supportedPrimitiveDescriptors.emplace_back(config, impl_desc_type::undef, factory);
+            supportedPrimitiveDescriptors.emplace_back(config, impl_desc_type::undef);
         };
 
         pushDesc(LayoutType::ncsp);

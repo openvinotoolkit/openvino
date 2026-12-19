@@ -8,7 +8,6 @@
 #include <string>
 #include <vector>
 
-#include "common/dnnl_executor.h"
 #include "cpu_shape.h"
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
@@ -45,23 +44,20 @@ public:
 
 protected:
     AttrPtr initPrimitiveAttr() override;
+    void toNumaNodeImpl(int numaNodeID) override;
 
 private:
-    using executorPtr = std::shared_ptr<DnnlExecutorLegacy>;
-    executorPtr dnnlExecPtr = nullptr;
-
     void setPostOps(dnnl::primitive_attr& attr);
 
     PoolingAttrs poolingAttrs;
 
-    std::shared_ptr<PoolingExecutor> execPtr = nullptr;
+    std::shared_ptr<PoolingRuntimeParams> runtimeParams;
+    ExecutorPtr executor;
 
     void initEffectiveAttributes(const Shape& inShape, const Shape& outShape);
     // The input shape used to select the implementation. Undefined dimensions are replaced by dummy ones.
     Shape getInputShapeForSelection() const;
 #if defined(OV_CPU_WITH_ACL)
-    bool useCeilTorchReference = false;
-    void executeCeilTorchReference();
     // Whether the ACL executor supports this pooling with the given precisions.
     bool isSupportedByAcl(const Shape& srcShape,
                           const ov::element::Type& srcPrecision,
@@ -78,6 +74,7 @@ private:
 
     bool isNotMaxPool1 = false;
     bool useACL = false;
+    bool useCeilTorchReference = false;
 };
 
 }  // namespace ov::intel_cpu::node
