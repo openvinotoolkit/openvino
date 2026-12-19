@@ -18,6 +18,7 @@
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/sin.hpp"
+#include "openvino/op/swish.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
@@ -156,6 +157,46 @@ protected:
     }
 };
 
+class DisableFP16CompForFlux2GatedResidualTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<DisableFP16CompForFlux2GatedResidualPattern>();
+    }
+
+    void build_model(size_t split_count, size_t gate_index, bool expected) {
+        const auto f32 = ov::element::f32;
+        auto condition = std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{-1, 8});
+        auto residual = std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{-1, -1, 8});
+        auto branch_input = std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{-1, -1, 8});
+        auto silu = std::make_shared<ov::op::v4::Swish>(condition);
+        auto mod_weights = ov::op::v0::Constant::create(f32, ov::Shape{8, split_count * 8}, {1.f});
+        auto modulation = std::make_shared<ov::op::v0::MatMul>(silu, mod_weights);
+        auto token_axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
+        auto expanded = std::make_shared<ov::op::v0::Unsqueeze>(modulation, token_axis);
+        auto last_axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {-1});
+        auto lengths = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{split_count}, {8});
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(expanded, last_axis, lengths);
+        auto branch_weights = ov::op::v0::Constant::create(f32, ov::Shape{8, 8}, {1.f});
+        auto branch = std::make_shared<ov::op::v0::MatMul>(branch_input, branch_weights);
+        auto product = std::make_shared<ov::op::v1::Multiply>(split->output(gate_index), branch);
+        auto sum = std::make_shared<ov::op::v1::Add>(residual, product);
+        model = std::make_shared<ov::Model>(ov::OutputVector{sum}, ov::ParameterVector{condition, residual, branch_input});
+        checked_nodes = {product, sum};
+        expected_mark = expected;
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        for (const auto& node : checked_nodes) {
+            EXPECT_EQ(ov::is_conversion_disabled(node, ov::element::f16), expected_mark) << node->get_type_name();
+        }
+    }
+
+    ov::NodeVector checked_nodes;
+    bool expected_mark = false;
+};
+
 class DisableFP16CompForDirectMultiplySinCosTest : public TransformationTestsF {
 protected:
     void SetUp() override {
@@ -195,6 +236,24 @@ TEST_F(DisableFP16CompForQwenImageGatedResidualTest, TwoMultiplyInputs) {
 
 TEST_F(DisableFP16CompForQwenImageGatedResidualTest, FP16_NoOp) {
     model = make_qwen_image_model(false, ov::element::f16);
+}
+
+TEST_F(DisableFP16CompForFlux2GatedResidualTest, SingleStreamGate) {
+    build_model(3, 2, true);
+}
+
+TEST_F(DisableFP16CompForFlux2GatedResidualTest, DoubleStreamMlpGate) {
+    build_model(6, 5, true);
+}
+
+TEST_F(DisableFP16CompForFlux2GatedResidualTest, ModulationScaleNotMarked) {
+    build_model(6, 4, false);
+}
+
+TEST_F(DisableFP16CompForFlux2GatedResidualTest, QwenGateNotMarked) {
+    model = make_qwen_image_model();
+    auto sum = model->get_results().front()->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
+    checked_nodes = {sum, sum->get_input_node_shared_ptr(1)};
 }
 
 TEST_F(DisableFP16CompForDirectMultiplySinCosTest, Positive) {

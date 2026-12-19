@@ -1321,6 +1321,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (fp16_activation_scaling_enabled) {
             manager.register_pass<DisableFP16CompForQwenImageGatedResidualPattern>();
         }
+        if (infer_precision == ov::element::f16) {
+            manager.register_pass<DisableFP16CompForFlux2GatedResidualPattern>();
+        }
         manager.register_pass<DisableFP16ComForGPTOSSROPEPattern>();
         manager.register_pass<DisableFP16CompForGaussianTopK>();
         manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
