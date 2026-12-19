@@ -66,6 +66,14 @@ ClosureRemap build_remap(const Function& fbody, const DCOFFParams& params_to) {
         ban_list.insert(zerop_pair.second);
     }
 
+    // A matched parameter must be a closure one (located after the runtime parameters),
+    // otherwise the subtraction below underflows into a huge closure index.
+    auto closure_index_of = [&](const PPtr& param) -> std::size_t {
+        const auto pindex = fbody._model->get_parameter_index(param);
+        NPUW_ASSERT(pindex >= 0 && static_cast<std::size_t>(pindex) >= fbody._param_offset);
+        return static_cast<std::size_t>(pindex) - fbody._param_offset;
+    };
+
     // FIXME: use indexed() here instead
     for (std::size_t i = fbody._param_offset; i < body_params.size(); i++) {
         const auto& param = body_params[i];
@@ -79,15 +87,12 @@ ClosureRemap build_remap(const Function& fbody, const DCOFFParams& params_to) {
         auto pzerop_iter = params_to.zerops_asymm.find(param);
         if (pscale_iter != params_to.scales.end()) {
             LOG_DEBUG("This is a Scale factor parameter, will be removed");
-            auto& pscale_weight_param = pscale_iter->second;
-            auto pscale_weight_pindex = fbody._model->get_parameter_index(pscale_weight_param);
-            auto pscale_weight_cindex = pscale_weight_pindex - fbody._param_offset;
+            auto pscale_weight_cindex = closure_index_of(pscale_iter->second);
             m.scale_remap[pscale_weight_cindex] = cindex;
             m.params_to_remove.push_back(param);
         } else if (pzerop_iter != params_to.zerops_asymm.end()) {
             LOG_DEBUG("There is an Asymmetric zero point corresponding to this parameter, it will be removed");
-            auto zerop_pindex = fbody._model->get_parameter_index(pzerop_iter->second);
-            auto zerop_cindex = zerop_pindex - fbody._param_offset;
+            auto zerop_cindex = closure_index_of(pzerop_iter->second);
             m.zerop_remap[cindex] = zerop_cindex;
             m.params_to_remove.push_back(pzerop_iter->second);
             m.closure_remap.push_back(cindex);
@@ -127,6 +132,17 @@ void apply_remap(Subgraph& fcall, const ClosureRemap& m) {
     std::vector<ov::npuw::weights::LazyTensor> new_lazy_closure;
     std::vector<ov::Tensor> new_scales;
     std::vector<ov::Tensor> new_zerops;
+
+    // Every remapped index must refer to this call's closure.
+    for (auto&& i : m.closure_remap) {
+        NPUW_ASSERT(i < fcall._lazy_closure.size() && i < fcall._closure.size() && i < m.zero_points.size());
+    }
+    for (auto&& kv : m.scale_remap) {
+        NPUW_ASSERT(kv.first < fcall._lazy_closure.size() && kv.second < fcall._lazy_closure.size());
+    }
+    for (auto&& kv : m.zerop_remap) {
+        NPUW_ASSERT(kv.first < fcall._lazy_closure.size() && kv.second < fcall._lazy_closure.size());
+    }
 
     // For a new_lazy_closure vector by rearranging the old one.  Also
     // reserve a new_scales vector to have the same size, filled with
