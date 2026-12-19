@@ -215,6 +215,9 @@ struct RoPE::RoPEExecutorInterleaved : public RoPE::Executor {
                  const CpuParallelPtr& cpu_parallel) override {
         ov::intel_cpu::PlainTensor t_src(inputs[0]);
         ov::intel_cpu::PlainTensor t_dst(outputs[0]);
+        if (m_config.input_trans0213) {
+            t_src = t_src.permute({0, 2, 1, 3});
+        }
 
         auto rotary_dims = m_config.rotary_ndims;
         auto half_rotary_dims = rotary_dims / 2;
