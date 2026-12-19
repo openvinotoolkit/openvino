@@ -5,7 +5,7 @@
 // parseManifest() on the model.json of a package: what it reads, and that each thing the plugin cannot run is refused
 // by the field's name. These tests run on the host with no NPU.
 
-#include "megakernel/manifest.hpp"
+#include "megakernel/manifest/manifest.hpp"
 
 #include <gtest/gtest.h>
 

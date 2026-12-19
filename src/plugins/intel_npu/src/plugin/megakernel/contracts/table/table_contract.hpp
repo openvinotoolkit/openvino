@@ -13,10 +13,10 @@
 
 #include "megakernel/contracts/table/kv_directory.hpp"
 #include "megakernel/contracts/table/kv_pool.hpp"
-#include "megakernel/graph_device.hpp"
+#include "megakernel/device/graph_device.hpp"
 #include "megakernel/logits_epilogue.hpp"
-#include "megakernel/manifest.hpp"
-#include "megakernel/package.hpp"
+#include "megakernel/manifest/manifest.hpp"
+#include "megakernel/package/package.hpp"
 
 namespace intel_npu::megakernel {
 

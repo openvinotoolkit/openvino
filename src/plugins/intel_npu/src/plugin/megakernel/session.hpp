@@ -11,8 +11,8 @@
 #include <vector>
 
 #include "megakernel/contracts/table/table_contract.hpp"
-#include "megakernel/graph_device.hpp"
-#include "megakernel/package.hpp"
+#include "megakernel/device/graph_device.hpp"
+#include "megakernel/package/package.hpp"
 
 namespace intel_npu::megakernel {
 

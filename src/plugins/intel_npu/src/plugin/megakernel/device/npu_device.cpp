@@ -6,7 +6,7 @@
 // with the launch ABI "compiler_list_v1" (launch_abi.hpp): the graph has one input, the launch list of the device
 // addresses of the kernel's parameters, and one output, a fence. No Generic Compute kernel wrapper is involved.
 
-#include "megakernel/npu_device.hpp"
+#include "megakernel/device/npu_device.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -30,8 +30,8 @@
 #endif
 
 #include "intel_npu/utils/zero/zero_api.hpp"
-#include "megakernel/kernel_op.hpp"
-#include "megakernel/launch_abi.hpp"
+#include "megakernel/device/kernel_op.hpp"
+#include "megakernel/device/launch_abi.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/parameter.hpp"

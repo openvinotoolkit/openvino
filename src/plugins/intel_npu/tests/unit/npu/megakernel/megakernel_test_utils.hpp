@@ -22,8 +22,8 @@
 #include <string>
 #include <vector>
 
-#include "megakernel/graph_device.hpp"
-#include "megakernel/package.hpp"
+#include "megakernel/device/graph_device.hpp"
+#include "megakernel/package/package.hpp"
 #include "megakernel/session.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"

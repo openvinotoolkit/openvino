@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "megakernel/manifest.hpp"
+#include "megakernel/manifest/manifest.hpp"
 
 #include <algorithm>
 #include <nlohmann/json.hpp>

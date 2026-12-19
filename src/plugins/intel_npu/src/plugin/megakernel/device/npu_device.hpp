@@ -9,7 +9,7 @@
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/icore.hpp"
 // clang-format on
-#include "megakernel/graph_device.hpp"
+#include "megakernel/device/graph_device.hpp"
 
 namespace intel_npu::megakernel {
 

@@ -13,7 +13,7 @@
 #include "ov_ops/rotary_positional_embeddings.hpp"
 
 #ifdef ENABLE_INTEL_NPU_MEGAKERNEL
-#    include "megakernel/kernel_op.hpp"
+#    include "megakernel/device/kernel_op.hpp"
 #    define NPU_MEGAKERNEL_EXTENSION OP_EXTENSION(intel_npu::megakernel::PrebuiltKernel)
 #else
 #    define NPU_MEGAKERNEL_EXTENSION

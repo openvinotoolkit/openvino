@@ -13,8 +13,8 @@
 #include <string>
 #include <utility>
 
-#include "megakernel/graph_device.hpp"
-#include "megakernel/manifest.hpp"
+#include "megakernel/device/graph_device.hpp"
+#include "megakernel/manifest/manifest.hpp"
 
 namespace intel_npu::megakernel {
 

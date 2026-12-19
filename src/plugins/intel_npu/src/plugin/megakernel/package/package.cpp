@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "megakernel/package.hpp"
+#include "megakernel/package/package.hpp"
 
 #include <algorithm>
 #include <cstring>

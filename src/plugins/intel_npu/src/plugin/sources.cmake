@@ -37,22 +37,22 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_directory.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_pool.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/graph_device.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/graph_device.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/kernel_op.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/launch_abi.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/npu_device.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/npu_device.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/kernel_op.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/launch_abi.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/logits_epilogue.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/logits_epilogue.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_pool.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest.hpp
-${CMAKE_CURRENT_SOURCE_DIR}/megakernel/npu_device.cpp
-${CMAKE_CURRENT_SOURCE_DIR}/megakernel/npu_device.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/manifest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/manifest.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/session.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/session.hpp
 )

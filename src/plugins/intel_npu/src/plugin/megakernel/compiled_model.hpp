@@ -6,7 +6,7 @@
 
 #include <memory>
 
-#include "megakernel/package.hpp"
+#include "megakernel/package/package.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/iplugin.hpp"
 

@@ -7,7 +7,7 @@
 #include <cstdint>
 
 #include "megakernel/infer_request.hpp"
-#include "megakernel/npu_device.hpp"
+#include "megakernel/device/npu_device.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 
