@@ -121,6 +121,13 @@ jobs:
             -DCPACK_GENERATOR=TGZ
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 
+  BOM_Tests:
+    name: BOM tests
+    needs: [Build, Smart_CI]
+    if: "!needs.smart_ci.outputs.skip_workflow"
+    uses: ./.github/workflows/job_bom_tests.yml
+    with:
+      artifact-name: bom_ubuntu_26_04_x86_64
   Overall_Status:
     name: ci/gha_overall_status_ubuntu_26
     needs: [Smart_CI, Docker, Build]
