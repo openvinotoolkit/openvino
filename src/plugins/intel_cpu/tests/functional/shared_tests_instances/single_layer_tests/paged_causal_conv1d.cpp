@@ -59,18 +59,23 @@ std::vector<PagedCausalConv1DLayerParams> paged_conv1d_test_cases = {
     {32, 3, true, {{2}, {5, 3}, {1, 1, 1, 1}}, {{1}, {2, 0}, {1, 1, 1, 1}}, ov::element::f32, "CPU"},
     // Dynamic with no bias
     {8, 4, false, {{3}, {2, 2}}, {{1}, {1, 1}}, ov::element::f32, "CPU"},
+    // Per-token cache interval (speculative decoding) with sequences at least as long as the window
+    {64, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::f32, "CPU"},
+    {32, 3, true, {{3, 7}, {4, 2}}, {{1, 1}, {1, 1}}, ov::element::f32, "CPU"},
 
     // --- f16 tests with dynamic shapes ---
     {1, 3, true, {{2}, {3, 1}}, {{1}, {1, 0}}, ov::element::f16, "CPU"},
     {8, 3, true, {{3, 2}, {5, 1, 3}}, {{2, 3}, {1, 0, 2}}, ov::element::f16, "CPU"},
     {64, 4, true, {{4, 2}, {15, 32, 33}}, {{3, 2}, {16, 16, 16}}, ov::element::f16, "CPU"},
     {32, 3, true, {{2}, {5, 3}, {1, 1, 1, 1}}, {{1}, {2, 0}, {1, 1, 1, 1}}, ov::element::f16, "CPU"},
+    {64, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::f16, "CPU"},
 
     // --- bf16 tests with dynamic shapes ---
     {1, 3, true, {{2}, {3, 1}}, {{1}, {1, 0}}, ov::element::bf16, "CPU"},
     {8, 3, true, {{3, 2}, {5, 1, 3}}, {{2, 3}, {1, 0, 2}}, ov::element::bf16, "CPU"},
     {64, 4, true, {{4, 2}, {15, 32, 33}}, {{3, 2}, {16, 16, 16}}, ov::element::bf16, "CPU"},
     {32, 3, true, {{2}, {5, 3}, {1, 1, 1, 1}}, {{1}, {2, 0}, {1, 1, 1, 1}}, ov::element::bf16, "CPU"},
+    {64, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::bf16, "CPU"},
 
     // --- Dilated causal conv (dilation > 1): causal_window = (kernel_size-1)*dilation+1 ---
     // Scalar path: num_taps=2, dilation=2 -> window=3
