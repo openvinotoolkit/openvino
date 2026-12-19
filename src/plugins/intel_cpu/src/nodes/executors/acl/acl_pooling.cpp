@@ -12,15 +12,14 @@
 #include <arm_compute/runtime/IFunction.h>
 #include <arm_compute/runtime/NEON/functions/NEPooling3dLayer.h>
 #include <arm_compute/runtime/NEON/functions/NEPoolingLayer.h>
+#include <arm_compute/runtime/Tensor.h>
 
 #include <algorithm>
 #include <any>
 #include <cstddef>
 #include <functional>
 #include <memory>
-#include <oneapi/dnnl/dnnl.hpp>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -42,7 +41,107 @@ namespace ov::intel_cpu {
 
 using namespace arm_compute;
 
-AclPoolingExecutor::AclPoolingExecutor(ExecutorContext::CPtr context) : PoolingExecutor(std::move(context)) {}
+struct AclPoolingExecutor::State {
+    State() = default;
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
+
+    // ACL retains tensor addresses. Destroy the function before the tensors it references.
+    arm_compute::Tensor srcTensor;
+    arm_compute::Tensor dstTensor;
+    arm_compute::Tensor indTensor;
+    std::unique_ptr<IFunction> ifunc;
+};
+
+AclPoolingExecutor::AclPoolingExecutor(std::shared_ptr<const PoolingRuntimeParams> runtime)
+    : m_runtime(std::move(runtime)) {}
+
+AclPoolingExecutor::~AclPoolingExecutor() = default;
+
+bool AclPoolingExecutor::isSupported(const PoolingAttrs& poolingAttrs,
+                                     const std::vector<MemoryDescPtr>& srcDescs,
+                                     const std::vector<MemoryDescPtr>& dstDescs) {
+    if (!aclSupported({srcDescs[0], dstDescs[0]})) {
+        DEBUG_LOG("ACL common preconditions are not met");
+        return false;
+    }
+    auto isSupportedPrecision = [](const ov::element::Type precision) {
+        return any_of(precision, ov::element::f32, ov::element::f16, ov::element::u8, ov::element::i8);
+    };
+    const bool hasSecondSrc = srcDescs.size() == 2U;
+    const bool isSrc0PrecisionSupported = isSupportedPrecision(srcDescs[0]->getPrecision());
+    const bool isSrc1PrecisionSupported = !hasSecondSrc || isSupportedPrecision(srcDescs[1]->getPrecision());
+    const bool isDst0PrecisionSupported = isSupportedPrecision(dstDescs[0]->getPrecision());
+
+    if (!isSrc0PrecisionSupported || !isSrc1PrecisionSupported || !isDst0PrecisionSupported) {
+        if (hasSecondSrc) {
+            DEBUG_LOG("AclPoolingExecutor does not support precisions:",
+                      " src[0]=",
+                      srcDescs[0]->getPrecision(),
+                      " src[1]=",
+                      srcDescs[1]->getPrecision(),
+                      " dst[0]=",
+                      dstDescs[0]->getPrecision());
+        } else {
+            DEBUG_LOG("AclPoolingExecutor does not support precisions:",
+                      " src[0]=",
+                      srcDescs[0]->getPrecision(),
+                      " dst[0]=",
+                      dstDescs[0]->getPrecision());
+        }
+        return false;
+    }
+
+    if (dstDescs.size() == 2U && none_of(dstDescs[1]->getPrecision(), ov::element::u32, ov::element::i32)) {
+        DEBUG_LOG("AclPoolingExecutor supports U32 as indices precisions only. ",
+                  "Passed indices precision: ",
+                  dstDescs[1]->getPrecision());
+        return false;
+    }
+
+    if (srcDescs[0]->getShape().getRank() < 5) {
+        if ((!srcDescs[0]->hasLayoutType(LayoutType::ncsp) || !dstDescs[0]->hasLayoutType(LayoutType::ncsp)) &&
+            (!srcDescs[0]->hasLayoutType(LayoutType::nspc) || !dstDescs[0]->hasLayoutType(LayoutType::nspc))) {
+            DEBUG_LOG("NEPoolingLayer does not support layouts:",
+                      " src=",
+                      srcDescs[0]->serializeFormat(),
+                      " dst=",
+                      dstDescs[0]->serializeFormat());
+            return false;
+        }
+        if (srcDescs.size() == 2U &&
+            (!srcDescs[0]->hasLayoutType(LayoutType::ncsp) || !srcDescs[1]->hasLayoutType(LayoutType::ncsp) ||
+             !dstDescs[0]->hasLayoutType(LayoutType::ncsp)) &&
+            (!srcDescs[0]->hasLayoutType(LayoutType::nspc) || !srcDescs[1]->hasLayoutType(LayoutType::nspc) ||
+             !dstDescs[0]->hasLayoutType(LayoutType::nspc))) {
+            DEBUG_LOG("NEPoolingLayer does not support layouts:",
+                      " src[0]=",
+                      srcDescs[0]->serializeFormat(),
+                      " src[1]=",
+                      srcDescs[1]->serializeFormat(),
+                      " dst=",
+                      dstDescs[0]->serializeFormat());
+            return false;
+        }
+    } else {
+        if ((!srcDescs[0]->hasLayoutType(LayoutType::nspc) || !dstDescs[0]->hasLayoutType(LayoutType::nspc)) &&
+            (!srcDescs[0]->hasLayoutType(LayoutType::nspc) || !dstDescs[0]->hasLayoutType(LayoutType::nspc))) {
+            DEBUG_LOG("Pooling3dLayer does not support layouts:",
+                      " src=",
+                      srcDescs[0]->serializeFormat(),
+                      " dst=",
+                      dstDescs[0]->serializeFormat());
+            return false;
+        }
+    }
+    if (poolingAttrs.postOps.size() > 1U ||
+        (poolingAttrs.postOps.size() == 1U && !std::any_cast<FakeQuantizePostOp>(poolingAttrs.postOps.data()))) {
+        DEBUG_LOG("AclPoolingExecutor supports only one post op of type FakeQuantize.");
+        return false;
+    }
+
+    return true;
+}
 
 bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
                                      const TensorInfo& dstTensorInfo,
@@ -177,30 +276,34 @@ bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
     return true;
 }
 
-bool AclPoolingExecutor::init(const PoolingAttrs& poolingAttrs,
-                              const std::vector<MemoryDescPtr>& srcDescs,
-                              const std::vector<MemoryDescPtr>& dstDescs,
-                              [[maybe_unused]] const dnnl::primitive_attr& attr) {
-    auto srcDims = srcDescs[0]->getShape().getStaticDims();
-    auto dstDims = dstDescs[0]->getShape().getStaticDims();
+bool AclPoolingExecutor::update(const MemoryArgs& memory) {
+    const auto& poolingAttrs = m_runtime->attrs;
+    const auto srcDesc = memory.at(ARG_SRC)->getDescPtr();
+    const auto dstDesc = memory.at(ARG_DST)->getDescPtr();
+    const auto indices = memory.find(poolingIndicesArg);
+    const auto indDesc = indices == memory.end() ? nullptr : indices->second->getDescPtr();
+    const size_t dstDescsSize = indDesc ? 2U : 1U;
+
+    auto srcDims = srcDesc->getShape().getStaticDims();
+    auto dstDims = dstDesc->getShape().getStaticDims();
 
     auto srcShape = shapeCast(srcDims);
     auto dstShape = shapeCast(dstDims);
-    if (srcDescs[0]->hasLayoutType(LayoutType::nspc) && dstDescs[0]->hasLayoutType(LayoutType::nspc)) {
+    if (srcDesc->hasLayoutType(LayoutType::nspc) && dstDesc->hasLayoutType(LayoutType::nspc)) {
         changeLayoutToNH_C({&srcShape, &dstShape});
     }
 
     TensorInfo srcTensorInfo = TensorInfo(srcShape,
                                           1,
-                                          convertToQuantizedType(precisionToAclDataType(srcDescs[0]->getPrecision())),
-                                          getAclDataLayoutByMemoryDesc(srcDescs[0]));
+                                          convertToQuantizedType(precisionToAclDataType(srcDesc->getPrecision())),
+                                          getAclDataLayoutByMemoryDesc(srcDesc));
     TensorInfo dstTensorInfo = TensorInfo(dstShape,
                                           1,
-                                          convertToQuantizedType(precisionToAclDataType(dstDescs[0]->getPrecision())),
-                                          getAclDataLayoutByMemoryDesc(dstDescs[0]));
+                                          convertToQuantizedType(precisionToAclDataType(dstDesc->getPrecision())),
+                                          getAclDataLayoutByMemoryDesc(dstDesc));
 
-    if (any_of(srcDescs[0]->getPrecision(), ov::element::u8, ov::element::i8) ||
-        any_of(dstDescs[0]->getPrecision(), ov::element::u8, ov::element::i8)) {
+    if (any_of(srcDesc->getPrecision(), ov::element::u8, ov::element::i8) ||
+        any_of(dstDesc->getPrecision(), ov::element::u8, ov::element::i8)) {
         std::vector<float> fqInputScale;
         std::vector<float> fqInputShift;
 
@@ -221,59 +324,60 @@ bool AclPoolingExecutor::init(const PoolingAttrs& poolingAttrs,
 
         srcTensorInfo.set_quantization_info(arm_compute::QuantizationInfo(1.0F));
         dstTensorInfo.set_quantization_info(
-            getDstQuantizationInfo(fqInputScale, fqInputShift, dstDescs[0]->getPrecision()));
+            getDstQuantizationInfo(fqInputScale, fqInputShift, dstDesc->getPrecision()));
     }
 
-    srcTensor.allocator()->init(srcTensorInfo);
-    dstTensor.allocator()->init(dstTensorInfo);
+    auto state = std::make_unique<State>();
+    state->srcTensor.allocator()->init(srcTensorInfo);
+    state->dstTensor.allocator()->init(dstTensorInfo);
 
     std::function<std::unique_ptr<IFunction>(void)> exec_func;
     if (srcDims.size() == 5U) {
-        if (dstDescs.size() == 1U) {
+        if (dstDescsSize == 1U) {
             Pooling3dLayerInfo pool_info;
             if (!isSupported(srcTensorInfo,
                              dstTensorInfo,
                              poolingAttrs,
                              srcDims.size(),
-                             dstDescs.size(),
-                             getAclDataLayoutByMemoryDesc(srcDescs[0]),
+                             dstDescsSize,
+                             getAclDataLayoutByMemoryDesc(srcDesc),
                              nullptr,
                              nullptr,
                              &pool_info)) {
                 return false;
             }
-            exec_func = [this, pool_info]() -> std::unique_ptr<IFunction> {
+            exec_func = [&state, pool_info]() -> std::unique_ptr<IFunction> {
                 auto acl_op = std::make_unique<arm_compute::NEPooling3dLayer>();
-                acl_op->configure(&srcTensor, &dstTensor, pool_info);
+                acl_op->configure(&state->srcTensor, &state->dstTensor, pool_info);
                 return acl_op;
             };
         }
     } else {
         arm_compute::PoolingLayerInfo pool_info;
-        if (dstDescs.size() > 1U) {
+        if (dstDescsSize > 1U) {
             if (!isSupported(srcTensorInfo,
                              dstTensorInfo,
                              poolingAttrs,
                              srcDims.size(),
-                             dstDescs.size(),
-                             getAclDataLayoutByMemoryDesc(srcDescs[0]),
-                             &dstDescs[1]->getShape().getStaticDims(),
+                             dstDescsSize,
+                             getAclDataLayoutByMemoryDesc(srcDesc),
+                             &indDesc->getShape().getStaticDims(),
                              &pool_info,
                              nullptr)) {
                 return false;
             }
-            auto indDims = dstDescs[1]->getShape().getStaticDims();
+            auto indDims = indDesc->getShape().getStaticDims();
             auto indShape = shapeCast(indDims);
             if (dstTensorInfo.data_layout() == arm_compute::DataLayout::NHWC) {
                 changeLayoutToNH_C({&indShape});
             }
             // U32 is specified since this is the only data type supported by ACL
             TensorInfo indTensorInfo =
-                TensorInfo(indShape, 1, arm_compute::DataType::U32, getAclDataLayoutByMemoryDesc(dstDescs[1]));
-            indTensor.allocator()->init(indTensorInfo);
-            exec_func = [this, pool_info]() -> std::unique_ptr<IFunction> {
+                TensorInfo(indShape, 1, arm_compute::DataType::U32, getAclDataLayoutByMemoryDesc(indDesc));
+            state->indTensor.allocator()->init(indTensorInfo);
+            exec_func = [&state, pool_info]() -> std::unique_ptr<IFunction> {
                 auto acl_op = std::make_unique<arm_compute::NEPoolingLayer>();
-                acl_op->configure(&srcTensor, &dstTensor, pool_info, &indTensor);
+                acl_op->configure(&state->srcTensor, &state->dstTensor, pool_info, &state->indTensor);
                 return acl_op;
             };
         } else {
@@ -281,45 +385,47 @@ bool AclPoolingExecutor::init(const PoolingAttrs& poolingAttrs,
                              dstTensorInfo,
                              poolingAttrs,
                              srcDims.size(),
-                             dstDescs.size(),
-                             getAclDataLayoutByMemoryDesc(srcDescs[0]),
+                             dstDescsSize,
+                             getAclDataLayoutByMemoryDesc(srcDesc),
                              nullptr,
                              &pool_info,
                              nullptr)) {
                 return false;
             }
-            exec_func = [this, pool_info]() -> std::unique_ptr<IFunction> {
+            exec_func = [&state, pool_info]() -> std::unique_ptr<IFunction> {
                 auto acl_op = std::make_unique<arm_compute::NEPoolingLayer>();
-                acl_op->configure(&srcTensor, &dstTensor, pool_info);
+                acl_op->configure(&state->srcTensor, &state->dstTensor, pool_info);
                 return acl_op;
             };
         }
     }
     configureThreadSafe([&] {
-        ifunc = exec_func();
+        state->ifunc = exec_func();
     });
+    // Publish only after validation and configuration succeed.
+    m_state = std::move(state);
     return true;
 }
 
-void AclPoolingExecutor::exec(const std::vector<MemoryCPtr>& src,
-                              const std::vector<MemoryPtr>& dst,
-                              [[maybe_unused]] std::unordered_map<int, MemoryPtr> postOpsArgs) {
-    execute(*src[0], *dst[0], dst.size() > 1U ? dst[1].get() : nullptr);
-}
-
-void AclPoolingExecutor::execute(const IMemory& src, const IMemory& dst, const IMemory* indices) {
-    srcTensor.allocator()->import_memory(src.getData());
-    dstTensor.allocator()->import_memory(dst.getData());
-    if (indices) {
-        indTensor.allocator()->import_memory(indices->getData());
+void AclPoolingExecutor::execute(const MemoryArgs& memory) {
+    // ACL imports the current data handles on every invocation, including same-shape rebinding.
+    const auto& src = *memory.at(ARG_SRC);
+    const auto& dst = *memory.at(ARG_DST);
+    const auto indices = memory.find(poolingIndicesArg);
+    const auto* ind = indices == memory.end() ? nullptr : indices->second.get();
+    auto& state = *m_state;
+    state.srcTensor.allocator()->import_memory(src.getData());
+    state.dstTensor.allocator()->import_memory(dst.getData());
+    if (ind) {
+        state.indTensor.allocator()->import_memory(ind->getData());
     }
 
-    ifunc->run();
+    state.ifunc->run();
 
-    srcTensor.allocator()->free();
-    dstTensor.allocator()->free();
-    if (indices) {
-        indTensor.allocator()->free();
+    state.srcTensor.allocator()->free();
+    state.dstTensor.allocator()->free();
+    if (ind) {
+        state.indTensor.allocator()->free();
     }
 }
 

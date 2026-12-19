@@ -26,6 +26,7 @@
 
 #if defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/acl/acl_pooling.hpp"
+#    include "nodes/executors/acl/acl_utils.hpp"
 #    include "nodes/executors/common/common_utils.hpp"
 #endif
 
@@ -136,51 +137,10 @@ std::vector<MemoryDescPtr> aclOutputDescs(const MemoryDescArgs& descs) {
 bool supportsAcl(const Config& config) {
     return config.attrs.runtime->requestedImpl == impl_desc_type::undef && config.descs.count(ARG_SRC) &&
            config.descs.count(ARG_DST) && !isDnnlDescriptor(*config.descs.at(ARG_SRC)) &&
-           AclPoolingExecutorBuilder{}.isSupported(config.attrs.runtime->attrs,
-                                                   {config.descs.at(ARG_SRC)},
-                                                   aclOutputDescs(config.descs));
+           AclPoolingExecutor::isSupported(config.attrs.runtime->attrs,
+                                           {config.descs.at(ARG_SRC)},
+                                           aclOutputDescs(config.descs));
 }
-
-class AclPoolingRuntimeExecutor final : public Executor {
-public:
-    AclPoolingRuntimeExecutor(std::shared_ptr<const PoolingRuntimeParams> runtime, ExecutorContext::CPtr context)
-        : m_runtime(std::move(runtime)),
-          m_context(std::move(context)) {}
-
-    bool update(const MemoryArgs& memory) override {
-        auto kernel = std::make_unique<AclPoolingExecutor>(m_context);
-        const auto src = memory.at(ARG_SRC);
-        std::vector<MemoryDescPtr> dstDescs{memory.at(ARG_DST)->getDescPtr()};
-        if (const auto it = memory.find(poolingIndicesArg); it != memory.end()) {
-            dstDescs.push_back(it->second->getDescPtr());
-        }
-        if (!kernel->init(m_runtime->attrs, {src->getDescPtr()}, dstDescs, m_runtime->dnnlAttr)) {
-            return false;
-        }
-        m_kernel = std::move(kernel);
-        return true;
-    }
-
-    void execute(const MemoryArgs& memory) override {
-        // ACL imports the current data handles on every invocation, including same-shape rebinding.
-        const auto indices = memory.find(poolingIndicesArg);
-        m_kernel->execute(*memory.at(ARG_SRC),
-                          *memory.at(ARG_DST),
-                          indices == memory.end() ? nullptr : indices->second.get());
-    }
-
-    // This executor has no graph scratchpad or NUMA-owned memory to migrate.
-    void moveMemToNumaNode(int) override {}
-
-    [[nodiscard]] impl_desc_type implType() const override {
-        return m_kernel->getImplType();
-    }
-
-private:
-    const std::shared_ptr<const PoolingRuntimeParams> m_runtime;
-    const ExecutorContext::CPtr m_context;
-    std::unique_ptr<AclPoolingExecutor> m_kernel;
-};
 #endif
 
 void setEffectiveAttributes(PoolingAttrs& poolingAttrs, const Shape& inShape, const Shape& outShape) {
@@ -402,8 +362,8 @@ const std::vector<ExecutorImplementation<PoolingExecutorAttrs>>& getImplementati
                             supportsAcl,
                             nullptr,
                             nullptr,
-                            [](const PoolingExecutorAttrs& attrs, const MemoryArgs&, const ExecutorContext::CPtr& ctx) {
-                                return std::make_shared<AclPoolingRuntimeExecutor>(attrs.runtime, ctx);
+                            [](const PoolingExecutorAttrs& attrs, const MemoryArgs&, const ExecutorContext::CPtr&) {
+                                return std::make_shared<AclPoolingExecutor>(attrs.runtime);
                             })
             OV_CPU_INSTANCE_DNNL(
                 "pooling_dnnl",

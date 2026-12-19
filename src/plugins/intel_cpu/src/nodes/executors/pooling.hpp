@@ -69,39 +69,4 @@ struct PoolingExecutorAttrs {
 
 inline constexpr int poolingIndicesArg = ARG_DST + 1;
 
-class PoolingExecutor {
-public:
-    explicit PoolingExecutor(ExecutorContext::CPtr context);
-    virtual bool init(const PoolingAttrs& poolingAttrs,
-                      const std::vector<MemoryDescPtr>& srcDescs,
-                      const std::vector<MemoryDescPtr>& dstDescs,
-                      const dnnl::primitive_attr& attr) = 0;
-
-    virtual void exec(const std::vector<MemoryCPtr>& src,
-                      const std::vector<MemoryPtr>& dst,
-                      std::unordered_map<int, MemoryPtr> postOpsArgs) = 0;
-    virtual ~PoolingExecutor() = default;
-
-    [[nodiscard]] virtual impl_desc_type getImplType() const = 0;
-
-protected:
-    PoolingAttrs poolingAttrs;
-    const ExecutorContext::CPtr context;
-};
-
-using PoolingExecutorPtr = std::shared_ptr<PoolingExecutor>;
-using PoolingExecutorCPtr = std::shared_ptr<const PoolingExecutor>;
-
-class PoolingExecutorBuilder {
-public:
-    virtual ~PoolingExecutorBuilder() = default;
-    [[nodiscard]] virtual bool isSupported(const PoolingAttrs& poolingAttrs,
-                                           const std::vector<MemoryDescPtr>& srcDescs,
-                                           const std::vector<MemoryDescPtr>& dstDescs) const = 0;
-    [[nodiscard]] virtual PoolingExecutorPtr makeExecutor(ExecutorContext::CPtr context) const = 0;
-};
-
-using PoolingExecutorBuilderPtr = std::shared_ptr<PoolingExecutorBuilder>;
-using PoolingExecutorBuilderCPtr = std::shared_ptr<const PoolingExecutorBuilder>;
-
 }  // namespace ov::intel_cpu
