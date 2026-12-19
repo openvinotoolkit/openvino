@@ -240,6 +240,7 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/executors/paged_selective_ssm_implementations.cpp
     ${CPU_SRC_DIR}/nodes/executors/pooling.cpp
     ${CPU_SRC_DIR}/nodes/executors/pooling.hpp
+    ${CPU_SRC_DIR}/nodes/executors/pooling_descriptors.hpp
     ${CPU_SRC_DIR}/nodes/executors/pooling_implementations.cpp
     ${CPU_SRC_DIR}/nodes/executors/pooling_list.cpp
     ${CPU_SRC_DIR}/nodes/executors/pooling_list.hpp

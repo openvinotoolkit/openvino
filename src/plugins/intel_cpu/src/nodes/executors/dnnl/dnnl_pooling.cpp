@@ -165,7 +165,7 @@ public:
         return true;
     }
 
-    void execute() override {
+    void execute(const MemoryArgs&) override {
         // IMemory updates the data handles of these bound oneDNN memories when buffers are rebound.
         m_primitive->primitive.execute(m_stream, m_args);
     }

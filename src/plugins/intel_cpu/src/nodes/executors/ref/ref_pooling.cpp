@@ -95,22 +95,22 @@ public:
         if (in[0] != out[0] || in[1] != out[1]) {
             return false;
         }
-        m_src = src;
-        m_dst = dst;
         return true;
     }
 
-    void execute() override {
+    void execute(const MemoryArgs& memory) override {
+        const auto& srcMemory = memory.at(ARG_SRC);
+        const auto& dstMemory = memory.at(ARG_DST);
         const auto& poolingAttrs = m_runtime->attrs;
-        const auto& in = m_src->getStaticDims();
-        const auto& out = m_dst->getStaticDims();
-        const auto* src = m_src->getDataAs<const float>();
-        auto* dst = m_dst->getDataAs<float>();
+        const auto& in = srcMemory->getStaticDims();
+        const auto& out = dstMemory->getStaticDims();
+        const auto* src = srcMemory->getDataAs<const float>();
+        auto* dst = dstMemory->getDataAs<float>();
         // Resolve current handles before checking for overlap: requests can rebind buffers without a shape change.
         const auto srcAddress = reinterpret_cast<std::uintptr_t>(src);
         const auto dstAddress = reinterpret_cast<std::uintptr_t>(dst);
-        OPENVINO_ASSERT(srcAddress <= dstAddress ? dstAddress - srcAddress >= m_src->getSize()
-                                                 : srcAddress - dstAddress >= m_dst->getSize(),
+        OPENVINO_ASSERT(srcAddress <= dstAddress ? dstAddress - srcAddress >= srcMemory->getSize()
+                                                 : srcAddress - dstAddress >= dstMemory->getSize(),
                         "Reference Pooling requires separate input and output buffers");
 
         m_parallel->parallel_for3d(out[0], out[1], out[2], [&](size_t n, size_t c, size_t h) {
@@ -134,6 +134,9 @@ public:
         });
     }
 
+    // This executor has no graph scratchpad or NUMA-owned memory to migrate.
+    void moveMemToNumaNode(int) override {}
+
     [[nodiscard]] impl_desc_type implType() const override {
         return impl_desc_type::ref_any;
     }
@@ -141,8 +144,6 @@ public:
 private:
     const std::shared_ptr<const PoolingRuntimeParams> m_runtime;
     const std::shared_ptr<CpuParallel> m_parallel;
-    MemoryCPtr m_src;
-    MemoryPtr m_dst;
 };
 
 }  // namespace

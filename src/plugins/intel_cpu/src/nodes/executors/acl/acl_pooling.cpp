@@ -304,17 +304,21 @@ bool AclPoolingExecutor::init(const PoolingAttrs& poolingAttrs,
 void AclPoolingExecutor::exec(const std::vector<MemoryCPtr>& src,
                               const std::vector<MemoryPtr>& dst,
                               [[maybe_unused]] std::unordered_map<int, MemoryPtr> postOpsArgs) {
-    srcTensor.allocator()->import_memory(src[0]->getData());
-    dstTensor.allocator()->import_memory(dst[0]->getData());
-    if (dst.size() > 1U) {
-        indTensor.allocator()->import_memory(dst[1]->getData());
+    execute(*src[0], *dst[0], dst.size() > 1U ? dst[1].get() : nullptr);
+}
+
+void AclPoolingExecutor::execute(const IMemory& src, const IMemory& dst, const IMemory* indices) {
+    srcTensor.allocator()->import_memory(src.getData());
+    dstTensor.allocator()->import_memory(dst.getData());
+    if (indices) {
+        indTensor.allocator()->import_memory(indices->getData());
     }
 
     ifunc->run();
 
     srcTensor.allocator()->free();
     dstTensor.allocator()->free();
-    if (dst.size() > 1U) {
+    if (indices) {
         indTensor.allocator()->free();
     }
 }

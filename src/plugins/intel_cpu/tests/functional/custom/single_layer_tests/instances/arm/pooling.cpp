@@ -12,6 +12,7 @@
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
@@ -24,6 +25,58 @@ namespace test {
 namespace Pooling {
 
 namespace {
+
+#if defined(OV_CPU_WITH_ACL)
+TEST(smoke_ArmPoolingRegistry, PromotedAvgPoolKeepsSelectedNhwcImplementation) {
+    ov::Core core;
+    const auto capabilities = core.get_property(utils::DEVICE_CPU, ov::device::capabilities);
+    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) == capabilities.end()) {
+        GTEST_SKIP() << "CPU does not support FP16 inference";
+    }
+
+    const ov::Shape shape{1, 16, 12, 12};
+    const auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    const auto pool = std::make_shared<ov::op::v14::AvgPool>(data,
+                                                            ov::Strides{1, 1},
+                                                            ov::Shape{2, 2},
+                                                            ov::Shape{2, 2},
+                                                            ov::Shape{5, 5},
+                                                            true);
+    pool->set_friendly_name("promoted_pool");
+    const auto model = std::make_shared<ov::Model>(pool->outputs(), ov::ParameterVector{data});
+    // The FP16 hint triggers FP32 promotion for the 5x5 window. Request ACL even
+    // when oneDNN offers SVE, and use one thread for the ACL size heuristic.
+    // Leave formats unfiltered: the earlier blocked proposals must stay visible.
+    pool->get_rt_info().emplace(ov::PrimitivesPriority::get_type_info_static(), ov::PrimitivesPriority("cpu:acl"));
+    auto compiled = core.compile_model(model,
+                                       utils::DEVICE_CPU,
+                                       ov::hint::inference_precision(ov::element::f16),
+                                       ov::inference_num_threads(1));
+    auto request = compiled.create_infer_request();
+    ov::Tensor input(ov::element::f32, shape);
+    std::fill_n(input.data<float>(), input.get_size(), 16.f);
+    request.set_input_tensor(input);
+    request.infer();
+
+    const auto output = request.get_output_tensor();
+    ASSERT_EQ(output.get_shape(), shape);
+    ASSERT_EQ(output.get_element_type(), ov::element::f32);
+    const auto* values = output.data<const float>();
+    for (size_t i = 0; i < output.get_size(); ++i) {
+        ASSERT_EQ(values[i], 16.f) << "output index " << i;
+    }
+
+    const auto ops = compiled.get_runtime_model()->get_ops();
+    const auto node = std::find_if(ops.begin(), ops.end(), [](const auto& op) {
+        return op->get_friendly_name() == "promoted_pool";
+    });
+    ASSERT_NE(node, ops.end());
+    const auto& rt = (*node)->get_rt_info();
+    EXPECT_EQ(rt.at(ov::exec_model_info::LAYER_TYPE).as<std::string>(), "Pooling");
+    EXPECT_EQ(rt.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(), "acl_f32");
+    EXPECT_EQ(rt.at(ov::exec_model_info::OUTPUT_LAYOUTS).as<std::string>(), "acdb");
+}
+#endif
 
 class smoke_ArmAvgPoolAccumulation : public testing::Test {
 protected:

@@ -4,77 +4,24 @@
 
 #include "pooling.h"
 
-#include <memory_desc/cpu_memory_desc_utils.h>
-#include <oneapi/dnnl/dnnl_types.h>
-
-#include <algorithm>
-#include <common/utils.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <oneapi/dnnl/dnnl.hpp>
-#include <oneapi/dnnl/dnnl_common.hpp>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "cpu_memory.h"
-#include "cpu_types.h"
-#include "dnnl_extension_utils.h"
 #include "fake_quantize.h"
-#include "graph_context.h"
-#include "memory_desc/cpu_memory_desc.h"
-#include "memory_desc/dnnl_blocked_memory_desc.h"
 #include "node.h"
-#include "nodes/common/blocked_desc_creator.h"
-#include "nodes/executors/dnnl/dnnl_pooling.hpp"
-#include "nodes/executors/executor.hpp"
-#include "nodes/executors/executor_factory.hpp"
-#include "nodes/node_config.h"
-#include "onednn/iml_type_mapper.h"
-#include "openvino/core/except.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/max_pool.hpp"
-#include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
 #include "openvino/op/util/max_pool_base.hpp"
 #include "post_ops.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
 
-// to access and change C pooling primitive desc internal padding field
-
-#if defined(OV_CPU_WITH_ACL)
-#    include <arm_compute/core/CoreTypes.h>
-#    include <arm_compute/core/TensorInfo.h>
-#    include <arm_compute/core/Types.h>
-
-#    include "executors/acl/acl_utils.hpp"
-#    include "nodes/executors/acl/acl_pooling.hpp"
-#    include "nodes/executors/common/common_utils.hpp"
-#    include "utils/debug_capabilities.h"
-#endif
-
-using namespace dnnl;
-
 namespace ov::intel_cpu::node {
-namespace {
-
-#if defined(OV_CPU_WITH_ACL)
-bool needsF32AvgPool(const PoolingAttrs& attrs, const ov::element::Type& srcPrecision) {
-    // ACL CPU pooling ignores fp_mixed_precision and sums FP16 in FP16. Promote large 2D windows;
-    // keep the existing small-window paths (up to the common 3x3 window area).
-    constexpr ptrdiff_t smallWindowArea = 9;
-    return attrs.algorithm == Algorithm::PoolingAvg && srcPrecision == ov::element::f16 && attrs.kernel.size() == 2 &&
-           attrs.kernel[0] > 0 && attrs.kernel[1] > 0 && attrs.kernel[0] > smallWindowArea / attrs.kernel[1];
-}
-
-#endif
-
-}  // namespace
 
 bool Pooling::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept {
     try {
@@ -92,15 +39,11 @@ bool Pooling::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, st
             errorMessage = "Supported ops are MaxPool-1, MaxPool-8, MaxPool-14, AvgPool-1 AvgPool-14 and AvgPool-16";
             return false;
         }
-#if defined(OV_CPU_WITH_ACL)
-        if (ov::is_type_any_of<const ov::op::v8::MaxPool, const ov::op::v14::MaxPool>(op)) {
-            if (ov::as_type_ptr<const ov::op::util::MaxPoolBase>(op)->get_kernel() != ov::Shape(2, 2)) {
-                errorMessage =
-                    "Pooling indices returning source tensor coordinates is only supported for pool size 2x2";
-                return false;
-            }
+        if (const auto maxPool = ov::as_type_ptr<const ov::op::util::MaxPoolBase>(op);
+            op->get_output_size() > 1 && maxPool && !supportsPoolingIndicesKernel(maxPool->get_kernel())) {
+            errorMessage = "Pooling indices returning source tensor coordinates is only supported for pool size 2x2";
+            return false;
         }
-#endif
     } catch (...) {
         return false;
     }
@@ -135,10 +78,8 @@ Pooling::Pooling(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& 
     }
 
     if (auto maxPoolOp_v14 = ov::as_type_ptr<const ov::op::v14::MaxPool>(op)) {
-        isNotMaxPool1 = true;
         get_attributes(poolingAttrs.dilation, maxPoolOp_v14->get_dilations());
     } else if (auto maxPoolOp_v8 = ov::as_type_ptr<const ov::op::v8::MaxPool>(op)) {
-        isNotMaxPool1 = true;
         get_attributes(poolingAttrs.dilation, maxPoolOp_v8->get_dilations());
     } else if (auto maxPoolOp_v1 = ov::as_type_ptr<const ov::op::v1::MaxPool>(op)) {
         poolingAttrs.dilation.resize(poolingAttrs.kernel.size(), 1);
@@ -161,354 +102,128 @@ Pooling::Pooling(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& 
     poolingAttrs.algorithm = algorithm;
 }
 
-std::vector<memory::format_tag> Pooling::getAvailableFormatsForDims(const Shape& dims) const {
-    switch (dims.getRank()) {
-    case 0:
-    case 1:
-        return {memory::format_tag::x};
-    case 2:
-        return {memory::format_tag::nc};
-    case 3:
-        return {memory::format_tag::nCw8c,
-                memory::format_tag::nCw16c,
-                memory::format_tag::nwc,
-                memory::format_tag::ncw};
-    case 4:
-        return {memory::format_tag::nChw8c,
-                memory::format_tag::nChw16c,
-                memory::format_tag::nhwc,
-                memory::format_tag::nchw};
-    case 5:
-        return {memory::format_tag::nCdhw8c,
-                memory::format_tag::nCdhw16c,
-                memory::format_tag::ndhwc,
-                memory::format_tag::ncdhw};
-    default:
-        return {memory::format_tag::any};
-    }
+PoolingPorts Pooling::getPoolingPorts() const {
+    return {getInputShapeAtPort(0),
+            outputShapes,
+            getOriginalInputPrecisionAtPort(0),
+            getOriginalOutputPrecisions(),
+            isDynamicNode()};
 }
 
-void Pooling::initEffectiveAttributes(const Shape& inShape, const Shape& outShape) {
-    poolingAttrs.effective_pad_begin = poolingAttrs.data_pad_begin;
-    poolingAttrs.effective_pad_end.resize(poolingAttrs.data_pad_end.size());
-    poolingAttrs.effective_dilation.resize(poolingAttrs.dilation.size(), 0);
-
-    const auto& inDims = inShape.getStaticDims();
-    const auto& outDims = outShape.getStaticDims();
-
-    for (size_t i = 0; i < poolingAttrs.effective_pad_end.size(); i++) {
-        auto krn = static_cast<int>(poolingAttrs.kernel[i]);
-        auto dil = static_cast<int>(poolingAttrs.dilation[i]);
-        auto src = static_cast<int>(inDims[2 + i]);
-        auto dst = static_cast<int>(outDims[2 + i]);
-
-        poolingAttrs.effective_pad_end[i] =
-            (dst - 1) * poolingAttrs.stride[i] - (src - (1 + (krn - 1) * dil) + poolingAttrs.data_pad_begin[i]);
-        poolingAttrs.effective_dilation[i] = dil - 1;
-    }
-}
-
-Shape Pooling::getInputShapeForSelection() const {
-    const auto& parentShape = getInputShapeAtPort(0);
-    if (!isDynamicNode()) {
-        return parentShape;
-    }
-    const auto dummyShape = MemoryDescUtils::makeDummyShape(parentShape);
-    const auto& origDims = parentShape.getDims();
-    const auto& origMaxDims = parentShape.getMaxDims();
-
-    auto inDims = dummyShape.getStaticDims();
-    for (size_t i = 0; i < inDims.size() - 2; i++) {
-        if (origDims[i + 2] == Shape::UNDEFINED_DIM) {
-            inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], poolingAttrs.kernel[i]));
+PoolingShapeInfer Pooling::getPoolingShapeInfer() {
+    return [this](const Shape& input, PoolingAttrs& attrs) {
+        auto output = shapeInferGeneric({input});
+        if (attrs.auto_pad) {
+            attrs.data_pad_begin = shapeInference->get_pads_begin();
+            attrs.data_pad_end = shapeInference->get_pads_end();
         }
-    }
-    return Shape(inDims);
+        return Shape(output.front());
+    };
 }
-
-#if defined(OV_CPU_WITH_ACL)
-bool Pooling::isSupportedByAcl(const Shape& srcShape,
-                              const ov::element::Type& srcPrecision,
-                              const ov::element::Type& dstPrecision) const {
-    const auto& childShape = getOutputShapeAtPort(0);
-    // WA: we may specify any layout here (NCHW or NHWC) since both are supported by ACL
-    arm_compute::DataLayout dataLayout =
-        (srcShape.getDims().size() == 5) ? arm_compute::DataLayout::NDHWC : arm_compute::DataLayout::NCHW;
-    arm_compute::TensorInfo srcTensorInfo =
-        arm_compute::TensorInfo(shapeCast(srcShape.getDims()),
-                                1,
-                                convertToQuantizedType(precisionToAclDataType(srcPrecision)),
-                                dataLayout);
-    arm_compute::TensorInfo dstTensorInfo = arm_compute::TensorInfo(
-        shapeCast(isDynamicNode() ? MemoryDescUtils::makeDummyShape(childShape).getDims() : childShape.getDims()),
-        1,
-        convertToQuantizedType(precisionToAclDataType(dstPrecision)),
-        dataLayout);
-    arm_compute::Pooling3dLayerInfo pool3d_info;
-    arm_compute::PoolingLayerInfo pool_info;
-    VectorDims indDims;
-    if (getOriginalOutputsNumber() > 1) {
-        if (isDynamicNode()) {
-            indDims = MemoryDescUtils::makeDummyShape(getOutputShapeAtPort(1)).getDims();
-        } else {
-            indDims = getOutputShapeAtPort(1).getDims();
-        }
-    }
-
-    bool supported = AclPoolingExecutor::isSupported(srcTensorInfo,
-                                                     dstTensorInfo,
-                                                     poolingAttrs,
-                                                     srcShape.getDims().size(),
-                                                     getOriginalOutputsNumber(),
-                                                     dataLayout,
-                                                     &indDims,
-                                                     &pool_info,
-                                                     &pool3d_info,
-                                                     isDynamicNode());
-    // FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout here
-    // NEPooling3dLayer supports NDHWC only
-    if (srcShape.getDims().size() == 5) {
-        supported = false;
-        DEBUG_LOG("FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout in "
-                  "getSupportedDescriptors()");
-    }
-    return supported;
-}
-#endif
 
 void Pooling::getSupportedDescriptors() {
-    if (!descs.empty()) {
-        return;
-    }
-
     CPU_NODE_ASSERT(getParentEdges().size() == 1, "Incorrect number of input edges");
     CPU_NODE_ASSERT(!getChildEdges().empty(), "Incorrect number of output edges");
+}
 
-    ov::element::Type inputPrecision = getOriginalInputPrecisionAtPort(0);
-    ov::element::Type outputPrecision = getOriginalOutputPrecisionAtPort(0);
-
-    const auto& parentShape = getInputShapeAtPort(0);
-    const auto& childShape = getOutputShapeAtPort(0);
-    const size_t inputRank = getInputShapeAtPort(0).getRank();
-
-    inShape = getInputShapeForSelection();
-
-#if defined(OV_CPU_WITH_ACL)
-    if (needsF32AvgPool(poolingAttrs, inputPrecision)) {
-        // Use the original ACL padding for include-pad CEIL_TORCH. oneDNN's effective right/bottom
-        // padding can extend the last window's divisor beyond the actual padded input.
-        if (poolingAttrs.rounding == op::RoundingType::CEIL_TORCH && !poolingAttrs.exclude_pad) {
-            // ACL implements CEIL, not CEIL_TORCH. For dynamic shapes, require each last window to start
-            // inside the input plus begin padding for any concrete input size.
-            const bool hasStableRounding =
-                !isDynamicNode() || (!poolingAttrs.auto_pad &&
-                                     poolingAttrs.data_pad_end[0] <= poolingAttrs.kernel[0] - poolingAttrs.stride[0] &&
-                                     poolingAttrs.data_pad_end[1] <= poolingAttrs.kernel[1] - poolingAttrs.stride[1]);
-            useACL = hasStableRounding && isSupportedByAcl(inShape, inputPrecision, outputPrecision) &&
-                     isSupportedByAcl(inShape, ov::element::f32, ov::element::f32);
-            // Do not configure ACL on a dummy shape when its CEIL output can differ at runtime.
-            // The FP32 reference path uses the actual output shape and retains the original padding.
-            useCeilTorchReference = !useACL;
-        }
-        // oneDNN can also dispatch to ACL. Use FP32 descriptors so that even that path accumulates in FP32.
-        // The graph inserts any required reorders around this node; the model's inference hint is unchanged.
-        inputPrecision = ov::element::f32;
-        outputPrecision = ov::element::f32;
-        // AvgPool-16 may leave the default dilations unspecified; oneDNN needs a value for each axis.
-        if (!useACL && poolingAttrs.dilation.empty()) {
-            poolingAttrs.dilation.resize(poolingAttrs.kernel.size(), 1);
-        }
-        if (useCeilTorchReference) {
-            return;
-        }
-    } else {
-        useACL = isSupportedByAcl(inShape,
-                                  inputPrecision,
-                                  fusedWith.empty() ? outputPrecision
-                                                    : fusedWith.back()->getOriginalOutputPrecisionAtPort(0));
-    }
-#endif
-    if (useACL) {
+void Pooling::initSupportedPrimitiveDescriptors() {
+    if (!supportedPrimitiveDescriptors.empty()) {
         return;
     }
-
-    // WA: LPT transformation has WA which allows average pooling has I8/U8 output precision instead of FP32,
-    // so we explicitly set output precision as FP32
-    if (none_of(outputPrecision, ov::element::i8, ov::element::bf16, ov::element::f16)) {
-        if (getAlgorithm() == Algorithm::PoolingMax) {
-            // oneDNN supports only equal precisions for input and output
-            outputPrecision = inputPrecision;
-        } else if (getAlgorithm() == Algorithm::PoolingAvg) {
-            outputPrecision = ov::element::f32;
-        }
+    poolingContext = std::make_shared<ExecutorContext>(context, getImplPriority());
+    poolingDescriptors = discoverPoolingDescriptors(
+        poolingAttrs,
+        getPoolingPorts(),
+        poolingContext,
+        fusedWith.empty() ? ov::element::dynamic : fusedWith.back()->getOriginalOutputPrecisionAtPort(0),
+        customImplPriorities.empty(),
+        getName(),
+        getPoolingShapeInfer(),
+        [this] {
+            return *initPrimitiveAttr();
+        });
+    for (const auto& descriptor : poolingDescriptors) {
+        supportedPrimitiveDescriptors.emplace_back(descriptor.config, descriptor.requestedImpl);
     }
-    if (any_of(inputPrecision, ov::element::bf16, ov::element::f16)) {
-        outputPrecision = inputPrecision;
-    }
+}
 
-    if (!fusedWith.empty()) {
-        outputPrecision = fusedWith.back()->getOriginalOutputPrecisionAtPort(0);
-    }
+void Pooling::selectOptimalPrimitiveDescriptor() {
+    Node::selectOptimalPrimitiveDescriptor();
+    const auto* selected = getSelectedPrimitiveDescriptor();
+    CPU_NODE_ASSERT(selected, "did not set preferable primitive descriptor");
+    selectedDescriptor = &findPoolingDescriptor(poolingDescriptors, selected->getConfig());
+}
 
-    auto inputDataType = DnnlExtensionUtils::ElementTypeToDataType(inputPrecision);
-    auto outputDataType = DnnlExtensionUtils::ElementTypeToDataType(outputPrecision);
-
-    CPU_NODE_ASSERT((inputRank >= 3) && (inputRank <= 5),
-                    "Unsupported mode. Only 3D, 4D and 5D blobs are supported as input.");
-
-    initEffectiveAttributes(inShape, MemoryDescUtils::makeDummyShape(childShape));
-
-    if (any_of(inputPrecision, ov::element::i8, ov::element::u8)) {
-        //  We have to extend i8i8_pooling_fwd_t from oneDNN to support BF16 output data type
-        if (any_of(outputDataType, memory::data_type::bf16, memory::data_type::f16)) {
-            outputDataType = memory::data_type::f32;
-        }
-        // i8 layers supports only ndhwc and nhwc layouts
-        auto [in_candidate, out_candidate] = [&]() {
-            std::shared_ptr<DnnlBlockedMemoryDesc> in_candidate;
-            std::shared_ptr<DnnlBlockedMemoryDesc> out_candidate;
-            if (inputRank == 3) {
-                in_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(parentShape, inputDataType, memory::format_tag::nwc);
-                out_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(childShape, outputDataType, memory::format_tag::nwc);
-            } else if (inputRank == 4) {
-                in_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(parentShape, inputDataType, memory::format_tag::nhwc);
-                out_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(childShape, outputDataType, memory::format_tag::nhwc);
-            } else {
-                in_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(parentShape, inputDataType, memory::format_tag::ndhwc);
-                out_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(childShape, outputDataType, memory::format_tag::ndhwc);
-            }
-            return std::make_pair(in_candidate, out_candidate);
-        }();
-        createDescriptor({in_candidate}, {out_candidate});
-    } else if ((any_of(inputRank, 3U, 4U, 5U)) && parentShape.getDims()[1] == 1) {
-        // WA. We should force planar layout since it provides better performance
-        auto [in_candidate, out_candidate] = [&]() {
-            std::shared_ptr<DnnlBlockedMemoryDesc> in_candidate;
-            std::shared_ptr<DnnlBlockedMemoryDesc> out_candidate;
-            if (inputRank == 3) {
-                in_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(parentShape, inputDataType, memory::format_tag::ncw);
-                out_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(childShape, outputDataType, memory::format_tag::ncw);
-            } else if (inputRank == 4) {
-                in_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(parentShape, inputDataType, memory::format_tag::nchw);
-                out_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(childShape, outputDataType, memory::format_tag::nchw);
-            } else {
-                in_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(parentShape, inputDataType, memory::format_tag::ncdhw);
-                out_candidate =
-                    std::make_shared<DnnlBlockedMemoryDesc>(childShape, outputDataType, memory::format_tag::ncdhw);
-            }
-            return std::make_pair(in_candidate, out_candidate);
-        }();
-        createDescriptor({in_candidate}, {out_candidate});
-    } else {
-        if (none_of(inputDataType, memory::data_type::bf16, memory::data_type::f16)) {
-            inputDataType = memory::data_type::f32;
-            outputDataType = memory::data_type::f32;
-        }
-        // It doesn't support any format
-        for (auto format : getAvailableFormatsForDims(getInputShapeAtPort(0))) {
-            const auto in_candidate = std::make_shared<DnnlBlockedMemoryDesc>(parentShape, inputDataType, format);
-            const auto out_candidate = std::make_shared<DnnlBlockedMemoryDesc>(childShape, outputDataType, format);
-            createDescriptor({in_candidate}, {out_candidate});
+void Pooling::initDescriptor(const NodeConfig& config) {
+    auto* selected = getSelectedPrimitiveDescriptor();
+    if (selected) {
+        if (auto finalized = finalizePoolingDescriptor(
+                *selectedDescriptor,
+                selected->getConfig(),
+                config,
+                poolingAttrs,
+                getPoolingPorts(),
+                poolingContext,
+                getPoolingShapeInfer(),
+                [this] {
+                    return *initPrimitiveAttr();
+                },
+                getName())) {
+            selected->setConfig(*finalized);
         }
     }
 }
 
 void Pooling::prepareParams() {
-    auto* selected_pd = getSelectedPrimitiveDescriptor();
-    CPU_NODE_ASSERT(selected_pd, "did not set preferable primitive descriptor");
-
-    AttrPtr attr;
-    if (useCeilTorchReference) {
-        CPU_NODE_ASSERT(fusedWith.empty(), "Reference Pooling does not support fused operations");
-    } else if (isDynamicNode()) {
-        if (!pAttr) {
-            pAttr = initPrimitiveAttr();
-        }
-        attr = pAttr;
-    } else {
-        attr = initPrimitiveAttr();
-    }
+    auto* selected = getSelectedPrimitiveDescriptor();
+    CPU_NODE_ASSERT(selected && selectedDescriptor, "did not set preferable primitive descriptor");
     if (isDynamicNode() && poolingAttrs.auto_pad) {
         poolingAttrs.data_pad_begin = shapeInference->get_pads_begin();
         poolingAttrs.data_pad_end = shapeInference->get_pads_end();
     }
     poolingAttrs.postOps = getPostOps(fusedWith, ov::element::dynamic);
-
     const auto src = getSrcMemoryAtPort(0);
     const auto dst = getDstMemoryAtPort(0);
     CPU_NODE_ASSERT(src && src->isDefined(), "Input memory is undefined.");
     CPU_NODE_ASSERT(dst && dst->isDefined(), "Destination memory is undefined.");
-    MemoryArgs memory{{ARG_SRC, src}, {ARG_DST, dst}};
-    if (useACL && getOriginalOutputsNumber() > 1) {
-        const auto indicesEdges = getChildEdgesAtPort(1);
-        CPU_NODE_ASSERT(!indicesEdges.empty(), "Missing indices output edge");
-        memory.emplace(poolingIndicesArg, indicesEdges.front()->getMemoryPtr());
-    }
-    if (!useACL && !useCeilTorchReference) {
-        if (isDynamicNode()) {
-            initEffectiveAttributes(src->getDesc().getShape(), dst->getDesc().getShape());
-        }
-        memory.insert(postOpsArgs.begin(), postOpsArgs.end());
-    }
-
-    if (!runtimeParams) {
-        runtimeParams = std::make_shared<PoolingRuntimeParams>();
-#ifdef CPU_DEBUG_CAPS
-        runtimeParams->nodeName = getName();
-#endif
-    }
-    runtimeParams->attrs = poolingAttrs;
-    runtimeParams->requestedImpl = selected_pd->getImplementationType();
-    if (attr) {
-        runtimeParams->dnnlAttr = *attr;
-        runtimeParams->dnnlAlgorithm = useACL ? dnnl::algorithm::undef : getPoolingAlgorithm();
-    }
-
-    if (!executor) {
-        const auto& config = selected_pd->getConfig();
-        MemoryDescArgs descriptors{{ARG_SRC, config.inConfs[0].getMemDesc()},
-                                   {ARG_DST, config.outConfs[0].getMemDesc()}};
-        if (useACL && config.outConfs.size() > 1) {
-            descriptors.emplace(poolingIndicesArg, config.outConfs[1].getMemDesc());
-        }
-        // The graph has already selected the route and layout. No executor may change them.
-        const auto* implementation = useACL ? poolingAclExecutorName
-                                             : useCeilTorchReference ? poolingRefExecutorName : poolingDnnlExecutorName;
-        ExecutorFactory<PoolingExecutorAttrs> factory({runtimeParams,
-                                                       useCeilTorchReference ? nullptr : context->getScratchPad()},
-                                                      std::make_shared<ExecutorContext>(context, getImplPriority()),
-                                                      descriptors,
-                                                      {},
-                                                      implementation);
-        executor = factory.make(memory);
-    }
-    CPU_NODE_ASSERT(executor && executor->update(memory), "Supported Pooling executor is not found");
-    // Keep the graph's requested oneDNN tag even when the concrete shape requires first-PD fallback.
-    if (useACL) {
-        selected_pd->setImplementationType(executor->implType());
-    }
+    const auto impl = preparePoolingExecutor(
+        *selectedDescriptor,
+        getPoolingPorts(),
+        poolingAttrs,
+        poolingContext,
+        context,
+        getName(),
+        [this] {
+            if (!isDynamicNode()) {
+                return *initPrimitiveAttr();
+            }
+            if (!pAttr) {
+                pAttr = initPrimitiveAttr();
+            }
+            return *pAttr;
+        },
+        [this](size_t port) {
+            const auto edges = getChildEdgesAtPort(port);
+            CPU_NODE_ASSERT(!edges.empty(), "Missing Pooling output edge at port ", port);
+            return edges.front()->getMemoryPtr();
+        },
+        postOpsArgs,
+        {{ARG_SRC, src}, {ARG_DST, dst}},
+        runtimeParams,
+        executor,
+        memoryArgs);
+    selected->setImplementationType(impl);
 }
 
 void Pooling::toNumaNodeImpl(int numaNodeID) {
-    if (executor && !useACL && !useCeilTorchReference) {
+    if (executor) {
         executor->moveMemToNumaNode(numaNodeID);
     }
 }
 
 void Pooling::execute([[maybe_unused]] const dnnl::stream& strm) {
     CPU_NODE_ASSERT(executor, "doesn't have an initialized executor");
-    executor->execute();
+    executor->execute(memoryArgs);
 }
 
 void Pooling::executeDynamicImpl(const dnnl::stream& strm) {
@@ -520,234 +235,19 @@ bool Pooling::created() const {
 }
 
 bool Pooling::canFuse(const NodePtr& node) const {
-    // The oneDNN reference pooling applies a FakeQuantize fused into an average pooling twice, so the FakeQuantize
-    // stays a separate node when the pooling runs on it. A dilated pooling always does, because the x64 jit pooling
-    // does not support dilation.
-    if (std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](const ptrdiff_t d) {
-            return d != 1;
-        })) {
+    if (node->getType() != Type::FakeQuantize || node->getAlgorithm() == Algorithm::FQBinarization) {
         return false;
     }
-#if defined(OV_CPU_WITH_ACL)
-    // Keep FakeQuantize separate when promoting AvgPool or when the ACL executor cannot handle the fused node.
-    const auto srcPrecision = getOriginalInputPrecisionAtPort(0);
-    if (needsF32AvgPool(poolingAttrs, srcPrecision) ||
-        !isSupportedByAcl(getInputShapeForSelection(), srcPrecision, node->getOriginalOutputPrecisionAtPort(0))) {
+    const auto* fq = dynamic_cast<const FakeQuantize*>(node.get());
+    if (!fq) {
         return false;
     }
-    // ACL int8 pooling takes a single destination scale and zero point, so only a per-tensor FakeQuantize whose
-    // output scale/shift folds into them can be fused (see AclPoolingExecutor::init).
-    if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
-        if (fq->getBroadcastingPolicy() != FakeQuantize::BroadcastingPolicy::PerTensor ||
-            !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
-            return false;
-        }
-    }
-#endif
-    return node->getType() == Type::FakeQuantize && node->getAlgorithm() != Algorithm::FQBinarization;
-}
-
-dnnl::algorithm Pooling::getPoolingAlgorithm() const {
-    if (algorithm == Algorithm::PoolingAvg) {
-        bool not_zero_l = false;
-        for (auto lr : poolingAttrs.data_pad_begin) {
-            if (lr) {
-                not_zero_l = true;
-                break;
-            }
-        }
-        bool not_zero_r = false;
-        for (auto pr : poolingAttrs.data_pad_end) {
-            if (pr) {
-                not_zero_r = true;
-                break;
-            }
-        }
-        if (!poolingAttrs.exclude_pad && (not_zero_l || not_zero_r)) {
-            return dnnl::algorithm::pooling_avg_include_padding;
-        }
-        return dnnl::algorithm::pooling_avg_exclude_padding;
-    }
-    if (algorithm == Algorithm::PoolingMax) {
-        return dnnl::algorithm::pooling_max;
-    }
-    return dnnl::algorithm::undef;
-}
-
-dnnl::pooling_forward::primitive_desc Pooling::createDescriptorInternal(const dnnl::memory::desc& in_candidate,
-                                                                        const dnnl::memory::desc& out_candidate,
-                                                                        const dnnl::algorithm alg) {
-    auto attr = initPrimitiveAttr();
-
-    return createDnnlPoolingDescriptor(getEngine(),
-                                       in_candidate,
-                                       out_candidate,
-                                       alg,
-                                       poolingAttrs.stride,
-                                       poolingAttrs.kernel,
-                                       poolingAttrs.effective_pad_begin,
-                                       poolingAttrs.effective_pad_end,
-                                       poolingAttrs.effective_dilation,
-                                       *attr);
-}
-
-void Pooling::createDescriptor(const std::vector<MemoryDescPtr>& inputDesc,
-                               const std::vector<MemoryDescPtr>& outputDesc) {
-    auto inDesc = inputDesc[0]->isDefined() ? inputDesc[0] : inputDesc[0]->cloneWithNewDims(inShape.getStaticDims());
-    auto dnnlInDesc = MemoryDescUtils::convertToDnnlMemoryDesc(inDesc);
-    auto in_candidate = dnnlInDesc->getDnnlDesc();
-
-    auto outDesc = outputDesc[0];
-    if (!outDesc->isDefined()) {
-        auto outDims = shapeInferGeneric({Shape(inDesc->getShape().getStaticDims())});
-        outDesc = outDesc->cloneWithNewDims(outDims[0]);
-        if (poolingAttrs.auto_pad) {
-            poolingAttrs.data_pad_begin = shapeInference->get_pads_begin();
-            poolingAttrs.data_pad_end = shapeInference->get_pads_end();
-        }
-        initEffectiveAttributes(inDesc->getShape(), outDesc->getShape());
-    }
-    auto dnnlOutDesc = MemoryDescUtils::convertToDnnlBlockedMemoryDesc(*outDesc);
-    const auto& out_candidate = dnnlOutDesc.getDnnlDesc();
-
-    auto desc = createDescriptorInternal(in_candidate, out_candidate, getPoolingAlgorithm());
-
-    if (desc) {
-        descs.emplace_back(desc);
-    }
-}
-
-void Pooling::initSupportedPrimitiveDescriptors() {
-    if (!supportedPrimitiveDescriptors.empty()) {
-        return;
-    }
-
-#if defined(OV_CPU_WITH_ACL)
-    if (useCeilTorchReference) {
-        addSupportedPrimDesc({{LayoutType::ncsp, ov::element::f32, false, -1}},
-                             {{LayoutType::ncsp, ov::element::f32, false, -1}},
-                             impl_desc_type::ref_any);
-        return;
-    }
-#endif
-
-    if (useACL) {
-#if defined(OV_CPU_WITH_ACL)
-        const bool promoteAvgPool = needsF32AvgPool(poolingAttrs, getOriginalInputPrecisionAtPort(0));
-#else
-        constexpr bool promoteAvgPool = false;
-#endif
-        const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
-        auto pushDesc = [&](LayoutType format) {
-            NodeConfig config;
-            config.inConfs.resize(getParentEdges().size());
-            config.outConfs.resize(getOriginalOutputsNumber());
-
-            for (size_t i = 0; i < config.inConfs.size(); i++) {
-                const auto inputPrecision = promoteAvgPool ? ov::element::f32 : getOriginalInputPrecisionAtPort(i);
-                config.inConfs[i].setMemDesc(
-                    creatorsMap.at(format)->createSharedDesc(inputPrecision, getInputShapeAtPort(i)));
-            }
-            for (size_t i = 0; i < config.outConfs.size(); i++) {
-                auto outputPrecision = (i == 0 && !fusedWith.empty())
-                                           ? fusedWith.back()->getOriginalOutputPrecisionAtPort(0)
-                                           : getOriginalOutputPrecisionAtPort(i);
-                if (promoteAvgPool) {
-                    outputPrecision = ov::element::f32;
-                }
-                config.outConfs[i].setMemDesc(
-                    creatorsMap.at(format)->createSharedDesc(outputPrecision, getOutputShapeAtPort(i)));
-            }
-
-            supportedPrimitiveDescriptors.emplace_back(config, impl_desc_type::undef);
-        };
-
-        pushDesc(LayoutType::ncsp);
-        pushDesc(LayoutType::nspc);
-
-        return;
-    }
-
-    auto addSupportedPrimitiveDescriptor = [&](const dnnl::primitive_desc& prim_desc) {
-        std::vector<PortConfig> inConfs;
-        std::vector<PortConfig> outConfs;
-        const int inPlaceOutPort = canBeInPlace() ? 0 : -1;
-
-        for (size_t i = 0; i < descInputNumbers(); i++) {
-            auto desc = getSrcMemDesc(prim_desc, i);
-            inConfs.emplace_back(desc);
-        }
-
-        for (size_t i = 0; i < descOutputNumbers(); i++) {
-            auto desc = getDstMemDesc(prim_desc, i);
-            // PortConfig in{desc, inPlaceOutPort};
-            outConfs.emplace_back(desc, BlockedMemoryDesc::FULL_MASK, inPlaceOutPort);
-        }
-
-        // CPU plugin doesn't support second output of MaxPool-8, but anyway we should have out config for second port
-        // as stub
-        if (isNotMaxPool1) {
-            const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
-            const auto outputPrecision = outConfs.front().getMemDesc()->getPrecision();
-            auto desc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(outputPrecision, getOutputShapeAtPort(1));
-
-            outConfs.emplace_back(desc);
-        }
-
-        const NodeConfig config(inConfs, outConfs);
-        const impl_desc_type impl_type = parse_impl_name(prim_desc.impl_info_str());
-
-        supportedPrimitiveDescriptors.emplace_back(config, impl_type);
-    };
-#ifdef CPU_DEBUG_CAPS
-    {
-        if (!customImplPriorities.empty()) {
-            DEBUG_LOG("#",
-                      getName(),
-                      " customImplPriorities [",
-                      0,
-                      "/",
-                      customImplPriorities.size(),
-                      "]: ",
-                      impl_type_to_string(customImplPriorities[0]));
-        }
-    }
-#endif
-    for (auto& desc : descs) {
-        auto first_desc = dnnl::primitive_desc(DnnlExtensionUtils::clone_primitive_desc(desc.get()));
-        const bool first_match = customImplPriorities.empty();
-        DEBUG_LOG("#",
-                  getName(),
-                  ", itpd.impl_info_str(): ",
-                  desc.impl_info_str(),
-                  ", parsed imp_type: ",
-                  impl_type_to_string(parse_impl_name(desc.impl_info_str())),
-                  ", first_match: ",
-                  first_match ? "true" : "false");
-        DnnlExtensionUtils::for_each_implementation(
-            desc,
-            first_match,
-            [&](impl_desc_type implType) {
-                return contains(getImplPriority(), implType);
-            },
-            [&](dnnl::primitive_desc& desc) {
-                addSupportedPrimitiveDescriptor(desc);
-            });
-
-        // fallback. if none of the primitive types is present in the priority list just add first implementation
-        // @todo this fallback is not necessary if primitive priority list is filled correctly
-        if (supportedPrimitiveDescriptors.empty()) {
-            addSupportedPrimitiveDescriptor(first_desc);
-        }
-    }
-}
-
-void Pooling::initDescriptor(const NodeConfig& config) {
-    if (useACL) {
-        return;
-    }
-
-    Node::initDescriptor(config);
+    return canFusePooling(poolingAttrs,
+                          getPoolingPorts(),
+                          node->getOriginalOutputPrecisionAtPort(0),
+                          fq->getBroadcastingPolicy() == FakeQuantize::BroadcastingPolicy::PerTensor,
+                          fq->getOutputScale(),
+                          fq->getOutputShift());
 }
 
 Node::AttrPtr Pooling::initPrimitiveAttr() {

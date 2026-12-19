@@ -14,8 +14,8 @@
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "executor.hpp"
-#include "memory_desc/cpu_memory_desc.h"
 #include "memory_arguments.hpp"
+#include "memory_desc/cpu_memory_desc.h"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/op/util/attr_types.hpp"
 #include "post_ops.hpp"
@@ -67,9 +67,6 @@ struct PoolingExecutorAttrs {
     DnnlScratchPadPtr scratchPad;
 };
 
-inline constexpr char poolingAclExecutorName[] = "pooling_acl";
-inline constexpr char poolingDnnlExecutorName[] = "pooling_dnnl";
-inline constexpr char poolingRefExecutorName[] = "pooling_ref";
 inline constexpr int poolingIndicesArg = ARG_DST + 1;
 
 class PoolingExecutor {

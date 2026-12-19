@@ -23,6 +23,8 @@ public:
               const std::vector<MemoryPtr>& dst,
               std::unordered_map<int, MemoryPtr> postOpsArgs) override;
 
+    void execute(const IMemory& src, const IMemory& dst, const IMemory* indices);
+
     static bool isSupported(const arm_compute::TensorInfo& srcTensorInfo,
                             const arm_compute::TensorInfo& dstTensorInfo,
                             const PoolingAttrs& poolingAttrs,
