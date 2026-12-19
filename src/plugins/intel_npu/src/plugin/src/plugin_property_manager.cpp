@@ -869,6 +869,21 @@ void PluginPropertyManager::registerProperties() {
         return caching_props;
     }, readOnlySetter);
 
+    register_property(ov::intel_npu::compile_time_properties.name(),
+                      false,
+                      ov::PropertyMutability::RO,
+                      alwaysSupported,
+                      [this](const ov::AnyMap&) {
+                          std::vector<std::string> compileTimeProperties;
+                          for (const auto& [name, descriptor] : _properties) {
+                              if (_config.hasOpt(name) && _config.getOpt(name).mode() == OptionMode::CompileTime) {
+                                  compileTimeProperties.push_back(name);
+                              }
+                          }
+                          return compileTimeProperties;
+                      },
+                      readOnlySetter);
+
     register_property(ov::intel_npu::driver_version.name(), true, ov::PropertyMutability::RO, hasBackendPredicate, [this](const ov::AnyMap&) {
         OPENVINO_ASSERT(_backend != nullptr, "No available backend");
         return _backend->getDriverVersion();

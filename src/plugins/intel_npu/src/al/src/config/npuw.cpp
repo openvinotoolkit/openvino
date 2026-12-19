@@ -84,6 +84,10 @@ std::string ov::npuw::s11n::anyToString(const ov::Any& var) {
         stream.write(&str[0], str.size());
     } else if (var.is<ov::hint::PerformanceMode>()) {
         HNDL(PERFMODE, ov::hint::PerformanceMode)
+    } else if (var.is<ov::hint::Priority>()) {
+        HNDL(PRIORITY, ov::hint::Priority)
+    } else if (var.is<ov::WorkloadType>()) {
+        HNDL(WORKLOAD_TYPE, ov::WorkloadType)
     } else {
         OPENVINO_THROW("Unsupported type of ov::Any: ", var.type_info().name(), " to convert to string!");
     }
@@ -144,6 +148,10 @@ ov::Any ov::npuw::s11n::stringToAny(const std::string& var) {
         return ov::Any(ov::npuw::s11n::stringToAnyMap(val));
     } else if (type == AnyType::PERFMODE) {
         HNDL(ov::hint::PerformanceMode)
+    } else if (type == AnyType::PRIORITY) {
+        HNDL(ov::hint::Priority)
+    } else if (type == AnyType::WORKLOAD_TYPE) {
+        HNDL(ov::WorkloadType)
     } else {
         OPENVINO_THROW("Unsupported type of ov::Any to convert from string!");
     }

@@ -4,8 +4,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <map>
+#include <memory>
+#include <sstream>
+#include <string>
 
+#include "intel_npu/npuw_private_properties.hpp"
 #include "npuw/test_engine/models/model_builder.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
@@ -103,6 +108,39 @@ void skip_if_no_npu(ov::Core& core) {
     }
 }
 
+bool has_cpu(ov::Core& core) {
+    const auto devices = core.get_available_devices();
+    return std::any_of(devices.begin(), devices.end(), [](const std::string& dev) {
+        return dev.rfind("CPU", 0) == 0;
+    });
+}
+
+// The blob must be compiled with profiling, otherwise infer() throws
+ov::AnyMap make_profiled_npu_config(const std::string& devices) {
+    return {{"NPU_USE_NPUW", "YES"},
+            {"NPUW_DEVICES", devices},
+            {"NPUW_FUNCALL_FOR_ALL", "YES"},
+            {"NPUW_FOLD", "YES"},
+            {"CACHE_MODE", "OPTIMIZE_SPEED"},
+            ov::enable_profiling(true)};
+}
+
+std::stringstream compile_and_export(ov::Core& core,
+                                     const std::shared_ptr<ov::Model>& model,
+                                     const ov::AnyMap& config) {
+    std::stringstream blob;
+    auto compiled = core.compile_model(model, "NPU", config);
+    compiled.export_model(blob);
+    return blob;
+}
+
+// Checks that the model infers and reports non-empty profiling info
+void expect_infers_with_profiling(ov::CompiledModel& compiled) {
+    auto request = compiled.create_infer_request();
+    ASSERT_NO_THROW(request.infer());
+    EXPECT_FALSE(request.get_profiling_info().empty());
+}
+
 }  // namespace
 
 // FIXME: parametrize all the tests below
@@ -178,6 +216,93 @@ TEST(SerializationTestNPUW, Stress_ParallelImport) {
     }
 }
 
+// Runtime properties given to import_model() must reach the submodels and be reported by the
+// compiled model, while NPUW options, compile-time-only options and top-level-only ones are not
+// forwarded (and must not fail the import).
+// The blob is compiled with profiling, as the runtime option needs it. Without the propagation
+// the submodels are imported without PERF_COUNT and the profiling info stays empty.
+TEST(SerializationTestNPUW, ImportAppliesRuntimeProperties) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+
+    ModelBuilder mb;
+    auto model = mb.get_model_with_repeated_blocks();
+
+    const ov::AnyMap config = {{"NPU_USE_NPUW", "YES"},
+                               {"NPUW_DEVICES", "NPU"},
+                               {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                               {"NPUW_FOLD", "YES"},
+                               {"CACHE_MODE", "OPTIMIZE_SPEED"},
+                               ov::enable_profiling(true)};
+
+    std::stringstream blob;
+    {
+        auto compiled = ov_core.compile_model(model, "NPU", config);
+        ASSERT_NO_THROW(compiled.export_model(blob));
+    }
+
+    ov::CompiledModel imported;
+    const ov::AnyMap import_config = {ov::enable_profiling(true),
+                                      ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
+                                      ov::hint::num_requests(2),
+                                      {"NPUW_FOLD", "NO"},
+                                      {"NPU_TILES", "1"}};
+    ASSERT_NO_THROW(imported = ov_core.import_model(blob, "NPU", import_config));
+    EXPECT_TRUE(imported.get_property(ov::enable_profiling));
+    EXPECT_EQ(imported.get_property(ov::hint::performance_mode), ov::hint::PerformanceMode::LATENCY);
+    EXPECT_EQ(imported.get_property(ov::hint::num_requests), 2u);
+    // NPUW options are baked into the blob: the import-time override must not be applied
+    EXPECT_TRUE(imported.get_property(ov::intel_npu::npuw::partitioning::fold));
+
+    auto request = imported.create_infer_request();
+    ASSERT_NO_THROW(request.infer());
+    EXPECT_FALSE(request.get_profiling_info().empty());
+}
+
+// A model exported after an import keeps the import-time properties as its defaults,
+// in the same way as the properties given at compile time. The blob is compiled with profiling and
+// imported with it disabled, so the re-exported blob must report profiling as disabled.
+TEST(SerializationTestNPUW, ReExportKeepsImportProperties) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+
+    ModelBuilder mb;
+    auto model = mb.get_model_with_repeated_blocks();
+
+    const ov::AnyMap config = {{"NPU_USE_NPUW", "YES"},
+                               {"NPUW_DEVICES", "NPU"},
+                               {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                               {"NPUW_FOLD", "YES"},
+                               {"CACHE_MODE", "OPTIMIZE_SPEED"},
+                               ov::enable_profiling(true)};
+
+    std::stringstream blob;
+    {
+        auto compiled = ov_core.compile_model(model, "NPU", config);
+        EXPECT_TRUE(compiled.get_property(ov::enable_profiling));
+        ASSERT_NO_THROW(compiled.export_model(blob));
+    }
+
+    std::stringstream reexported;
+    {
+        ov::CompiledModel imported;
+        ASSERT_NO_THROW(imported = ov_core.import_model(blob, "NPU", {ov::enable_profiling(false)}));
+        EXPECT_FALSE(imported.get_property(ov::enable_profiling));
+        ASSERT_NO_THROW(imported.export_model(reexported));
+    }
+
+    ov::CompiledModel reimported;
+    ASSERT_NO_THROW(reimported = ov_core.import_model(reexported, "NPU"));
+    EXPECT_FALSE(reimported.get_property(ov::enable_profiling));
+
+    auto request = reimported.create_infer_request();
+    ASSERT_NO_THROW(request.infer());
+}
+
 TEST(SerializationTestNPUW, CompiledModelPhase0CompatibilityExportSucceedsWithStaticAttention) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
 
@@ -206,3 +331,151 @@ TEST(SerializationTestNPUW, CompiledModelPhase0CompatibilityRejectsCpuPinnedSubg
     }
 }
 
+// Saved runtime properties (no import-time override) must be applied to the submodels,
+// not just reported: the profiling info is empty if the children lose PERF_COUNT on import.
+TEST(SerializationTestNPUW, ImportAppliesSavedRuntimeProperties) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+
+    ModelBuilder mb;
+    auto model = mb.get_model_with_repeated_blocks();
+
+    auto blob = compile_and_export(ov_core, model, make_profiled_npu_config("NPU"));
+
+    std::stringstream reexported;
+    {
+        ov::CompiledModel imported;
+        ASSERT_NO_THROW(imported = ov_core.import_model(blob, "NPU"));
+        EXPECT_TRUE(imported.get_property(ov::enable_profiling));
+        expect_infers_with_profiling(imported);
+        ASSERT_NO_THROW(imported.export_model(reexported));
+    }
+
+    ov::CompiledModel reimported;
+    ASSERT_NO_THROW(reimported = ov_core.import_model(reexported, "NPU"));
+    EXPECT_TRUE(reimported.get_property(ov::enable_profiling));
+    expect_infers_with_profiling(reimported);
+}
+
+// A typed ov::hint::Priority (given at import or set on the compiled model) is stored as is, so it
+// must be serializable: re-export must not throw. Currently the priority saved in a blob is dropped
+// on import (see deserialize_orc_container), so a re-imported model reports the plugin default.
+TEST(SerializationTestNPUW, ReExportWithTypedPriorityOverride) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+
+    ModelBuilder mb;
+    auto model = mb.get_model_with_repeated_blocks();
+
+    auto blob = compile_and_export(ov_core, model, make_profiled_npu_config("NPU"));
+    const auto blob_str = blob.str();
+
+    // The imported model is released before the re-export is imported: the weights bank name is
+    // saved in the blob and banks are shared by name, so two live models from the same blob
+    // lineage would see duplicated weights bank uids.
+    {
+        std::stringstream reexported;
+        {
+            std::stringstream in(blob_str);
+            ov::CompiledModel imported;
+            const ov::AnyMap import_config = {ov::hint::model_priority(ov::hint::Priority::HIGH)};
+            ASSERT_NO_THROW(imported = ov_core.import_model(in, "NPU", import_config));
+            EXPECT_EQ(imported.get_property(ov::hint::model_priority), ov::hint::Priority::HIGH);
+            ASSERT_NO_THROW(imported.export_model(reexported));
+        }
+
+        ov::CompiledModel reimported;
+        ASSERT_NO_THROW(reimported = ov_core.import_model(reexported, "NPU"));
+        EXPECT_EQ(reimported.get_property(ov::hint::model_priority),
+                  ov_core.get_property("NPU", ov::hint::model_priority));
+    }
+
+    {
+        // set_property() on an imported model stores the typed value as well
+        std::stringstream reexported;
+        {
+            std::stringstream in(blob_str);
+            ov::CompiledModel imported;
+            ASSERT_NO_THROW(imported = ov_core.import_model(in, "NPU"));
+            ASSERT_NO_THROW(imported.set_property(ov::hint::model_priority(ov::hint::Priority::LOW)));
+            ASSERT_NO_THROW(imported.export_model(reexported));
+        }
+
+        ov::CompiledModel reimported;
+        ASSERT_NO_THROW(reimported = ov_core.import_model(reexported, "NPU"));
+        auto request = reimported.create_infer_request();
+        ASSERT_NO_THROW(request.infer());
+    }
+}
+
+// Checks that the NPUW_DEVICES import property is ignored (NPUW options are baked into the blob)
+// and the submodels keep following the device list saved in the blob (NPU,CPU).
+TEST(SerializationTestNPUW, ImportKeepsChildDeviceWithDevicesProperty) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+    if (!has_cpu(ov_core)) {
+        GTEST_SKIP() << "CPU plugin is not available";
+    }
+
+    // Same setup as the CPU-pinned phase-0 test, but the export compatibility check is off
+    auto config = make_phase0_decode_npu_opts();
+    config["NPUW_DEVICES"] = "NPU,CPU";
+    config["NPUW_SUBMODEL_DEVICE"] = "0:CPU";
+    config[ov::enable_profiling.name()] = true;
+
+    auto blob = compile_and_export(ov_core, build_chunked_prefill_model(), config);
+
+    const ov::AnyMap import_config = {ov::enable_profiling(true), {"NPUW_DEVICES", "NPU"}};
+    ov::CompiledModel imported;
+    ASSERT_NO_THROW(imported = ov_core.import_model(blob, "NPU", import_config));
+    auto request = imported.create_infer_request();
+    ASSERT_NO_THROW(request.infer());
+}
+
+// Checks that the NPUW_DEVICES import property is ignored (NPUW options are baked into the blob)
+// and the submodels keep following the device list saved in the blob (NPU).
+// An invalid device in the property must neither fail the import nor change the children.
+TEST(SerializationTestNPUW, ImportIgnoresInvalidDevicesProperty) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+    if (!has_cpu(ov_core)) {
+        GTEST_SKIP() << "CPU plugin is not available";
+    }
+
+    ModelBuilder mb;
+    auto blob = compile_and_export(ov_core, mb.get_model_with_repeated_blocks(), make_profiled_npu_config("NPU"));
+
+    const ov::AnyMap import_config = {ov::enable_profiling(true), {"NPUW_DEVICES", "FOO"}};
+    ov::CompiledModel imported;
+    ASSERT_NO_THROW(imported = ov_core.import_model(blob, "NPU", import_config));
+    expect_infers_with_profiling(imported);
+}
+
+// Checks that the NPUW_DEVICES import property is ignored (NPUW options are baked into the blob)
+// and the submodels keep following the device list saved in the blob (NPU).
+// A valid device that no child uses in the property must not change the children either.
+TEST(SerializationTestNPUW, ImportIgnoresDifferentDevicesProperty) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+    if (!has_cpu(ov_core)) {
+        GTEST_SKIP() << "CPU plugin is not available";
+    }
+
+    ModelBuilder mb;
+    auto blob = compile_and_export(ov_core, mb.get_model_with_repeated_blocks(), make_profiled_npu_config("NPU"));
+
+    const ov::AnyMap import_config = {ov::enable_profiling(true), {"NPUW_DEVICES", "CPU"}};
+    ov::CompiledModel imported;
+    ASSERT_NO_THROW(imported = ov_core.import_model(blob, "NPU", import_config));
+    expect_infers_with_profiling(imported);
+}
