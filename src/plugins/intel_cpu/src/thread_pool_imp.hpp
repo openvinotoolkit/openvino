@@ -25,7 +25,8 @@ public:
     explicit ThreadPool(const CpuParallel& cpu_parallel) : m_cpu_parallel(cpu_parallel) {}
 
     [[nodiscard]] int get_num_threads() const override {
-        return m_cpu_parallel.get_num_threads();
+        // oneDNN sizes per-thread scratchpad by this value, so don't report the AUTO-multiplied virtual thread count.
+        return parallel_get_max_threads();
     }
     [[nodiscard]] bool get_in_parallel() const override {
         return false;
