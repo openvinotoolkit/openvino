@@ -37,8 +37,8 @@ TEST(MegakernelManifest, ReadsTheFixture) {
     EXPECT_EQ(m.resources[0].type, ResourceType::Weight);
     EXPECT_EQ(m.resources[0].file, "layer_00.bin");
     EXPECT_EQ(m.resources[0].tensor, "wq");
-    EXPECT_EQ(m.resources[0].layer, 0);
-    EXPECT_EQ(m.resources[2].layer, 1);
+    EXPECT_EQ(m.weights[m.resources[0].weight].layer, 0);
+    EXPECT_EQ(m.weights[m.resources[2].weight].layer, 1);
     EXPECT_EQ(m.resources[1].type, ResourceType::PageDirectory);
     EXPECT_EQ(m.resources[1].name, "kv@0");
     EXPECT_EQ(m.resources[1].bytes, kMaxPages * 8u);

@@ -80,7 +80,7 @@ struct ResourceDesc {
     std::string name;  // state, page directory: what errors call it
     std::string file;  // weight: its file and tensor in the package index
     std::string tensor;
-    int layer = -1;  // weight: the index of `file` in PackageDesc::layers
+    std::size_t weight = 0;  // weight: its index in Manifest::weights
     std::uint64_t bytes = 0;
     std::optional<KvRing> ring;  // state: a ring holds what a rewind needs while the window has not moved past it
 };
@@ -96,7 +96,7 @@ struct TableImage {
 // A weight the package provides: a global (layer < 0) or a tensor of a layer file.
 struct WeightDesc {
     std::string name;
-    int layer = -1;
+    int layer = -1;  // the index of its file in PackageDesc::layers
     std::uint64_t bytes = 0;
 };
 

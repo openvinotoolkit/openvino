@@ -62,7 +62,7 @@ BoundKernel bindKernel(Package& package,
             bound.params.push_back(consts.at(p.name));
             break;
         case ParamRole::Global:
-            bound.params.push_back(package.weight(-1, p.name));
+            bound.params.push_back(package.global(p.name));
             break;
         case ParamRole::Scratch:
             bound.params.push_back(package.scratch(p.name));
@@ -92,7 +92,7 @@ TableContract::TableContract(Package& package, const Allocate& allocate)
     for (const auto& r : m.resources) {
         switch (r.type) {
         case ResourceType::Weight:
-            memory.push_back(package.weight(r.layer, r.tensor));
+            memory.push_back(package.weight(r.weight));
             break;
         case ResourceType::PageDirectory:
             directories.push_back(static_cast<std::uint32_t*>(allocate(r.bytes)));

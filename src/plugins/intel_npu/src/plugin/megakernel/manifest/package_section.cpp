@@ -51,8 +51,8 @@ void parsePackageSection(Context& ctx) {
         if (file == p.layers.end()) {
             bad("resources", "the weight " + r.file + ":" + r.tensor + " is in no file of package.layers");
         }
-        r.layer = static_cast<int>(file - p.layers.begin());
-        m.weights.push_back({r.tensor, r.layer, r.bytes});
+        r.weight = m.weights.size();
+        m.weights.push_back({r.tensor, static_cast<int>(file - p.layers.begin()), r.bytes});
     }
     if (m.longRope) {
         const auto& lr = *m.longRope;

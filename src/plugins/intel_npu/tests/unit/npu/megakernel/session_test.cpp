@@ -82,7 +82,7 @@ TEST_F(MegakernelSession, TheLayerTablePointsAtTheWeightsAndTheStateOfEveryLayer
     for (std::size_t layer = 0; layer < kLayers; ++layer) {
         EXPECT_EQ(table[layer * 5], kKindId);
         const std::uint64_t wq = table[layer * 5 + 1] | (std::uint64_t(table[layer * 5 + 2]) << 32);
-        EXPECT_EQ(wq, device().deviceAddress(loaded.package->weight(static_cast<int>(layer), "wq")))
+        EXPECT_EQ(wq, device().deviceAddress(weightOf(*loaded.package, static_cast<int>(layer), "wq")))
             << "layer " << layer;
         EXPECT_GT(wq, 0xFFFFFFFFull) << "the high word is written";
         const std::uint64_t kv = table[layer * 5 + 3] | (std::uint64_t(table[layer * 5 + 4]) << 32);
@@ -592,7 +592,7 @@ protected:
         return row[first] | (std::uint64_t(row[first + 1]) << 32);
     }
     std::uint64_t weightAddress(int layer, const char* name) {
-        return device().deviceAddress(loaded.package->weight(layer, name));
+        return device().deviceAddress(weightOf(*loaded.package, layer, name));
     }
     void fill(std::size_t n, std::size_t pos) {
         const auto tokens = ids(static_cast<std::uint32_t>(pos), n);

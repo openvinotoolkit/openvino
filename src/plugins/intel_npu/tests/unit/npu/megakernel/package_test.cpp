@@ -54,25 +54,25 @@ TEST(MegakernelPackage, LoadsEveryWeightIntoItsOwnMemory) {
         }
         return true;
     };
-    EXPECT_TRUE(filled(package.weight(-1, "embed"), kWeightBytes, weightFill(-1, "embed")));
-    EXPECT_TRUE(filled(package.weight(0, "wq"), kWeightBytes, weightFill(0, "wq")));
-    EXPECT_TRUE(filled(package.weight(1, "wq"), kWeightBytes, weightFill(1, "wq")));
-    EXPECT_NE(static_cast<const void*>(package.weight(0, "wq")), static_cast<const void*>(package.weight(1, "wq")));
-    EXPECT_NE(loaded.device->deviceAddress(package.weight(0, "wq")),
-              loaded.device->deviceAddress(package.weight(1, "wq")));
+    EXPECT_TRUE(filled(weightOf(package, -1, "embed"), kWeightBytes, weightFill(-1, "embed")));
+    EXPECT_TRUE(filled(weightOf(package, 0, "wq"), kWeightBytes, weightFill(0, "wq")));
+    EXPECT_TRUE(filled(weightOf(package, 1, "wq"), kWeightBytes, weightFill(1, "wq")));
+    EXPECT_NE(static_cast<const void*>(weightOf(package, 0, "wq")), static_cast<const void*>(weightOf(package, 1, "wq")));
+    EXPECT_NE(loaded.device->deviceAddress(weightOf(package, 0, "wq")),
+              loaded.device->deviceAddress(weightOf(package, 1, "wq")));
 }
 
 TEST(MegakernelPackage, AWeightTheKernelsDoNotReadIsRefusedByName) {
     TempPackage dir;
     const auto loaded = load(dir);
     EXPECT_THAT(refusal([&] {
-                    loaded.package->weight(0, "nope");
+                    loaded.package->global("nope");
                 }),
-                HasSubstr("no weight nope for layer 0"));
+                HasSubstr("no global nope"));
     EXPECT_THAT(refusal([&] {
-                    loaded.package->weight(5, "wq");
+                    loaded.package->weight(99);
                 }),
-                HasSubstr("no weight wq for layer 5"));
+                HasSubstr("no weight 99"));
     EXPECT_THAT(refusal([&] {
                     loaded.package->scratch("nope");
                 }),

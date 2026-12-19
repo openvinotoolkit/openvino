@@ -43,8 +43,10 @@ public:
     const std::shared_ptr<GraphKernel>& kernel(std::size_t index) const {
         return m_kernels[index];
     }
-    // A weight of a layer (layer < 0: a global).
-    std::uint8_t* weight(int layer, const std::string& name) const;
+    // The memory of Manifest::weights[index].
+    std::uint8_t* weight(std::size_t index) const;
+    // A global weight by name.
+    std::uint8_t* global(const std::string& name) const;
     // The long table of pipeline.long_rope; null without it.
     void* longRopeTable() const {
         return m_longRope;
@@ -78,8 +80,8 @@ private:
     Manifest m_manifest;
     std::unique_ptr<GraphDevice> m_device;  // before the kernels: they are compiled on it
     std::vector<std::shared_ptr<GraphKernel>> m_kernels;
-    std::map<std::pair<int, std::string>, std::uint8_t*> m_weights;
     std::vector<std::uint8_t*> m_weightPointers;  // per Manifest::weights entry
+    std::map<std::string, std::uint8_t*> m_globals;
     std::map<std::string, void*> m_scratch;
     void* m_longRope = nullptr;
     std::mutex m_launchMutex;

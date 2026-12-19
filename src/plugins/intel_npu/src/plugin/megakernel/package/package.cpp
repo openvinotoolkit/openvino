@@ -93,7 +93,9 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
         auto* base = static_cast<std::uint8_t*>(m_device->allocate(arenaBytes[s]));
         for (; w < m.weights.size() && m.weights[w].layer == scopes[s]; ++w) {
             m_weightPointers[w] = base + offsets[w];
-            m_weights[{m.weights[w].layer, m.weights[w].name}] = m_weightPointers[w];
+            if (m.weights[w].layer < 0) {
+                m_globals[m.weights[w].name] = m_weightPointers[w];
+            }
         }
     }
     loadWeightFiles(directory, m, m_weightPointers);
@@ -129,9 +131,14 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
     }
 }
 
-std::uint8_t* Package::weight(int layer, const std::string& name) const {
-    const auto it = m_weights.find({layer, name});
-    OPENVINO_ASSERT(it != m_weights.end(), "Megakernel: no weight ", name, " for layer ", layer);
+std::uint8_t* Package::weight(std::size_t index) const {
+    OPENVINO_ASSERT(index < m_weightPointers.size(), "Megakernel: no weight ", index);
+    return m_weightPointers[index];
+}
+
+std::uint8_t* Package::global(const std::string& name) const {
+    const auto it = m_globals.find(name);
+    OPENVINO_ASSERT(it != m_globals.end(), "Megakernel: no global ", name);
     return it->second;
 }
 

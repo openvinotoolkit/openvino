@@ -459,6 +459,17 @@ inline Loaded load(const TempPackage& dir) {
     return loaded;
 }
 
+// The memory of the weight `name` of file `layer` (-1: a global).
+inline std::uint8_t* weightOf(const Package& package, int layer, const std::string& name) {
+    const auto& weights = package.manifest().weights;
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        if (weights[i].layer == layer && weights[i].name == name) {
+            return package.weight(i);
+        }
+    }
+    throw std::runtime_error("no weight " + name + " in file " + std::to_string(layer));
+}
+
 inline std::vector<std::uint32_t> ids(std::uint32_t first, std::size_t n) {
     std::vector<std::uint32_t> ids(n);
     for (std::size_t i = 0; i < n; ++i) {
