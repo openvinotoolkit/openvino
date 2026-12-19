@@ -265,7 +265,10 @@ def get_numpy_tensors(numpy_paths: list[str], info: AppInputInfo, batch_sizes: l
                 else:
                     try:
                         if info.layout.has_name("N"):
-                            numpy_arrays[[None] * info.layout.get_index_by_name("N") + [b]] = numpy_arr[b]
+                            n_index = info.layout.get_index_by_name("N")
+                            n_axis_slice = [slice(None)] * len(shape)
+                            n_axis_slice[n_index] = b
+                            numpy_arrays[tuple(n_axis_slice)] = numpy_arr[tuple(n_axis_slice)]
                         else:
                             numpy_arrays = numpy_arr
                     except ValueError:
@@ -306,7 +309,15 @@ def get_binary_tensors(binary_paths: list[str], info: AppInputInfo, batch_sizes:
                     raise Exception(
                         f"File {binary_filename} contains {binary_file_bit_size} bites but model expects {blob_bit_size}")
                 from_file = np.fromfile(binary_filename, dtype)
-                if info.layout.has_name("N"):
+                if info.layout.has_name("N") and info.element_type.bitwidth >= 8:
+                    n_index = info.layout.get_index_by_name("N")
+                    # np.fromfile returns a flat 1-D array: restore the tensor shape and
+                    # take item b along the layout's batch axis, mirroring the numpy path.
+                    n_axis_slice = [slice(None)] * len(shape)
+                    n_axis_slice[n_index] = b
+                    binaries[tuple(n_axis_slice)] = from_file.reshape(shape)[tuple(n_axis_slice)]
+                elif info.layout.has_name("N"):
+                    # Types under 8 bits are packed in uint8 and keep the previous assignment.
                     binaries[[None] * info.layout.get_index_by_name("N") + [b]] = from_file[b]
                 else:
                     binaries = from_file
