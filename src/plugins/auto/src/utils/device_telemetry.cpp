@@ -36,6 +36,28 @@ constexpr const char* k_dtt_epo_status_path = "Platform.Features.DTT.Policy.EPO.
 constexpr const char* k_dtt_current_gear_path = "Platform.Features.DTT.Policy.EPO.CurrentGear";
 constexpr const char* k_dtt_gear_changed_path = "Platform.Features.DTT.Policy.EPO.OnEpoGearChanged";
 
+// The IPF C wrapper runs the full provider query before it reports the required buffer size, so
+// probing the length with a null buffer costs a complete round trip and throws the value away
+// (measured: probe 0.680 ms == fetch 0.687 ms). Start with a buffer that already covers every node
+// AUTO reads here (the AISelector snapshot is ~136 B, the DTT root node ~1 kB) to fetch the data in
+// one round trip, and keep the size-reported retry as the fallback path.
+constexpr size_t k_ipf_initial_buffer_size = 4096;
+// A retried query re-samples the node, so the payload may come back slightly longer; grow with a
+// margin instead of the exact reported size to avoid one more round trip.
+constexpr size_t k_ipf_retry_buffer_margin = 256;
+// The reported size comes from an external service, so bound it instead of allocating it blindly.
+constexpr size_t k_ipf_max_buffer_size = 1024 * 1024;
+constexpr int k_ipf_max_query_attempts = 3;
+
+// The IPF framework hosts every provider in a separate process by default and each node read
+// crosses an IPC boundary. Asking the client framework to run the providers inside this process
+// instead (disable_provider_isolation, format recommended by the IPF team) measured median
+// 1.07 ms -> 0.47 ms on IPF 2.5.10201 and 0.17 ms on the optimized 2.5.10588 service. Framework
+// or driver combinations which reject the config are handled by falling back to the default
+// creation below, so the worst case stays the current behavior.
+constexpr const char k_ipf_provider_config[] =
+    R"({"schema_type": "provider_config", "schema_revision": 3, "body": {"disable_provider_isolation": true}})";
+
 void gear_changed_callback(const char* path, const char* event, void* context);
 
 namespace {
@@ -143,7 +165,16 @@ public:
     }
 
     Impl() {
-        const ipf_err_t status = IpfCreate(nullptr, &m_handle);
+        ipf_err_t status = IpfCreate(k_ipf_provider_config, &m_handle);
+        if (status != IpfError::IPF_ERR_OK) {
+            // Older frameworks reject this config; keep the previous isolated creation as the
+            // fallback so telemetry still works wherever the in-process mode is unavailable.
+            LOG_DEBUG_TAG("TelemetryClient: IpfCreate(provider_config) failed: %s: %s, retrying with defaults",
+                          ipf_ef_error_str(status),
+                          IpfGetLastErrorMessage());
+            m_handle = nullptr;
+            status = IpfCreate(nullptr, &m_handle);
+        }
         if (status != IpfError::IPF_ERR_OK) {
             m_handle = nullptr;
             LOG_WARNING_TAG("TelemetryClient: IPF ClientApi initialization failed: %s: %s",
@@ -276,36 +307,48 @@ private:
 
     using IpfQueryFn = ipf_err_t (*)(void*, const char*, char*, size_t*);
 
-    // Query IPF node/value data with the two-call buffer-size protocol.
+    // Query IPF node/value data. The first attempt already passes a buffer that is large enough in
+    // practice (k_ipf_initial_buffer_size), so the payload is returned by a single query. Probing
+    // with a null buffer is not a cheap length lookup: IpfGetNode()/IpfGetValue() execute the whole
+    // query and only afterwards report the required size in len (including the terminating NUL),
+    // discarding what they just fetched. Growing on demand therefore stays the fallback.
     std::string query_ipf_string(IpfQueryFn query_fn, const char* path) {
-        size_t len = 0;
-        ipf_err_t status = query_fn(m_handle, path, nullptr, &len);
-        if (status != IpfError::IPF_ERR_BUFFERTOOSMALL) {
-            // IpfGetLastErrorMessage() is only meaningful for a real failure; do not report it otherwise.
-            LOG_WARNING_TAG("TelemetryClient: IPF query(%s) size query failed: %s: %s",
-                            path,
-                            ipf_ef_error_str(status),
-                            IpfGetLastErrorMessage());
-            return {};
+        size_t capacity = k_ipf_initial_buffer_size;
+        for (int attempt = 1; attempt <= k_ipf_max_query_attempts; ++attempt) {
+            std::vector<char> buf(capacity);
+            size_t len = capacity;
+            const ipf_err_t status = query_fn(m_handle, path, buf.data(), &len);
+            if (status == IpfError::IPF_ERR_OK) {
+                std::string result(buf.data(), len);
+                if (!result.empty() && result.back() == '\0') {
+                    // len counts the terminating NUL the wrapper appends to the value
+                    result.pop_back();
+                }
+                return result;
+            }
+            if (status != IpfError::IPF_ERR_BUFFERTOOSMALL) {
+                // IpfGetLastErrorMessage() is only meaningful for a real failure; do not report it otherwise.
+                LOG_WARNING_TAG("TelemetryClient: IPF query(%s) failed: %s: %s",
+                                path,
+                                ipf_ef_error_str(status),
+                                IpfGetLastErrorMessage());
+                return {};
+            }
+            if (len == 0 || len > k_ipf_max_buffer_size) {
+                LOG_WARNING_TAG("TelemetryClient: IPF query(%s) reported an implausible buffer size (%zu)", path, len);
+                return {};
+            }
+            LOG_DEBUG_TAG("TelemetryClient: IPF query(%s) attempt %d: buffer of %zu is too small, retrying with %zu",
+                          path,
+                          attempt,
+                          capacity,
+                          len + k_ipf_retry_buffer_margin);
+            capacity = len + k_ipf_retry_buffer_margin;
         }
-        if (len == 0) {
-            LOG_WARNING_TAG("TelemetryClient: IPF query(%s) returned an empty value", path);
-            return {};
-        }
-        std::vector<char> buf(len);
-        status = query_fn(m_handle, path, buf.data(), &len);
-        if (status != IpfError::IPF_ERR_OK) {
-            LOG_WARNING_TAG("TelemetryClient: IPF query(%s) failed: %s: %s",
-                            path,
-                            ipf_ef_error_str(status),
-                            IpfGetLastErrorMessage());
-            return {};
-        }
-        std::string result(buf.data(), len);
-        if (!result.empty() && result.back() == '\0') {
-            result.pop_back();
-        }
-        return result;
+        LOG_WARNING_TAG("TelemetryClient: IPF query(%s) did not fit into a buffer after %d attempts",
+                        path,
+                        k_ipf_max_query_attempts);
+        return {};
     }
 
     std::string get_node(const char* path) {
