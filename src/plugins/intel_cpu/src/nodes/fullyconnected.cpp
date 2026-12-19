@@ -5,6 +5,7 @@
 #include "fullyconnected.h"
 
 #include <algorithm>
+#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -664,6 +665,63 @@ static bool useSparseWeightsDecompression(const NodePtr& weightsInput,
     return sparseRate >= minSparseRate;
 }
 
+static std::vector<float> sliceTensorParallelChannels(const std::vector<float>& values,
+                                                      const size_t expectedChannels,
+                                                      const size_t wRank,
+                                                      const size_t wSize) {
+    if (values.size() <= 1U) {
+        return values;
+    }
+
+    OPENVINO_ASSERT(values.size() == expectedChannels && expectedChannels >= wSize && wRank < wSize,
+                    "Invalid tensor parallel channel partition: size=",
+                    values.size(),
+                    ", expected=",
+                    expectedChannels,
+                    ", w_rank=",
+                    wRank,
+                    ", w_size=",
+                    wSize);
+
+    const size_t chunkSize = expectedChannels / wSize;
+    const size_t start = wRank * chunkSize;
+    const size_t count = (wRank + 1U == wSize) ? (expectedChannels - start) : chunkSize;
+    return {values.begin() + static_cast<std::ptrdiff_t>(start),
+            values.begin() + static_cast<std::ptrdiff_t>(start + count)};
+}
+
+static FCAttrs makeTensorParallelAttrs(const FCAttrs& attrs,
+                                       const FCTensorParallelConfig& tpCfg,
+                                       const size_t expectedChannels) {
+    FCAttrs tpAttrs = attrs;
+    const auto wSize = static_cast<size_t>(tpCfg.w_size);
+    const auto wRank = static_cast<size_t>(tpCfg.w_rank);
+
+    tpAttrs.dqScales = sliceTensorParallelChannels(attrs.dqScales, expectedChannels, wRank, wSize);
+    for (auto& postOp : tpAttrs.postOps) {
+        if (const auto* const fq = std::any_cast<FakeQuantizePostOp>(&postOp)) {
+            postOp = std::make_any<FakeQuantizePostOp>(
+                fq->type(),
+                sliceTensorParallelChannels(fq->cropLow(), expectedChannels, wRank, wSize),
+                sliceTensorParallelChannels(fq->cropHigh(), expectedChannels, wRank, wSize),
+                sliceTensorParallelChannels(fq->inputScale(), expectedChannels, wRank, wSize),
+                sliceTensorParallelChannels(fq->inputShift(), expectedChannels, wRank, wSize),
+                sliceTensorParallelChannels(fq->outputScale(), expectedChannels, wRank, wSize),
+                sliceTensorParallelChannels(fq->outputShift(), expectedChannels, wRank, wSize),
+                fq->levels(),
+                fq->isInputLowBroadcast(),
+                fq->isOutputHighBroadcast());
+        } else if (const auto* const ss = std::any_cast<ScaleShiftPostOp>(&postOp)) {
+            postOp = std::make_any<ScaleShiftPostOp>(
+                ss->type(),
+                sliceTensorParallelChannels(ss->scales(), expectedChannels, wRank, wSize),
+                sliceTensorParallelChannels(ss->shifts(), expectedChannels, wRank, wSize));
+        }
+    }
+
+    return tpAttrs;
+}
+
 void FullyConnected::initSupportedPrimitiveDescriptors() {
     attrs.sparseWeights = useSparseWeightsDecompression(getParentEdgeAt(WEIGHTS)->getParent(),
                                                         getOriginalInputPrecisionAtPort(DATA),
@@ -755,11 +813,25 @@ void FullyConnected::needSplitMemoryForTensorParallel() {
         }
         memory[ARG_BIAS] = tp_cfg.cached_splited_bias;
         // dst
-        memory[ARG_DST] = getDstMemoryAtPort(0);
         tp_cfg.cached_dst = split_horizontal(context->getEngine(), dst, -1, tp_cfg.w_rank, tp_cfg.w_size, false);
+        memory[ARG_DST] = tp_cfg.cached_dst;
 
         if (auto it = memory.find(ARG_DST | ARG_ATTR_SCALES); it != memory.end()) {
             it->second = split_horizontal(context->getEngine(), it->second, 0, tp_cfg.w_rank, tp_cfg.w_size);
+        }
+
+        if (auto it = memory.find(ARG_DST_DEQ_SCALE); it != memory.end()) {
+            const auto& deqShape = it->second->getShape();
+            const auto& deqDims = deqShape.getDims();
+            const auto fullOC = wgt->getShape().getDims()[0];
+            if (!deqDims.empty() && deqShape.getElementsCount() > 1U) {
+                CPU_NODE_ASSERT(deqDims.back() == fullOC && deqShape.getElementsCount() == fullOC,
+                                "Invalid tensor parallel ARG_DST_DEQ_SCALE shape: ",
+                                deqShape.toString(),
+                                ", expected scalar or per-channel OC=",
+                                fullOC);
+                it->second = split_horizontal(context->getEngine(), it->second, -1, tp_cfg.w_rank, tp_cfg.w_size);
+            }
         }
 
         if (auto it = memory.find(ARG_WEI | ARG_ATTR_SCALES); it != memory.end()) {
@@ -824,7 +896,12 @@ void FullyConnected::createPrimitive() {
     needSplitMemoryForTensorParallel();
     // @todo should we preconfigure only for dynamic shapes?
     // Since for static shapes primitive is created in scope of compile_model() anyway
-    executor = factory->make(memory);
+    if (tp_cfg.enable_tensor_parallel) {
+        const auto fullOC = getSrcMemoryAtPort(WEIGHTS)->getShape().getDims()[0];
+        executor = factory->make(memory, makeTensorParallelAttrs(attrs, tp_cfg, fullOC));
+    } else {
+        executor = factory->make(memory);
+    }
 
     Node::createPrimitive();
 }
