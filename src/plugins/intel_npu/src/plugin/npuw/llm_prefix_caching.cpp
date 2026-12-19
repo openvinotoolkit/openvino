@@ -4,6 +4,8 @@
 
 #include "llm_prefix_caching.hpp"
 
+#include <algorithm>
+
 #include "infer_request_utils.hpp"
 #include "llm_infer_request.hpp"
 #include "logging.hpp"
@@ -14,7 +16,9 @@
 namespace ov {
 namespace npuw {
 
-bool KVBlock::add_block(const std::vector<uint64_t>& token_hashes, const KVData& kv_tensors) {
+bool KVBlock::add_block(const std::vector<uint64_t>& token_hashes,
+                        const KVData& kv_tensors,
+                        const KVData& lincache_tensors) {
     // Check input validity
     if (token_hashes.empty()) {
         return false;
@@ -27,6 +31,7 @@ bool KVBlock::add_block(const std::vector<uint64_t>& token_hashes, const KVData&
 
     m_token_hashes = token_hashes;
     m_kv_data = kv_tensors;
+    m_lincache_data = lincache_tensors;
     m_is_full = (token_hashes.size() == m_block_size);
 
     // Compute the block's hash value
@@ -366,6 +371,16 @@ void PrefixCachingHelper::create_name_mapping() {
     for (std::size_t i = LLMInferRequest::layer_ids::kStartOutputKVCacheLayers; i < prefill_compiled->outputs().size();
          ++i) {
         const auto& output_name = prefill_compiled->outputs()[i].get_any_name();
+        if (ov::npuw::util::matchLinCacheString(output_name, "present")) {
+            std::string lincache_in_name = std::regex_replace(output_name, present_regex, "past");
+            if (m_request.m_prefill_in_ports.find(lincache_in_name) == m_request.m_prefill_in_ports.end()) {
+                LOG_DEBUG("Input name " << lincache_in_name << " not found in prefill inputs. Skipping.");
+                continue;
+            }
+            m_lincache_input_name_map[output_name] = std::move(lincache_in_name);
+            continue;
+        }
+
         std::string input_name = std::regex_replace(output_name, present_regex, "past_key_values");
         if (m_request.m_prefill_in_ports.find(input_name) == m_request.m_prefill_in_ports.end()) {
             LOG_DEBUG("Input name " << input_name << " doesn't contain kv cache. Skipping.");
@@ -426,6 +441,7 @@ std::vector<std::shared_ptr<KVBlock>> PrefixCachingHelper::find_cached_blocks(
         // At least we should infer "1" token to generate "logit"
         if (restored_token_num == actual_token_num) {
             cached_blocks.pop_back();  // Remove the last block
+            restored_token_num -= block_size;
             break;
         }
     }
@@ -453,6 +469,7 @@ std::vector<std::shared_ptr<KVBlock>> PrefixCachingHelper::find_cached_blocks(
 void PrefixCachingHelper::copy_cached_kv_data(const std::vector<std::shared_ptr<KVBlock>>& cached_blocks) {
     auto& kvcache_desc = m_request.m_npuw_llm_compiled_model->m_kvcache_desc;
     const uint64_t block_size = m_request.m_npuw_llm_compiled_model->m_prefix_caching_block_size;
+    const uint64_t restored_token_num = cached_blocks.size() * block_size;
 
     ov::parallel_for(cached_blocks.size(), [&](size_t block_idx) {
         const auto& block = cached_blocks[block_idx];
@@ -471,9 +488,46 @@ void PrefixCachingHelper::copy_cached_kv_data(const std::vector<std::shared_ptr<
                     : kvcache_desc.dim;
 
             auto kv_dst_tensor = m_request.m_prefill_request->get_tensor(m_request.m_prefill_in_ports.at(kv_in_name));
-            auto kv_dst_slice = ov::npuw::util::view(kv_dst_tensor, kv_dim, token_start, block_size);
-            ov::npuw::util::copy_tensor_by_dim(kv_tensor, kv_dst_slice, kv_dim, kv_dim);
+            if (ov::npuw::util::is_swa_kv_cache_name(kv_in_name)) {
+                // Window-shrunk SWA past KV holds at most `capacity` (window_size) most recent tokens,
+                // stored left-aligned at [0, min(restored_token_num, capacity)).
+                const uint64_t capacity = static_cast<uint64_t>(kv_dst_tensor->get_shape()[kv_dim]);
+                const uint64_t keep_start = (restored_token_num > capacity) ? (restored_token_num - capacity) : 0u;
+                const uint64_t overlap_start = std::max<uint64_t>(token_start, keep_start);
+                const uint64_t overlap_end = std::min<uint64_t>(token_start + block_size, restored_token_num);
+                if (overlap_start >= overlap_end) {
+                    continue;  // Block falls entirely outside the SWA window
+                }
+                const uint64_t src_offset = overlap_start - token_start;
+                const uint64_t dst_offset = overlap_start - keep_start;
+                const uint64_t copy_len = overlap_end - overlap_start;
+                auto kv_src_slice = ov::npuw::util::view(kv_tensor, kv_dim, src_offset, copy_len);
+                auto kv_dst_slice = ov::npuw::util::view(kv_dst_tensor, kv_dim, dst_offset, copy_len);
+                ov::npuw::util::copy_tensor_by_dim(kv_src_slice, kv_dst_slice, kv_dim, kv_dim);
+            } else {
+                auto kv_dst_slice = ov::npuw::util::view(kv_dst_tensor, kv_dim, token_start, block_size);
+                ov::npuw::util::copy_tensor_by_dim(kv_tensor, kv_dst_slice, kv_dim, kv_dim);
+            }
         }
+    });
+}
+
+void PrefixCachingHelper::copy_cached_lincache_data(const std::shared_ptr<KVBlock>& last_block) {
+    if (m_lincache_input_name_map.empty() || !last_block) {
+        return;
+    }
+
+    const KVData& lincache_data = last_block->get_block_lincache_data();
+    OPENVINO_ASSERT(!lincache_data.empty(),
+                    "PrefixCache: restored chunk-boundary block is missing linear/conv state snapshot.");
+
+    ov::parallel_for(lincache_data.size(), [&](size_t idx) {
+        const auto& out_name = lincache_data[idx].first;
+        const auto& src_tensor = lincache_data[idx].second;
+        const auto& in_name = m_lincache_input_name_map.at(out_name);
+        auto dst_tensor = m_request.m_prefill_request->get_tensor(m_request.m_prefill_in_ports.at(in_name));
+        NPUW_ASSERT(dst_tensor._ptr && "null destination lincache tensor during prefix cache restore");
+        src_tensor->copy_to(dst_tensor._ptr);
     });
 }
 
@@ -482,8 +536,12 @@ uint64_t PrefixCachingHelper::restore_blocks(const ov::SoPtr<ov::ITensor>& input
     // Find all cached blocks first
     auto cached_blocks = find_cached_blocks(input_ids, prompt_hashes);
 
-    // Copy KV data from cached blocks to prefill request
-    copy_cached_kv_data(cached_blocks);
+    if (!cached_blocks.empty()) {
+        // Copy KV data from cached blocks to prefill request
+        copy_cached_kv_data(cached_blocks);
+        // Restore linear/conv state snapshot from the chunk-aligned boundary block
+        copy_cached_lincache_data(cached_blocks.back());
+    }
 
     // Calculate total restored token number
     const uint64_t block_size = m_request.m_npuw_llm_compiled_model->m_prefix_caching_block_size;
@@ -516,12 +574,18 @@ void PrefixCachingHelper::store_blocks(size_t chunk_size,
     const uint64_t chunk_prompt_len = m_request.m_npuw_llm_compiled_model->m_prefill_chunk_size;
     size_t offset = chunk_size < chunk_prompt_len ? chunk_prompt_len - chunk_size : 0;
 
-    const size_t num_kv_layers =
-        prefill_compiled->outputs().size() - LLMInferRequest::layer_ids::kStartOutputKVCacheLayers;
-    std::vector<bool> is_value_tensor(prefill_compiled->outputs().size(), false);
+    std::vector<std::pair<std::string, bool>> kv_outputs;
+    kv_outputs.reserve(m_cached_input_name_map.size());
+    std::vector<std::string> lincache_outputs;
+    lincache_outputs.reserve(m_lincache_input_name_map.size());
     for (std::size_t i = LLMInferRequest::layer_ids::kStartOutputKVCacheLayers; i < prefill_compiled->outputs().size();
          ++i) {
-        is_value_tensor[i] = (prefill_compiled->outputs()[i].get_any_name().find("value") != std::string::npos);
+        const auto& output_name = prefill_compiled->outputs()[i].get_any_name();
+        if (m_cached_input_name_map.find(output_name) != m_cached_input_name_map.end()) {
+            kv_outputs.emplace_back(output_name, output_name.find("value") != std::string::npos);
+        } else if (m_lincache_input_name_map.find(output_name) != m_lincache_input_name_map.end()) {
+            lincache_outputs.push_back(output_name);
+        }
     }
 
     for (size_t block_start = offset; block_start < chunk_prompt_len; block_start += block_size) {
@@ -538,14 +602,10 @@ void PrefixCachingHelper::store_blocks(size_t chunk_size,
 
         // Allocate KV cache tensors for this block
         auto kvcache_data = KVData();
-        kvcache_data.reserve(num_kv_layers);
+        kvcache_data.reserve(kv_outputs.size());
 
-        for (std::size_t i = LLMInferRequest::layer_ids::kStartOutputKVCacheLayers;
-             i < prefill_compiled->outputs().size();
-             ++i) {
-            const auto& output_name = prefill_compiled->outputs()[i].get_any_name();
-
-            const auto& kv_dim = (is_value_tensor[i] && kvcache_desc.v_tensors_transposed_pre) ? 3u : kvcache_desc.dim;
+        for (const auto& [output_name, is_value] : kv_outputs) {
+            const auto& kv_dim = (is_value && kvcache_desc.v_tensors_transposed_pre) ? 3u : kvcache_desc.dim;
 
             auto kv_src_tensor = m_request.m_prefill_request->get_tensor(m_request.m_prefill_out_ports.at(output_name));
             auto kv_src_slice = ov::npuw::util::view(kv_src_tensor, kv_dim, block_start, block_size);
@@ -558,10 +618,25 @@ void PrefixCachingHelper::store_blocks(size_t chunk_size,
             kvcache_data.emplace_back(output_name, new_kv_tensor);
         }
 
+        // Snapshot linear/conv recurrent states at the chunk-ending block (restoration always aligns
+        // down to chunk_size boundaries, so the last restored block is guaranteed to carry this snapshot).
+        auto lincache_data = KVData();
+        if (!lincache_outputs.empty() && (block_start + block_size == chunk_prompt_len)) {
+            lincache_data.reserve(lincache_outputs.size());
+            for (const auto& output_name : lincache_outputs) {
+                auto src_tensor =
+                    m_request.m_prefill_request->get_tensor(m_request.m_prefill_out_ports.at(output_name));
+                auto new_tensor =
+                    ov::get_tensor_impl(ov::Tensor(src_tensor->get_element_type(), src_tensor->get_shape()));
+                src_tensor->copy_to(new_tensor._ptr);
+                lincache_data.emplace_back(output_name, new_tensor);
+            }
+        }
+
         // Create KVBlock and store in cache
         auto block = std::make_shared<KVBlock>(block_size);
         block->set_token_start(token_idx - block_size);
-        block->add_block(token_hashes, kvcache_data);
+        block->add_block(token_hashes, kvcache_data, lincache_data);
 
         uint64_t prev_block_hash = 0;
         if (block->get_token_start() > 0) {
