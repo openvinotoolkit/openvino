@@ -5,7 +5,11 @@
 #include "openvino/xml_util/xml_serialize_util.hpp"
 
 #include <functional>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <pugixml.hpp>
+#include <sstream>
 #include <string_view>
 
 #include "openvino/core/descriptor_tensor.hpp"
@@ -35,6 +39,14 @@
 namespace ov::util {
 
 namespace {
+void set_double_attribute(pugi::xml_attribute attr, double value) {
+    // IR floating-point attributes always use a decimal point.
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
+    attr.set_value(stream.str().c_str());
+}
+
 // Substitute a Constant node instead of a node by calling node->constant_fold if 'postponed_constant' rt_info attribute
 // is present in the node
 class PostponedConstantReplacer {
@@ -427,7 +439,7 @@ public:
 
     void on_adapter(const std::string& name, ov::ValueAccessor<double>& adapter) override {
         check_attribute_name(name);
-        m_node.append_attribute(name.c_str()).set_value(adapter.get());
+        set_double_attribute(m_node.append_attribute(name.c_str()), adapter.get());
     }
 
     void on_adapter(const std::string& name, ov::ValueAccessor<std::vector<int>>& adapter) override {
@@ -820,7 +832,7 @@ void XmlSerializer::on_adapter(const std::string& name, ov::ValueAccessor<int64_
 }
 
 void XmlSerializer::on_adapter(const std::string& name, ov::ValueAccessor<double>& adapter) {
-    m_xml_node.append_attribute(name.c_str()).set_value(adapter.get());
+    set_double_attribute(m_xml_node.append_attribute(name.c_str()), adapter.get());
 }
 
 void XmlSerializer::on_adapter(const std::string& name, ov::ValueAccessor<std::vector<int>>& adapter) {
