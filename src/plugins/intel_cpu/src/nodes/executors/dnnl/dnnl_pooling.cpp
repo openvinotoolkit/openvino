@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <oneapi/dnnl/dnnl_common.hpp>
 #include <unordered_map>
 #include <utility>
 #include <vector>
