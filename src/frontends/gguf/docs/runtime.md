@@ -250,7 +250,7 @@ These core `ov::op::internal` operations can remain in the converted model:
 | Operation | Emitted for | Alternative |
 |---|---|---|
 | `SelectiveSSM` | `SSM_SCAN`, Mamba 2 scalar decay | None |
-| `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate | `Loop` reference path for per-key gating or `force_ref`; not available with `split_outputs` |
+| `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate | `Loop` reference path for per-key gating or explicit decomposition, including split outputs |
 | `GatherMatmul` | `MUL_MAT_ID`, eligible constant expert weights | Generic Gather/MatMul for other weights |
 | `QSAIndexer` | Qwen Sparse Attention block selection (`qwen4exp`) | None |
 | `NGramHashFunction` | Hashed n-gram embedding rows (`qwen4exp`) | None |
@@ -267,6 +267,19 @@ longest row, the contract of the CPU implementation.
 Internal operations are outside the public IR opsets. Saving IR can succeed and still produce a file
 the IR frontend cannot read back, so test the save/read round trip. Compiled-model export, import
 and caching are plugin-specific; test them on the target device. In-process conversion needs no IR.
+
+For IR export, register the GatedDeltaNet conversion extension on a dedicated GGUF frontend.
+It builds a public `Loop` for both packed and split outputs. The scan needs a static batch
+and equal key and value widths. It preserves the builder's state layout and supports dynamic
+token counts. Other internal operations in the table can still prevent reloading.
+
+```cpp
+ov::frontend::gguf::FrontEnd frontend;
+frontend.add_extension(ov::frontend::gguf::make_gated_delta_net_decomposition());
+auto model = frontend.convert(frontend.load("model.gguf"));
+ov::save_model(model, "model.xml");
+auto reloaded = ov::Core{}.read_model("model.xml");
+```
 
 A new internal-op path should keep a public-op reference path where practical, test both against
 the same oracle and update the table above. Frontend placeholders need a normalization lowering.
