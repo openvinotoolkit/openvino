@@ -74,14 +74,6 @@ bool is_decode_shape(const kernel_impl_params& params) {
     return seqs > 0 && tokens == seqs;
 }
 
-bool may_decode(const kernel_impl_params& params) {
-    return params.is_dynamic() || is_decode_shape(params);
-}
-
-bool may_prefill(const kernel_impl_params& params) {
-    return params.is_dynamic() || !is_decode_shape(params);
-}
-
 /// Whether the systolic qsa_indexer_score_dpas kernel can be used (a property of the descriptor and the device).
 bool can_use_dpas_score(const paged_qsa_indexer& desc,
                         size_t page_size,
@@ -108,8 +100,35 @@ bool use_dpas_score(const kernel_impl_params& params) {
     return can_use_dpas_score(*desc, page_size_of(params), h_iq, params.get_device_info(), params.get_program().get_config());
 }
 
+/// Small speculative-verification windows (e.g., MTP k=1..7, DFlash-8) fit in a single 16-query
+/// score_dpas work-group and leave most Xe2 cores idle; route them through score_partition + topk_decode.
+bool use_partition_decode_path(const kernel_impl_params& params) {
+    if (is_decode_shape(params)) {
+        return true;
+    }
+    if (!use_dpas_score(params)) {
+        return false;
+    }
+    const auto& q_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
+    const auto& past_lens_layout = params.get_input_layout(QSAIn::PAST_LENS);
+    if (q_layout.is_dynamic() || past_lens_layout.is_dynamic()) {
+        return false;
+    }
+    const auto tokens = q_layout.get_shape()[0];
+    const auto seqs = past_lens_layout.get_shape()[0];
+    return seqs > 0 && tokens <= qsa::partition_score_max_tokens;
+}
+
+bool may_decode(const kernel_impl_params& params) {
+    return params.is_dynamic() || use_partition_decode_path(params);
+}
+
+bool may_prefill(const kernel_impl_params& params) {
+    return params.is_dynamic() || !use_partition_decode_path(params);
+}
+
 bool use_dpas_prefill(const kernel_impl_params& params) {
-    return !is_decode_shape(params) && use_dpas_score(params);
+    return !use_partition_decode_path(params) && use_dpas_score(params);
 }
 
 /// Row pitch the scorer / finalizer agree on when the pool holds the most blocks it can ever list.
@@ -399,7 +418,7 @@ public:
         const auto& params = *instance.get_impl_params();
         auto* rtp = &rt();
         auto last = execute_stage(events, instance, prepare);
-        const bool decode = is_decode_shape(params);
+        const bool decode = use_partition_decode_path(params);
         // A chunk of n rows spans at most n sequences.
         Stage& scorer = use_dpas_prefill(params) ? *score_dpas : *score_partition;
         Stage& finalizer = decode ? *topk_decode : *topk;
