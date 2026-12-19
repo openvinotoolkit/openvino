@@ -240,6 +240,10 @@ public:
         return *_memory_pool;
     }
 
+    bool is_shared_pool_switched() const noexcept {
+        return _shared_pool_switched;
+    }
+
     void set_variable(const std::string& name, const std::shared_ptr<ov::intel_gpu::VariableStateBase>& variable);
     bool has_variable(const std::string &variable_id) const;
     ov::intel_gpu::VariableStateBase& get_variable(const std::string &variable_id) const;
@@ -269,13 +273,14 @@ private:
     engine& _engine;
     stream::ptr _stream;
     record_replay_session::ptr _record_replay_session = nullptr;
-    std::unique_ptr<memory_pool> _memory_pool;
+    std::shared_ptr<memory_pool> _memory_pool;
     bool _internal;
     bool _is_primary_stream;
     bool _is_dynamic = false;
     bool _enable_profiling = false;
     bool _reset_arguments;
     bool _reuse_variable_mem = false;
+    bool _shared_pool_switched = false;
 
     /* Common memory pointer for shape_info */
     memory::ptr _shape_info_ptr;
