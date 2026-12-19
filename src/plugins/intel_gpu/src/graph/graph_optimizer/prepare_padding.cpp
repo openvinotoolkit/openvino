@@ -8,6 +8,7 @@
 #include "convolution_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "fully_connected_inst.h"
+#include "hyper_connection_post_inst.h"
 #include "mvn_inst.h"
 #include "pass_manager.h"
 #include "pooling_inst.h"
@@ -329,8 +330,7 @@ void prepare_padding::run(program& p) {
 
         auto needed_padding = get_needed_padding_for_convolution(node);
 
-        // WA to add reorder between MVN and Convolution or between col2im and Convolution
-        // because Conv need input_node data with padding but MVN opt with default format and col2im do not support padding.
+        // Insert a reorder when convolution needs a layout that its producer cannot provide.
         const auto dep_with_port = node.get_dependency_with_port(0);
         const auto conv_in_layout = node.get_input_layout(0);
         const bool rms_has_fused_dq =
@@ -339,7 +339,8 @@ void prepare_padding::run(program& p) {
                 return f_desc.is_type<dynamic_quantize>();
             });
         if (node.get_preferred_impl_type() == impl_types::ocl && format::is_default_format(conv_in_layout.format)) {
-            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>() || (rms_has_fused_dq && static_cast<bool>(needed_padding))) {
+            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>() ||
+                conv_input_node.is_type<hyper_connection_post>() || (rms_has_fused_dq && static_cast<bool>(needed_padding))) {
                 auto new_reorder = std::make_shared<reorder>(node.id() + "_padding_reorder_for_" + conv_input_node.id(),
                                                              input_info(conv_input_node.id(), dep_with_port.second),
                                                              conv_in_layout);

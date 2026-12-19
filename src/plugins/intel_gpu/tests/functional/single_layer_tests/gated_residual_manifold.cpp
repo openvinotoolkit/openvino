@@ -1,0 +1,92 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/ov_test_utils.hpp"
+#include "common_test_utils/test_common.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gated_residual.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/runtime/core.hpp"
+
+namespace {
+
+using GatedResidual = ov::op::internal::GatedResidual;
+
+// GatedResidual of kind MANIFOLD (mHC) on the GPU against the Template reference.
+using GatedResidualManifoldParams = std::tuple<GatedResidual::Mode,
+                                               size_t,  // tokens T of a [1, T, C*D] residual
+                                               size_t,  // D
+                                               bool>;   // unused by WRITE
+
+class GatedResidualManifoldTest : public testing::WithParamInterface<GatedResidualManifoldParams>, public ov::test::TestsCommon {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<GatedResidualManifoldParams>& obj) {
+        const auto& [mode, tokens, hidden, gain] = obj.param;
+        std::ostringstream result;
+        result << (mode == GatedResidual::Mode::READ ? "read" : "write") << "_T=" << tokens << "_D=" << hidden << "_gain=" << gain;
+        return result.str();
+    }
+
+protected:
+    static constexpr size_t C = 4;
+
+    static ov::Tensor random_tensor(const ov::Shape& shape, double start, uint32_t range, int seed) {
+        return ov::test::utils::create_and_fill_tensor(ov::element::f32, shape, ov::test::utils::InputGenerateData(start, range, 1000, seed));
+    }
+
+    void SetUp() override {
+        const auto& [mode, tokens, hidden, gain] = GetParam();
+        GatedResidual::Config config{mode, C, hidden, 0, 1e-6F, mode == GatedResidual::Mode::READ};
+        config.kind = GatedResidual::Kind::MANIFOLD;
+        config.sinkhorn_iterations = 20;
+        config.mix_eps = 1e-6F;
+
+        auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, tokens, C * hidden});
+        ov::ParameterVector params{residual};
+        ov::OutputVector args{residual};
+        for (const auto& shape : {ov::Shape{1, tokens, hidden}, ov::Shape{1, tokens, C}, ov::Shape{1, tokens, C, C}}) {
+            params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape));
+            args.push_back(params.back());
+        }
+        const auto op = std::make_shared<GatedResidual>(args, config);
+        ov::ResultVector results;
+        for (const auto& output : op->outputs()) {
+            results.push_back(std::make_shared<ov::op::v0::Result>(output));
+        }
+        model = std::make_shared<ov::Model>(results, params, "GatedResidualManifold");
+    }
+
+    std::shared_ptr<ov::Model> model;
+};
+
+TEST_P(GatedResidualManifoldTest, CompareWithTemplate) {
+    ov::TensorVector inputs;
+    int seed = 1;
+    for (const auto& param : model->get_parameters()) {
+        inputs.push_back(random_tensor(param->get_shape(), -1.0, 2, seed++));
+    }
+    const auto ref_outputs = ov::test::utils::infer_on_template(model, inputs);
+
+    ov::Core core;
+    auto request = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        request.set_tensor(model->get_parameters()[i]->output(0), inputs[i]);
+    }
+    request.infer();
+
+    for (size_t i = 0; i < model->get_output_size(); ++i) {
+        ov::test::utils::compare(ref_outputs[i], request.get_output_tensor(i), 1e-4, 1e-4);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_GatedResidualManifoldWrite,
+    GatedResidualManifoldTest,
+    ::testing::Combine(::testing::Values(GatedResidual::Mode::WRITE), ::testing::Values(1, 7), ::testing::Values(64, 256), ::testing::Values(false)),
+    GatedResidualManifoldTest::getTestCaseName);
+
+}  // namespace

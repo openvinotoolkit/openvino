@@ -173,6 +173,33 @@ already unpacked to one value per element (signed types sign-extended) or ``None
   * **Default value**: ``false``
   * **Required**: *no*
 
+* *kind*
+
+  * **Description**: The gating and mixing scheme. ``gated`` is the operation described above.
+    ``manifold`` is the manifold-constrained hyper-connection (mHC) form, see *Kind MANIFOLD* below.
+  * **Range of values**: ``gated``, ``manifold``
+  * **Type**: ``string``
+  * **Default value**: ``gated``
+  * **Required**: *no*
+
+* *sinkhorn_iterations*
+
+  * **Description**: ``manifold`` only. Number of Sinkhorn iterations that normalize ``comb``; the first
+    column normalization counts as one.
+  * **Range of values**: a positive integer
+  * **Type**: ``int``
+  * **Default value**: ``20``
+  * **Required**: *no*
+
+* *mix_eps*
+
+  * **Description**: ``manifold`` only. Epsilon added to the ``pre`` weights and to every Sinkhorn
+    normalization denominator.
+  * **Range of values**: a non-negative floating-point number
+  * **Type**: ``float``
+  * **Default value**: ``1e-6``
+  * **Required**: *no*
+
 * *scale_gn*
 
   * **Description**: Plugin-internal. When true, the scales and zero points of the compressed weights are laid out ``[G, N]`` instead of ``[N, G]``. The GPU plugin sets it when it converts the layout for its kernels; IR producers should leave it unset.
@@ -316,6 +343,31 @@ above.
 The specification places no limit on ``hc_count``, ``hidden_size`` or ``lowrank`` beyond being
 positive. A plugin may support only a subset of geometries, element types, quantization group
 sizes, or the compressed-weight form, and is expected to reject or not fuse the operation otherwise.
+
+
+**Kind MANIFOLD (manifold-constrained hyper-connections)**
+
+With ``kind="manifold"`` the operation is a manifold-constrained hyper-connection (mHC). Its WRITE
+mixes the branches with a ``C x C`` matrix ``comb`` (laid out ``[src][dst]``) and scales the
+sub-layer output per branch with ``post``:
+
+.. math::
+
+   R'_d = \mathrm{post}_d\, Y + \sum_{s=0}^{C-1} \mathrm{comb}_{s,d}\, R_s
+
+.. code-block:: py
+
+   def manifold_write(residual, sublayer_y, post, comb, C, D):
+       # residual: [..., C*D], sublayer_y: [..., D], post: [..., C], comb: [..., C, C] as [src][dst]
+       r = residual.float().unflatten(-1, (C, D))
+       out = post.float().unsqueeze(-1) * sublayer_y.float().unsqueeze(-2) + torch.einsum("...sd,...se->...de", comb.float(), r)
+       return out.flatten(-2).to(residual.dtype)        # [..., C*D]
+
+* **MANIFOLD WRITE inputs**: ``residual`` ``[B, T, C*D]`` (0), ``sublayer_y`` ``[B, T, D]`` (1),
+  ``post`` ``[B, T, C]`` (2), ``comb`` ``[B, T, C, C]`` (3). All share the residual element type and
+  the leading dimensions.
+* **MANIFOLD WRITE output 0**: ``residual_out`` with the residual shape ``[B, T, C*D]``.
+* ``lowrank`` must be 0. The ``FINAL_MIX`` mode is not defined for this kind.
 
 
 **Example**
