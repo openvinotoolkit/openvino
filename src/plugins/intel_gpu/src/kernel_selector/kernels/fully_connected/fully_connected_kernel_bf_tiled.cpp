@@ -211,13 +211,14 @@ bool should_dynamic_quantize(const fully_connected_params& params) {
 size_t get_max_tile_b(const fully_connected_params& params) {
     const auto weight_type = params.weights.GetDType();
     const bool compressed_int4 = params.compressed && (weight_type == WeightsType::INT4 || weight_type == WeightsType::UINT4);
-    if (params.engineInfo.supports_immad || !params.is_shape_agnostic || params.inputs[0].GetDType() != Datatype::F16 || !compressed_int4 ||
+    const bool dq_eligible_weights = is_weight_dyn_quantizable(params);
+    if (params.engineInfo.supports_immad || params.inputs[0].GetDType() != Datatype::F16 || (!compressed_int4 && !dq_eligible_weights) ||
         get_scale_group_size(params) % simd != 0) {
         return default_max_tile_b;
     }
 
     if (!should_dynamic_quantize(params)) {
-        return limited_max_tile_b;
+        return compressed_int4 ? limited_max_tile_b : default_max_tile_b;
     }
 
     if (get_scale_group_size(params) < min_scale_group_for_tile_b_limit) {
