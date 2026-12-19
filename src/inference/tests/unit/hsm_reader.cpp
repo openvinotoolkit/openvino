@@ -964,6 +964,17 @@ TEST(HsmReaderStreamTest, open_rejects_a_stream_already_in_a_failed_state) {
     EXPECT_FALSE(hsm::Reader::open(stream).has_value());
 }
 
+TEST(HsmReaderStreamTest, open_rejects_a_huge_manifest_beyond_the_stream_without_allocating_it) {
+    auto blob = make_container({});
+    auto header = hsm::Header::view(blob.data());
+    header.manifest_size = sizeof(hsm::ManifestEntry) << 45;  // ~1 PiB: allocating it would throw
+    header.container_size = header.manifest_offset + header.manifest_size;
+    std::memcpy(blob.data(), &header, sizeof(header));
+    auto stream = make_stream(blob);
+
+    EXPECT_FALSE(hsm::Reader::open(stream).has_value());
+}
+
 TEST(HsmReaderStreamTest, open_accepts_valid_container_at_nonzero_stream_position) {
     const auto blob = make_sample_reader_container();
     auto stream = make_stream(blob, /*prefix_size=*/16);
