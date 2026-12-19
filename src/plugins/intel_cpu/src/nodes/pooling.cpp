@@ -370,9 +370,8 @@ std::vector<Pooling::PoolingDescriptor> Pooling::discoverDnnl(const Shape& dummy
     }
 #endif
     for (auto it = begin; it != end; ++it) {
-        MemoryDescArgs seed{
-            {ARG_SRC, std::make_shared<DnnlBlockedMemoryDesc>(inputShape, srcType, *it)},
-            {ARG_DST, std::make_shared<DnnlBlockedMemoryDesc>(outputShapes.front(), dstType, *it)}};
+        MemoryDescArgs seed{{ARG_SRC, std::make_shared<DnnlBlockedMemoryDesc>(inputShape, srcType, *it)},
+                            {ARG_DST, std::make_shared<DnnlBlockedMemoryDesc>(outputShapes.front(), dstType, *it)}};
         dnnl::primitive_desc pd = makeDnnlDescriptor(seed, dummyInput, effective);
         if (!pd) {
             continue;
@@ -668,9 +667,9 @@ bool Pooling::canFuse(const NodePtr& node) const {
         return false;
     }
     return canFusePooling(node->getOriginalOutputPrecisionAtPort(0),
-                         fq->getBroadcastingPolicy() == FakeQuantize::BroadcastingPolicy::PerTensor,
-                         fq->getOutputScale(),
-                         fq->getOutputShift());
+                          fq->getBroadcastingPolicy() == FakeQuantize::BroadcastingPolicy::PerTensor,
+                          fq->getOutputScale(),
+                          fq->getOutputShift());
 }
 
 Node::AttrPtr Pooling::initPrimitiveAttr() {
