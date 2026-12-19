@@ -8,6 +8,7 @@
 #include "common_test_utils/type_ranges.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -122,7 +123,7 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_shared_dq_pattern(
             {ov::element::Type_t::i16,
              {{-5.0000762939453125f, 4.9999237060546875f, -32768.f, 32767.f, 0},
               {-630.0096435546875f, 629.9904174804688f, -32768.f, 32767.f, 0}}},
-        };
+    };
 
     const auto& q_params = quantization_params.at(quantization_precision);
     const auto& qp_1 = q_params.first;
@@ -169,9 +170,27 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_shared_dq_pattern(
     return std::make_shared<ov::Model>(ov::OutputVector{add_branches}, params, "QDQStripping");
 }
 
-std::shared_ptr<ov::Model> QDQStrippingFunction::build_shared_dq_pattern_ref(const ov::PartialShape& input_shape,
-                                                                             bool need_weights_adjustment) {
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_shared_dq_pattern_ref(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision,
+    bool /*need_weights_adjustment*/) {
     ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
+
+    static const std::unordered_map<ov::element::Type_t, std::pair<QuantizationParams, QuantizationParams>>
+        quantization_params{
+            {ov::element::Type_t::u16,
+             {{0.f, 10.f, 0.f, 65535.f, 0}, {-624.4578838348389f, 634.7373962402344f, 0.f, 65535.f, 32500}}},
+            {ov::element::Type_t::i16,
+             {{-5.0000762939453125f, 4.9999237060546875f, -32768.f, 32767.f, 0},
+              {-630.0096435546875f, 629.9904174804688f, -32768.f, 32767.f, 0}}},
+    };
+
+    const auto& q_params = quantization_params.at(quantization_precision);
+    const auto& qp_1 = q_params.first;
+    const auto& qp_2 = q_params.second;
+
+    // No scale-invariant layer downstream: the FQ range can't be dropped, so it is replaced with Clamp.
+    auto input_clamp = std::make_shared<ov::op::v0::Clamp>(params[0], qp_1.i_l, qp_1.i_h);
 
     size_t seed = 1;
     auto create_branch = [&](float weight_scale_value) {
@@ -184,7 +203,7 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_shared_dq_pattern_ref(con
             ov::test::utils::make_constant(ov::element::f32, {}, std::vector<float>{weight_scale_value});
         auto weight_dequantized = std::make_shared<ov::op::v1::Multiply>(weight_convert, weight_scale);
 
-        auto conv = std::make_shared<ov::op::v1::Convolution>(params[0],
+        auto conv = std::make_shared<ov::op::v1::Convolution>(input_clamp,
                                                               weight_dequantized,
                                                               ov::Strides{1, 1},
                                                               ov::CoordinateDiff{1, 1},
@@ -194,7 +213,7 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_shared_dq_pattern_ref(con
         ov::test::utils::InputGenerateData bias_gen_data(-2.0, 4, 100, seed++);
         auto bias_const = ov::test::utils::make_constant(ov::element::f32, ov::Shape{1, 32, 1, 1}, bias_gen_data);
         auto conv_biased = std::make_shared<ov::op::v1::Add>(conv, bias_const);
-        return conv_biased;
+        return ov::Output<ov::Node>(std::make_shared<ov::op::v0::Clamp>(conv_biased, qp_2.i_l, qp_2.i_h));
     };
 
     auto left_branch = create_branch(1e-4f);
@@ -248,8 +267,10 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_mul_matmul_pattern(
     return std::make_shared<ov::Model>(ov::OutputVector{softmax_mul1, softmax}, params, "QDQStripping");
 }
 
-std::shared_ptr<ov::Model> QDQStrippingFunction::build_mul_matmul_pattern_ref(const ov::PartialShape& input_shape,
-                                                                              bool need_weights_adjustment) {
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_mul_matmul_pattern_ref(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& /*quantization_precision*/,
+    bool need_weights_adjustment) {
     auto param1 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
     auto param2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
     ov::ParameterVector params{param1, param2};
@@ -322,8 +343,10 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_matmul_with_bias_pattern(
     return std::make_shared<ov::Model>(ov::OutputVector{mvn}, params, "QDQStripping");
 }
 
-std::shared_ptr<ov::Model> QDQStrippingFunction::build_matmul_with_bias_pattern_ref(const ov::PartialShape& input_shape,
-                                                                                    bool need_weights_adjustment) {
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_matmul_with_bias_pattern_ref(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& /*quantization_precision*/,
+    bool need_weights_adjustment) {
     ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
 
     // Original weight_scale=0.02. With weights adjustment: divided by scale_divisor=40 → 0.0005
@@ -357,10 +380,10 @@ ov::Output<ov::Node> QDQStrippingFunction::create_residual_block(
     float weight_scale,
     float bias_scale,
     bool add_shortcut_conv,
-    std::optional<std::pair<float, float>> branch_fq_range) {
+    std::optional<std::pair<float, float>> branch_fq_range,
+    std::optional<std::pair<float, float>> branch_clamp_range) {
     auto reduction_axes = ov::op::v0::Constant::create(ov::element::i64, {3}, {1, 2, 3});
-    auto mvn =
-        std::make_shared<ov::op::v6::MVN>(input, reduction_axes, true, 1e-3f, ov::op::MVNEpsMode::INSIDE_SQRT);
+    auto mvn = std::make_shared<ov::op::v6::MVN>(input, reduction_axes, true, 1e-3f, ov::op::MVNEpsMode::INSIDE_SQRT);
 
     auto weight = build_weights_dq(ov::element::i8, ov::Shape{32, 32, 3, 3}, weight_scale, -128, seed);
     auto conv = std::make_shared<ov::op::v1::Convolution>(mvn,
@@ -382,6 +405,9 @@ ov::Output<ov::Node> QDQStrippingFunction::create_residual_block(
         auto bfq_ol = ov::op::v0::Constant::create(ov::element::f32, {}, {fq_lo});
         auto bfq_oh = ov::op::v0::Constant::create(ov::element::f32, {}, {fq_hi});
         conv_branch = std::make_shared<ov::op::v0::FakeQuantize>(conv_biased, bfq_il, bfq_ih, bfq_ol, bfq_oh, 65536);
+    } else if (branch_clamp_range) {
+        auto [clamp_lo, clamp_hi] = *branch_clamp_range;
+        conv_branch = std::make_shared<ov::op::v0::Clamp>(conv_biased, clamp_lo, clamp_hi);
     }
 
     // Shortcut: optionally add 1×1 Conv+bias (tests forward propagation through shortcut Conv).
@@ -487,13 +513,26 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_residual_block_pattern(
     return std::make_shared<ov::Model>(ov::OutputVector{final_mvn}, params, "QDQStripping");
 }
 
-std::shared_ptr<ov::Model> QDQStrippingFunction::build_residual_block_pattern_ref(const ov::PartialShape& input_shape,
-                                                                                  bool need_weights_adjustment,
-                                                                                  bool skip_final_mvn) {
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_residual_block_pattern_ref(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision,
+    bool need_weights_adjustment,
+    bool skip_final_mvn) {
     ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
 
-    // y_scale(10) * ratio(10) = 100. When need_weights_adjustment=false, no division.
-    const float scale_divisor = need_weights_adjustment ? 100.f : 1.f;
+    // The ScaleAdjuster succeeds only when the path reaches a scale-invariant layer (final MVN).
+    const bool adjuster_succeeded = !skip_final_mvn;
+    // y_scale(10) * ratio(10) = 100. Applied only for f16 inference and when the adjustment is possible.
+    const float scale_divisor = (need_weights_adjustment && adjuster_succeeded) ? 100.f : 1.f;
+
+    static const std::unordered_map<ov::element::Type_t, QuantizationParams> quantization_params{
+        {ov::element::Type_t::u16, {0.f, 655350.f, 0.f, 65535.f, 0}},
+        {ov::element::Type_t::i16, {-327680.f, 327670.f, -32768.f, 32767.f, 0}},
+    };
+    const auto& qp = quantization_params.at(quantization_precision);
+
+    float branch_fq_lo = (quantization_precision == ov::element::u16) ? 0.f : -32800.f;
+    float branch_fq_hi = (quantization_precision == ov::element::u16) ? 65600.f : 32800.f;
 
     // Preceding Conv+bias: NOT scaled (backward propagation must stop at Conv1+bias).
     auto preceding_weight =
@@ -520,10 +559,38 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_residual_block_pattern_re
     auto bias1 = build_weights_dq(ov::element::i8, {32}, 0.001f / scale_divisor, 0);
     auto conv1_biased = add_bias(conv1, bias1);
 
+    // When the adjustment is not possible, the stripped FQs are replaced with Clamp of their input range.
+    ov::Output<ov::Node> main_stripped = conv1_biased;
+    ov::Output<ov::Node> fq_pass_stripped = conv1_biased;
+    std::optional<std::pair<float, float>> branch_clamp_range = std::nullopt;
+    if (!adjuster_succeeded) {
+        main_stripped = std::make_shared<ov::op::v0::Clamp>(conv1_biased, qp.i_l, qp.i_h);
+        fq_pass_stripped = std::make_shared<ov::op::v0::Clamp>(main_stripped, qp.i_l, qp.i_h);
+        branch_clamp_range = std::pair<float, float>{branch_fq_lo, branch_fq_hi};
+    }
+
     // Residual blocks: all branch FQs stripped, all weight/bias scales divided by scale_divisor
-    auto add1 = create_residual_block(conv1_biased, 2, 0.003f / scale_divisor, 0.001f / scale_divisor);
-    auto add2 = create_residual_block(add1, 3, 0.003f / scale_divisor, 0.001f / scale_divisor);
-    auto add3 = create_residual_block(add2, 4, 0.003f / scale_divisor, 0.001f / scale_divisor, true);
+    auto add1 = create_residual_block(fq_pass_stripped,
+                                      2,
+                                      0.003f / scale_divisor,
+                                      0.001f / scale_divisor,
+                                      false,
+                                      std::nullopt,
+                                      branch_clamp_range);
+    auto add2 = create_residual_block(add1,
+                                      3,
+                                      0.003f / scale_divisor,
+                                      0.001f / scale_divisor,
+                                      false,
+                                      std::nullopt,
+                                      branch_clamp_range);
+    auto add3 = create_residual_block(add2,
+                                      4,
+                                      0.003f / scale_divisor,
+                                      0.001f / scale_divisor,
+                                      true,
+                                      std::nullopt,
+                                      branch_clamp_range);
 
     if (skip_final_mvn) {
         return std::make_shared<ov::Model>(ov::OutputVector{add3}, params, "QDQStripping");
@@ -579,8 +646,10 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_forward_bias_pattern(
     return std::make_shared<ov::Model>(ov::OutputVector{mvn}, params, "QDQStripping");
 }
 
-std::shared_ptr<ov::Model> QDQStrippingFunction::build_forward_bias_pattern_ref(const ov::PartialShape& input_shape,
-                                                                                bool need_weights_adjustment) {
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_forward_bias_pattern_ref(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& /*quantization_precision*/,
+    bool need_weights_adjustment) {
     ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
 
     const float scale_divisor = need_weights_adjustment ? 40.f : 1.f;
@@ -609,11 +678,10 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_mixed_precision_pattern(
     const ov::PartialShape& input_shape,
     const ov::element::Type& quantization_precision) {
     ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
-    static const std::unordered_map<ov::element::Type_t, QuantizationParams>
-        quantization_params{
-            {ov::element::Type_t::u8, {0.f, 10.f, 0.f, 255.f, 0}},
-            {ov::element::Type_t::i8, {-5.0000762939453125f, 4.9999237060546875f, -128.f, 127.f, 0}},
-        };
+    static const std::unordered_map<ov::element::Type_t, QuantizationParams> quantization_params{
+        {ov::element::Type_t::u8, {0.f, 10.f, 0.f, 255.f, 0}},
+        {ov::element::Type_t::i8, {-5.0000762939453125f, 4.9999237060546875f, -128.f, 127.f, 0}},
+    };
 
     const auto& q_params = quantization_params.at(quantization_precision);
     auto input_fq = build_fq(params[0], q_params, 256, true);
@@ -626,8 +694,7 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_mixed_precision_pattern(
 
     ov::test::utils::InputGenerateData weights_gen_data;
     weights_gen_data.seed = seed;
-    auto weight_quantized =
-        ov::test::utils::make_constant(ov::element::i8, ov::Shape{32, 3, 3, 3}, weights_gen_data);
+    auto weight_quantized = ov::test::utils::make_constant(ov::element::i8, ov::Shape{32, 3, 3, 3}, weights_gen_data);
     auto weight_convert = std::make_shared<ov::op::v0::Convert>(weight_quantized, ov::element::f16);
     auto weight_scale = ov::test::utils::make_constant(ov::element::f16, {}, std::vector<float>{1e-4f});
     auto weight_dequantized = std::make_shared<ov::op::v1::Multiply>(weight_convert, weight_scale);
@@ -646,16 +713,24 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_mixed_precision_pattern(
     return std::make_shared<ov::Model>(ov::OutputVector{conv_biased}, params, "QDQStripping");
 }
 
-std::shared_ptr<ov::Model> QDQStrippingFunction::build_mixed_precision_pattern_ref(const ov::PartialShape& input_shape,
-                                                                                   bool need_weights_adjustment) {
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_mixed_precision_pattern_ref(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision,
+    bool /*need_weights_adjustment*/) {
     ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
-    auto input_convert = std::make_shared<ov::op::v0::Convert>(params[0], ov::element::f16);
+    static const std::unordered_map<ov::element::Type_t, QuantizationParams> quantization_params{
+        {ov::element::Type_t::u8, {0.f, 10.f, 0.f, 255.f, 0}},
+        {ov::element::Type_t::i8, {-5.0000762939453125f, 4.9999237060546875f, -128.f, 127.f, 0}},
+    };
+    const auto& qp = quantization_params.at(quantization_precision);
+    // No scale-invariant layer downstream: the FQ is replaced with Clamp, then converted to f16.
+    auto input_clamp = std::make_shared<ov::op::v0::Clamp>(params[0], qp.i_l, qp.i_h);
+    auto input_convert = std::make_shared<ov::op::v0::Convert>(input_clamp, ov::element::f16);
 
     size_t seed = 1;
     ov::test::utils::InputGenerateData weights_gen_data;
     weights_gen_data.seed = seed;
-    auto weight_quantized =
-        ov::test::utils::make_constant(ov::element::i8, ov::Shape{32, 3, 3, 3}, weights_gen_data);
+    auto weight_quantized = ov::test::utils::make_constant(ov::element::i8, ov::Shape{32, 3, 3, 3}, weights_gen_data);
     auto weight_convert = std::make_shared<ov::op::v0::Convert>(weight_quantized, ov::element::f16);
     auto weight_scale = ov::test::utils::make_constant(ov::element::f16, {}, std::vector<float>{1e-4f});
     auto weight_dequantized = std::make_shared<ov::op::v1::Multiply>(weight_convert, weight_scale);
@@ -723,18 +798,23 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_fq_on_model_output_patter
 }
 
 std::shared_ptr<ov::Model> QDQStrippingFunction::build_fq_on_model_output_pattern_ref(
-    const ov::PartialShape& input_shape) {
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision) {
     auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    const auto qp = get_fq_on_model_output_qp(quantization_precision);
 
-    auto param_identity = std::make_shared<ov::op::v16::Identity>(param);
+    // No scale-invariant layer downstream: every FQ is replaced with Clamp which also takes the
+    // model output name, so no Identity is needed.
+    auto param_clamp = std::make_shared<ov::op::v0::Clamp>(param, qp.i_l, qp.i_h);
     auto half = ov::op::v0::Constant::create(ov::element::f32, {}, {0.5f});
     auto mul = std::make_shared<ov::op::v1::Multiply>(param, half);
-    auto output_identity = std::make_shared<ov::op::v16::Identity>(mul);
-    auto relu = std::make_shared<ov::op::v0::Relu>(output_identity);
+    auto mul_clamp = std::make_shared<ov::op::v0::Clamp>(mul, qp.i_l, qp.i_h);
+    auto output_clamp = std::make_shared<ov::op::v0::Clamp>(mul_clamp, qp.i_l, qp.i_h);
+    auto relu = std::make_shared<ov::op::v0::Relu>(output_clamp);
     auto split = std::make_shared<ov::op::v1::Split>(param, ov::op::v0::Constant::create(ov::element::i64, {}, {2}), 2);
-    auto split_identity = std::make_shared<ov::op::v16::Identity>(split->output(0));
+    auto split_clamp = std::make_shared<ov::op::v0::Clamp>(split->output(0), qp.i_l, qp.i_h);
 
-    ov::OutputVector outputs{param_identity, mul, output_identity, relu, split_identity, split->output(1)};
+    ov::OutputVector outputs{param_clamp, mul_clamp, output_clamp, relu, split_clamp, split->output(1)};
     return std::make_shared<ov::Model>(outputs, ov::ParameterVector{param}, "QDQStripping");
 }
 
@@ -757,17 +837,134 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_identical_sibling_qdqs_on
 }
 
 std::shared_ptr<ov::Model> QDQStrippingFunction::build_identical_sibling_qdqs_on_model_outputs_pattern_ref(
-    const ov::PartialShape& input_shape) {
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision) {
     auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    const auto qp = get_fq_on_model_output_qp(quantization_precision);
     auto half = ov::op::v0::Constant::create(ov::element::f32, {}, {0.5f});
-    auto out0 = std::make_shared<ov::op::v1::Multiply>(param, half);
-    auto out1 = std::make_shared<ov::op::v16::Identity>(out0);
-    // the sibling Identities are merged and out3 takes it, so out2 gets its own Identity
-    auto out3 = std::make_shared<ov::op::v16::Identity>(out1);
-    auto out2 = std::make_shared<ov::op::v16::Identity>(out3);
+    // No scale-invariant layer downstream: each stripped FQ is replaced with its own Clamp.
+    auto out0 =
+        std::make_shared<ov::op::v0::Clamp>(std::make_shared<ov::op::v1::Multiply>(param, half), qp.i_l, qp.i_h);
+    auto out1 = std::make_shared<ov::op::v0::Clamp>(std::make_shared<ov::op::v16::Identity>(out0), qp.i_l, qp.i_h);
+    // the sibling Identities are merged, so both remaining FQs consume the same Identity
+    auto identity = std::make_shared<ov::op::v16::Identity>(out1);
+    auto out3 = std::make_shared<ov::op::v0::Clamp>(identity, qp.i_l, qp.i_h);
+    auto out2 = std::make_shared<ov::op::v0::Clamp>(identity, qp.i_l, qp.i_h);
     return std::make_shared<ov::Model>(ov::OutputVector{out0, out1, out2, out3},
                                        ov::ParameterVector{param},
                                        "QDQStripping");
+}
+
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_negative_clamp_pattern(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision) {
+    OPENVINO_ASSERT(quantization_precision == ov::element::u16,
+                    "build_negative_clamp_pattern supports u16 quantization only");
+    ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
+
+    // u16 with zero point 0: the calibration range starts at 0, so the FQ saturates every
+    // negative value to 0 (the ReLU that ONNX quantize_static folds into QuantizeLinear).
+    const QuantizationParams qp{0.f, 2.f, 0.f, 65535.f, 0};
+    auto fq = build_fq(params[0], qp);
+    auto convert1 = std::make_shared<ov::op::v0::Convert>(fq, quantization_precision);
+    auto convert2 = std::make_shared<ov::op::v0::Convert>(convert1, ov::element::f32);
+    auto dq = build_dq(convert2, quantization_precision, qp);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{dq}, params, "QDQStrippingNegativeClamp");
+}
+
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_negative_clamp_pattern_ref(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision) {
+    OPENVINO_ASSERT(quantization_precision == ov::element::u16,
+                    "build_negative_clamp_pattern_ref supports u16 quantization only");
+    ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
+    auto clamp = std::make_shared<ov::op::v0::Clamp>(params[0], 0.0, 2.0);
+    return std::make_shared<ov::Model>(ov::OutputVector{clamp}, params, "QDQStrippingNegativeClamp");
+}
+
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_conv_chain_pattern(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision) {
+    ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
+
+    // No scale-invariant layer in the model: the FQ ranges are real value constraints.
+    static const std::unordered_map<ov::element::Type_t, QuantizationParams> quantization_params{
+        {ov::element::Type_t::u16, {0.f, 5.f, 0.f, 65535.f, 0}},
+        {ov::element::Type_t::i16, {-2.5000381469726562f, 2.4999618530273438f, -32768.f, 32767.f, 0}},
+    };
+    const auto& qp = quantization_params.at(quantization_precision);
+
+    // Input FQ -> Q -> DQ chain
+    auto input_fq = build_fq(params[0], qp);
+    auto input_q = std::make_shared<ov::op::v0::Convert>(input_fq, quantization_precision);
+    auto input_dq_convert = std::make_shared<ov::op::v0::Convert>(input_q, ov::element::f32);
+    auto input_dq = build_dq(input_dq_convert, quantization_precision, qp, false);
+
+    // Conv1
+    auto weight1 = build_weights_dq(ov::element::i8, ov::Shape{32, 3, 3, 3}, 0.001f, 0, 1);
+    auto conv1 = std::make_shared<ov::op::v1::Convolution>(input_dq,
+                                                           weight1,
+                                                           ov::Strides{1, 1},
+                                                           ov::CoordinateDiff{1, 1},
+                                                           ov::CoordinateDiff{1, 1},
+                                                           ov::Strides{1, 1});
+
+    // Intermediate FQ -> Q -> DQ chain after Conv1
+    auto fq2 = build_fq(conv1, qp);
+    auto q2 = std::make_shared<ov::op::v0::Convert>(fq2, quantization_precision);
+    auto dq2_convert = std::make_shared<ov::op::v0::Convert>(q2, ov::element::f32);
+    auto dq2 = build_dq(dq2_convert, quantization_precision, qp, false);
+
+    // Conv2
+    auto weight2 = build_weights_dq(ov::element::i8, ov::Shape{32, 32, 3, 3}, 0.001f, 0, 3);
+    auto conv2 = std::make_shared<ov::op::v1::Convolution>(dq2,
+                                                           weight2,
+                                                           ov::Strides{1, 1},
+                                                           ov::CoordinateDiff{1, 1},
+                                                           ov::CoordinateDiff{1, 1},
+                                                           ov::Strides{1, 1});
+
+    return std::make_shared<ov::Model>(ov::OutputVector{conv2}, params, "QDQStripping");
+}
+
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_conv_chain_pattern_ref(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision,
+    bool /*need_weights_adjustment*/) {
+    ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
+
+    static const std::unordered_map<ov::element::Type_t, QuantizationParams> quantization_params{
+        {ov::element::Type_t::u16, {0.f, 5.f, 0.f, 65535.f, 0}},
+        {ov::element::Type_t::i16, {-2.5000381469726562f, 2.4999618530273438f, -32768.f, 32767.f, 0}},
+    };
+    const auto& qp = quantization_params.at(quantization_precision);
+
+    // No scale-invariant layer -> the FQ is always replaced with Clamp.
+    auto input_stripped = std::make_shared<ov::op::v0::Clamp>(params[0], qp.i_l, qp.i_h);
+
+    // Conv1
+    auto weight1 = build_weights_dq(ov::element::i8, ov::Shape{32, 3, 3, 3}, 0.001f, 0, 1);
+    auto conv1 = std::make_shared<ov::op::v1::Convolution>(input_stripped,
+                                                           weight1,
+                                                           ov::Strides{1, 1},
+                                                           ov::CoordinateDiff{1, 1},
+                                                           ov::CoordinateDiff{1, 1},
+                                                           ov::Strides{1, 1});
+
+    // Intermediate FQ stripped -> Clamp (no scale-invariant layer downstream).
+    auto intermediate_stripped = std::make_shared<ov::op::v0::Clamp>(conv1, qp.i_l, qp.i_h);
+
+    // Conv2
+    auto weight2 = build_weights_dq(ov::element::i8, ov::Shape{32, 32, 3, 3}, 0.001f, 0, 3);
+    auto conv2 = std::make_shared<ov::op::v1::Convolution>(intermediate_stripped,
+                                                           weight2,
+                                                           ov::Strides{1, 1},
+                                                           ov::CoordinateDiff{1, 1},
+                                                           ov::CoordinateDiff{1, 1},
+                                                           ov::Strides{1, 1});
+
+    return std::make_shared<ov::Model>(ov::OutputVector{conv2}, params, "QDQStripping");
 }
 
 }  // namespace subgraph
