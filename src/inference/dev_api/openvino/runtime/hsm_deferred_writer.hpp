@@ -78,6 +78,12 @@ public:
      */
     std::error_code finalize() override;
 
+    /**
+     * @brief Bytes written by #finalize() so far, counted from the container's first byte. After a failed or
+     * interrupted #finalize() it tells how far the writer got; a failed write may be counted too.
+     */
+    size_t written_size() const;
+
 private:
     explicit DeferredWriter(std::ostream& stream) noexcept;
     DeferredWriter(std::byte* dst, size_t capacity) noexcept;
@@ -123,7 +129,6 @@ private:
     void write(ov::util::MemoryView data);
     void write_zeros(size_t count);
     void patch(size_t offset, ov::util::MemoryView data);
-    size_t written_size() const;
     bool destination_good() const;
     void reset_destination();
     void fail_destination();

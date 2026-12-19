@@ -31,6 +31,7 @@ ov_add_test_target(
             ${CMAKE_CURRENT_SOURCE_DIR}/hsm_format.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/hsm_model_id_codec.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/hsm_model_struct.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/hsm_multi_blob_writer.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/hsm_reader.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/hsm_weights.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/hsm_writer.cpp
