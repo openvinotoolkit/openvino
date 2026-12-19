@@ -32,16 +32,41 @@ static layout get_input_view(const layout& input_layout, int64_t concat_axis, in
     return view_layout;
 }
 
-layout stateless_kv_runtime_state::get_new_input_layout(const layout& input_layout, int64_t concat_axis) const {
-    return get_input_view(input_layout, concat_axis, 0, new_seq_len);
+layout stateless_kv_runtime_state::get_new_input_layout(const layout& input_layout, int64_t concat_axis, bool should_zero_tail) const {
+    return get_input_view(input_layout, concat_axis, 0, should_zero_tail ? new_token_size : new_seq_len);
+}
+
+layout stateless_kv_runtime_state::get_new_to_present_input_layout(const layout& input_layout,
+                                                                   const layout& present_layout,
+                                                                   int64_t concat_axis,
+                                                                   bool should_zero_tail) const {
+    const auto capacity = present_layout.get_partial_shape()[concat_axis].get_length();
+    OPENVINO_ASSERT(get_present_output_len() <= capacity, "[GPU] stateless_kv present cache cannot hold valid tokens");
+    if (!should_zero_tail || is_rolling()) {
+        return get_new_input_layout(input_layout, concat_axis, false);
+    }
+    const auto offset = get_new_in_present_offset();
+    return get_input_view(input_layout, concat_axis, 0, std::min(new_token_size, capacity - offset));
 }
 
 layout stateless_kv_runtime_state::get_past_to_sdpa_input_layout(const layout& input_layout, int64_t concat_axis) const {
     return get_input_view(input_layout, concat_axis, get_sdpa_in_past_offset(), get_new_in_sdpa_offset());
 }
 
-layout stateless_kv_runtime_state::get_sdpa_to_present_input_layout(const layout& input_layout, int64_t concat_axis) const {
-    return get_input_view(input_layout, concat_axis, -get_sdpa_in_present_offset(), get_present_output_len());
+layout stateless_kv_runtime_state::get_sdpa_to_present_input_layout(const layout& input_layout,
+                                                                    const layout& present_layout,
+                                                                    int64_t concat_axis,
+                                                                    bool should_zero_tail) const {
+    const auto offset = -get_sdpa_in_present_offset();
+    auto copy_len = get_present_output_len();
+    if (should_zero_tail) {
+        const auto capacity = present_layout.get_partial_shape()[concat_axis].get_length();
+        const auto available = input_layout.get_partial_shape()[concat_axis].get_length() - offset;
+        const auto capped_copy_len = std::min(available, capacity);
+        OPENVINO_ASSERT(copy_len <= capped_copy_len, "[GPU] stateless_kv present cache cannot hold valid SDPA tokens");
+        copy_len = capped_copy_len;
+    }
+    return get_input_view(input_layout, concat_axis, offset, copy_len);
 }
 
 int64_t stateless_kv_inst::get_swa_sequence_length(int64_t abs_seq_len, int64_t cache_capacity, int64_t window_size) {
@@ -99,9 +124,31 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
     OPENVINO_ASSERT(current_dim.is_static());
 
     const int64_t new_token_size = current_dim.get_length();
+    int64_t total_seq_len = -1;
+    if (desc.has_total_seq_len()) {
+        const auto total_len_mem_it = impl_param.memory_deps.find(3);
+        OPENVINO_ASSERT(total_len_mem_it != impl_param.memory_deps.end());
+
+        const auto total_seq_len_opt = read_len_value(total_len_mem_it->second, impl_param);
+        OPENVINO_ASSERT(total_seq_len_opt.has_value());
+        total_seq_len = *total_seq_len_opt;
+
+        if (desc.growth_behavior == stateless_kv::GrowthBehavior::ONNX && !desc.has_cur_len() && !desc.sliding_window_cache) {
+            const auto past_capacity = past_dim.get_length();
+            OPENVINO_ASSERT(total_seq_len <= past_capacity || total_seq_len - past_capacity == new_token_size,
+                            "[GPU] stateless_kv ONNX total_seq_len must be <= past capacity or equal past capacity + new token size: ",
+                            total_seq_len,
+                            " (past capacity: ",
+                            past_capacity,
+                            ", new token size: ",
+                            new_token_size,
+                            ")");
+        }
+    }
+
     int64_t new_seq_len = new_token_size;
     if (desc.has_cur_len()) {
-        const auto cur_len_mem_it = impl_param.memory_deps.find(3);
+        const auto cur_len_mem_it = impl_param.memory_deps.find(4);
         OPENVINO_ASSERT(cur_len_mem_it != impl_param.memory_deps.end());
 
         const auto cur_len_opt = read_len_value(cur_len_mem_it->second, impl_param);
@@ -123,6 +170,11 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
                            << (present_seq_len <= past_dim.get_length() ? "update" : "concat") << std::endl;
     OPENVINO_ASSERT(new_token_size >= new_seq_len && new_seq_len >= 0, "[GPU] new_seq_len shouldn't exceed new_token_data range");
     OPENVINO_ASSERT(past_seq_len >= 0, "[GPU] cur_seq_length shouldn't exceed present_seq_length");
+    OPENVINO_ASSERT(desc.growth_behavior != stateless_kv::GrowthBehavior::FIXED || present_seq_len <= past_dim.get_length(),
+                    "[GPU] stateless_kv FIXED growth behavior: present length ",
+                    present_seq_len,
+                    " exceeds past capacity ",
+                    past_dim.get_length());
 
     stateless_kv_runtime_state state;
     state.past_seq_len = past_seq_len;
@@ -130,6 +182,7 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
     state.new_token_size = new_token_size;
     state.new_seq_len = new_seq_len;
     state.padded_seq_len = past_seq_len + new_token_size;
+    state.total_seq_len = total_seq_len;
 
     if (desc.window_size > 0) {
         OPENVINO_ASSERT(!desc.has_pos_idx, "[GPU] stateless_kv doesn't support window_size together with pos_idx");
@@ -170,7 +223,10 @@ void stateless_kv_inst::update_shape_info_tensor(const kernel_impl_params& param
             fill_shape_info_data(past_view, node_input_layouts[i], shape_info_ptr, offset);
         } else if (i == 1 && !desc->has_pos_idx) {
             OPENVINO_ASSERT(m_runtime_state.has_value(), "[GPU] stateless_kv runtime state wasn't initialized during shape update");
-            const auto new_view = m_runtime_state->get_new_input_layout(params.get_input_layout(1), desc->concat_axis);
+            const auto new_view = m_runtime_state->get_new_to_present_input_layout(params.get_input_layout(1),
+                                                                                   params.get_output_layout(0),
+                                                                                   desc->concat_axis,
+                                                                                   desc->should_zero_tail);
             fill_shape_info_data(new_view, node_input_layouts[i], shape_info_ptr, offset);
         } else {
             fill_shape_info_data(params.input_layouts[i], node_input_layouts[i], shape_info_ptr, offset);
@@ -181,17 +237,20 @@ void stateless_kv_inst::update_shape_info_tensor(const kernel_impl_params& param
         OPENVINO_ASSERT(m_runtime_state.has_value(), "[GPU] stateless_kv SWA runtime state wasn't initialized during shape update");
         OPENVINO_ASSERT(!desc->has_pos_idx);
         const auto sdpa_past_idx = desc->input.size();
-        OPENVINO_ASSERT(node_input_layouts.size() == sdpa_past_idx + 2);
+        OPENVINO_ASSERT(node_input_layouts.size() == sdpa_past_idx + 3);
         const auto& state = *m_runtime_state;
         if (state.is_capacity_overflow()) {
             auto past_view = state.get_past_to_sdpa_input_layout(params.get_input_layout(0), desc->concat_axis);
             GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for SWA sdpa's past input" << std::endl;
             fill_shape_info_data(past_view, node_input_layouts[sdpa_past_idx], shape_info_ptr, offset);
+            const auto new_view = state.get_new_input_layout(params.get_input_layout(1), desc->concat_axis, desc->should_zero_tail);
+            fill_shape_info_data(new_view, node_input_layouts[sdpa_past_idx + 1], shape_info_ptr, offset);
         }
         if (state.is_rolling()) {
-            auto sdpa_view = state.get_sdpa_to_present_input_layout(params.get_output_layout(1), desc->concat_axis);
+            auto sdpa_view =
+                state.get_sdpa_to_present_input_layout(params.get_output_layout(1), params.get_output_layout(0), desc->concat_axis, desc->should_zero_tail);
             GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for SWA present's sdpa input" << std::endl;
-            fill_shape_info_data(sdpa_view, node_input_layouts[sdpa_past_idx + 1], shape_info_ptr, offset);
+            fill_shape_info_data(sdpa_view, node_input_layouts[sdpa_past_idx + 2], shape_info_ptr, offset);
         }
     }
 
@@ -218,14 +277,16 @@ std::vector<layout> stateless_kv_inst::calc_output_layouts(const stateless_kv_no
     ov::intel_gpu::op::StatelessKV op;
     op.set_output_size(2);
     op.set_concat_axis(concat_axis);
-    op.set_is_seq_len_present_len(desc->is_seq_len_present_len);
     op.set_window_size(desc->window_size);
     op.set_sliding_window_cache(desc->sliding_window_cache);
+    op.set_growth_behavior(desc->growth_behavior);
+    op.set_has_total_seq_len(desc->has_total_seq_len());
     const auto runtime_state = stateless_kv_inst::compute_runtime_state(impl_param, *desc);
     if (runtime_state) {
-        op.set_update_offset(runtime_state->get_new_in_present_offset());
-        op.set_is_capacity_overflow(runtime_state->is_capacity_overflow());
         op.set_past_seq_len(runtime_state->past_seq_len);
+        if (desc->has_total_seq_len() && !desc->sliding_window_cache) {
+            op.set_total_seq_len(runtime_state->total_seq_len);
+        }
     }
 
     auto output_shapes = shape_infer(&op, input_shapes);
