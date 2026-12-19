@@ -34,8 +34,7 @@ from openvino.tools.ovc.logger import init_logger
 from openvino.tools.ovc.telemetry_utils import send_params_info, send_conversion_result, \
     init_ovc_telemetry
 from openvino.tools.ovc.moc_frontend.pytorch_frontend_utils import get_pytorch_decoder, \
-    extract_input_info_from_example, get_pytorch_decoder_for_model_on_disk, can_suggest_dynamo, add_dynamo_hint, \
-    default_dynamo
+    extract_input_info_from_example, get_pytorch_decoder_for_model_on_disk, can_suggest_dynamo, add_dynamo_hint
 from openvino.tools.ovc.moc_frontend.paddle_frontend_utils import paddle_frontend_converter
 
 try:
@@ -457,17 +456,8 @@ def _convert(cli_parser: argparse.ArgumentParser, args, python_api_used):
         model_framework = None
         inp_model_is_object = input_model_is_object(args['input_model']) if python_api_used else False
 
-        if not inp_model_is_object and args.get("dynamo", False):
-            log.warning("dynamo=True is only supported for PyTorch nn.Module objects, "
-                        "but the provided model is a file path. "
-                        "The dynamo parameter will be ignored.")
-
         if inp_model_is_object:
             model_framework = check_model_object(args)
-            if args.get("dynamo", False) and model_framework != "pytorch":
-                log.warning("dynamo=True is only supported for PyTorch models, "
-                            "but the provided model is detected as '{}'. "
-                            "The dynamo parameter will be ignored.".format(model_framework))
             if model_framework == "pytorch":
                 example_inputs = None
                 if 'example_input' in args and args['example_input'] is not None:
@@ -476,8 +466,6 @@ def _convert(cli_parser: argparse.ArgumentParser, args, python_api_used):
                     raise AssertionError(
                         "'example_inputs' argument is not recognized, maybe you meant to provide 'example_input'?")
 
-                if args.get("dynamo") is None:
-                    args["dynamo"] = default_dynamo(args['input_model'])
                 suggest_dynamo = can_suggest_dynamo(args['input_model'], args)
                 get_pytorch_decoder(args['input_model'], example_inputs, args)
             if model_framework == "paddle":
