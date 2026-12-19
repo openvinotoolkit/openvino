@@ -22,9 +22,6 @@ auto compiled = core.compile_model(model, "NPU", props);
 `NPU_TURBO=YES` in the same properties compiles the kernel graphs with turbo. Without it a Nano v5 prefill of 1K
 tokens takes about 25% longer, so set it for performance.
 
-`MEGAKERNEL_PREFILL_CHUNK` (default 4096) is the most tokens one prefill launch takes. A launch of tens of seconds
-hangs the device, so a longer prompt is several launches whatever the kernel's token buffer holds.
-
 ## Build
 
 | | |
