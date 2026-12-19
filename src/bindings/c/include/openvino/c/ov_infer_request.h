@@ -13,6 +13,7 @@
 #include "openvino/c/ov_common.h"
 #include "openvino/c/ov_node.h"
 #include "openvino/c/ov_tensor.h"
+#include "openvino/c/ov_variable_state.h"
 
 /**
  * @struct ov_infer_request_t
@@ -249,6 +250,26 @@ ov_infer_request_infer(ov_infer_request_t* infer_request);
  */
 OPENVINO_C_API(ov_status_e)
 ov_infer_request_cancel(ov_infer_request_t* infer_request);
+
+/**
+ * @brief Resets the states of all variables of the infer request to their initial values.
+ * @ingroup ov_infer_request_c_api
+ * @param infer_request A pointer to the ov_infer_request_t.
+ * @return Status code of the operation: OK(0) for success.
+ */
+OPENVINO_C_API(ov_status_e)
+ov_infer_request_reset_state(ov_infer_request_t* infer_request);
+
+/**
+ * @brief Gets the variable states of the infer request.
+ * @ingroup ov_infer_request_c_api
+ * @param infer_request A pointer to the ov_infer_request_t.
+ * @param states The list of variable states, empty for a stateless model. The states stay valid as long as the
+ * infer request is alive. Release the list with ov_variable_state_list_free().
+ * @return Status code of the operation: OK(0) for success.
+ */
+OPENVINO_C_API(ov_status_e)
+ov_infer_request_query_state(const ov_infer_request_t* infer_request, ov_variable_state_list_t* states);
 
 /**
  * @brief Start inference of specified input(s) in asynchronous mode.

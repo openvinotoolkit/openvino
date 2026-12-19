@@ -261,6 +261,45 @@ ov_status_e ov_infer_request_cancel(ov_infer_request_t* infer_request) {
     return ov_status_e::OK;
 }
 
+ov_status_e ov_infer_request_reset_state(ov_infer_request_t* infer_request) {
+    if (!infer_request) {
+        return ov_status_e::INVALID_C_PARAM;
+    }
+
+    try {
+        infer_request->object->reset_state();
+    }
+    CATCH_OV_EXCEPTIONS
+
+    return ov_status_e::OK;
+}
+
+ov_status_e ov_infer_request_query_state(const ov_infer_request_t* infer_request, ov_variable_state_list_t* states) {
+    if (!infer_request || !states) {
+        return ov_status_e::INVALID_C_PARAM;
+    }
+
+    try {
+        auto cpp_states = infer_request->object->query_state();
+        std::vector<std::unique_ptr<ov_variable_state_t>> wrapped;
+        wrapped.reserve(cpp_states.size());
+        for (auto& cpp_state : cpp_states) {
+            auto state = std::make_unique<ov_variable_state_t>();
+            state->object = std::make_shared<ov::VariableState>(std::move(cpp_state));
+            wrapped.push_back(std::move(state));
+        }
+        auto arr = std::make_unique<ov_variable_state_t*[]>(wrapped.size());
+        for (size_t i = 0; i < wrapped.size(); i++) {
+            arr[i] = wrapped[i].release();
+        }
+        states->size = wrapped.size();
+        states->states = arr.release();
+    }
+    CATCH_OV_EXCEPTIONS
+
+    return ov_status_e::OK;
+}
+
 ov_status_e ov_infer_request_start_async(ov_infer_request_t* infer_request) {
     if (!infer_request) {
         return ov_status_e::INVALID_C_PARAM;
