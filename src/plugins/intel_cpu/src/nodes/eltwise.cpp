@@ -903,8 +903,8 @@ void Eltwise::selectOptimalPrimitiveDescriptor() {
 }
 
 bool Eltwise::canBeInPlace() const {
-    // Preserve cached constant results across inference calls.
-    if (getParentEdgeAt(0)->getParent()->isConstant() && !isConstant()) {
+    // Preserve cached constant results across inference calls and multi-stream compilation.
+    if (getParentEdgeAt(0)->getParent()->isConstant()) {
         return false;
     }
 
