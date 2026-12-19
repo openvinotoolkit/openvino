@@ -3,6 +3,7 @@
 //
 
 #include "ocl_device.hpp"
+#include "device_arch.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #    ifndef NOMINMAX
@@ -317,7 +318,8 @@ device_info init_device_info(const cl::Device& device, const cl::Context& contex
         }
     }
 #else   // ENABLE_ONEDNN_FOR_GPU
-    info.arch = gpu_arch::unknown;
+    info.arch = arch_from_gfx_ver(info.vendor_id, info.gfx_ver);
+    OPENVINO_ASSERT(info.arch != gpu_arch::xe_hpc, "[GPU] XeHPC is not supported");
 #endif  // ENABLE_ONEDNN_FOR_GPU
     info.supports_bf16 = info.supports_immad;
 
