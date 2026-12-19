@@ -221,10 +221,25 @@ static bool wc_weights_requested() {
 }
 
 void Bank::evaluate_and_allocate() {
+    evaluate_and_allocate_impl(nullptr);
+}
+
+void Bank::evaluate_and_allocate(const std::set<std::string>& devices) {
+    std::set<std::string> alloc_devices;
+    for (const auto& device : devices) {
+        alloc_devices.insert(m_alloc_device.empty() ? device : m_alloc_device);
+    }
+    evaluate_and_allocate_impl(&alloc_devices);
+}
+
+void Bank::evaluate_and_allocate_impl(const std::set<std::string>* alloc_devices) {
     std::unique_lock guard(m_mutex);
 
     for (auto&& bank : m_device_banks) {
         const auto& device_for_alloc = bank.first;
+        if (alloc_devices && alloc_devices->count(device_for_alloc) == 0) {
+            continue;
+        }
         auto& device_bank = bank.second;
 
         std::vector<LazyTensor> to_process;
@@ -406,7 +421,7 @@ void Bank::serialize(ov::npuw::orc::Stream& stream) {
     LOG_INFO("DONE.");
 }
 
-void Bank::deserialize(ov::npuw::orc::Stream& stream) {
+void Bank::deserialize(ov::npuw::orc::Stream& stream, const std::function<void(const std::string&)>& validate_device) {
     NPUW_ASSERT(stream.input() && "Bank::deserialize must use an input stream");
     LOG_INFO("Deserializing weights bank...");
     LOG_BLOCK();
@@ -414,7 +429,7 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
     {
         std::unique_lock guard(m_mutex);
         if (m_context) {
-            auto deserialized_uids_by_weight_ctx = this->consume_from(stream, *m_core);
+            auto deserialized_uids_by_weight_ctx = this->consume_from(stream, *m_core, validate_device);
             for (auto uid : deserialized_uids_by_weight_ctx) {
                 NPUW_ASSERT(uid >= 0 && "Malformed blob: negative weights bank uid");
                 NPUW_ASSERT(static_cast<uint64_t>(uid) < static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
@@ -471,17 +486,22 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
     }
 
     // use legacy deserialization if no weight sharing context is available or applicable
-    deserialize_without_weight_context_impl(stream);
+    deserialize_without_weight_context_impl(stream, validate_device);
 }
 
-void Bank::deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream) {
+void Bank::deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream,
+                                                   const std::function<void(const std::string&)>& validate_device) {
     std::size_t bank_size;
     stream & bank_size;
 
     for (std::size_t i = 0; i < bank_size; ++i) {
         std::string device;
         std::size_t storage_size;
-        stream & device & storage_size;
+        stream & device;
+        if (validate_device) {
+            validate_device(device);
+        }
+        stream & storage_size;
 
         for (std::size_t j = 0; j < storage_size; ++j) {
             int64_t uid;
@@ -550,8 +570,18 @@ void ov::npuw::orc::serialize(Stream& stream, ov::npuw::weights::Bank& var) {
     if (stream.output()) {
         var.serialize(stream);
     } else {
-        var.deserialize(stream);
+        var.deserialize(stream, {});
         LOG_INFO("DONE.");
+    }
+}
+
+void Bank::validate_devices(const std::function<void(const std::string&)>& validate_device) const {
+    std::unique_lock guard(m_mutex);
+    if (!m_alloc_device.empty()) {
+        validate_device(m_alloc_device);
+    }
+    for (const auto& bank : m_device_banks) {
+        validate_device(bank.first);
     }
 }
 

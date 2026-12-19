@@ -115,6 +115,17 @@ protected:
     std::shared_ptr<FakeNpuRemoteContext> m_remote_context;
 };
 
+class WeightsBankScopedEvaluationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        m_core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+        m_remote_context = std::make_shared<FakeNpuRemoteContext>();
+    }
+
+    std::shared_ptr<testing::NiceMock<ov::MockICore>> m_core;
+    std::shared_ptr<FakeNpuRemoteContext> m_remote_context;
+};
+
 }  // namespace
 
 TEST(TransformationWeightContextIDMapperTest, RegistersUIDsInBothDirections) {
@@ -178,6 +189,27 @@ TEST(WeightSharingContextAccessorTest, HasNoTransformationBufferWithoutMapping) 
     ov::npuw::weights::WeightSharingContextAccessor accessor(context);
     EXPECT_FALSE(accessor.has_transformation_buffer(42));
     EXPECT_TRUE(context->m_runtime_sources.empty());
+}
+
+TEST(WeightSharingContextAccessorTest, ValidatesDeviceBeforeGettingRemoteContext) {
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    ov::npuw::weights::WeightSharingContextAccessor accessor(context);
+    testing::NiceMock<ov::MockICore> core;
+    EXPECT_CALL(core, get_default_context(testing::_)).Times(0);
+
+    std::stringstream bytes(std::ios::in | std::ios::out | std::ios::binary);
+    auto writer = ov::npuw::orc::Stream::writer(bytes);
+    std::size_t bank_size = 1;
+    std::string device = "GPU";
+    std::size_t storage_size = 0;
+    writer & bank_size & device & storage_size;
+    bytes.seekg(0);
+    auto reader = ov::npuw::orc::Stream::reader(bytes);
+
+    const auto validate_device = [](const std::string& value) {
+        OPENVINO_ASSERT(value != "GPU", "Device rejected");
+    };
+    EXPECT_THROW(accessor.consume_from(reader, core, validate_device), ov::Exception);
 }
 
 TEST_P(WeightsBankTest, EvaluationUpdatesRuntimeWeightSources) {
@@ -261,6 +293,44 @@ TEST_P(WeightsBankTest, EvaluationFallsBackWithoutWeightSharingContext) {
     const auto values = read_f32(bank.get(uid, device));
     EXPECT_EQ(values[0], 5.0f);
     EXPECT_EQ(values[1], 6.0f);
+}
+
+TEST_F(WeightsBankScopedEvaluationTest, EvaluatesOnlyRequestedDevices) {
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    auto cpu_constant =
+        std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, std::vector<float>{1.0f, 2.0f});
+    auto gpu_constant =
+        std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, std::vector<float>{3.0f, 4.0f});
+    Bank bank(m_core, "", "scoped-evaluation-bank");
+    const auto cpu_uid = bank.registerLT(LazyTensor(cpu_constant), "CPU");
+    const auto gpu_uid = bank.registerLT(LazyTensor(gpu_constant), "GPU");
+
+    // A device another user added to the shared bank must not be allocated by this caller.
+    EXPECT_CALL(*m_core, get_default_context(testing::_)).Times(0);
+    bank.evaluate_and_allocate({"CPU"});
+    EXPECT_EQ(read_f32(bank.get(cpu_uid, "CPU")), (std::vector<float>{1.0f, 2.0f}));
+    EXPECT_THROW(bank.get(gpu_uid, "GPU"), ov::Exception);
+    testing::Mock::VerifyAndClearExpectations(m_core.get());
+
+    ON_CALL(*m_core, get_default_context(testing::_))
+        .WillByDefault(testing::Return(ov::SoPtr<ov::IRemoteContext>{m_remote_context, nullptr}));
+    bank.evaluate_and_allocate({"GPU"});
+    EXPECT_EQ(read_f32(bank.get(gpu_uid, "GPU")), (std::vector<float>{3.0f, 4.0f}));
+}
+
+TEST_F(WeightsBankScopedEvaluationTest, AppliesAllocationOverrideToRequestedDevices) {
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    auto constant =
+        std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, std::vector<float>{5.0f, 6.0f});
+    Bank bank(m_core, "CPU", "scoped-evaluation-override-bank");
+    const auto uid = bank.registerLT(LazyTensor(constant), "NPU");
+
+    bank.evaluate_and_allocate({"NPU"});
+    EXPECT_EQ(read_f32(bank.get(uid, "NPU")), (std::vector<float>{5.0f, 6.0f}));
 }
 
 TEST_P(WeightsBankTest, WeightSharingAndLegacyFormatsMatchAndRoundtrip) {

@@ -4,9 +4,11 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <unordered_map>
 
 #include "lazy_tensor.hpp"
@@ -59,6 +61,10 @@ public:
     // Evaluate and allocate all LazyTensors in the bank
     void evaluate_and_allocate();
 
+    // Evaluate and allocate only the LazyTensors stored for `devices` (as passed to registerLT()), so a caller
+    // never triggers allocation on devices that other users added to a shared bank
+    void evaluate_and_allocate(const std::set<std::string>& devices);
+
     bool is_remote(int64_t uid) const;
 
     std::string get_name() const;
@@ -86,14 +92,18 @@ private:
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
 
+    void evaluate_and_allocate_impl(const std::set<std::string>* alloc_devices);
     void evaluate_cpu(DeviceBank& device_bank, const std::vector<LazyTensor>& to_process);
     void evaluate_and_allocate_on_device(DeviceBank& device_bank,
                                          const std::vector<LazyTensor>& to_process,
                                          const std::string& device);
 
     void serialize(ov::npuw::orc::Stream& stream);
-    void deserialize(ov::npuw::orc::Stream& stream);
-    void deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream);
+    void deserialize(ov::npuw::orc::Stream& stream,
+                     const std::function<void(const std::string&)>& validate_device = {});
+    void validate_devices(const std::function<void(const std::string&)>& validate_device) const;
+    void deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream,
+                                                 const std::function<void(const std::string&)>& validate_device);
     void read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const std::string& device);
 
     mutable std::mutex m_mutex;
