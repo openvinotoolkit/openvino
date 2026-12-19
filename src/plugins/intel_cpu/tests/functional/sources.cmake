@@ -290,6 +290,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/tile_with_two_output_edges.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/undefined_et.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/disable_gathercompressed_quantized_model.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/gather_compressed_low_precision_scale.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/quantized_matmuls_with_shared_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/subgraph_select_pd.cpp
 )

@@ -573,9 +573,11 @@ const std::vector<std::regex>& disabled_test_patterns() {
 
         if (!ov::intel_cpu::hasHardwareSupport(ov::element::bf16)) {
             // on platforms which do not support bfloat16, we are disabling bf16 tests since there are no bf16 primitives,
-            // tests are useless on such platforms
-            patterns.emplace_back(std::regex(R"(.*(BF|bf)16.*)"));
-            patterns.emplace_back(std::regex(R"(.*bfloat16.*)"));
+            // tests are useless on such platforms. GatherCompressed low-precision scale tests are portable: their
+            // f16/bf16 scales and outputs are converted in software, so they are excluded from the name-based skip
+            // and run by default on these platforms.
+            patterns.emplace_back(std::regex(R"((?!.*GatherCompressedLowPrecisionScale).*(BF|bf)16.*)"));
+            patterns.emplace_back(std::regex(R"((?!.*GatherCompressedLowPrecisionScale).*bfloat16.*)"));
         }
         if (!ov::test::snippets::is_i8_supported_by_brgemm()) {
             patterns.emplace_back(std::regex(R"(.*Snippets.*MatMulFQ.*)"));

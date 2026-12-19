@@ -23,6 +23,7 @@
 #include "nodes/fullyconnected.h"
 #include "nodes/gather.h"
 #include "nodes/rms_norm.h"
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/descriptor/tensor.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
@@ -86,7 +87,10 @@
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/node_registry.hpp"
+#include "openvino/pass/pattern/op/or.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/validate.hpp"
+#include "ov_ops/gather_compressed.hpp"
 #include "selective_build.h"
 #include "transformations/common_optimizations/activations_scaling.hpp"
 #include "transformations/common_optimizations/add_fake_quantize_fusion.hpp"
@@ -166,6 +170,7 @@
 #include "transformations/op_conversions/unique_decomposition.hpp"
 #include "transformations/opset_conversions/convert_opset2_to_opset1.hpp"
 #include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
+#include "transformations/rt_info/disable_constant_folding.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/rt_info/original_precision_attribute.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
@@ -316,6 +321,178 @@
 #endif
 
 namespace ov::intel_cpu {
+
+namespace {
+bool is_gather_scale_convert(const std::shared_ptr<ov::Node>& conv_node) {
+    for (const auto& user : conv_node->get_users()) {
+        if (ov::is_type<ov::op::internal::GatherCompressed>(user)) {
+            return true;
+        }
+        auto cur = user;
+        if (ov::is_type<ov::op::v1::Reshape>(cur) && cur->get_users().size() == 1) {
+            cur = cur->get_users().front();
+        }
+        if (ov::is_type<ov::op::v1::Multiply>(cur)) {
+            for (const auto& mul_user : cur->get_users()) {
+                if (ov::is_type_any_of<ov::op::v1::Gather, ov::op::v7::Gather, ov::op::v8::Gather>(mul_user)) {
+                    return true;
+                }
+                if (ov::is_type<ov::op::v1::Reshape>(mul_user)) {
+                    for (const auto& r_user : mul_user->get_users()) {
+                        if (ov::is_type_any_of<ov::op::v1::Gather, ov::op::v7::Gather, ov::op::v8::Gather>(r_user)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+ov::pass::pattern::op::Predicate is_non_scalar_const() {
+    return ov::pass::pattern::op::Predicate(
+        [](const ov::Output<ov::Node>& out) {
+            const auto& ps = out.get_partial_shape();
+            return ps.is_static() && ov::shape_size(ps.to_shape()) > 1;
+        },
+        "is_non_scalar_const");
+}
+
+ov::pass::pattern::op::Predicate has_keep_const_precision(bool expected = true) {
+    return ov::pass::pattern::op::Predicate(
+        [expected](const ov::Output<ov::Node>& out) {
+            return ov::is_keep_const_precision(out.get_node_shared_ptr()) == expected;
+        },
+        expected ? "has_keep_const_precision" : "no_keep_const_precision");
+}
+
+ov::pass::pattern::op::Predicate is_gather_scale_convert_predicate() {
+    return ov::pass::pattern::op::Predicate(
+        [](const ov::Output<ov::Node>& out) {
+            return is_gather_scale_convert(out.get_node_shared_ptr());
+        },
+        "is_gather_scale_convert");
+}
+
+// Keeping an f16/bf16 scale Constant unexpanded through ConvertPrecision's f16/bf16 -> f32 conversion is only safe
+// while every consumer serves GatherCompressed's scale input (directly or through a widening f32 Convert). When the
+// same Constant also feeds a decompression Multiply (e.g. tied embedding and lm_head weights), ConvertPrecision
+// converts that Multiply's other operands to f32 and leaves the Constant low-precision, producing an invalid graph.
+ov::pass::pattern::op::Predicate is_gather_scale_const_only() {
+    return ov::pass::pattern::op::Predicate(
+        [](const ov::Output<ov::Node>& out) {
+            const auto is_gather_scale_input = [](const ov::Input<ov::Node>& in) {
+                return ov::is_type<ov::op::internal::GatherCompressed>(in.get_node()) && in.get_index() == 3;
+            };
+            const auto target_inputs = out.get_target_inputs();
+            if (target_inputs.empty()) {
+                return false;
+            }
+            for (const auto& target_input : target_inputs) {
+                if (is_gather_scale_input(target_input)) {
+                    continue;
+                }
+                const auto* scale_conv = ov::as_type<ov::op::v0::Convert>(target_input.get_node());
+                if (!scale_conv || scale_conv->get_output_element_type(0) != ov::element::f32) {
+                    return false;
+                }
+                const auto conv_inputs = scale_conv->output(0).get_target_inputs();
+                if (conv_inputs.empty() ||
+                    !std::all_of(conv_inputs.begin(), conv_inputs.end(), is_gather_scale_input)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        "is_gather_scale_const_only");
+}
+}  // namespace
+
+// Preserves f16/bf16 Constants marked with keep_const_precision on Gather decompression scales through
+// ConstantFolding after ConvertPrecision inserts Convert(f16/bf16 -> f32), preventing large mmap'd scales
+// from expanding into f32 anonymous RAM.
+class DisableKeepConstScaleConvertFolding : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("ov::intel_cpu::DisableKeepConstScaleConvertFolding");
+    DisableKeepConstScaleConvertFolding() {
+        MATCHER_SCOPE(DisableKeepConstScaleConvertFolding);
+        using namespace ov::pass::pattern;
+        auto c = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::f16, ov::element::bf16}) &&
+                                                 is_non_scalar_const() && has_keep_const_precision());
+        auto conv =
+            wrap_type<ov::op::v0::Convert>({c}, type_matches(ov::element::f32) && is_gather_scale_convert_predicate());
+        ov::matcher_pass_callback callback = [](Matcher& m) {
+            ov::pass::disable_constant_folding(m.get_match_root());
+            return false;
+        };
+        register_matcher(std::make_shared<Matcher>(conv, matcher_name), callback);
+    }
+};
+
+// Moves Convert(f16/bf16 -> f32) on GatherCompressed's scale input to its output so large mmap'd f16/bf16 scales
+// stay unexpanded; CPU Gather::canFuse() subsequently fuses the trailing Convert back into GatherCompressed.
+class PeelGatherCompressedScaleConvert : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("ov::intel_cpu::PeelGatherCompressedScaleConvert");
+    PeelGatherCompressedScaleConvert() {
+        MATCHER_SCOPE(PeelGatherCompressedScaleConvert);
+        using ov::pass::operator|;
+        using namespace ov::pass::pattern;
+        auto scale_c = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::f16, ov::element::bf16}) &&
+                                                       is_non_scalar_const() && is_gather_scale_const_only());
+        auto scale_conv = wrap_type<ov::op::v0::Convert>({scale_c}, type_matches(ov::element::f32));
+        auto gather_m =
+            wrap_type<ov::op::internal::GatherCompressed>({any_input(), any_input(), any_input(), scale_conv});
+        auto gather_zp_m = wrap_type<ov::op::internal::GatherCompressed>(
+            {any_input(), any_input(), any_input(), scale_conv, any_input()});
+        auto root = gather_m | gather_zp_m;
+        ov::matcher_pass_callback callback = [scale_c](Matcher& m) {
+            auto gather = ov::as_type_ptr<ov::op::internal::GatherCompressed>(m.get_match_root());
+            OPENVINO_ASSERT(gather,
+                            "PeelGatherCompressedScaleConvert: matched root is expected to be GatherCompressed");
+            auto scale_const = m.get_pattern_value_map().at(scale_c).get_node_shared_ptr();
+            OPENVINO_ASSERT(scale_const, "PeelGatherCompressedScaleConvert: matched scale constant must not be null");
+            ov::enable_keep_const_precision(scale_const);
+            auto new_args = gather->input_values();
+            new_args[3] = scale_const;
+            auto new_gather = gather->clone_with_new_inputs(new_args);
+            new_gather->set_friendly_name(gather->get_friendly_name() + "_gather");
+            auto out_conv = std::make_shared<ov::op::v0::Convert>(new_gather, ov::element::f32);
+            out_conv->set_friendly_name(gather->get_friendly_name());
+            ov::copy_runtime_info(gather, {new_gather, out_conv});
+            ov::replace_node(gather, out_conv);
+            return true;
+        };
+        register_matcher(std::make_shared<Matcher>(root, matcher_name), callback);
+    }
+};
+
+// Marks f16/bf16 scale Constants that directly feed only GatherCompressed scale inputs so ConvertPrecision keeps
+// them unexpanded, matching the Convert-wrapped form handled by PeelGatherCompressedScaleConvert.
+class MarkGatherCompressedScaleConstPrecision : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("ov::intel_cpu::MarkGatherCompressedScaleConstPrecision");
+    MarkGatherCompressedScaleConstPrecision() {
+        MATCHER_SCOPE(MarkGatherCompressedScaleConstPrecision);
+        using ov::pass::operator|;
+        using namespace ov::pass::pattern;
+        auto scale_c = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::f16, ov::element::bf16}) &&
+                                                       is_non_scalar_const() && has_keep_const_precision(false) &&
+                                                       is_gather_scale_const_only());
+        auto gather_m = wrap_type<ov::op::internal::GatherCompressed>({any_input(), any_input(), any_input(), scale_c});
+        auto gather_zp_m = wrap_type<ov::op::internal::GatherCompressed>(
+            {any_input(), any_input(), any_input(), scale_c, any_input()});
+        ov::matcher_pass_callback callback = [scale_c](Matcher& m) {
+            const auto scale_const = m.get_pattern_value_map().at(scale_c).get_node_shared_ptr();
+            OPENVINO_ASSERT(scale_const,
+                            "MarkGatherCompressedScaleConstPrecision: matched scale constant must not be null");
+            ov::enable_keep_const_precision(scale_const);
+            return false;
+        };
+        register_matcher(std::make_shared<Matcher>(gather_m | gather_zp_m, matcher_name), callback);
+    }
+};
 
 using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
@@ -544,6 +721,8 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
             return false;
         },
         ov::pass::ConvertGatherToGatherCompressed);
+    CPU_REGISTER_PASS_COMMON(decompression_handling_manager, PeelGatherCompressedScaleConvert);
+    CPU_REGISTER_PASS_COMMON(decompression_handling_manager, MarkGatherCompressedScaleConstPrecision);
     decompression_handling_manager.run_passes(model);
 
     {
@@ -718,6 +897,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::EliminateConvert);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::EliminateIdentityConvert);
+    CPU_REGISTER_PASS_COMMON(manager, DisableKeepConstScaleConvertFolding);
+    CPU_REGISTER_PASS_COMMON(manager, PeelGatherCompressedScaleConvert);
+    CPU_REGISTER_PASS_COMMON(manager, MarkGatherCompressedScaleConstPrecision);
     ov::pass::ConvertPagedAttnInputs::KVCacheConfig cacheConfig;
     cacheConfig.keyCachePrecision = config.keyCachePrecision;
     cacheConfig.valueCachePrecision = config.valueCachePrecision;
@@ -1062,6 +1244,8 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
     // GatherCompressed here, otherwise the final ConstantFolding of LPT would decompress the u8/i8 weights.
     lowPrecPass->add_main<ov::pass::ConvertGatherToGatherCompressed>(
         std::vector<ov::element::Type>{ov::element::u8, ov::element::i8});
+    lowPrecPass->add_main<PeelGatherCompressedScaleConvert>();
+    lowPrecPass->add_main<MarkGatherCompressedScaleConstPrecision>();
     CPU_REGISTER_PASS_ARM(lptManager, ConvertConvolutionBias);
     CPU_REGISTER_PASS_ARM(lptManager, ConvertFullyConnectedBias);
     CPU_REGISTER_PASS_ARM(lptManager,

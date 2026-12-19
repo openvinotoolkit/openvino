@@ -2029,7 +2029,9 @@ void GraphOptimizer::FuseGatherAndConvert(Graph& graph) {
 
     auto isSuitableParentNode = [](const NodePtr& node) {
         return (node->getType() == Type::Gather) && (node->getChildEdges().size() == 1) &&
-               any_of(node->getOriginalInputPrecisionAtPort(0), element::f16, element::bf16);
+               (any_of(node->getOriginalInputPrecisionAtPort(0), element::f16, element::bf16) ||
+                (node->getOriginalInputsNumber() >= 4 &&
+                 any_of(node->getOriginalOutputPrecisionAtPort(0), element::f16, element::bf16)));
     };
 
     auto parent = graphNodes.begin();

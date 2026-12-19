@@ -51,9 +51,300 @@
 #    include "kernels/x64/gather_uni_kernel.hpp"
 #endif
 
+#if defined(__linux__)
+#    include <sys/mman.h>
+#    include <sys/syscall.h>
+#    include <sys/uio.h>
+#    include <unistd.h>
+
+#    include <array>
+#    include <cerrno>
+#endif
+
 using namespace dnnl::impl::cpu;
 
 namespace ov::intel_cpu::node {
+
+namespace {
+#if defined(__linux__)
+constexpr size_t kLargeGatherTableBytes = 64ULL << 20;  // 64 MiB
+constexpr size_t kPrefetchWaveIndices = 8192U;
+constexpr size_t kWarmProbeSamples = 8U;
+constexpr size_t kPrefetchDedupSlots = 1024U;
+constexpr size_t kPrefetchBatchIovs = 256U;
+constexpr size_t kPrefetchMaxWorkers = 4U;
+constexpr size_t kParallelPrefetchThreshold = 512U;
+
+size_t get_os_page_size() {
+    static const size_t page_size = []() {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return (ps > 0 && (ps & (ps - 1)) == 0) ? static_cast<size_t>(ps) : size_t{4096};
+    }();
+    return page_size;
+}
+
+unsigned get_os_page_shift() {
+    static const unsigned shift = []() {
+        size_t ps = get_os_page_size();
+        unsigned s = 0;
+        while ((ps >>= 1U) != 0U) {
+            ++s;
+        }
+        return s;
+    }();
+    return shift;
+}
+
+void advise_random_once(const void* ptr, size_t bytes, std::atomic<const void*>& advised_ptr) {
+    if (!ptr || bytes < kLargeGatherTableBytes) {
+        return;
+    }
+    if (advised_ptr.load(std::memory_order_relaxed) == ptr) {
+        return;
+    }
+    const size_t ps = get_os_page_size();
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(ps - 1);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + bytes + ps - 1) & ~(ps - 1);
+    (void)madvise(reinterpret_cast<void*>(start), end - start, MADV_RANDOM);
+    advised_ptr.store(ptr, std::memory_order_relaxed);
+}
+
+#    if defined(SYS_pidfd_open) && defined(SYS_process_madvise)
+struct SelfPidFd {
+    int fd = -1;
+    std::atomic<bool> enabled{false};
+
+    SelfPidFd() {
+        const long r = syscall(SYS_pidfd_open, getpid(), 0);
+        if (r >= 0) {
+            fd = static_cast<int>(r);
+            enabled.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    SelfPidFd(const SelfPidFd&) = delete;
+    SelfPidFd& operator=(const SelfPidFd&) = delete;
+    SelfPidFd(SelfPidFd&&) = delete;
+    SelfPidFd& operator=(SelfPidFd&&) = delete;
+
+    ~SelfPidFd() {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+};
+
+SelfPidFd& get_self_pidfd() {
+    static SelfPidFd instance;
+    return instance;
+}
+#    endif
+
+void advise_willneed_batch(const struct iovec* iovs, size_t count) {
+    if (count == 0) {
+        return;
+    }
+#    if defined(SYS_pidfd_open) && defined(SYS_process_madvise)
+    auto& self = get_self_pidfd();
+    if (self.enabled.load(std::memory_order_relaxed)) {
+        const long r = syscall(SYS_process_madvise, self.fd, iovs, count, MADV_WILLNEED, 0U);
+        if (r >= 0) {
+            return;
+        }
+        if (errno == ENOSYS || errno == EPERM || errno == EACCES || errno == EINVAL) {
+            self.enabled.store(false, std::memory_order_relaxed);
+        } else {
+            return;
+        }
+    }
+#    endif
+    for (size_t i = 0; i < count; ++i) {
+        (void)madvise(iovs[i].iov_base, iovs[i].iov_len, MADV_WILLNEED);
+    }
+}
+
+inline bool is_page_resident(uintptr_t page_start, size_t ps) {
+    unsigned char vec = 0;
+    return mincore(reinterpret_cast<void*>(page_start), ps, &vec) == 0 && (vec & 1U) != 0U;
+}
+
+// Prefetches cold pages across all (b, j) lookups while keeping the caller's parallel_for2d dispatch intact
+// whenever the table is already resident or fits in a single wave. Returns true only when a large cold lookup
+// (> kPrefetchWaveIndices) was executed in bounded waves to keep the prefetched working set in page cache.
+template <typename DataRangeFn, typename ScaleRangeFn, typename ProcessElemFn>
+bool prefetch_large_table(const CpuParallelPtr& cpu_parallel,
+                          const int32_t* srcIndices,
+                          size_t beforeBatchSize,
+                          size_t specIndicesSize,
+                          int axisDim,
+                          bool reverseIndexing,
+                          const uint8_t* dataBase,
+                          bool canPrefetchData,
+                          const uint8_t* scaleBase,
+                          bool canPrefetchScale,
+                          DataRangeFn&& dataRangeFn,
+                          ScaleRangeFn&& scaleRangeFn,
+                          ProcessElemFn&& processElem) {
+    const size_t total_indices = beforeBatchSize * specIndicesSize;
+    if (total_indices <= 1U || (!canPrefetchData && !canPrefetchScale)) {
+        return false;
+    }
+
+    const size_t ps = get_os_page_size();
+    const unsigned ps_shift = get_os_page_shift();
+    const uintptr_t ps_mask = ~(ps - 1U);
+
+    auto resolve_idx = [&](size_t k, size_t& b_out, size_t& idx_out) -> bool {
+        int ii = srcIndices[k];
+        if (ii < 0) {
+            ii = reverseIndexing ? (ii + axisDim) : axisDim;
+        }
+        idx_out = static_cast<size_t>(ii);
+        if (idx_out >= static_cast<size_t>(axisDim)) {
+            return false;
+        }
+        b_out = (beforeBatchSize == 1U) ? 0U : (k / specIndicesSize);
+        return true;
+    };
+
+    auto probe_range = [&](size_t k_begin, size_t k_end, bool& need_data, bool& need_scale) {
+        need_data = false;
+        need_scale = false;
+        const size_t count = k_end - k_begin;
+        if (count == 0U) {
+            return;
+        }
+        const size_t n_samples = std::min(count, kWarmProbeSamples);
+        // Probe tail-to-head so cold suffixes after a warm prefix trigger on the first sample.
+        for (size_t s = n_samples; s > 0U && ((canPrefetchData && !need_data) || (canPrefetchScale && !need_scale));
+             --s) {
+            const size_t k = (n_samples == 1U)
+                                 ? k_begin
+                                 : (k_begin + static_cast<size_t>((static_cast<uint64_t>(s - 1U) * (count - 1U)) /
+                                                                  (n_samples - 1U)));
+            size_t b = 0;
+            size_t idx = 0;
+            if (!resolve_idx(k, b, idx)) {
+                continue;
+            }
+            if (canPrefetchData && !need_data) {
+                size_t off = 0, len = 0;
+                dataRangeFn(b, idx, off, len);
+                if (len > 0U && !is_page_resident(reinterpret_cast<uintptr_t>(dataBase + off) & ps_mask, ps)) {
+                    need_data = true;
+                }
+            }
+            if (canPrefetchScale && !need_scale) {
+                size_t sc_off = 0, sc_len = 0;
+                scaleRangeFn(b, idx, sc_off, sc_len);
+                if (sc_len > 0U && !is_page_resident(reinterpret_cast<uintptr_t>(scaleBase + sc_off) & ps_mask, ps)) {
+                    need_scale = true;
+                }
+            }
+        }
+    };
+
+    auto prefetch_range = [&](size_t k_begin, size_t k_end, bool need_data, bool need_scale) {
+        if (!need_data && !need_scale) {
+            return;
+        }
+        auto prefetch_slice = [&](size_t s_begin, size_t s_end) {
+            std::array<uintptr_t, kPrefetchDedupSlots> seen{};
+            std::array<struct iovec, kPrefetchBatchIovs> iovs;
+            size_t niov = 0;
+
+            auto enqueue = [&](const uint8_t* base, size_t off, size_t len) {
+                if (len == 0U) {
+                    return;
+                }
+                const uintptr_t start = reinterpret_cast<uintptr_t>(base + off) & ps_mask;
+                const uintptr_t end = (reinterpret_cast<uintptr_t>(base + off + len) + ps - 1U) & ps_mask;
+                const size_t span = end - start;
+                if (span == ps) {
+                    const size_t slot = (start >> ps_shift) & (kPrefetchDedupSlots - 1U);
+                    if (seen[slot] == start) {
+                        return;
+                    }
+                    seen[slot] = start;
+                }
+                iovs[niov].iov_base = reinterpret_cast<void*>(start);
+                iovs[niov].iov_len = span;
+                ++niov;
+                if (niov == kPrefetchBatchIovs) {
+                    advise_willneed_batch(iovs.data(), niov);
+                    niov = 0;
+                }
+            };
+
+            for (size_t k = s_begin; k < s_end; ++k) {
+                size_t b = 0;
+                size_t idx = 0;
+                if (!resolve_idx(k, b, idx)) {
+                    continue;
+                }
+                if (need_data) {
+                    size_t off = 0, len = 0;
+                    dataRangeFn(b, idx, off, len);
+                    enqueue(dataBase, off, len);
+                }
+                if (need_scale) {
+                    size_t sc_off = 0, sc_len = 0;
+                    scaleRangeFn(b, idx, sc_off, sc_len);
+                    enqueue(scaleBase, sc_off, sc_len);
+                }
+            }
+            advise_willneed_batch(iovs.data(), niov);
+        };
+
+        const size_t count = k_end - k_begin;
+        if (count >= kParallelPrefetchThreshold) {
+            const size_t n_workers = kPrefetchMaxWorkers;
+            const size_t chunk = (count + n_workers - 1U) / n_workers;
+            cpu_parallel->parallel_for(n_workers, [&](size_t w) {
+                const size_t s0 = k_begin + w * chunk;
+                if (s0 < k_end) {
+                    prefetch_slice(s0, std::min(s0 + chunk, k_end));
+                }
+            });
+        } else {
+            prefetch_slice(k_begin, k_end);
+        }
+    };
+
+    bool need_data = false;
+    bool need_scale = false;
+    probe_range(0U, total_indices, need_data, need_scale);
+    if (!need_data && !need_scale) {
+        return false;
+    }
+
+    if (total_indices <= kPrefetchWaveIndices) {
+        prefetch_range(0U, total_indices, need_data, need_scale);
+        return false;
+    }
+
+    for (size_t k0 = 0U; k0 < total_indices; k0 += kPrefetchWaveIndices) {
+        const size_t k_end = std::min(k0 + kPrefetchWaveIndices, total_indices);
+        bool wave_need_data = false;
+        bool wave_need_scale = false;
+        probe_range(k0, k_end, wave_need_data, wave_need_scale);
+        prefetch_range(k0, k_end, wave_need_data, wave_need_scale);
+        const size_t wave_count = k_end - k0;
+        if (beforeBatchSize == 1U) {
+            cpu_parallel->parallel_for(wave_count, [&](const size_t dk) {
+                processElem(0U, k0 + dk);
+            });
+        } else {
+            cpu_parallel->parallel_for(wave_count, [&](const size_t dk) {
+                const size_t k = k0 + dk;
+                processElem(k / specIndicesSize, k % specIndicesSize);
+            });
+        }
+    }
+    return true;
+}
+#endif
+}  // namespace
 
 ov::element::TypeVector Gather::getSupportedCompressedWeightsTypes() {
     return {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3};
@@ -203,7 +494,7 @@ void Gather::initSupportedPrimitiveDescriptors() {
         }
 
         ov::element::Type scalePrecision = getOriginalInputPrecisionAtPort(GATHER_SCALE);
-        if (scalePrecision != ov::element::f32) {
+        if (none_of(scalePrecision, ov::element::f32, ov::element::f16, ov::element::bf16)) {
             scalePrecision = ov::element::f32;
         }
 
@@ -687,7 +978,7 @@ void Gather::initShortParams(threadExecParams& p, const uint64_t start) {
     }
 }
 
-template <typename OUT_TYPE, int8_t getLowBit(const uint8_t*, size_t)>
+template <typename OUT_TYPE, int8_t getLowBit(const uint8_t*, size_t), typename SCALE_TYPE>
 void Gather::execCompressedLowBit() {
     const auto& cpu_parallel = context->getCpuParallel();
     const auto* srcIndices = getSrcDataAtPortAs<const int32_t>(GATHER_INDICES);
@@ -697,10 +988,10 @@ void Gather::execCompressedLowBit() {
     // zp/scale
     float const_zp = 0;
     const auto* zp = have_zp ? getSrcDataAtPortAs<float_t>(GATHER_ZP) : &const_zp;
-    const auto* scale = getSrcDataAtPortAs<float_t>(GATHER_SCALE);
+    const auto* scale = getSrcDataAtPortAs<const SCALE_TYPE>(GATHER_SCALE);
 
     const size_t dstAfterBatchSize = betweenBatchAndAxisSize * specIdxAndAfterAxSize;
-    cpu_parallel->parallel_for2d(beforeBatchSize, specIndicesSize, [&](const size_t b, const size_t j) {
+    auto process_elem = [&](const size_t b, const size_t j) {
         int ii = srcIndices[b * specIndicesSize + j];
         if (ii < 0) {
             if (reverseIndexing) {
@@ -731,14 +1022,15 @@ void Gather::execCompressedLowBit() {
                     bool cond3 = have_scalar_scale && cond2;
                     if (cond3) {
                         processed = true;
+                        const float cur_scale = static_cast<float>(scale[0]);
                         for (; p < srcIdx + afterAxisSize; p++) {
-                            pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, p) - zp[0]) * scale[0]);
+                            pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, p) - zp[0]) * cur_scale);
                             dst_idx++;
                         }
                     } else if (cond1 || cond2) {
                         processed = true;
                         for (; p < srcIdx + afterAxisSize; p += scale_group_size) {
-                            const auto& cur_scale = scale[p / scale_group_size];
+                            const float cur_scale = static_cast<float>(scale[p / scale_group_size]);
                             const auto& cur_zp = cond2 ? zp[0] : zp[p / zp_group_size];
                             for (size_t g = p; g < p + scale_group_size; g++) {
                                 pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, g) - cur_zp) * cur_scale);
@@ -753,7 +1045,8 @@ void Gather::execCompressedLowBit() {
                     for (; p < srcIdx + afterAxisSize; p++) {
                         const size_t scale_offset = p / scale_group_size;
                         auto cur_zp = have_zp ? zp[p / zp_group_size] : 0;
-                        pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, p) - cur_zp) * scale[scale_offset]);
+                        pdst[dst_idx] = static_cast<OUT_TYPE>((getLowBit(srcData, p) - cur_zp) *
+                                                              static_cast<float>(scale[scale_offset]));
                         dst_idx++;
                     }
                 }
@@ -764,10 +1057,53 @@ void Gather::execCompressedLowBit() {
                 std::fill_n(dstData + dstIdx, afterAxisSize, OUT_TYPE{0});
             }
         }
-    });
+    };
+
+#if defined(__linux__)
+    const size_t data_bytes = getParentEdgeAt(GATHER_DATA)->getMemoryPtr()->getSize();
+    const size_t scale_bytes = getParentEdgeAt(GATHER_SCALE)->getMemoryPtr()->getSize();
+    advise_random_once(srcData, data_bytes, m_advisedDataPtr);
+    advise_random_once(scale, scale_bytes, m_advisedScalePtr);
+    const bool can_prefetch_data = data_bytes >= kLargeGatherTableBytes;
+    const bool can_prefetch_scale =
+        !have_scalar_scale && scale_group_size > 0U && scale_bytes >= kLargeGatherTableBytes;
+    if ((can_prefetch_data || can_prefetch_scale) && betweenBatchAndAxisSize == 1U && afterAxisSize > 0U) {
+        const size_t bw = dataPrecision.bitwidth();
+        if (prefetch_large_table(
+                cpu_parallel,
+                srcIndices,
+                beforeBatchSize,
+                specIndicesSize,
+                axisDim,
+                reverseIndexing,
+                srcData,
+                can_prefetch_data,
+                reinterpret_cast<const uint8_t*>(scale),
+                can_prefetch_scale,
+                [&](size_t b, size_t idx, size_t& off, size_t& len) {
+                    const size_t c1 = srcAfterBatchSize * b + afterAxisSize * idx;
+                    const uint64_t bit_begin = static_cast<uint64_t>(c1) * bw;
+                    const uint64_t bit_end = static_cast<uint64_t>(c1 + afterAxisSize) * bw;
+                    off = static_cast<size_t>(bit_begin / 8U);
+                    len = static_cast<size_t>((bit_end + 7U) / 8U) - off;
+                },
+                [&](size_t b, size_t idx, size_t& sc_off, size_t& sc_len) {
+                    const size_t c1 = srcAfterBatchSize * b + afterAxisSize * idx;
+                    const size_t first_sc = c1 / scale_group_size;
+                    const size_t last_sc = (c1 + afterAxisSize - 1U) / scale_group_size;
+                    sc_off = first_sc * sizeof(SCALE_TYPE);
+                    sc_len = (last_sc - first_sc + 1U) * sizeof(SCALE_TYPE);
+                },
+                process_elem)) {
+            return;
+        }
+    }
+#endif
+
+    cpu_parallel->parallel_for2d(beforeBatchSize, specIndicesSize, process_elem);
 }
 
-template <typename OUT_TYPE, typename IN_TYPE>
+template <typename OUT_TYPE, typename IN_TYPE, typename SCALE_TYPE>
 void Gather::execCompressed8Bit() {
     const auto& cpu_parallel = context->getCpuParallel();
     const auto* srcIndices = getSrcDataAtPortAs<const int32_t>(GATHER_INDICES);
@@ -777,11 +1113,11 @@ void Gather::execCompressed8Bit() {
     // zp/scale
     float const_zp = 0;
     const auto* zp = have_zp ? getSrcDataAtPortAs<float_t>(GATHER_ZP) : &const_zp;
-    const auto* scale = getSrcDataAtPortAs<float_t>(GATHER_SCALE);
+    const auto* scale = getSrcDataAtPortAs<const SCALE_TYPE>(GATHER_SCALE);
 
     const size_t dstAfterBatchSize = betweenBatchAndAxisSize * specIdxAndAfterAxSize;
 
-    cpu_parallel->parallel_for2d(beforeBatchSize, specIndicesSize, [&](const size_t b, const size_t j) {
+    auto process_elem = [&](const size_t b, const size_t j) {
         int ii = srcIndices[b * specIndicesSize + j];
         if (ii < 0) {
             if (reverseIndexing) {
@@ -812,14 +1148,15 @@ void Gather::execCompressed8Bit() {
                     bool cond3 = have_scalar_scale && cond2;
                     if (cond3) {
                         processed = true;
+                        const float cur_scale = static_cast<float>(scale[0]);
                         for (; p < srcIdx + afterAxisSize; p++) {
-                            pdst[dst_idx] = static_cast<OUT_TYPE>((static_cast<float>(srcData[p]) - zp[0]) * scale[0]);
+                            pdst[dst_idx] = static_cast<OUT_TYPE>((static_cast<float>(srcData[p]) - zp[0]) * cur_scale);
                             dst_idx++;
                         }
                     } else if (cond1 || cond2) {
                         processed = true;
                         for (; p < srcIdx + afterAxisSize; p += scale_group_size) {
-                            const auto& cur_scale = scale[p / scale_group_size];
+                            const float cur_scale = static_cast<float>(scale[p / scale_group_size]);
                             const auto& cur_zp = cond2 ? zp[0] : zp[p / zp_group_size];
                             for (size_t g = p; g < p + scale_group_size; g++) {
                                 pdst[dst_idx] =
@@ -835,8 +1172,8 @@ void Gather::execCompressed8Bit() {
                     for (; p < srcIdx + afterAxisSize; p++) {
                         const size_t scale_offset = p / scale_group_size;
                         auto cur_zp = have_zp ? zp[p / zp_group_size] : 0;
-                        pdst[dst_idx] =
-                            static_cast<OUT_TYPE>((static_cast<float>(srcData[p]) - cur_zp) * scale[scale_offset]);
+                        pdst[dst_idx] = static_cast<OUT_TYPE>((static_cast<float>(srcData[p]) - cur_zp) *
+                                                              static_cast<float>(scale[scale_offset]));
                         dst_idx++;
                     }
                 }
@@ -847,7 +1184,47 @@ void Gather::execCompressed8Bit() {
                 std::fill_n(dstData + dstIdx, afterAxisSize, OUT_TYPE{0});
             }
         }
-    });
+    };
+
+#if defined(__linux__)
+    const size_t data_bytes = getParentEdgeAt(GATHER_DATA)->getMemoryPtr()->getSize();
+    const size_t scale_bytes = getParentEdgeAt(GATHER_SCALE)->getMemoryPtr()->getSize();
+    advise_random_once(srcData, data_bytes, m_advisedDataPtr);
+    advise_random_once(scale, scale_bytes, m_advisedScalePtr);
+    const bool can_prefetch_data = data_bytes >= kLargeGatherTableBytes;
+    const bool can_prefetch_scale =
+        !have_scalar_scale && scale_group_size > 0U && scale_bytes >= kLargeGatherTableBytes;
+    if ((can_prefetch_data || can_prefetch_scale) && betweenBatchAndAxisSize == 1U && afterAxisSize > 0U) {
+        if (prefetch_large_table(
+                cpu_parallel,
+                srcIndices,
+                beforeBatchSize,
+                specIndicesSize,
+                axisDim,
+                reverseIndexing,
+                reinterpret_cast<const uint8_t*>(srcData),
+                can_prefetch_data,
+                reinterpret_cast<const uint8_t*>(scale),
+                can_prefetch_scale,
+                [&](size_t b, size_t idx, size_t& off, size_t& len) {
+                    const size_t c1 = srcAfterBatchSize * b + afterAxisSize * idx;
+                    off = c1 * sizeof(IN_TYPE);
+                    len = afterAxisSize * sizeof(IN_TYPE);
+                },
+                [&](size_t b, size_t idx, size_t& sc_off, size_t& sc_len) {
+                    const size_t c1 = srcAfterBatchSize * b + afterAxisSize * idx;
+                    const size_t first_sc = c1 / scale_group_size;
+                    const size_t last_sc = (c1 + afterAxisSize - 1U) / scale_group_size;
+                    sc_off = first_sc * sizeof(SCALE_TYPE);
+                    sc_len = (last_sc - first_sc + 1U) * sizeof(SCALE_TYPE);
+                },
+                process_elem)) {
+            return;
+        }
+    }
+#endif
+
+    cpu_parallel->parallel_for2d(beforeBatchSize, specIndicesSize, process_elem);
 }
 
 int8_t Gather::get_i4(const uint8_t* src, size_t idx) {
@@ -880,6 +1257,7 @@ int8_t Gather::get_u3(const uint8_t* src, size_t idx) {
 struct ExecCompressedContext {
     Gather* node;
     ov::element::Type inType;
+    ov::element::Type scaleType;
 };
 
 template <typename OUT_PRECISION>
@@ -894,8 +1272,41 @@ struct ExecCompressedDispatcher {
 
     template <typename IN_PRECISION>
     struct ExecCompressed8BitDispatcher {
+        template <typename SCALE_PRECISION>
+        struct ScaleDispatcher {
+            void operator()(ExecCompressedContext& ctx) {
+                ctx.node->execCompressed8Bit<OUT_PRECISION, IN_PRECISION, SCALE_PRECISION>();
+            }
+        };
+
         void operator()(ExecCompressedContext& ctx) {
-            ctx.node->execCompressed8Bit<OUT_PRECISION, IN_PRECISION>();
+            OV_SWITCH(intel_cpu,
+                      ScaleDispatcher,
+                      ctx,
+                      ctx.scaleType,
+                      OV_CASE(ov::element::f32, float),
+                      OV_CASE(ov::element::f16, ov::float16),
+                      OV_CASE(ov::element::bf16, ov::bfloat16));
+        }
+    };
+
+    template <int8_t getLowBit(const uint8_t*, size_t)>
+    struct ExecCompressedLowBitScaleDispatcher {
+        template <typename SCALE_PRECISION>
+        struct ScaleDispatcher {
+            void operator()(ExecCompressedContext& ctx) {
+                ctx.node->execCompressedLowBit<OUT_PRECISION, getLowBit, SCALE_PRECISION>();
+            }
+        };
+
+        static void dispatch(ExecCompressedContext& ctx) {
+            OV_SWITCH(intel_cpu,
+                      ScaleDispatcher,
+                      ctx,
+                      ctx.scaleType,
+                      OV_CASE(ov::element::f32, float),
+                      OV_CASE(ov::element::f16, ov::float16),
+                      OV_CASE(ov::element::bf16, ov::bfloat16));
         }
     };
 
@@ -911,11 +1322,11 @@ private:
     void ExecCompressedLowBit_dispatch(ExecCompressedContext& ctx) {
         switch (ctx.inType) {
         case ov::element::u4:
-            return ctx.node->execCompressedLowBit<OUT_PRECISION, Gather::get_u4>();
+            return ExecCompressedLowBitScaleDispatcher<Gather::get_u4>::dispatch(ctx);
         case ov::element::i4:
-            return ctx.node->execCompressedLowBit<OUT_PRECISION, Gather::get_i4>();
+            return ExecCompressedLowBitScaleDispatcher<Gather::get_i4>::dispatch(ctx);
         case ov::element::u3:
-            return ctx.node->execCompressedLowBit<OUT_PRECISION, Gather::get_u3>();
+            return ExecCompressedLowBitScaleDispatcher<Gather::get_u3>::dispatch(ctx);
         default:
             OPENVINO_THROW("Gather node with name '",
                            ctx.node->getName(),
@@ -927,8 +1338,9 @@ private:
 
 void Gather::execCompressed() {
     auto in_precison = getParentEdgeAt(GATHER_DATA)->getMemoryPtr()->getPrecision();
+    auto scale_precision = getParentEdgeAt(GATHER_SCALE)->getMemoryPtr()->getPrecision();
     auto out_precision = getChildEdgeAt(0)->getMemoryPtr()->getPrecision();
-    ExecCompressedContext ctx{this, in_precison};
+    ExecCompressedContext ctx{this, in_precison, scale_precision};
 
     OV_SWITCH(intel_cpu,
               ExecCompressedDispatcher,
@@ -946,7 +1358,7 @@ void Gather::execReference() {
     auto* dstData = getDstDataAtPortAs<uint8_t>(0);
 
     const size_t dstAfterBatchSize = betweenBatchAndAxisSize * specIdxAndAfterAxSizeBOut;
-    cpu_parallel->parallel_for2d(beforeBatchSize, specIndicesSize, [&](const size_t b, const size_t j) {
+    auto process_elem = [&](const size_t b, const size_t j) {
         int ii = srcIndices[b * specIndicesSize + j];
         if (ii < 0) {
             if (reverseIndexing) {
@@ -974,7 +1386,37 @@ void Gather::execReference() {
                 memset(&dstData[c2 + specIdxAndAfterAxSizeBOut * i], 0, afterAxisSizeInBytesOut);
             }
         }
-    });
+    };
+
+#if defined(__linux__)
+    const size_t data_bytes = getParentEdgeAt(GATHER_DATA)->getMemoryPtr()->getSize();
+    advise_random_once(srcData, data_bytes, m_advisedDataPtr);
+    if (data_bytes >= kLargeGatherTableBytes && betweenBatchAndAxisSize == 1U && afterAxisSizeInBytes > 0U &&
+        prefetch_large_table(
+            cpu_parallel,
+            srcIndices,
+            beforeBatchSize,
+            specIndicesSize,
+            axisDim,
+            reverseIndexing,
+            srcData,
+            true,
+            nullptr,
+            false,
+            [&](size_t b, size_t idx, size_t& off, size_t& len) {
+                off = srcAfterBatchSizeInBytes * b + afterAxisSizeInBytes * idx;
+                len = afterAxisSizeInBytes;
+            },
+            [&](size_t, size_t, size_t& sc_off, size_t& sc_len) {
+                sc_off = 0;
+                sc_len = 0;
+            },
+            process_elem)) {
+        return;
+    }
+#endif
+
+    cpu_parallel->parallel_for2d(beforeBatchSize, specIndicesSize, process_elem);
 }
 
 void Gather::exec1DCase() {
