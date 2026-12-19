@@ -25,4 +25,6 @@ jobs:
       - name: Install bandit
         run: python3 -m venv venv && . venv/bin/activate && pip install -r .github/requirements_bandit.txt
       - name: Run bandit
-        run: . venv/bin/activate && bandit -c pyproject.toml -r .
+        # Bandit's default -x list contains '.git', which is substring-matched and
+        # would also exclude '.github'. Pass the defaults explicitly with '/.git/'.
+        run: . venv/bin/activate && bandit -c pyproject.toml -x '.svn,CVS,.bzr,.hg,/.git/,__pycache__,.tox,.eggs,*.egg' -r .
