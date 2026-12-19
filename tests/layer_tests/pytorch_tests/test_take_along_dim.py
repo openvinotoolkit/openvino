@@ -48,9 +48,45 @@ class TestTakeAlongDim(PytorchLayerTest):
     @pytest.mark.precommit_torch_export
     @pytest.mark.parametrize("m", [2, 10, 100])
     @pytest.mark.parametrize("n", [2, 10, 100])
-    @pytest.mark.parametrize("axis", [0, 1, None])
+    @pytest.mark.parametrize("axis", [0, 1, -1, -2, None])
     @pytest.mark.parametrize("out", [True, False])
     def test_gather(self, m, n, axis, out, ie_device, precision, ir_version):
         self._test(*self.create_model(axis, out), ie_device, precision, ir_version, kwargs_to_prepare_input={
-            "m": m, "n": n, "max_val": m if axis == 0 else n, "out": out, "flattenize": axis is None
+            "m": m, "n": n, "max_val": m if axis in (0, -2) else n, "out": out, "flattenize": axis is None
+        })
+
+
+class TestTakeAlongDimBroadcast(PytorchLayerTest):
+    def _prepare_input(self, input_shape, index_shape, axis):
+        import numpy as np
+        inp = self.random.randn(*input_shape)
+        index = self.random.randint(0, input_shape[axis], index_shape, dtype=np.int64)
+        return (inp, index)
+
+    def create_model(self, axis):
+        import torch
+
+        class aten_take_along_dim(torch.nn.Module):
+            def __init__(self, axis):
+                super().__init__()
+                self.axis = axis
+
+            def forward(self, x, index):
+                return torch.take_along_dim(x, index, dim=self.axis)
+
+        return aten_take_along_dim(axis), "aten::take_along_dim"
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("input_shape,index_shape,axis", [
+        ((2, 3, 4), (1, 3, 5), -1),
+        ((2, 3, 4), (2, 6, 1), -2),
+        ((2, 3, 4), (5, 1, 4), -3),
+        ((2, 3, 4), (1, 1, 2), 2),
+    ])
+    def test_take_along_dim_broadcast(self, input_shape, index_shape, axis, ie_device, precision, ir_version):
+        # The index is broadcast to the input shape on every dim except the gathered one.
+        self._test(*self.create_model(axis), ie_device, precision, ir_version, kwargs_to_prepare_input={
+            "input_shape": input_shape, "index_shape": index_shape, "axis": axis
         })
