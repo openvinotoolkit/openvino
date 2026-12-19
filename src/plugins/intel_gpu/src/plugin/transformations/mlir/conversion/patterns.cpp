@@ -90,8 +90,9 @@ GroupedMatMulPattern::GroupedMatMulPattern()
           [] {
               using ov::op::internal::GroupedMatMulCompressed;
               auto lhs = any_input(rank_equals(2) && type_matches(element::f16));
+              auto supported_lhs = any_input(rank_equals(2) && type_matches_any({element::f16, element::bf16, element::f32}));
               auto offsets = any_input(shape_matches("E"));
-              auto weights = any_input(shape_matches("E, N, K") && type_matches(element::f16));
+              auto supported_weights = any_input(shape_matches("E, N, K") && type_matches_any({element::f16, element::bf16, element::f32}));
 
               // decompression::decompress_weights builds static indexing maps, so the weights/scale/zp must be static.
               auto compressed_weights =
@@ -101,7 +102,7 @@ GroupedMatMulPattern::GroupedMatMulPattern()
                   any_input(has_static_shape() && shape_matches("E, N, G") && type_matches_any({element::u4, element::i4, element::u8, element::i8}));
 
               using ov::pass::operator|;
-              return wrap_type<v17::GroupedMatMul>({lhs, weights, offsets}) |
+              return wrap_type<v17::GroupedMatMul>({supported_lhs, supported_weights, offsets}) |
                      wrap_type<GroupedMatMulCompressed>({lhs, compressed_weights, offsets, scale, zero_point}) |
                      wrap_type<GroupedMatMulCompressed>({lhs, compressed_weights, offsets, scale});
           }(),
