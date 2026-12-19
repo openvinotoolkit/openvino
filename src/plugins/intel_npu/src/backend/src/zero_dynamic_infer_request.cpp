@@ -4,10 +4,14 @@
 
 #include "zero_dynamic_infer_request.hpp"
 
+#include <algorithm>
+
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/prefix.hpp"
 #include "intel_npu/utils/utils.hpp"
+#include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "zero_variable_state.hpp"
 
 using namespace intel_npu;
 
@@ -20,14 +24,39 @@ ZeroDynamicInferRequest::ZeroDynamicInferRequest(const std::shared_ptr<ZeroInitS
 
 void ZeroDynamicInferRequest::create_pipeline_impl() {
     _logger.debug("create_pipeline_impl - constructing pipeline");
-    // Construct pipeline. The pipeline owns the VM execution context shared by shape prediction and execution.
+    // Outputs were already allocated and predicted by the base class's setup_pipeline()/allocate_tensor(), so the
+    // pipeline constructor wires them into the graph arguments directly; no post-construction
+    // update_graph_arguments() loop is needed.
     _pipeline = std::make_unique<DynamicPipeline>(_initStructs,
                                                   _graph,
                                                   _config,
                                                   _levelZeroInputTensors,
-                                                  _levelZeroOutputTensors);
+                                                  _levelZeroOutputTensors,
+                                                  _executionContext);
 
     _logger.debug("create_pipeline_impl - completed");
+}
+
+npu_vm_runtime_execution_context_handle_t ZeroDynamicInferRequest::ensure_execution_context() {
+    if (_executionContext->handle() == nullptr) {
+        // Serialize against concurrent first inferences from other requests sharing this graph: ensure() calls
+        // npuVMRuntimeCreateExecutionContext2(), which writes shared runtime fields without locking. Use the same
+        // mutex that prepare_inputs() holds while calling setup_pipeline()/create_pipeline_impl().
+        std::lock_guard<std::mutex> lock(_graph->get_mutex());
+
+        const auto commandQueueDesc = _graph->get_command_queue_desc();
+        // The pool hands the same queue to the pipeline created later, as long as the context keeps it alive.
+        const auto commandQueue = commandQueueDesc.sharedCommonQueue()
+                                      ? ZeroCmdQueuePool::getInstance().getCommandQueue(_initStructs, commandQueueDesc)
+                                      : nullptr;
+        _executionContext->ensure(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
+                                  _initStructs->getContext(),
+                                  _initStructs->getDevice(),
+                                  commandQueue,
+                                  _initStructs->getGraphDdiTable().getImpl(),
+                                  _initStructs->getCommandQueueDdiTable().getImpl());
+    }
+    return _executionContext->handle();
 }
 
 void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest::FoundPort& foundPort,
@@ -153,6 +182,13 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
                       _userOutputTensors.at(index)->get_shape().to_string().c_str(),
                       descriptor.shapeFromCompiler.to_string().c_str());
         descriptor.shapeFromCompiler = _userOutputTensors.at(index)->get_shape();
+    } else if (!isInput && index < _predictedShapes.size()) {
+        // No user-provided output tensor yet: use the shape predicted by the VM runtime instead of the compiler's
+        // absolute max shape, to avoid allocating a tensor far larger than what is actually needed.
+        _logger.debug("allocate_tensor - update output descriptor with predicted shape: %s instead of %s",
+                      _predictedShapes.at(index).to_string().c_str(),
+                      descriptor.shapeFromCompiler.to_string().c_str());
+        descriptor.shapeFromCompiler = _predictedShapes.at(index);
     }
 
     check_network_precision(descriptor.precision);
@@ -179,9 +215,6 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
 void ZeroDynamicInferRequest::infer_async() {
     _logger.debug("infer_async - started");
     OV_ITT_TASK_CHAIN(ZERO_INFER, itt::domains::LevelZeroBackend, "infer_async", "start");
-    // Create (or reuse) the dynamic pipeline first. Shape prediction now runs through the pipeline instance and
-    // shares the pipeline-owned VM execution context with execution.
-    prepare_inputs();
 
     const bool requiresOutputShapePrediction =
         std::any_of(_metadata.outputs.begin(), _metadata.outputs.end(), [](const IODescriptor& output) {
@@ -189,16 +222,45 @@ void ZeroDynamicInferRequest::infer_async() {
             return !output.shapeFromIRModel.has_value() || output.shapeFromIRModel->is_dynamic();
         });
     // Only outputs known to be static in IR metadata can skip the optional VM output_shape entrypoint.
+    _logger.debug("infer_async - requiresOutputShapePrediction: %d", requiresOutputShapePrediction);
+
     if (requiresOutputShapePrediction) {
-        // Predict dynamic output shapes and validate user output tensors; prepare_outputs() then resizes the Level
-        // Zero output buffers to the predicted shapes.
+        // Runs before prepare_inputs(), and therefore before setup_pipeline() (which allocates outputs using the
+        // predicted shapes via allocate_tensor()), so an undersized user output is rejected before any input is
+        // copied or the pipeline is created. prepare_outputs() then resizes the Level Zero output buffers to the
+        // predicted shapes.
+        allocate_default_inputs();
         predict_output_shapes(_predictedShapes);
         check_tensor_and_predicted_shapes(_predictedShapes);
     }
+    prepare_inputs();
     prepare_outputs();
 
     OV_ITT_TASK_NEXT(ZERO_INFER, "push");
     _pipeline->push();
+}
+
+void ZeroDynamicInferRequest::allocate_default_inputs() {
+    for (size_t inputIndex = 0; inputIndex < _metadata.inputs.size(); ++inputIndex) {
+        const IODescriptor& inputDescriptor = _metadata.inputs.at(inputIndex);
+
+        if (inputDescriptor.isMainInputWeights || inputDescriptor.isShapeTensor || inputDescriptor.isStateInput ||
+            is_batched_input(inputIndex)) {
+            // Main input weights are set during "WeightlessGraph::init"; shape tensors and states are allocated in
+            // the constructor; batched inputs require an explicit set_tensors() call. None of these can be left at
+            // a "default" with no buffer at this point.
+            continue;
+        }
+
+        if (get_user_input(inputIndex) == nullptr && get_level_zero_input(inputIndex) == nullptr) {
+            _logger.debug("allocate_default_inputs - allocating default buffer for input left at its default: %s",
+                          inputDescriptor.nodeFriendlyName.c_str());
+            // allocate_tensor() also assigns the new tensor to get_user_input(inputIndex) since it is null, so both
+            // the user-facing and Level Zero input point to the same buffer, same as setup_pipeline() would do
+            // later for a default input.
+            get_level_zero_input(inputIndex) = allocate_tensor(inputIndex, INPUT);
+        }
+    }
 }
 
 void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& predictedShapes) {
@@ -240,11 +302,12 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
             }
         }
 
-        OPENVINO_ASSERT(_pipeline != nullptr, "Dynamic pipeline must be created before predicting output shapes");
-        // ZeroDynamicInferRequest always constructs a DynamicPipeline in create_pipeline_impl,
-        // so this downcast is safe.
-        predictedShapes =
-            static_cast<DynamicPipeline*>(_pipeline.get())->predict_output_shapes(inputTensors, outputTensors);
+        predictedShapes = predict_vm_output_shapes(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
+                                                   ensure_execution_context(),
+                                                   _metadata,
+                                                   inputTensors,
+                                                   outputTensors,
+                                                   _logger);
     }
 }
 

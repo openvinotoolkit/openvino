@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <random>
 #include <thread>
@@ -115,6 +116,38 @@ TEST_P(ZeroMemPoolTests, GetZeroMemoryData) {
     ASSERT_FALSE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), data));
 
     ::operator delete(data, std::align_val_t(4096));
+}
+
+TEST_P(ZeroMemPoolTests, AllocationExceedingMaxMemAllocSizeThrows) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const uint64_t maxAllocSize = init_struct->getMaxMemAllocSize();
+    constexpr uint64_t alignment = 4096;
+    constexpr uint64_t padding = alignment;
+
+    // A driver can report 0 when its underlying RAM query failed, rather than a genuine zero-byte device limit.
+    // ZeroMem treats that as "no usable limit" and leaves availability to zeMemAllocHost, so there is no guard to
+    // exercise here.
+    if (maxAllocSize == 0) {
+        GTEST_SKIP() << "Driver reports no usable maxMemAllocSize (0), cannot exercise the oversized-allocation guard";
+    }
+
+    // Some drivers report an effectively unbounded maxMemAllocSize (e.g. close to UINT64_MAX, meaning "no
+    // enforced single-allocation cap"). Constructing an oversized request adds `padding` here, and ZeroMem's
+    // constructor adds another `alignment - 1` while rounding up to a page boundary; guard against both
+    // additions overflowing and wrapping around to a small, perfectly valid request, which could never
+    // exercise the oversized-allocation guard.
+    if (maxAllocSize > std::numeric_limits<uint64_t>::max() - padding - alignment) {
+        GTEST_SKIP() << "Driver reports an unbounded maxMemAllocSize (" << maxAllocSize
+                     << "), cannot construct an oversized request without integer overflow";
+    }
+
+    const size_t oversizedBytes = static_cast<size_t>(maxAllocSize) + padding;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ::intel_npu::zero_mem::allocate_memory(init_struct, oversizedBytes, 4096),
+        ov::Exception,
+        "exceeds the driver's maximum single allocation size");
 }
 
 TEST_P(ZeroMemPoolTests, MultiThreadingReUseAlreadyAllocatedImportedMemory) {

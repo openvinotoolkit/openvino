@@ -106,17 +106,23 @@ npu_vm_runtime_execution_context_handle_t VMExecutionContext::ensure(
     npu_vm_runtime_handle_t vmRuntime,
     ze_context_handle_t ctx,
     ze_device_handle_t device,
-    ze_command_queue_handle_t commandQueue,
+    const std::shared_ptr<CommandQueue>& commandQueue,
     ze_graph_dditable_ext_t* graphDdiTableExt,
     ze_command_queue_npu_dditable_ext_t* queueDdiTableExt) {
     if (_handle == nullptr) {
         npu_vm_runtime_create_execution_context_params_t params = {ctx,
                                                                    device,
-                                                                   commandQueue,
+                                                                   commandQueue ? commandQueue->handle() : nullptr,
                                                                    graphDdiTableExt,
                                                                    queueDdiTableExt};
+        if (commandQueue) {
+            _referencedCommandQueues.reserve(1);
+        }
         const npu_vm_runtime_result_t result = npuVMRuntimeCreateExecutionContext2(vmRuntime, &params, &_handle);
         OPENVINO_ASSERT(result == NPU_VM_RUNTIME_RESULT_SUCCESS, "Failed to create a VM execution context (v2)");
+        if (commandQueue) {
+            _referencedCommandQueues.push_back(commandQueue);
+        }
     }
     return _handle;
 }
@@ -151,11 +157,14 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroInitStructsHolder>& i
                                  const std::shared_ptr<IGraph>& graph,
                                  const Config& config,
                                  const std::vector<std::vector<std::shared_ptr<ZeroTensor>>>& input_tensors,
-                                 const std::vector<std::shared_ptr<ZeroTensor>>& output_tensors)
-    : IPipeline(init_structs, graph, utils::DEFAULT_BATCH_SIZE, config, "DynamicPipeline") {
+                                 const std::vector<std::shared_ptr<ZeroTensor>>& output_tensors,
+                                 std::shared_ptr<VMExecutionContext> executionContext)
+    : IPipeline(init_structs, graph, utils::DEFAULT_BATCH_SIZE, config, "DynamicPipeline"),
+      _executionContext(std::move(executionContext)) {
     OV_ITT_SCOPED_TASK(itt::domains::LevelZeroBackend, "Zero_infer_request::DynamicPipeline::DynamicPipeline");
 
     OPENVINO_ASSERT(!_run_inferences_sequentially, "In-order execution doesn't work for dynamic pipeline");
+    OPENVINO_ASSERT(_executionContext != nullptr, "DynamicPipeline requires a VM execution context");
 
     _logger.debug("Initialization started");
 
@@ -169,15 +178,13 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroInitStructsHolder>& i
 
     const npu_vm_runtime_handle_t vmRuntime = static_cast<npu_vm_runtime_handle_t>(_graph->get_handle());
     const auto commandQueueDesc = _graph->get_command_queue_desc();
-    _executionContext.ensure(vmRuntime,
-                             init_structs->getContext(),
-                             init_structs->getDevice(),
-                             commandQueueDesc.sharedCommonQueue() ? _command_queue->handle() : nullptr,
-                             _init_structs->getGraphDdiTable().getImpl(),
-                             _init_structs->getCommandQueueDdiTable().getImpl());
-    if (commandQueueDesc.sharedCommonQueue()) {
-        _vm_referenced_command_queues.push_back(_command_queue);
-    }
+    // No-op if the infer request already created the context for shape prediction.
+    _executionContext->ensure(vmRuntime,
+                              init_structs->getContext(),
+                              init_structs->getDevice(),
+                              commandQueueDesc.sharedCommonQueue() ? _command_queue : nullptr,
+                              _init_structs->getGraphDdiTable().getImpl(),
+                              _init_structs->getCommandQueueDdiTable().getImpl());
     _runtime_config_command_queue_desc = commandQueueDesc;
     _runtime_config_command_queue_desc_valid = true;
 
@@ -212,6 +219,8 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroInitStructsHolder>& i
     for (const auto& desc : _graph->get_metadata().outputs) {
         _logger.debug("Update tensor property for output desc index: %u", desc.indexUsedByDriver);
         const auto& tensor = output_tensors.at(io_index);
+        OPENVINO_ASSERT(tensor != nullptr,
+                        "DynamicPipeline requires every output tensor to be allocated before construction");
         dynamicArguments.setArgumentProperties(desc.indexUsedByDriver,
                                                tensor->data(),
                                                tensor->get_shape(),
@@ -233,7 +242,7 @@ void DynamicPipeline::push() {
     const npu_vm_runtime_config_desc_t* runtimeConfig = nullptr;
 
     if (commandQueueVersionChanged && commandQueueDesc.sharedCommonQueue()) {
-        // The outgoing queue stays alive in _vm_referenced_command_queues until Execute2 rebinds off it.
+        // The outgoing queue stays alive in the execution context until Execute2 rebinds off it.
         _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_init_structs, commandQueueDesc);
     }
 
@@ -273,16 +282,24 @@ const npu_vm_runtime_config_desc_t* DynamicPipeline::update_runtime_config(
     const CommandQueueDesc& currentCommandQueueDesc) {
     _runtimeConfigChain.clear();
     if (previousCommandQueueDesc.priority() != currentCommandQueueDesc.priority()) {
+        _logger.debug("update_runtime_config - priority changed: %d -> %d",
+                      static_cast<int>(previousCommandQueueDesc.priority()),
+                      static_cast<int>(currentCommandQueueDesc.priority()));
         _runtimeConfigChain.append(NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY,
                                    static_cast<npu_vm_runtime_config_value_t>(currentCommandQueueDesc.priority()));
     }
     if (previousCommandQueueDesc.workload() != currentCommandQueueDesc.workload() &&
         currentCommandQueueDesc.workload().has_value()) {
+        _logger.debug("update_runtime_config - workload type changed to: %d",
+                      static_cast<int>(currentCommandQueueDesc.workload().value()));
         _runtimeConfigChain.append(
             NPU_VM_RUNTIME_CONFIG_TYPE_WORKLOAD_TYPE,
             static_cast<npu_vm_runtime_config_value_t>(currentCommandQueueDesc.workload().value()));
     }
     if (previousCommandQueueDesc.options() != currentCommandQueueDesc.options()) {
+        _logger.debug("update_runtime_config - queue options changed: %u -> %u",
+                      previousCommandQueueDesc.options(),
+                      currentCommandQueueDesc.options());
         _runtimeConfigChain.append(NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_OPTIONS, currentCommandQueueDesc.options());
     }
     return _runtimeConfigChain.head();
@@ -321,12 +338,13 @@ void DynamicPipeline::execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
     params.numOfInputs = static_cast<uint32_t>(args._inputMemRefHandles.size());
     params.pOutputs = args._outputMemRefHandles.data();
     params.numOfOutputs = static_cast<uint32_t>(args._outputMemRefHandles.size());
-    params.executionContext = _executionContext.handle();
+    params.executionContext = _executionContext->handle();
 
     _logger.debug("execute_vm_runtime - calling npuVMRuntimeExecute2");
     const auto result = npuVMRuntimeExecute2(vmRuntime, &params);
     if (commandQueue != nullptr) {
-        auto& queues = _vm_referenced_command_queues;
+        // A successful Execute2 rebinds to the passed queue, a failed one may fail before or after rebinding.
+        auto& queues = _executionContext->_referencedCommandQueues;
         if (result == NPU_VM_RUNTIME_RESULT_SUCCESS) {
             queues.assign(1, _command_queue);
         } else if (std::find(queues.begin(), queues.end(), _command_queue) == queues.end()) {
@@ -340,17 +358,18 @@ void DynamicPipeline::execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
     _logger.debug("execute_vm_runtime - completed");
 }
 
-std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
-    const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
-    const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors) {
-    _logger.debug("predict_output_shapes - started");
+std::vector<ov::Shape> predict_vm_output_shapes(npu_vm_runtime_handle_t vmRuntime,
+                                                npu_vm_runtime_execution_context_handle_t executionContext,
+                                                const NetworkMetadata& metadata,
+                                                const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
+                                                const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors,
+                                                const Logger& logger) {
+    logger.debug("predict_vm_output_shapes - started");
 
-    const npu_vm_runtime_handle_t vmRuntime = static_cast<npu_vm_runtime_handle_t>(_graph->get_handle());
     OPENVINO_ASSERT(vmRuntime != nullptr, "predict_output_shapes requires a valid VM runtime engine");
 
-    // Convert OV tensors/metadata into MemRef descriptors. A nullptr tensor falls back to the graph metadata
-    // max shape. This keeps MemRef/DynamicArguments knowledge confined to the pipeline layer.
-    const auto& metadata = _graph->get_metadata();
+    // Convert OV tensors/metadata into MemRef descriptors. A nullptr tensor falls back to the metadata
+    // max shape. This keeps MemRef knowledge confined to the pipeline layer.
     auto buildMemRefs = [](const std::vector<std::shared_ptr<ov::ITensor>>& tensors,
                            const std::vector<IODescriptor>& descriptors) {
         OPENVINO_ASSERT(tensors.size() == descriptors.size(),
@@ -403,14 +422,13 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
     processMemRefs(outputsMemRefs, outputMemRefHandles);
 
     npu_vm_runtime_result_t result = NPU_VM_RUNTIME_RESULT_SUCCESS;
-    _logger.debug("VM runtime version: %u.%u", ZE_MAJOR_VERSION(_apiVersion), ZE_MINOR_VERSION(_apiVersion));
 
     npu_vm_runtime_predict_output_shape_params_t2 params{};
     params.pInputs = inputMemRefHandles.data();
     params.numOfInputs = static_cast<uint32_t>(inputMemRefHandles.size());
     params.pOutputs = outputMemRefHandles.data();
     params.numOfOutputs = static_cast<uint32_t>(outputMemRefHandles.size());
-    params.executionContext = _executionContext.handle();
+    params.executionContext = executionContext;
 
     result = npuVMRuntimePredictOutputShape2(vmRuntime, &params);
 
@@ -426,7 +444,7 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
                             "MemRefType implementation is broken, unknown error happens in shape prediction.");
             outImpl->alignWithHandle(out);
         }
-        _logger.debug("Output shape prediction is done successfully.");
+        logger.debug("Output shape prediction is done successfully.");
     }
 
     // Build predicted output shapes (OV shapes) and detect whether prediction changed any
@@ -447,14 +465,14 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
         }
     }
     if (outputShapeChanged) {
-        _logger.debug("predict_output_shapes - output shape change detected");
+        logger.debug("predict_vm_output_shapes - output shape change detected");
     }
 
-    if (_logger.level() >= ov::log::Level::DEBUG) {
+    if (logger.level() >= ov::log::Level::DEBUG) {
         for (size_t i = 0; i < predictedShapes.size(); ++i) {
-            _logger.debug("predict_output_shapes - output %zu predicted shape: %s",
-                          i,
-                          predictedShapes[i].to_string().c_str());
+            logger.debug("predict_vm_output_shapes - output %zu predicted shape: %s",
+                         i,
+                         predictedShapes[i].to_string().c_str());
         }
     }
     return predictedShapes;
