@@ -351,11 +351,10 @@ struct onednn_reader_of_concat_input_params {
 };
 
 // pred_b writes into an in-place concat buffer and is also read by a oneDNN convolution.
-// oneDNN applies only a base offset to a feature-padded input, so with batch > 1
-// the convolution must get an unpadded copy, while the concat stays in place.
+// Check that the convolution reads a separate copy while the concat stays in place.
 class onednn_reader_of_concat_input : public ::testing::TestWithParam<onednn_reader_of_concat_input_params> {};
 
-TEST_P(onednn_reader_of_concat_input, reads_unpadded_copy_when_offset_is_not_enough) {
+TEST_P(onednn_reader_of_concat_input, reads_unpadded_copy) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad)
         GTEST_SKIP() << "oneDNN convolution requires IMMAD support";
@@ -425,11 +424,10 @@ TEST_P(onednn_reader_of_concat_input, reads_unpadded_copy_when_offset_is_not_eno
         }
     }
 
-    // The concat stays in place, and the convolution reads an unpadded copy only when the offset isn't enough.
+    // The convolution always gets a copy, including for aligned batch-1 inputs.
     ASSERT_TRUE(network.get_primitive("concat")->can_be_optimized());
-    const bool needs_copy = p.batch > 1 || !engine.use_unified_shared_memory();
     const auto& conv_input_layout = network.get_program()->get_node("conv").get_input_layout(0);
-    ASSERT_EQ(static_cast<bool>(conv_input_layout.data_padding), !needs_copy);
+    ASSERT_FALSE(static_cast<bool>(conv_input_layout.data_padding));
 }
 
 INSTANTIATE_TEST_SUITE_P(add_required_reorders,
