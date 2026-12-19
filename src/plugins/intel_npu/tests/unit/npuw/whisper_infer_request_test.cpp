@@ -10,6 +10,7 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "executor.hpp"
@@ -130,6 +131,46 @@ void set_input(ov::npuw::WhisperInferRequest& request, const std::string& name, 
 
 }  // namespace
 
+class WhisperInferRequestInvalidInput : public testing::TestWithParam<std::pair<ov::Shape, std::string>> {};
+
+TEST_P(WhisperInferRequestInvalidInput, RejectsBeforeInference) {
+    auto plugin = std::make_shared<NullPlugin>();
+    ov::AnyMap properties{{"NPUW_LLM", "YES"},
+                          {"NPUW_WHISPER", "YES"},
+                          {"NPUW_WHISPER_EOS_TOKEN", "42"},
+                          {"NPUW_LLM_MAX_PROMPT_LEN", "64"},
+                          {"NPUW_DEVICES", "CPU"}};
+    auto compiled = std::make_shared<ov::npuw::LLMCompiledModel>(build_whisper_decoder_test_model(),
+                                                              plugin,
+                                                              properties,
+                                                              make_fake_factory());
+    ov::npuw::WhisperInferRequest request(compiled);
+    const auto& [shape, expected_message] = GetParam();
+    ov::Tensor input_ids(ov::element::i64, ov::Shape{1, 1});
+    set_input(request, "input_ids", input_ids);
+    input_ids.set_shape(shape);
+
+    try {
+        request.infer();
+        FAIL() << "Expected invalid input_ids to be rejected";
+    } catch (const ov::Exception& error) {
+        EXPECT_NE(std::string(error.what()).find(expected_message), std::string::npos) << error.what();
+    }
+    EXPECT_EQ(request.query_state().front()->get_state()->data<int64_t>()[0], 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InputValidation,
+    WhisperInferRequestInvalidInput,
+    testing::Values(
+        std::make_pair(ov::Shape{2, 1}, "NPUW Whisper supports only batch size 1"),
+        std::make_pair(ov::Shape{3, 1}, "NPUW Whisper supports only batch size 1"),
+        std::make_pair(ov::Shape{0, 1}, "NPUW Whisper supports only batch size 1"),
+        std::make_pair(ov::Shape{}, "NPUW Whisper: expected 2D input_ids"),
+        std::make_pair(ov::Shape{1}, "NPUW Whisper: expected 2D input_ids"),
+        std::make_pair(ov::Shape{1, 1, 1}, "NPUW Whisper: expected 2D input_ids"),
+        std::make_pair(ov::Shape{1, 65}, "NPUW Whisper: input_ids does not fit the prefill model input buffer")));
+
 TEST(WhisperInferRequest, ResetStoredTokensStartsFreshPrefillForSingleToken) {
     auto plugin = std::make_shared<NullPlugin>();
     auto model = build_whisper_decoder_test_model();
@@ -163,4 +204,7 @@ TEST(WhisperInferRequest, ResetStoredTokensStartsFreshPrefillForSingleToken) {
 
     ASSERT_NO_THROW(request.infer());
     EXPECT_EQ(stored_tokens_state->get_state()->data<int64_t>()[0], 1);
+
+    ASSERT_NO_THROW(request.infer());
+    EXPECT_EQ(stored_tokens_state->get_state()->data<int64_t>()[0], 2);
 }
