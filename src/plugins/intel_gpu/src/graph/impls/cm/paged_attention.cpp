@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -174,6 +175,9 @@ public:
             return static_cast<int32_t>(value);
         };
 
+        // Every subsequence has its own threshold (e.g. decode subsequences carry 0.0, a prefill chunk of the same batch carries the user's one).
+        const auto thresholds = get_xattn_thresholds(params, !subsequence_begins.empty() ? (subsequence_begins.size() - 1) : 0);
+
         for (size_t i = 0; i + 1 < subsequence_begins.size(); ++i) {
             const auto q_len = static_cast<size_t>(std::max<int32_t>(subsequence_begins[i + 1] - subsequence_begins[i], 0));
 
@@ -213,6 +217,10 @@ public:
             m_xattn_meta.push_back(bi_begin);
             // Store global WG start offset for this subsequence (prefix sum before adding this subsequence's wg_count_s).
             m_xattn_meta.push_back(to_i32_checked(total_wg_count, "total_wg_count"));
+            // The float threshold travels through the int32 metadata as its bit pattern.
+            int32_t thresh_bits = 0;
+            std::memcpy(&thresh_bits, &thresholds[i], sizeof(thresh_bits));
+            m_xattn_meta.push_back(thresh_bits);
 
             for (size_t m = 0; m < q_block_pad_s; ++m) {
                 m_xattn_find_wg_map.push_back(subseq_id);

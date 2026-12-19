@@ -4,10 +4,12 @@
 
 #include "paged_attention_gen.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/runtime/memory.hpp"
@@ -86,7 +88,10 @@ size_t get_batch_size_in_sequences(const std::vector<layout>& input_layouts) {
 
 // TODO: change xattn_thresh from scaler to memory... once we remove the converter node
 // between parameter node "xattention_threshold.xxx" and paged_attention node.
-float get_xattn_thresh(const kernel_impl_params& params, const size_t seq_idx) {
+// The input holds either one threshold shared by all the subsequences, or one threshold per subsequence. The latter is what
+// the scheduler provides: in a mixed batch the subsequences are not equal (e.g. GenAI gives 0.0 to the decode subsequences
+// and the user's threshold to a prefill chunk), so the threshold of subsequence 0 must never stand for the whole batch.
+std::vector<float> get_xattn_thresholds(const kernel_impl_params& params, const size_t num_seqs) {
     const auto desc = params.typed_desc<paged_attention>();
     OPENVINO_ASSERT(desc->has_xattention, "XAttention threshold must be accessed only when has_xattention is true");
 
@@ -99,39 +104,54 @@ float get_xattn_thresh(const kernel_impl_params& params, const size_t seq_idx) {
     const auto threshold_mem = it->second;
     const auto dt = threshold_mem->get_layout().data_type;
 
+    const auto read_thresholds = [&](const auto& lock) {
+        if (lock.size() != 1 && num_seqs > lock.size()) {
+            OPENVINO_THROW("XAttention threshold input index out of range: seq_idx=", num_seqs - 1, ", input_size=", lock.size());
+        }
+        std::vector<float> thresholds(num_seqs);
+        for (size_t seq_idx = 0; seq_idx < num_seqs; ++seq_idx) {
+            thresholds[seq_idx] = static_cast<float>(lock[lock.size() == 1 ? 0 : seq_idx]);
+        }
+        return thresholds;
+    };
+
     if (dt == data_types::f16) {
         mem_lock<float16, mem_lock_type::read> lock(threshold_mem, *params.strm);
-        if (seq_idx >= lock.size()) {
-            OPENVINO_THROW("XAttention threshold input index out of range: seq_idx=", seq_idx, ", input_size=", lock.size());
-        }
-        return static_cast<float>(lock[seq_idx]);
+        return read_thresholds(lock);
     }
 
     if (dt == data_types::f32) {
         mem_lock<float, mem_lock_type::read> lock(threshold_mem, *params.strm);
-        if (seq_idx >= lock.size()) {
-            OPENVINO_THROW("XAttention threshold input index out of range: seq_idx=", seq_idx, ", input_size=", lock.size());
-        }
-        return lock[seq_idx];
+        return read_thresholds(lock);
     }
 
     OPENVINO_THROW("Unsupported xattention_threshold data type");
 }
 
-// Bypass xattn stages in the following conditions -
-// either threshold is larger than 1.0, or, q_len is too small
-// to compute xattn block_mask.
+// Bypass xattn stages (dense multi-token attention instead) in the following conditions -
+// no subsequence needs a block mask: a subsequence needs one only if it is long enough to compute xattn block_mask
+// (q_len >= STRIDE, shorter tails are silently dropped by the estimation, so their mask is dense anyway) and its own
+// threshold is below 1.0 (a threshold >= 1.0 is dense attention, if bypass is allowed).
 bool bypass_xattn(const kernel_impl_params& params) {
-    bool bypass = false;
-    bool allow_bypass = params.get_program().get_config().get_allow_bypass_xattn();
-    if (allow_bypass) {
-        auto xattn_thresh = get_xattn_thresh(params);
-        bypass = xattn_thresh >= 1.0;
-    }
+    const bool allow_bypass = params.get_program().get_config().get_allow_bypass_xattn();
 
-    auto q_len = params.output_layouts[0].get_shape()[0];
-    bypass |= q_len < static_cast<size_t>(STRIDE);  //# will slient drop the tails which is less than `stride`
-    return bypass;
+    const auto subsequence_begins_mem = params.memory_deps.at(PagedAttentionInputIdx::SUBSEQUENCE_BEGINS);
+    mem_lock<int32_t, mem_lock_type::read> subsequence_begins(subsequence_begins_mem, *params.strm);
+    const size_t num_seqs = get_batch_size_in_sequences(params.input_layouts);
+    OPENVINO_ASSERT(subsequence_begins.size() > num_seqs, "SUBSEQUENCE_BEGINS must have at least batch_size_in_sequences + 1 values");
+
+    const auto thresholds = get_xattn_thresholds(params, num_seqs);
+    for (size_t seq_idx = 0; seq_idx < num_seqs; ++seq_idx) {
+        const auto q_len = static_cast<size_t>(std::max<int32_t>(subsequence_begins[seq_idx + 1] - subsequence_begins[seq_idx], 0));
+        if (q_len < static_cast<size_t>(STRIDE)) {
+            continue;
+        }
+        if (allow_bypass && thresholds[seq_idx] >= 1.0F) {
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 PagedAttentionStage get_paged_attention_stage(const kernel_impl_params& impl_param) {
@@ -914,11 +934,8 @@ Arguments XAttentionEstimateFindBlock::get_arguments_desc(const kernel_impl_para
     args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, PagedAttentionInternBuffIdx::XATTN_BLOCKMASK});  // sparse_block_mask
 
     // metadata
-    args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, PagedAttentionInternBuffIdx::XATTN_SUBSEQ_META});  // metadata
+    args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, PagedAttentionInternBuffIdx::XATTN_SUBSEQ_META});  // metadata incl. thresholds
     args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, PagedAttentionInternBuffIdx::XATTN_FIND_WG_MAP});  // compact [subseq_id, q_block_idx] map
-
-    // scalar
-    args.push_back({ArgumentDescriptor::Types::SCALAR, 0});  // thresh
 
 #if FIND_DEBUG_ACC
     args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, PagedAttentionInternBuffIdx::XATTN_FIND_DEBUG_ACC});  // kq_sum for debug purpose only
@@ -937,15 +954,13 @@ DispatchDataFunc XAttentionEstimateFindBlock::get_dispatch_data_func() const {
         auto& wgs = kd.params.workGroups;
 
         const size_t heads_num = desc->heads_num;
-        const float xattn_thresh = get_xattn_thresh(params);
 
         wgs.global = {rtp->xattn_find_wg_count, heads_num, 1};
         wgs.local = {1, 1, 1};
 
+        // the threshold is a per-subsequence value read by the kernel from the xattn metadata
         auto& scalars = kd.params.scalars;
-        scalars.resize(1);
-        scalars[0].t = ScalarDescriptor::Types::FLOAT32;
-        scalars[0].v.f32 = static_cast<float>(xattn_thresh);
+        scalars.clear();
     }};
 }
 
