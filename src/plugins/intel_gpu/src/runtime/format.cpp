@@ -5,6 +5,7 @@
 #include "intel_gpu/runtime/format.hpp"
 
 #include <algorithm>
+#include <array>
 #include <list>
 #include <vector>
 
@@ -206,9 +207,22 @@ static const std::map<format::type, format_traits> format_traits_map{
 };
 
 const format_traits& format::traits(type fmt) {
-    auto it = format_traits_map.find(fmt);
-    OPENVINO_ASSERT(it != format_traits_map.end(), "[GPU] Format description is missing in fmt traits");
-    return it->second;
+    // Direct-indexed table (O(1)) instead of std::map lookup (O(log n) with poor cache locality).
+    // Function-local static keeps it safe w.r.t. static initialization order and is thread-safe.
+    static const std::array<const format_traits*, format::format_num> table = [] {
+        std::array<const format_traits*, format::format_num> t{};
+        for (const auto& kv : format_traits_map) {
+            const auto idx = static_cast<size_t>(kv.first);
+            if (idx < t.size()) {
+                t[idx] = &kv.second;
+            }
+        }
+        return t;
+    }();
+
+    const auto idx = static_cast<size_t>(fmt);
+    OPENVINO_ASSERT(idx < table.size() && table[idx] != nullptr, "[GPU] Format description is missing in fmt traits");
+    return *table[idx];
 }
 
 const format_traits& format::traits() const {

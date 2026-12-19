@@ -303,11 +303,8 @@ struct format {
         if (fmt == format::custom) {
             return true;
         }
-        const auto internal_order = fmt.traits().internal_order;
-        const auto weights_chars = { "o", "i" };
-        return std::any_of(weights_chars.begin(), weights_chars.end(), [&internal_order](const char* c) {
-            return internal_order.find_first_of(c) != std::string::npos;
-        });
+        const auto& internal_order = fmt.traits().internal_order;
+        return internal_order.find_first_of("oi") != std::string::npos;
     }
     /// @brief Checks if @p format is simple data format
     static bool is_simple_data_format(const format& fmt) {
