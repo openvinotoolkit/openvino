@@ -41,7 +41,7 @@ struct GroupNormalizationBfyxOpt : public GroupNormalizationBase {
 
         const auto& in0_layout = node.get_input_layout(0);
         const auto& out_layout = node.get_output_layout(0);
-        if (!node.get_program().get_engine().get_device_info().supports_work_group_collective_functions) {
+        if (!supports_group_normalization_work_group_collectives(node.get_program().get_engine().get_device_info())) {
             return false;
         }
 

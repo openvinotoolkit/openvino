@@ -328,6 +328,9 @@ public:
 }  // namespace
 
 std::unique_ptr<primitive_impl> GroupNormalizationBfyxOpt::create_impl(const program_node& node, const RuntimeParams& params) const {
+    if (!supports_group_normalization_work_group_collectives(params.get_device_info())) {
+        return nullptr;
+    }
     assert(node.is_type<group_normalization>());
     return std::make_unique<GroupNormalizationBfyxOptImpl>(node, params);
 }

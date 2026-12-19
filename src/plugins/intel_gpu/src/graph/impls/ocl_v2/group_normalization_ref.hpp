@@ -21,7 +21,9 @@ namespace ov::intel_gpu::ocl {
 
 struct GroupNormalizationRef : public GroupNormalizationBase {
     OV_GPU_PRIMITIVE_IMPL("ocl::group_norm::ref")
-    explicit GroupNormalizationRef(shape_types shape_type, ValidateFunc vf = nullptr) : GroupNormalizationBase(shape_type, std::move(vf)) {}
+    explicit GroupNormalizationRef(shape_types shape_type, ValidateFunc vf = nullptr, bool force_local_reduction = false)
+        : GroupNormalizationBase(shape_type, std::move(vf)),
+          m_force_local_reduction(force_local_reduction) {}
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         // GroupNormalization-12 defines data, scale, bias and output as floating point types.
@@ -66,6 +68,8 @@ struct GroupNormalizationRef : public GroupNormalizationBase {
     }
 
 private:
+    bool m_force_local_reduction;
+
     // The kernel indexes through the GET_INDEX macros, so it works for other simple and blocked formats whose
     // dimension matches the rank. But format propagation keeps a node in any format some impl accepts. Accepting
     // formats the opt impls reject would make this ref replace their reorder + opt path, so only the formats of the

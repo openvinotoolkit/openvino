@@ -45,7 +45,9 @@ inline float FUNC(reduce_add)(__local float* partial, uint lid, float value) {
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    return partial[0];
+    const float result = partial[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return result;
 }
 #endif
 

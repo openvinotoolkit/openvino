@@ -129,8 +129,13 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
 
-            const auto vendor_id = _device->get_info().vendor_id;
-            if (!is_cm && vendor_id != APPLE_VENDOR_ID && vendor_id != NVIDIA_VENDOR_ID && options.find("-cl-uniform-work-group-size") == std::string::npos) {
+            const auto& device_info = _device->get_info();
+            const auto vendor_id = device_info.vendor_id;
+            const bool platform_supports_uniform_work_group_size =
+                device_info.platform_vendor.empty()
+                    ? vendor_id != APPLE_VENDOR_ID && vendor_id != NVIDIA_VENDOR_ID
+                    : device_info.platform_vendor.find("Apple") == std::string::npos && device_info.platform_vendor.find("NVIDIA") == std::string::npos;
+            if (!is_cm && platform_supports_uniform_work_group_size && options.find("-cl-uniform-work-group-size") == std::string::npos) {
                 options += " -cl-uniform-work-group-size";
             }
 
