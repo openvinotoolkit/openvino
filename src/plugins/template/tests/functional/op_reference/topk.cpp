@@ -7,6 +7,8 @@
 #include <gtest/gtest.h>
 
 #include "base_reference_test.hpp"
+#include "common_test_utils/ov_plugin_cache.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 
@@ -1583,5 +1585,27 @@ INSTANTIATE_TEST_SUITE_P(smoke_TopK_With_Hardcoded_Refs,
                          ReferenceTopKv11StableTest,
                          testing::ValuesIn(generateCombinedParamsForStableTest()),
                          ReferenceTopKv11StableTest::getTestCaseName);
+
+TEST(ReferenceTopKTestKGreaterThanDimension, IsNotEvaluated) {
+    // TopK shape inference accepts a K greater than the axis dimension, but there are no input
+    // elements for the output positions past it, so inference must fail instead of running the kernel.
+    const auto core = ov::test::utils::PluginCache::get().core("TEMPLATE");
+    const auto infer = [&](const std::shared_ptr<Node>& topk, const std::shared_ptr<op::v0::Parameter>& data) {
+        auto request = core->compile_model(std::make_shared<Model>(topk->outputs(), ParameterVector{data}), "TEMPLATE")
+                           .create_infer_request();
+        std::vector<float> values{1, 2, 3, 4, 5, 6};
+        request.set_input_tensor(ov::Tensor(element::f32, Shape{2, 3}, values.data()));
+        request.infer();
+    };
+
+    const auto data = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3});
+    const auto k = op::v0::Constant::create(element::i64, Shape{}, {5});
+    for (const auto& topk : std::vector<std::shared_ptr<Node>>{
+             std::make_shared<op::v1::TopK>(data, k, 1, "max", "value", element::i32),
+             std::make_shared<op::v3::TopK>(data, k, 1, "max", "value", element::i32),
+             std::make_shared<op::v11::TopK>(data, k, 1, "max", "value", element::i32)}) {
+        OV_EXPECT_THROW(infer(topk, data), ov::Exception, testing::HasSubstr("TopK"));
+    }
+}
 
 }  // namespace
