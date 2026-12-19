@@ -681,6 +681,19 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model() {
     return get_runtime_model(primitives_info, true);
 }
 
+void Graph::release_activation_memory() {
+    if (!m_network) {
+        return;
+    }
+    wait(Stage::EXECUTE);
+    struct ExecuteGuard {
+        Graph* self;
+        ~ExecuteGuard() {
+            self->notify(Stage::EXECUTE);
+        }
+    } guard{this};
+    m_network->release_activation_memory();
+}
 
 void Graph::update_profiling_info() {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Graph::update_profiling_info");

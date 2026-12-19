@@ -30,11 +30,12 @@
 #include "program_node.h"
 
 // TODO: add generic interface for weights_reorder_params and get rid of this dependency
-#include "impls/ocl/kernel_selector_helper.h"
-
 #include <memory>
-#include <vector>
 #include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "impls/ocl/kernel_selector_helper.h"
 
 namespace cldnn {
 
@@ -346,6 +347,9 @@ public:
     void reset_flags();
     // Defers output memory invalidation until prepare_primitive(), after runtime shapes are known.
     void request_output_reallocation() { _output_reallocation_requested = true; }
+
+    bool is_activation_memory_releasable() const;
+    size_t release_activation_memory(const std::unordered_set<const void*>& pool_handles, const std::unordered_set<const void*>& preserved_handles);
 
     void clear_events();
     void reset_out_event();

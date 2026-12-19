@@ -682,4 +682,80 @@ TEST(stateful_model, kv_cache_compressed_state_layout_keeps_zp_type_without_dyna
     }
 }
 
+TEST(stateful_model, release_activation_memory_preserves_kv_cache) {
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{get_test_engine().get_device()});
+    auto& engine = context->get_engine();
+
+    const ov::Shape past_shape{1, 2, 1, 16};
+    const auto past_lay = layout{past_shape, data_types::f32, format::bfyx};
+    ov::PartialShape dyn_in_shape{1, 2, -1, 16};
+    const auto dyn_in_lay = layout{dyn_in_shape, data_types::f32, format::bfyx};
+    ov::PartialShape kv_shape{1, 2, -1, 16};
+
+    ov::op::util::VariableInfo info{kv_shape, data_types::f32, "v0"};
+    topology topology(input_layout("past", past_lay),
+                      input_layout("present", dyn_in_lay),
+                      activation("act1", input_info("present"), activation_func::relu),
+                      activation("act2", input_info("act1"), activation_func::relu),
+                      read_value("kv_cache", {input_info("past")}, info.variable_id, {layout{kv_shape, data_types::f32, format::bfyx}}),
+                      kv_cache("concat", {input_info("kv_cache"), input_info("act2")}, info, 2, 0, false, false, false),
+                      activation("out_act", input_info("concat"), activation_func::relu),
+                      reorder("output", input_info("out_act"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    cldnn::network::ptr network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+    ov::intel_gpu::VariableStateInfo var_info{info.variable_id, past_lay};
+    auto variable = std::make_shared<ov::intel_gpu::VariableState>(var_info, context, network->get_shape_predictor());
+    network->set_variable(info.variable_id, variable);
+
+    auto past_mem = engine.allocate_memory(past_lay);
+    std::vector<float> past_vals(past_lay.count(), 1.0f);
+    set_values(past_mem, past_vals);
+
+    auto present1_lay = layout{ov::Shape{1, 2, 2, 16}, data_types::f32, format::bfyx};
+    auto present1_mem = engine.allocate_memory(present1_lay);
+    std::vector<float> present1_vals(present1_lay.count(), 2.0f);
+    set_values(present1_mem, present1_vals);
+
+    network->set_input_data("past", past_mem);
+    network->set_input_data("present", present1_mem);
+    auto out1 = network->execute();
+    ASSERT_TRUE(variable->is_set());
+    auto kv_mem_before = variable->get_memory();
+    ASSERT_NE(kv_mem_before, nullptr);
+    const size_t pool_before = network->get_memory_pool().get_non_padded_pool_size();
+
+    const size_t released = network->release_activation_memory();
+    EXPECT_GT(released, 0u);
+    EXPECT_LT(network->get_memory_pool().get_non_padded_pool_size(), pool_before);
+    // KV-cache state memory and flag must remain intact.
+    ASSERT_TRUE(variable->is_set());
+    ASSERT_NE(variable->get_memory(), nullptr);
+    EXPECT_TRUE(engine.is_the_same_buffer(*kv_mem_before, *variable->get_memory()));
+
+    // Next decode step must see the preserved KV-cache state and produce exact concatenated values.
+    auto present2_lay = layout{ov::Shape{1, 2, 1, 16}, data_types::f32, format::bfyx};
+    auto present2_mem = engine.allocate_memory(present2_lay);
+    std::vector<float> present2_vals(present2_lay.count(), 3.0f);
+    set_values(present2_mem, present2_vals);
+
+    network->set_input_data("present", present2_mem);
+    auto out2 = network->execute();
+    auto out2_mem = out2.at("output").get_memory();
+    ASSERT_EQ(out2_mem->get_layout().get_shape(), (ov::Shape{1, 2, 4, 16}));
+
+    cldnn::mem_lock<float, mem_lock_type::read> out2_ptr(out2_mem, get_test_stream());
+    for (size_t h = 0; h < 2; ++h) {
+        for (size_t s = 0; s < 4; ++s) {
+            const float expected = (s == 0) ? 1.0f : (s < 3 ? 2.0f : 3.0f);
+            for (size_t d = 0; d < 16; ++d) {
+                EXPECT_FLOAT_EQ(out2_ptr[(h * 4 + s) * 16 + d], expected) << "mismatch at head=" << h << " seq=" << s << " dim=" << d;
+            }
+        }
+    }
+}
+
 }  // namespace stateful_model_tests

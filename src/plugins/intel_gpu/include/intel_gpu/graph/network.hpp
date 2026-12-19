@@ -240,6 +240,10 @@ public:
         return *_memory_pool;
     }
 
+    /// @brief Release pool-backed intermediate activation buffers of dynamic primitives
+    /// while preserving constants, network outputs, shape_of subgraphs, and stateful variables (KV-cache).
+    size_t release_activation_memory();
+
     void set_variable(const std::string& name, const std::shared_ptr<ov::intel_gpu::VariableStateBase>& variable);
     bool has_variable(const std::string &variable_id) const;
     ov::intel_gpu::VariableStateBase& get_variable(const std::string &variable_id) const;

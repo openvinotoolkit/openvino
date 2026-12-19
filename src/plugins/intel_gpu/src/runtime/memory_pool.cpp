@@ -43,6 +43,36 @@ bool memory_pool::has_conflict(const memory_set& mem_cand,
     });
 }
 
+const void* memory_pool::get_mem_handle(const memory& buffer) {
+    if (memory_capabilities::is_usm_type(buffer.get_allocation_type())) {
+        if (auto* ptr = buffer.buffer_ptr()) {
+            return ptr;
+        }
+    }
+    return buffer.get_internal_params().mem;
+}
+
+std::unordered_set<const void*> memory_pool::collect_handles(uint32_t network_id) const {
+    std::unordered_set<const void*> handles;
+    for (const auto& entry : _non_padded_pool) {
+        if (entry.second._network_id == network_id && entry.second._memory) {
+            if (const void* handle = get_mem_handle(*entry.second._memory)) {
+                handles.insert(handle);
+            }
+        }
+    }
+    for (const auto& bucket : _padded_pool) {
+        for (const auto& rec : bucket.second) {
+            if (rec._network_id == network_id && rec._memory) {
+                if (const void* handle = get_mem_handle(*rec._memory)) {
+                    handles.insert(handle);
+                }
+            }
+        }
+    }
+    return handles;
+}
+
 void memory_pool::release_memory(memory* mem, const size_t& unique_id, primitive_id prim_id, uint32_t network_id) {
     // check non padded pool first
     auto _layout = mem->get_layout();
@@ -52,14 +82,6 @@ void memory_pool::release_memory(memory* mem, const size_t& unique_id, primitive
     }
     auto type = mem->get_allocation_type();
     const auto _layout_bytes_count = _layout.bytes_count();
-    const auto get_mem_handle = [](const memory& buffer) {
-        if (memory_capabilities::is_usm_type(buffer.get_allocation_type())) {
-            if (auto* ptr = buffer.buffer_ptr()) {
-                return ptr;
-            }
-        }
-        return buffer.get_internal_params().mem;
-    };
     auto* const mem_handle = get_mem_handle(*mem);
 
     {
