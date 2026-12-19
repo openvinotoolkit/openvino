@@ -14,6 +14,7 @@
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/gemm.hpp>
+#include <intel_gpu/primitives/stateless_kv.hpp>
 
 #include "reshape_inst.h"
 #include "program_wrapper.h"
@@ -1005,6 +1006,69 @@ TEST(reshape_gpu_f32, multi_output_producer_ports) {
     };
     check("reshape_indices", ref_indices);
     check("reshape_values", ref_values);
+}
+
+TEST(reshape_gpu_f32, unsqueeze_of_dynamically_padded_port1) {
+    // stateless_kv port 0 (present) is unpadded; port 1 (window view of present) has dynamic lower padding on the seq axis.
+    auto& engine = get_test_engine();
+    constexpr int64_t heads = 2, head_size = 4, capacity = 16, window = 4, past_len = 14;
+    constexpr int64_t window_front = past_len - window + 1;
+
+    auto kv = stateless_kv("kv", {input_info("past"), input_info("new_token"), input_info("seq_len")}, 2, false, window, false, true);
+    kv.num_outputs = 2;
+    kv.output_data_types = {data_types::f32, data_types::f32};
+
+    topology topology;
+    topology.add(input_layout("past", layout{ov::PartialShape{1, heads, -1, head_size}, data_types::f32, format::bfyx}));
+    topology.add(input_layout("new_token", layout{ov::PartialShape{1, heads, 1, head_size}, data_types::f32, format::bfyx}));
+    topology.add(input_layout("seq_len", layout{ov::PartialShape{1}, data_types::i64, format::bfyx}));
+    topology.add(kv);
+    topology.add(reorder("present", input_info("kv", 0), format::bfyx, data_types::f32));
+    topology.add(reshape("unsqueeze", input_info("kv", 1), false, {2}, ov::PartialShape{1, heads, 1, -1, head_size}, reshape::reshape_mode::unsqueeze));
+    // Not a reorder: handle_reshape would move it in front of the unsqueeze.
+    topology.add(activation("result", input_info("unsqueeze"), activation_func::abs));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+
+    // Row r of head h holds h * 1000 + r; unused rows hold -1.
+    auto past = engine.allocate_memory(layout{ov::PartialShape{1, heads, capacity, head_size}, data_types::f32, format::bfyx});
+    auto new_token = engine.allocate_memory(layout{ov::PartialShape{1, heads, 1, head_size}, data_types::f32, format::bfyx});
+    auto seq_len = engine.allocate_memory(layout{ov::PartialShape{1}, data_types::i64, format::bfyx});
+    std::vector<float> past_vals(heads * capacity * head_size, -1.f);
+    std::vector<float> new_token_vals(heads * head_size);
+    for (int64_t h = 0; h < heads; ++h) {
+        for (int64_t r = 0; r < past_len; ++r)
+            std::fill_n(past_vals.begin() + (h * capacity + r) * head_size, head_size, static_cast<float>(h * 1000 + r));
+        std::fill_n(new_token_vals.begin() + h * head_size, head_size, static_cast<float>(h * 1000 + past_len));
+    }
+    set_values(past, past_vals);
+    set_values(new_token, new_token_vals);
+    set_values<int64_t>(seq_len, {past_len});
+    network.set_input_data("past", past);
+    network.set_input_data("new_token", new_token);
+    network.set_input_data("seq_len", seq_len);
+
+    auto outputs = network.execute();
+
+    auto unsqueeze_inst = network.get_primitive("unsqueeze");
+    ASSERT_TRUE(unsqueeze_inst->can_be_optimized());
+    ASSERT_TRUE(unsqueeze_inst->get_node_output_layout().data_padding.is_dynamic());
+    ASSERT_EQ(unsqueeze_inst->get_output_layout().data_padding._lower_size[3], window_front);
+
+    auto output = outputs.at("result").get_memory();
+    ASSERT_EQ(output->get_layout().get_partial_shape(), (ov::PartialShape{1, heads, 1, window, head_size}));
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    for (int64_t h = 0; h < heads; ++h) {
+        for (int64_t r = 0; r < window; ++r) {
+            for (int64_t d = 0; d < head_size; ++d) {
+                const auto i = (h * window + r) * head_size + d;
+                ASSERT_EQ(output_ptr[i], static_cast<float>(h * 1000 + window_front + r)) << " h=" << h << " r=" << r;
+            }
+        }
+    }
 }
 
 TEST(reshape_gpu_f32, basic_runtime_static_shape) {
