@@ -62,8 +62,17 @@ GPU:
     - PROXY
 
 NPU:
-  revalidate: []
-  build: []
+  revalidate:
+    - NPU
+  build:
+    - AUTO
+    - HETERO
+    - CPU
+    - TEMPLATE
+
+NPUW:
+  revalidate:
+    - NPU
 
 HETERO:
   revalidate:
