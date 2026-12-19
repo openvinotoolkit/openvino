@@ -5,6 +5,7 @@
 #include "test_utils.h"
 
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/arg_max_min.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/shape_of.hpp>
 #include <intel_gpu/primitives/reduce.hpp>
@@ -942,6 +943,68 @@ void test_shrink_chain_partial_reorder_truncate(bool is_caching_test) {
 
 TEST(reshape_gpu_f32, shrink_chain_partial_reorder_truncate) {
     test_shrink_chain_partial_reorder_truncate<float>(false);
+}
+
+TEST(reshape_gpu_f32, multi_output_producer_ports) {
+    // TopK (arg_max_min) has two outputs: port 0 - indices, port 1 - values. Reshapes consume both ports.
+    auto& engine = get_test_engine();
+    const int top_k = 2;
+    auto input = engine.allocate_memory({data_types::f32, format::bfyx, {2, 4, 2, 2}});
+    auto top_k_input = engine.allocate_memory({data_types::f32, format::bfyx, {1, 1, 1, 1}});
+    set_values<float>(top_k_input, {static_cast<float>(top_k)});
+
+    auto topk_prim = arg_max_min("topk",
+                                 {input_info("input"), input_info("const")},
+                                 ov::op::TopKMode::MAX,
+                                 top_k,
+                                 0,
+                                 ov::op::TopKSortType::SORT_VALUES,
+                                 false,
+                                 false,
+                                 data_types::f32,
+                                 2);
+    topk_prim.output_paddings = {padding(), padding()};
+    topk_prim.output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::f32}};
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(cldnn::data("const", {top_k_input}));
+    topology.add(topk_prim);
+    topology.add(reshape("reshape_indices", input_info("topk", 0), false, {2, 16}, ov::PartialShape{2, 16}));
+    topology.add(reshape("reshape_values", input_info("topk", 1), false, {2, 16}, ov::PartialShape{2, 16}));
+
+    std::vector<float> input_vec = {
+        0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f,
+        2.1f, 2.2f, 2.3f, 2.4f, 2.5f, 2.6f, 2.7f, 2.8f, 2.9f, 3.0f, 3.1f, 3.2f, 3.3f, 3.4f, 3.5f, 3.6f,
+    };
+    set_values(input, input_vec);
+
+    // Along the batch axis the larger values are in b1, so b1 goes first
+    std::vector<float> ref_indices(32, 0.f);
+    std::fill(ref_indices.begin(), ref_indices.begin() + 16, 1.f);
+    std::vector<float> ref_values(input_vec.begin() + 16, input_vec.end());
+    ref_values.insert(ref_values.end(), input_vec.begin(), input_vec.begin() + 16);
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    auto outputs = network.execute();
+
+    ASSERT_EQ(outputs.size(), size_t(2));
+
+    auto check = [&](const std::string& id, const std::vector<float>& ref) {
+        auto output = outputs.at(id).get_memory();
+        ASSERT_EQ(output->get_layout().get_partial_shape(), (ov::PartialShape{2, 16}));
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+        for (size_t i = 0; i < ref.size(); i++) {
+            ASSERT_EQ(output_ptr[i], ref[i]) << id << " mismatch at " << i;
+        }
+    };
+    check("reshape_indices", ref_indices);
+    check("reshape_values", ref_values);
 }
 
 TEST(reshape_gpu_f32, basic_runtime_static_shape) {
