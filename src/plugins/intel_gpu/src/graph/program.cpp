@@ -2073,33 +2073,102 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
         ob << state_initializer.second;
     }
 
-    ob << _deferred_constant_inputs.size();
-    for (const auto& [id, mem] : _deferred_constant_inputs) {
-        mem_lock<uint8_t, mem_lock_type::read> lock(mem, mem->get_engine()->get_service_stream());
-        ob << id;
-        ob << mem->get_layout();
-        ob << mem->size();
-        ob << make_data(lock.data(), mem->size());
+    // Deferred constants are saved in batches of connected chains (the size limit of propagate_constants::make_batches), each
+    // with the inputs it reads first, so import holds only one batch of inputs and outputs at a time.
+    std::map<primitive_id, size_t> const_idx;
+    std::vector<size_t> comp(_deferred_constants.size());
+    for (size_t i = 0; i < _deferred_constants.size(); ++i) {
+        const_idx[_deferred_constants[i].desc->id] = i;
+        comp[i] = i;
     }
-    ob << _deferred_constants.size();
-    for (const auto& c : _deferred_constants) {
-        ob << c.desc;
-        ob << c.output_layouts;
-        ob << c.deps.size();
-        for (const auto& [dep_id, dep_idx] : c.deps) {
-            ob << dep_id;
-            ob << dep_idx;
+    std::function<size_t(size_t)> find = [&](size_t i) { return comp[i] == i ? i : comp[i] = find(comp[i]); };
+    for (size_t i = 0; i < _deferred_constants.size(); ++i) {
+        for (const auto& dep : _deferred_constants[i].deps) {
+            if (auto it = const_idx.find(dep.first); it != const_idx.end())
+                comp[find(i)] = find(it->second);
         }
-        ob << c.optimized;
-        ob << (c.impl != nullptr);
-        if (c.impl) {
-            std::string type_name = c.impl->m_manager->get_type_info().name;
-            ob << type_name;
-            ob.setKernelImplParams(c.params.get());
-            ob << c.impl;
-            ob << c.impl->get_cached_kernel_ids(get_kernels_cache());
+    }
+    std::vector<std::vector<size_t>> chains;
+    std::map<size_t, size_t> chain_of_root;
+    std::vector<size_t> chain_bytes;
+    for (size_t i = 0; i < _deferred_constants.size(); ++i) {
+        auto [it, added] = chain_of_root.emplace(find(i), chains.size());
+        if (added) {
+            chains.emplace_back();
+            chain_bytes.push_back(0);
         }
-        ob << (has_node(c.target) ? c.target : primitive_id{});
+        chains[it->second].push_back(i);
+        for (const auto& l : _deferred_constants[i].output_layouts)
+            chain_bytes[it->second] += l.bytes_count();
+    }
+    const size_t limit = chain_bytes.empty() ? 0 : *std::max_element(chain_bytes.begin(), chain_bytes.end());
+    std::vector<std::vector<size_t>> batches;
+    size_t bytes = 0;
+    for (size_t ch = 0; ch < chains.size(); ++ch) {
+        if (batches.empty() || bytes + chain_bytes[ch] > limit) {
+            batches.emplace_back();
+            bytes = 0;
+        }
+        batches.back().insert(batches.back().end(), chains[ch].begin(), chains[ch].end());
+        bytes += chain_bytes[ch];
+    }
+    std::map<primitive_id, size_t> input_last_batch;
+    for (size_t b = 0; b < batches.size(); ++b) {
+        for (auto i : batches[b]) {
+            for (const auto& dep : _deferred_constants[i].deps)
+                input_last_batch[dep.first] = b;
+        }
+    }
+    std::set<primitive_id> saved_inputs;
+    ob << batches.size();
+    for (size_t b = 0; b < batches.size(); ++b) {
+        std::vector<const std::pair<primitive_id, memory::ptr>*> inputs;
+        std::vector<primitive_id> released;
+        for (const auto& input : _deferred_constant_inputs) {
+            auto it = input_last_batch.find(input.first);
+            if (it == input_last_batch.end())
+                continue;
+            bool used = false;
+            for (auto i : batches[b]) {
+                for (const auto& dep : _deferred_constants[i].deps)
+                    used |= dep.first == input.first;
+            }
+            if (used && saved_inputs.insert(input.first).second)
+                inputs.push_back(&input);
+            if (it->second == b)
+                released.push_back(input.first);
+        }
+        ob << inputs.size();
+        for (const auto* input : inputs) {
+            const auto& [id, mem] = *input;
+            mem_lock<uint8_t, mem_lock_type::read> lock(mem, mem->get_engine()->get_service_stream());
+            ob << id;
+            ob << mem->get_layout();
+            ob << mem->size();
+            ob << make_data(lock.data(), mem->size());
+        }
+        ob << batches[b].size();
+        for (auto i : batches[b]) {
+            const auto& c = _deferred_constants[i];
+            ob << c.desc;
+            ob << c.output_layouts;
+            ob << c.deps.size();
+            for (const auto& [dep_id, dep_idx] : c.deps) {
+                ob << dep_id;
+                ob << dep_idx;
+            }
+            ob << c.optimized;
+            ob << (c.impl != nullptr);
+            if (c.impl) {
+                std::string type_name = c.impl->m_manager->get_type_info().name;
+                ob << type_name;
+                ob.setKernelImplParams(c.params.get());
+                ob << c.impl;
+                ob << c.impl->get_cached_kernel_ids(get_kernels_cache());
+            }
+            ob << (has_node(c.target) ? c.target : primitive_id{});
+        }
+        ob << released;
     }
 
     const auto& dev_info = get_engine().get_device_info();
@@ -2362,109 +2431,122 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         state_initializers[variable_id] = initializers;
     }
 
-    size_t num_const_inputs = 0;
-    ib >> num_const_inputs;
-    std::vector<std::shared_ptr<data>> const_inputs;
-    for (size_t i = 0; i < num_const_inputs; i++) {
-        primitive_id id;
-        layout mem_layout;
-        size_t size = 0;
-        ib >> id;
-        ib >> mem_layout;
-        ib >> size;
-        auto mem = get_engine().allocate_memory(mem_layout, false);
-        OPENVINO_ASSERT(mem->size() == size, "[GPU] Corrupt cache blob: deferred constant input ", id, " size mismatch");
-        std::vector<uint8_t> bytes(size);
-        ib >> make_data(bytes.data(), size);
-        mem->copy_from(get_engine().get_service_stream(), bytes.data());
-        const_inputs.push_back(std::make_shared<data>(id, mem));
-    }
-    size_t num_consts = 0;
-    ib >> num_consts;
+    size_t num_batches = 0;
+    ib >> num_batches;
     std::set<primitive_id> filled;
-    if (num_consts > 0) {
-        // Run the deferred constant nodes once in a program of their own to fill the data nodes that replaced them.
-        auto const_prog = std::make_shared<program>(get_engine(), _config);
-        const_prog->init_program();
-        std::vector<program_node*> input_nodes;
-        for (const auto& input : const_inputs) {
-            OPENVINO_ASSERT(!const_prog->has_node(input->id), "[GPU] Corrupt cache blob: duplicate deferred constant ", input->id);
-            input_nodes.push_back(&const_prog->get_or_create(input));
+    std::map<primitive_id, memory::ptr> live_inputs;
+    std::shared_ptr<network> net;
+    if (num_batches > 0) {
+        auto net_prog = std::make_shared<program>(get_engine(), _config);
+        net_prog->init_program();
+        net = network::allocate_network(get_engine(), net_prog, true, true);
+    }
+    for (size_t b = 0; b < num_batches; b++) {
+        size_t num_const_inputs = 0;
+        ib >> num_const_inputs;
+        for (size_t i = 0; i < num_const_inputs; i++) {
+            primitive_id id;
+            layout mem_layout;
+            size_t size = 0;
+            ib >> id;
+            ib >> mem_layout;
+            ib >> size;
+            // Only the deferred constants read the inputs, so they go to device memory like the constants of online compile
+            const auto alloc_type = get_engine().get_preferred_memory_allocation_type(mem_layout.format.is_image_2d());
+            auto mem = get_engine().allocate_memory(mem_layout, alloc_type, false);
+            OPENVINO_ASSERT(mem->size() == size, "[GPU] Corrupt cache blob: deferred constant input ", id, " size mismatch");
+            std::vector<uint8_t> bytes(size);
+            ib >> make_data(bytes.data(), size);
+            mem->copy_from(get_engine().get_service_stream(), bytes.data());
+            OPENVINO_ASSERT(live_inputs.emplace(id, mem).second, "[GPU] Corrupt cache blob: duplicate deferred constant ", id);
         }
-        std::vector<program_node*> const_nodes;
-        std::vector<std::pair<program_node*, primitive_id>> targets;
-        for (size_t i = 0; i < num_consts; i++) {
-            std::shared_ptr<primitive> prim;
-            ib >> prim;
-            OPENVINO_ASSERT(prim->type != data::type_id() && !const_prog->has_node(prim->id),
-                            "[GPU] Corrupt cache blob: invalid deferred constant ", prim->id);
-            auto& node = const_prog->get_or_create(prim);
-            std::vector<layout> output_layouts;
-            ib >> output_layouts;
-            size_t num_deps = 0;
-            ib >> num_deps;
-            for (size_t d = 0; d < num_deps; d++) {
-                primitive_id dep_id;
-                int32_t dep_idx = 0;
-                ib >> dep_id;
-                ib >> dep_idx;
-                OPENVINO_ASSERT(const_prog->has_node(dep_id) && dep_id != prim->id,
-                                "[GPU] Corrupt cache blob: deferred constant ", prim->id, " reads ", dep_id, " before it is defined");
-                auto& dep = const_prog->get_node(dep_id);
-                node.dependencies.emplace_back(&dep, dep_idx);
-                dep.users.push_back(&node);
-            }
-            node.set_output_layouts(output_layouts, false);
-            bool optimized = false;
-            ib >> optimized;
-            node.can_be_optimized(optimized);
-            node.set_unique_id();
-            bool has_impl = false;
-            ib >> has_impl;
-            if (has_impl) {
-                std::string type_name;
-                ib >> type_name;
-                ov::DiscreteTypeInfo type(type_name.c_str());
-                auto impl_manager = node.type()->get(type);
+        size_t num_consts = 0;
+        ib >> num_consts;
+        if (num_consts > 0) {
+            // Run the deferred constant nodes of the batch in a program of their own to fill the data nodes that replaced them.
+            auto const_prog = std::make_shared<program>(get_engine(), _config);
+            const_prog->init_program();
+            std::vector<program_node*> input_nodes;
+            std::vector<program_node*> const_nodes;
+            std::vector<std::pair<program_node*, primitive_id>> targets;
+            for (size_t i = 0; i < num_consts; i++) {
+                std::shared_ptr<primitive> prim;
+                ib >> prim;
+                OPENVINO_ASSERT(prim->type != data::type_id() && !const_prog->has_node(prim->id),
+                                "[GPU] Corrupt cache blob: invalid deferred constant ", prim->id);
+                auto& node = const_prog->get_or_create(prim);
+                std::vector<layout> output_layouts;
+                ib >> output_layouts;
+                size_t num_deps = 0;
+                ib >> num_deps;
+                for (size_t d = 0; d < num_deps; d++) {
+                    primitive_id dep_id;
+                    int32_t dep_idx = 0;
+                    ib >> dep_id;
+                    ib >> dep_idx;
+                    if (!const_prog->has_node(dep_id) && live_inputs.count(dep_id))
+                        input_nodes.push_back(&const_prog->get_or_create(std::make_shared<data>(dep_id, live_inputs.at(dep_id))));
+                    OPENVINO_ASSERT(const_prog->has_node(dep_id) && dep_id != prim->id,
+                                    "[GPU] Corrupt cache blob: deferred constant ", prim->id, " reads ", dep_id, " before it is defined");
+                    auto& dep = const_prog->get_node(dep_id);
+                    node.dependencies.emplace_back(&dep, dep_idx);
+                    dep.users.push_back(&node);
+                }
+                node.set_output_layouts(output_layouts, false);
+                bool optimized = false;
+                ib >> optimized;
+                node.can_be_optimized(optimized);
+                node.set_unique_id();
+                bool has_impl = false;
+                ib >> has_impl;
+                if (has_impl) {
+                    std::string type_name;
+                    ib >> type_name;
+                    ov::DiscreteTypeInfo type(type_name.c_str());
+                    auto impl_manager = node.type()->get(type);
 
-                auto params = node.get_kernel_impl_params();
-                ib.setKernelImplParams(params.get());
-                ib >> node.selected_impl;
+                    auto params = node.get_kernel_impl_params();
+                    ib.setKernelImplParams(params.get());
+                    ib >> node.selected_impl;
 
-                node.selected_impl->m_manager = impl_manager.get();
-                if (_config.get_disallow_cpu_impl())
-                    assert_no_cpu_impl(node);
+                    node.selected_impl->m_manager = impl_manager.get();
+                    if (_config.get_disallow_cpu_impl())
+                        assert_no_cpu_impl(node);
 
-                std::vector<std::string> cached_kernel_ids;
-                ib >> cached_kernel_ids;
-                node.selected_impl->init_by_cached_kernels(get_kernels_cache(), cached_kernel_ids);
+                    std::vector<std::string> cached_kernel_ids;
+                    ib >> cached_kernel_ids;
+                    node.selected_impl->init_by_cached_kernels(get_kernels_cache(), cached_kernel_ids);
+                }
+                primitive_id target;
+                ib >> target;
+                if (!target.empty()) {
+                    const auto* cache_info = has_node(target) && get_node(target).is_type<data>()
+                                                 ? get_node(target).as<data>().get_primitive()->cache_info.get()
+                                                 : nullptr;
+                    OPENVINO_ASSERT(cache_info && cache_info->is_deferred_constant() && filled.insert(target).second,
+                                    "[GPU] Corrupt cache blob: deferred constant ", prim->id, " has an invalid target ", target);
+                    targets.emplace_back(&node, target);
+                }
+                const_nodes.push_back(&node);
             }
-            primitive_id target;
-            ib >> target;
-            if (!target.empty()) {
-                const auto* cache_info = has_node(target) && get_node(target).is_type<data>()
-                                             ? get_node(target).as<data>().get_primitive()->cache_info.get()
-                                             : nullptr;
-                OPENVINO_ASSERT(cache_info && cache_info->is_deferred_constant() && filled.insert(target).second,
-                                "[GPU] Corrupt cache blob: deferred constant ", prim->id, " has an invalid target ", target);
-                targets.emplace_back(&node, target);
+
+            auto outputs = propagate_constants::execute_subgraphs(*net, input_nodes, {const_nodes}, 0, 1);
+            for (const auto& [node, target] : targets) {
+                auto it = std::find_if(outputs.begin(), outputs.end(), [&](const auto& output) {
+                    return output.first == node;
+                });
+                OPENVINO_ASSERT(it != outputs.end(), "[GPU] Deferred constant ", node->id(), " produced no output");
+                auto& dst = get_node(target).as<data>().get_attached_memory();
+                const auto src_bytes = it->second->get_layout().bytes_count();
+                OPENVINO_ASSERT(src_bytes <= dst.size(),
+                                "[GPU] Corrupt cache blob: deferred constant ", node->id(), " does not fit its data node");
+                dst.copy_from(net->get_stream(), *it->second, 0, 0, src_bytes, true);
             }
-            const_nodes.push_back(&node);
         }
-
-        auto net = network::allocate_network(get_engine(), const_prog, true, true);
-        auto outputs = propagate_constants::execute_subgraphs(*net, input_nodes, {const_nodes}, 0, 1);
-        for (const auto& [node, target] : targets) {
-            auto it = std::find_if(outputs.begin(), outputs.end(), [&](const auto& output) {
-                return output.first == node;
-            });
-            OPENVINO_ASSERT(it != outputs.end(), "[GPU] Deferred constant ", node->id(), " produced no output");
-            auto& dst = get_node(target).as<data>().get_attached_memory();
-            const auto src_bytes = it->second->get_layout().bytes_count();
-            OPENVINO_ASSERT(src_bytes <= dst.size(),
-                            "[GPU] Corrupt cache blob: deferred constant ", node->id(), " does not fit its data node");
-            dst.copy_from(net->get_stream(), *it->second, 0, 0, src_bytes, true);
-        }
+        std::vector<primitive_id> released;
+        ib >> released;
+        for (const auto& id : released)
+            live_inputs.erase(id);
     }
     for (const auto& [id, node] : nodes_map) {
         const auto* cache_info = node->is_type<data>() ? node->as<data>().get_primitive()->cache_info.get() : nullptr;
