@@ -20,6 +20,7 @@
 #include "compiled_model.hpp"
 #undef private
 
+#include "attn/attn_subgraph.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 
 namespace {
@@ -573,6 +574,48 @@ TEST(CompiledModelOrcImportValidationTest, ChecksFuncallPortsAgainstReplacedSubm
     compiled->m_submodels_input_to_prev_output = {{{1u, 1u}, {0u, 0u}}};
 
     expect_validation_throw_contains(compiled, "m_submodels_input_to_prev_output[0] input port index 1");
+}
+
+TEST(CompiledModelOrcImportValidationTest, ChecksFuncallOutputPortsAgainstReplacedSubmodel) {
+    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
+    add_fake_submodel(compiled);
+    ov::npuw::CompiledModel::CompiledModelDesc funcall_desc;
+    funcall_desc.replaced_by = 0u;
+    compiled->m_compiled_submodels.push_back(std::move(funcall_desc));
+    // The function body has a single output
+    compiled->m_outputs_to_submodels_outputs = {{1u, 1u}};
+
+    expect_validation_throw_contains(compiled, "m_outputs_to_submodels_outputs[0] output port index 1");
+}
+
+TEST(CompiledModelOrcImportValidationTest, BoundsBlockKVHFAFuncallPortsByFunctionBodyParamBase) {
+    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
+    add_fake_submodel(compiled);
+    add_fake_submodel(compiled);
+
+    // Block-KV HFA routes one function param per KV block, more than the single input of the body's
+    // tile model. Only the function body carries the pipeline and the param_base; the call's own
+    // param_base is left at 0.
+    auto& body = compiled->m_compiled_submodels[1];
+    body.param_base = 4u;
+    ov::npuw::v1::subgraphs::RuntimeBehaviorSpec behavior;
+    behavior.handles_function_prologue = true;
+    body.pipeline.runtime_behavior = std::move(behavior);
+    auto hfa = std::make_shared<ov::npuw::compiled::HostFlashAttention>();
+    auto& sdpa_indices = hfa->_sdpa_attention_info._sdpa_indices;
+    sdpa_indices.past_key_blocks = {0, 2};
+    sdpa_indices.past_value_blocks = {1, 3};
+    ov::npuw::attn::put_compiled_hfa(body.pipeline.context, hfa);
+
+    ov::npuw::CompiledModel::CompiledModelDesc funcall_desc;
+    funcall_desc.replaced_by = 1u;
+    compiled->m_compiled_submodels.push_back(std::move(funcall_desc));
+
+    compiled->m_submodels_input_to_prev_output = {{{2u, 3u}, {0u, 0u}}};
+    EXPECT_NO_THROW(ov::npuw::CompiledModel::validate_import_routing_tables(compiled));
+
+    compiled->m_submodels_input_to_prev_output = {{{2u, 4u}, {0u, 0u}}};
+    expect_validation_throw_contains(compiled, "m_submodels_input_to_prev_output[0] input port index 4");
 }
 
 TEST(CompiledModelOrcImportValidationTest, AcceptsValidPrevOutputRouting) {
