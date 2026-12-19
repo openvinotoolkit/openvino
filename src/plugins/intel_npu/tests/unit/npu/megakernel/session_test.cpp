@@ -742,7 +742,7 @@ TEST_F(MegakernelKinds, ARingStateGoesBackWhileNoLaterPositionOverwroteTheWindow
 }
 
 TEST_F(MegakernelKinds, AStateThatIsNotARingCannotBeRewound) {
-    build(replaceFirst(kindsFixtureJson(), R"(,"kv_ring":{"k":{"length":8,"window":4}})", ""));
+    build(replaceAll(kindsFixtureJson(), R"("rewind":"ring","ring":{"length":8,"window":4})", R"("rewind":"none")"));
     fill(2, 0);
     EXPECT_FALSE(session->canRewindTo(1));
     EXPECT_FALSE(session->canRewindTo(0));

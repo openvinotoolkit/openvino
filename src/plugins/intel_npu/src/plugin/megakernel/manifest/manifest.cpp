@@ -20,8 +20,10 @@ Manifest parseManifest(const std::string& source) {
     if (text(key(root, "format", "format"), "format") != "npudsl-model") {
         bad("format", "is not npudsl-model");
     }
-    if (u32(key(root, "version", "version"), "version") != 1) {
-        bad("version", "unsupported (this plugin reads version 1)");
+    if (u32(key(root, "version", "version"), "version") != 2) {
+        bad("version",
+            "unsupported (this plugin reads version 2; eng/models_e2e/common/bindings.py upgrade writes it from "
+            "version 1)");
     }
 
     Manifest m;
@@ -31,9 +33,8 @@ Manifest parseManifest(const std::string& source) {
     parseTarget(ctx);
     parseStatus(ctx);
     parseLimits(ctx);
-    parseTable(ctx);
-    parseKvSource(ctx);
     parsePipeline(ctx);
+    parseResources(ctx);
     parseKernels(ctx);
     parsePackageSection(ctx);
     return m;

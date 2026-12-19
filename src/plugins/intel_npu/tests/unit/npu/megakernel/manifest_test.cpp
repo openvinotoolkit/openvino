@@ -31,23 +31,29 @@ TEST(MegakernelManifest, ReadsTheFixture) {
     EXPECT_EQ(m.maxSeq, kMaxSeq);
     EXPECT_EQ(m.maxTokens, 16u);
     EXPECT_EQ(m.logitsRows, kVocab);
-    EXPECT_EQ(m.table.nLayers(), kLayers);
-    EXPECT_EQ(m.table.rowWords(), 5u);
 
-    ASSERT_EQ(m.table.perLayer.size(), 2u);
-    EXPECT_EQ(m.table.perLayer[0].name, "wq");
-    EXPECT_EQ(m.table.perLayer[0].kind, PerLayerKind::Weight);
-    EXPECT_FALSE(m.table.perLayer[0].paged);
-    EXPECT_EQ(m.table.perLayer[1].kind, PerLayerKind::State);
-    ASSERT_TRUE(m.table.perLayer[1].paged);
-    EXPECT_EQ(m.table.perLayer[1].pages.page, kPage);
-    EXPECT_EQ(m.table.perLayer[1].pages.maxPages, kMaxPages);
-    EXPECT_EQ(m.table.perLayer[1].pages.kBytes + m.table.perLayer[1].pages.vBytes, std::uint64_t(kPageBytes));
-    ASSERT_EQ(m.table.layerKinds.size(), 1u);
-    EXPECT_EQ(m.table.layerKinds[0].id, kKindId);
-    EXPECT_EQ(m.table.layers, (std::vector<std::size_t>{0, 0}));
+    // per layer a weight and a page directory, the directories in the pool kv
+    ASSERT_EQ(m.resources.size(), 4u);
+    EXPECT_EQ(m.resources[0].type, ResourceType::Weight);
+    EXPECT_EQ(m.resources[0].file, "layer_00.bin");
+    EXPECT_EQ(m.resources[0].tensor, "wq");
+    EXPECT_EQ(m.resources[0].layer, 0);
+    EXPECT_EQ(m.resources[2].layer, 1);
+    EXPECT_EQ(m.resources[1].type, ResourceType::PageDirectory);
+    EXPECT_EQ(m.resources[1].name, "kv@0");
+    EXPECT_EQ(m.resources[1].bytes, kMaxPages * 8u);
+    ASSERT_TRUE(m.pages.has_value());
+    EXPECT_EQ(m.pages->page, kPage);
+    EXPECT_EQ(m.pages->maxPages, kMaxPages);
+    EXPECT_EQ(m.pages->kBytes + m.pages->vBytes, std::uint64_t(kPageBytes));
 
-    // the globals come first, then each layer's weights in table order
+    ASSERT_EQ(m.tables.size(), 1u);
+    const auto& table = m.tables.at("table");
+    EXPECT_EQ(table.words, kTableWords);
+    EXPECT_EQ(table.init, (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, kKindId}, {5, kKindId}}));
+    EXPECT_EQ(table.addresses, (std::vector<std::pair<std::uint32_t, std::size_t>>{{1, 0}, {3, 1}, {6, 2}, {8, 3}}));
+
+    // the globals come first, then the weight resources in their order
     ASSERT_EQ(m.weights.size(), 3u);
     EXPECT_EQ(m.weights[0].name, "embed");
     EXPECT_EQ(m.weights[0].layer, -1);
@@ -69,6 +75,8 @@ TEST(MegakernelManifest, ReadsTheFixture) {
 TEST(MegakernelManifest, ConstantConfigFieldsAreKept) {
     const Manifest m = parseManifest(fixtureJson());
     ASSERT_EQ(m.decode.config.size(), 5u);
+    EXPECT_TRUE(m.decode.config[0].hasValue) << "the layer count is a constant of the build";
+    EXPECT_EQ(m.decode.config[0].value, kLayers);
     EXPECT_TRUE(m.decode.config[4].hasValue);
     EXPECT_EQ(m.decode.config[4].value, 1u);
     EXPECT_TRUE(m.prefill.config[3].hasValue);
@@ -129,8 +137,7 @@ TEST(MegakernelManifest, ADuplicateKeyTakesTheLastValue) {
 
 TEST(MegakernelManifest, ALogitsHeadSmallerThanTheVocabularyIsRead) {
     const auto partial = replaceFirst(fixtureJson(), R"("max_tokens":16})", R"("max_tokens":16,"logits_rows":4})");
-    const auto narrow = replaceAll(partial, R"("bytes":32})", R"("bytes":16})");
-    // the kv column also says "bytes":32 but is followed by ",": only the logits params end the object there
+    const auto narrow = replaceAll(partial, R"("dtype":"f32","bytes":32})", R"("dtype":"f32","bytes":16})");
     const Manifest m = parseManifest(narrow);
     EXPECT_EQ(m.logitsRows, 4u);
     EXPECT_EQ(m.vocab, kVocab);
@@ -160,7 +167,8 @@ INSTANTIATE_TEST_SUITE_P(
     MegakernelManifestRefused,
     ::testing::Values(
         Refused{"another format", R"("npudsl-model")", R"("other")", "format"},
-        Refused{"another version", R"("version":1)", R"("version":2)", "version"},
+        Refused{"version 1", R"("version":2)", R"("version":1)", "bindings.py upgrade"},
+        Refused{"a part of version 1", R"("name":"tiny",)", R"("name":"tiny","kv_source":[0,1],)", "kv_source"},
         Refused{"workers that are not tiles x shaves", R"("workers":2)", R"("workers":3)", "tiles/shaves_per_tile"},
         Refused{"no CMX budget", R"("cmx_budget_bytes":65536,)", "", "cmx_budget_bytes"},
         Refused{"a status slot too small", R"("slot_bytes":16)", R"("slot_bytes":8)", "slot_bytes"},
@@ -168,27 +176,53 @@ INSTANTIATE_TEST_SUITE_P(
                 R"("max_tokens":16})",
                 R"("max_tokens":16,"logits_rows":9})",
                 "logits_rows"},
-        Refused{"layers that share a KV cache", R"("name":"tiny",)", R"("name":"tiny","kv_source":{},)", "kv_source"},
         Refused{"a pipeline beyond a plain llm",
                 R"("name":"tiny",)",
                 R"("name":"tiny","pipeline":{"draft":1},)",
                 "pipeline.draft"},
-        Refused{"a positional state",
-                R"("name":"kv","role":"state")",
-                R"("name":"kv","role":"state","positions":{})",
-                "positional state"},
-        Refused{"a directory of another size", R"("bytes":32,"pages")", R"("bytes":40,"pages")", "max_pages x 8"},
+        Refused{"a resource of an unknown type", R"("type":"page_directory")", R"("type":"kv")", "resources[1].type"},
+        Refused{"a resource key the plugin does not know",
+                R"("tensor":"wq","bytes":64})",
+                R"("tensor":"wq","bytes":64,"offload":true})",
+                "resources[0].offload: is not supported"},
+        Refused{"a resource of no bytes", R"("tensor":"wq","bytes":64})", R"("tensor":"wq","bytes":0})", "nonzero"},
+        Refused{"a directory of another size",
+                R"("pool":"kv","bytes":32})",
+                R"("pool":"kv","bytes":40})",
+                "max_pages x 8"},
+        Refused{"a directory of a pool that does not exist", R"("pool":"kv")", R"("pool":"kv2")", "resources[1].pool"},
+        Refused{"a pool the plugin does not know", R"("pools":{"kv":)", R"("pools":{"kv2":)", "pools.kv2"},
         Refused{"a page with a zero field", R"("k_bytes":16)", R"("k_bytes":0)", "every field must be nonzero"},
-        Refused{"a layer of an unknown kind", R"("layers":["L","L"])", R"("layers":["L","M"])", "unknown layer kind"},
-        Refused{"fewer layers than rows", R"("layers":["L","L"])", R"("layers":["L"])", "one entry per table row"},
-        Refused{"a kind of an unknown column",
-                R"("columns":["wq","kv"])",
-                R"("columns":["wq","nope"])",
-                "unknown column"},
-        Refused{"a layer table of another size",
+        Refused{"one tensor twice",
+                R"("file":"layer_01.bin","tensor":"wq")",
+                R"("file":"layer_00.bin","tensor":"wq")",
+                "twice"},
+        Refused{"a weight in no file of the package",
+                R"("file":"layer_01.bin","tensor":"wq")",
+                R"("file":"layer_09.bin","tensor":"wq")",
+                "is in no file of package.layers"},
+        Refused{"an address of a resource that does not exist", "[8,3]", "[8,9]", "does not exist"},
+        Refused{"an address past the end of the table", "[8,3]", "[9,3]", "outside the table or written twice"},
+        Refused{"a word written twice", "[6,2]", "[5,2]", "outside the table or written twice"},
+        Refused{"a resource no table points at", "[8,3]", "[8,1]", "resources[3]: no table word points at it"},
+        Refused{"an init value above 32 bits", "[5,7]", "[5,4294967296]", "exceeds 32 bits"},
+        Refused{"a table parameter smaller than its table",
                 R"("role":"table","bytes":40)",
-                R"("role":"table","bytes":44)",
-                "rows x row_words"},
+                R"("role":"table","bytes":36)",
+                "smaller than the table's words"},
+        Refused{"a table parameter that is no table",
+                R"({"name":"table","role":"table")",
+                R"({"name":"tab2","role":"table")",
+                "is no table of the manifest"},
+        Refused{"a table no kernel takes",
+                R"("tables":{)",
+                R"("tables":{"spare":{"words":1,"init":[],"addresses":[]},)",
+                "tables.spare: no kernel takes it"},
+        Refused{"a table with an unknown key",
+                R"("words":10,)",
+                R"("words":10,"rows":2,)",
+                "tables.table.rows: is not supported"},
+        Refused{"the layer count as a bind", R"("bind":"position")", R"("bind":"n_layers")", "unknown bind"},
         Refused{"an unknown config bind", R"("bind":"position")", R"("bind":"bogus")", "unknown bind"},
         Refused{"a kernel with no logits",
                 R"(,{"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32})",
@@ -201,8 +235,10 @@ INSTANTIATE_TEST_SUITE_P(
         Refused{"a role that does not exist",
                 R"("role":"scratch")",
                 R"("role":"remote")",
-                "must be table, global, scratch, ones or io"},
+                "must be table, global, scratch, const or io"},
+        Refused{"the ones role of version 1", R"("role":"scratch")", R"("role":"ones")", "role"},
         Refused{"two kernels of one name", R"("name":"decode")", R"("name":"prefill")", "distinct"},
+        Refused{"a kinds file", R"("globals":"globals.bin",)", R"("globals":"globals.bin","kinds":"l.txt",)", "kinds"},
         Refused{"a package file outside the directory",
                 R"("index":"index.txt")",
                 R"("index":"../index.txt")",
@@ -220,32 +256,37 @@ TEST(MegakernelManifest, NotJsonAtAll) {
                 HasSubstr("must be an object"));
 }
 
-// ---- layer kinds with a table each, shared state, flat state, ones and the pipeline options
+// ---- tables of their own per kind, shared and ring state, a const parameter and the pipeline options
 
 TEST(MegakernelManifestKinds, TheKindsFixtureIsRead) {
     const Manifest m = parseManifest(kindsFixtureJson());
-    ASSERT_TRUE(m.table.kindTables());
-    ASSERT_EQ(m.table.layerKinds.size(), 2u);
-    EXPECT_EQ(m.table.layerKinds[0].table, "tabA");
-    EXPECT_EQ(m.table.layerKinds[1].table, "tabB");
-    EXPECT_EQ(m.table.rowWords(0), kTableAWords);
-    EXPECT_EQ(m.table.rowWords(1), kTableBWords);
-    EXPECT_EQ(m.table.kvSource, (std::vector<std::size_t>{0, 1, 0}));
-    // a column is the column of its own kind: wq of A and wq of B are two columns of two sizes
-    ASSERT_EQ(m.table.perLayer.size(), 5u);
-    EXPECT_EQ(m.table.perLayer[1].scope, "A");
-    EXPECT_EQ(m.table.perLayer[4].scope, "B");
-    EXPECT_EQ(m.table.perLayer[1].bytes, 16u);
-    EXPECT_EQ(m.table.perLayer[4].bytes, 32u);
-    EXPECT_FALSE(m.table.perLayer[1].paged);
-    EXPECT_EQ(m.decode.params[4].role, ParamRole::Ones);
+    ASSERT_EQ(m.tables.size(), 2u);
+    EXPECT_EQ(m.tables.at("tabA").words, 2 * kTableAWords);
+    EXPECT_EQ(m.tables.at("tabB").words, kTableBWords);
+    EXPECT_TRUE(m.tables.at("tabA").init.empty());
+    // layer 2 (the second row of tabA) points at the state of layer 0
+    const auto& a = m.tables.at("tabA").addresses;
+    ASSERT_EQ(a.size(), 4u);
+    EXPECT_EQ(a[1].second, a[3].second);
+    std::vector<const ResourceDesc*> states;
+    for (const auto& r : m.resources) {
+        if (r.type == ResourceType::State) {
+            states.push_back(&r);
+        }
+    }
+    ASSERT_EQ(states.size(), 2u);
+    EXPECT_EQ(states[0]->bytes, 16u);
+    EXPECT_EQ(states[1]->bytes, 32u);
+    ASSERT_TRUE(states[0]->ring.has_value());
+    EXPECT_EQ(states[0]->ring->length, 8u);
+    EXPECT_EQ(states[0]->ring->window, 4u);
+    EXPECT_FALSE(m.pages.has_value());
+    EXPECT_EQ(m.decode.params[4].role, ParamRole::Const);
+    EXPECT_EQ(m.decode.params[4].fill, 0x3C00);
     EXPECT_EQ(m.statusCmx, 3u);
     EXPECT_TRUE(m.prefillKvOnly);
     EXPECT_FLOAT_EQ(m.logitSoftcap, 2.0f);
-    ASSERT_EQ(m.table.kvRing.count("k"), 1u);
-    EXPECT_EQ(m.table.kvRing.at("k").length, 8u);
-    EXPECT_EQ(m.table.kvRing.at("k").window, 4u);
-    // the weights a layer has are those of its kind: layer 1 (B) has nb, layers 0 and 2 (A) do not
+    // the weights are those the resources name: nb is only layer 1's
     std::size_t nb = 0;
     for (const auto& w : m.weights) {
         nb += w.name == "nb" ? 1 : 0;
@@ -253,58 +294,26 @@ TEST(MegakernelManifestKinds, TheKindsFixtureIsRead) {
     EXPECT_EQ(nb, 1u);
 }
 
-TEST(MegakernelManifestKinds, OneTableKeepsItsRowOfEveryColumn) {
-    EXPECT_FALSE(parseManifest(fixtureJson()).table.kindTables());
-    EXPECT_EQ(parseManifest(fixtureJson()).table.kvSource, (std::vector<std::size_t>{0, 1}));
-    EXPECT_FALSE(parseManifest(fixtureJson()).prefillKvOnly);
-    EXPECT_EQ(parseManifest(fixtureJson()).logitSoftcap, 0.0f);
+TEST(MegakernelManifestKinds, TheOneTableFixtureHasNoOptions) {
+    const Manifest m = parseManifest(fixtureJson());
+    EXPECT_FALSE(m.prefillKvOnly);
+    EXPECT_EQ(m.logitSoftcap, 0.0f);
 }
 
-TEST(MegakernelManifestKinds, AStateThatIsNotPagedIsRead) {
-    const auto flat = replaceFirst(fixtureJson(), R"(,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16})", "");
-    const Manifest m = parseManifest(flat);
-    EXPECT_FALSE(m.table.perLayer[1].paged);
-}
-
-TEST(MegakernelManifestKinds, PagedColumnsOfSeveralKindsAreReadWhenTheirPagesAreAlike) {
+TEST(MegakernelManifestKinds, PageDirectoriesOfSeveralTablesShareThePool) {
     const Manifest m = parseManifest(pagedKindsFixtureJson());
-    std::size_t paged = 0;
-    for (const auto& c : m.table.perLayer) {
-        paged += c.paged ? 1 : 0;
+    std::size_t directories = 0;
+    for (const auto& r : m.resources) {
+        directories += r.type == ResourceType::PageDirectory ? 1 : 0;
     }
-    EXPECT_EQ(paged, 2u);
+    EXPECT_EQ(directories, 2u);
+    ASSERT_TRUE(m.pages.has_value());
 }
 
-TEST(MegakernelManifestKinds, AKindWithItsOwnHeaderAndFileTagIsReadAndMayShareAnId) {
+TEST(MegakernelManifestKinds, HeaderWordsAreConstantWordsOfTheTable) {
     const Manifest m = parseManifest(headerKindFixtureJson());
-    ASSERT_EQ(m.table.layerKinds.size(), 2u);
-    EXPECT_TRUE(m.table.layerKinds[0].header.empty());
-    EXPECT_EQ(m.table.layerKinds[0].tag(), "L");
-    EXPECT_EQ(m.table.layerKinds[1].header, (std::vector<std::uint32_t>{9}));
-    EXPECT_EQ(m.table.layerKinds[1].id, m.table.layerKinds[0].id);
-    EXPECT_EQ(m.table.layerKinds[1].tag(), "L") << "the file tag, not the name";
-}
-
-TEST(MegakernelManifestKinds, AHeaderIsRefusedByTheNameOfTheField) {
-    EXPECT_THAT(refusal([] {
-                    parseManifest(replaceFirst(headerKindFixtureJson(), R"("header":[9])", R"("header":[9,1])"));
-                }),
-                HasSubstr("kinds.L2.header: must have table.header_words (1) words"));
-    EXPECT_THAT(refusal([] {
-                    parseManifest(replaceFirst(headerKindFixtureJson(), R"("header":[9],)", ""));
-                }),
-                HasSubstr("duplicate kind id"))
-        << "only a kind with a header may share an id";
-    EXPECT_THAT(refusal([] {
-                    parseManifest(replaceFirst(headerKindFixtureJson(), R"("file_tag":"L")", R"("file_tag":"")"));
-                }),
-                HasSubstr("file_tag"));
-    EXPECT_THAT(refusal([] {
-                    parseManifest(replaceFirst(kindsFixtureJson(),
-                                               R"({"name":"A","id":1,"table":"tabA",)",
-                                               R"({"name":"A","id":1,"table":"tabA","header":[5],)"));
-                }),
-                HasSubstr("kinds.A.header: a kind with a table of its own has no header words"));
+    EXPECT_EQ(m.tables.at("table").init,
+              (std::vector<std::pair<std::uint32_t, std::uint32_t>>{{0, kKindId}, {5, 9}}));
 }
 
 TEST(MegakernelManifestKinds, TheDecodeAltKernelIsReadAndSharesTheBuffersOfTheOthers) {
@@ -352,16 +361,6 @@ TEST(MegakernelManifestKinds, ALongRopeIsRefusedByTheNameOfTheField) {
     EXPECT_THAT(parse(R"("table":"embed")", R"("table":"nope")"), HasSubstr("is not a global of the kernels"));
     EXPECT_THAT(parse(R"("file":"rope_long.bin")", R"("file":"../rope.bin")"), HasSubstr("is not a plain file name"));
     EXPECT_THAT(parse(R"("file":"rope_long.bin")", R"("file":"globals.bin")"), HasSubstr("package's own"));
-}
-
-TEST(MegakernelManifestKinds, PagedColumnsWithDifferentPagesAreRefusedByName) {
-    const auto json = replaceFirst(pagedKindsFixtureJson(),
-                                   R"("kind":"B","pages":{"page":4,"max_pages":4)",
-                                   R"("kind":"B","pages":{"page":8,"max_pages":4)");
-    EXPECT_THAT(refusal([&] {
-                    parseManifest(json);
-                }),
-                HasSubstr("same pages as k"));
 }
 
 TEST(MegakernelManifestKinds, TheStagesOfAnOptionalFullPrefillAreInThePackageAndNotRun) {
@@ -413,29 +412,22 @@ INSTANTIATE_TEST_SUITE_P(
     Kinds,
     MegakernelManifestKindsRefused,
     ::testing::Values(
-        KindsRefused{"a layer that shares the state of a later one",
-                     R"("kv_source":[0,1,0])",
-                     R"("kv_source":[2,1,0])",
-                     "comes later"},
-        KindsRefused{"a kv_source of another length",
-                     R"("kv_source":[0,1,0])",
-                     R"("kv_source":[0,1])",
-                     "one entry per layer"},
-        KindsRefused{"a layer that shares a state of another size",
-                     R"("kv_source":[0,1,0])",
-                     R"("kv_source":[0,1,1])",
-                     "no state k of the same size"},
-        KindsRefused{"a kv_source that is not a list", R"("kv_source":[0,1,0])", R"("kv_source":1)", "kv_source"},
-        KindsRefused{"a ring of a column that does not exist",
-                     R"("kv_ring":{"k":)",
-                     R"("kv_ring":{"nope":)",
-                     "pipeline.kv_ring.nope"},
-        KindsRefused{"a ring of a weight", R"("kv_ring":{"k":)", R"("kv_ring":{"wq":)", "is not a state column"},
-        KindsRefused{"a ring window longer than the ring",
-                     R"("window":4)",
-                     R"("window":9)",
-                     "window must be 1..length"},
+        KindsRefused{"a ring window longer than the ring", R"("window":4)", R"("window":9)", "window must be 1..length"},
         KindsRefused{"a ring window of zero", R"("window":4)", R"("window":0)", "window must be 1..length"},
+        KindsRefused{"a ring without its length", R"("length":8,)", "", "length"},
+        KindsRefused{"a rewind the plugin does not know",
+                     R"("rewind":"ring")",
+                     R"("rewind":"sometimes")",
+                     "must be none or ring"},
+        KindsRefused{"a ring on a state that is no ring", R"("rewind":"ring")", R"("rewind":"none")", "has no ring"},
+        KindsRefused{"a positional state",
+                     R"("name":"k@0","bytes":16,)",
+                     R"("name":"k@0","bytes":16,"positions":{},)",
+                     "positional state"},
+        KindsRefused{"the kv_ring of version 1",
+                     R"("logit_softcap":2.0})",
+                     R"("logit_softcap":2.0,"kv_ring":{}})",
+                     "pipeline.kv_ring"},
         KindsRefused{"a soft cap of zero", R"("logit_softcap":2.0)", R"("logit_softcap":0)", "pipeline.logit_softcap"},
         KindsRefused{"a soft cap that is a string",
                      R"("logit_softcap":2.0)",
@@ -449,35 +441,15 @@ INSTANTIATE_TEST_SUITE_P(
                      R"("prefill_kv_only":true)",
                      R"("decode_alt":{})",
                      "pipeline.decode_alt"},
-        KindsRefused{"a kind with no table of its own", R"("table":"tabB",)", "", "every kind has its own table"},
-        KindsRefused{"two kinds that name one table",
-                     R"("table":"tabB")",
-                     R"("table":"tabA")",
-                     "two kinds name one table"},
-        KindsRefused{"a table that has no room for its layers",
-                     R"({"name":"tabA","role":"table","bytes":40})",
-                     R"({"name":"tabA","role":"table","bytes":20})",
-                     "no room for its 2 layers"},
-        KindsRefused{"a table that is not a whole number of rows",
-                     R"({"name":"tabB","role":"table","bytes":28})",
-                     R"({"name":"tabB","role":"table","bytes":30})",
-                     "whole number of rows"},
-        KindsRefused{"a table parameter that no kind names",
-                     R"({"name":"tabB","role":"table","bytes":28})",
-                     R"({"name":"tabZ","role":"table","bytes":28})",
-                     "is not the table of any layer kind"},
-        KindsRefused{"ones that are not whole f16 values",
-                     R"({"name":"ones","role":"ones","bytes":8})",
-                     R"({"name":"ones","role":"ones","bytes":7})",
-                     "whole f16 values"},
-        KindsRefused{"a column of every kind and a column of one kind with one name",
-                     R"({"name":"nb","role":"weight","bytes":16,"kind":"B"})",
-                     R"({"name":"wq","role":"weight","bytes":16})",
-                     "share the name"},
-        KindsRefused{"a column of one kind twice",
-                     R"({"name":"nb","role":"weight","bytes":16,"kind":"B"})",
-                     R"({"name":"wq","role":"weight","bytes":16,"kind":"B"})",
-                     "duplicate column"}));
+        KindsRefused{"a const fill above 16 bits",
+                     R"("fill_u16":15360)",
+                     R"("fill_u16":70000)",
+                     "fill_u16 at most 0xFFFF"},
+        KindsRefused{"a const of an odd number of bytes",
+                     R"({"name":"ones","role":"const","bytes":8)",
+                     R"({"name":"ones","role":"const","bytes":7)",
+                     "an even number of bytes"},
+        KindsRefused{"a const without its fill", R"(,"fill_u16":15360)", "", "fill_u16"}));
 
 }  // namespace
 }  // namespace intel_npu::megakernel::test

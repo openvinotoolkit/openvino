@@ -253,69 +253,6 @@ TEST(MegakernelPackage, AKernelWithMoreParametersThanTheDeviceTakesIsRefusedAtLo
                 HasSubstr("kernel is launched with"));
 }
 
-// ---- the file that names the kind of every layer (package.kinds)
-
-class MegakernelPackageKinds : public ::testing::Test {
-protected:
-    // The kinds fixture with a layers file of this text.
-    std::string loadWith(const std::string& layersFile) {
-        const auto json = replaceFirst(kindsFixtureJson(),
-                                       R"("globals":"globals.bin",)",
-                                       R"("globals":"globals.bin","kinds":"layers.txt",)");
-        const TempPackage dir(json, false);
-        dir.writeKindsFiles();
-        dir.write("layers.txt", layersFile);
-        return refusal([&] {
-            load(dir);
-        });
-    }
-};
-
-TEST_F(MegakernelPackageKinds, AFileThatSaysWhatTheManifestSaysIsAccepted) {
-    EXPECT_EQ(loadWith("A\nB\nA\n"), "<no exception>");
-    EXPECT_EQ(loadWith("0 A 0\n1 B 1\n2 A 0\n"), "<no exception>") << "the form with the KV source";
-    EXPECT_EQ(loadWith("0 A 0\r\n1 B 1\r\n2 A 0\r\n\r\n"), "<no exception>") << "CRLF and a blank line at the end";
-}
-
-TEST_F(MegakernelPackageKinds, AFileThatSaysSomethingElseIsRefused) {
-    EXPECT_THAT(loadWith("A\nA\nA\n"), HasSubstr("layer 1 is A, the model expects B"));
-    EXPECT_THAT(loadWith("A\nB\n"), HasSubstr("2 layers, the model has 3"));
-    EXPECT_THAT(loadWith("0 A 0\n1 B 1\n2 A 2\n"), HasSubstr("takes its KV state from layer 2, the model expects 0"));
-    EXPECT_THAT(loadWith("0 A 0\n1 B 1\n5 A 0\n"), HasSubstr("layer 2 is numbered 5"));
-    EXPECT_THAT(loadWith("A\nB B\nA\n"), HasSubstr("expected `<kind>` or `<layer> <kind> <kv source>`"));
-}
-
-TEST_F(MegakernelPackageKinds, ANonexistentFileIsRefused) {
-    const auto json = replaceFirst(kindsFixtureJson(),
-                                   R"("globals":"globals.bin",)",
-                                   R"("globals":"globals.bin","kinds":"layers.txt",)");
-    const TempPackage dir(json, false);
-    dir.writeKindsFiles();
-    EXPECT_THAT(refusal([&] {
-                    load(dir);
-                }),
-                HasSubstr("cannot open"));
-}
-
-TEST_F(MegakernelPackageKinds, AKindIsCalledByItsFileTagInTheFile) {
-    const auto json = replaceFirst(
-        replaceFirst(kindsFixtureJson(), R"("name":"B","id":2,)", R"("name":"B","id":2,"file_tag":"Bfile",)"),
-        R"("globals":"globals.bin",)",
-        R"("globals":"globals.bin","kinds":"layers.txt",)");
-    const TempPackage dir(json, false);
-    dir.writeKindsFiles();
-    dir.write("layers.txt", "A\nBfile\nA\n");
-    EXPECT_EQ(refusal([&] {
-                  load(dir);
-              }),
-              "<no exception>");
-    dir.write("layers.txt", "A\nB\nA\n");
-    EXPECT_THAT(refusal([&] {
-                    load(dir);
-                }),
-                HasSubstr("layer 1 is B, the model expects Bfile"));
-}
-
 TEST(MegakernelPackage, TheDecodeAltKernelIsCompiledAndItsFileIsRequired) {
     TempPackage dir(decodeAltFixtureJson());
     EXPECT_THAT(refusal([&] {

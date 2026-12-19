@@ -54,26 +54,27 @@ constexpr std::size_t kNLayersWord = 0, kPositionWord = 1, kTokenWord = 2, kNTok
 // model.json of a package of kLayers layers with one weight (wq) and one paged state (kv) each, a decode and a prefill
 // kernel. The text is formatted so that the tests can edit one field by its exact spelling.
 inline std::string fixtureJson() {
-    return R"({"format":"npudsl-model","version":1,"name":"tiny","arch":"tiny",)"
-           R"("target":{"device_key":"5010","tiles":1,"shaves_per_tile":2,"workers":2,"cmx_free_at_entry":1000,"cmx_budget_bytes":65536,"first_kernel_barrier":12},)"
-           R"("status":{"slot_bytes":16,"ok":1,"profile_bytes":0,"trace_bytes":0},)"
-           R"("limits":{"vocab":8,"max_seq":16,"max_tokens":16},)"
-           R"("table":{"header_words":1,"rows":2,"columns":[{"name":"wq","role":"weight","bytes":64},)"
-           R"({"name":"kv","role":"state","bytes":32,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16}}]},)"
-           R"("kinds":[{"name":"L","id":7,"columns":["wq","kv"]}],"layers":["L","L"],)"
-           R"("kernels":{)"
-           R"("decode":{"name":"decode","config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"bind":"n_layers"},)"
-           R"({"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"token","offset":8,"bytes":4,"bind":"token"},)"
-           R"({"name":"want_logits","offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":1}],)"
-           R"("params":[{"name":"table","role":"table","bytes":40},{"name":"embed","role":"global","bytes":64},)"
-           R"({"name":"scr","role":"scratch","bytes":128},{"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]},)"
-           R"("prefill":{"name":"prefill","config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"bind":"n_layers"},)"
-           R"({"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
-           R"({"name":"mode","offset":16,"bytes":4,"value":2}],)"
-           R"("params":[{"name":"table","role":"table","bytes":40},{"name":"embed","role":"global","bytes":64},)"
-           R"({"name":"scr","role":"scratch","bytes":128},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":16},)"
-           R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
-           R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin","layer_01.bin"]}})";
+    return R"({"format":"npudsl-model","version":2,"name":"tiny","arch":"tiny","target":{"device_key":"5010",)"
+           R"("tiles":1,"shaves_per_tile":2,"workers":2,"cmx_free_at_entry":1000,"cmx_budget_bytes":65536,)"
+           R"("first_kernel_barrier":12},"status":{"slot_bytes":16,"ok":1,"profile_bytes":0,"trace_bytes":0},)"
+           R"("limits":{"vocab":8,"max_seq":16,"max_tokens":16},"resources":[{"type":"weight","file":"layer_00.bin",)"
+           R"("tensor":"wq","bytes":64},{"type":"page_directory","name":"kv@0","pool":"kv","bytes":32},)"
+           R"({"type":"weight","file":"layer_01.bin","tensor":"wq","bytes":64},{"type":"page_directory","name":"kv@1",)"
+           R"("pool":"kv","bytes":32}],"pools":{"kv":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16}},)"
+           R"("tables":{"table":{"words":10,"init":[[0,7],[5,7]],"addresses":[[1,0],[3,1],[6,2],[8,3]]}},)"
+           R"("kernels":{"decode":{"name":"decode","config_bytes":32,"config":[{"name":"n_layers","offset":0,)"
+           R"("bytes":4,"value":2},{"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"token",)"
+           R"("offset":8,"bytes":4,"bind":"token"},{"name":"want_logits","offset":12,"bytes":4,"bind":"want_logits"},)"
+           R"({"name":"mode","offset":16,"bytes":4,"value":1}],"params":[{"name":"table","role":"table","bytes":40},)"
+           R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},)"
+           R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]},"prefill":{"name":"prefill",)"
+           R"("config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"value":2},{"name":"position",)"
+           R"("offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
+           R"({"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"table","role":"table","bytes":40},)"
+           R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},{"name":"ids",)"
+           R"("role":"io","bind":"tokens","dtype":"u32","bytes":16},{"name":"logits","role":"io","bind":"logits",)"
+           R"("dtype":"f32","bytes":32}]}},"package":{"index":"index.txt","globals":"globals.bin","alignment":64,)"
+           R"("layers":["layer_00.bin","layer_01.bin"]}})";
 }
 
 // What the kinds fixture below states.
@@ -86,31 +87,33 @@ constexpr std::uint32_t kTableBWords = 7;  // header, wq, nb, k (2 words each)
 // parameter, and the pipeline options: the prefill kernel only fills the state, the logits are soft-capped, k is a
 // ring.
 inline std::string kindsFixtureJson() {
-    return R"({"format":"npudsl-model","version":1,"name":"kinds","arch":"kinds",)"
-           R"("target":{"device_key":"5010","tiles":1,"shaves_per_tile":2,"workers":2,"cmx_free_at_entry":1000,"cmx_budget_bytes":65536,"first_kernel_barrier":12},)"
-           R"("status":{"slot_bytes":16,"ok":1,"cmx_error":3,"profile_bytes":0,"trace_bytes":0},)"
-           R"("limits":{"vocab":8,"max_seq":16,"max_tokens":16},)"
-           R"("table":{"header_words":1,"rows":3,"columns":[{"name":"wq","role":"weight","bytes":64,"kind":"A"},)"
-           R"({"name":"k","role":"state","bytes":16,"kind":"A"},{"name":"wq","role":"weight","bytes":64,"kind":"B"},)"
-           R"({"name":"nb","role":"weight","bytes":16,"kind":"B"},{"name":"k","role":"state","bytes":32,"kind":"B"}]},)"
-           R"("kinds":[{"name":"A","id":1,"table":"tabA","columns":["wq","k"]},)"
-           R"({"name":"B","id":2,"table":"tabB","columns":["wq","nb","k"]}],"layers":["A","B","A"],"kv_source":[0,1,0],)"
-           R"("pipeline":{"type":"llm","prefill_kv_only":true,"logit_softcap":2.0,"kv_ring":{"k":{"length":8,"window":4}}},)"
-           R"("kernels":{)"
-           R"("decode":{"name":"decode","config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"bind":"n_layers"},)"
-           R"({"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"token","offset":8,"bytes":4,"bind":"token"},)"
-           R"({"name":"want_logits","offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":1}],)"
+    return R"({"format":"npudsl-model","version":2,"name":"kinds","arch":"kinds","target":{"device_key":"5010",)"
+           R"("tiles":1,"shaves_per_tile":2,"workers":2,"cmx_free_at_entry":1000,"cmx_budget_bytes":65536,)"
+           R"("first_kernel_barrier":12},"status":{"slot_bytes":16,"ok":1,"cmx_error":3,"profile_bytes":0,)"
+           R"("trace_bytes":0},"limits":{"vocab":8,"max_seq":16,"max_tokens":16},"resources":[{"type":"weight",)"
+           R"("file":"layer_00.bin","tensor":"wq","bytes":64},{"type":"state","name":"k@0","bytes":16,"rewind":"ring",)"
+           R"("ring":{"length":8,"window":4}},{"type":"weight","file":"layer_01.bin","tensor":"wq","bytes":64},)"
+           R"({"type":"weight","file":"layer_01.bin","tensor":"nb","bytes":16},{"type":"state","name":"k@1",)"
+           R"("bytes":32,"rewind":"ring","ring":{"length":8,"window":4}},{"type":"weight","file":"layer_02.bin",)"
+           R"("tensor":"wq","bytes":64}],"pools":{},"tables":{"tabA":{"words":10,"init":[],"addresses":[[1,0],[3,1],)"
+           R"([6,5],[8,1]]},"tabB":{"words":7,"init":[],"addresses":[[1,2],[3,3],[5,4]]}},"pipeline":{"type":"llm",)"
+           R"("prefill_kv_only":true,"logit_softcap":2.0},"kernels":{"decode":{"name":"decode","config_bytes":32,)"
+           R"("config":[{"name":"n_layers","offset":0,"bytes":4,"value":3},{"name":"position","offset":4,"bytes":4,)"
+           R"("bind":"position"},{"name":"token","offset":8,"bytes":4,"bind":"token"},{"name":"want_logits",)"
+           R"("offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":1}],)"
            R"("params":[{"name":"tabA","role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},)"
-           R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},)"
-           R"({"name":"ones","role":"ones","bytes":8},{"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]},)"
-           R"("prefill":{"name":"prefill","config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"bind":"n_layers"},)"
-           R"({"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
-           R"({"name":"want_logits","offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":2}],)"
-           R"("params":[{"name":"tabA","role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},)"
-           R"({"name":"embed","role":"global","bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":16},)"
-           R"({"name":"scr","role":"scratch","bytes":128},{"name":"ones","role":"ones","bytes":8},)"
+           R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},{"name":"ones",)"
+           R"("role":"const","bytes":8,"fill_u16":15360},{"name":"logits","role":"io","bind":"logits","dtype":"f32",)"
+           R"("bytes":32}]},"prefill":{"name":"prefill","config_bytes":32,"config":[{"name":"n_layers","offset":0,)"
+           R"("bytes":4,"value":3},{"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens",)"
+           R"("offset":8,"bytes":4,"bind":"n_tokens"},{"name":"want_logits","offset":12,"bytes":4,)"
+           R"("bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"tabA",)"
+           R"("role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},{"name":"embed","role":"global",)"
+           R"("bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":16},{"name":"scr",)"
+           R"("role":"scratch","bytes":128},{"name":"ones","role":"const","bytes":8,"fill_u16":15360},)"
            R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
-           R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin","layer_01.bin","layer_02.bin"]}})";
+           R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin",)"
+           R"("layer_01.bin","layer_02.bin"]}})";
 }
 
 // `text` with the first `from` replaced by `to`; throws when `from` is not there (the fixture changed).
@@ -125,12 +128,27 @@ inline std::string replaceFirst(std::string text, const std::string& from, const
 // The one-table fixture with a second kind, L2, that shares the id of L, has its own header word and is called L in the
 // package's kinds file; layer 1 is of kind L2.
 inline std::string headerKindFixtureJson() {
-    auto json = replaceFirst(fixtureJson(),
-                             R"("kinds":[{"name":"L","id":7,"columns":["wq","kv"]}],"layers":["L","L"])",
-                             R"("kinds":[{"name":"L","id":7,"columns":["wq","kv"]},)"
-                             R"({"name":"L2","id":7,"header":[9],"file_tag":"L","columns":["wq","kv"]}],)"
-                             R"("layers":["L","L2"])");
-    return json;
+    return R"({"format":"npudsl-model","version":2,"name":"tiny","arch":"tiny","target":{"device_key":"5010",)"
+           R"("tiles":1,"shaves_per_tile":2,"workers":2,"cmx_free_at_entry":1000,"cmx_budget_bytes":65536,)"
+           R"("first_kernel_barrier":12},"status":{"slot_bytes":16,"ok":1,"profile_bytes":0,"trace_bytes":0},)"
+           R"("limits":{"vocab":8,"max_seq":16,"max_tokens":16},"resources":[{"type":"weight","file":"layer_00.bin",)"
+           R"("tensor":"wq","bytes":64},{"type":"page_directory","name":"kv@0","pool":"kv","bytes":32},)"
+           R"({"type":"weight","file":"layer_01.bin","tensor":"wq","bytes":64},{"type":"page_directory","name":"kv@1",)"
+           R"("pool":"kv","bytes":32}],"pools":{"kv":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16}},)"
+           R"("tables":{"table":{"words":10,"init":[[0,7],[5,9]],"addresses":[[1,0],[3,1],[6,2],[8,3]]}},)"
+           R"("kernels":{"decode":{"name":"decode","config_bytes":32,"config":[{"name":"n_layers","offset":0,)"
+           R"("bytes":4,"value":2},{"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"token",)"
+           R"("offset":8,"bytes":4,"bind":"token"},{"name":"want_logits","offset":12,"bytes":4,"bind":"want_logits"},)"
+           R"({"name":"mode","offset":16,"bytes":4,"value":1}],"params":[{"name":"table","role":"table","bytes":40},)"
+           R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},)"
+           R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]},"prefill":{"name":"prefill",)"
+           R"("config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"value":2},{"name":"position",)"
+           R"("offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
+           R"({"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"table","role":"table","bytes":40},)"
+           R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},{"name":"ids",)"
+           R"("role":"io","bind":"tokens","dtype":"u32","bytes":16},{"name":"logits","role":"io","bind":"logits",)"
+           R"("dtype":"f32","bytes":32}]}},"package":{"index":"index.txt","globals":"globals.bin","alignment":64,)"
+           R"("layers":["layer_00.bin","layer_01.bin"]}})";
 }
 
 // The one-table fixture with pipeline.long_rope: from position 6 on the global embed is the file rope_long.bin.
@@ -161,10 +179,33 @@ inline std::string decodeAltFixtureJson() {
 // The kinds fixture with k a paged column in both kinds (the pages of kPage x kMaxPages, as in the first fixture) and
 // no ring: layers 0 (A) and 1 (B) own a page directory, layer 2 uses that of layer 0.
 inline std::string pagedKindsFixtureJson() {
-    const std::string pages = R"(,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16})";
-    auto json = replaceFirst(kindsFixtureJson(), R"("bytes":16,"kind":"A"})", R"("bytes":32,"kind":"A")" + pages + "}");
-    json = replaceFirst(json, R"("bytes":32,"kind":"B"})", R"("bytes":32,"kind":"B")" + pages + "}");
-    return replaceFirst(json, R"(,"kv_ring":{"k":{"length":8,"window":4}})", "");
+    return R"({"format":"npudsl-model","version":2,"name":"kinds","arch":"kinds","target":{"device_key":"5010",)"
+           R"("tiles":1,"shaves_per_tile":2,"workers":2,"cmx_free_at_entry":1000,"cmx_budget_bytes":65536,)"
+           R"("first_kernel_barrier":12},"status":{"slot_bytes":16,"ok":1,"cmx_error":3,"profile_bytes":0,)"
+           R"("trace_bytes":0},"limits":{"vocab":8,"max_seq":16,"max_tokens":16},"resources":[{"type":"weight",)"
+           R"("file":"layer_00.bin","tensor":"wq","bytes":64},{"type":"page_directory","name":"k@0","pool":"kv",)"
+           R"("bytes":32},{"type":"weight","file":"layer_01.bin","tensor":"wq","bytes":64},{"type":"weight",)"
+           R"("file":"layer_01.bin","tensor":"nb","bytes":16},{"type":"page_directory","name":"k@1","pool":"kv",)"
+           R"("bytes":32},{"type":"weight","file":"layer_02.bin","tensor":"wq","bytes":64}],"pools":{"kv":{"page":4,)"
+           R"("max_pages":4,"k_bytes":16,"v_bytes":16}},"tables":{"tabA":{"words":10,"init":[],"addresses":[[1,0],[3,)"
+           R"(1],[6,5],[8,1]]},"tabB":{"words":7,"init":[],"addresses":[[1,2],[3,3],[5,4]]}},"pipeline":{"type":"llm",)"
+           R"("prefill_kv_only":true,"logit_softcap":2.0},"kernels":{"decode":{"name":"decode","config_bytes":32,)"
+           R"("config":[{"name":"n_layers","offset":0,"bytes":4,"value":3},{"name":"position","offset":4,"bytes":4,)"
+           R"("bind":"position"},{"name":"token","offset":8,"bytes":4,"bind":"token"},{"name":"want_logits",)"
+           R"("offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":1}],)"
+           R"("params":[{"name":"tabA","role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},)"
+           R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},{"name":"ones",)"
+           R"("role":"const","bytes":8,"fill_u16":15360},{"name":"logits","role":"io","bind":"logits","dtype":"f32",)"
+           R"("bytes":32}]},"prefill":{"name":"prefill","config_bytes":32,"config":[{"name":"n_layers","offset":0,)"
+           R"("bytes":4,"value":3},{"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens",)"
+           R"("offset":8,"bytes":4,"bind":"n_tokens"},{"name":"want_logits","offset":12,"bytes":4,)"
+           R"("bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"tabA",)"
+           R"("role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},{"name":"embed","role":"global",)"
+           R"("bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":16},{"name":"scr",)"
+           R"("role":"scratch","bytes":128},{"name":"ones","role":"const","bytes":8,"fill_u16":15360},)"
+           R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
+           R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin",)"
+           R"("layer_01.bin","layer_02.bin"]}})";
 }
 
 inline std::string replaceAll(std::string text, const std::string& from, const std::string& to) {

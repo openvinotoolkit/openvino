@@ -40,7 +40,7 @@ flowchart TB
     subgraph plugin["NPU plugin (src/plugin/megakernel)"]
         CM["CompiledModel<br/>ports, GenAI properties"] --> PKG["Package<br/>manifest, kernels, weights, scratch,<br/>launch mutex, unsafe flag"]
         IR["InferRequest<br/>ports, chunking, rewind"] --> SES["Session<br/>position, KV pool, state"]
-        SES --> TC["TableContract<br/>layer table, config words,<br/>status, logits"]
+        SES --> TC["TableContract<br/>tables, config words,<br/>status, logits"]
         SES --> KV["KvPool + PageDirectory<br/>paged KV cache"]
         SES --> GL["GraphLaunch"]
         PKG --> GD["GraphDevice / GraphKernel"]
@@ -54,14 +54,14 @@ flowchart TB
 |---|---|---|
 | `CompiledModel` | `compiled_model.*` | Loads the package, checks the ports, answers the properties GenAI reads. |
 | `InferRequest` | `infer_request.*` | Maps `input_ids` and `attention_mask` to a position and tokens, splits a long prompt into prefill launches, returns the last token's logits, exposes the KV cache as one resettable state. |
-| `Package` | `package/package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per layer), shared scratch. Shared by the requests of a compiled model. The package's files (text files, the weight index and the weight files) are read in `package/package_files.*`. |
+| `Package` | `package/package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per weight file), shared scratch. Shared by the requests of a compiled model. The package's files (text files, the weight index and the weight files) are read in `package/package_files.*`. |
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
 | `StepPlanner` | `step_planner.*` | What the model's pipeline asks of the launches, with no knowledge of a kernel's memory: how a step is cut into launches (`prefill_kv_only`), which kernel a launch takes (`decode_alt`) and what the long-rope switch (`long_rope`) keeps. Host-tested; the same for any kernel contract. |
 | `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
 | `LogitsEpilogue` | `logits_epilogue.*` | Turns the logits a kernel wrote into those of the output port: f16 to f32, the check that each is finite, the soft-cap and the cut to the model's vocabulary. Only a function of one logit and a cut-off of the rows: no sampling. |
 | `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
 | `GraphDevice`, `GraphKernel`, `GraphLaunch` | `device/graph_device.hpp` | The device as the path uses it. The NPU implementation is in `device/npu_device.*` (it launches kernels built for the launch ABI `compiler_list_v1`, `device/launch_abi.hpp`); everything above it runs on any implementation (the unit tests use one on the host). |
-| `Manifest` | `manifest/manifest.*` | A strict `model.json` reader (nlohmann/json): whatever the plugin cannot run is refused by the field's name. `parseManifest` runs one parser per section of the file: `target.cpp` (target, status, limits), `table.cpp` (layer table, kinds, layers, `kv_source`), `pipeline.cpp`, `kernel.cpp` (kernels) and `package_section.cpp` (weights, package files); they share `parse.hpp` and the JSON readers of `json_reader.hpp`. |
+| `Manifest` | `manifest/manifest.*` | A strict `model.json` reader (nlohmann/json): whatever the plugin cannot run is refused by the field's name. `parseManifest` runs one parser per section of the file: `target.cpp` (target, status, limits), `resources.cpp` (resources, pools, tables), `pipeline.cpp`, `kernel.cpp` (kernels) and `package_section.cpp` (weights, package files); they share `parse.hpp` and the JSON readers of `json_reader.hpp`. |
 | `PrebuiltKernel` | `device/kernel_op.hpp` | The one-op graph around a kernel that the NPU compiler compiles. |
 
 One step of the model:
@@ -98,9 +98,9 @@ A package directory contains:
 
 | File | |
 |---|---|
-| `model.json` | The manifest: format `npudsl-model`, version 1. |
+| `model.json` | The manifest: format `npudsl-model`, version 2. A version-1 package is upgraded in place, kernels and weights untouched, by `python -m eng.models_e2e.common.bindings upgrade <package>` of the npu_dsl repository. |
 | `npu<device id>_<kernel>.elf` | The decode and the prefill kernel. |
-| the index file and the weight files | One file of the weights no layer owns, one per layer, named by the manifest; the index lists every tensor with its file, offset and size. Offsets are aligned as the manifest says; the files must end where the index ends. |
+| the index file and the weight files | One file of the weights no layer owns, and the files of `package.layers`; the index lists every tensor with its file, offset and size. Offsets are aligned as the manifest says; the files must end where the index ends. |
 
 The manifest states, among others:
 
@@ -109,40 +109,41 @@ The manifest states, among others:
 - `status`: the layout of the per-SHAVE status area the kernels write, and optionally the code of a SHAVE that ran out
   of CMX (`cmx_error`).
 - `limits`: vocabulary, longest context, logits rows.
-- `table`, `kinds`, `layers`: the layer table, its columns (weights and state), the kinds of layer. A column may belong
-  to one kind (`kind`) and a kind may have a layer table of its own (`table`, then every kind has one). A kind of the
-  one layer table may set its own header words (`header`, as many as `table.header_words`; a variant of another kind,
-  such as a layer with another quantization of its experts, shares its id) and be called by another name in the
-  package's kinds file (`file_tag`). Several kinds may have a paged column when their pages are alike.
-- `kv_source`: a layer that uses the state of an earlier layer (a shared KV cache), by layer number.
-- `pipeline`: `prefill_kv_only` (the prefill kernel only fills the state and returns no logits; independent of
-  `kv_source`: a Gemma4 prefill stops after the last layer that writes a cache, a package without shared state can set it
-  too), `logit_softcap` (`cap * tanh(x / cap)` on the
-  logits), `kv_ring` (a state column that is a ring of `length` positions read through a `window`), `decode_alt` (a
-  decode step from position `from` on runs another kernel, `stage`) and `long_rope` (a sequence longer than `from`
-  tokens reads the global `table` from the package file `file`: the keys are cached after RoPE, so the long table
-  applies from the first position; a request knows its length up front and switches before its first token, a
-  conversation that grows past it runs the tokens it holds again, in launches of at most the token buffer).
+- `resources`: what the kernels' tables point at. A `weight` is a tensor of a weight file (`file`, `tensor`); a `state`
+  is memory of the session, zero at the start, that cannot be rewound (`rewind: none`) or is a ring of `length` positions
+  read through a `window` (`rewind: ring`); a `page_directory` is the directory of a paged KV cache whose pages the
+  session adds. A layer that shares the KV cache of an earlier one is two table words that point at one resource.
+- `pools`: the pages of the paged KV cache (`kv`): positions per page, most pages, bytes of K and of V of a page.
+- `tables`: per table parameter its words: zero, then `init` ([word, value]: kind ids, header words), then at each of
+  `addresses` ([word, resource]) the 64-bit device address of the resource, low word first. The exporter writes them;
+  the plugin knows no layer, kind or column.
+- `pipeline`: `prefill_kv_only` (the prefill kernel only fills the state and returns no logits; a Gemma4 prefill stops
+  after the last layer that writes a cache, a package without shared state can set it too), `logit_softcap`
+  (`cap * tanh(x / cap)` on the logits), `decode_alt` (a decode step from position `from` on runs another kernel,
+  `stage`) and `long_rope` (a sequence longer than `from` tokens reads the global `table` from the package file `file`:
+  the keys are cached after RoPE, so the long table applies from the first position; a request knows its length up
+  front and switches before its first token, a conversation that grows past it runs the tokens it holds again, in
+  launches of at most the token buffer).
 - `kernels`: the decode and the prefill kernel (and the `decode_alt` stage), each with its config block fields and its
   parameters. A kernel that takes `embeds` instead of token ids makes the model take `inputs_embeds` (text only).
-- `package`: the weight files, and optionally `kinds`, a file that says the kind of every layer.
+- `package`: the index, the globals file and the other weight files.
 
 Scope today: a decode and a prefill kernel (and a decode stage), batch 1, state that is paged, flat or a ring. A model
 whose manifest uses only what is listed here needs no change of the plugin; anything else (a positional state, other
 kernels, a staged or one-shot pipeline, a drafter, a partial logits head, pipeline options the plugin does not know) is
 refused with the name of the field.
 
-## Kernel contract: the layer table
+## Kernel contract: tables and named buffers
 
-A model step is one launch. The weights and the state of every layer are addressed through a **layer table** (a row
-per layer: the kind id, then the device address of every per-layer entry of that kind, weights from the package and
-state from the session; with a table per kind, a row per layer of the kind with the addresses of the kind's columns).
-Every other parameter is a named buffer; `ones` is a buffer of f16 1.0.
+A model step is one launch. The weights and the state of every layer are addressed through **tables** the manifest gives
+word for word (for the DSL kernels a layer table: a row per layer, its kind id and the device address of every weight
+and state of the layer; or a table per kind of layer). Every other parameter is a named buffer; a `const` parameter is
+a buffer of one 16-bit value (`fill_u16`, f16 1.0 for the kernels' `ones`).
 
-- Parameters of a launch, in order: the config block, then the manifest's parameters (table, globals, scratch, ones,
+- Parameters of a launch, in order: the config block, then the manifest's parameters (tables, globals, scratch, const,
   io), then the status area.
-- The config block carries the step through binds: `n_layers`, `position`, `token` (decode) or `n_tokens` (prefill),
-  `want_logits`, plus constants of the build.
+- The config block carries the step through binds: `position`, `token` (decode) or `n_tokens` (prefill),
+  `want_logits`, plus constants of the build (the layer count among them).
 - A step of one token goes to the decode kernel, a longer one to the prefill kernel; a prompt longer than one prefill
   launch is cut into chunks whose caches are filled and only the last one returns logits. When the prefill kernel only
   fills the state and returns no logits (`prefill_kv_only`), the last token of a step that has the logits goes through
@@ -151,9 +152,9 @@ Every other parameter is a named buffer; `ones` is a buffer of f16 1.0.
   `LogitsEpilogue`: converted to float, each finite, then soft-capped if the package says so. A package may write more
   rows than the model's output port has (a padded vocabulary, fewer than 1024 more): the rows past the port are not
   read.
-- A paged KV cache grows as the context does: the pages of every layer are added, zeroed when added, and the kernels
-  find them through a directory per layer. A flat state is allocated whole, and a layer that shares state uses its
-  source's. A paged cache can be rewound to any position the session holds (chat history); a ring while no later
+- A paged KV cache grows as the context does: the pages of every directory are added, zeroed when added, and the
+  kernels find them through the directory. A state is allocated whole; two table words that point at one resource share
+  it. A paged cache can be rewound to any position the session holds (chat history); a ring while no later
   position overwrote the window before it; any other state cannot. A new conversation zeroes the state and starts at
   position 0.
 
@@ -236,9 +237,8 @@ Not measured yet: a comparison with NPUW, other platforms.
 
 ## Limits and open points
 
-- Only the contract of the layer table exists. Another kernel contract needs its own part of the manifest and its own
-  class beside `TableContract` (the session only sees `KernelContract`); the layer-table fields are grouped in
-  `Manifest::table`, but kernel parameter roles and config binds still name the layer table's.
+- Only the contract of tables and named buffers exists. Another kernel contract needs its own part of the manifest and
+  its own class beside `TableContract` (the session only sees `KernelContract`).
 - The weights, the KV pages and the shared scratch are still reached by device addresses (the launch list and the layer
   table), not as graph tensors: the compiler does not know them, and a tensor above 2 GB is not tried yet.
 - The format string `npudsl-model` is that of the package exporter, which lives in another repository.

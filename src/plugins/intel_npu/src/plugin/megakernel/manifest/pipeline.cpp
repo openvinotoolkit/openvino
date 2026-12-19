@@ -68,28 +68,10 @@ void parsePipeline(Context& ctx) {
                     bad(pf, "must be a positive number");
                 }
                 m.logitSoftcap = static_cast<float>(cap);
-            } else if (name == "kv_ring") {
-                for (const auto& ring : object(item.value(), pf).items()) {
-                    const std::string rf = pf + "." + ring.key();
-                    const bool flatState =
-                        std::any_of(m.table.perLayer.begin(), m.table.perLayer.end(), [&](const auto& c) {
-                            return c.name == ring.key() && c.kind == PerLayerKind::State && !c.paged;
-                        });
-                    if (!flatState) {
-                        bad(rf, ring.key() + " is not a state column that is not paged");
-                    }
-                    KvRing r;
-                    r.length = u64(key(ring.value(), "length", rf), rf + ".length");
-                    r.window = u64(key(ring.value(), "window", rf), rf + ".window");
-                    if (r.window == 0 || r.window > r.length) {
-                        bad(rf, "window must be 1..length");
-                    }
-                    m.table.kvRing[ring.key()] = r;
-                }
             } else {
                 bad(pf,
-                    "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap, kv_ring, decode_alt, "
-                    "long_rope and prefill_full are)");
+                    "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap, decode_alt, long_rope and "
+                    "prefill_full are)");
             }
         }
     }

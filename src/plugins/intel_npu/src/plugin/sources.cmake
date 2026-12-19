@@ -40,8 +40,7 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/kernel_contract.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/make_contract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/make_contract.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kinds_file.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kinds_file.hpp
+
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_pool.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.hpp
@@ -61,7 +60,7 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/package_section.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/parse.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/pipeline.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/table.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/resources.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/target.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package/package.hpp

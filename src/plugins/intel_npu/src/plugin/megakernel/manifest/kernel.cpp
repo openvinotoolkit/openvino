@@ -83,7 +83,7 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
         }
         end = c.offset + 4;
         if (!c.bind.empty()) {
-            static const std::set<std::string> known{"n_layers", "position", "token", "n_tokens", "want_logits"};
+            static const std::set<std::string> known{"position", "token", "n_tokens", "want_logits"};
             if (known.count(c.bind) == 0) {
                 bad(cf, "unknown bind \"" + c.bind + "\"");
             }
@@ -96,7 +96,6 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
 
     names.clear();
     std::set<std::string> ioBinds;
-    std::size_t tables = 0;
     for (const auto& p : array(key(v, "params", field), field + ".params")) {
         ParamDesc d;
         d.name = text(key(p, "name", field + ".params"), field + ".params.name");
@@ -117,33 +116,20 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
         }
         if (role == "table") {
             d.role = ParamRole::Table;
-            ++tables;
-            if (m.table.kindTables()) {
-                // one table per kind: this parameter is the table of the kind that names it, with room for its layers
-                std::size_t kind = m.table.layerKinds.size();
-                for (std::size_t i = 0; i < m.table.layerKinds.size(); ++i) {
-                    if (m.table.layerKinds[i].table == d.name) {
-                        kind = i;
-                    }
-                }
-                if (kind == m.table.layerKinds.size()) {
-                    bad(pf, "is not the table of any layer kind");
-                }
-                const auto count = std::count(m.table.layers.begin(), m.table.layers.end(), kind);
-                const std::uint64_t rowBytes = std::uint64_t(m.table.rowWords(kind)) * 4;
-                if (d.bytes % rowBytes != 0 || d.bytes < std::uint64_t(count) * rowBytes) {
-                    bad(pf + ".bytes",
-                        "is not a whole number of rows of the kind, or has no room for its " + std::to_string(count) +
-                            " layers");
-                }
-            } else if (d.bytes != std::uint64_t(m.table.layers.size()) * m.table.rowWords() * 4) {
-                bad(pf + ".bytes", "is not rows x row_words x 4");
+            const auto table = m.tables.find(d.name);
+            if (table == m.tables.end()) {
+                bad(pf, "is no table of the manifest");
             }
-        } else if (role == "ones") {
-            d.role = ParamRole::Ones;
-            if (d.bytes % 2 != 0) {
-                bad(pf + ".bytes", "must be whole f16 values");
+            if (std::uint64_t(table->second.words) * 4 > d.bytes) {
+                bad(pf + ".bytes", "is smaller than the table's words");
             }
+        } else if (role == "const") {
+            d.role = ParamRole::Const;
+            const auto fill = u32(key(p, "fill_u16", pf), pf + ".fill_u16");
+            if (fill > 0xFFFF || d.bytes % 2 != 0) {
+                bad(pf, "a const is 16-bit values: fill_u16 at most 0xFFFF, an even number of bytes");
+            }
+            d.fill = static_cast<std::uint16_t>(fill);
         } else if (role == "global") {
             d.role = ParamRole::Global;
         } else if (role == "scratch") {
@@ -175,13 +161,9 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
                 bad(pf + ".bind", "io bind \"" + d.bind + "\" is not supported");
             }
         } else {
-            bad(pf + ".role", "must be table, global, scratch, ones or io (got \"" + role + "\")");
+            bad(pf + ".role", "must be table, global, scratch, const or io (got \"" + role + "\")");
         }
         k.params.push_back(std::move(d));
-    }
-    const std::size_t wantTables = m.table.kindTables() ? m.table.layerKinds.size() : 1;
-    if (tables != wantTables) {
-        bad(field + ".params", "a whole-model kernel has exactly one layer table (one per kind with kind tables)");
     }
     if (k.configBind("position") == nullptr) {
         bad(field + ".config", "needs a position bind");
@@ -197,7 +179,6 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
 void parseKernels(Context& ctx) {
     const value& root = ctx.root;
     Manifest& m = ctx.m;
-    const auto& columnNames = ctx.columnNames;
     const auto& unusedStages = ctx.unusedStages;
     const auto& altStage = ctx.altStage;
     const auto& altFrom = ctx.altFrom;
@@ -261,11 +242,12 @@ void parseKernels(Context& ctx) {
     }
 
     // One buffer per name across the kernels: a name keeps one role and one size.
+    std::set<std::string> tablesTaken;
     const auto allKernels = m.kernels();
     for (const auto* k : allKernels) {
         for (const auto& p : k->params) {
-            if (columnNames.count(p.name) != 0) {
-                bad("kernels." + k->name + "." + p.name, "collides with a layer-table column name");
+            if (p.role == ParamRole::Table) {
+                tablesTaken.insert(p.name);
             }
             if (p.role == ParamRole::Global) {
                 const auto g = m.globals.emplace(p.name, p.bytes);
@@ -291,6 +273,11 @@ void parseKernels(Context& ctx) {
                     }
                 }
             }
+        }
+    }
+    for (const auto& t : m.tables) {
+        if (tablesTaken.count(t.first) == 0) {
+            bad("tables." + t.first, "no kernel takes it");
         }
     }
 }

@@ -13,7 +13,6 @@
 #include <sstream>
 #include <vector>
 
-#include "megakernel/contracts/table/kinds_file.hpp"
 #include "megakernel/package/package_files.hpp"
 #include "openvino/core/except.hpp"
 
@@ -60,7 +59,6 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
       m_device(makeDevice(specOf(m_manifest))) {
     OPENVINO_ASSERT(m_device, "Megakernel: no device");
     const auto& m = m_manifest;
-    checkLayerKinds(directory, m);
     // Every kernel exists before gigabytes of weights are allocated.
     const auto elf = [&](const KernelDesc& kernel) {
         OPENVINO_ASSERT(kernel.launchParameters() <= m_device->maxParameters(),

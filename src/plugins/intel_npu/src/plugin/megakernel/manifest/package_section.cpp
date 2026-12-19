@@ -15,19 +15,8 @@ namespace intel_npu::megakernel::manifest_detail {
 void parsePackageSection(Context& ctx) {
     const value& root = ctx.root;
     Manifest& m = ctx.m;
-    for (const auto& g : m.globals) {
-        m.weights.push_back({g.first, -1, g.second});
-    }
-    for (std::size_t i = 0; i < m.table.layers.size(); ++i) {
-        for (const auto c : m.table.layerKinds[m.table.layers[i]].perLayer) {
-            if (m.table.perLayer[c].kind == PerLayerKind::Weight) {
-                m.weights.push_back({m.table.perLayer[c].name, static_cast<int>(i), m.table.perLayer[c].bytes});
-            }
-        }
-    }
-
     const auto& package = key(root, "package", "package");
-    for (const char* unsupported : {"global_files", "generated", "shared_index", "prefix"}) {
+    for (const char* unsupported : {"global_files", "generated", "shared_index", "prefix", "kinds"}) {
         if (package.contains(unsupported)) {
             bad(std::string("package.") + unsupported, "is not supported");
         }
@@ -35,29 +24,35 @@ void parsePackageSection(Context& ctx) {
     auto& p = m.package;
     p.index = text(key(package, "index", "package"), "package.index");
     p.globals = text(key(package, "globals", "package"), "package.globals");
-    if (package.contains("kinds")) {
-        p.kinds = text(package.at("kinds"), "package.kinds");
-    }
     p.alignment = u64(key(package, "alignment", "package"), "package.alignment");
     for (const auto& f : array(key(package, "layers", "package"), "package.layers")) {
         p.layers.push_back(text(f, "package.layers"));
-    }
-    if (p.layers.size() != m.table.layers.size()) {
-        bad("package.layers", "must name one file per layer");
     }
     if (p.alignment == 0 || (p.alignment & (p.alignment - 1)) != 0) {
         bad("package.alignment", "must be a power of two");
     }
     std::set<std::string> files;
     std::vector<std::string> names{p.index, p.globals};
-    if (!p.kinds.empty()) {
-        names.push_back(p.kinds);
-    }
     names.insert(names.end(), p.layers.begin(), p.layers.end());
     for (const auto& f : names) {
         if (!safeFileName(f) || !files.insert(f).second) {
             bad("package", "unsafe or duplicate file name \"" + f + "\"");
         }
+    }
+
+    for (const auto& g : m.globals) {
+        m.weights.push_back({g.first, -1, g.second});
+    }
+    for (auto& r : m.resources) {
+        if (r.type != ResourceType::Weight) {
+            continue;
+        }
+        const auto file = std::find(p.layers.begin(), p.layers.end(), r.file);
+        if (file == p.layers.end()) {
+            bad("resources", "the weight " + r.file + ":" + r.tensor + " is in no file of package.layers");
+        }
+        r.layer = static_cast<int>(file - p.layers.begin());
+        m.weights.push_back({r.tensor, r.layer, r.bytes});
     }
     if (m.longRope) {
         const auto& lr = *m.longRope;
