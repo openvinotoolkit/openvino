@@ -240,8 +240,8 @@ class TestXlogyInplaceMixedTypes(PytorchLayerTest):
 
 class TestXlogyOut(PytorchLayerTest):
     def _prepare_input(self):
-        x = np.array([0.0, 1.0, 2.0], dtype=self.in_dtype)
-        y = np.array([1.0, 2.0, 3.0], dtype=self.in_dtype)
+        x = np.array(self.x, dtype=self.in_dtype)
+        y = np.array(self.y, dtype=self.in_dtype)
         return (x, y, np.zeros(x.shape, dtype=self.out_dtype))
 
     def create_model(self):
@@ -258,14 +258,19 @@ class TestXlogyOut(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
-    @pytest.mark.parametrize(("in_dtype", "out_dtype"), [
-        (np.float32, np.float32),
+    @pytest.mark.parametrize(("in_dtype", "out_dtype", "x", "y"), [
+        (np.float32, np.float32, [0.0, 1.0, 2.0], [1.0, 2.0, 3.0]),
         # out keeps its own dtype: float64 operands are rounded into a float32 destination
-        (np.float64, np.float32),
+        (np.float64, np.float32, [0.0, 1.0, 2.0], [1.0, 2.0, 3.0]),
+        # integer operands compute in float32, not in the float16 destination: 70000 is past the float16
+        # range, so converting it to float16 before Log would give inf instead of about 11.156
+        (np.int32, np.float16, [0, 1, 2], [3, 70000, 70000]),
     ])
-    def test_xlogy_out(self, in_dtype, out_dtype, ie_device, precision, ir_version):
+    def test_xlogy_out(self, in_dtype, out_dtype, x, y, ie_device, precision, ir_version):
         self.in_dtype = in_dtype
         self.out_dtype = out_dtype
+        self.x = x
+        self.y = y
         self._test(*self.create_model(), ie_device, precision, ir_version, fx_kind="aten.xlogy")
 
 

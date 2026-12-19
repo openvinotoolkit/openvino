@@ -34,13 +34,19 @@ OutputVector translate_xlogy_common(const NodeContext& context, bool inplace) {
     const auto x_in = context.get_input(0);
     const auto y_in = context.get_input(1);
 
+    // An out= destination (positional input 2 in TorchScript, the "out" keyword in FX) makes the output type the
+    // destination dtype, which is not the computation dtype, so only a call without out= takes it from the output.
+    const bool has_out = (!inplace && !context.input_is_none(2)) || context.has_attribute("out");
+
     // torch.xlogy returns the default floating point type for integer and boolean inputs
     const auto dtype = x.get_element_type();
     if (dtype.is_static() && !dtype.is_real()) {
         auto float_type = element::f32;
-        const auto out_type = simplified_type_interpret(context.get_output_type(0));
-        if (out_type.is<element::Type>() && out_type.as<element::Type>().is_real()) {
-            float_type = out_type.as<element::Type>();
+        if (!has_out) {
+            const auto out_type = simplified_type_interpret(context.get_output_type(0));
+            if (out_type.is<element::Type>() && out_type.as<element::Type>().is_real()) {
+                float_type = out_type.as<element::Type>();
+            }
         }
         x = context.mark_node(std::make_shared<v0::Convert>(x_in, float_type));
         y = context.mark_node(std::make_shared<v0::Convert>(y_in, float_type));
