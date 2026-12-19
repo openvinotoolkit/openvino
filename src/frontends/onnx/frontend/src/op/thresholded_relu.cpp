@@ -4,9 +4,8 @@
 
 #include "core/operator_set.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
 #include "openvino/op/greater.hpp"
-#include "openvino/op/multiply.hpp"
+#include "openvino/op/select.hpp"
 using namespace ov::op;
 
 namespace ov::frontend::onnx::ai_onnx::opset_1 {
@@ -16,10 +15,9 @@ ov::OutputVector thresholded_relu(const ov::frontend::onnx::Node& node) {
 
     const auto alpha_node = v0::Constant::create(data.get_element_type(), ov::Shape{}, {alpha});
 
-    const auto data_map =
-        std::make_shared<v0::Convert>(std::make_shared<v1::Greater>(data, alpha_node), data.get_element_type());
-
-    return {std::make_shared<v1::Multiply>(data, data_map)};
+    const auto active = std::make_shared<v1::Greater>(data, alpha_node);
+    const auto zero = v0::Constant::create(data.get_element_type(), ov::Shape{}, {0});
+    return {std::make_shared<v1::Select>(active, data, zero)};
 }
 
 ONNX_OP("ThresholdedRelu", OPSET_SINCE(1), ai_onnx::opset_1::thresholded_relu);
