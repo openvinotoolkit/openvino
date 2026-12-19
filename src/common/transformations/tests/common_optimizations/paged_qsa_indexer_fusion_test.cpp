@@ -20,6 +20,7 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -619,6 +620,7 @@ enum class SplitRoPEType { VariadicSplit, Slice, StridedSlice };
 struct QueryOptions {
     std::string name;
     float norm_epsilon = epsilon;
+    element::Type data_type = element::f32;
     int64_t norm_axis = -1;
     bool affine = false;
     bool changes_precision = false;
@@ -676,7 +678,7 @@ QueryGraph<Indexer> make_query_graph(const QueryOptions& o) {
     QueryGraph<Indexer> graph;
     GraphOptions graph_options{false, false, paged, false, o.rope_length};
     graph_options.rope_batch = o.rope_batch;
-    graph.model = make_model(graph_options, paged);
+    graph.model = make_model(graph_options, paged, o.data_type);
     for (const auto& node : graph.model->get_ops()) {
         graph.indexer = ov::as_type_ptr<Indexer>(node);
         if (graph.indexer) {
@@ -719,12 +721,12 @@ QueryGraph<Indexer> make_query_graph(const QueryOptions& o) {
             o.changes_precision ? Output<Node>(std::make_shared<v0::Convert>(input, element::f16)) : input;
         if (o.affine) {
             return std::make_shared<op_internal::RMS>(norm_input,
-                                                      v0::Constant::create(element::f32, Shape{head_size}, {0.5f}),
+                                                      v0::Constant::create(o.data_type, Shape{head_size}, {0.5f}),
                                                       o.norm_epsilon,
-                                                      element::f32,
+                                                      o.data_type,
                                                       o.norm_axis);
         }
-        return std::make_shared<op_internal::RMS>(norm_input, o.norm_epsilon, element::f32, o.norm_axis);
+        return std::make_shared<op_internal::RMS>(norm_input, o.norm_epsilon, o.data_type, o.norm_axis);
     };
     const auto other_rows = [&](const Output<Node>& rows) -> Output<Node> {
         const auto param = std::make_shared<v0::Parameter>(rows.get_element_type(), rows.get_partial_shape());
@@ -871,7 +873,7 @@ std::shared_ptr<Model> getQueryModelRef(const QueryOptions& o) {
     config.query_norm = o.indexer_query_norm || (o.with_norm && o.absorb_norm);
     config.query_rope = o.indexer_query_rope || (o.with_rope && o.absorb_rope);
     if (o.affine && o.with_norm && o.absorb_norm) {
-        graph.inputs[In::Q_NORM_WEIGHT] = v0::Constant::create(element::f32, Shape{head_size}, {0.5f});
+        graph.inputs[In::Q_NORM_WEIGHT] = v0::Constant::create(o.data_type, Shape{head_size}, {0.5f});
     } else if (o.non_unit_unused_weight && !o.absorb_norm) {
         graph.inputs[In::Q_NORM_WEIGHT] = v0::Constant::create(element::f32, Shape{head_size}, {0.5f});
     }
@@ -955,6 +957,16 @@ const std::vector<QueryOptions> query_cases = [] {
             o.changes_precision = true;
         cases.push_back(o);
     }
+    // Under f16 inference ConvertPrecision rounds the eps of a decomposed norm before RMSFusion (CVS-201609).
+    o = QueryOptions{"f16_rounded_epsilon"};
+    o.data_type = element::f16;
+    o.affine = true;
+    o.norm_epsilon = static_cast<float>(ov::float16(epsilon));
+    cases.push_back(o);
+    o.name = "f16_wrong_epsilon";
+    o.norm_epsilon = static_cast<float>(ov::float16(2 * epsilon));
+    o.absorb_norm = false;
+    cases.push_back(o);
     // The RMS stage runs after the RoPE stage, so a RoPE after the RMS stays outside.
     o = QueryOptions{"rope_before_norm"};
     o.rope_before_norm = true;
