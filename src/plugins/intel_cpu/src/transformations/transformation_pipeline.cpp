@@ -170,6 +170,7 @@
 #include "transformations/rt_info/original_precision_attribute.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "transformations/utils/utils.hpp"
 #include "utils/general_utils.h"
 #include "utils/ngraph_transformation.hpp"
@@ -470,6 +471,7 @@ bool Transformations::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node
 }
 
 void Transformations::UpToLpt() {
+    ov::pass::ConvertGGUFFileWeights{}.run_on_model(model);
     using namespace ov::pass::low_precision;
     static const std::set<levels>& supported_fq_levels = {levels::int4,
                                                           levels::int4_narrow_range,

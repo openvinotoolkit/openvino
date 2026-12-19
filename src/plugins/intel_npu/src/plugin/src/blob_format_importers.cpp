@@ -4,16 +4,64 @@
 
 #include "blob_format_importers.hpp"
 
+#include <algorithm>
+#include <unordered_set>
+
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/common/parser_factory.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "metadata.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/allocator.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
+
+std::shared_ptr<ov::Model> intel_npu::prepare_weightless_gguf(const std::shared_ptr<const ov::Model>& model) {
+    const auto source_ops = model->get_ordered_ops();
+    if (std::none_of(source_ops.begin(), source_ops.end(), [](const auto& node) {
+            return ov::is_type<ov::op::internal::GGUFFileWeight>(node);
+        })) {
+        return nullptr;
+    }
+
+    using Attribute = ov::WeightlessCacheAttribute;
+    using Decoded = ov::frontend::gguf::DecodedGGUFConstant;
+    const auto& key = Attribute::get_type_info_static();
+    auto lowered = model->clone();
+    ov::pass::ConvertGGUFFileWeights(true).run_on_model(lowered);
+
+    std::unordered_set<size_t> used_offsets;
+    for (const auto& node : source_ops) {
+        const auto& info = node->get_rt_info();
+        if (const auto attr = info.find(key); attr != info.end()) {
+            used_offsets.insert(attr->second.as<Attribute>().bin_offset);
+        }
+    }
+    size_t offset = 0;
+    for (const auto& node : lowered->get_ordered_ops()) {
+        auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
+        if (!constant) {
+            continue;
+        }
+        auto& info = constant->get_rt_info();
+        if (!info.count(Decoded::get_type_info_static()) || info.count(key)) {
+            continue;
+        }
+        const auto type = constant->get_element_type();
+        if (type.size() == 0 || constant->get_byte_size() / type.size() < 16) {
+            continue;
+        }
+        while (used_offsets.count(offset)) {
+            ++offset;
+        }
+        info[key] = Attribute(constant->get_byte_size(), offset++, type);
+    }
+    return lowered;
+}
 
 namespace {
 
@@ -417,7 +465,11 @@ std::shared_ptr<IGraph> IBlobFormatImporter::create_graph(const ov::SoPtr<IEngin
         weights_source;
     if (init_schedules.has_value()) {
         if (m_original_model) {
-            weights_source = std::move(m_original_model);
+            if (auto lowered = prepare_weightless_gguf(m_original_model)) {
+                weights_source = std::shared_ptr<const ov::Model>(std::move(lowered));
+            } else {
+                weights_source = std::move(m_original_model);
+            }
         } else if (!m_config.get<WEIGHTS_PATH>().empty()) {
             weights_source = std::make_pair<>(m_config.get<WEIGHTS_PATH>(), core);
         } else {

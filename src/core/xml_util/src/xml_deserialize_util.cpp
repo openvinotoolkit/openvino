@@ -14,6 +14,7 @@
 #include "openvino/core/meta_data.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/type.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
@@ -905,16 +906,20 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
             size);
         adapter.set(buffer);
     } else {
-        if (size < ((ov::shape_size(shape) * el_type.bitwidth() + 7) >> 3)) {
-            OPENVINO_THROW("Attribute and shape size are inconsistent for ",
-                           node_type,
-                           " op!",
-                           size,
-                           ", ",
-                           ((ov::shape_size(shape) * el_type.bitwidth() + 7) >> 3),
-                           ", ",
-                           ov::util::get_memory_size(el_type, ov::shape_size(shape)));
-        }
+        OPENVINO_ASSERT(std::all_of(shape.begin(),
+                                    shape.end(),
+                                    [](int64_t dim) {
+                                        return dim >= 0;
+                                    }),
+                        node_type,
+                        " requires a static shape");
+        const auto expected_size = ov::util::get_memory_size_safe(el_type, ov::Shape(shape.begin(), shape.end()));
+        const bool exact_size_required = element::gguf_block_elem_count(el_type) != 0;
+        OPENVINO_ASSERT(expected_size && (exact_size_required ? size == *expected_size : size >= *expected_size),
+                        "Attribute and shape size are inconsistent for ",
+                        node_type,
+                        " op! Actual size: ",
+                        size);
 
         auto buffer = m_weights_provider->make_region(offset, size);
         adapter.set(buffer);

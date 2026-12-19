@@ -16,6 +16,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/topk.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace ov {
 class Model;
@@ -88,7 +89,6 @@ ov::Output<ov::Node> make_l2_norm(const ov::Output<ov::Node>& x, float eps);
 ov::Output<ov::Node> make_l2_norm_eps_under_sqrt(const ov::Output<ov::Node>& x, float eps);
 
 ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::Node> input, bool matrix_form = false);
-void decompose_hadamard(ov::Output<ov::Node> input);
 
 /// \brief Give `out`'s producer and its first output tensor the same name.
 void name_output(const ov::Output<ov::Node>& out, const std::string& name);
