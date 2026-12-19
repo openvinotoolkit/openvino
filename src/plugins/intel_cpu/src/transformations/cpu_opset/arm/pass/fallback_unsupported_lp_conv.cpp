@@ -26,6 +26,7 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
@@ -85,12 +86,14 @@ ov::intel_cpu::FallbackUnsupportedLPConv::FallbackUnsupportedLPConv(ov::element:
                 const auto zp = zp_constant->cast_vector<float>();
                 OPENVINO_ASSERT(!zp.empty(), "zero point constant is unexpectedly empty in convolution fallback");
                 const auto activation_out = conv_mul_add_fq->get_anchor("activation", pattern_map);
+                const bool has_unsupported_activation =
+                    activation_out && !ov::is_type<ov::op::v0::Relu>(activation_out->get_node_shared_ptr());
                 const bool uniform = is_uniform_zero_point(zp_constant);
                 // keep int8 (defer to FuseConvolutionAndZeroPoints) only in the case it fuses: uniform u8 zero point,
                 // u8 activation, u8 tail and 4D conv (ACL limit). Others fall back to floating point.
                 // TODO: relax the tail check when u8-src f32-output LP conv is supported (see graph_optimizer.cpp)
-                if (u8_subtract_out && zp_constant->get_element_type() == element::u8 && !activation_out && uniform &&
-                    fake_quantize->get_output_element_type(0) == element::u8 &&
+                if (u8_subtract_out && zp_constant->get_element_type() == element::u8 && !has_unsupported_activation &&
+                    uniform && fake_quantize->get_output_element_type(0) == element::u8 &&
                     conv->get_input_partial_shape(0).rank() == 4) {
                     return false;
                 }

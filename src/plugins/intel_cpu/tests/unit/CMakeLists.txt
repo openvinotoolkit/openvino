@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+if(BUILD_SHARED_LIBS AND AARCH64)
+    set(CPU_UNIT_TEST_I8MM_OBJECTS $<TARGET_OBJECTS:openvino_intel_cpu_plugin_sparse_i8mm>)
+endif()
+
 add_subdirectory(vectorized)
 
 set(TARGET_NAME ov_cpu_unit_tests)
@@ -40,6 +44,7 @@ ov_add_test_target(
                 $<TARGET_PROPERTY:openvino::snippets,SOURCE_DIR>/include
         OBJECT_FILES
             ${OBJ_LIB}
+            ${CPU_UNIT_TEST_I8MM_OBJECTS}
         LINK_LIBRARIES
             gtest
             gtest_main
@@ -61,6 +66,10 @@ ov_add_test_target(
         CHECK_SOURCES_EXCLUDE_DIRECTORIES
             ${CMAKE_CURRENT_SOURCE_DIR}/vectorized
 )
+
+if(ENABLE_ARM_I8MM)
+    target_compile_definitions(${TARGET_NAME} PRIVATE OV_CPU_TEST_WITH_ARM_I8MM)
+endif()
 
 if (ENABLE_SNIPPETS_LIBXSMM_TPP)
     add_definitions(-DSNIPPETS_LIBXSMM_TPP -DLIBXSMM_DEFAULT_CONFIG)

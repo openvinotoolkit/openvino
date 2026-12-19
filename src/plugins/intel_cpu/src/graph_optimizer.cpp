@@ -30,6 +30,7 @@
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#    include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
 #endif
 
 #include "cpu_types.h"
@@ -973,19 +974,40 @@ bool supportsArm64Int8ZeroPointFusion([[maybe_unused]] const std::shared_ptr<Con
         conv->getParentEdges().size() != 2) {
         return false;
     }
-    return aarch64::Int8ConvolutionExecutor::supportsZeroPointFusion(
-        dataParent->getOriginalInputPrecisionAtPort(0),
-        dataParent->getOriginalOutputPrecisionAtPort(0),
-        conv->getOriginalInputPrecisionAtPort(1),
-        conv->getParentEdgeAt(1)->getParent()->isConstant(),
-        conv->getOriginalOutputPrecisionAtPort(0),
-        conv->getInputShapeAtPort(0).getStaticDims(),
-        conv->getInputShapeAtPort(1).getStaticDims(),
-        conv->getOutputShapeAtPort(0).getStaticDims(),
-        conv->getStride(),
-        conv->getDilation(),
-        conv->getPaddingL(),
-        conv->getPaddingR());
+    const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
+    const auto subtractOutPrecision = dataParent->getOriginalOutputPrecisionAtPort(0);
+    const auto weightsPrecision = conv->getOriginalInputPrecisionAtPort(1);
+    const bool constantWeights = conv->getParentEdgeAt(1)->getParent()->isConstant();
+    const auto dstPrecision = conv->getOriginalOutputPrecisionAtPort(0);
+    const auto& srcDims = conv->getInputShapeAtPort(0).getStaticDims();
+    const auto& weiDims = conv->getInputShapeAtPort(1).getStaticDims();
+    const auto& dstDims = conv->getOutputShapeAtPort(0).getStaticDims();
+    if (aarch64::Int8ConvolutionExecutor::supportsZeroPointFusion(activationPrecision,
+                                                                  subtractOutPrecision,
+                                                                  weightsPrecision,
+                                                                  constantWeights,
+                                                                  dstPrecision,
+                                                                  srcDims,
+                                                                  weiDims,
+                                                                  dstDims,
+                                                                  conv->getStride(),
+                                                                  conv->getDilation(),
+                                                                  conv->getPaddingL(),
+                                                                  conv->getPaddingR())) {
+        return true;
+    }
+    return aarch64::SparseI8mmConvolutionExecutor::supportsZeroPointFusion(activationPrecision,
+                                                                           subtractOutPrecision,
+                                                                           weightsPrecision,
+                                                                           constantWeights,
+                                                                           dstPrecision,
+                                                                           srcDims,
+                                                                           weiDims,
+                                                                           dstDims,
+                                                                           conv->getStride(),
+                                                                           conv->getDilation(),
+                                                                           conv->getPaddingL(),
+                                                                           conv->getPaddingR());
 #    else
     return false;
 #    endif
@@ -998,24 +1020,104 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
     const auto supportsAcl = [](const NodePtr& conv, const NodePtr& dataParent) {
         // compare precision of Fakequantize output and real activation output to prevent u8->i8 case
         // current ACL has no low-precision with f32 output (ACLConvolutionExecutor::supports has isQuantizedI8DstF32
-        // but no u8 equivalent)
-        NodePtr current = conv;
-        for (int hop = 0; hop < 3; hop++) {
-            if (current->getChildEdges().size() != 1) {
-                break;
+        // but no u8 equivalent). Match the exact fusable sequence:
+        // Conv -> [const i32 per-channel Add (if no bias)] -> [const Multiply] -> [Relu|Clamp] -> foldable FQ.
+        if (conv->getParentEdges().size() == 3 && conv->getOriginalInputPrecisionAtPort(2) != ov::element::i32) {
+            return false;
+        }
+        auto nextChild = [](const NodePtr& node) -> NodePtr {
+            return node->getChildEdges().size() == 1 ? node->getChildEdgeAt(0)->getChild() : nullptr;
+        };
+        auto hasValidChannelBroadcast = [](const NodePtr& parent, const NodePtr& constNode, bool allowScalar) {
+            const auto& outDims = parent->getOutputShapeAtPort(0).getDims();
+            const auto channelAxis = parent->getFusingAxis();
+            if (channelAxis < 0 || static_cast<size_t>(channelAxis) >= outDims.size() ||
+                outDims[channelAxis] == Shape::UNDEFINED_DIM) {
+                return false;
             }
-            current = current->getChildEdgeAt(0)->getChild();
-            if (current->getType() == Type::FakeQuantize) {
-                if (current->getOriginalOutputPrecisionAtPort(0) != dataParent->getOriginalInputPrecisionAtPort(0)) {
+            const auto constDims =
+                getNormalizedDimsBySize(constNode->getOutputShapeAtPort(0).getDims(), outDims.size());
+            if (constDims.size() != outDims.size() || constDims.size() < 2) {
+                return false;
+            }
+            const bool channelMatch = dimsEqualStrong(constDims[channelAxis], outDims[channelAxis]) ||
+                                      (allowScalar && constDims[channelAxis] == 1);
+            if (!channelMatch) {
+                return false;
+            }
+            for (size_t i = 0; i < constDims.size(); ++i) {
+                if (constDims[i] != 1 && static_cast<int>(i) != channelAxis) {
                     return false;
                 }
-                // Convolution::canFuse does not fuse a FakeQuantize whose output scale/shift cannot be folded into an
-                // ACL int8 destination, so the u8 convolution would not run on ACL and the zero point would be dropped.
-                const auto* fq = dynamic_cast<const FakeQuantize*>(current.get());
-                return fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
+            }
+            return true;
+        };
+
+        NodePtr prev = conv;
+        NodePtr current = nextChild(conv);
+        if (!current) {
+            return false;
+        }
+
+        // Optional constant per-channel i32 bias Add (only when Conv does not already have a bias input).
+        if (conv->getParentEdges().size() == 2 && current->getType() == Type::Eltwise &&
+            current->getAlgorithm() == Algorithm::EltwiseAdd && current->getFusedWith().empty() &&
+            current->getParentEdges().size() == 2) {
+            const size_t biasPort = current->getParentEdgeAt(0)->getParent() == prev ? 1 : 0;
+            const auto biasNode = current->getParentEdgeAt(biasPort)->getParent();
+            if (biasNode->getType() != Type::Input || !biasNode->isConstant() ||
+                biasNode->getChildEdges().size() != 1 ||
+                current->getOriginalInputPrecisionAtPort(biasPort) != ov::element::i32 ||
+                !hasValidChannelBroadcast(prev, biasNode, false)) {
+                return false;
+            }
+            prev = current;
+            current = nextChild(current);
+            if (!current) {
+                return false;
             }
         }
-        return false;
+
+        // Optional constant dequantization Multiply (matches FuseConvMatmulFCDeconvAndDQScales).
+        if (current->getType() == Type::Eltwise && current->getAlgorithm() == Algorithm::EltwiseMultiply &&
+            current->getFusedWith().empty() && current->getParentEdges().size() == 2) {
+            if (current->getParentEdgeAt(0)->getParent() != prev) {
+                return false;
+            }
+            const auto scaleNode = current->getParentEdgeAt(1)->getParent();
+            if (!scaleNode->isConstant() || !scaleNode->getFusedWith().empty() ||
+                !hasValidChannelBroadcast(conv, scaleNode, true)) {
+                return false;
+            }
+            current = nextChild(current);
+            if (!current) {
+                return false;
+            }
+        }
+
+        // Optional single activation that ACL QASYMM8 / SparseI8mm U8 (or FuseClampAndFakeQuantize) can fuse into FQ.
+        if (current->getType() == Type::Eltwise && current->getFusedWith().empty() &&
+            any_of(current->getAlgorithm(), Algorithm::EltwiseRelu, Algorithm::EltwiseClamp)) {
+            if (current->getAlgorithm() == Algorithm::EltwiseRelu) {
+                const auto* eltwise = dynamic_cast<const Eltwise*>(current.get());
+                if (eltwise == nullptr || eltwise->getAlpha() != 0.0) {
+                    return false;
+                }
+            }
+            current = nextChild(current);
+            if (!current) {
+                return false;
+            }
+        }
+
+        if (current->getType() != Type::FakeQuantize ||
+            current->getOriginalOutputPrecisionAtPort(0) != dataParent->getOriginalInputPrecisionAtPort(0)) {
+            return false;
+        }
+        // Convolution::canFuse does not fuse a FakeQuantize whose output scale/shift cannot be folded into an
+        // ACL int8 destination, so the u8 convolution would not run on ACL and the zero point would be dropped.
+        const auto* fq = dynamic_cast<const FakeQuantize*>(current.get());
+        return fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
     };
 
     // Only the ACL and native ARM64 INT8 executors apply the scalar input zero point (and only for 4D non-grouped

@@ -290,14 +290,14 @@ bool mark_acl_int8_fq_chain(const std::shared_ptr<Node>& node,
     if (!match(node)) {
         return false;
     }
-    // Mark whole FQ -> [Swish] -> Mul -> Add chain as it is fused into the int8 ACL convolution
+    // Mark whole FQ -> [Swish|Relu] -> Mul -> Add chain as it is fused into the int8 ACL/ARM64 convolution
     snippets::pass::SetSnippetsNodeType(node, snippets::pass::SnippetsNodeType::SkippedByPlugin);
 
     auto mul_parent = node->get_input_node_shared_ptr(0);
 
-    if (const auto swish = ov::as_type_ptr<ov::op::v4::Swish>(mul_parent)) {
-        snippets::pass::SetSnippetsNodeType(swish, snippets::pass::SnippetsNodeType::SkippedByPlugin);
-        mul_parent = swish->get_input_node_shared_ptr(0);
+    if (ov::is_type_any_of<ov::op::v4::Swish, ov::op::v0::Relu>(mul_parent)) {
+        snippets::pass::SetSnippetsNodeType(mul_parent, snippets::pass::SnippetsNodeType::SkippedByPlugin);
+        mul_parent = mul_parent->get_input_node_shared_ptr(0);
     }
     if (!walk_mul_add) {
         snippets::pass::SetSnippetsNodeType(mul_parent, snippets::pass::SnippetsNodeType::SkippedByPlugin);

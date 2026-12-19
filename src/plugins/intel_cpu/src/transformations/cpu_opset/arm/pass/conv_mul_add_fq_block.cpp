@@ -28,7 +28,8 @@ using namespace ov::pass::pattern;
 
 ov::intel_cpu::ConvMulAddFQBlock::ConvMulAddFQBlock(const bool require_int_fq_output,
                                                     const ov::pass::pattern::op::Predicate& bias_predicate,
-                                                    const bool require_fusable_zero_point)
+                                                    const bool require_fusable_zero_point,
+                                                    const MulAddFQOptionalActivation optional_activation)
     : ov::pass::pattern::op::Block({}, {}, "ConvMulAddFQBlock") {
     auto u8_activation = any_input(type_matches(element::u8));
     auto u8_opt_convert = optional<ov::op::v0::Convert>({u8_activation});
@@ -55,8 +56,7 @@ ov::intel_cpu::ConvMulAddFQBlock::ConvMulAddFQBlock(const bool require_int_fq_ou
 
     auto conv = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{conv_u8, conv_i8});
 
-    auto fake_quantize =
-        append_mul_add_fq_tail(this, conv, require_int_fq_output, bias_predicate, /* optional_swish_allowed = */ true);
+    auto fake_quantize = append_mul_add_fq_tail(this, conv, require_int_fq_output, bias_predicate, optional_activation);
 
     m_inputs = ov::OutputVector{conv};
     m_outputs = ov::OutputVector{fake_quantize};
