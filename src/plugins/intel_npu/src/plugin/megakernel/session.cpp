@@ -84,8 +84,7 @@ void Session::expectLength(std::size_t end) {
 }
 
 void Session::enterLongRope() {
-    OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(),
-                    "Megakernel: the session is poisoned by an earlier device error; create a new request");
+    ensureUsable();
     m_longRope.enter();
     m_contract->useLongRope(true);
     // The tokens held were cached with the short table: run them again, from position 0, state only.
@@ -98,10 +97,14 @@ void Session::enterLongRope() {
     }
 }
 
-void Session::check(const StepInput& input, std::size_t n, std::size_t pos) const {
-    const auto& m = manifest();
+void Session::ensureUsable() const {
     OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(),
                     "Megakernel: the session is poisoned by an earlier device error; create a new request");
+}
+
+void Session::check(const StepInput& input, std::size_t n, std::size_t pos) const {
+    const auto& m = manifest();
+    ensureUsable();
     OPENVINO_ASSERT((m.embedWidth != 0 ? input.embeds != nullptr : input.tokens != nullptr) && n != 0,
                     "Megakernel: no tokens");
     OPENVINO_ASSERT(pos == m_position && pos <= m.maxSeq && n <= m.maxSeq - pos,
