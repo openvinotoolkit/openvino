@@ -36,9 +36,15 @@ struct Dispatch {
 // 0 skips the block-table coverage check.
 void validate_dispatch(const Dispatch& dispatch, std::size_t block_size, std::size_t dispatch_idx);
 
-// True when the dispatch runs chunked over the variants: some subsequence fills
-// a multi-token variant, or it is a single-sequence decode. A decode batch or a
-// short prefill stays one 1:1 infer, which chunking would only serialize.
-bool variants_serve(const Dispatch& dispatch, const std::vector<std::size_t>& chunk_sizes);
+// One run of a variant over the tokens [first, first + size) of a dispatch.
+struct ChunkRun {
+    int64_t first = 0;
+    std::size_t size = 0;
+};
+
+// How the variants serve a dispatch, in token order. A subsequence, or a decode
+// batch of one-token subsequences in a row, goes through the largest variants
+// that fit, down to the smallest, which must take one token.
+std::vector<ChunkRun> plan_chunks(const Dispatch& dispatch, const std::vector<std::size_t>& chunk_sizes);
 
 }  // namespace ov::npuw::pa

@@ -12,14 +12,17 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "openvino/core/except.hpp"
 
 namespace {
 
+using ov::npuw::pa::ChunkRun;
 using ov::npuw::pa::Dispatch;
+using ov::npuw::pa::plan_chunks;
 using ov::npuw::pa::validate_dispatch;
-using ov::npuw::pa::variants_serve;
 
 // A well-formed two-subsequence dispatch: 4 + 2 scheduled tokens on top of
 // 0 / 6 past tokens, a covering block table (block_size 4) and one sampled
@@ -169,7 +172,7 @@ TEST(PADispatchContract, ViolationNamesTheDispatch) {
 }
 
 // A dispatch shaped as N subsequences of the given scheduled lengths; only the
-// fields variants_serve reads are populated.
+// fields plan_chunks reads are populated.
 Dispatch make_dispatch_of(const std::vector<int32_t>& seq_lens) {
     Dispatch d;
     d.subsequence_begins = {0};
@@ -180,34 +183,46 @@ Dispatch make_dispatch_of(const std::vector<int32_t>& seq_lens) {
     return d;
 }
 
-const std::vector<std::size_t> kChunkSizes = {1024u, 128u, 1u};
+// The variants of the front-end.
+const std::vector<std::size_t> kChunkSizes = {1024u, 128u, 8u, 4u, 1u};
 
-TEST(PADispatchRouting, SingleSequenceDecodeServedByTheOneTokenVariant) {
-    EXPECT_TRUE(variants_serve(make_dispatch_of({1}), kChunkSizes));
-    EXPECT_FALSE(variants_serve(make_dispatch_of({1}), {1024u, 128u}));
+// The runs as {first token, size} pairs, for comparison.
+std::vector<std::pair<int64_t, std::size_t>> runs_of(const std::vector<int32_t>& seq_lens,
+                                                     const std::vector<std::size_t>& chunk_sizes = kChunkSizes) {
+    std::vector<std::pair<int64_t, std::size_t>> runs;
+    for (const auto& run : plan_chunks(make_dispatch_of(seq_lens), chunk_sizes)) {
+        runs.emplace_back(run.first, run.size);
+    }
+    return runs;
 }
 
-TEST(PADispatchRouting, DecodeBatchRunsOneToOne) {
-    EXPECT_FALSE(variants_serve(make_dispatch_of({1, 1, 1, 1}), kChunkSizes));
+using Runs = std::vector<std::pair<int64_t, std::size_t>>;
+
+TEST(PAChunkPlan, SingleSequenceDecodeIsOneRunOfOneToken) {
+    EXPECT_EQ(runs_of({1}), (Runs{{0, 1}}));
 }
 
-TEST(PADispatchRouting, ShortPrefillRunsOneToOne) {
-    EXPECT_FALSE(variants_serve(make_dispatch_of({32, 32, 32, 32}), kChunkSizes));
-    EXPECT_FALSE(variants_serve(make_dispatch_of({127}), kChunkSizes));
+// A decode batch is one run of tokens: 13 one-token sequences go 8 + 4 + 1.
+TEST(PAChunkPlan, DecodeBatchRunsTheLargestVariantsThatFit) {
+    EXPECT_EQ(runs_of(std::vector<int32_t>(13, 1)), (Runs{{0, 8}, {8, 4}, {12, 1}}));
 }
 
-TEST(PADispatchRouting, LongPrefillIsChunked) {
-    EXPECT_TRUE(variants_serve(make_dispatch_of({128}), kChunkSizes));
-    EXPECT_TRUE(variants_serve(make_dispatch_of({7638}), kChunkSizes));
+TEST(PAChunkPlan, PrefillEndsWithTheSmallerVariants) {
+    EXPECT_EQ(runs_of({130}), (Runs{{0, 128}, {128, 1}, {129, 1}}));
+    EXPECT_EQ(runs_of({1036}), (Runs{{0, 1024}, {1024, 8}, {1032, 4}}));
 }
 
-TEST(PADispatchRouting, MixedDispatchWithOneLongSubsequenceIsChunked) {
-    EXPECT_TRUE(variants_serve(make_dispatch_of({1, 1, 200, 1}), kChunkSizes));
+// A prefill splits the decode batches around it, which run apart.
+TEST(PAChunkPlan, PrefillAndDecodeBatchesRunApart) {
+    EXPECT_EQ(runs_of({1, 1, 5, 1}), (Runs{{0, 1}, {1, 1}, {2, 4}, {6, 1}, {7, 1}}));
 }
 
-TEST(PADispatchRouting, NoVariantsOrNoTokensRunOneToOne) {
-    EXPECT_FALSE(variants_serve(make_dispatch_of({7638}), {}));
-    EXPECT_FALSE(variants_serve(make_dispatch_of({}), kChunkSizes));
+TEST(PAChunkPlan, NoTokensNoRuns) {
+    EXPECT_TRUE(runs_of({}).empty());
+}
+
+TEST(PAChunkPlan, NeedsAOneTokenVariant) {
+    EXPECT_THROW(plan_chunks(make_dispatch_of({3}), {8u, 4u}), ov::Exception);
 }
 
 }  // namespace

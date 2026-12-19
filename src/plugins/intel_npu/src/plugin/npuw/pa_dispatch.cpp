@@ -5,6 +5,7 @@
 #include "pa_dispatch.hpp"
 
 #include <algorithm>
+#include <functional>
 
 #include "openvino/core/except.hpp"
 
@@ -57,29 +58,30 @@ void ov::npuw::pa::validate_dispatch(const Dispatch& d, std::size_t block_size, 
     }
 }
 
-bool ov::npuw::pa::variants_serve(const Dispatch& dispatch, const std::vector<std::size_t>& chunk_sizes) {
-    if (chunk_sizes.empty() || dispatch.tokens() == 0) {
-        return false;
-    }
+std::vector<ov::npuw::pa::ChunkRun> ov::npuw::pa::plan_chunks(const Dispatch& d,
+                                                              const std::vector<std::size_t>& chunk_sizes) {
+    auto sizes = chunk_sizes;
+    std::sort(sizes.begin(), sizes.end(), std::greater<std::size_t>());
+    OPENVINO_ASSERT(!sizes.empty() && sizes.back() == 1u, "PA: no variant takes one token");
 
-    bool has_one_token_variant = false;
-    std::size_t min_multi_token = 0u;
-    for (const auto chunk_size : chunk_sizes) {
-        has_one_token_variant |= (chunk_size == 1u);
-        if (chunk_size > 1u && (min_multi_token == 0u || chunk_size < min_multi_token)) {
-            min_multi_token = chunk_size;
+    const auto& sub = d.subsequence_begins;
+    const auto is_decode = [&](int64_t s) {
+        return sub[s + 1] - sub[s] == 1;
+    };
+    std::vector<ChunkRun> runs;
+    for (int64_t s = 0, end = 0; s < d.sequences(); s = end) {
+        end = s + 1;
+        while (is_decode(s) && end < d.sequences() && is_decode(end)) {
+            ++end;
+        }
+        for (int64_t first = sub[s]; first < sub[end];) {
+            const auto remaining = static_cast<std::size_t>(sub[end] - first);
+            const auto size = *std::find_if(sizes.begin(), sizes.end(), [&](std::size_t n) {
+                return n <= remaining;
+            });
+            runs.push_back({first, size});
+            first += static_cast<int64_t>(size);
         }
     }
-
-    if (dispatch.sequences() == 1 && dispatch.tokens() == 1) {
-        return has_one_token_variant;
-    }
-
-    for (int64_t s = 0; min_multi_token > 0u && s < dispatch.sequences(); ++s) {
-        const auto seq_len = dispatch.subsequence_begins[s + 1] - dispatch.subsequence_begins[s];
-        if (seq_len >= static_cast<int64_t>(min_multi_token)) {
-            return true;
-        }
-    }
-    return false;
+    return runs;
 }
