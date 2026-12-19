@@ -8,7 +8,6 @@
 #include <sstream>
 
 #include "common_test_utils/ov_test_utils.hpp"
-#include "openvino/opsets/opset1.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/init_node_info.hpp"
 
@@ -17,12 +16,18 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/greater_eq.hpp"
+#include "openvino/op/less.hpp"
+#include "openvino/op/logical_or.hpp"
 #include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/reverse.hpp"
@@ -40,6 +45,7 @@
 using namespace testing;
 using namespace ov::intel_cpu;
 
+namespace ov::test {
 namespace {
 // Small helpers to keep expected-graph construction concise
 inline std::shared_ptr<ov::op::v0::Constant> c0_i32() { return ov::op::v0::Constant::create(ov::element::i32, {}, {0}); }
@@ -76,6 +82,14 @@ struct DeconvTestParams {
     std::vector<float> weight_values{1.0f};
     bool check_accuracy = false;
     bool dynamic_weights = false;
+    int64_t output_size = 0;  // value of output_shape, -1 makes it a parameter
+    ptrdiff_t pad = 0;        // pads_begin and pads_end
+    bool dynamic_output_shape_length = false;
+    bool dynamic_output_shape_rank = false;
+    // give the deconvolution an output of dynamic rank, which core doesn't infer by itself
+    bool dynamic_output_rank = false;
+    // the plugin narrows an i64 output_shape to i32 before the pass runs
+    bool narrowed_output_shape = false;
 };
 
 class DeconvDecomposition1DTest : public TransformationTestsF, public ::testing::WithParamInterface<DeconvTestParams> {
@@ -84,24 +98,33 @@ public:
         const auto& p = obj.param;
         std::ostringstream result;
         result << "IS=" << p.input_shape << "_WS=" << p.weights_shape << "_S=" << p.stride << "_PT=" << p.pad_type
-               << "_WithOS=" << p.with_output_shape << "_DynamicWeights=" << p.dynamic_weights
+               << "_WithOS=" << p.with_output_shape << "_OS=" << p.output_size << "_Pad=" << p.pad
+               << "_DynamicOSLength=" << p.dynamic_output_shape_length
+               << "_DynamicOSRank=" << p.dynamic_output_shape_rank << "_DynamicOutputRank=" << p.dynamic_output_rank
+               << "_NarrowedOS=" << p.narrowed_output_shape << "_DynamicWeights=" << p.dynamic_weights
                << "_ExpectTransf=" << p.expect_transformation;
         return result.str();
+    }
+    static ov::PartialShape output_shape_of_parameter(const DeconvTestParams& p) {
+        if (p.dynamic_output_shape_rank) {
+            return ov::PartialShape::dynamic();
+        }
+        return ov::PartialShape{p.dynamic_output_shape_length ? ov::Dimension::dynamic() : ov::Dimension(1)};
     }
     static std::shared_ptr<ov::Model> buildExpectedModel(const DeconvTestParams& p) {
         // Only 1D (rank-3) cases are expected to transform
         if (p.input_shape.size() != 3)
             return nullptr;
 
-        auto input_e = std::make_shared<ov::opset1::Parameter>(ov::element::f32, p.input_shape);
+        auto input_e = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, p.input_shape);
         ov::Output<ov::Node> weights_e;
         ov::ParameterVector parameters{input_e};
         if (p.dynamic_weights) {
-            auto weights_parameter = std::make_shared<ov::opset1::Parameter>(ov::element::f32, p.weights_shape);
+            auto weights_parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, p.weights_shape);
             weights_e = weights_parameter;
             parameters.push_back(weights_parameter);
         } else {
-            weights_e = ov::opset1::Constant::create(ov::element::f32, p.weights_shape, p.weight_values);
+            weights_e = ov::op::v0::Constant::create(ov::element::f32, p.weights_shape, p.weight_values);
         }
 
         auto zero_scalar = c0_i32();
@@ -150,45 +173,84 @@ public:
             result = std::make_shared<ov::op::v1::Reshape>(scatter, upsampled_4d_shape, false);
         }
 
-        // Padding computation mirrors the pass for tested cases
-        bool is_auto_pad = (p.pad_type != ov::op::PadType::EXPLICIT && p.pad_type != ov::op::PadType::NOTSET);
-        bool can_calculate_padding = p.input_shape.is_static();
-
-        ov::Output<ov::Node> pad_left_dyn, pad_right_dyn;
+        // Padding computation mirrors the pass for tested cases (symmetric pads from p.pad, dilation 1, no
+        // output_padding)
+        auto i32_scalar = [](int32_t value) {
+            return ov::op::v0::Constant::create(ov::element::i32, {}, {value});
+        };
         auto shape_of_weights = shape_of_i32(weights_e);
         auto K_dyn = ov::op::util::make_try_fold<ov::op::v8::Gather>(shape_of_weights, c2_i32(), c0_i32());
+        auto K_minus_1 = ov::op::util::make_try_fold<ov::op::v1::Add>(K_dyn, minus_one);
+        auto kernel_span = ov::op::util::make_try_fold<ov::op::v1::Multiply>(K_minus_1, i32_scalar(1));
 
-        if (is_auto_pad && !can_calculate_padding) {
-            auto K_minus_1 = ov::op::util::make_try_fold<ov::op::v1::Add>(K_dyn, minus_one);
-            auto two_const = c2_i32();
-            auto pad_val = ov::op::util::make_try_fold<ov::op::v1::Divide>(K_minus_1, two_const, true);
+        ov::Output<ov::Node> begin = zero_scalar;
+        ov::Output<ov::Node> pad_right_dyn;
+        ov::Output<ov::Node> output_size;
+        // output_shape is a parameter (-1) or a constant 0, or the pads can remove the whole output
+        const bool output_may_be_empty = p.with_output_shape ? p.output_size <= 0 : p.pad > 0;
 
-            if (p.pad_type == ov::op::PadType::SAME_UPPER) {
-                pad_left_dyn = pad_val;  // floor((K-1)/2)
-                pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(K_minus_1, pad_left_dyn);
-            } else if (p.pad_type == ov::op::PadType::SAME_LOWER) {
-                pad_left_dyn = ov::op::util::make_try_fold<ov::op::v1::Divide>(K_dyn, two_const, true);
-                pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(K_minus_1, pad_left_dyn);
+        auto L_minus_1 = ov::op::util::make_try_fold<ov::op::v1::Add>(gather_dim(shape_of_input, 2), minus_one);
+        auto L_minus_1_times_stride =
+            ov::op::util::make_try_fold<ov::op::v1::Multiply>(L_minus_1, i32_scalar(static_cast<int32_t>(p.stride)));
+        auto upsampled_L = ov::op::util::make_try_fold<ov::op::v1::Add>(L_minus_1_times_stride, one_scalar);
+        const auto pad = static_cast<int32_t>(p.pad);
+        auto full_size = ov::op::util::make_try_fold<ov::op::v1::Add>(upsampled_L, kernel_span);
+
+        if (p.with_output_shape) {
+            ov::Output<ov::Node> output_shape_e;
+            if (p.output_size < 0) {
+                const auto shape = output_shape_of_parameter(p);
+                parameters.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::i64, shape));
+                output_shape_e = parameters.back();
             } else {
-                pad_left_dyn = zero_scalar;
-                pad_right_dyn = zero_scalar;
+                output_shape_e = ov::op::v0::Constant::create(ov::element::i64, {1}, {p.output_size});
             }
+            auto narrowed = output_shape_e;
+            if (p.narrowed_output_shape) {
+                narrowed = std::make_shared<ov::op::v0::Convert>(output_shape_e, ov::element::i32);
+            }
+            auto output_shape_i32 = ov::op::util::make_try_fold<ov::op::v0::Convert>(narrowed, ov::element::i32);
+            ov::Output<ov::Node> one_element =
+                ov::op::util::make_try_fold<ov::op::v1::Reshape>(output_shape_i32, c1_1d(), false);
+            if (p.output_size < 0) {
+                // range check on the value from before the narrowing
+                auto as_float = std::make_shared<ov::op::v0::Convert>(output_shape_e, ov::element::f32);
+                auto value = std::make_shared<ov::op::v1::Reshape>(as_float, c1_1d(), false);
+                auto lower = ov::op::v0::Constant::create(ov::element::f32, {}, {0.f});
+                auto upper = ov::op::v0::Constant::create(ov::element::f32, {}, {1073741824.f});
+                auto out_of_range =
+                    std::make_shared<ov::op::v1::LogicalOr>(std::make_shared<ov::op::v1::Less>(value, lower),
+                                                            std::make_shared<ov::op::v1::GreaterEqual>(value, upper));
+                auto size = std::make_shared<ov::op::v1::Multiply>(
+                    std::make_shared<ov::op::v0::Convert>(out_of_range, ov::element::i32),
+                    minus_one);
+                auto checked = std::make_shared<ov::op::v3::Broadcast>(c0_i32(), size);
+                one_element = std::make_shared<ov::op::v1::Add>(one_element, shape_of_i32(checked));
+            }
+            output_size = gather_dim(one_element, 0);
+
+            if (p.pad_type == ov::op::PadType::SAME_UPPER || p.pad_type == ov::op::PadType::SAME_LOWER) {
+                auto full_size_padded = ov::op::util::make_try_fold<ov::op::v1::Add>(full_size, i32_scalar(0));
+                auto excess = ov::op::util::make_try_fold<ov::op::v1::Subtract>(full_size_padded, output_size);
+                auto total = ov::op::util::make_try_fold<ov::op::v1::Maximum>(excess, zero_scalar);
+                begin = ov::op::util::make_try_fold<ov::op::v1::Divide>(total, two_scalar, true);
+                if (p.pad_type == ov::op::PadType::SAME_UPPER) {
+                    begin = ov::op::util::make_try_fold<ov::op::v1::Subtract>(total, begin);
+                }
+            }
+
         } else {
-            int32_t pad_begin = 0;
-            int32_t pad_end = 0;
-            int32_t out_pad = 0;
-            auto K_minus_1 = ov::op::util::make_try_fold<ov::op::v1::Add>(K_dyn, minus_one);
-            auto pad_begin_const = ov::op::v0::Constant::create(ov::element::i32, {}, {pad_begin});
-            auto pad_end_const = ov::op::v0::Constant::create(ov::element::i32, {}, {pad_end});
-            auto out_pad_const = ov::op::v0::Constant::create(ov::element::i32, {}, {out_pad});
-
-            pad_left_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(K_minus_1, pad_begin_const);
-            auto K_minus_1_minus_pad_end = ov::op::util::make_try_fold<ov::op::v1::Subtract>(K_minus_1, pad_end_const);
-            pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Add>(K_minus_1_minus_pad_end, out_pad_const);
+            begin = i32_scalar(pad);
+            output_size = ov::op::util::make_try_fold<ov::op::v1::Add>(full_size, i32_scalar(-2 * pad));
         }
-
-        pad_left_dyn = ov::op::util::make_try_fold<ov::op::v1::Maximum>(pad_left_dyn, zero_scalar);
-        pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Maximum>(pad_right_dyn, zero_scalar);
+        begin = ov::op::util::make_try_fold<ov::op::v1::Minimum>(begin, full_size);
+        auto conv_output_size = output_size;
+        if (output_may_be_empty) {
+            conv_output_size = ov::op::util::make_try_fold<ov::op::v1::Maximum>(output_size, one_scalar);
+        }
+        auto end = ov::op::util::make_try_fold<ov::op::v1::Add>(begin, conv_output_size);
+        pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(end, upsampled_L);
+        auto pad_left_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(kernel_span, begin);
 
         auto pad_left_1d = make1d(pad_left_dyn);
         auto pad_right_1d = make1d(pad_right_dyn);
@@ -196,7 +258,11 @@ public:
         auto pads_end_dyn = concat0({zero_1d, zero_1d, pad_right_1d, zero_1d});
 
         auto pad_value = ov::op::v0::Constant::create(result.get_element_type(), {}, {0});
-        result = std::make_shared<ov::op::v1::Pad>(result, pads_begin_dyn, pads_end_dyn, pad_value, ov::op::PadMode::CONSTANT);
+        result = std::make_shared<ov::op::v12::Pad>(result,
+                                                    pads_begin_dyn,
+                                                    pads_end_dyn,
+                                                    pad_value,
+                                                    ov::op::PadMode::CONSTANT);
 
         ov::Output<ov::Node> weights_reversed;
         if (p.dynamic_weights) {
@@ -243,7 +309,14 @@ public:
         // Reshape back to 3D using first 3 dims of conv shape
         auto conv_shape = ov::op::util::make_try_fold<ov::op::v3::ShapeOf>(conv, ov::element::i32);
         auto output_3d_shape = ov::op::util::make_try_fold<ov::op::v8::Slice>(conv_shape, zero_1d, three_1d, one_const);
-        auto output_3d = std::make_shared<ov::op::v1::Reshape>(conv, output_3d_shape, false);
+        ov::Output<ov::Node> output_3d = std::make_shared<ov::op::v1::Reshape>(conv, output_3d_shape, false);
+        if (output_may_be_empty) {
+            auto length_axis = ov::op::v0::Constant::create(ov::element::i32, {1}, {2});
+            // fails for a negative output_size
+            auto checked = ov::op::util::make_try_fold<ov::op::v3::Broadcast>(c0_i32(), make1d(output_size));
+            output_3d =
+                std::make_shared<ov::op::v8::Slice>(output_3d, zero_1d, shape_of_i32(checked), one_const, length_axis);
+        }
 
         return std::make_shared<ov::Model>(ov::OutputVector{output_3d}, parameters);
     }
@@ -254,40 +327,39 @@ protected:
         const auto& p = GetParam();
         const auto rank = p.input_shape.size();
 
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f32, p.input_shape);
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, p.input_shape);
         std::shared_ptr<ov::Node> weights;
         ov::ParameterVector parameters{input};
         if (p.dynamic_weights) {
-            auto weights_parameter = std::make_shared<ov::opset1::Parameter>(ov::element::f32, p.weights_shape);
+            auto weights_parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, p.weights_shape);
             weights = weights_parameter;
             parameters.push_back(weights_parameter);
         } else {
-            weights = ov::opset1::Constant::create(ov::element::f32, p.weights_shape, p.weight_values);
+            weights = ov::op::v0::Constant::create(ov::element::f32, p.weights_shape, p.weight_values);
         }
 
         // Create strides/pads based on dimensionality (3D vs 4D)
         ov::Strides strides = (rank == 3) ? ov::Strides{p.stride} : ov::Strides{1, 1};
-        ov::CoordinateDiff pads = (rank == 3) ? ov::CoordinateDiff{0} : ov::CoordinateDiff{0, 0};
+        ov::CoordinateDiff pads = (rank == 3) ? ov::CoordinateDiff{p.pad} : ov::CoordinateDiff{0, 0};
         ov::Strides dilations = (rank == 3) ? ov::Strides{1} : ov::Strides{1, 1};
 
         std::shared_ptr<ov::Node> deconv;
         if (p.with_output_shape) {
             // Test 3-input variant with explicit output shape (only spatial dimensions)
-            ov::Shape output_shape;
-            if (rank == 3) {
-                // For 3D case, only specify the spatial dimension (L)
-                auto in_size = p.input_shape[2].is_static() ? p.input_shape[2].get_length() : 100;
-                auto kernel_size = p.weights_shape[2];
-                auto out_size = p.stride * (in_size - 1) + kernel_size;
-                output_shape = {static_cast<unsigned int>(out_size)};  // Only spatial dimension
+            std::shared_ptr<ov::Node> output_shape;
+            if (p.output_size < 0) {
+                const auto shape = output_shape_of_parameter(p);
+                parameters.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::i64, shape));
+                output_shape = parameters.back();
             } else {
-                output_shape = {100, 100};  // 4D case - two spatial dimensions
+                output_shape = ov::op::v0::Constant::create(ov::element::i64, {1}, {p.output_size});
             }
-            auto output_shape_const =
-                ov::opset1::Constant::create(ov::element::i64, {output_shape.size()}, output_shape);
-            deconv = std::make_shared<ov::opset1::ConvolutionBackpropData>(input,
+            if (p.narrowed_output_shape) {
+                output_shape = std::make_shared<ov::op::v0::Convert>(output_shape, ov::element::i32);
+            }
+            deconv = std::make_shared<ov::op::v1::ConvolutionBackpropData>(input,
                                                                            weights,
-                                                                           output_shape_const,
+                                                                           output_shape,
                                                                            strides,
                                                                            pads,
                                                                            pads,
@@ -295,13 +367,17 @@ protected:
                                                                            p.pad_type);
         } else {
             // Test 2-input variant
-            deconv = std::make_shared<ov::opset1::ConvolutionBackpropData>(input,
+            deconv = std::make_shared<ov::op::v1::ConvolutionBackpropData>(input,
                                                                            weights,
                                                                            strides,
                                                                            pads,
                                                                            pads,
                                                                            dilations,
                                                                            p.pad_type);
+        }
+
+        if (p.dynamic_output_rank) {
+            deconv->set_output_type(0, ov::element::f32, ov::PartialShape::dynamic());
         }
 
         model = std::make_shared<ov::Model>(ov::OutputVector{deconv}, parameters);
@@ -310,7 +386,7 @@ protected:
             model_ref = buildExpectedModel(p);
         }
 
-        if (p.check_accuracy || p.dynamic_weights) {
+        if (p.expect_transformation) {
             comparator.enable(FunctionsComparator::CONST_VALUES);
             comparator.enable(FunctionsComparator::ATTRIBUTES);
         }
@@ -380,57 +456,224 @@ protected:
 
 TEST_P(DeconvDecomposition1DTest, CompareFunctions) {}
 
-INSTANTIATE_TEST_SUITE_P(DeconvDecomposition1DTests,
-                         DeconvDecomposition1DTest,
-                         ::testing::Values(
-                             // 3D Static tests (2-input variant)
-                             DeconvTestParams{ov::PartialShape{1, 128, 100},
-                                              ov::Shape{128, 64, 5},
-                                              1,
-                                              ov::op::PadType::EXPLICIT,
-                                              true,
-                                              false},
-                             // 3D Static test (3-input variant with output shape)
-                             DeconvTestParams{ov::PartialShape{1, 128, 100},
-                                              ov::Shape{128, 64, 5},
-                                              1,
-                                              ov::op::PadType::EXPLICIT,
-                                              true,
-                                              true},
-                             // 3D Dynamic tests
-                             DeconvTestParams{ov::PartialShape{1, 2, -1},
-                                              ov::Shape{2, 2, 3},
-                                              1,
-                                              ov::op::PadType::EXPLICIT,
-                                              true,
-                                              false},
-                             DeconvTestParams{ov::PartialShape{1, 128, -1},
-                                              ov::Shape{128, 64, 5},
-                                              1,
-                                              ov::op::PadType::EXPLICIT,
-                                              true,
-                                              false},
-                             DeconvTestParams{ov::PartialShape{1, 128, ov::Dimension::dynamic()},
-                                              ov::Shape{128, 64, 5},
-                                              2,
-                                              ov::op::PadType::SAME_UPPER,
-                                              true,
-                                              false},
-                             // 3D Dynamic test (3-input variant)
-                             DeconvTestParams{ov::PartialShape{1, 128, -1},
-                                              ov::Shape{128, 64, 5},
-                                              2,
-                                              ov::op::PadType::EXPLICIT,
-                                              true,
-                                              true},
-                             // 4D Negative test
-                             DeconvTestParams{ov::PartialShape{1, 128, 100, 100},
-                                              ov::Shape{128, 64, 5, 5},
-                                              1,
-                                              ov::op::PadType::EXPLICIT,
-                                              false,  // Should NOT transform
-                                              false}),
-                         DeconvDecomposition1DTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(
+    DeconvDecomposition1DTests,
+    DeconvDecomposition1DTest,
+    ::testing::Values(
+        // 3D Static tests (2-input variant)
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         false},
+        // 3D Static tests (3-input variant), output shape larger and smaller than natural (104)
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         110},
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         90},
+        // 3D Dynamic tests
+        DeconvTestParams{ov::PartialShape{1, 2, -1}, ov::Shape{2, 2, 3}, 1, ov::op::PadType::EXPLICIT, true, false},
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         false},
+        DeconvTestParams{ov::PartialShape{1, 128, ov::Dimension::dynamic()},
+                         ov::Shape{128, 64, 5},
+                         2,
+                         ov::op::PadType::SAME_UPPER,
+                         true,
+                         false},
+        // 3D Dynamic tests (3-input variant)
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         2,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         205},
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         2,
+                         ov::op::PadType::SAME_UPPER,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         200},
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         2,
+                         ov::op::PadType::SAME_LOWER,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         200},
+        // empty output
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         0},
+        // empty output from the pads, without output_shape
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         false,
+                         {1.0f},
+                         false,
+                         false,
+                         0,
+                         52},
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         false,
+                         {1.0f},
+                         false,
+                         false,
+                         0,
+                         52},
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         -1,
+                         0,
+                         true},
+        // output_shape known only at inference time
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         -1},
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         -1},
+        DeconvTestParams{ov::PartialShape{1, 128, ov::Dimension(3, 8)},
+                         ov::Shape{128, 64, 5},
+                         2,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         -1},
+        // output_shape of dynamic rank, then also with a dynamic output rank
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         -1,
+                         0,
+                         false,
+                         true},
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         -1,
+                         0,
+                         false,
+                         true,
+                         true},
+        // pads that make a static output length negative are left to the node
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         false,
+                         false,
+                         {1.0f},
+                         false,
+                         false,
+                         0,
+                         53},
+        // output_shape narrowed by the plugin: the range check has to read the value from before that
+        DeconvTestParams{ov::PartialShape{1, 128, -1},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         -1,
+                         0,
+                         false,
+                         false,
+                         false,
+                         true},
+        // 4D Negative test
+        DeconvTestParams{ov::PartialShape{1, 128, 100, 100},
+                         ov::Shape{128, 64, 5, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         false,  // Should NOT transform
+                         false}),
+    DeconvDecomposition1DTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(AsymmetricKernel,
                          DeconvDecomposition1DTest,
@@ -477,3 +720,92 @@ INSTANTIATE_TEST_SUITE_P(AsymmetricKernel,
                                                             false,
                                                             true}),
                          DeconvDecomposition1DTest::getTestCaseName);
+
+namespace {
+struct MatcherCase {
+    std::string name;
+    ov::PartialShape input_shape;
+    int64_t pad_begin;
+    bool with_output_shape;
+    int64_t pad_end = 0;
+    size_t dilation = 1;
+    size_t stride = 2;
+};
+
+std::shared_ptr<ov::Model> make_matcher_model(const MatcherCase& c) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, c.input_shape);
+    auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2, 2, 3}, {1.0f});
+    const ov::Strides strides{c.stride};
+    const ov::Strides dilations{c.dilation};
+    const ov::CoordinateDiff pads_begin{static_cast<std::ptrdiff_t>(c.pad_begin)};
+    const ov::CoordinateDiff pads_end{static_cast<std::ptrdiff_t>(c.pad_end)};
+    std::shared_ptr<ov::Node> deconv;
+    if (c.with_output_shape) {
+        auto output_shape = ov::op::v0::Constant::create(ov::element::i64, {1}, {9});
+        deconv = std::make_shared<ov::op::v1::ConvolutionBackpropData>(input,
+                                                                       weights,
+                                                                       output_shape,
+                                                                       strides,
+                                                                       pads_begin,
+                                                                       pads_end,
+                                                                       dilations);
+    } else {
+        deconv = std::make_shared<ov::op::v1::ConvolutionBackpropData>(input,
+                                                                       weights,
+                                                                       strides,
+                                                                       pads_begin,
+                                                                       pads_end,
+                                                                       dilations);
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{deconv}, ov::ParameterVector{input});
+}
+
+const ov::PartialShape static_shape{1, 2, 4};  // the full output has 9 elements
+const ov::PartialShape dynamic_shape{1, 2, -1};
+constexpr int64_t near_limit = (int64_t{1} << 30) - 1;
+constexpr size_t half_limit = size_t{1} << 29;
+
+const std::vector<MatcherCase> rejected_cases = {
+    {"static_negative_length", static_shape, 10, false},
+#ifndef OPENVINO_ARCH_ARM  // pads can't hold 2^32 on 32-bit ARM
+    {"pads_wrap_in_i32", dynamic_shape, int64_t{1} << 32, false},
+    {"pads_wrap_in_i32_with_output_shape", dynamic_shape, int64_t{1} << 32, true},
+#endif
+    // each value is in range, but not what the pass adds up from them
+    {"padding_sum", dynamic_shape, -near_limit, false, -near_limit},
+    {"padding_sum_with_output_shape", dynamic_shape, -near_limit, true, -near_limit},
+    {"kernel_span", dynamic_shape, 0, false, 0, half_limit},
+    {"upsampled_length", static_shape, 0, false, 0, 1, half_limit},
+};
+}  // namespace
+
+class DeconvDecomposition1DRejectTest : public TransformationTestsF,
+                                        public ::testing::WithParamInterface<MatcherCase> {};
+
+TEST_P(DeconvDecomposition1DRejectTest, KeepsTheModel) {
+    model = make_matcher_model(GetParam());
+    manager.register_pass<Deconv1DDecomposition>();
+}
+
+INSTANTIATE_TEST_SUITE_P(DeconvDecomposition1DRejects,
+                         DeconvDecomposition1DRejectTest,
+                         ::testing::ValuesIn(rejected_cases),
+                         [](const auto& info) {
+                             return info.param.name;
+                         });
+
+TEST(DeconvDecomposition1DMatcher, AcceptsUpToTheLimits) {
+    const std::vector<MatcherCase> accepted_cases = {
+        {"full_output", static_shape, 0, false},
+        {"empty_output", static_shape, 9, false},
+        {"negative_only_for_some_inputs", dynamic_shape, 10, false},
+        {"length_from_output_shape", static_shape, 10, true},
+        {"largest_padding", dynamic_shape, -near_limit, false},
+    };
+    for (const auto& c : accepted_cases) {
+        const auto model = make_matcher_model(c);
+        const auto deconv = model->get_results().at(0)->input_value(0);
+        EXPECT_TRUE(Deconv1DDecomposition().get_matcher()->match(deconv)) << c.name;
+    }
+}
+}  // namespace ov::test
