@@ -613,8 +613,10 @@ bool Convolution::canFuse(const NodePtr& node) const {
 #    if defined(OV_CPU_WITH_ACL)
             if (feedsU8FakeQuantize) {
                 const auto* fq = dynamic_cast<const FakeQuantize*>(child.get());
-                feedsU8FakeQuantize =
-                    fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
+                feedsU8FakeQuantize = fq != nullptr && canFoldFakeQuantize(fq->getInputScale(),
+                                                                           fq->getInputShift(),
+                                                                           fq->getOutputScale(),
+                                                                           fq->getOutputShift());
             }
 #    endif
             if (!feedsU8FakeQuantize) {
@@ -625,11 +627,14 @@ bool Convolution::canFuse(const NodePtr& node) const {
 #endif
 #if defined(OV_CPU_WITH_ACL)
     // ACL int8 convolution (u8/i8 activations) applies a fused FakeQuantize only through the destination scale and
-    // zero point, so only a FakeQuantize whose output scale/shift folds into them can be fused
+    // zero point, so only a FakeQuantize whose input and output stages fold into them can be fused
     // (see ACLConvolutionExecutor). Floating-point convolutions keep the generic FakeQuantize post-op.
     if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
         if (any_of(getOriginalInputPrecisionAtPort(0), ov::element::u8, ov::element::i8) &&
-            !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
+            !canFoldFakeQuantize(fq->getInputScale(),
+                                 fq->getInputShift(),
+                                 fq->getOutputScale(),
+                                 fq->getOutputShift())) {
             return false;
         }
     }

@@ -82,6 +82,29 @@ inline bool canFoldFakeQuantizeOutputShift(const std::vector<float>& fqOutputSca
            fqOutputShift[0] == std::trunc(fqOutputShift[0]);
 }
 
+// True when the FakeQuantize input stage maps onto a single destination scale and zero point: the input shift is
+// per-tensor, and per-channel input scales can be moved into the weight scales as ratios to the first one.
+inline bool canFoldFakeQuantizeInputStage(const std::vector<float>& fqInputScale,
+                                          const std::vector<float>& fqInputShift) {
+    if (!isPerTensorDataWithTolerance(fqInputShift, 0.00005F)) {
+        return false;
+    }
+    // Per-channel scales can be folded only because the shift is uniform (checked above): the weight scales can absorb
+    // a different scale per channel, but the single destination zero point cannot absorb a different shift.
+    // Only the first scale is checked: ACLConvolutionExecutor uses it as the destination scale and divides all the
+    // scales by it to get the ratios for the weight scales, so it is the only one that must not be (close to) zero.
+    return fqInputScale.size() <= 1 || std::fabs(fqInputScale.front()) > std::numeric_limits<float>::epsilon();
+}
+
+// True when both FakeQuantize stages can be folded into a single destination scale and zero point.
+inline bool canFoldFakeQuantize(const std::vector<float>& fqInputScale,
+                                const std::vector<float>& fqInputShift,
+                                const std::vector<float>& fqOutputScale,
+                                const std::vector<float>& fqOutputShift) {
+    return canFoldFakeQuantizeInputStage(fqInputScale, fqInputShift) &&
+           canFoldFakeQuantizeOutputShift(fqOutputScale, fqOutputShift);
+}
+
 inline void foldFakeQuantizeOutputShift(std::vector<float>& fqInputShift,
                                         const std::vector<float>& fqOutputScale,
                                         const std::vector<float>& fqOutputShift) {
