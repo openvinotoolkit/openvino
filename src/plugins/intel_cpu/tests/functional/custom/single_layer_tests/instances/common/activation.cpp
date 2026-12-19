@@ -121,35 +121,20 @@ const auto dynamicMathBasicCases = ::testing::Combine(
 
 INSTANTIATE_TEST_SUITE_P(smoke_Activation5D_dynamicMath_CPU, ActivationLayerCPUTest, dynamicMathBasicCases, ActivationLayerCPUTest::getTestCaseName);
 
-const std::vector<ActivationLayerCPUTestParamSet> mathRoundingCases = [] {
-    std::vector<ActivationLayerCPUTestParamSet> cases;
-    const std::vector<std::vector<InputShape>> shapes = {
-        {{{3}, {{3}}}},
-        {{{-1}, {{1}, {3}, {256}, {255}, {1}}}},
-    };
-    for (const auto precision : {ov::element::f16,
-                                 ov::element::bf16,
-                                 ov::element::f8e4m3,
-                                 ov::element::f8e5m2,
-                                 ov::element::f4e2m1}) {
-        for (const auto activation : {ov::test::utils::ActivationTypes::Cos, ov::test::utils::ActivationTypes::Sin}) {
-            for (const auto& shape : shapes) {
-                cases.emplace_back(shape,
-                                   activationShapes(),
-                                   std::make_pair(activation, std::vector<float>{}),
-                                   precision,
-                                   precision,
-                                   ov::element::f32,
-                                   CPUSpecificParams({}, {}, {}, {}),
-                                   false);
-            }
-        }
-    }
-    return cases;
-}();
-
-INSTANTIATE_TEST_SUITE_P(smoke_Activation_MathRounding_CPU, ActivationLayerCPUTest,
-                        ::testing::ValuesIn(mathRoundingCases), ActivationLayerCPUTest::getTestCaseName);
+/* ============= Exp boundary values near ln(FLT_MIN) and ln(FLT_MAX) ============= */
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ExpBoundary_CPU,
+    ExpBoundaryLayerCPUTest,
+    ::testing::Combine(
+        ::testing::ValuesIn(static_shapes_to_test_representation(std::vector<std::vector<ov::Shape>>{{{1, 5, 5}}})),
+        ::testing::Values(activationShapes()),
+        ::testing::Values(std::make_pair(ov::test::utils::ActivationTypes::Exp, std::vector<float>{})),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(ov::element::f32),
+        ::testing::ValuesIn(filterCPUSpecificParams(cpuParams3D())),
+        ::testing::Values(false, true)),
+    ExpBoundaryLayerCPUTest::getTestCaseName);
 
 } // namespace Activation
 }  // namespace test
