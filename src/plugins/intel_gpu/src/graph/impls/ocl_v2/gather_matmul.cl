@@ -59,6 +59,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(batch_gather_ma
     int n_tokens = N_TOKENS;
 
     int expert_id = sub_group_broadcast(indices[token_idx * top_k + expert_slot], 0);
+    if (expert_id < 0)  // computed by another pass (OFFLOAD_RATIO); uniform over the work-group
+        return;
 
     uint n_act = N_ACTIVATED_EXPERTS;
     uint a_slot = min(expert_slot, n_act - 1);

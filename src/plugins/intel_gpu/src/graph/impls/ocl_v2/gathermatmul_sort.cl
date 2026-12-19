@@ -46,6 +46,8 @@ KERNEL(bgm_sort)(
     for (int t = 0; t < n_tokens; t++) {
         for (int s = 0; s < top_k; s++) {
             int expert_id = (int)indices[t * top_k + s];
+            if (expert_id < 0)  // computed by another pass (OFFLOAD_RATIO)
+                continue;
             int bin = s * n_all_experts + expert_id;
             group_sizes[bin]++;
         }
@@ -79,6 +81,8 @@ KERNEL(bgm_sort)(
     for (int t = 0; t < n_tokens; t++) {
         for (int s = 0; s < top_k; s++) {
             int expert_id = (int)indices[t * top_k + s];
+            if (expert_id < 0)  // computed by another pass (OFFLOAD_RATIO)
+                continue;
             int bin = s * n_all_experts + expert_id;
             token_map[bin]++;
         }
