@@ -74,10 +74,6 @@ protected:
 
 TEST_P(GroupedMatMulCompressedMlirTest, Inference) {
     const auto& params = GetParam();
-    const int group_size = std::get<8>(params);
-    if (group_size == -1 || group_size == 32) {
-        GTEST_SKIP() << "Unsupported yet: decompression group size " << group_size;
-    }
     const auto weights_type = std::get<2>(params);
     const auto zp_type = std::get<6>(params);
     if (zp_type == DecompressionType::empty && weights_type.bitwidth() == 4) {
