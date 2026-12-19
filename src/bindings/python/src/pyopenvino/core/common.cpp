@@ -542,6 +542,18 @@ ov::Tensor create_copied(py::array& array) {
     return tensor;
 }
 
+namespace {
+// Owner of the numpy memory shared with a Tensor. Attached to the Tensor, it is kept by all C++ copies
+// of the Tensor too (e.g. one stored by a compiled model), so the array lives as long as any of them.
+// get_shared_memory() is not used here because it requires a writeable array.
+std::shared_ptr<void> get_array_owner(const py::array& array) {
+    return std::shared_ptr<void>(new py::array(array), [](py::array* owned) {
+        py::gil_scoped_acquire acquire;
+        delete owned;
+    });
+}
+}  // namespace
+
 template <>
 ov::Tensor create_shared(py::array& array) {
     if (type_helpers::get_ov_type(array) == ov::element::string) {
@@ -552,9 +564,11 @@ ov::Tensor create_shared(py::array& array) {
     if (array_helpers::is_contiguous(array)) {
         // If ndim of py::array is 0, array is a numpy scalar.
         // If size of an array is equal to 0, the array is empty.
-        return ov::Tensor(type_helpers::get_ov_type(array),
-                          array_helpers::get_shape(array),
-                          (array.ndim() == 0 || array.size() == 0) ? array.mutable_data() : array.mutable_data(0));
+        return ov::Tensor(
+            ov::Tensor(type_helpers::get_ov_type(array),
+                       array_helpers::get_shape(array),
+                       (array.ndim() == 0 || array.size() == 0) ? array.mutable_data() : array.mutable_data(0)),
+            get_array_owner(array));
     }
     // If passed array is not C-style, throw an error.
     OPENVINO_THROW("SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! Passed numpy array must be C contiguous.");
@@ -567,7 +581,7 @@ ov::Tensor tensor_from_pointer(py::array& array, const ov::Shape& shape, const o
     auto element_type = (type == ov::element::dynamic) ? Common::type_helpers::get_ov_type(array) : type;
 
     if (array_helpers::is_contiguous(array)) {
-        return ov::Tensor(element_type, shape, const_cast<void*>(array.data()), {});
+        return ov::Tensor(ov::Tensor(element_type, shape, const_cast<void*>(array.data()), {}), get_array_owner(array));
     }
     OPENVINO_THROW("SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! Passed numpy array must be C contiguous.");
 }
@@ -589,7 +603,7 @@ ov::Tensor tensor_from_pointer(py::array& array, const ov::Output<const ov::Node
                          1);
         }
         if (port.get_partial_shape().is_dynamic()) {
-            return ov::Tensor(port, const_cast<void*>(array.data(0)));
+            return ov::Tensor(ov::Tensor(port, const_cast<void*>(array.data(0))), get_array_owner(array));
         }
         if (port_shape_size > array_shape_size) {
             OPENVINO_THROW("Shape of the port exceeds shape of the array.");
@@ -599,7 +613,7 @@ ov::Tensor tensor_from_pointer(py::array& array, const ov::Output<const ov::Node
                          "Shape of the port is smaller than shape of the array. Passed data will be cropped.",
                          1);
         }
-        return ov::Tensor(port, const_cast<void*>(array.data(0)));
+        return ov::Tensor(ov::Tensor(port, const_cast<void*>(array.data(0))), get_array_owner(array));
     }
 
     OPENVINO_THROW("SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! Passed numpy array must be C contiguous.");
