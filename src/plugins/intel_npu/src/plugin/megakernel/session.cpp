@@ -92,7 +92,9 @@ void Session::enterLongRope() {
     const std::size_t chunk = m_contract->maxStepTokens();
     for (std::size_t first = 0; first < m_position; first += chunk) {
         const std::size_t count = std::min(chunk, m_position - first);
-        run(m_contract->prepare(StepInput(m_longRope.tokens() + first), count, first, false));
+        const std::size_t kernel = pickKernel(manifest(), count, first);
+        m_contract->prepare(kernel, StepInput(m_longRope.tokens() + first), count, first, false);
+        run(kernel);
     }
 }
 
@@ -115,7 +117,7 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
     for (std::size_t i = 0; m.embedWidth == 0 && i < n; ++i) {
         OPENVINO_ASSERT(input.tokens[i] < m.vocab, "Megakernel: token ", input.tokens[i], " is outside the vocabulary");
     }
-    m_contract->validate(n);
+    m_contract->validate(pickKernel(m, n, pos), n);
 }
 
 void Session::fill(const StepInput& input, std::size_t n, std::size_t pos) {
@@ -139,7 +141,8 @@ void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float
 
 void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
     expectLength(pos + n);
-    const std::size_t kernel = m_contract->prepare(input, n, pos, logits != nullptr);
+    const std::size_t kernel = pickKernel(manifest(), n, pos);
+    m_contract->prepare(kernel, input, n, pos, logits != nullptr);
     m_ringHigh = std::max(m_ringHigh, pos + n);  // before the launch: a failed launch may have written too
     run(kernel);
     if (logits) {

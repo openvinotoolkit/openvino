@@ -58,13 +58,16 @@ public:
     // pipeline.long_rope: the kernels read the long table (on) or the one of the weights (off).
     virtual void useLongRope(bool on) = 0;
 
-    // Throws when a step of `n` tokens cannot be asked for; changes nothing.
-    virtual void validate(std::size_t n) const = 0;
+    // Throws when a step of `n` tokens cannot be asked of `kernel`; changes nothing.
+    virtual void validate(std::size_t kernel, std::size_t n) const = 0;
     // The most tokens one step takes.
     virtual std::size_t maxStepTokens() const = 0;
-    // Asks for a step of `n` tokens at `pos` and returns the kernel to launch. `wantLogits`: the kernel writes the
-    // logits of the last token.
-    virtual std::size_t prepare(const StepInput& input, std::size_t n, std::size_t pos, bool wantLogits) = 0;
+    // Asks `kernel` for a step of `n` tokens at `pos`. `wantLogits`: the kernel writes the logits of the last token.
+    virtual void prepare(std::size_t kernel,
+                         const StepInput& input,
+                         std::size_t n,
+                         std::size_t pos,
+                         bool wantLogits) = 0;
     // Before the launch of a kernel.
     virtual void armStatus(std::size_t kernel) = 0;
     // After the launch: throws when the kernel did not report success.

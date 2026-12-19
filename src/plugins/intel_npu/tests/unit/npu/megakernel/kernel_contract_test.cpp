@@ -18,14 +18,13 @@ namespace {
 class RecordingContract final : public KernelContract {
 public:
     struct Prepared {
+        std::size_t kernel;
         std::size_t n;
         std::size_t pos;
         bool wantLogits;
     };
 
-    RecordingContract(Package& package, const Allocate& allocate, std::vector<std::string>& calls)
-        : m_package(package),
-          m_calls(calls) {
+    RecordingContract(Package& package, const Allocate& allocate, std::vector<std::string>& calls) : m_calls(calls) {
         const std::vector<std::shared_ptr<GraphKernel>> kernels{package.decodeKernel(), package.prefillKernel()};
         for (const auto& kernel : kernels) {
             m_kernels.push_back(kernel);
@@ -40,7 +39,6 @@ public:
     }
 
     std::vector<Prepared> prepared;
-    std::vector<float> logitsSeen;
 
     std::size_t kernelCount() const override {
         return m_kernels.size();
@@ -58,14 +56,13 @@ public:
         m_calls.push_back("reset");
     }
     void useLongRope(bool) override {}
-    void validate(std::size_t) const override {}
+    void validate(std::size_t, std::size_t) const override {}
     std::size_t maxStepTokens() const override {
         return kPrefillTokens;
     }
-    std::size_t prepare(const StepInput&, std::size_t n, std::size_t pos, bool wantLogits) override {
-        prepared.push_back({n, pos, wantLogits});
+    void prepare(std::size_t kernel, const StepInput&, std::size_t n, std::size_t pos, bool wantLogits) override {
+        prepared.push_back({kernel, n, pos, wantLogits});
         m_calls.push_back("prepare");
-        return pickKernel(m_package.manifest(), n, pos);
     }
     void armStatus(std::size_t) override {
         m_calls.push_back("arm");
@@ -81,7 +78,6 @@ public:
     }
 
 private:
-    Package& m_package;
     std::vector<std::string>& m_calls;
     std::vector<std::shared_ptr<GraphKernel>> m_kernels;
     std::vector<std::vector<void*>> m_params;
@@ -131,9 +127,11 @@ TEST_F(MegakernelKernelContract, APrefillWithoutLogitsIsCutByThePlannerWhateverT
     session->eval(tokens.data(), 4, 0, logits.data());
 
     ASSERT_EQ(recording->prepared.size(), 2u);
+    EXPECT_EQ(recording->prepared[0].kernel, kPrefillKernel);
     EXPECT_EQ(recording->prepared[0].n, 3u);
     EXPECT_EQ(recording->prepared[0].pos, 0u);
     EXPECT_FALSE(recording->prepared[0].wantLogits);
+    EXPECT_EQ(recording->prepared[1].kernel, kDecodeKernel);
     EXPECT_EQ(recording->prepared[1].n, 1u);
     EXPECT_EQ(recording->prepared[1].pos, 3u);
     EXPECT_TRUE(recording->prepared[1].wantLogits);

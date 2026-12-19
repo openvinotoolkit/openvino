@@ -289,8 +289,8 @@ void TableContract::reset() {
     }
 }
 
-void TableContract::validate(std::size_t n) const {
-    const BoundKernel& kernel = m_kernels[pickKernel(m_package.manifest(), n, 0)];
+void TableContract::validate(std::size_t index, std::size_t n) const {
+    const BoundKernel& kernel = m_kernels[index];
     if (const auto* ids = kernel.desc->ioBind("tokens")) {
         OPENVINO_ASSERT(n <= ids->bytes / 4,
                         "Megakernel: ",
@@ -319,11 +319,14 @@ std::size_t TableContract::maxStepTokens() const {
         std::min<std::uint64_t>({capacity, m.maxSeq, std::uint64_t(m_package.prefillChunk())}));
 }
 
-std::size_t TableContract::prepare(const StepInput& input, std::size_t n, std::size_t pos, bool wantLogits) {
+void TableContract::prepare(std::size_t index,
+                            const StepInput& input,
+                            std::size_t n,
+                            std::size_t pos,
+                            bool wantLogits) {
     if (m_kv) {
         m_kv->ensure(pos + n);
     }
-    const std::size_t index = pickKernel(m_package.manifest(), n, pos);
     const BoundKernel& kernel = m_kernels[index];
     if (kernel.desc->ioBind("tokens")) {
         std::memcpy(m_io.at("tokens"), input.tokens, n * sizeof(*input.tokens));
@@ -337,7 +340,6 @@ std::size_t TableContract::prepare(const StepInput& input, std::size_t n, std::s
     }
     kernel.set("n_tokens", static_cast<std::uint32_t>(n));
     kernel.set("want_logits", wantLogits ? 1u : 0u);
-    return index;
 }
 
 void TableContract::armStatus(std::size_t kernel) {
