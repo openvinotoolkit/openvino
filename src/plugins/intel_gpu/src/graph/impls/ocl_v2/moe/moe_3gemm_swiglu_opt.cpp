@@ -453,6 +453,27 @@ size_t get_gemv_iteration_size(const RuntimeParams& params) {
     return config.hidden_size % (4 * sg) == 0 && config.inter_size % (4 * sg) == 0 ? 4 * sg : 2 * sg;
 }
 
+// U4_GROUP_LOAD8 of moe_3gemm_swiglu_mlp.cl: load eight adjacent group-64 chunks together without changing weight storage
+// or the order of the per-group arithmetic, for the Xe2+ group-64, small-intermediate decode shape with resident u4
+// weights and f16 activations. The kernel reads one byte per lane per iteration (ELEMS_PER_LANE 2) and steps 8 iterations
+// at a time, so it needs 64-element iterations that are whole groups and K a multiple of 8 iterations. It runs with
+// N_BLOCK 16, and the dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} is uniform only for N a multiple of
+// 16 * SUBGROUP_NUM.
+bool use_u4_group_load8(const RuntimeParams& params) {
+    const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+    const auto& config = desc->_config;
+    const auto is_u4 = [&](MOE3GemmInputIndex weight) {
+        return params.get_input_layout(static_cast<size_t>(weight)).data_type == ov::element::u4;
+    };
+    const size_t fake_group_size = get_gemv_iteration_size(params);
+    return params.get_device_info().arch >= gpu_arch::xe2 && config.hidden_size == 2048 && config.inter_size == 512 && config.group_size == 64 &&
+           config.top_k == 8 && config.num_expert == 256 && desc->_otd.lru_expert_num == 0 && params.get_input_layout(0).data_type == ov::element::f16 &&
+           is_u4(MOE3GemmInputIndex::WEIGHT_0) && is_u4(MOE3GemmInputIndex::WEIGHT_1) && is_u4(MOE3GemmInputIndex::WEIGHT_2) && fake_group_size == 64 &&
+           get_group_size(config, config.hidden_size) == 64 && get_group_size(config, config.inter_size) == 64 &&
+           config.hidden_size % (8 * fake_group_size) == 0 && config.inter_size % (8 * fake_group_size) == 0 && config.hidden_size % (16 * SUBGROUP_NUM) == 0 &&
+           config.inter_size % (16 * SUBGROUP_NUM) == 0;
+}
+
 // The shape constraints of the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). They come from the kernels, and they also
 // keep the dispatch uniform (no non-uniform work-group).
 bool is_gemv_shape_supported(const RuntimeParams& params) {
@@ -500,10 +521,14 @@ bool is_8bit(ov::element::Type dt) {
 }
 
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
-// in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree.
+// in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree. The
+// U4_GROUP_LOAD8 configuration keeps the SLM-staged GEMV, which ran faster there.
 bool use_moe_wide(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const size_t sg = get_gemv_subgroup_size(params);
+    if (use_u4_group_load8(params)) {
+        return false;
+    }
     for (const auto idx : {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2}) {
         if (!is_4bit(params.get_input_layout(static_cast<size_t>(idx)).data_type)) {
             return false;
@@ -516,8 +541,13 @@ bool use_moe_wide(const RuntimeParams& params) {
 
 // Output rows per subgroup of the batched GEMVs. The wide gate_up streams 2 rows of both matrices, which fills the GPU with
 // one wave of subgroups for the routed experts; with the shared expert in an extra slot (shared_slot) that would take a
-// second wave, so it keeps 4 rows.
+// second wave, so it keeps 4 rows. The group loads of U4_GROUP_LOAD8 amortize the activation staging over more outputs with
+// 16 rows; without them that tile slows down the single-token gate/up GEMV. The tile only splits the output rows, so a
+// shared expert in the routed dispatches (one more expert slot of the same shape) takes it too.
 size_t get_gemv_n_block(const RuntimeParams& params, bool down, bool shared_slot) {
+    if (use_u4_group_load8(params)) {
+        return 16;
+    }
     if (!use_moe_wide(params) || down || shared_slot) {
         return N_BLOCK;
     }
@@ -598,6 +628,7 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     const auto gate_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
     const auto up_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1)).data_type;
     const auto down_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2)).data_type;
+    jit.make("U4_GROUP_LOAD8", use_u4_group_load8(params) ? 1 : 0);
     jit.make("GATE_WEIGHT_DT", moe_weight_code(gate_wdt));
     jit.make("UP_WEIGHT_DT", moe_weight_code(up_wdt));
     jit.make("DOWN_WEIGHT_DT", moe_weight_code(down_wdt));
