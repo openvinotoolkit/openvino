@@ -403,7 +403,8 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         exit(-1);
     }
 
-    const auto& info = dynamic_cast<const RemoteContextImpl*>(context)->get_engine().get_device_info();
+    const auto* remote_context = dynamic_cast<const RemoteContextImpl*>(context);
+    const auto& info = remote_context->get_engine().get_device_info();
     apply_hints(info);
     if (!is_set_by_user(ov::internal::enable_lp_transformations)) {
         m_enable_lp_transformations = info.supports_imad || info.supports_immad;
@@ -419,13 +420,15 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         }
 #    endif
     }
-    if (auto* const external_queue = dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue()) {
-        m_queue_type = dynamic_cast<const RemoteContextImpl*>(context)->get_engine().create_stream(*this, external_queue)->get_queue_type();
-        // oneDNN requires an in-order queue, including when the queue belongs to the user.
-        if (m_use_onednn && m_queue_type == QueueTypes::out_of_order) {
-            GPU_DEBUG_LOG << "oneDNN is disabled because the external OpenCL queue is out of order." << std::endl;
-            m_use_onednn = false;
-        }
+#endif
+    auto* const external_queue = remote_context->get_external_queue();
+    if (external_queue) {
+        m_queue_type = remote_context->get_engine().create_stream(*this, external_queue)->get_queue_type();
+    }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    if (external_queue && m_use_onednn && m_queue_type == QueueTypes::out_of_order) {
+        GPU_DEBUG_LOG << "oneDNN is disabled because the external OpenCL queue is out of order." << std::endl;
+        m_use_onednn = false;
     }
     if (m_use_onednn) {
         m_queue_type = QueueTypes::in_order;
