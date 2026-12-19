@@ -223,3 +223,24 @@ TEST(type_prop, unique_with_constant_input_no_axis) {
 
     CHECK_OUTPUT_SHAPES(unique, {{Shape{4}, Shape{4}, Shape{5}, Shape{4}}});
 }
+
+TEST(type_prop, unique_with_empty_constant_input_no_axis) {
+    for (const auto& shape : {Shape{0}, Shape{2, 0, 3}}) {
+        const auto data = op::v0::Constant::create(element::f32, shape, std::vector<float>{});
+        for (const bool sorted : {false, true}) {
+            const auto unique = make_shared<op::v10::Unique>(data, sorted);
+            CHECK_OUTPUT_SHAPES(unique, {{Shape{0}, Shape{0}, Shape{0}, Shape{0}}});
+        }
+    }
+}
+
+TEST(type_prop, unique_with_empty_constant_input_axis) {
+    const auto data = op::v0::Constant::create(element::i32, Shape{2, 0, 3}, std::vector<int32_t>{});
+    for (const int64_t axis_value : {1, -2}) {
+        const auto axis = op::v0::Constant::create(element::i64, Shape{}, {axis_value});
+        for (const bool sorted : {false, true}) {
+            const auto unique = make_shared<op::v10::Unique>(data, axis, sorted);
+            CHECK_OUTPUT_SHAPES(unique, {{Shape{2, 0, 3}, Shape{0}, Shape{0}, Shape{0}}});
+        }
+    }
+}
