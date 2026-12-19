@@ -11,6 +11,7 @@
 #include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/op/stateless_kv.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/convert.hpp"
@@ -135,6 +136,7 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
     const int64_t local_window_size = node->get_local_window_size();
     using GQAInputs = ov::op::internal::GroupQueryAttentionInputs;
     const auto total_seq_len = node->input_value(static_cast<size_t>(GQAInputs::TOTAL_SEQUENCE_LENGTH));
+    OPENVINO_ASSERT(!ov::util::is_empty_constant_tensor(total_seq_len), "[GPU] ONNX spec requires total_sequence_length for GQA");
     // ONNX fixed capacity: a static non-windowed past with static length being the same with present length, KV should never grow.
     const bool fixed_capacity =
         !sliding_window && !query_seqlens && node->get_present_kv() == ov::op::internal::GroupQueryAttentionPresentKV::AUTO && node->has_static_kv_inputs();

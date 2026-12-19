@@ -530,29 +530,19 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
                                                        qk_output);
         qga_output = attention[0];
         if (qk_output != ov::op::internal::GroupQueryAttentionQKOutput::NONE) {
-            // ONNX Runtime lays output_qk out over the total_sequence_length input, which a static or shared cache
-            // does not tie to seqlens_k; the per-batch lengths only mask. Extra attention columns are dropped by
-            // the Slice; a padded chunk's total_sequence_length can instead exceed the tight attention buffer
-            // (it pre-allocates present-cache headroom), so pad the shortfall with zero filler columns to match.
-            const auto three = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {3}));
+            // ORT columns are absolute key positions: lead with bias_col_offset, then fit total_sequence_length.
             const auto total_cols = register_new_node<v1::Reshape>(
                 register_new_node<v0::Convert>(get_input(GQAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64),
                 one,
                 false);
-            qk_scores = register_new_node<v8::Slice>(attention[1], zero, total_cols, one, three);
-            if (node->has_query_seqlens()) {
-                const auto attention_shape = register_new_node<v3::ShapeOf>(attention[1]);
-                const auto attention_cols = get_dimensions(attention_shape, {3});
-                const auto extra =
-                    register_new_node<v1::Maximum>(register_new_node<v1::Subtract>(total_cols, attention_cols), zero);
-                const auto filler_shape =
-                    register_new_node<v0::Concat>(ov::OutputVector{get_dimensions(attention_shape, {0, 1, 2}), extra},
-                                                  0);
-                const auto filler = register_new_node<v3::Broadcast>(
-                    register_new_node(v0::Constant::create(attention[1].get_element_type(), ov::Shape{}, {0})),
-                    filler_shape);
-                qk_scores = register_new_node<v0::Concat>(ov::OutputVector{qk_scores, filler}, 3)->output(0);
-            }
+            const auto attention_cols = get_dimensions(register_new_node<v3::ShapeOf>(attention[1]), {3});
+            const auto pad_end = register_new_node<v1::Subtract>(
+                total_cols,
+                register_new_node<v1::Add>(attention_cols, bias_col_offset));
+            const auto pads_begin =
+                register_new_node<v0::Concat>(ov::OutputVector{zero, zero, zero, bias_col_offset}, 0);
+            const auto pads_end = register_new_node<v0::Concat>(ov::OutputVector{zero, zero, zero, pad_end}, 0);
+            qk_scores = register_new_node<v12::Pad>(attention[1], pads_begin, pads_end, ov::op::PadMode::CONSTANT);
         }
     } else if (sink.get_node_shared_ptr()) {
         // SDPA's 6-input form requires an explicit scale.
