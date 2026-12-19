@@ -167,7 +167,9 @@ void op::v10::Unique::validate_and_infer_types() {
             }
         } else {
             // no axis => flattened input tensor
-            if (input_shape.is_static()) {
+            if (input_tensor_capacity == 0) {
+                output_shapes.assign(output_shapes.size(), PartialShape{0});
+            } else if (input_shape.is_static()) {
                 // between 1 and the total number of input tensor's elements
                 output_shapes[0] = PartialShape{{Dimension{1, input_tensor_capacity}}};
             } else {
