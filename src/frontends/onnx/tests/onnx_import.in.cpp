@@ -2099,6 +2099,37 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_sum_13_axes_empty_without_noop)
     test_case.run();
 }
 
+// noop_with_empty_axes=1 with empty axes skips only the reduction step:
+// ReduceL1 and ReduceL2 still return |x|, ReduceLogSum still returns log(x).
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l1_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_l1_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {-2.0f, -1.0f, 0.5f, 1.0f, 3.0f, -4.0f});
+    test_case.add_expected_output<float>(Shape{2, 3}, {2.0f, 1.0f, 0.5f, 1.0f, 3.0f, 4.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l2_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_l2_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {-2.0f, -1.0f, 0.5f, 1.0f, 3.0f, -4.0f});
+    test_case.add_expected_output<float>(Shape{2, 3}, {2.0f, 1.0f, 0.5f, 1.0f, 3.0f, 4.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_log_sum_18_axes_empty_with_noop) {
+    auto model = convert_model("reduce_log_sum_18_axes_empty_with_noop.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 3}, {0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 0.25f});
+    test_case.add_expected_output<float>(
+        Shape{2, 3},
+        {std::log(0.5f), std::log(1.0f), std::log(2.0f), std::log(4.0f), std::log(8.0f), std::log(0.25f)});
+    test_case.run_with_tolerance_as_fp();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_resize10_asymertic_last_dim) {
     const auto model = convert_model("resize10_asymertic_last_dim.onnx");
 
