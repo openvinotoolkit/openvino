@@ -6,9 +6,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <queue>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
@@ -18,6 +23,7 @@
 #include "openvino/op/pad.hpp"
 #include "openvino/opsets/opset12_decl.hpp"
 #include "openvino/pass/manager.hpp"
+#include "transformations/common_optimizations/common_optimizations.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/utils/utils.hpp"
@@ -841,3 +847,169 @@ INSTANTIATE_TEST_SUITE_P(PadTestSuite,
                          PadFusionTestFixture,
                          ::testing::Combine(::testing::ValuesIn(pad_factories), ::testing::ValuesIn(model_factories)),
                          PadFusionTestFixture::get_test_name);
+
+namespace {
+
+struct BackpropPadCase {
+    const char* name;
+    bool is_group;
+    Shape data, filter;
+    Strides strides;
+    CoordinateDiff pb, pe, cb, ce;
+    bool expect_fused;
+    Strides dilations = {};
+    CoordinateDiff out_pad = {};
+};
+
+using BackpropPadParams = std::tuple<PadFactoryPtr, BackpropPadCase, bool>;
+
+NodePtr make_backprop_conv(bool is_group,
+                           const Output<Node>& data,
+                           const Output<Node>& w,
+                           const Strides& s,
+                           const CoordinateDiff& pb,
+                           const CoordinateDiff& pe,
+                           const Strides& dilations = {},
+                           const CoordinateDiff& out_pad = {}) {
+    const Strides d = dilations.empty() ? Strides(s.size(), 1) : dilations;
+    const CoordinateDiff op = out_pad.empty() ? CoordinateDiff(s.size(), 0) : out_pad;
+    if (is_group)
+        return std::make_shared<GroupConvolutionBackpropData>(data, w, s, pb, pe, d, op::PadType::EXPLICIT, op);
+    return std::make_shared<ConvolutionBackpropData>(data, w, s, pb, pe, d, op::PadType::EXPLICIT, op);
+}
+
+Tensor make_tensor(const Shape& shape, size_t offset) {
+    Tensor t(element::f32, shape);
+    auto* ptr = t.data<float>();
+    for (size_t i = 0; i < t.get_size(); ++i)
+        ptr[i] = static_cast<float>(static_cast<int>((i * 7 + offset) % 15) - 7) * 0.25f;
+    return t;
+}
+
+class PadFusionBackpropDataStridesTest : public TransformationTestsF,
+                                         public ::testing::WithParamInterface<BackpropPadParams> {
+public:
+    static std::string get_test_name(const ::testing::TestParamInfo<BackpropPadParams>& info) {
+        const auto& [pad_factory, c, dynamic] = info.param;
+        return pad_factory->getTypeName() + "_" + c.name + (dynamic ? "_dynamic" : "_static");
+    }
+
+protected:
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        const TensorVector inputs{m_data, m_filters};
+        const auto expected = ov::test::utils::infer_on_template(m_original, inputs);
+        const auto actual = ov::test::utils::infer_on_template(model, inputs);
+        ASSERT_EQ(expected.size(), 1u);
+        ASSERT_EQ(actual.size(), 1u);
+        ASSERT_EQ(actual[0].get_shape(), expected[0].get_shape());
+        for (size_t i = 0; i < expected[0].get_size(); ++i)
+            ASSERT_NEAR(actual[0].data<float>()[i], expected[0].data<float>()[i], 1e-5f) << "at " << i;
+    }
+
+    std::shared_ptr<Model> m_original;
+    Tensor m_data, m_filters;
+};
+
+const std::vector<BackpropPadCase> backprop_pad_cases = {
+    {"conv_1d_s2", false, {1, 2, 3}, {2, 2, 3}, {2}, {1}, {1}, {2}, {2}, true},
+    {"conv_2d_asym", false, {1, 2, 3, 3}, {2, 2, 3, 3}, {1, 2}, {1, 1}, {2, 1}, {3, 3}, {2, 3}, true, {2, 1}, {0, 1}},
+    {"conv_3d", false, {1, 1, 2, 2, 2}, {1, 1, 3, 3, 3}, {2, 1, 2}, {1, 1, 0}, {0, 1, 1}, {2, 2, 1}, {1, 1, 2}, true},
+    {"conv_2d_begin_small", false, {1, 2, 3, 3}, {2, 2, 3, 3}, {2, 2}, {1, 1}, {1, 1}, {1, 2}, {2, 2}, false},
+    {"conv_2d_end_small", false, {1, 2, 3, 3}, {2, 2, 3, 3}, {1, 2}, {1, 1}, {1, 1}, {2, 2}, {2, 1}, false},
+    {"group_2d_s2", true, {1, 4, 3, 4}, {2, 2, 2, 3, 3}, {2, 2}, {1, 1}, {1, 2}, {3, 2}, {2, 4}, true},
+    {"group_asym", true, {1, 4, 3, 3}, {2, 2, 1, 3, 3}, {1, 2}, {1, 1}, {2, 1}, {3, 3}, {2, 3}, true, {2, 1}, {0, 1}},
+    {"group_2d_begin_small", true, {1, 4, 3, 3}, {2, 2, 2, 3, 3}, {2, 2}, {1, 1}, {1, 1}, {1, 2}, {2, 2}, false},
+    {"group_2d_end_small", true, {1, 4, 3, 3}, {2, 2, 2, 3, 3}, {1, 2}, {1, 1}, {1, 1}, {2, 2}, {2, 1}, false},
+};
+
+}  // namespace
+
+TEST_P(PadFusionBackpropDataStridesTest, CompareAndInfer) {
+    const auto& [pad_factory, c, dynamic] = GetParam();
+    m_data = make_tensor(c.data, 1);
+    m_filters = make_tensor(c.filter, 5);
+
+    PartialShape data_pshape(c.data);
+    if (dynamic) {
+        for (size_t i = 2; i < data_pshape.size(); ++i)
+            data_pshape[i] = Dimension::dynamic();
+    }
+    auto make_pad = [](const CoordinateDiff& p) {
+        std::vector<int64_t> vals{0, 0};
+        vals.insert(vals.end(), p.begin(), p.end());
+        return Constant::create(element::i64, Shape{vals.size()}, vals);
+    };
+
+    auto data = std::make_shared<Parameter>(element::f32, data_pshape);
+    auto filters = std::make_shared<Parameter>(element::f32, c.filter);
+    auto pad = pad_factory->create(data, make_pad(c.pb), make_pad(c.pe), op::PadMode::CONSTANT);
+    auto conv = make_backprop_conv(c.is_group, pad, filters, c.strides, c.cb, c.ce, c.dilations, c.out_pad);
+    model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+    m_original = model->clone();
+
+    if (c.expect_fused) {
+        CoordinateDiff fb = c.cb, fe = c.ce;
+        for (size_t i = 0; i < c.strides.size(); ++i) {
+            fb[i] -= c.pb[i] * static_cast<std::ptrdiff_t>(c.strides[i]);
+            fe[i] -= c.pe[i] * static_cast<std::ptrdiff_t>(c.strides[i]);
+        }
+        auto rd = std::make_shared<Parameter>(element::f32, data_pshape);
+        auto rf = std::make_shared<Parameter>(element::f32, c.filter);
+        auto rc = make_backprop_conv(c.is_group, rd, rf, c.strides, fb, fe, c.dilations, c.out_pad);
+        model_ref = std::make_shared<Model>(OutputVector{rc}, ParameterVector{rd, rf});
+    }
+
+    manager.register_pass<ov::pass::PadFusion>();
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+INSTANTIATE_TEST_SUITE_P(PadFusionBackpropDataStrides,
+                         PadFusionBackpropDataStridesTest,
+                         ::testing::Combine(::testing::ValuesIn(pad_factories),
+                                            ::testing::ValuesIn(backprop_pad_cases),
+                                            ::testing::Bool()),
+                         PadFusionBackpropDataStridesTest::get_test_name);
+
+TEST_F(TransformationTestsF, PadFusionConvolutionBackpropDataPadStrideOverflow) {
+    const int64_t overflow_pad = std::numeric_limits<int64_t>::max() / 2 + 1;
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, -1});
+    auto filters = std::make_shared<Parameter>(element::f32, Shape{2, 2, 3, 3});
+    auto pad = std::make_shared<ov::op::v12::Pad>(
+        data,
+        Constant::create(element::i64, Shape{4}, std::vector<int64_t>{0, 0, overflow_pad, 0}),
+        Constant::create(element::i64, Shape{4}, {0, 0, 0, 0}),
+        op::PadMode::CONSTANT);
+    auto conv = make_backprop_conv(false, pad, filters, {2, 2}, {4, 4}, {4, 4});
+    model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{data, filters});
+    manager.register_pass<ov::pass::PadFusion>();
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, PadFusionBackpropDataCommonOptimizations) {
+    auto build = [](bool fused) {
+        auto d1 = std::make_shared<Parameter>(element::f32, Shape{1, 4, 3, 3});
+        auto d2 = std::make_shared<Parameter>(element::f32, Shape{1, 4, 3, 3});
+        auto f1 = std::make_shared<Parameter>(element::f32, Shape{4, 2, 3, 3});
+        auto f2 = std::make_shared<Parameter>(element::f32, Shape{2, 2, 2, 3, 3});
+        Output<Node> in1 = d1, in2 = d2;
+        CoordinateDiff pads{0, 0};
+        if (!fused) {
+            auto pad_c = Constant::create(element::i64, Shape{4}, {0, 0, 1, 1});
+            in1 = std::make_shared<ov::op::v12::Pad>(d1, pad_c, pad_c, op::PadMode::CONSTANT);
+            in2 = std::make_shared<ov::op::v12::Pad>(d2, pad_c, pad_c, op::PadMode::CONSTANT);
+            pads = {2, 2};
+        }
+        return std::make_shared<Model>(OutputVector{make_backprop_conv(false, in1, f1, {2, 2}, pads, pads),
+                                                    make_backprop_conv(true, in2, f2, {2, 2}, pads, pads)},
+                                       ParameterVector{d1, d2, f1, f2});
+    };
+    model = build(false);
+    model_ref = build(true);
+    manager.register_pass<ov::pass::CommonOptimizations>();
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ACCURACY);
+}
