@@ -55,10 +55,12 @@ ov::OutputVector qlinear_conv(const ov::frontend::onnx::Node& node) {
                                                      std::make_shared<v0::Convert>(x_zero_point, ov::element::f32),
                                                      1,
                                                      node)[0];
+    // QLinearConv weight quantization parameters are
+    // defined per output channel (axis 0).
     w = ai_onnx::opset_13::detail::dequantize_linear(w,
                                                      w_scale,
                                                      std::make_shared<v0::Convert>(w_zero_point, ov::element::f32),
-                                                     1,
+                                                     0,
                                                      node)[0];
 
     if (!ov::op::util::is_null(B)) {
