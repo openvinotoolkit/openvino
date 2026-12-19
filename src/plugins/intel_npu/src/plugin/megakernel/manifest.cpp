@@ -536,6 +536,18 @@ Manifest parseManifest(const std::string& source) {
                 for (const auto& stage : array(key(item.value(), "stages", pf), pf + ".stages")) {
                     unusedStages.insert(text(stage, pf + ".stages"));
                 }
+            } else if (name == "long_rope") {
+                Manifest::LongRope lr;
+                lr.from = u32(key(item.value(), "from", pf), pf + ".from");
+                lr.table = text(key(item.value(), "table", pf), pf + ".table");
+                lr.file = text(key(item.value(), "file", pf), pf + ".file");
+                if (lr.from == 0 || lr.from >= m.maxSeq) {
+                    bad(pf + ".from", "must be 1..max_seq - 1");
+                }
+                if (!safeFileName(lr.file)) {
+                    bad(pf + ".file", "is not a plain file name");
+                }
+                m.longRope = std::move(lr);
             } else if (name == "decode_alt") {
                 altStage = text(key(item.value(), "stage", pf), pf + ".stage");
                 altFrom = u32(key(item.value(), "from", pf), pf + ".from");
@@ -578,8 +590,8 @@ Manifest parseManifest(const std::string& source) {
                 }
             } else {
                 bad(pf,
-                    "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap, kv_ring, decode_alt and "
-                    "prefill_full are)");
+                    "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap, kv_ring, decode_alt, "
+                    "long_rope and prefill_full are)");
             }
         }
     }
@@ -638,6 +650,9 @@ Manifest parseManifest(const std::string& source) {
 
     if (m.decodeAlt && m.embedWidth != 0) {
         bad("pipeline.decode_alt", "is not supported with embeddings");
+    }
+    if (m.longRope && m.embedWidth != 0) {
+        bad("pipeline.long_rope", "is not supported with embeddings (the session replays the token ids)");
     }
 
     // One buffer per name across the kernels: a name keeps one role and one size.
@@ -715,6 +730,23 @@ Manifest parseManifest(const std::string& source) {
     for (const auto& f : names) {
         if (!safeFileName(f) || !files.insert(f).second) {
             bad("package", "unsafe or duplicate file name \"" + f + "\"");
+        }
+    }
+    if (m.longRope) {
+        const auto& lr = *m.longRope;
+        if (files.count(lr.file) != 0) {
+            bad("pipeline.long_rope.file", "is a file of the package's own");
+        }
+        if (m.globals.count(lr.table) == 0) {
+            bad("pipeline.long_rope.table", "is not a global of the kernels");
+        }
+        for (const auto* k : m.kernels()) {
+            const auto slot = std::find_if(k->params.begin(), k->params.end(), [&](const ParamDesc& d) {
+                return d.name == lr.table;
+            });
+            if (slot == k->params.end() || slot->role != ParamRole::Global) {
+                bad("pipeline.long_rope.table", "kernel " + k->name + " has no global " + lr.table);
+            }
         }
     }
     return m;

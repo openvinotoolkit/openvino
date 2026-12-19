@@ -205,6 +205,24 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
         }
     }
     loadWeights(directory);
+    if (m.longRope) {
+        const auto& lr = *m.longRope;
+        const auto bytes = m.globals.at(lr.table);
+        std::error_code ec;
+        const auto size = fs::file_size(directory / lr.file, ec);
+        OPENVINO_ASSERT(!ec, "Megakernel: missing package file ", (directory / lr.file).string());
+        OPENVINO_ASSERT(size == bytes,
+                        "Megakernel: ",
+                        (directory / lr.file).string(),
+                        ": ",
+                        size,
+                        " B, the table ",
+                        lr.table,
+                        " is ",
+                        bytes);
+        m_longRope = allocateZeroed(bytes);
+        readAt(directory / lr.file, 0, bytes, m_longRope);
+    }
 
     std::map<std::string, std::uint64_t> scratchBytes;
     for (const auto* kernel : m.kernels()) {

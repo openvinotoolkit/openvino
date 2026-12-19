@@ -330,6 +330,27 @@ TEST(MegakernelManifestKinds, ADecodeAltIsRefusedByTheNameOfTheField) {
     EXPECT_THAT(parse(R"("name":"decode_alt")", R"("name":"decode")"), HasSubstr("decode_alt must be a kernel"));
 }
 
+TEST(MegakernelManifestKinds, LongRopeIsRead) {
+    const Manifest m = parseManifest(longRopeFixtureJson());
+    ASSERT_TRUE(m.longRope.has_value());
+    EXPECT_EQ(m.longRope->from, 6u);
+    EXPECT_EQ(m.longRope->table, "embed");
+    EXPECT_EQ(m.longRope->file, "rope_long.bin");
+}
+
+TEST(MegakernelManifestKinds, ALongRopeIsRefusedByTheNameOfTheField) {
+    const auto parse = [](const std::string& from, const std::string& to) {
+        return refusal([&] {
+            parseManifest(replaceFirst(longRopeFixtureJson(), from, to));
+        });
+    };
+    EXPECT_THAT(parse(R"("from":6)", R"("from":0)"), HasSubstr("pipeline.long_rope.from: must be 1..max_seq - 1"));
+    EXPECT_THAT(parse(R"("from":6)", R"("from":16)"), HasSubstr("pipeline.long_rope.from"));
+    EXPECT_THAT(parse(R"("table":"embed")", R"("table":"nope")"), HasSubstr("is not a global of the kernels"));
+    EXPECT_THAT(parse(R"("file":"rope_long.bin")", R"("file":"../rope.bin")"), HasSubstr("is not a plain file name"));
+    EXPECT_THAT(parse(R"("file":"rope_long.bin")", R"("file":"globals.bin")"), HasSubstr("package's own"));
+}
+
 TEST(MegakernelManifestKinds, PagedColumnsWithDifferentPagesAreRefusedByName) {
     const auto json = replaceFirst(pagedKindsFixtureJson(),
                                    R"("kind":"B","pages":{"page":4,"max_pages":4)",

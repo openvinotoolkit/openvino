@@ -281,6 +281,22 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
         m_kernels.push_back(bindKernel(package, m.decodeAlt->kernel, tables, m_ones, m_io, allocate));
         m_kernels.back().compiled = package.decodeAltKernel();
     }
+    if (m.longRope) {
+        for (std::size_t k = 0; k < m_kernels.size(); ++k) {
+            const auto& params = m_kernels[k].desc->params;
+            for (std::size_t i = 0; i < params.size(); ++i) {
+                if (params[i].name == m.longRope->table) {
+                    m_ropeSlots.push_back({k, i + 1, m_kernels[k].params[i + 1]});  // params[0] is the config block
+                }
+            }
+        }
+    }
+}
+
+void TableContract::useLongRope(bool on) {
+    for (const auto& s : m_ropeSlots) {
+        m_kernels[s.kernel].params[s.slot] = on ? m_package.longRopeTable() : s.shortTable;
+    }
 }
 
 bool TableContract::stateHolds(std::size_t pos, std::size_t ringHigh) const {

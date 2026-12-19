@@ -57,6 +57,9 @@ void Session::seek(std::size_t pos) {
                     " (a seek only goes back)");
     OPENVINO_ASSERT(canRewindTo(pos), "Megakernel: seek to ", pos, ": the state of this model cannot be rewound");
     m_position = pos;
+    if (manifest().longRope) {
+        m_history.resize(pos);
+    }
 }
 
 void Session::reset() {
@@ -65,6 +68,31 @@ void Session::reset() {
     m_contract->reset();
     m_position = 0;
     m_ringHigh = 0;
+    if (manifest().longRope) {
+        m_longRope = false;
+        m_history.clear();
+        m_contract->useLongRope(false);
+    }
+}
+
+void Session::expectLength(std::size_t end) {
+    const auto& lr = manifest().longRope;
+    if (lr && !m_longRope && end > lr->from) {
+        enterLongRope();
+    }
+}
+
+void Session::enterLongRope() {
+    OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(),
+                    "Megakernel: the session is poisoned by an earlier device error; create a new request");
+    m_longRope = true;
+    m_contract->useLongRope(true);
+    // The tokens held were cached with the short table: run them again, from position 0, state only.
+    const std::size_t chunk = m_contract->maxStepTokens();
+    for (std::size_t first = 0; first < m_position; first += chunk) {
+        const std::size_t count = std::min(chunk, m_position - first);
+        run(m_contract->prepare(StepInput(m_history.data() + first), count, first, false));
+    }
 }
 
 void Session::check(const StepInput& input, std::size_t n, std::size_t pos) const {
@@ -106,6 +134,7 @@ void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float
 }
 
 void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits) {
+    expectLength(pos + n);
     const std::size_t kernel = m_contract->prepare(input, n, pos, logits != nullptr);
     m_ringHigh = std::max(m_ringHigh, pos + n);  // before the launch: a failed launch may have written too
     run(kernel);
@@ -118,6 +147,9 @@ void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, f
         }
     }
     m_position = pos + n;
+    if (manifest().longRope) {
+        m_history.insert(m_history.end(), input.tokens, input.tokens + n);
+    }
 }
 
 void Session::run(std::size_t kernel) {

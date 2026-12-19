@@ -325,5 +325,22 @@ TEST(MegakernelPackage, TheDecodeAltKernelIsCompiledAndItsFileIsRequired) {
     EXPECT_EQ(loaded.device->kernels, (std::vector<std::string>{"decode", "prefill", "decode_alt"}));
 }
 
+TEST(MegakernelPackage, TheLongRopeFileIsRequiredAndHasTheSizeOfItsTable) {
+    TempPackage dir(longRopeFixtureJson());
+    EXPECT_THAT(refusal([&] {
+                    load(dir);
+                }),
+                HasSubstr("missing package file"));
+    dir.write("rope_long.bin", std::string(63, 'x'));
+    EXPECT_THAT(refusal([&] {
+                    load(dir);
+                }),
+                HasSubstr("63 B, the table embed is 64"));
+    dir.write("rope_long.bin", std::string(64, 'x'));
+    const auto loaded = load(dir);
+    ASSERT_NE(loaded.package->longRopeTable(), nullptr);
+    EXPECT_EQ(static_cast<const char*>(loaded.package->longRopeTable())[63], 'x');
+}
+
 }  // namespace
 }  // namespace intel_npu::megakernel::test

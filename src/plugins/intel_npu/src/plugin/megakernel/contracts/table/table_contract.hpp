@@ -78,6 +78,8 @@ public:
     bool stateHolds(std::size_t pos, std::size_t ringHigh) const;
     // A new conversation: the KV pages and every other state are zeroed.
     void reset();
+    // pipeline.long_rope: the kernels read the long table (on) or the one of the weights (off).
+    void useLongRope(bool on);
 
     // The prefill kernel only fills the state: the last token of a step that has the logits goes through decode.
     bool prefillKvOnly() const;
@@ -119,6 +121,12 @@ private:
     void* m_ones = nullptr;                 // f16 1.0, for the kernels' `ones` parameters
     std::map<std::string, void*> m_io;      // the session's buffers the host reads or writes: tokens, logits
     std::vector<BoundKernel> m_kernels;
+    struct RopeSlot {
+        std::size_t kernel;  // index in m_kernels
+        std::size_t slot;    // index in its params
+        void* shortTable;
+    };
+    std::vector<RopeSlot> m_ropeSlots;  // where the kernels take the table pipeline.long_rope replaces
     // The soft-capped value of every f16 bit pattern, when the logits are f16 and soft-capped: one lookup per logit
     // instead of a tanh (a vocabulary is up to 262144 logits per token). Empty otherwise.
     std::vector<float> m_softcapOfHalf;

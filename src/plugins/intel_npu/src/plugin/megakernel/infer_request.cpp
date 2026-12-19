@@ -61,6 +61,7 @@ void InferRequest::run(Session& session,
                         " and cannot be rewound to it");
         session.seek(pos0);
     }
+    session.expectLength(pos0 + n);
     const auto chunk = session.maxStepTokens();
     std::size_t done = 0;
     while (n - done > chunk) {  // a prompt longer than one prefill launch: the earlier chunks only fill the caches

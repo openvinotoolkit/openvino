@@ -133,6 +133,14 @@ inline std::string headerKindFixtureJson() {
     return json;
 }
 
+// The one-table fixture with pipeline.long_rope: from position 6 on the global embed is the file rope_long.bin.
+inline std::string longRopeFixtureJson() {
+    return replaceFirst(
+        fixtureJson(),
+        R"("kernels":{)",
+        R"("pipeline":{"type":"llm","long_rope":{"from":6,"table":"embed","file":"rope_long.bin"}},"kernels":{)");
+}
+
 // The one-table fixture with a third kernel, decode_alt (the decode kernel under another name), that decode steps from
 // position 8 on run.
 inline std::string decodeAltFixtureJson() {

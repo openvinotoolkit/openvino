@@ -47,6 +47,10 @@ public:
     }
     // A weight of a layer (layer < 0: a global).
     std::uint8_t* weight(int layer, const std::string& name) const;
+    // The long table of pipeline.long_rope; null without it.
+    void* longRopeTable() const {
+        return m_longRope;
+    }
     void* scratch(const std::string& name) const;
     // Device memory, zeroed.
     void* allocateZeroed(std::uint64_t bytes);
@@ -83,6 +87,7 @@ private:
     std::map<std::pair<int, std::string>, std::uint8_t*> m_weights;
     std::vector<std::uint8_t*> m_weightPointers;  // per Manifest::weights entry
     std::map<std::string, void*> m_scratch;
+    void* m_longRope = nullptr;
     std::mutex m_launchMutex;
     std::atomic<bool> m_unsafe{false};
 };

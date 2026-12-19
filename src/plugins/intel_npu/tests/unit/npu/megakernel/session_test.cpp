@@ -771,5 +771,92 @@ TEST(MegakernelSessionDecodeAlt, TheLastTokenOfAStepThatOnlyFillsTheStateIsDecod
     EXPECT_EQ(loaded.device->launches.back().kernel, "decode_alt");
 }
 
+// ---- pipeline.long_rope: from position 6 on the kernels read rope_long.bin (every byte 0x5A) in place of the global embed
+
+class MegakernelLongRope : public ::testing::Test {
+protected:
+    void SetUp() override {
+        dir = std::make_unique<TempPackage>(longRopeFixtureJson());
+        dir->write("rope_long.bin", std::string(64, static_cast<char>(0x5A)));
+        loaded = load(*dir);
+        session = std::make_unique<Session>(loaded.package);
+    }
+    MockDevice& device() {
+        return *loaded.device;
+    }
+    void fill(std::size_t n, std::size_t pos) {
+        const auto tokens = ids(static_cast<std::uint32_t>(pos), n);
+        session->fill(tokens.data(), n, pos);
+    }
+    // Whether launch `i` was given the long table (params: the config, the layer table, then the global embed).
+    bool longTable(std::size_t i) {
+        return static_cast<const std::uint8_t*>(device().launches.at(i).params.at(2))[0] == 0x5A;
+    }
+
+    std::unique_ptr<TempPackage> dir;
+    Loaded loaded;
+    std::unique_ptr<Session> session;  // last: it goes before the package
+};
+
+TEST_F(MegakernelLongRope, ASequenceThatStaysShortReadsTheTableOfTheWeights) {
+    fill(4, 0);
+    fill(2, 4);  // 6 tokens: not more than `from`
+    ASSERT_EQ(device().launches.size(), 2u);
+    EXPECT_FALSE(longTable(0));
+    EXPECT_FALSE(longTable(1));
+}
+
+TEST_F(MegakernelLongRope, ALengthKnownUpFrontSwitchesTheTableBeforeTheFirstToken) {
+    session->expectLength(8);
+    fill(4, 0);
+    ASSERT_EQ(device().launches.size(), 1u) << "nothing to run again";
+    EXPECT_TRUE(longTable(0));
+}
+
+TEST_F(MegakernelLongRope, ASequenceThatGrowsPastItRunsTheTokensHeldAgainWithTheLongTable) {
+    fill(4, 0);
+    fill(4, 4);  // 8 tokens: past 6
+    ASSERT_EQ(device().launches.size(), 3u);
+    EXPECT_FALSE(longTable(0));
+    EXPECT_TRUE(longTable(1)) << "the run again";
+    EXPECT_EQ(device().launches[1].config.at(kPositionWord), 0u);
+    EXPECT_EQ(device().launches[1].config.at(kNTokensWord), 4u);
+    EXPECT_EQ(device().launches[1].tokens, ids(0, 4)) << "the tokens of the first step";
+    EXPECT_TRUE(longTable(2));
+    EXPECT_EQ(device().launches[2].config.at(kPositionWord), 4u);
+    EXPECT_EQ(session->position(), 8u);
+}
+
+TEST_F(MegakernelLongRope, TheTokensHeldAreRunAgainInLaunchesOfAtMostTheTokenBuffer) {
+    fill(4, 0);
+    fill(2, 4);
+    fill(1, 6);  // 7 tokens: past 6, six held: a launch of 4 and one of 2
+    ASSERT_EQ(device().launches.size(), 5u);
+    EXPECT_EQ(device().launches[2].config.at(kPositionWord), 0u);
+    EXPECT_EQ(device().launches[2].config.at(kNTokensWord), 4u);
+    EXPECT_EQ(device().launches[3].config.at(kPositionWord), 4u);
+    EXPECT_EQ(device().launches[3].config.at(kNTokensWord), 2u);
+    EXPECT_EQ(device().launches[4].kernel, "decode");
+    EXPECT_EQ(device().launches[4].config.at(kPositionWord), 6u);
+    EXPECT_TRUE(longTable(4));
+}
+
+TEST_F(MegakernelLongRope, ASeekBackKeepsTheLongTableAndAResetGoesBackToTheShortOne) {
+    session->expectLength(8);
+    fill(4, 0);
+    fill(4, 4);
+    session->seek(2);
+    fill(1, 2);
+    EXPECT_TRUE(longTable(device().launches.size() - 1)) << "the cache of the first 2 tokens was made with the long table";
+    session->reset();
+    fill(1, 0);
+    EXPECT_FALSE(longTable(device().launches.size() - 1));
+    fill(4, 1);
+    fill(2, 5);  // 7 tokens: crosses again, from a fresh history
+    const auto& last = device().launches.back();
+    EXPECT_EQ(last.config.at(kPositionWord), 5u);
+    EXPECT_TRUE(longTable(device().launches.size() - 1));
+}
+
 }  // namespace
 }  // namespace intel_npu::megakernel::test

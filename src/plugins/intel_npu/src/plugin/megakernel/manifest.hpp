@@ -149,6 +149,14 @@ struct Manifest {
         std::uint32_t from = 0;
     };
     std::optional<DecodeAlt> decodeAlt;
+    // pipeline.long_rope: a sequence of more than `from` tokens reads the global `table` from the package file `file`
+    // (the long RoPE factors) instead of the one in the weights
+    struct LongRope {
+        std::uint32_t from = 0;
+        std::string table;
+        std::string file;
+    };
+    std::optional<LongRope> longRope;
     // Every kernel the plugin launches: decode, prefill, and the alternative decode when there is one.
     std::vector<const KernelDesc*> kernels() const {
         std::vector<const KernelDesc*> all{&decode, &prefill};
