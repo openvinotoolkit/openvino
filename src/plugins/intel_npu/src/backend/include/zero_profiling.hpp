@@ -96,25 +96,32 @@ extern template std::vector<uint8_t> ProfilingQuery::getData<uint8_t>() const;
 using NpuInferStatistics = std::vector<ov::ProfilingInfo>;
 
 struct NpuInferProfiling final {
-    explicit NpuInferProfiling(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, ov::log::Level loglevel);
+    NpuInferProfiling(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+                      ov::log::Level loglevel,
+                      size_t command_list_count);
     NpuInferProfiling(const NpuInferProfiling&) = delete;
     NpuInferProfiling& operator=(const NpuInferProfiling&) = delete;
     NpuInferProfiling(NpuInferProfiling&&) = delete;
     NpuInferProfiling& operator=(NpuInferProfiling&&) = delete;
 
+    uint64_t* start_timestamp(size_t command_list_index) const;
+    uint64_t* end_timestamp(size_t command_list_index) const;
+
+    /// @brief Records one sample spanning the earliest start to the latest end of all command lists.
     void sampleNpuTimestamps();
     NpuInferStatistics getNpuInferStatistics() const;
 
     ~NpuInferProfiling();
 
-    /// Buffers allocated by ZE driver
-    void* npu_ts_infer_start = 0;
-    void* npu_ts_infer_end = 0;
-
 private:
+    int64_t timestampDelta(uint64_t from, uint64_t to) const;
+
     std::shared_ptr<ZeroInitStructsHolder> _init_structs;
     ov::log::Level _loglevel;
     Logger _logger;
+    size_t _command_list_count;
+    /// Start and end slots for every command list, allocated by the ZE driver
+    void* _timestamps = nullptr;
     ze_device_properties_t _dev_properties = {};
     int64_t _npu_infer_stats_min_cc = LLONG_MAX;
     int64_t _npu_infer_stats_max_cc = 0;

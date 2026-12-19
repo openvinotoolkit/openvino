@@ -74,8 +74,9 @@ void Pipeline::configure_profiling() {
     if (_config.get<PROFILING_TYPE>() == ov::intel_npu::ProfilingType::INFER) {
         if (perf_count_enabled) {
             _logger.debug("IPipeline - profiling type == ov::intel_npu::ProfilingType::INFER");
-            _npu_profiling =
-                std::make_shared<zeroProfiling::NpuInferProfiling>(_init_structs, _config.get<LOG_LEVEL>());
+            _npu_profiling = std::make_shared<zeroProfiling::NpuInferProfiling>(_init_structs,
+                                                                                _config.get<LOG_LEVEL>(),
+                                                                                std::max<size_t>(_batch_size, 1));
             if (compiled_with_profiling.value_or(false)) {
                 _logger.warning("IPipeline - model was compiled with layer profiling enabled, but the current "
                                 "profiling type is 'INFER'");
@@ -236,7 +237,7 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
         /// append timestamp command if feature was activated
         if (_npu_profiling != nullptr) {
             _command_lists.at(i)->appendBarrier();
-            _command_lists.at(i)->appendNpuTimestamp(reinterpret_cast<uint64_t*>(_npu_profiling->npu_ts_infer_start));
+            _command_lists.at(i)->appendNpuTimestamp(_npu_profiling->start_timestamp(i));
         }
 
         _command_lists.at(i)->appendGraphExecute(static_cast<ze_graph_handle_t>(_graph->get_handle()),
@@ -245,7 +246,7 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
         /// append timestamp command if feature was activated
         if (_npu_profiling != nullptr) {
             _command_lists.at(i)->appendBarrier();
-            _command_lists.at(i)->appendNpuTimestamp(reinterpret_cast<uint64_t*>(_npu_profiling->npu_ts_infer_end));
+            _command_lists.at(i)->appendNpuTimestamp(_npu_profiling->end_timestamp(i));
         }
 
         if (_run_inferences_sequentially) {
@@ -327,10 +328,10 @@ void Pipeline::pull() {
         } else {
             _events.at(i)->hostSynchronize();
         }
-        /// sample npu timestamps if feature was activated
-        if (_npu_profiling != nullptr) {
-            _npu_profiling->sampleNpuTimestamps();
-        }
+    }
+
+    if (_npu_profiling != nullptr && !_command_lists.empty()) {
+        _npu_profiling->sampleNpuTimestamps();
     }
 
     _logger.debug("pull - completed");
