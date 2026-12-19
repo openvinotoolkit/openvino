@@ -32,6 +32,7 @@ if(ENABLE_INTEL_NPU_MEGAKERNEL)
         $<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>)
     set(OV_NPU_UNIT_TEST_MEGAKERNEL_OBJECT_FILES
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/logits_epilogue.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/session.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/table/table_contract.cpp

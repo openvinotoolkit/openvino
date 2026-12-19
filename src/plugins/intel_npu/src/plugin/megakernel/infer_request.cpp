@@ -50,7 +50,8 @@ void InferRequest::run(Session& session,
                        const std::function<StepInput(std::size_t first, std::size_t count)>& input,
                        std::size_t n,
                        std::size_t pos0,
-                       float* logits) {
+                       float* logits,
+                       std::size_t vocab) {
     const std::size_t length = session.position();
     if (pos0 != length) {
         OPENVINO_ASSERT(pos0 < length && session.canRewindTo(pos0),
@@ -68,7 +69,7 @@ void InferRequest::run(Session& session,
         session.fill(input(done, chunk), chunk, pos0 + done);
         done += chunk;
     }
-    session.eval(input(done, n - done), n - done, pos0 + done, logits);
+    session.eval(input(done, n - done), n - done, pos0 + done, logits, vocab);
 }
 
 void InferRequest::checkTextPositions(std::size_t pos0, std::size_t n) const {
@@ -132,16 +133,7 @@ void InferRequest::infer() {
     const std::size_t modelVocab = m_compiledModel->modelVocab();
     const std::size_t vocab = modelVocab != 0 ? modelVocab : manifest.vocab;
     out->set_shape(ov::Shape{1, 1, vocab});
-    // the package's padded rows past the model's vocabulary are computed into a buffer of their own and dropped
-    if (vocab != manifest.vocab) {
-        m_padded.resize(manifest.vocab);
-    }
-    auto* logits = vocab != manifest.vocab ? m_padded.data() : static_cast<float*>(out->data());
-    const auto trim = [&] {
-        if (vocab != manifest.vocab) {
-            std::copy_n(m_padded.data(), vocab, static_cast<float*>(out->data()));
-        }
-    };
+    auto* logits = static_cast<float*>(out->data());
 
     if (!embeds) {
         const auto* ids = static_cast<const std::int64_t*>(input->data());
@@ -156,8 +148,8 @@ void InferRequest::infer() {
             },
             n,
             pos0,
-            logits);
-        trim();
+            logits,
+            vocab);
         return;
     }
     const std::size_t width = manifest.embedWidth;
@@ -181,8 +173,8 @@ void InferRequest::infer() {
         },
         n,
         pos0,
-        logits);
-    trim();
+        logits,
+        vocab);
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {

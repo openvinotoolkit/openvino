@@ -431,6 +431,21 @@ TEST_F(MegakernelSession, ASHAVEThatDoesNotReportSuccessPoisonsTheSessionOnly) {
         << "another session still runs";
 }
 
+TEST_F(MegakernelSession, OnlyTheLogitsTheModelHasAreReadAndChecked) {
+    device().logits[7] = std::numeric_limits<float>::quiet_NaN();  // a row of padding
+    std::vector<float> logits(kVocab, -1.0f);
+    const std::vector<std::uint32_t> one{1};
+    EXPECT_EQ(refusal([&] {
+                  session->eval(one.data(), 1, 0, logits.data(), kVocab - 2);
+              }),
+              kNoException);
+    for (std::size_t i = 0; i + 2 < kVocab; ++i) {
+        EXPECT_EQ(logits[i], device().logits[i]) << i;
+    }
+    EXPECT_EQ(logits[kVocab - 2], -1.0f) << "nothing is written past the count";
+    EXPECT_EQ(logits[kVocab - 1], -1.0f);
+}
+
 TEST_F(MegakernelSession, ANonFiniteLogitPoisonsTheSession) {
     device().logits[3] = std::numeric_limits<float>::quiet_NaN();
     std::vector<float> logits(kVocab);

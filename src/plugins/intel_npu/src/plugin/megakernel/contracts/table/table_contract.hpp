@@ -14,6 +14,7 @@
 #include "megakernel/contracts/table/kv_directory.hpp"
 #include "megakernel/contracts/table/kv_pool.hpp"
 #include "megakernel/graph_device.hpp"
+#include "megakernel/logits_epilogue.hpp"
 #include "megakernel/manifest.hpp"
 #include "megakernel/package.hpp"
 
@@ -95,9 +96,9 @@ public:
     void armStatus(std::size_t kernel);
     // After the launch: throws when a SHAVE did not report success.
     void verifyStatus(std::size_t kernel) const;
-    // The logits the launch of `kernel` wrote, as floats (logitsRows of them, soft-capped when the package says so);
-    // throws when one is not finite.
-    void readLogits(std::size_t kernel, float* logits) const;
+    // The first `count` logits the launch of `kernel` wrote (at most logitsRows), as floats, soft-capped when the
+    // package says so; throws when one is not finite.
+    void readLogits(std::size_t kernel, float* logits, std::size_t count) const;
 
 private:
     static constexpr std::size_t kDecode = 0;
@@ -127,9 +128,7 @@ private:
         void* shortTable;
     };
     std::vector<RopeSlot> m_ropeSlots;  // where the kernels take the table pipeline.long_rope replaces
-    // The soft-capped value of every f16 bit pattern, when the logits are f16 and soft-capped: one lookup per logit
-    // instead of a tanh (a vocabulary is up to 262144 logits per token). Empty otherwise.
-    std::vector<float> m_softcapOfHalf;
+    LogitsEpilogue m_epilogue;
 };
 
 }  // namespace intel_npu::megakernel

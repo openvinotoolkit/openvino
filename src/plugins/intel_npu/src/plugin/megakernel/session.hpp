@@ -52,14 +52,15 @@ public:
 
     // `n` tokens at `pos`, which must be the position of the session; the state only, no logits.
     void fill(const StepInput& input, std::size_t n, std::size_t pos);
-    // The same, and the logits of the last token (vocab floats) in `logits`. A package whose prefill kernel only fills
-    // the state takes the last token through decode.
-    void eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits);
+    // The same, and the first `count` logits of the last token in `logits` (the model's vocabulary, which may be fewer
+    // than the kernel writes). A package whose prefill kernel only fills the state takes the last token through decode.
+    static constexpr std::size_t kAllLogits = static_cast<std::size_t>(-1);
+    void eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count = kAllLogits);
 
 private:
     void* allocate(std::uint64_t bytes);
     void check(const StepInput& input, std::size_t n, std::size_t pos) const;
-    void evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits);
+    void evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count);
     void enterLongRope();
     void run(std::size_t kernel);
 

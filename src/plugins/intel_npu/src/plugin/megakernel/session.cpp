@@ -119,28 +119,28 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
 
 void Session::fill(const StepInput& input, std::size_t n, std::size_t pos) {
     check(input, n, pos);
-    evaluate(input, n, pos, nullptr);
+    evaluate(input, n, pos, nullptr, 0);
 }
 
-void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits) {
+void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
     check(input, n, pos);
     OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");
     if (n > 1 && m_contract->prefillKvOnly()) {
-        evaluate(input, n - 1, pos, nullptr);
-        evaluate(input.from(n - 1, manifest().embedWidth), 1, pos + n - 1, logits);
+        evaluate(input, n - 1, pos, nullptr, 0);
+        evaluate(input.from(n - 1, manifest().embedWidth), 1, pos + n - 1, logits, count);
         return;
     }
-    evaluate(input, n, pos, logits);
+    evaluate(input, n, pos, logits, count);
 }
 
-void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits) {
+void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
     expectLength(pos + n);
     const std::size_t kernel = m_contract->prepare(input, n, pos, logits != nullptr);
     m_ringHigh = std::max(m_ringHigh, pos + n);  // before the launch: a failed launch may have written too
     run(kernel);
     if (logits) {
         try {
-            m_contract->readLogits(kernel, logits);
+            m_contract->readLogits(kernel, logits, count);
         } catch (...) {
             m_failed = true;  // the state has moved on on the device
             throw;
