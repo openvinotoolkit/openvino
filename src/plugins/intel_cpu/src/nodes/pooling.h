@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,10 +13,11 @@
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "node.h"
-#include "nodes/executors/pooling_descriptors.hpp"
+#include "nodes/executors/pooling.hpp"
 #include "nodes/node_config.h"
 #include "oneapi/dnnl/dnnl.hpp"
 #include "openvino/core/node.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
 
 namespace ov::intel_cpu::node {
@@ -45,10 +47,49 @@ protected:
     void toNumaNodeImpl(int numaNodeID) override;
 
 private:
-    void setPostOps(dnnl::primitive_attr& attr);
+    // Graph copies retain the PortDesc objects until finalization, even when graph filtering compacts its list.
+    struct PoolingDescriptor {
+        NodeConfig config;
+        impl_desc_type requestedImpl;
+    };
 
-    PoolingPorts getPoolingPorts() const;
-    PoolingShapeInfer getPoolingShapeInfer();
+    static bool supportsPoolingIndicesKernel(const ov::Shape& kernel);
+    bool canFusePooling(ov::element::Type dstType,
+                        bool perTensor,
+                        const std::vector<float>& outputScale,
+                        const std::vector<float>& outputShift) const;
+    Shape selectionInput() const;
+#if defined(OV_CPU_WITH_ACL)
+    bool supportsAclProposal(const Shape& srcShape,
+                             const ov::element::Type& srcPrecision,
+                             const ov::element::Type& dstPrecision) const;
+    PoolingDescriptor blockedProposal(LayoutType layout,
+                                      ov::element::Type src,
+                                      ov::element::Type dst,
+                                      impl_desc_type requested) const;
+    static bool promoteAvgPool(const PoolingAttrs& attrs, const ov::element::Type& srcPrecision);
+#endif
+
+    std::vector<PoolingDescriptor> discoverPoolingDescriptors();
+    std::vector<PoolingDescriptor> discoverDnnl(const Shape& dummyInput,
+                                                ov::element::Type src,
+                                                ov::element::Type dst,
+                                                ov::element::Type fusedPrecision);
+    const PoolingDescriptor& findPoolingDescriptor(const NodeConfig& selected) const;
+    std::optional<NodeConfig> finalizePoolingDescriptor(const NodeConfig& current, const NodeConfig& proposed);
+    impl_desc_type preparePoolingExecutor(MemoryArgs memory);
+
+    static bool isDnnlDescriptor(const MemoryDesc& src);
+    static MemoryDescArgs graphDescriptors(const NodeConfig& config);
+    static void setEffectiveAttributes(PoolingAttrs& attrs, const Shape& inShape, const Shape& outShape);
+    static dnnl::algorithm poolingAlgorithm(const PoolingAttrs& attrs);
+    void normalizeDilation(PoolingAttrs& attrs) const;
+    PoolingAttrs dnnlDiscoveryAttrs(const Shape& dummyInput) const;
+    dnnl::pooling_forward::primitive_desc makeDnnlDescriptor(const MemoryDescArgs& descs,
+                                                             const Shape& dummyInput,
+                                                             PoolingAttrs attrs);
+    Shape inferPoolingShape(const Shape& input, PoolingAttrs& attrs);
+    void setPostOps(dnnl::primitive_attr& attr);
 
     PoolingAttrs poolingAttrs;
     std::vector<PoolingDescriptor> poolingDescriptors;
