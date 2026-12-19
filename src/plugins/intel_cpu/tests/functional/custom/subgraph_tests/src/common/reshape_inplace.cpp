@@ -7,9 +7,16 @@
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/floor_mod.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/gather_nd.hpp"
 #include "openvino/op/mvn.hpp"
+#include "openvino/op/normalize_l2.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/transpose.hpp"
 
 namespace ov {
 namespace test {
@@ -141,6 +148,137 @@ protected:
 TEST_F(InPlaceReshapeShareInputCheck, smoke_CPU_InPlaceReshapeShareInputCheck) {
     run();
 }
+
+/* Case 3:
+ * Subgraph
+ *
+ *        constant   constant
+ *              \     /
+ *              GatherND
+ *                 |
+ *             Transpose          (converted to an in-place Reshape on CPU)
+ *              /      \
+ *    param    /      Reshape
+ *        \   /          |
+ *       Gather       <writer>    (FloorMod / Add / NormalizeL2, runs in place)
+ *          |            |
+ *       Convert      Reshape
+ *          |            |     param
+ *          |          Gather <--'
+ *          |            |
+ *          |         Convert
+ *           \          /
+ *             Concat         (reader first, so it gets the lower exec index)
+ *               |
+ *             result
+ *
+ *  Everything except the two Gathers is constant, so the in-place writer runs once in
+ *  compile_model, before any non-constant node. The first Gather has a lower exec index
+ *  than the writer, but it actually runs later and reads the same buffer, so the in-place
+ *  conflict resolver must still give the writer its own copy.
+ *  See https://github.com/openvinotoolkit/openvino/issues/40894
+ */
+
+enum class ConstInPlaceWriter { FloorModI32, AddF32, NormalizeL2F32 };
+
+class ConstantInPlaceWriterBeforeReaderCheck : public testing::WithParamInterface<ConstInPlaceWriter>,
+                                               public SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ConstInPlaceWriter>& obj) {
+        switch (obj.param) {
+        case ConstInPlaceWriter::FloorModI32:
+            return "FloorMod_i32";
+        case ConstInPlaceWriter::AddF32:
+            return "Add_f32";
+        case ConstInPlaceWriter::NormalizeL2F32:
+            return "NormalizeL2_f32";
+        }
+        return "unknown";
+    }
+
+protected:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        configuration.insert({ov::hint::inference_precision.name(), ov::element::f32});
+        const ov::Shape idxShape = {1};
+        targetStaticShapes = {{idxShape}};
+
+        const auto writerType = GetParam();
+        const bool isInt = writerType == ConstInPlaceWriter::FloorModI32;
+        const auto prc = isInt ? ov::element::i64 : ov::element::f32;
+
+        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, idxShape);
+        auto base = isInt ? ov::op::v0::Constant::create(prc, ov::Shape{1}, {-3})
+                          : ov::op::v0::Constant::create(prc, ov::Shape{1}, {0.5f});
+        auto indices =
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{128, 1, 1}, std::vector<int64_t>(128, 0));
+        auto gatherND = std::make_shared<ov::op::v8::GatherND>(base, indices);  // [128, 1]
+        auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 0});
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(gatherND, order);  // [1, 128]
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+
+        // Non-constant reader of the Transpose output.
+        auto reader =
+            std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v8::Gather>(transpose, param, axis),
+                                                  ov::element::f32);
+
+        // Constant in-place writer on a Reshape of the same buffer.
+        const std::vector<int64_t> writerShape = writerType == ConstInPlaceWriter::NormalizeL2F32
+                                                     ? std::vector<int64_t>{1, 2, 8, 8}
+                                                     : std::vector<int64_t>{8, 16};
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(
+            transpose,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{writerShape.size()}, writerShape),
+            false);
+        std::shared_ptr<ov::Node> writer;
+        switch (writerType) {
+        case ConstInPlaceWriter::FloorModI32:
+            writer =
+                std::make_shared<ov::op::v1::FloorMod>(reshape, ov::op::v0::Constant::create(prc, ov::Shape{}, {4}));
+            break;
+        case ConstInPlaceWriter::AddF32:
+            writer = std::make_shared<ov::op::v1::Add>(reshape, ov::op::v0::Constant::create(prc, ov::Shape{}, {1.0f}));
+            break;
+        case ConstInPlaceWriter::NormalizeL2F32:
+            writer = std::make_shared<ov::op::v0::NormalizeL2>(
+                reshape,
+                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
+                1e-9f,
+                ov::op::EpsMode::ADD);
+            break;
+        }
+        auto flat = std::make_shared<ov::op::v1::Reshape>(
+            writer,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 128}),
+            false);
+        auto writerOut = std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v8::Gather>(flat, param, axis),
+                                                               ov::element::f32);
+
+        // The reader goes first, so it gets the lower exec index.
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{reader, writerOut}, 1);
+        function = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(concat)},
+                                               ov::ParameterVector{param},
+                                               "constant_inplace_writer_before_reader_check");
+    }
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        // Random values would mostly be out of range for Gather, so use a fixed valid index.
+        ov::Tensor tensor{ov::element::i64, targetInputStaticShapes[0]};
+        tensor.data<int64_t>()[0] = 0;
+        inputs.insert({function->inputs()[0].get_node_shared_ptr(), tensor});
+    }
+};
+
+TEST_P(ConstantInPlaceWriterBeforeReaderCheck, CompareWithRefs) {
+    run();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_CPU_ConstantInPlaceWriterBeforeReader,
+                         ConstantInPlaceWriterBeforeReaderCheck,
+                         ::testing::Values(ConstInPlaceWriter::FloorModI32,
+                                           ConstInPlaceWriter::AddF32,
+                                           ConstInPlaceWriter::NormalizeL2F32),
+                         ConstantInPlaceWriterBeforeReaderCheck::getTestCaseName);
 
 }  // namespace test
 }  // namespace ov
