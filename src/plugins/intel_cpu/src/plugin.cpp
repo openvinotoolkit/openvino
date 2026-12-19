@@ -260,11 +260,13 @@ Plugin::Plugin() : deviceFullName(getDeviceFullName()), specialSetup(new CPUSpec
 }
 
 Plugin::~Plugin() {
-    executor_manager()->clear("CPU");
-    executor_manager()->clear("CPUStreamsExecutor");
-    executor_manager()->clear(CALLER_THREAD_STREAMS_EXECUTOR_NAME);
-    executor_manager()->clear("CPUMainStreamExecutor");
-    executor_manager()->clear("CPUCallbackExecutor");
+    // The global executor manager holder may already be destroyed during static teardown.
+    const auto& manager = get_executor_manager();
+    manager->clear("CPU");
+    manager->clear("CPUStreamsExecutor");
+    manager->clear(CALLER_THREAD_STREAMS_EXECUTOR_NAME);
+    manager->clear("CPUMainStreamExecutor");
+    manager->clear("CPUCallbackExecutor");
 }
 
 static bool streamsSet(const ov::AnyMap& config) {
