@@ -406,3 +406,58 @@ TEST_F(LogUtilsFormatTest, logPrintFormat_trace) {
     LOG_TRACE(true, "test", "TRACE");
     EXPECT_TRUE(std::regex_search(printResult, regex));
 }
+
+TEST_F(LogUtilsFormatTest, format_zu) {
+    std::string printResult = "";
+    std::regex regex{"42abc"};
+    ON_CALL(*(HLogger), print(_)).WillByDefault([&](std::stringstream& stream) {
+        printResult = stream.str();
+    });
+    EXPECT_CALL(*(HLogger), print(_)).Times(1);
+    LOG_DEBUG("%zuabc", static_cast<size_t>(42));
+    EXPECT_TRUE(std::regex_search(printResult, regex));
+}
+
+TEST_F(LogUtilsFormatTest, format_lld_llu) {
+    std::string printResult = "";
+    std::regex regex{"-7,9abc"};
+    ON_CALL(*(HLogger), print(_)).WillByDefault([&](std::stringstream& stream) {
+        printResult = stream.str();
+    });
+    EXPECT_CALL(*(HLogger), print(_)).Times(1);
+    LOG_DEBUG("%lld,%lluabc", static_cast<long long>(-7), static_cast<unsigned long long>(9));
+    EXPECT_TRUE(std::regex_search(printResult, regex));
+}
+
+TEST_F(LogUtilsFormatTest, format_precision_lf) {
+    std::string printResult = "";
+    std::regex regex{"1\\.50abc"};
+    ON_CALL(*(HLogger), print(_)).WillByDefault([&](std::stringstream& stream) {
+        printResult = stream.str();
+    });
+    EXPECT_CALL(*(HLogger), print(_)).Times(1);
+    LOG_DEBUG("%.2lfabc", 1.5);
+    EXPECT_TRUE(std::regex_search(printResult, regex));
+}
+
+TEST_F(LogUtilsFormatTest, format_long_message) {
+    std::string printResult = "";
+    std::regex regex{"x{300}abc"};
+    ON_CALL(*(HLogger), print(_)).WillByDefault([&](std::stringstream& stream) {
+        printResult = stream.str();
+    });
+    EXPECT_CALL(*(HLogger), print(_)).Times(1);
+    LOG_DEBUG("%sabc", std::string(300, 'x').c_str());
+    EXPECT_TRUE(std::regex_search(printResult, regex));
+}
+
+TEST_F(LogUtilsFormatTest, format_invalid_keeps_raw_format) {
+    std::string printResult = "";
+    std::regex regex{"not valid.*\\[%qabc\\]"};
+    ON_CALL(*(HLogger), print(_)).WillByDefault([&](std::stringstream& stream) {
+        printResult = stream.str();
+    });
+    EXPECT_CALL(*(HLogger), print(_)).Times(1);
+    LOG_DEBUG("%qabc", 3);
+    EXPECT_TRUE(std::regex_search(printResult, regex));
+}

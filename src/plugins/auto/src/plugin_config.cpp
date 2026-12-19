@@ -36,6 +36,12 @@ void PluginConfig::set_default() {
         std::make_tuple(ov::device::full_name),
         std::make_tuple(ov::device::capabilities),
         std::make_tuple(ov::supported_properties));
+    register_private_property(dynamic_adaptive(std::string("ON")), std::make_shared<DynamicAdaptiveValidator>());
+}
+
+void PluginConfig::register_private_property(const ov::AnyMap::value_type& property, BaseValidator::Ptr validator) {
+    property_validators[property.first] = std::move(validator);
+    internal_properties[property.first] = property.second;
 }
 void PluginConfig::register_property_impl(const ov::AnyMap::value_type& property, ov::PropertyMutability mutability, BaseValidator::Ptr validator) {
     property_validators[property.first] = validator;
