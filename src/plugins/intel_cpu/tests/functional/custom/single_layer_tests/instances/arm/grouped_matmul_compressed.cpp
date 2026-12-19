@@ -13,8 +13,7 @@ namespace {
 using namespace ov::test;
 using ov::test::utils::DecompressionType;
 
-// KleidiAI supports only signed weight types (i8, i4) for the compressed path.
-// Asymmetric quantization (zero-points) is not supported.
+// KleidiAI supports symmetric i8/i4 weights and asymmetric group-wise u4 weights with u4 zero-points.
 // Dynamic activation quantization (fcDynamicQuantizationGroupSize) must be
 // disabled (set to UINT64_MAX) to enable the static-weight-compression path,
 // following the same convention as smoke_MatMulCompressedWeights_Kleidiai.
@@ -64,10 +63,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed,
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::f32),
                                             ::testing::Values(DecompressionType::full),
-                                            // Symmetric quantization only: KleidiAI does not support zero-points
+                                            // Symmetric i8/i4 with channel-wise scales; asymmetric u4 is covered below
                                             ::testing::Values(DecompressionType::empty),
                                             ::testing::Values(false),
-                                            // No weight grouping: KleidiAI GatherMatmul does not support GrpSz != -1
                                             ::testing::Values(-1),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU),
                                             ::testing::Values("GatherMatmulCompressed"),
@@ -78,7 +76,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_CornerCases,
                          GroupedMatMulCompressedLayerTest,
                          ::testing::Combine(::testing::ValuesIn(shapes_corner_cases),
                                             ::testing::Values(ov::element::f16),
-                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::Values(ov::element::i8),
                                             ::testing::ValuesIn(decompression_precisions),
                                             ::testing::Values(ov::element::f32),
                                             ::testing::Values(DecompressionType::full),
@@ -87,6 +85,23 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_CornerCases,
                                             ::testing::Values(-1),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU),
                                             ::testing::Values("GatherMatmulCompressed"),
+                                            ::testing::Values(kleidiai_compressed_config)),
+                         GroupedMatMulCompressedLayerTest::getTestCaseName);
+
+// KleidiAI needs an even K for 4-bit weights, so odd-K i4 falls back to the decompressed GatherMatmul
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_CornerCases_I4OddK,
+                         GroupedMatMulCompressedLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes_corner_cases),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::i4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::Values(-1),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::Values("GatherMatmul"),
                                             ::testing::Values(kleidiai_compressed_config)),
                          GroupedMatMulCompressedLayerTest::getTestCaseName);
 
@@ -116,6 +131,99 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_KernelSwitch,
                                             ::testing::Values(-1),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU),
                                             ::testing::Values("GatherMatmulCompressed"),
+                                            ::testing::Values(kleidiai_compressed_config)),
+                         GroupedMatMulCompressedLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_Asym,
+                         GroupedMatMulCompressedLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::u4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(false),
+                                            ::testing::Values(32, 64),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::Values("GatherMatmulCompressed"),
+                                            ::testing::Values(kleidiai_compressed_config)),
+                         GroupedMatMulCompressedLayerTest::getTestCaseName);
+
+const std::vector<GroupedMatMulShapeParams> shapes_single_expert = {
+    {{ov::PartialShape{1, -1, 128}, {{1, 8, 128}, {1, 1, 128}}}, {1, 256, 128}, {}},
+    {{ov::PartialShape{-1, 128}, {{8, 128}, {1, 128}}}, {1, 256, 128}, TokensPerExpert{{8}, {1}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_SingleExpert,
+                         GroupedMatMulCompressedLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes_single_expert),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::Values(-1),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::Values("GatherMatmulCompressed"),
+                                            ::testing::Values(kleidiai_compressed_config)),
+                         GroupedMatMulCompressedLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_Asym_SingleExpert,
+                         GroupedMatMulCompressedLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes_single_expert),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::u4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(false),
+                                            ::testing::Values(32),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::Values("GatherMatmulCompressed"),
+                                            ::testing::Values(kleidiai_compressed_config)),
+                         GroupedMatMulCompressedLayerTest::getTestCaseName);
+
+// The KleidiAI executor reads f32 scales only; f16 scales kept by dynamic inference precision fall back.
+const ov::AnyMap kleidiai_f16_scales_config = {ov::hint::dynamic_quantization_group_size(UINT64_MAX),
+                                               ov::hint::inference_precision(ov::element::dynamic)};
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_F16Scales_Fallback,
+                         GroupedMatMulCompressedLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::Values(-1),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::Values("GatherMatmul"),
+                                            ::testing::Values(kleidiai_f16_scales_config)),
+                         GroupedMatMulCompressedLayerTest::getTestCaseName);
+
+const std::vector<GroupedMatMulShapeParams> shapes_asym_fallback = {
+    {{ov::PartialShape{4, -1, 384}, {{4, 8, 384}, {4, 1, 384}}}, {4, 123, 384}, {}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_Asym_Fallback,
+                         GroupedMatMulCompressedLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes_asym_fallback),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::u4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(false),
+                                            ::testing::Values(16, 128),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::Values("GatherMatmul"),
                                             ::testing::Values(kleidiai_compressed_config)),
                          GroupedMatMulCompressedLayerTest::getTestCaseName);
 

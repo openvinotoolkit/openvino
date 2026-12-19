@@ -17,6 +17,7 @@
 #    include <cstdint>
 #    include <limits>
 
+#    include "openvino/core/shape.hpp"
 #    include "utils/arm_isa_support.h"
 #endif
 #include "graph_context.h"
@@ -121,14 +122,56 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
         if (config.fcDynamicQuantizationGroupSize != std::numeric_limits<uint64_t>::max()) {
             return false;
         }
-        // supports only symmetric quantization, only scales should be present.
-        if (op->get_input_size() > WEIGHT_SCALES &&
-            op->input(WEIGHT_SCALES).get_element_type() == ov::element::dynamic) {
+        // scales are mandatory, and the KleidiAI executor reads them as f32.
+        if (op->get_input_size() <= WEIGHT_SCALES || op->input(WEIGHT_SCALES).get_element_type() != ov::element::f32) {
             return false;
         }
-        if (op->get_input_size() > WEIGHT_ZERO_POINTS &&
-            op->input(WEIGHT_ZERO_POINTS).get_element_type() != ov::element::dynamic) {
+        const auto& weightsShape = op->input(WEIGHTS).get_shape();
+        const auto& scalesShape = op->input(WEIGHT_SCALES).get_shape();
+        // Mirror the executor: weights are [E, N, K] and scales must be [E, N, ...] to be split per expert.
+        if (weightsShape.size() != 3 || scalesShape.size() < 2 || scalesShape[0] != weightsShape[0] ||
+            scalesShape[1] != weightsShape[1]) {
             return false;
+        }
+        const size_t numGroups = shape_size(ov::Shape(scalesShape.begin() + 2, scalesShape.end()));
+        const bool isChannelWise = numGroups == 1;
+        // Same geometry the KleidiAI group kernels assert on (group size multiple of 32).
+        const bool hasValidGroupGeometry = group_size != 0 && IC % group_size == 0 && OC != 1 && group_size % 32 == 0;
+        // The executor treats scales as [N, numGroups] contiguous groups along K, so the groups must cover K exactly.
+        const bool isGroupWise = !isChannelWise && numGroups * group_size == IC && hasValidGroupGeometry;
+        if (!isChannelWise && !isGroupWise) {
+            return false;
+        }
+        const auto weightsType = op->input(WEIGHTS).get_element_type();
+        // KleidiAI packs 4-bit rows as whole bytes and experts are split at byte granularity, so K must be even.
+        if (weightsType.bitwidth() == 4 && weightsShape[2] % 2 != 0) {
+            return false;
+        }
+        // KleidiAI implements INT8 only with channel-wise scales.
+        if (weightsType == ov::element::i8 && !isChannelWise) {
+            return false;
+        }
+        const bool hasWeightZeroPoints = op->get_input_size() > WEIGHT_ZERO_POINTS &&
+                                         op->input(WEIGHT_ZERO_POINTS).get_element_type() != ov::element::dynamic;
+        // Symmetric weights must be i4/i8; u4 is only produced by asymmetric exports.
+        if (weightsType == ov::element::u4 && !hasWeightZeroPoints) {
+            return false;
+        }
+        if (hasWeightZeroPoints) {
+            // KleidiAI supports asymmetric INT4 only as group-wise u4 weights with u4 zero-points
+            // (mirrors FullyConnected::isSupportedCompressedOperation on ARM).
+            const auto zeroPointsType = op->input(WEIGHT_ZERO_POINTS).get_element_type();
+            if (weightsType != ov::element::u4 || zeroPointsType != ov::element::u4 || !isGroupWise) {
+                return false;
+            }
+            if (op->input(WEIGHT_ZERO_POINTS).get_shape() != scalesShape) {
+                return false;
+            }
+            // Zero-points are split per expert at byte granularity, so each expert's u4 slice must be
+            // byte-aligned; otherwise experts after the first would read shifted nibbles.
+            if (weightsShape[0] > 1 && (weightsShape[1] * numGroups) % 2 != 0) {
+                return false;
+            }
         }
     } catch (...) {
         return false;
@@ -144,7 +187,7 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes() {
 #ifdef OPENVINO_ARCH_X86_64
     return utils::supported_compressed_weights_types();
 #elif defined(OPENVINO_ARCH_ARM64)
-    return {Type_t::i8, Type_t::i4};
+    return {Type_t::i8, Type_t::i4, Type_t::u4};
 #else
     return {};
 #endif
