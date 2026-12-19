@@ -1,6 +1,10 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import platform
+
+import numpy as np
+import openvino as ov
 import pytest
 import torch
 import random
@@ -24,7 +28,7 @@ class aten_prod_dtype(torch.nn.Module):
         self.in_dtype = in_dtype
 
     def forward(self, x):
-        return torch.prod(x.to(self.in_dtype))
+        return torch.prod(x.to(self.in_dtype), dtype=self.dtype)
 
 
 class aten_prod_dim(torch.nn.Module):
@@ -51,8 +55,13 @@ class aten_prod_dim_dtype(torch.nn.Module):
 
 
 class TestProd(PytorchLayerTest):
-    def _prepare_input(self, input_shape=(2), dtype=torch.float32):
-        return (self.random.randn(*input_shape, dtype=dtype),)
+    def _prepare_input(self, input_shape=(2,), dtype=torch.float32):
+        shape = tuple(input_shape) if isinstance(input_shape, (list, tuple)) else (input_shape,)
+        if dtype in [torch.int8, torch.int16, torch.int32]:
+            return (self.random.randint(-1, 2, size=shape, dtype=dtype),)
+        elif dtype in [torch.uint8, torch.bool]:
+            return (self.random.randint(0, 2, size=shape, dtype=dtype),)
+        return (self.random.randn(*shape, dtype=dtype),)
 
     @pytest.mark.parametrize("shape", [(1,),
                                        (2,),
@@ -61,7 +70,7 @@ class TestProd(PytorchLayerTest):
                                        (1, 2, 3, 4),
                                        (1, 2, 3, 4, 5)])
     @pytest.mark.parametrize("dtype", [None, torch.int32])
-    @pytest.mark.parametrize("in_dtype", [torch.float32, torch.bool])
+    @pytest.mark.parametrize("in_dtype", [torch.float32, torch.bool, torch.int8, torch.uint8, torch.int16, torch.int32])
     @pytest.mark.parametrize("has_dim,keepdims", [(False, None), (True, True), (True, False)])
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -85,3 +94,50 @@ class TestProd(PytorchLayerTest):
                 m = aten_prod(in_dtype)
         self._test(m, 'aten::prod', ie_device, precision, ir_version,
                    kwargs_to_prepare_input={'input_shape': shape, 'dtype': in_dtype})
+
+
+# KeepReduceProdI64 keeps integer ReduceProd in i64 on the CPU plugin; it is registered for x86-64 only.
+CPU_KEEPS_I64_PROD = platform.machine().lower() in ("x86_64", "amd64")
+
+
+class aten_prod_overflow(torch.nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, x):
+        return torch.prod(x) if self.dim is None else torch.prod(x, self.dim)
+
+
+class TestProdIntegerOverflow(PytorchLayerTest):
+    # Integer prod must be computed in int64 like PyTorch does (issue #38719),
+    # including products that do not fit into int32.
+    def _prepare_input(self, values, dtype):
+        return (np.array(values, dtype=dtype),)
+
+    @pytest.mark.parametrize("values,dtype,dim", [
+        ([100, 100], "int8", None),             # 10000: overflows int8
+        ([16, 16], "uint8", None),              # 256: overflows uint8
+        ([1000, 1000, 1000, 1000], "int32", None),  # 1e12: overflows int32
+        ([[70000, 70000], [3, 5]], "int32", 1),     # 4.9e9 along a dim
+        ([[70000, 70000], [70000, 5]], "int32", 0),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_prod_integer_overflow(self, values, dtype, dim, ie_device, precision, ir_version):
+        model = aten_prod_overflow(dim)
+        x = self._prepare_input(values, dtype)[0]
+        ref = model(torch.from_numpy(x)).numpy()
+        exceeds_i32 = np.abs(ref.astype(np.int64)).max() > np.iinfo(np.int32).max
+        if ie_device == "CPU" and exceeds_i32 and not CPU_KEEPS_I64_PROD:
+            # The CPU plugin keeps ReduceProd in i64 only on x86-64 (KeepReduceProdI64); elsewhere it still
+            # computes in i32. Check the frontend promotion on the reference implementation instead.
+            ov_model = ov.convert_model(model, example_input=(torch.from_numpy(x),))
+            assert ov_model.output(0).get_element_type() == ov.Type.i64
+            out = ov.Tensor(ov.Type.i64, ov.Shape(list(ref.shape)))
+            assert ov_model.evaluate([out], [ov.Tensor(x)])
+            assert np.array_equal(out.data, ref), f"OV: {out.data}, Ref: {ref}"
+            return
+        self._test(model, 'aten::prod', ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={'values': values, 'dtype': dtype}, use_convert_model=True,
+                   exact_integer_compare=True)
