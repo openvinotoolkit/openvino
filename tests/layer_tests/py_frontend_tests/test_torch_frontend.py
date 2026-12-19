@@ -85,6 +85,28 @@ def test_export_upsample_recompute_scale_factor():
         np.testing.assert_array_equal(actual, model(x).numpy())
 
 
+def test_export_empty_constant_expand():
+    import openvino as ov
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tokens = torch.nn.Parameter(torch.zeros(1, 0, 4))
+
+        def forward(self, x):
+            return torch.cat([self.tokens.expand(x.shape[0], -1, -1), x], dim=1)
+
+    model = Model().eval()
+    example = torch.randn(2, 3, 4)
+    exported = torch.export.export(model, (example,))
+    assert any(node.target is torch.ops.aten.expand.default for node in exported.graph.nodes)
+
+    converted = ov.convert_model(exported)
+    compiled = ov.Core().compile_model(converted, "CPU", default_cfg)
+    actual = compiled(example.numpy())[0]
+    np.testing.assert_array_equal(actual, model(example).detach().numpy())
+
+
 class aten_relu(torch.nn.Module):
     def forward(self, x):
         return x, torch.nn.functional.relu(x)
