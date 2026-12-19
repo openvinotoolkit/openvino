@@ -215,9 +215,12 @@ Also run from 1K to 32K: Qwen3-4B (g128 and g32), Qwen3-8B and Llama-3.1-8B (cha
 `input_ids` and, through `VLMPipeline`, on `inputs_embeds`). Their decode is at or above the case and their prefill per
 token mostly at or below it; the long-context prefill of the Qwen3 packages is 2 to 8 % slower and is not attributed.
 
-Gemma4-26B g32 and g64, exported with an older kernel generation than the one the cases were measured with, prefill
-slower than the cases (+43 to +69 %); the exporter's runner on the same package and kernels is as fast as the plugin
-(4K prompt: 4.37 against 4.56 ms per token; decode equal), so the gap is the kernels'.
+Gemma4-26B g32 and g64 prefill slower than the cases (+45 to +67 %, decode +10 to +15 % faster). It is not the plugin:
+the exporter's runner on the same package and kernels is as fast (4K prompt: 4.37 against 4.56 ms per token, decode
+equal), and the package re-exported with the current kernels is as slow as the one exported earlier. The cases were
+measured on 2026-12-03, before the exporter's tile system was refactored; the channel-wise Gemma4-26B is faster than its
+case with the current kernels, so the open point is the prefill tiles of the group-wise PTL kernels, in the exporter's
+repository.
 
 Checks that are not speed: a sequence of 5200 tokens given in two steps (the second runs the first 3000 again with the
 long table) has bit-identical logits to one step; Qwen3.5-4B on `input_ids` gives the token ids of the exporter's
