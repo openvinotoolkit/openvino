@@ -2124,7 +2124,35 @@ struct dynamic_step {
     route r;
 };
 
-void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dynamic_step>& steps, float rtol, float atol = 2e-3f, bool caching = false) {
+/// The network input buffers by input id
+std::map<std::string, memory::ptr> input_buffers(network& net) {
+    std::map<std::string, memory::ptr> buffers;
+    for (const auto& id : net.get_input_ids()) {
+        buffers[id] = net.get_primitive(id)->output_memory_ptr();
+    }
+    return buffers;
+}
+
+/// Copies the inputs just set on `net` into the buffers of `prev` wherever the layout is unchanged and binds those buffers
+/// again, as the plugin binds the same buffers on every inference: the next execution reads new values from the same memory.
+void rebind_previous_buffers(network& net, const std::map<std::string, memory::ptr>& prev) {
+    for (const auto& [id, old_mem] : prev) {
+        auto new_mem = net.get_primitive(id)->output_memory_ptr();
+        if (!old_mem || !new_mem || old_mem == new_mem || old_mem->get_layout() != new_mem->get_layout()) {
+            continue;
+        }
+        old_mem->copy_from(net.get_stream(), *new_mem, true);
+        net.set_input_data(id, old_mem);
+    }
+}
+
+void run_dynamic_pair_test(bool paged,
+                           const split_dims& d,
+                           const std::vector<dynamic_step>& steps,
+                           float rtol,
+                           float atol = 2e-3f,
+                           bool caching = false,
+                           bool reuse_buffers = false) {
     if (!qsa_ops_available()) {
         GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
     }
@@ -2140,7 +2168,11 @@ void run_dynamic_pair_test(bool paged, const split_dims& d, const std::vector<dy
         if (paged) {
             const auto in = paged_inputs_from_reference(ref);
             if (net) {
+                const auto prev = reuse_buffers ? input_buffers(*net) : std::map<std::string, memory::ptr>{};
                 set_paged_inputs(engine, *net, in, Stage::Pair, true);
+                if (reuse_buffers) {
+                    rebind_previous_buffers(*net, prev);
+                }
             } else {
                 net = build_paged_network(engine, in, Stage::Pair, true, caching);
             }
@@ -2200,6 +2232,16 @@ TEST(qsa_ops_gpu_test, gqa_paged_pair_dynamic_shapes_reuse_one_network) {
 
 TEST(qsa_ops_gpu_test, gqa_dense_pair_dynamic_shapes_reuse_one_network) {
     run_dynamic_pair_test(false, gqa_dims(), gqa_dynamic_steps, 3e-3f);
+}
+
+// The plugin binds the same input buffers on every inference. Decode steps with the shapes of the previous step keep the
+// dispatch data and the kernel arguments of the QSA stages; they must still read the new values (past_lens, caches) from them.
+TEST(qsa_ops_gpu_test, paged_pair_decode_steps_reuse_input_buffers) {
+    run_dynamic_pair_test(true, split_dims{}, {{0, 37, fused_scalar}, {37, 1, decode_split}, {38, 1, decode_split}, {39, 1, decode_split}}, 2e-3F, 2e-3F, false, true);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_pair_decode_steps_reuse_input_buffers) {
+    run_dynamic_pair_test(true, gqa_dims(), {{2051, 17, dpas_gqa}, {2068, 1, decode_gqa}, {2069, 1, decode_gqa}, {2070, 1, decode_gqa}}, 3e-3F, 2e-3F, false, true);
 }
 
 // ---------------------------------------------------------------------------

@@ -5,6 +5,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -24,6 +26,208 @@
 
 namespace ov::intel_gpu::ocl {
 
+/// The kernel arguments last set on a kernel object: lets a caller skip setting exactly the same arguments again.
+/// The record does not hold the bound memory, so it never keeps a buffer alive; a recorded memory object or allocation is
+/// trusted only while it is still alive, so one released and replaced by another at the same address never matches.
+class BoundKernelArgs {
+public:
+    /// True when binding `data` by `descs` would set the same values on `kernel` as the recorded binding.
+    [[nodiscard]] bool matches(const Kernel::ptr& kernel, const cldnn::arguments_desc& descs, const cldnn::kernel_arguments_data& data) const {
+        if (m_kernel == nullptr || m_kernel != kernel || m_args.size() != descs.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < descs.size(); i++) {
+            const auto& d = descs[i];
+            const auto& bound = m_args[i];
+            if (d.t != bound.desc.t || d.index != bound.desc.index) {
+                return false;
+            }
+            Value v;
+            if (!read(d, data, v) || v.value != bound.value || v.scalar_type != bound.scalar_type) {
+                return false;
+            }
+            if (v.memory != nullptr && !same_binding(**v.memory, bound)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Records the binding of `data` by `descs` to `kernel`; a binding which can not be read (missing argument data) is not
+    /// recorded, so it never matches.
+    void record(const Kernel::ptr& kernel, const cldnn::arguments_desc& descs, const cldnn::kernel_arguments_data& data) {
+        m_args.resize(descs.size());
+        for (size_t i = 0; i < descs.size(); i++) {
+            auto& arg = m_args[i];
+            Value v;
+            if (!read(descs[i], data, v)) {
+                reset();
+                return;
+            }
+            arg.desc = descs[i];
+            arg.value = v.value;
+            arg.scalar_type = v.scalar_type;
+            arg.memory = nullptr;
+            arg.memory_ref.reset();
+            arg.tracker = nullptr;
+            arg.tracker_ref.reset();
+            arg.type = cldnn::allocation_type::unknown;
+            arg.address = nullptr;
+            if (v.memory != nullptr) {
+                const auto& m = *v.memory;
+                arg.memory = m.get();
+                arg.memory_ref = m;
+                // A USM buffer is bound by its address; views of the same allocation share its tracker. User memory has none.
+                if (cldnn::memory_capabilities::is_usm_type(m->get_allocation_type())) {
+                    if (auto tracker = m->get_mem_tracker()) {
+                        arg.tracker = tracker.get();
+                        arg.tracker_ref = tracker;
+                        arg.type = m->get_allocation_type();
+                        arg.address = m->buffer_ptr();
+                    }
+                }
+            }
+        }
+        m_kernel = kernel;
+    }
+
+    void reset() {
+        m_kernel.reset();
+        m_args.clear();
+    }
+
+private:
+    struct Arg {
+        cldnn::argument_desc desc{};
+        uint64_t value = 0;    ///< scalars: the value bits; local memory: the size
+        int scalar_type = -1;  ///< scalars: cldnn::scalar_desc::Types (the same bits of another width are another value)
+        // Buffer arguments: the memory object, and for a USM buffer of this engine also its allocation and address
+        const cldnn::memory* memory = nullptr;
+        std::weak_ptr<const cldnn::memory> memory_ref;
+        const cldnn::MemoryTracker* tracker = nullptr;
+        std::weak_ptr<cldnn::MemoryTracker> tracker_ref;
+        cldnn::allocation_type type = cldnn::allocation_type::unknown;
+        void* address = nullptr;
+    };
+
+    /// What set_arguments() binds for one argument: a buffer (`memory`), or a scalar / local memory size (`value`)
+    struct Value {
+        const cldnn::memory::cptr* memory = nullptr;
+        uint64_t value = 0;
+        int scalar_type = -1;
+    };
+
+    /// Whether binding `m` sets the same kernel argument as the recorded one: the same live memory object, or a view of the
+    /// same live allocation at the same address. A network input is bound through a new view of its buffer on every inference
+    /// (RemoteTensorImpl::get_memory()).
+    static bool same_binding(const cldnn::memory& m, const Arg& bound) {
+        if (&m == bound.memory && !bound.memory_ref.expired()) {
+            return true;
+        }
+        if (bound.tracker == nullptr || bound.tracker_ref.expired() || m.get_allocation_type() != bound.type || m.buffer_ptr() != bound.address) {
+            return false;
+        }
+        return m.get_mem_tracker().get() == bound.tracker;
+    }
+
+    /// The value set_arguments() binds for argument `d`; false if `data` does not provide it.
+    static bool read(const cldnn::argument_desc& d, const cldnn::kernel_arguments_data& data, Value& v) {
+        using Types = cldnn::argument_desc::Types;
+        const auto from = [&](const std::vector<cldnn::memory::cptr>& vec) {
+            v.memory = d.index < vec.size() && vec[d.index] != nullptr ? &vec[d.index] : nullptr;
+            return v.memory != nullptr;
+        };
+        const auto single = [&](const cldnn::memory::cptr& m) {
+            v.memory = m != nullptr ? &m : nullptr;
+            return v.memory != nullptr;
+        };
+        switch (d.t) {
+        case Types::INPUT:
+            return from(data.inputs);
+        case Types::INPUT_OF_FUSED_PRIMITIVE:
+            return from(data.fused_op_inputs);
+        case Types::INTERNAL_BUFFER:
+            return from(data.intermediates);
+        case Types::OUTPUT:
+            return from(data.outputs);
+        case Types::WEIGHTS:
+            return single(data.weights);
+        case Types::BIAS:
+            return single(data.bias);
+        case Types::WEIGHTS_ZERO_POINTS:
+            return single(data.weights_zero_points);
+        case Types::ACTIVATIONS_ZERO_POINTS:
+            return single(data.activations_zero_points);
+        case Types::COMPENSATION:
+            return single(data.compensation);
+        case Types::SCALE_TABLE:
+            return single(data.scale_table);
+        case Types::SLOPE:
+            return single(data.slope);
+        case Types::CELL:
+            return single(data.cell);
+        case Types::SHAPE_INFO:
+            return single(data.shape_info);
+        case Types::SCALAR: {
+            if (data.scalars == nullptr || d.index >= data.scalars->size()) {
+                return false;
+            }
+            const auto& s = (*data.scalars)[d.index];
+            using S = cldnn::scalar_desc::Types;
+            switch (s.t) {
+            case S::UINT8:
+                v.value = s.v.u8;
+                break;
+            case S::UINT16:
+                v.value = s.v.u16;
+                break;
+            case S::UINT32:
+                v.value = s.v.u32;
+                break;
+            case S::UINT64:
+                v.value = s.v.u64;
+                break;
+            case S::INT8:
+                v.value = static_cast<uint8_t>(s.v.s8);
+                break;
+            case S::INT16:
+                v.value = static_cast<uint16_t>(s.v.s16);
+                break;
+            case S::INT32:
+                v.value = static_cast<uint32_t>(s.v.s32);
+                break;
+            case S::INT64:
+                v.value = static_cast<uint64_t>(s.v.s64);
+                break;
+            case S::FLOAT32: {
+                uint32_t f = 0;
+                std::memcpy(&f, &s.v.f32, sizeof(f));
+                v.value = f;
+                break;
+            }
+            case S::FLOAT64:
+                std::memcpy(&v.value, &s.v.f64, sizeof(v.value));
+                break;
+            default:
+                return false;
+            }
+            v.scalar_type = static_cast<int>(s.t);
+            return true;
+        }
+        case Types::LOCAL_MEMORY_SIZE:
+            if (data.local_memory_args == nullptr || d.index >= data.local_memory_args->size()) {
+                return false;
+            }
+            v.value = (*data.local_memory_args)[d.index];
+            return true;
+        }
+        return false;
+    }
+
+    Kernel::ptr m_kernel;
+    std::vector<Arg> m_args;
+};
+
 class Stage {
 public:
     using Ptr = std::unique_ptr<Stage>;
@@ -31,6 +235,8 @@ public:
     std::shared_ptr<KernelGeneratorBase> codegen;
     KernelData kd{};
     Kernel::ptr kernel = nullptr;
+    /// What PrimitiveImplOCL::bind_arguments() last set on `kernel`
+    BoundKernelArgs bound_args;
 };
 
 // Base class for all GPU implementation of specified primitive type.
@@ -220,6 +426,21 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         update_stages_flags(instance);
     }
 
+    /// Sets the kernel arguments of `stage`, unless exactly these are already set on its kernel: a primitive which reads a
+    /// network input gets ARG_UPDATE_REQUIRED on every execution (primitive_inst::prepare_primitive()), mostly with the same
+    /// buffers. A kernel shared with other primitives (kernels reuse) may have been bound by one of them in between, so it is
+    /// always bound.
+    void bind_arguments(cldnn::stream& stream, Stage& stage, const cldnn::kernel_arguments_desc& desc, const cldnn::kernel_arguments_data& args) const {
+        if (!can_share_kernels && stage.bound_args.matches(stage.kernel, desc.arguments, args)) {
+            return;
+        }
+        stage.bound_args.reset();
+        stream.set_arguments(*stage.kernel, desc, args);
+        if (!can_share_kernels) {
+            stage.bound_args.record(stage.kernel, desc.arguments, args);
+        }
+    }
+
     cldnn::event::ptr execute_stage(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, Stage::Ptr& stage) const {
         return execute_stage(events, instance, *stage);
     }
@@ -252,7 +473,7 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
             GPU_DEBUG_TRACE_DETAIL << "Memory buffers:" << "shape_info=" << args.shape_info << " " << "inputs=" << args.inputs.size() << " "
                                    << "outputs=" << args.outputs.size() << " " << "intermediates=" << args.intermediates.size() << " "
                                    << "weights=" << args.weights << " " << "scalars=" << (args.scalars ? args.scalars->size() : 0) << "\n";
-            stream.set_arguments(*stage.kernel, params, args);
+            bind_arguments(stream, stage, params, args);
             kd.need_args_update = false;
         }
 

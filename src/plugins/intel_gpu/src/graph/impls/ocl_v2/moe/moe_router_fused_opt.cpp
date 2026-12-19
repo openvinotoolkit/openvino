@@ -139,7 +139,7 @@ public:
         kargs_desc.arguments.push_back({ArgumentDescriptor::Types::OUTPUT, 1});
         args.outputs.push_back(topk_weights_mem);
 
-        stream.set_arguments(*routing_stage->kernel, kargs_desc, args);
+        bind_arguments(stream, *routing_stage, kargs_desc, args);
         kargs_desc.workGroups.global = {token_num, lws_size};
         kargs_desc.workGroups.local = {1, lws_size};
 
