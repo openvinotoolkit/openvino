@@ -580,7 +580,11 @@ TEST(stateless_kv_runtime, reallocation_across_executions) {
 
 // The caller frees its KV buffers and allocates new ones of the same size between inferences with the same shape.
 // The driver may return the same address, so SDPA must rebind its stateless_kv inputs anyway.
-TEST(stateless_kv_runtime, sdpa_with_reallocated_kv_same_shape) {
+// Only one SDPA operand comes from stateless_kv; the other is a constant, so each path is checked on its own.
+class stateless_kv_reallocated_same_shape : public ::testing::TestWithParam<bool> {};
+
+TEST_P(stateless_kv_reallocated_same_shape, sdpa_rebinds_kv) {
+    const bool realloc_k = GetParam();
     auto& engine = get_test_engine();
 
     // MB-sized KV buffers like a real model, so the driver can hand a freed range back at the same address.
@@ -588,33 +592,49 @@ TEST(stateless_kv_runtime, sdpa_with_reallocated_kv_same_shape) {
     constexpr int64_t capacity = 4096;
     constexpr int64_t head_size = 64;
     constexpr int64_t present_len = 5;
+    constexpr int64_t past_len = present_len - 1;
     const layout past_layout{ov::PartialShape{1, heads, capacity, head_size}, data_types::f32, format::bfyx};
+    const layout present_layout{ov::PartialShape{1, heads, present_len, head_size}, data_types::f32, format::bfyx};
     const layout token_layout{ov::PartialShape{1, heads, 1, head_size}, data_types::f32, format::bfyx};
     const layout seq_len_layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
+    const std::string kv = realloc_k ? "k" : "v";
+
+    // Q = 1 and a K row of 10 dominates softmax, so out is the V row selected by K.
+    // K-only: constant V row r holds r, and the selected K row changes per iteration.
+    // V-only: constant K selects row v_row, and the V values change per iteration.
+    constexpr int64_t v_row = 1;
+    auto const_kv = engine.allocate_memory(present_layout);
+    {
+        std::vector<float> vals(present_layout.count(), 0.0f);
+        for (int64_t h = 0; h < heads; ++h)
+            for (int64_t r = 0; r < present_len; ++r)
+                for (int64_t d = 0; d < head_size; ++d)
+                    vals[(h * present_len + r) * head_size + d] = realloc_k ? static_cast<float>(r) : (r == v_row ? 10.0f : 0.0f);
+        set_values(const_kv, vals);
+    }
 
     topology topo;
     const layout dyn_past_layout{ov::PartialShape{1, heads, -1, head_size}, data_types::f32, format::bfyx};
-    topo.add(input_layout("past_k", dyn_past_layout));
-    topo.add(input_layout("past_v", dyn_past_layout));
-    topo.add(input_layout("new_k", token_layout));
-    topo.add(input_layout("new_v", token_layout));
+    topo.add(input_layout("past_" + kv, dyn_past_layout));
+    topo.add(input_layout("new_" + kv, token_layout));
     topo.add(input_layout("q_in", token_layout));
     topo.add(input_layout("present_len", seq_len_layout));
+    topo.add(data("const_kv", const_kv));
     // A computed query keeps input_layout out of SDPA's inputs, so only stateless_kv can make them mutable.
     auto q_bias = engine.allocate_memory(token_layout);
     set_values(q_bias, std::vector<float>(token_layout.count(), 0.0f));
     topo.add(data("q_bias", q_bias));
     topo.add(eltwise("q", {input_info("q_in"), input_info("q_bias")}, eltwise_mode::sum));
-    for (const std::string kv : {"k", "v"}) {
-        auto prim = stateless_kv("kv_" + kv, {input_info("past_" + kv), input_info("new_" + kv), input_info("present_len")}, 2, true);
-        prim.num_outputs = 2;
-        prim.output_data_types = {data_types::f32, data_types::f32};
-        topo.add(prim);
-        topo.add(reorder("result_" + kv, input_info("kv_" + kv, 0), format::bfyx, data_types::f32));
-    }
+    auto prim = stateless_kv("kv", {input_info("past_" + kv), input_info("new_" + kv), input_info("present_len")}, 2, true);
+    prim.num_outputs = 2;
+    prim.output_data_types = {data_types::f32, data_types::f32};
+    topo.add(prim);
+    topo.add(reorder("result", input_info("kv", 0), format::bfyx, data_types::f32));
     const std::vector<int64_t> default_order = {0, 1, 2, 3};
+    const auto k_in = realloc_k ? input_info("kv", 1) : input_info("const_kv");
+    const auto v_in = realloc_k ? input_info("const_kv") : input_info("kv", 1);
     topo.add(scaled_dot_product_attention("sdpa",
-                                          {input_info("q"), input_info("kv_k", 1), input_info("kv_v", 1)},
+                                          {input_info("q"), k_in, v_in},
                                           false,
                                           -1,
                                           default_order,
@@ -633,67 +653,79 @@ TEST(stateless_kv_runtime, sdpa_with_reallocated_kv_same_shape) {
     ASSERT_FALSE(sdpa_inst->is_output());
     ASSERT_TRUE(sdpa_inst->has_mutable_input());
 
-    auto new_k = engine.allocate_memory(token_layout);
-    auto new_v = engine.allocate_memory(token_layout);
+    auto new_token = engine.allocate_memory(token_layout);
     auto q = engine.allocate_memory(token_layout);
     auto seq_len = engine.allocate_memory(seq_len_layout);
-    // A zero query weighs all present rows equally, so the output is the mean of the V rows.
-    set_values(q, std::vector<float>(token_layout.count(), 0.0f));
-    set_values(new_k, std::vector<float>(token_layout.count(), 0.0f));
+    set_values(q, std::vector<float>(token_layout.count(), 1.0f));
     set_values<int64_t>(seq_len, {present_len});
     net.set_input_data("q_in", q);
-    net.set_input_data("new_k", new_k);
-    net.set_input_data("new_v", new_v);
+    net.set_input_data("new_" + kv, new_token);
     net.set_input_data("present_len", seq_len);
 
     bool reused = false;
     const auto kv_alloc_type = engine.get_lockable_preferred_memory_allocation_type();
     const bool use_usm_wrapper = memory_capabilities::is_usm_type(kv_alloc_type);
-    memory::ptr past_k_owner;
-    memory::ptr past_v_owner;
+    memory::ptr past_owner;
     for (int iter = 0; iter < 16; ++iter) {
-        const float value = static_cast<float>(iter + 1);
-        // K stays in one buffer. V is freed and reallocated, so the driver tends to return its old address.
-        const void* prev_v = past_v_owner ? past_v_owner->buffer_ptr() : nullptr;
-        past_v_owner.reset();
-        if (!past_k_owner) {
-            past_k_owner = engine.allocate_memory(past_layout, kv_alloc_type);
-        }
-        // The driver hands out an older free block first; a scratch allocation takes it so V gets its own range back.
+        // Each iteration expects a different output, so a stale binding is observable.
+        const float base = static_cast<float>((iter + 1) * 10);
+        const float expected = realloc_k ? static_cast<float>(iter % past_len) : base + v_row;
+        const void* prev = past_owner ? past_owner->buffer_ptr() : nullptr;
+        past_owner.reset();
+        // The driver hands out an older free block first; a scratch allocation takes it so KV gets its own range back.
         auto scratch = engine.allocate_memory(past_layout, kv_alloc_type);
-        past_v_owner = engine.allocate_memory(past_layout, kv_alloc_type);
+        past_owner = engine.allocate_memory(past_layout, kv_alloc_type);
         scratch.reset();
-        if (past_v_owner->buffer_ptr() == prev_v) {
+        if (past_owner->buffer_ptr() == prev) {
             reused = true;
-            GTEST_LOG_(INFO) << "iter " << iter << ": V buffer reallocated at the same address " << prev_v;
+            GTEST_LOG_(INFO) << "iter " << iter << ": KV buffer reallocated at the same address " << prev;
         }
-        set_values(past_k_owner, std::vector<float>(past_layout.count(), 0.0f));
-        set_values(past_v_owner, std::vector<float>(past_layout.count(), value));
-        set_values(new_v, std::vector<float>(token_layout.count(), value));
+        if (realloc_k) {
+            std::vector<float> past_vals(past_layout.count(), 0.0f);
+            const int64_t target = iter % past_len;
+            for (int64_t h = 0; h < heads; ++h)
+                for (int64_t d = 0; d < head_size; ++d)
+                    past_vals[(h * capacity + target) * head_size + d] = 10.0f;
+            set_values(past_owner, past_vals);
+            set_values(new_token, std::vector<float>(token_layout.count(), 0.0f));
+        } else {
+            // Row r holds base + r, so both a stale buffer and a wrong row give a different output.
+            std::vector<float> past_vals(past_layout.count(), 0.0f);
+            for (int64_t h = 0; h < heads; ++h)
+                for (int64_t r = 0; r < past_len; ++r)
+                    for (int64_t d = 0; d < head_size; ++d)
+                        past_vals[(h * capacity + r) * head_size + d] = base + r;
+            set_values(past_owner, past_vals);
+            set_values(new_token, std::vector<float>(token_layout.count(), base + past_len));
+        }
 
-        auto past_k = use_usm_wrapper ? engine.share_usm(past_layout, past_k_owner->buffer_ptr()) : past_k_owner;
-        auto past_v = use_usm_wrapper ? engine.share_usm(past_layout, past_v_owner->buffer_ptr()) : past_v_owner;
-        net.set_input_data("past_k", past_k);
-        net.set_input_data("past_v", past_v);
-        net.set_output_memory("result_k", past_k);
-        net.set_output_memory("result_v", past_v);
+        auto past = use_usm_wrapper ? engine.share_usm(past_layout, past_owner->buffer_ptr()) : past_owner;
+        net.set_input_data("past_" + kv, past);
+        net.set_output_memory("result", past);
 
         auto outputs = net.execute();
         auto out = outputs.at("out").get_memory();
         ASSERT_NE(out, nullptr);
         {
-            mem_lock<float, mem_lock_type::read> actual(out, get_test_stream());
+            mem_lock<float, mem_lock_type::read> actual(out, net.get_stream());
             ASSERT_EQ(out->get_layout().count(), token_layout.count());
             for (size_t i = 0; i < token_layout.count(); ++i) {
-                ASSERT_NEAR(actual[i], value, 1e-3f) << "iter=" << iter << " index=" << i;
+                ASSERT_NEAR(actual[i], expected, 1e-3f) << "iter=" << iter << " index=" << i;
             }
         }
-        get_test_stream().finish();
+        net.get_stream().finish();
     }
     if (!reused) {
         GTEST_LOG_(INFO) << "The driver never reallocated a KV buffer at a freed address";
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(stateless_kv_runtime,
+                         stateless_kv_reallocated_same_shape,
+                         ::testing::Values(true, false),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "k_only" : "v_only";
+                         });
 
 TEST(stateless_kv_runtime, swa_shape_changes) {
     auto& engine = get_test_engine();
