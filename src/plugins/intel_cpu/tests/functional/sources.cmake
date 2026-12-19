@@ -772,6 +772,7 @@ set(TMP_LIST_OF_ARM_TEST_INSTANCES
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/pooling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/rms_norm.cpp
 )
 
 set(TMP_LIST_OF_ARM_SUBGRAPH_TESTS
