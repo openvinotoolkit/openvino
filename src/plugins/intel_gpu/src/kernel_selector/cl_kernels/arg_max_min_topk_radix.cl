@@ -169,6 +169,30 @@ inline INPUT0_TYPE FUNC(from_sortable)(uint sortable) {
 }
 #endif
 
+#if HIST_SG_AGGREGATE
+// The aggregated histogram loop steps by lws up to UNIFORM_LOOP_END, the count rounded up to a multiple
+// of WG_SIZE, so every work-item runs the same trip count and reaches the sub-group functions in it;
+// positions at or past the end use NO_BUCKET. Keep lws as the step: using the compile-time WG_SIZE as
+// the increment of a work-item-strided loop is a known miscompile (see the k_equals_axis_values test).
+#define UNIFORM_LOOP_END(count) (((count) + WG_SIZE - 1) / WG_SIZE * WG_SIZE)
+#define NO_BUCKET NUM_BUCKETS
+
+// Real score rows put most values in one or two buckets, and SLM atomics to one address
+// serialize within a sub-group. Work-items hitting the sub-group's smallest bucket add their
+// count with a single atomic; the rest, usually none, add their own.
+// HIST_SG_AGGREGATE is chosen on the host; without it every work-item adds its own count.
+inline void FUNC(histogram_add)(__local uint* histogram, const uint bucket) {
+    const uint lead = sub_group_reduce_min(bucket);
+    const uint lead_count = sub_group_reduce_add(bucket == lead ? 1u : 0u);
+    if (bucket != lead && bucket != NO_BUCKET) {
+        atomic_add(&histogram[bucket], 1);
+    }
+    if (lead != NO_BUCKET && get_sub_group_local_id() == 0) {
+        atomic_add(&histogram[lead], lead_count);
+    }
+}
+#endif
+
 REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 KERNEL(arg_max_min_topk_radix)(
     OPTIONAL_SHAPE_INFO_ARG
@@ -253,6 +277,19 @@ KERNEL(arg_max_min_topk_radix)(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
+#if HIST_SG_AGGREGATE
+        for (uint i = lid; i < UNIFORM_LOOP_END(values_count); i += lws) {
+            uint bucket = NO_BUCKET;
+            if (i < values_count) {
+                uint sortable = my_sortable[i];
+                uint hi = (hi_shift >= SORTABLE_BITS) ? 0u : (sortable >> hi_shift);
+                if (hi == prefix) {
+                    bucket = (sortable >> shift) & 0xFF;
+                }
+            }
+            FUNC_CALL(histogram_add)(histogram, bucket);
+        }
+#else
         for (uint i = lid; i < values_count; i += lws) {
             uint sortable = my_sortable[i];
             uint hi = (hi_shift >= SORTABLE_BITS) ? 0u : (sortable >> hi_shift);
@@ -260,6 +297,7 @@ KERNEL(arg_max_min_topk_radix)(
                 atomic_add(&histogram[(sortable >> shift) & 0xFF], 1);
             }
         }
+#endif
         barrier(CLK_LOCAL_MEM_FENCE);
 
         // Two-level search for the threshold bucket: group sums first, then buckets of one group.
@@ -430,9 +468,35 @@ KERNEL(arg_max_min_topk_radix)(
     // ============================================================
     // Phase 3: Bitonic sort in SLM
     // For PADDED_K=512: 9*(9+1)/2 = 45 barrier passes
+    // With PADDED_K > WG_SIZE every pass visits the PADDED_K / 2 compare-exchange pairs directly:
+    // walking all positions and skipping the upper partners would leave half of the lanes idle in
+    // each iteration. With PADDED_K <= WG_SIZE both forms take one iteration, so the position walk
+    // is kept.
     // ============================================================
     for (uint bk = 2; bk <= PADDED_K; bk <<= 1) {
         for (uint bj = bk >> 1; bj > 0; bj >>= 1) {
+#if PADDED_K > WG_SIZE
+            for (uint p = lid; p < PADDED_K / 2; p += lws) {
+                const uint i = ((p & ~(bj - 1)) << 1) | (p & (bj - 1));
+                const uint partner = i | bj;
+                uint key_i = sort_keys[i];
+                uint key_p = sort_keys[partner];
+                uint idx_i = sort_idxs[i];
+                uint idx_p = sort_idxs[partner];
+                bool ascending = ((i & bk) == 0);
+#ifdef MAX_OUT
+                ascending = !ascending;
+#endif
+                bool need_swap = ascending ? PAIR_GT(key_i, idx_i, key_p, idx_p)
+                                           : PAIR_GT(key_p, idx_p, key_i, idx_i);
+                if (need_swap) {
+                    sort_keys[i] = key_p;
+                    sort_keys[partner] = key_i;
+                    sort_idxs[i] = idx_p;
+                    sort_idxs[partner] = idx_i;
+                }
+            }
+#else
             for (uint i = lid; i < PADDED_K; i += lws) {
                 uint partner = i ^ bj;
                 if (partner > i) {
@@ -454,6 +518,7 @@ KERNEL(arg_max_min_topk_radix)(
                     }
                 }
             }
+#endif
             barrier(CLK_LOCAL_MEM_FENCE);
         }
     }
@@ -524,3 +589,7 @@ KERNEL(arg_max_min_topk_radix)(
 #undef PAIR_GT
 #undef GATHER_LIMIT
 #undef FILL_IDX
+#if HIST_SG_AGGREGATE
+#undef UNIFORM_LOOP_END
+#undef NO_BUCKET
+#endif
