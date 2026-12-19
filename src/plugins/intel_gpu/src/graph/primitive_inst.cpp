@@ -24,6 +24,7 @@
 #include "eltwise_inst.h"
 #include "experimental_detectron_roi_feature_extractor_inst.hpp"
 #include "fully_connected_inst.h"
+#include "gated_delta_net_inst.h"
 #include "gather_inst.h"
 #include "gemm_inst.h"
 #include "graph_optimizer/prepare_buffer_fusing.h"
@@ -313,9 +314,140 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
         // Replacing the primary output means any borrowed remote permute view is no longer active.
         if (idx == 0) {
             _remote_permute_output_alias.reset();
+            // An externally bound output is not the reused-dependency alias unless the caller says so afterwards
+            _output_aliases_reused_eltw = false;
         }
     }
     return ev;
+}
+
+void primitive_inst::rebind_reused_eltw_output() {
+    // Called once from network::allocate_primitives(); later calls are no-ops.
+    if (!_reused_eltw_rebind_pending) {
+        return;
+    }
+    _reused_eltw_rebind_pending = false;
+    const void* ctor_ptr = _reused_eltw_ctor_dst_ptr;
+    _reused_eltw_ctor_dst_ptr = nullptr;
+    if (_reused_eltw_dep_idx < 0 || is_dynamic() || is_constant() || _outputs.empty() || !_outputs[0]) {
+        return;
+    }
+    // _deps may not be built yet at this point (build_insts_deps() runs after allocate_primitives()); use the node graph.
+    if (!_node || static_cast<size_t>(_reused_eltw_dep_idx) >= _node->get_dependencies().size()) {
+        return;
+    }
+    const auto dep_port = _node->get_dependency_with_port(_reused_eltw_dep_idx);
+    const auto dep_inst = _network.get_primitive(dep_port.first->id());
+    if (dep_port.second != 0) {
+        GPU_DEBUG_TRACE_DETAIL << id() << ": reused eltw dep " << dep_port.first->id() << " has output port " << dep_port.second
+                               << "; keep the constructor binding (unreachable: the sum predicate rejects a dependency on output port != 0)" << std::endl;
+        return;
+    }
+    if (!dep_inst || !dep_inst->outputs_allocated() || dep_inst->_outputs.empty() || !dep_inst->_outputs[0]) {
+        return;
+    }
+    // Rebind only while dst is still the buffer bound at construction time (compared by raw pointer, no memory::ptr is held).
+    if (_outputs[0]->buffer_ptr() != ctor_ptr) {
+        return;
+    }
+    auto& eng = get_network().get_engine();
+    auto dep_mem = dep_inst->_outputs[0];
+    if (eng.is_the_same_buffer(*dep_mem, *_outputs[0])) {
+        return;
+    }
+    const auto& out_layout = _impl_params->get_output_layout(0);
+#ifndef NDEBUG
+    OPENVINO_ASSERT(dep_mem->size() >= out_layout.bytes_count(), "dependency buffer of ", dep_inst->id(), " is smaller than the output of ", id());
+#endif
+    auto new_mem = eng.reinterpret_buffer(*dep_mem, out_layout);
+    GPU_DEBUG_TRACE_DETAIL << id() << ": rebind sum dst to output of " << dep_inst->id() << std::endl;
+    set_output_memory(new_mem, false, 0);
+    _output_aliases_reused_eltw = true;
+}
+
+bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
+    if (idx < 0 || !_node) {
+        return false;
+    }
+    const fused_primitive_desc* fused_op_desc = nullptr;
+    for (const auto& fused_op : _node->get_fused_primitives()) {
+        if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() && fused_op.outer_dep_start_idx == idx) {
+            fused_op_desc = &fused_op;
+            break;
+        }
+    }
+    if (!fused_op_desc) {
+        return false;
+    }
+    const auto mode = fused_op_desc->typed_desc<eltwise>()->mode;
+    if (mode == eltwise_mode::sum) {
+        return true;
+    }
+    if (mode != eltwise_mode::prod) {
+        return false;
+    }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    // The impl may be a clone from a cache whose key does not cover the oneDNN post-op structure, so the answer is taken from the compiled
+    // attrs of the actual impl and verified against this node's own post-op list.
+    if (!_impl || !_impl->is_onednn()) {
+        return false;
+    }
+    const auto& list = _impl_params->fused_desc_onednn;
+    std::vector<post_op_kind> expected;
+    expected.reserve(list.size());
+    std::optional<size_t> inplace_slot;
+    for (const auto& e : list) {
+        post_op_kind kind = post_op_kind::unsupported;
+        switch (e.op_type) {
+        case onednn_post_op_type::optimized:
+            continue;  // occupies no compiled slot
+        case onednn_post_op_type::eltwise_act:
+        case onednn_post_op_type::eltwise_clip:
+        case onednn_post_op_type::eltwise_linear:
+        case onednn_post_op_type::eltwise_round:
+        case onednn_post_op_type::eltwise_hardsigmoid:
+        case onednn_post_op_type::optimized_eltwise_act:
+        case onednn_post_op_type::optimized_eltwise_clip:
+        case onednn_post_op_type::optimized_eltwise_linear:
+        case onednn_post_op_type::optimized_eltwise_round:
+            kind = post_op_kind::eltwise;
+            break;
+        case onednn_post_op_type::binary_mul:
+        case onednn_post_op_type::binary_mul_inplace:
+        case onednn_post_op_type::binary_add:
+        case onednn_post_op_type::binary_sub:
+        case onednn_post_op_type::binary_max:
+        case onednn_post_op_type::binary_min:
+        case onednn_post_op_type::binary_div:
+            kind = post_op_kind::binary;
+            break;
+        case onednn_post_op_type::binary_relu:
+            kind = post_op_kind::prelu;
+            break;
+        case onednn_post_op_type::sum:
+        case onednn_post_op_type::optimized_sum:
+            kind = post_op_kind::sum;
+            break;
+        default:
+            break;
+        }
+        if (e.op_type == onednn_post_op_type::binary_mul_inplace && e.mem_dep == static_cast<size_t>(idx)) {
+            inplace_slot = expected.size();
+        }
+        expected.push_back(kind);
+    }
+    if (!inplace_slot) {
+        return false;
+    }
+    return _impl->is_binary_mul_inplace_post_op(expected, *inplace_slot);
+#else
+    return false;
+#endif
+}
+
+void primitive_inst::bind_output_as_reused_eltw_alias(memory::ptr mem) {
+    set_output_memory(std::move(mem), false, 0);
+    _output_aliases_reused_eltw = true;
 }
 
 void primitive_inst::update_shape() {
@@ -434,8 +566,13 @@ void primitive_inst::update_shape() {
         return;
     }
 
-    // Do not update shapes in shape_of subraph if shape_of's input shape is not changed
+    bool output_layouts_are_static = _impl_params->get_output_layout().is_static();
+    // Reuse resolved shape_of subgraph layouts only if the roots have not changed.
     if (get_node().is_in_shape_of_subgraph()) {
+        const auto& output_layouts = _impl_params->output_layouts;
+        output_layouts_are_static = std::all_of(output_layouts.begin(), output_layouts.end(), [](const layout& output_layout) {
+            return output_layout.is_static();
+        });
         bool subgraph_input_changed = false;
         for (size_t i = 0; i < _dependant_shape_of_insts.size(); i++) {
             if (_dependant_shape_of_insts[i]->get_flag(ExecutionFlags::SHAPE_CHANGED)) {
@@ -444,14 +581,16 @@ void primitive_inst::update_shape() {
             }
         }
 
-        if (!subgraph_input_changed) {
+        if (!subgraph_input_changed && output_layouts_are_static) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": skip shape_update, because it is in shape_of_subgraph and input shape is not changed\n";
-            unset_flag(ExecutionFlags::SHAPE_CHANGED);
+            set_flag(ExecutionFlags::SHAPE_CHANGED, input_shape_changed);
             return;
         }
 
         // If the input shape of root ShapeOf node has changed, update node's parameters as well.
-        set_flag(ExecutionFlags::SHAPE_CHANGED, subgraph_input_changed);
+        if (subgraph_input_changed) {
+            set_flag(ExecutionFlags::SHAPE_CHANGED);
+        }
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
@@ -481,7 +620,7 @@ void primitive_inst::update_shape() {
     }
 
     if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() &&
-        !input_shape_changed && _impl_params->get_output_layout().is_static()) {
+        !input_shape_changed && output_layouts_are_static) {
         if (get_node().is_type<assign>()) {
             // A reset restores the initial layout of the variable even when the assigned shape does not change.
             get_network().get_variable(get_node().as<assign>().get_primitive()->variable_id).set_layout(_impl_params->get_output_layout());
@@ -747,12 +886,14 @@ bool primitive_inst::need_reset_output_memory() const {
 
 void primitive_inst::clear_output_memory() {
     _outputs[0] = nullptr;
+    _output_aliases_reused_eltw = false;
     _max_output_layout_count[0] = 0;
     _remote_permute_output_alias.reset();
 }
 
 void primitive_inst::release_and_clear_output_memory() {
-    if (_mem_allocated && _outputs[0]) {
+    // an alias of the reused dependency is not pool memory of this node
+    if (_mem_allocated && _outputs[0] && !_output_aliases_reused_eltw) {
         get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
     }
     _mem_allocated = false;
@@ -1453,21 +1594,43 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
 
     // binary_mul_inplace lets this FC's dst share the fused eltwise dep buffer (the post-op src1).
     // A static node binds that alias when its output is allocated; a dynamic node has to bind it here.
-    if (actual_layouts.size() == 1 && get_node().get_preferred_impl_type() == impl_types::onednn) {
-        auto reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(get_node());
-        if (reused_eltwmem_idx != -1) {
-            const auto& eltw_inst = get_network().get_primitive(get_node().get_dependency(reused_eltwmem_idx).id());
-            auto eltw_mem = eltw_inst->output_memory_ptr();
-            if (eltw_mem && eltw_mem->get_mem_tracker() &&
-                eltw_mem->get_mem_tracker()->size() >= updated_layouts[0].get_linear_size() * dt_sizes_in_B[0]) {
-                if (_outputs[0]) {
-                    get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
-                }
-                _outputs[0] = eltw_mem->get_engine()->reinterpret_buffer(*eltw_mem, updated_layouts[0]);
-                _max_output_layout_count[0] = eltw_mem->get_mem_tracker()->size() / dt_sizes_in_B[0];
-                return;
-            }
+    // The alias is only legal while the ACTUAL impl is a oneDNN impl compiled with binary_mul_inplace for that post-op (an impl
+    // cloned from the static impls cache may have been compiled for a node that rejected the in-place mul).
+    int32_t reused_eltwmem_idx = -1;
+    if (actual_layouts.size() == 1 && _impl && _impl->is_onednn()) {
+        reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(get_node());
+        if (reused_eltwmem_idx != -1 && !reused_eltw_alias_allowed(reused_eltwmem_idx)) {
+            reused_eltwmem_idx = -1;
         }
+    }
+    bool bound_to_reused_eltw = false;
+    if (reused_eltwmem_idx != -1) {
+        const auto& eltw_inst = get_network().get_primitive(get_node().get_dependency(reused_eltwmem_idx).id());
+        auto eltw_mem = eltw_inst->output_memory_ptr();
+        if (eltw_mem && eltw_mem->get_mem_tracker() &&
+            eltw_mem->get_mem_tracker()->size() >= updated_layouts[0].get_linear_size() * dt_sizes_in_B[0]) {
+            // An earlier alias is not pool memory: nothing to release for it.
+            if (_outputs[0] && !_output_aliases_reused_eltw) {
+                get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
+            }
+            auto alias_mem = eltw_mem->get_engine()->reinterpret_buffer(*eltw_mem, updated_layouts[0]);
+            // pool block -> alias (or a re-pointed alias) is a buffer change the executor must see (args update)
+            if (!_outputs[0] || !get_network().get_engine().is_the_same_buffer(*alias_mem, *_outputs[0])) {
+                set_flag(ExecutionFlags::MEMORY_CHANGED);
+            }
+            _outputs[0] = std::move(alias_mem);
+            _max_output_layout_count[0] = eltw_mem->get_mem_tracker()->size() / dt_sizes_in_B[0];
+            _output_aliases_reused_eltw = true;
+            bound_to_reused_eltw = true;
+            return;
+        }
+    }
+    if (!bound_to_reused_eltw && _output_aliases_reused_eltw) {
+        // dst aliased the dependency buffer in an earlier round but must not now (impl changed, alias rejected, dependency too small):
+        // drop the stale alias so the allocation below hands out a private buffer. Tracked by an explicit flag because the dependency
+        // may have been re-allocated, which makes a buffer comparison unreliable.
+        GPU_DEBUG_TRACE_DETAIL << id() << ": drop stale alias of the reused eltwise dependency" << std::endl;
+        clear_output_memory();
     }
 
     // allocate_output() params of the nodes that don't use fake_aligned_params, built on the first allocation
@@ -2666,6 +2829,12 @@ void primitive_inst::prepare_primitive() {
         if (_impl_params->output_layouts[0].count() == 0) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;
             set_flag(ExecutionFlags::SKIP);
+            // An empty sequence still has to hand the recurrent state through: output 1 is the input state. The copy
+            // runs in execute(), after the producers of the state.
+            if (is_empty_state_passthrough()) {
+                realloc_outputs(prev_execution_skipped);
+                OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            }
         }
 
         // subgraph_input_changed can be available only shape_of is dynamic.
@@ -2878,10 +3047,30 @@ void primitive_inst::prepare_primitive() {
     }
 }
 
+bool primitive_inst::is_empty_state_passthrough() const {
+    return get_node().is_type<gated_delta_net>() && _impl_params->output_layouts.size() == 2 &&
+           _impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0 &&
+           _impl_params->output_layouts[1].is_static() && _impl_params->output_layouts[1].count() != 0;
+}
+
 void primitive_inst::execute() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::execute"));
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::inference);
     if (get_flag(ExecutionFlags::SKIP)) {
+        if (is_empty_state_passthrough()) {
+            // The skipped path collected no dependency events; wait for the producers of the state before copying it.
+            auto& stream = get_network().get_stream();
+            if (stream.get_queue_type() == QueueTypes::out_of_order) {
+                for (auto& input : _exec_deps) {
+                    add_dep_event(input->get_impl_params()->out_event);
+                }
+                stream.wait_for_events(_impl_params->dep_events);
+            }
+            OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            // The raw copy reads the source from byte 0, so a padded (in-place cropped) state cannot be copied.
+            OPENVINO_ASSERT(dep_memory_ptr(3)->size() == _outputs[1]->size(), "[GPU] ", id(), ": a padded past_state is not supported for an empty sequence");
+            _outputs[1]->copy_from(stream, *dep_memory_ptr(3), true);
+        }
         set_out_event(get_network().get_stream().aggregate_events(_impl_params->dep_events));
         return;
     }
@@ -3047,7 +3236,11 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             }
         }
 
-        if (auto reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(node); reused_eltwmem_idx != -1) {
+        // A prod needs the actual impl to be compiled with binary_mul_inplace (no impl yet means not allowed). Checked before the
+        // input_layout pre-allocation below, which must not happen for a rejected alias.
+        const int32_t reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(node);
+        const bool alias_ok = reused_eltwmem_idx != -1 && reused_eltw_alias_allowed(reused_eltwmem_idx);
+        if (alias_ok) {
             // sum post-op can use the input buffer as the output buffer
             auto& eltw_node = node.get_dependency(reused_eltwmem_idx);
             const auto& eltw_inst = _network.get_primitive(eltw_node.id());
@@ -3059,7 +3252,22 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             }
             auto& eltw_mem = eltw_inst->output_memory();
             auto new_mem = eltw_mem.get_engine()->reinterpret_buffer(eltw_mem, node.get_output_layout());
+            // Only a oneDNN sum writes into the dep buffer; remember it so allocate_primitives() can re-point dst once the dep
+            // (possibly an optimized view) has been re-pointed to its final owner. A binary_mul_inplace dst aliases its dependency
+            // as well, but the mul rules reject view dependencies, so that binding is already final and needs no rebind.
+            if (!node.is_dynamic()) {
+                for (const auto& fused_op : node.get_fused_primitives()) {
+                    if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() &&
+                        fused_op.typed_desc<eltwise>()->mode == eltwise_mode::sum && fused_op.outer_dep_start_idx == reused_eltwmem_idx) {
+                        _reused_eltw_dep_idx = reused_eltwmem_idx;
+                        _reused_eltw_ctor_dst_ptr = new_mem->buffer_ptr();
+                        _reused_eltw_rebind_pending = true;
+                        break;
+                    }
+                }
+            }
             _outputs.push_back(new_mem);
+            _output_aliases_reused_eltw = true;
         } else {
             // TODO: Remove WA for arg_max_min node.
             // For now it's required to handle the case when only second output of TopK primitive is used in plugin,
@@ -3074,6 +3282,21 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
                 _outputs = allocate_outputs();
             }
         }
+#if defined(ENABLE_ONEDNN_FOR_GPU) && !defined(NDEBUG)
+        // A static oneDNN impl whose attrs were frozen with a sum post-op accumulates into dst, so dst must alias that dependency.
+        if (!node.is_dynamic() && _impl && _impl->is_onednn()) {
+            for (const auto& e : node.get_fused_primitives_onednn()) {
+                if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
+                    OPENVINO_ASSERT(reused_eltwmem_idx == static_cast<int32_t>(e.mem_dep) && alias_ok,
+                                    "[GPU] ",
+                                    id(),
+                                    ": sum post-op frozen for dependency ",
+                                    e.mem_dep,
+                                    " but dst does not alias it");
+                }
+            }
+        }
+#endif
     }
     if (_node) {
         GPU_DEBUG_TRACE_DETAIL << get_node().type()->to_string(*_node) << "\n";

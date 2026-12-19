@@ -9,6 +9,10 @@
 
 namespace cldnn {
 
+/// @brief Token count up to which FullyConnected layers with u2 weights keep f16 activations: below it oneDNN's u2 x s8 GEMM
+///        is slower than f16 on Xe2 and Xe3. Applies on top of dynamic_quantization_threshold.
+constexpr size_t u2_dynamic_quantization_threshold = 192;
+
 /// @brief Dynamic Quantize primitive
 /// @details Performs dynamic quantization
 struct dynamic_quantize : public primitive_base<dynamic_quantize> {
