@@ -60,6 +60,15 @@ BatchToSpace::BatchToSpace(const std::shared_ptr<ov::Node>& op, const GraphConte
     CPU_NODE_ASSERT(inDims.size() == outDims.size(), "has incorrect number of input/output dimensions");
 }
 
+void BatchToSpace::createPrimitive() {
+    hasOutputShapeDataDependency = isDynamicNode() && outputShapeDataDependency();
+    Node::createPrimitive();
+}
+
+bool BatchToSpace::needShapeInfer() const {
+    return Node::needShapeInfer() || hasOutputShapeDataDependency;
+}
+
 void BatchToSpace::initSupportedPrimitiveDescriptors() {
     if (!supportedPrimitiveDescriptors.empty()) {
         return;
