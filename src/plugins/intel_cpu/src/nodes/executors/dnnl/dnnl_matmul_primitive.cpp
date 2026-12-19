@@ -552,11 +552,24 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
                      std::max(minDims1[inDims1.size() - 1], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)));
     }
 
+    auto clampToBroadcastDim = [](Dim target, Dim minDim, Dim maxDim) -> Dim {
+        const bool inMin = (minDim == Shape::UNDEFINED_DIM || target >= minDim);
+        const bool inMax = (maxDim == Shape::UNDEFINED_DIM || target <= maxDim);
+        if (inMin && inMax) {
+            return target;
+        }
+        return 1;
+    };
+
     // fill batches
     for (size_t i = 0; i < inDims0.size() - 2; i++) {
         if (outDims[i] != Shape::UNDEFINED_DIM) {
-            inDims0[i] = outDims[i];
-            inDims1[i] = outDims[i];
+            if (inDims0[i] == Shape::UNDEFINED_DIM) {
+                inDims0[i] = clampToBroadcastDim(outDims[i], minDims0[i], maxDims0[i]);
+            }
+            if (inDims1[i] == Shape::UNDEFINED_DIM) {
+                inDims1[i] = clampToBroadcastDim(outDims[i], minDims1[i], maxDims1[i]);
+            }
         } else {
             fillDummy(i, i);
         }
