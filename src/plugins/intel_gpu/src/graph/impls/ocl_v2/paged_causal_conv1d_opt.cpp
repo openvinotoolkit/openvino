@@ -8,11 +8,14 @@
 #include <limits>
 
 #include "intel_gpu/primitives/paged_causal_conv1d.hpp"
+#include "ocl_v2/utils/fused_ops_jitter.hpp"
 #include "primitive_ocl_base.hpp"
 #include "utils/kernel_generator.hpp"
 
 namespace ov::intel_gpu::ocl {
 namespace {
+
+constexpr size_t native_input_count = paged_causal_conv1d::CACHE_INTERVAL + 1;
 
 enum class ScalarArg : size_t {
     sequence_count,
@@ -66,13 +69,18 @@ protected:
         jit.make("KERNEL_SIZE", static_cast<int>(state_shape[2].get_length()));
         jit.make("HAS_BIAS", has_bias ? 1 : 0);
 
+        if (params.has_fused_primitives()) {
+            FusedOpsConfiguration conf = {"", {"token_idx", "h", "0", "0"}, "sum", ov::element::f32};
+            jit.add(make_fused_ops_jit_constants(params, {conf}));
+        }
+
         return jit;
     }
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         Arguments args;
 
-        for (uint32_t i = 0; i < params.input_layouts.size(); i++) {
+        for (uint32_t i = 0; i < native_input_count; i++) {
             args.push_back({ArgumentDescriptor::Types::INPUT, i});
         }
 
@@ -81,6 +89,8 @@ protected:
         for (size_t i = 0; i < scalar_arg_count; i++) {
             args.push_back({ArgumentDescriptor::Types::SCALAR, static_cast<uint32_t>(i)});
         }
+
+        add_fused_ops_arguments(args, params);
 
         return args;
     }
@@ -160,8 +170,8 @@ protected:
                 OPENVINO_ASSERT(offset <= static_cast<size_t>(std::numeric_limits<int32_t>::max()), "PagedCausalConv1D layout offset exceeds int32 range");
                 scalars.push_back(static_cast<int32_t>(offset));
             };
-            for (const auto& input_layout : params.input_layouts) {
-                append_offset(input_layout);
+            for (size_t i = 0; i < native_input_count; i++) {
+                append_offset(params.input_layouts[i]);
             }
             append_offset(out_layout);
             OPENVINO_ASSERT(scalars.size() == scalar_arg_count, "PagedCausalConv1D scalar arguments do not match the kernel signature");
