@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <cstdint>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -10,19 +11,24 @@
 
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "internal_properties.hpp"
-#include "openvino/opsets/opset13.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convolution.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/arm_isa_support.h"
 
-namespace ov {
-namespace test {
+namespace ov::test {
 namespace {
 
 using ov::op::PadType;
 
 constexpr size_t channels = 3;
 constexpr int64_t noOutputShape = -1;
+constexpr int64_t maxLength = int64_t{1} << 30;  // output lengths from here on are rejected
+constexpr int64_t two32 = int64_t{1} << 32;      // wraps to 0 in i32
 
 struct DeconvCase {
     std::string name;
@@ -102,7 +108,7 @@ protected:
 
     std::shared_ptr<ov::Model> makeModel(int64_t outputSize, bool outputShapeIsInput = false) const {
         const auto& [c, precision, inputShape, bias] = GetParam();
-        ov::ParameterVector params{std::make_shared<ov::opset13::Parameter>(ov::element::f32, inputDynamicShapes[0])};
+        ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0])};
         // the reference model's inputs are matched by name
         params[0]->set_friendly_name("data");
 
@@ -110,9 +116,9 @@ protected:
         for (size_t i = 0; i < weightValues.size(); ++i) {
             weightValues[i] = static_cast<float>(static_cast<int>((i * 3 + i / 5) % 5) - 2);
         }
-        auto weights = ov::opset13::Constant::create(ov::element::f32,
-                                                     ov::Shape{channels, c.outputChannels, c.kernel},
-                                                     weightValues);
+        auto weights = ov::op::v0::Constant::create(ov::element::f32,
+                                                    ov::Shape{channels, c.outputChannels, c.kernel},
+                                                    weightValues);
 
         const ov::Strides strides{c.stride};
         const ov::Strides dilations{c.dilation};
@@ -123,41 +129,41 @@ protected:
         if (outputSize != noOutputShape || outputShapeIsInput) {
             ov::Output<ov::Node> outputShape;
             if (!outputShapeIsInput) {
-                outputShape = ov::opset13::Constant::create(ov::element::i64, ov::Shape{1}, {outputSize});
+                outputShape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {outputSize});
             } else {
                 const ov::PartialShape shape{c.dynamicOutputShapeLength ? ov::Dimension::dynamic() : ov::Dimension(1)};
-                params.push_back(std::make_shared<ov::opset13::Parameter>(ov::element::i64, shape));
+                params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::i64, shape));
                 outputShape = params.back();
             }
-            output = std::make_shared<ov::opset13::ConvolutionBackpropData>(params[0],
-                                                                            weights,
-                                                                            outputShape,
-                                                                            strides,
-                                                                            padsBegin,
-                                                                            padsEnd,
-                                                                            dilations,
-                                                                            c.autoPad);
+            output = std::make_shared<ov::op::v1::ConvolutionBackpropData>(params[0],
+                                                                           weights,
+                                                                           outputShape,
+                                                                           strides,
+                                                                           padsBegin,
+                                                                           padsEnd,
+                                                                           dilations,
+                                                                           c.autoPad);
         } else {
-            output = std::make_shared<ov::opset13::ConvolutionBackpropData>(params[0],
-                                                                            weights,
-                                                                            strides,
-                                                                            padsBegin,
-                                                                            padsEnd,
-                                                                            dilations,
-                                                                            c.autoPad);
+            output = std::make_shared<ov::op::v1::ConvolutionBackpropData>(params[0],
+                                                                           weights,
+                                                                           strides,
+                                                                           padsBegin,
+                                                                           padsEnd,
+                                                                           dilations,
+                                                                           c.autoPad);
         }
 
         if (bias != Bias::NONE) {
             ov::Shape biasShape{1, channels, 1};
             if (bias == Bias::FUSED) {
-                output = std::make_shared<ov::opset13::Unsqueeze>(
+                output = std::make_shared<ov::op::v0::Unsqueeze>(
                     output,
-                    ov::opset13::Constant::create(ov::element::i64, ov::Shape{1}, {3}));
+                    ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {3}));
                 biasShape.push_back(1);
             }
-            auto add = std::make_shared<ov::opset13::Add>(
+            auto add = std::make_shared<ov::op::v1::Add>(
                 output,
-                ov::opset13::Constant::create(ov::element::f32, biasShape, {1.f, -2.f, 3.f}));
+                ov::op::v0::Constant::create(ov::element::f32, biasShape, {1.f, -2.f, 3.f}));
             add->set_friendly_name("bias_add");
             output = add;
         }
@@ -181,7 +187,7 @@ protected:
             outputShape.data<int64_t>()[0] = outputSize;
             inputs.insert({params[1], outputShape});
             // the reference implementation needs to know output_shape to evaluate the model
-            if (outputSize >= 0) {  // core rejects a negative constant
+            if (outputSize >= 0 && outputSize < maxLength) {  // only those are compared with the reference
                 functionRefs = makeModel(outputSize);
             }
         }
@@ -243,13 +249,14 @@ TEST_P(Deconv1DDecompositionOutputShapeLengthCPUTest, RejectsWrongLength) {
     }
 }
 
-// a negative output length is an error, not an empty output
-class Deconv1DDecompositionNegativeLengthCPUTest : public Deconv1DDecompositionCPUTest {};
+// a negative or out of range output length is an error, not an empty or a different output
+class Deconv1DDecompositionInvalidLengthCPUTest : public Deconv1DDecompositionCPUTest {};
 
-TEST_P(Deconv1DDecompositionNegativeLengthCPUTest, Fails) {
+TEST_P(Deconv1DDecompositionInvalidLengthCPUTest, Fails) {
     const auto& [c, precision, inputShape, bias] = GetParam();
-    const bool fromPads = c.runtimeOutputSizes.empty();
-    if (fromPads && isStatic(inputShape)) {
+    const bool fromRuntime = !c.runtimeOutputSizes.empty();
+    // constant output_shape, or pads with static shapes: known at compile time
+    if (!fromRuntime && (c.outputSize != noOutputShape || isStatic(inputShape))) {
         EXPECT_THROW(compile_model(), ov::Exception);
         return;
     }
@@ -258,8 +265,8 @@ TEST_P(Deconv1DDecompositionNegativeLengthCPUTest, Fails) {
         generate_inputs(shapes);
         EXPECT_THROW(infer(), ov::Exception) << shapes[0];
     }
-    if (fromPads) {
-        // the same compiled model still works for a long enough input
+    // with small pads the same compiled model still works for a long enough input
+    if (!fromRuntime && c.padBegin < 8) {
         generate_inputs({{1, channels, 8}});
         validate();
     }
@@ -323,6 +330,22 @@ const InputShape tooShortLength = {{1, channels, -1}, {{1, channels, 4}, {1, cha
 const DeconvCase negativeOutputShapeCase =
     {"negative_output_shape", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {-3, -3}};
 
+// values that would wrap into a valid length when narrowed to i32, and values too large to compute with
+const std::vector<DeconvCase> outOfRangeOutputShapeCases = {
+    {"output_shape_2_32_plus_9", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {two32 + 9, two32 + 9}},
+    {"output_shape_minus_2_32_plus_9", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {9 - two32, 9 - two32}},
+    {"output_shape_int32_max", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {INT32_MAX, INT32_MAX}},
+    {"output_shape_max_length", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {maxLength, maxLength}},
+};
+
+const std::vector<DeconvCase> outOfRangeCompileTimeCases = {
+    {"constant_output_shape_2_32_plus_9", 3, 2, 0, 0, 1, PadType::EXPLICIT, two32 + 9},
+    {"constant_output_shape_max_length", 3, 2, 0, 0, 1, PadType::EXPLICIT, maxLength},
+#ifndef OPENVINO_ARCH_ARM  // pads can't hold 2^32 on 32-bit ARM
+    {"pad_begin_2_32", 3, 2, two32, 0, 1, PadType::EXPLICIT, noOutputShape},
+#endif
+};
+
 const auto precisions = ::testing::Values(ov::element::f32, ov::element::f16);
 const auto biases = ::testing::Values(Bias::NONE, Bias::ADD, Bias::FUSED);
 
@@ -332,7 +355,6 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(::testing::ValuesIn(cases), precisions, ::testing::Values(staticLength, dynamicLength), biases),
     Deconv1DDecompositionCPUTest::getTestCaseName);
 
-// static VALID was already right, only the dynamic path was broken
 INSTANTIATE_TEST_SUITE_P(
     smoke_Deconv1DDecomposition_Valid,
     Deconv1DDecompositionCPUTest,
@@ -406,7 +428,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition,
                          Deconv1DDecompositionCPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_Pads,
-                         Deconv1DDecompositionNegativeLengthCPUTest,
+                         Deconv1DDecompositionInvalidLengthCPUTest,
                          ::testing::Combine(::testing::Values(negativeLengthFromPadsCase),
                                             precisions,
                                             ::testing::Values(staticLength, tooShortLength),
@@ -414,13 +436,45 @@ INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_Pads,
                          Deconv1DDecompositionCPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_OutputShape,
-                         Deconv1DDecompositionNegativeLengthCPUTest,
+                         Deconv1DDecompositionInvalidLengthCPUTest,
                          ::testing::Combine(::testing::Values(negativeOutputShapeCase),
                                             precisions,
                                             ::testing::Values(staticLength, dynamicLength),
                                             ::testing::Values(Bias::NONE)),
                          Deconv1DDecompositionCPUTest::getTestCaseName);
 
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_OutOfRange,
+                         Deconv1DDecompositionInvalidLengthCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(outOfRangeOutputShapeCases),
+                                            precisions,
+                                            ::testing::Values(staticLength, dynamicLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_OutOfRangeAtCompileTime,
+                         Deconv1DDecompositionInvalidLengthCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(outOfRangeCompileTimeCases),
+                                            precisions,
+                                            ::testing::Values(staticLength, dynamicLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
+// a large runtime output_shape is still valid, also with f16
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_LargeOutputShape,
+                         Deconv1DDecompositionCPUTest,
+                         ::testing::Combine(::testing::Values(DeconvCase{"non_const_output_shape_70000",
+                                                                         3,
+                                                                         2,
+                                                                         0,
+                                                                         0,
+                                                                         1,
+                                                                         PadType::EXPLICIT,
+                                                                         noOutputShape,
+                                                                         {70000, 70000}}),
+                                            precisions,
+                                            ::testing::Values(staticLength, dynamicLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
 }  // namespace
-}  // namespace test
-}  // namespace ov
+}  // namespace ov::test

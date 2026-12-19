@@ -5,9 +5,11 @@
 #include "deconv_1d_decomposition.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_output.hpp"
@@ -22,6 +24,9 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/greater_eq.hpp"
+#include "openvino/op/less.hpp"
+#include "openvino/op/logical_or.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -42,28 +47,101 @@
 #include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
+#include "openvino/pass/pattern/op/predicate.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_cpu {
+namespace {
+
+// The decomposition computes in i32, so output lengths and everything it adds up from the attributes have to stay
+// below this. It is 2^30 and not INT32_MAX because the pass adds two such values (unpadded length + padding,
+// begin + output_size), and two of them below 2^30 can't overflow i32.
+constexpr int64_t max_length = int64_t{1} << 30;
+
+bool attributes_in_range(const ov::Output<ov::Node>& output) {
+    const auto deconv = ov::as_type_ptr<ov::op::v1::ConvolutionBackpropData>(output.get_node_shared_ptr());
+    OPENVINO_ASSERT(deconv, "Deconv1DDecomposition: predicate is expected to get a ConvolutionBackpropData");
+    const auto& data = deconv->get_input_partial_shape(0);
+    const auto& weights = deconv->get_input_partial_shape(1);
+    if (data.rank() != 3 || weights.rank() != 3) {
+        return true;  // not a 1D one, the rank predicates on the inputs reject it
+    }
+    const auto stride = static_cast<int64_t>(deconv->get_strides()[0]);
+    const auto dilation = static_cast<int64_t>(deconv->get_dilations()[0]);
+    const auto pad_begin = static_cast<int64_t>(deconv->get_pads_begin()[0]);
+    const auto pad_end = static_cast<int64_t>(deconv->get_pads_end()[0]);
+    const auto output_padding = deconv->get_output_padding();
+    const auto out_pad = output_padding.empty() ? 0 : static_cast<int64_t>(output_padding[0]);
+
+    const auto is_size = [](int64_t value) {
+        return value >= 0 && value < max_length;
+    };
+    const auto is_pad = [](int64_t value) {
+        return value > -max_length && value < max_length;
+    };
+    if (!is_size(stride) || !is_size(dilation) || !is_size(out_pad) || !is_pad(pad_begin) || !is_pad(pad_end)) {
+        return false;
+    }
+    // The output length is the unpadded one plus output_padding - pads_begin - pads_end
+    if (std::abs(pad_begin) + std::abs(pad_end) + out_pad >= max_length) {
+        return false;
+    }
+    // Unpadded length (L - 1) * stride + 1 + (K - 1) * dilation. A dynamic L or K counts as 1, so it isn't bounded.
+    const auto length = data[2].is_static() ? data[2].get_length() : 1;
+    const auto kernel = weights[2].is_static() ? weights[2].get_length() : 1;
+    if (length >= max_length || kernel >= max_length) {
+        return false;  // the products below could overflow int64
+    }
+    return (length - 1) * stride + 1 + (kernel - 1) * dilation < max_length;
+}
+
+// Static input and kernel lengths without a static output length mean that the pads make it negative. The
+// Deconvolution node fails to compile then. Runs before the inputs are matched, so their rank isn't known yet.
+bool static_length_is_not_negative(const ov::Output<ov::Node>& output) {
+    const auto* deconv = output.get_node();
+    const auto& data = deconv->get_input_partial_shape(0);
+    const auto& weights = deconv->get_input_partial_shape(1);
+    if (data.rank() != 3 || weights.rank() != 3) {
+        return true;
+    }
+    return data[2].is_dynamic() || weights[2].is_dynamic() || output.get_partial_shape()[2].is_static();
+}
+
+// The plugin narrows i64 to i32 before this pass runs, this returns the value from before that
+ov::Output<ov::Node> before_narrowing(ov::Output<ov::Node> value) {
+    while (const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(value.get_node_shared_ptr())) {
+        if (!convert->get_input_element_type(0).is_integral_number()) {
+            break;
+        }
+        value = convert->input_value(0);
+    }
+    return value;
+}
+
+}  // namespace
 
 Deconv1DDecomposition::Deconv1DDecomposition() {
+    MATCHER_SCOPE(Deconv1DDecomposition);
+    using ov::pass::pattern::op::Predicate;
+    using ov::pass::operator|;
+
     auto input_pattern = ov::pass::pattern::any_input(ov::pass::pattern::rank_equals(3));
     auto weights_pattern = ov::pass::pattern::any_input(ov::pass::pattern::rank_equals(3));
-
     // ConvolutionBackpropData may have 2 or 3 inputs; rank_equals(3) on inputs ensures 1D case
-    auto deconv_2_inputs =
-        ov::pass::pattern::wrap_type<ov::op::v1::ConvolutionBackpropData>({input_pattern, weights_pattern});
+    const Predicate attributes(attributes_in_range, "attributes_in_range");
+    auto deconv_2_inputs = ov::pass::pattern::wrap_type<ov::op::v1::ConvolutionBackpropData>(
+        {input_pattern, weights_pattern},
+        attributes && Predicate(static_length_is_not_negative, "static_length_is_not_negative"));
     auto deconv_3_inputs = ov::pass::pattern::wrap_type<ov::op::v1::ConvolutionBackpropData>(
-        {input_pattern, weights_pattern, ov::pass::pattern::any_input()});
-    auto deconv_1d = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{deconv_2_inputs, deconv_3_inputs});
+        {input_pattern, weights_pattern, ov::pass::pattern::any_input()},
+        attributes);
+    auto deconv_1d = deconv_2_inputs | deconv_3_inputs;
 
     ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
         auto node = m.get_match_root();
         auto deconv = ov::as_type_ptr<ov::op::v1::ConvolutionBackpropData>(node);
-        if (!deconv) {
-            return false;
-        }
+        OPENVINO_ASSERT(deconv, "Deconv1DDecomposition: matched node is expected to be ConvolutionBackpropData");
 
         const bool has_output_shape = deconv->get_input_size() > 2;
         // Core's lower bound for the output length is 0 whenever it can't rule out an empty output. It drops that
@@ -71,12 +149,6 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
         const auto& core_output_shape = deconv->get_output_partial_shape(0);
         const bool output_may_be_empty = core_output_shape.rank().is_dynamic() || core_output_shape.size() != 3 ||
                                          core_output_shape[2].get_min_length() == 0;
-        // Static input and kernel lengths but no static output length: the pads make it negative. Leave that to the
-        // Deconvolution node, which fails to compile.
-        if (!has_output_shape && deconv->get_input_partial_shape(0)[2].is_static() &&
-            deconv->get_input_partial_shape(1)[2].is_static() && core_output_shape[2].is_dynamic()) {
-            return false;
-        }
 
         auto input = deconv->input_value(0);
         auto weights = deconv->input_value(1);
@@ -89,9 +161,8 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
         const bool is_explicit = auto_pad == ov::op::PadType::EXPLICIT || auto_pad == ov::op::PadType::NOTSET;
         const auto output_padding = deconv->get_output_padding();
 
-        if (strides.size() != 1 || pads_begin.size() != 1 || pads_end.size() != 1 || dilations.size() != 1) {
-            return false;
-        }
+        OPENVINO_ASSERT(strides.size() == 1 && pads_begin.size() == 1 && pads_end.size() == 1 && dilations.size() == 1,
+                        "Deconv1DDecomposition: a 1D ConvolutionBackpropData is expected to have 1D attributes");
         auto stride = strides[0];
         auto dilation = dilations[0];
         // pads_begin and pads_end are ignored with auto_pad
@@ -238,6 +309,41 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
                 // fails at inference time unless output_shape has exactly one element
                 auto output_shape_1d =
                     add_node(ov::op::util::make_try_fold<ov::op::v1::Reshape>(output_shape_i32, one_const, false));
+                // Compare as f32. The plugin lowers i64 ops to i32 before this pass, and an i64 compare added here
+                // still runs in i32, so an integer compare would see a narrowed value (2^32 + 9 as 9). f32 keeps the
+                // magnitude; the last 32 values below max_length round up to it and are rejected too.
+                // A negative Broadcast size fails the inference for anything outside [0, max_length).
+                const auto length = before_narrowing(deconv->input_value(2));
+                if (const auto constant = ov::util::get_constant_from_source(length)) {
+                    // Fail here: the Deconvolution node would try to allocate such an output
+                    const auto value = constant->cast_vector<int64_t>().at(0);
+                    OPENVINO_ASSERT(value >= 0 && value < max_length,
+                                    "Deconv1DDecomposition: output_shape of ",
+                                    deconv->get_friendly_name(),
+                                    " is outside [0, ",
+                                    max_length,
+                                    "): ",
+                                    value,
+                                    " (the plugin saturates i64 constants to i32 before this pass)");
+                } else {
+                    // convert first: nothing may run on the i64 value itself
+                    auto as_float =
+                        add_node(ov::op::util::make_try_fold<ov::op::v0::Convert>(length, ov::element::f32));
+                    auto value = add_node(ov::op::util::make_try_fold<ov::op::v1::Reshape>(as_float, one_const, false));
+                    auto lower = ov::op::v0::Constant::create(ov::element::f32, {}, {0.f});
+                    auto upper = ov::op::v0::Constant::create(ov::element::f32, {}, {static_cast<float>(max_length)});
+                    auto too_small = add_node(ov::op::util::make_try_fold<ov::op::v1::Less>(value, lower));
+                    auto too_large = add_node(ov::op::util::make_try_fold<ov::op::v1::GreaterEqual>(value, upper));
+                    auto out_of_range =
+                        add_node(ov::op::util::make_try_fold<ov::op::v1::LogicalOr>(too_small, too_large));
+                    auto flag =
+                        add_node(ov::op::util::make_try_fold<ov::op::v0::Convert>(out_of_range, ov::element::i32));
+                    auto size = add_node(ov::op::util::make_try_fold<ov::op::v1::Multiply>(flag, minus_one));
+                    auto checked = add_node(ov::op::util::make_try_fold<ov::op::v3::Broadcast>(zero_scalar, size));
+                    checked.get_node()->set_friendly_name(deconv->get_friendly_name() + "/output_shape_range_check");
+                    auto zero = add_node(ov::op::util::make_try_fold<ov::op::v3::ShapeOf>(checked, ov::element::i32));
+                    output_shape_1d = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(output_shape_1d, zero));
+                }
                 output_size = add_node(
                     ov::op::util::make_try_fold<ov::op::v8::Gather>(output_shape_1d, zero_scalar, zero_scalar));
 
@@ -270,6 +376,7 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
                 auto output_size_1d = add_node(make_1d(output_size));
                 auto checked =
                     add_node(ov::op::util::make_try_fold<ov::op::v3::Broadcast>(zero_scalar, output_size_1d));
+                checked.get_node()->set_friendly_name(deconv->get_friendly_name() + "/negative_output_shape_check");
                 slice_stop = add_node(ov::op::util::make_try_fold<ov::op::v3::ShapeOf>(checked, ov::element::i32));
             }
             // Same on the other side: with negative pads the output can end before the input starts
@@ -364,7 +471,7 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
         return true;
     };
 
-    auto m = std::make_shared<ov::pass::pattern::Matcher>(deconv_1d, "Deconv1DDecomposition");
+    auto m = std::make_shared<ov::pass::pattern::Matcher>(deconv_1d, matcher_name);
     register_matcher(m, callback);
 }
 
