@@ -27,50 +27,6 @@ bool has_in_place_concat_user(const program_node& n) {
     });
 }
 
-// oneDNN reads a padded input as a dense memory descriptor plus a start offset (onednn::get_offset).
-// Returns true if that can't describe the input's feature padding. The oneDNN reader needs a dense copy.
-bool onednn_reader_needs_copy(const program_node& reader, const layout& l, const engine& eng) {
-    // OCL kernels read feature padding directly.
-    if (reader.get_preferred_impl_type() != impl_types::onednn) {
-        return false;
-    }
-
-    // Dynamic shapes keep the padding.
-    if (l.is_dynamic() || l.data_padding.is_dynamic()) {
-        return false;
-    }
-
-    // Without USM, gpu_buffer::get_onednn_memory() ignores the offset.
-    // With batch > 1 the dense descriptor gives the wrong batch stride.
-    if (!eng.use_unified_shared_memory() || l.batch() > 1) {
-        return true;
-    }
-
-    // The slice is contiguous only if feature is the outermost dim after batch.
-    const auto& dims_order = l.format.dims_order();
-    auto outer_dim = std::find_if(dims_order.begin(), dims_order.end(), [](size_t dim) {
-        return dim != 0;
-    });
-    if (outer_dim == dims_order.end() || *outer_dim != 1) {
-        return true;
-    }
-
-    // A block on any dim but feature that interleaves batch items breaks the offset.
-    for (const auto& block : l.format.block_sizes()) {
-        if (block.first != 1) {
-            return true;
-        }
-    }
-
-    // oneDNN needs a 64-byte aligned start.
-    int64_t offset = l.data_padding._lower_size[1];
-    for (size_t i = 0; i < l.get_spatial_rank(); ++i) {
-        offset *= l.spatial(i);
-    }
-    const auto offset_bits = offset * static_cast<int64_t>(ov::element::Type(l.data_type).bitwidth());
-    return offset_bits % (64 * 8) != 0;
-}
-
 // Optimized-out users can share this node's buffer and rely on its padding.
 bool has_in_place_user(const program_node& node) {
     return std::ranges::any_of(node.get_users(), [](const program_node* user) {
@@ -136,8 +92,10 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                     batch_padding = false;
                 }
 
+                // A start offset cannot describe the concat stride at batch > 1 and is not bound for all readers.
                 const bool remove_feature_padding =
-                    feature_padding && has_in_place_concat_user(input) && onednn_reader_needs_copy(node, in_layout, p.get_engine());
+                    feature_padding && has_in_place_concat_user(input) && node.get_preferred_impl_type() == impl_types::onednn &&
+                    !in_layout.is_dynamic() && !in_padding.is_dynamic();
 
                 if (spatial_padding || batch_padding || remove_feature_padding) {
                     cldnn::layout layout_wo_padding = in_layout;
@@ -145,13 +103,34 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                     if (!remove_feature_padding) {
                         layout_wo_padding.data_padding._lower_size[1] = in_layout.data_padding._lower_size[1];
                         layout_wo_padding.data_padding._upper_size[1] = in_layout.data_padding._upper_size[1];
+                    } else if (idx == 0 && node.is_type<fully_connected>() && in_layout.get_partial_shape().size() == 2 &&
+                               format::is_default_format(in_layout.format)) {
+                        const auto& fc = node.as<fully_connected>();
+                        const auto& weights = fc.weights();
+                        const auto weights_type = weights.get_output_layout().data_type;
+                        const auto element_size = ov::element::Type(in_layout.data_type).bitwidth() / 8;
+                        const auto features = in_layout.feature();
+                        if (weights.is_constant() && (weights_type == data_types::i4 || weights_type == data_types::u4) &&
+                            fc.get_primitive()->weights_layout != ov::intel_gpu::op::FcWeightsLayout::GNK &&
+                            features % 2 != 0 && (element_size == 1 || element_size == 2)) {
+                            const auto alignment = 4 / element_size;
+                            const auto padding_remainder = (in_padding._lower_size[1] + in_padding._upper_size[1]) % alignment;
+                            if ((features + padding_remainder) % alignment == 0) {
+                                layout_wo_padding.data_padding._upper_size[1] = padding_remainder;
+                            }
+                        }
                     }
                     // In-place users rely on the producer padding to address the shared buffer.
                     if (input.is_type<reorder>() && !has_in_place_user(input)) {
                         input.set_output_padding(padding());
                         input.set_output_layout(layout_wo_padding, false, port);
                     } else {
-                        auto new_reorder = std::make_shared<reorder>(input.id() + "_padding_reorder_" + node.id(), input.id(), layout_wo_padding);
+                        // Include the consumer index (idx) so two consumer edges of the same producer
+                        // don't collide on the reorder id in get_or_create; pass the producer output port
+                        // so a padded nonzero output port is read from the right port.
+                        auto new_reorder = std::make_shared<reorder>(input.id() + "_padding_reorder_" + node.id() + "_" + std::to_string(idx),
+                                                                     input_info(input.id(), port),
+                                                                     layout_wo_padding);
                         auto& new_reorder_node = p.get_or_create(new_reorder);
                         p.add_intermediate(new_reorder_node, node, idx);
                         new_reorder_node.recalc_output_layouts(false);
