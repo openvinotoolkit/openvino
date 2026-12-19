@@ -244,3 +244,174 @@ class TestEmbeddingBagPretrained(PytorchLayerTest):
             trace_model=True,
             dynamic_shapes=not per_sample_weights and ie_device != "GPU"
         )
+
+
+class TestEmbeddingBagPaddingIdx(PytorchLayerTest):
+    def _prepare_input(self, case, packed, weighted=False):
+        import numpy as np
+
+        weights = np.array(
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
+            dtype=np.float32,
+        )
+
+        if weighted:
+            if packed:
+                indices = np.array([[0, 2], [3, 2], [1, 2]], dtype=np.int64)
+                per_sample_weights = np.array(
+                    [[2.0, 10.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32
+                )
+                return indices, weights, per_sample_weights
+
+            indices = np.array([0, 2, 3], dtype=np.int64)
+            offsets = np.array([0, 2], dtype=np.int64)
+            per_sample_weights = np.array([2.0, 10.0, 3.0], dtype=np.float32)
+            return indices, weights, offsets, per_sample_weights
+
+        if packed:
+            if case == "all_padding":
+                indices = np.array([[2, 2], [2, 2]], dtype=np.int64)
+            else:
+                indices = np.array([[0, 2], [3, 2], [1, 2]], dtype=np.int64)
+            return indices, weights
+
+        if case == "empty_bag":
+            indices = np.array([0, 2, 3, 2, 1], dtype=np.int64)
+            offsets = np.array([0, 2, 2], dtype=np.int64)
+        elif case == "all_padding":
+            indices = np.array([2, 2, 2, 2], dtype=np.int64)
+            offsets = np.array([0, 2], dtype=np.int64)
+        else:
+            indices = np.array([0, 2, 3, 2, 1], dtype=np.int64)
+            offsets = np.array([0, 2, 4], dtype=np.int64)
+
+        return indices, weights, offsets
+
+    def create_model(self, mode, padding_idx, packed):
+        import torch
+        import torch.nn.functional as F
+
+        class aten_embedding_bag(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                if packed:
+                    self.forward = self.forward_packed
+
+            def forward(self, indices, weight, offsets):
+                return F.embedding_bag(
+                    indices,
+                    weight,
+                    offsets=offsets,
+                    mode=mode,
+                    padding_idx=padding_idx,
+                )
+
+            def forward_packed(self, indices, weight):
+                return F.embedding_bag(
+                    indices,
+                    weight,
+                    mode=mode,
+                    padding_idx=padding_idx,
+                )
+
+        return aten_embedding_bag(), "aten::embedding_bag"
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("mode", ["sum", "mean"])
+    @pytest.mark.parametrize(
+        "case, padding_idx",
+        [
+            ("normal", 2),
+            ("normal", -2),
+            ("normal", -4),
+            ("normal", 3),
+            ("all_padding", 2),
+        ],
+    )
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_embedding_bag_padding_idx(
+        self, ie_device, precision, ir_version, mode, case, padding_idx, packed
+    ):
+        self._test(
+            *self.create_model(mode, padding_idx, packed),
+            ie_device,
+            precision,
+            ir_version,
+            kwargs_to_prepare_input={
+                "case": case,
+                "packed": packed,
+            },
+            trace_model=True,
+            dynamic_shapes=False,
+        )
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("mode", ["sum", "mean"])
+    def test_embedding_bag_padding_idx_empty_bag(
+        self, ie_device, precision, ir_version, mode
+    ):
+        self._test(
+            *self.create_model(mode, 2, False),
+            ie_device,
+            precision,
+            ir_version,
+            kwargs_to_prepare_input={
+                "case": "empty_bag",
+                "packed": False,
+            },
+            trace_model=True,
+            dynamic_shapes=False,
+        )
+
+    def create_weighted_model(self, packed=False):
+        import torch
+        import torch.nn.functional as F
+
+        class aten_embedding_bag_weighted(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                if packed:
+                    self.forward = self.forward_packed
+
+            def forward(self, indices, weight, offsets, per_sample_weights):
+                return F.embedding_bag(
+                    indices,
+                    weight,
+                    offsets=offsets,
+                    per_sample_weights=per_sample_weights,
+                    mode="sum",
+                    padding_idx=2,
+                )
+
+            def forward_packed(self, indices, weight, per_sample_weights):
+                return F.embedding_bag(
+                    indices,
+                    weight,
+                    per_sample_weights=per_sample_weights,
+                    mode="sum",
+                    padding_idx=2,
+                )
+
+        return aten_embedding_bag_weighted(), "aten::embedding_bag"
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_embedding_bag_padding_idx_weighted_sum(
+        self, ie_device, precision, ir_version, packed
+    ):
+        self._test(
+            *self.create_weighted_model(packed),
+            ie_device,
+            precision,
+            ir_version,
+            kwargs_to_prepare_input={
+                "case": "normal",
+                "packed": packed,
+                "weighted": True,
+            },
+            trace_model=True,
+            dynamic_shapes=False,
+        )
