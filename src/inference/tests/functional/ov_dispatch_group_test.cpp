@@ -84,6 +84,17 @@ protected:
         file << "</plugin></plugins></ie>";
     }
 
+    // A present file that is not a loadable library, removed in TearDown.
+    std::filesystem::path unloadable_lib(const std::string& suffix) {
+        auto path = ov::util::make_plugin_library_name(
+            ov::util::make_path(ov::test::utils::getExecutableDirectory()),
+            ov::test::utils::generateTestFilePrefix() + "_unloadable_dispatch_candidate_" + suffix + OV_BUILD_POSTFIX);
+        std::ofstream(path) << "not a shared library";
+        m_unloadable_libs.push_back(path);
+        EXPECT_TRUE(ov::util::file_exists(path)) << path;
+        return path;
+    }
+
     // Script one triple "id,fingerprint,score" per candidate.
     void script(const std::string& a_enum, const std::string& b_enum) {
         set_env("MOCK_DISPATCH_A_ENUM", a_enum);
@@ -101,7 +112,12 @@ protected:
         unset_env("OV_GPU_RUNTIME");
         if (ov::util::file_exists(xml_path))
             std::ignore = std::filesystem::remove(xml_path);
+        for (const auto& lib : m_unloadable_libs) {
+            std::ignore = std::filesystem::remove(lib);
+        }
     }
+
+    std::vector<std::filesystem::path> m_unloadable_libs;
 
     // Tag ("A"/"B") of the candidate Core constructed for the bare (default) device.
     std::string resolved_tag(ov::Core& core) {
@@ -408,6 +424,30 @@ TEST_F(DispatchGroupTest, group_serving_nothing_reports_an_empty_device_list) {
     OV_ASSERT_NO_THROW(std::ignore = core.get_available_devices());
 }
 
+// A candidate that is present but fails to load (e.g. a missing dependency) is skipped like an
+// absent one, so discovery does not throw and the remaining candidate serves the device.
+TEST_F(DispatchGroupTest, unloadable_candidate_is_skipped) {
+    write_registry({unloadable_lib("a"), candidate_lib("b")});
+    script("", "0,aa," + std::to_string(SERVABLE));
+    ov::Core core;
+    core.register_plugins(xml_path.string());
+
+    OV_ASSERT_NO_THROW(std::ignore = core.get_available_devices());
+    EXPECT_EQ(group_devices(core), (std::vector<std::string>{device}));
+    EXPECT_EQ(resolved_tag(core), "B");
+}
+
+// No loadable candidate: the device is not advertised, as for a single library that fails to load.
+TEST_F(DispatchGroupTest, all_candidates_unloadable_reports_no_devices) {
+    write_registry({unloadable_lib("a"), unloadable_lib("b")});
+    ov::Core core;
+    core.register_plugins(xml_path.string());
+
+    OV_ASSERT_NO_THROW(std::ignore = core.get_available_devices());
+    EXPECT_TRUE(group_devices(core).empty());
+    OV_EXPECT_THROW(std::ignore = resolved_tag(core), ov::Exception, ::testing::HasSubstr("No registered candidate"));
+}
+
 // A library that cannot adopt Core's ids cannot share a device name: it would keep naming devices
 // by its own numbering, which leaks back through contexts and execution devices.
 TEST_F(DispatchGroupTest, group_member_without_id_map_support_throws) {
@@ -511,28 +551,11 @@ TEST_F(DispatchGroupTest, register_plugin_append_invalidates_cached_dispatch_map
     OV_EXPECT_THROW(std::ignore = resolved_tag(core), ov::Exception, ::testing::HasSubstr("enumeration probe"));
 }
 
-// A present but corrupt dispatch-group library must not abort AUTO probing with a raw loader error.
+// A present but corrupt dispatch-group library must not hide the group's working candidate from AUTO.
 #    if defined(ENABLE_AUTO)
 TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
-    const auto corrupt_lib = ov::util::make_plugin_library_name(
-        ov::util::make_path(ov::test::utils::getExecutableDirectory()),
-        ov::test::utils::generateTestFilePrefix() + "_corrupt_dispatch_candidate" + OV_BUILD_POSTFIX);
-    struct RemoveGuard {
-        std::filesystem::path path;
-        ~RemoveGuard() {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
-        }
-    } remove_corrupt_lib{corrupt_lib};
-    {
-        // Present on disk, but not a loadable shared object.
-        std::ofstream f(corrupt_lib, std::ios::binary);
-        f << "not a valid shared object";
-    }
-    ASSERT_TRUE(ov::util::file_exists(corrupt_lib));
-
     // Two candidates make it a dispatch group, so the probe loads the corrupt one.
-    write_registry({corrupt_lib, candidate_lib("a")});
+    write_registry({unloadable_lib("corrupt"), candidate_lib("a")});
     script("0,aa," + std::to_string(SERVABLE), "");
     ov::Core core;
     core.register_plugins(xml_path.string());
@@ -541,10 +564,13 @@ TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
     const auto relu = std::make_shared<ov::op::v0::Relu>(param);
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{param});
 
-    // The group is skipped and AUTO reports its own error.
+    // The corrupt candidate is skipped,
+    // AUTO reaches the mock serving FAKE.0, whose compile_model is not implemented.
     OV_EXPECT_THROW(std::ignore = core.compile_model(model, "AUTO:" + device),
                     ov::Exception,
-                    ::testing::HasSubstr("No available device to filter AUTO plugin"));
+                    ::testing::AllOf(::testing::HasSubstr("compile model failed, " + device + ".0"),
+                                     ::testing::HasSubstr("Not Implemented"),
+                                     ::testing::Not(::testing::HasSubstr("Cannot load library"))));
 }
 #    endif  // ENABLE_AUTO
 

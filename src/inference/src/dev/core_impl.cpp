@@ -79,10 +79,19 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
             continue;
         }
 
-        // Only called for a dispatch group (>1 candidate), so a present candidate MUST export the
+        std::shared_ptr<void> probe_so;
+        try {
+            probe_so = load_plugin_library(lib);
+        } catch (const ov::Exception& ex) {
+            // An unloadable candidate (e.g. missing dependency) is treated as absent.
+            static_cast<void>(ex); // suppress unused variable warning
+            OPENVINO_DEBUG("Skipping dispatch candidate ", lib, ": ", ex.what());
+            continue;
+        }
+
+        // Only called for a dispatch group (>1 candidate), so a loaded candidate MUST export the
         // probe; a missing symbol is a hard error (an unscoreable library can't share a name).
         std::vector<ov::EnumeratedDevice> enumerated;
-        auto probe_so = load_plugin_library(lib);
         ov::EnumerateDevicesFunc* probe = nullptr;
         try {
             probe = reinterpret_cast<ov::EnumerateDevicesFunc*>(

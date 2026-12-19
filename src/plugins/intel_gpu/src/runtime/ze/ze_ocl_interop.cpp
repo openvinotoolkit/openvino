@@ -196,8 +196,8 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
     cl_context ocl_context = nullptr;
     cl_int error = clGetMemObjectInfo(ocl_mem, CL_MEM_CONTEXT, sizeof(ocl_context), &ocl_context, nullptr);
     expect_success(error, ocl_context, "[GPU] Failed to get OCL context from image");
-    const auto ze_context = ze_ocl_interop::get_ze_context(ocl_context);
-    for (const auto image : images) {
+    auto* const ze_context = ze_ocl_interop::get_ze_context(ocl_context);
+    for (auto* const image : images) {
         image_owner_properties owner{};
         ze_image_allocation_ext_properties_t properties{ZE_STRUCTURE_TYPE_IMAGE_ALLOCATION_EXT_PROPERTIES, &owner};
         const auto result = zeImageGetAllocPropertiesExt(ze_context, image, &properties);
@@ -217,7 +217,7 @@ std::vector<ze_image_handle_t> ze_ocl_interop::get_ze_images(cl_mem ocl_mem) {
                     "[GPU] Failed to query ZE image handles from OCL image (Error: 0x", std::hex, static_cast<uint32_t>(error), ", size: ", size, ")");
     std::vector<ze_image_handle_t> images(size / sizeof(ze_image_handle_t), nullptr);
     error = clGetImageInfo(ocl_mem, CL_L0_IMAGE_HANDLE, size, images.data(), nullptr);
-    for (auto image : images) {
+    for (auto* image : images) {
         expect_success(error, image, "[GPU] Attempt to extract ZE image from OCL image failed");
     }
     return images;

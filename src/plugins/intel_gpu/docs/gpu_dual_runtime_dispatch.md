@@ -5,9 +5,7 @@ at compile time by `GPU_RT_TYPE`. It can also be built in a **COMBINED** mode th
 **both** runtime libraries side by side under the single public device name `GPU` and picks
 the right one **per physical device at runtime**.
 
-This is an opt-in build. **The default build is unchanged**: without `-DGPU_RT_TYPE`, the
-plugin is built single-runtime OpenCL as before, producing one library
-`openvino_intel_gpu_plugin`.
+Starting with OpenVINO 2027.0 **COMBINED** is the new default build. In order to build the plugin with single runtime `-DGPU_RT_TYPE=OCL|ZE|SYCL` option must be provided.
 
 ## How to build
 
@@ -17,7 +15,7 @@ cmake --build . --config Release
 ```
 
 `COMBINED` requires `BUILD_SHARED_LIBS=ON` (it ships two plugin libraries via `plugins.xml`);
-a static build with `COMBINED` fails fast at configure time. Building it produces two
+a static build fallbacks to `OCL` single runtime build or fails fast at configure time if `COMBINED` was specified explicitly. Building it produces two
 libraries:
 
 - `openvino_intel_gpu_plugin_ocl` — the OpenCL (OCL) build (listed first);
@@ -44,14 +42,18 @@ OCL/ZE score table cannot produce a tie.
 Single-runtime builds (`-DGPU_RT_TYPE=OCL` / `ZE` / `SYCL`) are unaffected and keep the
 single-`location` registration.
 
+`ov_gpu_unit_tests` links one runtime stack directly, so in a `COMBINED` build it is built for
+the runtime selected by `-DGPU_UNIT_TEST_RT_TYPE=ZE|OCL` (default `OCL`). The option is ignored
+in single-runtime builds, where the unit tests follow `GPU_RT_TYPE`.
+
 ## How a runtime is chosen per device
 
 `ov::Core` asks each library which devices it can serve and how well, via a lightweight
 enumeration probe (no engine is constructed), then picks the best-scoring library per device:
 
-- **Level Zero** is preferred on **Xe2 and newer** GPUs that support ZE↔OCL interop
+- **Level Zero** is preferred on **Xe3 and newer** GPUs that support ZE↔OCL interop
   (`supports_leo`) — the better runtime there, without breaking OpenCL-interop applications.
-- **OpenCL** serves everything else: pre-Xe2 Intel GPUs (better runtime there), Xe2+ GPUs
+- **OpenCL** serves everything else: pre-Xe3 Intel GPUs (better runtime there), Xe3+ GPUs
   whose driver lacks interop, and all non-Intel GPUs. Level Zero is never selected for a
   non-Intel GPU.
 
