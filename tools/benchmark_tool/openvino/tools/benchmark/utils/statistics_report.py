@@ -217,15 +217,15 @@ class JsonStatisticsReport(StatisticsReport):
             performance_counters_avg = []
             for prof_info in prof_info_list:
                 for pi in prof_info:
-                    item = next((x for x in performance_counters_avg if x[0].node_name == pi.node_name), None)
+                    item = next((x for x in performance_counters_avg if x.node_name == pi.node_name), None)
                     if item:
-                        item[0].real_time += pi.real_time
-                        item[0].cpu_time += pi.cpu_time
+                        item.real_time += pi.real_time
+                        item.cpu_time += pi.cpu_time
                     else:
-                        performance_counters_avg.append([pi])
+                        performance_counters_avg.append(pi)
             for pi in performance_counters_avg:
-                pi[0].real_time /= len(prof_info_list)
-                pi[0].cpu_time /= len(prof_info_list)
+                pi.real_time /= len(prof_info_list)
+                pi.cpu_time /= len(prof_info_list)
 
             return performance_counters_avg
 
@@ -247,7 +247,7 @@ class JsonStatisticsReport(StatisticsReport):
                 }
             elif self.config.report_type == averageCntReport:
                 prof_info_list_avg = get_average_performance_counters(prof_info_list)
-                profiling_info_json = profiling_info_to_dict_list(prof_info_list_avg)
+                profiling_info_json = profiling_info_to_dict_list([prof_info_list_avg])
                 json_statistics = {
                     'report_type': 'average',
                     'avg_performance': profiling_info_json[0]
