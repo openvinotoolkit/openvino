@@ -37,6 +37,12 @@ public:
     void* getHandle() const override {
         return nullptr;
     }
+    std::shared_ptr<::intel_npu::IDriver> getDriver() const override {
+        return _driver;
+    }
+    void setDriver(std::shared_ptr<::intel_npu::IDriver> driver) {
+        _driver = std::move(driver);
+    }
     std::string getName() const override {
         return _name;
     }
@@ -103,6 +109,7 @@ public:
 private:
     std::string _name;
     bool _reportsMaxNumSlices;
+    std::shared_ptr<::intel_npu::IDriver> _driver;
 };
 
 struct FakeBackendOptions {

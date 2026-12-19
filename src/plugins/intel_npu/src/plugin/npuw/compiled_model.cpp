@@ -335,6 +335,7 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     const ov::AnyMap& properties) {
     LOG_INFO("Choosing which NPUW CompiledModel to create");
     LOG_BLOCK();
+    ov::npuw::util::reset_gqa_present_kv_to_auto(model);
     std::shared_ptr<ov::npuw::ICompiledModel> compiled_model;
     auto use_flux2_key = ov::intel_npu::npuw::flux2::enabled.name();
     auto use_gqa_key = ov::intel_npu::npuw::gqa::enabled.name();

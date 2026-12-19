@@ -462,6 +462,23 @@ public:
 
 bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model>& m) {
     RUN_ON_MODEL_SCOPE(MarkSugraphsToKeepInMixedPrecision);
+    // The parent's matchers also mark the bodies, so the temporary markers are erased in every body, parent first
+    auto erase_temporary_markers_recursively = [&]() {
+        for (auto& node : m->get_ops()) {
+            erase_reduceop_path(node);
+            erase_fq_path(node);
+            erase_range_path(node);
+        }
+        for (const auto& node : m->get_ordered_ops()) {
+            op::util::process_subgraph(*this, node);
+        }
+    };
+
+    // Nothing to mark without f32: ConvertPrecision(f32 -> f16) doesn't change such a model
+    if (!op::util::has_element_type(m, element::f32)) {
+        erase_temporary_markers_recursively();
+        return false;
+    }
 
     Manager manager(get_pass_config(), "MarkSugraphsToKeepInMixedPrecision");
     manager.set_per_pass_validation(false);
@@ -483,11 +500,7 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
     REGISTER_PASS(manager, MarkPrecisionSensitiveShapeOfSubgraphs)
     manager.run_passes(m);
 
-    for (auto& node : m->get_ops()) {
-        erase_reduceop_path(node);
-        erase_fq_path(node);
-        erase_range_path(node);
-    }
+    erase_temporary_markers_recursively();
 
     return false;  // no need to revalidate
 }

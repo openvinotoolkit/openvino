@@ -11,14 +11,14 @@
 #include <string>
 
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/iext_tables.hpp"
 #include "intel_npu/utils/zero/idevice.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace intel_npu {
-
-class ZeroDriver;
 
 /**
  * @brief An NPU device found on the level zero driver.
@@ -28,7 +28,7 @@ class ZeroDriver;
  */
 class ZeroDevice final : public IDevice {
 public:
-    ZeroDevice(const std::shared_ptr<ZeroDriver>& driver, ze_device_handle_t deviceHandle);
+    ZeroDevice(const std::shared_ptr<IDriver>& driver, ze_device_handle_t deviceHandle);
 
     ZeroDevice(const ZeroDevice&) = delete;
     ZeroDevice& operator=(const ZeroDevice&) = delete;
@@ -38,6 +38,7 @@ public:
     void* getHandle() const override {
         return _device_handle;
     }
+    std::shared_ptr<IDriver> getDriver() const override;
     inline uint32_t getCommandQueueGroupOrdinal() const override {
         return _command_queue_group_ordinal;
     }
@@ -66,7 +67,7 @@ public:
     CompilerProperties getCompilerProperties() const override;
 
 private:
-    std::shared_ptr<ZeroDriver> _driver;
+    std::shared_ptr<IDriver> _driver;
     ze_device_handle_t _device_handle = nullptr;
 
     ze_device_properties_t _device_properties = {};
