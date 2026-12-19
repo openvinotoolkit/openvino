@@ -38,7 +38,7 @@ def get_lib_sizes(path, libraries):
     error_lib = []
     for lib in libraries:
         try:
-            result[lib] = Path(path).joinpath(get_lib_path(lib)).stat().st_size
+            result[lib] = Path(path).joinpath(get_lib_path(lib, path)).stat().st_size
         except FileNotFoundError as error:
             error_lib.append(str(error))
     assert len(error_lib) == 0, 'Following libraries couldn\'t be found: \n{}'.format(

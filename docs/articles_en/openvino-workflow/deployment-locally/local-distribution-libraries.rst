@@ -28,6 +28,17 @@ then build and link the OpenVINO components to the final application.
    Do not put ``.lib`` files on Windows OS to the distribution because such files are needed
    only at a linker stage.
 
+.. note::
+
+   On Windows, the ``openvino``, ``openvino_c`` and frontend DLL names contain the version, for
+   example ``openvino2700.dll``, so that several OpenVINO versions can be loaded in one process.
+   Applications linked to ``openvino.lib`` or ``openvino_c.lib`` load the versioned DLLs.
+   ``openvino.dll`` and ``openvino_c.dll`` are kept only for code that loads these names at runtime
+   (``LoadLibrary``, C# ``DllImport``, Python ``ctypes``). They contain no code and forward every
+   call to the versioned DLL, which must be in the same folder. They are deprecated: two OpenVINO
+   versions loaded by these names in one process still collide, so new code should link the
+   import library instead.
+
 
 Library Requirements for C++ and C Languages
 ############################################

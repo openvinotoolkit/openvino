@@ -32,6 +32,7 @@ set_target_properties(${TARGET_NAME} PROPERTIES EXPORT_NAME runtime)
 
 target_compile_features(${TARGET_NAME} PUBLIC cxx_std_17)
 
+ov_add_library_version(${TARGET_NAME})
 ov_add_vs_version_file(NAME ${TARGET_NAME} FILEDESCRIPTION "OpenVINO runtime library")
 
 target_include_directories(${TARGET_NAME} PUBLIC
@@ -91,7 +92,7 @@ if(TBB_FOUND)
     ov_set_install_rpath(${TARGET_NAME} ${OV_CPACK_RUNTIMEDIR} ${TBB_LIB_INSTALL_DIR})
 
     if(WIN32 AND BUILD_SHARED_LIBS AND NOT ENABLE_SYSTEM_TBB)
-        # On Windows there is no RPATH, so copy downloaded/custom TBB DLLs next to openvino.dll.
+        # On Windows there is no RPATH, so copy downloaded/custom TBB DLLs next to the openvino DLL.
         # System TBB is already findable by the loader, so no copying is needed in that case.
         foreach(_tbb_target IN LISTS TBB_IMPORTED_TARGETS)
             add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
@@ -131,6 +132,7 @@ install(TARGETS ${TARGET_NAME} EXPORT OpenVINOTargets
         INCLUDES DESTINATION ${OV_CPACK_INCLUDEDIR})
 
 ov_install_pdb(${TARGET_NAME})
+ov_add_legacy_name_forwarder(${TARGET_NAME} COMPONENT ${OV_CPACK_COMP_CORE} ${OV_CPACK_COMP_CORE_EXCLUDE_ALL})
 
 # OpenVINO runtime library dev
 
@@ -205,8 +207,6 @@ ov_install_static_lib(openvino_runtime_dev ${OV_CPACK_COMP_CORE})
 #
 # Install OpenVINO runtime
 #
-
-ov_add_library_version(${TARGET_NAME})
 
 ov_cpack_add_component(${OV_CPACK_COMP_CORE}
                        HIDDEN
