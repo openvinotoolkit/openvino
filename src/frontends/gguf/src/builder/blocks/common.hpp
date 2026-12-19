@@ -55,4 +55,11 @@ std::array<std::string, 2> split_interleaved_projection(GraphEmitter& e,
 
 std::string concat_weight_rows(GraphEmitter& e, const std::string& name, const std::vector<std::string>& weights);
 
+// Project the same activation through several matrices. Combine the widest equal-width
+// projections when all weights have matching plain floating-point storage and input width.
+void grouped_projections(GraphEmitter& e,
+                         const std::vector<std::string>& weights,
+                         const std::string& input,
+                         const std::vector<std::string>& outputs);
+
 }  // namespace ov::frontend::gguf::blocks

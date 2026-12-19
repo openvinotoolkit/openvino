@@ -356,6 +356,48 @@ TEST_F(ConvertGatedResidualToCompressedTests, PerTensorScaleIsKept) {
     model_ref = getModelRef(opt);
 }
 
+TEST(ConvertGatedResidualToCompressed, BothPatternsRequireGatedKind) {
+    for (bool with_gate : {false, true}) {
+        ModelOptions opt;
+        opt.with_gate = with_gate;
+        const auto graph = getModel(opt);
+        const auto gr = ov::as_type_ptr<Gr>(graph->get_results().at(0)->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(gr);
+        auto config = gr->get_config();
+        pass::ConvertGatedResidualToCompressed matcher({element::u8, element::i8, element::u4, element::i4});
+        // Change just the attribute for the matcher probe. Valid MANIFOLD ports have different
+        // shapes and would also be rejected by the weight patterns.
+        config.kind = Gr::Kind::MANIFOLD;
+        gr->set_config(config);
+        EXPECT_FALSE(matcher.apply(gr));
+        config.kind = Gr::Kind::GATED;
+        gr->set_config(config);
+        EXPECT_TRUE(matcher.apply(gr));
+    }
+}
+
+// The pass compresses the low-rank gate weights of the GATED kind only: a MANIFOLD read keeps its projection as it is,
+// even when that projection is a compressed weight.
+TEST_F(ConvertGatedResidualToCompressedTests, ManifoldKindIsNotConverted) {
+    const ModelOptions opt;
+    auto residual = std::make_shared<op::v0::Parameter>(opt.data_type, PartialShape{-1, static_cast<int64_t>(CD)});
+    auto gain = std::make_shared<op::v0::Parameter>(opt.data_type, Shape{CD});
+    const size_t n_logits = (2 + C) * C;
+    OutputVector inputs{residual,
+                        gain,
+                        compressed_weight(n_logits, CD, opt, opt.zp),
+                        float_constant(opt.data_type, Shape{3}, 1.0F),
+                        float_constant(opt.data_type, Shape{n_logits}, 0.0F)};
+    Gr::Config config{Gr::Mode::READ, C, D, 0, EPS, true};
+    config.kind = Gr::Kind::MANIFOLD;
+    auto gr = std::make_shared<Gr>(inputs, config);
+    model = std::make_shared<Model>(
+        ResultVector{std::make_shared<op::v0::Result>(gr->output(0)),
+                     std::make_shared<op::v0::Result>(gr->output(1)),
+                     std::make_shared<op::v0::Result>(gr->output(2))},
+        ParameterVector{residual, gain});
+}
+
 class ConvertGatedResidualToCompressedUnsupportedTypeTests : public ConvertGatedResidualToCompressedTests {
 protected:
     element::TypeVector supported_weights_types() const override {

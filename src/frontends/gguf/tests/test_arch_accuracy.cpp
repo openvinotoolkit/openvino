@@ -30,7 +30,9 @@
 #include "builder/graph_emitter.hpp"
 #include "cnpy.h"
 #include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/ov_plugin_cache.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "common_test_utils/test_constants.hpp"
 #include "gtest/gtest.h"
 #include "helper_ops/gguf_constant.hpp"
 #include "model_contract.hpp"
@@ -3248,7 +3250,8 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const bool legacy_hadamard = std::string(GetParam()) == "qwen3next-legacy-hadamard";
     // Keeps the exact llama.cpp attention soft cap, which the default adaptation drops.
     const bool exact_soft_cap = std::string(GetParam()) == "gemma2-exact-softcap";
-    const bool bundled_only = legacy_hadamard || exact_soft_cap;
+    const bool glm5_next = std::string(GetParam()) == "glm5-next" || std::string(GetParam()) == "glm5next";
+    const bool bundled_only = legacy_hadamard || exact_soft_cap || glm5_next;
     const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : exact_soft_cap ? "gemma2" : GetParam();
     const bool inkling = std::string(GetParam()).find("inkling2") == 0;
     const bool mamba = inkling || std::string(GetParam()).find("mamba2") == 0 ||
@@ -3272,7 +3275,7 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const double base_tolerance = gemma3n_fixture ? 2e-5 : 1e-5;
 #endif
     const double nmse_tolerance = gemma2_fixture ? 1e-3 : base_tolerance;
-    const bool require_top1 = gemma3n_fixture || gemma2_fixture;
+    const bool require_top1 = gemma3n_fixture || gemma2_fixture || glm5_next;
     std::vector<std::vector<int64_t>> schedule{{1, 2, 3}, {4}, {5, 6}};
     std::vector<float> reference;
     std::vector<float> draft_features;
@@ -3410,11 +3413,20 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         EXPECT_NO_THROW(model->input("beam_idx"));
     }
     const char* device_override = std::getenv("OV_GGUF_ACCURACY_DEVICE");
-    const std::string device = real_checkpoint && device_override ? device_override : "CPU";
+    // The CPU plugin does not support the DSA k-pool indexer.
+    const std::string device = glm5_next ? "TEMPLATE" : real_checkpoint && device_override ? device_override : "CPU";
     RecordProperty("device", device);
     ov::Core core;
-    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(model, device); !type.empty())
+    if (glm5_next) {
+        const auto plugin =
+            ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
+                                               std::string(ov::test::utils::TEMPLATE_LIB) + OV_BUILD_POSTFIX);
+        if (!ov::util::file_exists(plugin))
+            GTEST_SKIP() << "GLM5-Next accuracy requires the TEMPLATE plugin";
+        ov::test::utils::register_template_plugin(core);
+    } else if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(model, device); !type.empty()) {
         GTEST_SKIP() << "The " << device << " plugin does not support " << type;
+    }
     ov::AnyMap config{ov::num_streams(1),
                       ov::hint::dynamic_quantization_group_size(0),
                       ov::hint::kv_cache_precision(ov::element::f16)};
@@ -3422,6 +3434,8 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         config.insert(ov::hint::inference_precision(ov::element::f32));
         config.insert(ov::inference_num_threads(4));
     }
+    if (glm5_next)
+        config.clear();
     auto compiled = core.compile_model(model, device, config);
     auto request = compiled.create_infer_request();
     ov::InferRequest lookup;
@@ -3533,7 +3547,7 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         }
         past += tokens.size();
     }
-    if (mamba || std::string(GetParam()) == "afmoe" || std::string(GetParam()).find("qwen4exp") == 0) {
+    if (glm5_next || mamba || std::string(GetParam()) == "afmoe" || std::string(GetParam()).find("qwen4exp") == 0) {
         const auto states = request.query_state();
         ASSERT_FALSE(states.empty());
         for (auto state : states)
@@ -3556,7 +3570,9 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
 
 INSTANTIATE_TEST_SUITE_P(Architectures,
                          GGUFArchitectureAccuracy,
-                         ::testing::Values("inkling2",
+                         ::testing::Values("glm5-next",
+                                           "glm5next",
+                                           "inkling2",
                                            "inkling2-loop",
                                            "inkling2-loop-varying",
                                            "qwen35",
