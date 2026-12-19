@@ -11739,6 +11739,104 @@ TEST(convolution_gpu_onednn, eltw_and_bin_double_shift_in_blob_cache) {
     EXPECT_NEAR(result_no_cache, result_cache, 1e-3f);
 }
 
+namespace {
+constexpr int64_t shift_fold_ifm = 16, shift_fold_ofm = 32, shift_fold_spatial = 4;
+constexpr float shift_fold_shift = 128.0f;
+
+// The topology of eltw_and_bin_double_shift_in_blob_cache with a dynamic batch: the constant shift and the shift of the
+// quantize output become a binary_add and an eltwise_linear post-op of the oneDNN convolution. A static node would fold
+// the eltwise into the shift buffer; the shift must be applied exactly once either way
+program::ptr build_shift_fold_program(engine& engine) {
+    const int64_t ifm = shift_fold_ifm, ofm = shift_fold_ofm;
+    auto weights = engine.allocate_memory({{ofm, ifm, 1, 1}, data_types::i8, format::bfyx});
+    set_values(weights, std::vector<int8_t>(weights->count(), 1));
+
+    const layout ch_layout{{1, ofm, 1, 1}, data_types::f32, format::bfyx};
+    const layout scalar_layout{{1, 1, 1, 1}, data_types::f32, format::bfyx};
+    auto shift = engine.allocate_memory(ch_layout);
+    auto in_lo = engine.allocate_memory(scalar_layout);
+    auto in_hi = engine.allocate_memory(scalar_layout);
+    auto out_lo = engine.allocate_memory(ch_layout);
+    auto out_hi = engine.allocate_memory(ch_layout);
+    set_values(shift, std::vector<float>(ofm, shift_fold_shift));
+    set_values(in_lo, {0.0f});
+    set_values(in_hi, {255.0f});
+    set_values(out_lo, std::vector<float>(ofm, -128.0f));
+    set_values(out_hi, std::vector<float>(ofm, 127.0f));
+
+    topology topology(
+        input_layout("input", layout{{ov::Dimension::dynamic(), ifm, shift_fold_spatial, shift_fold_spatial}, data_types::u8, format::bfyx}),
+        input_layout("binary_add_input", ch_layout),
+        reorder("reorder_in", input_info("input"), format::b_fs_yx_fsv32, data_types::u8),
+        data("weights", weights),
+        convolution("conv", input_info("reorder_in"), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+        eltwise("add_bin", {input_info("conv"), input_info("binary_add_input")}, eltwise_mode::sum),
+        data("fq_in_shift", shift),
+        eltwise("add_shift", {input_info("add_bin"), input_info("fq_in_shift")}, eltwise_mode::sum),
+        data("in_lo", in_lo),
+        data("in_hi", in_hi),
+        data("out_lo", out_lo),
+        data("out_hi", out_hi),
+        quantize("q", input_info("add_shift"), input_info("in_lo"), input_info("in_hi"), input_info("out_lo"), input_info("out_hi"), 256, data_types::i8),
+        reorder("output", input_info("q"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    return program::build_program(engine, topology, config);
+}
+
+// Runs a network of build_shift_fold_program() with an input of all 1. All weights are 1, and the quantize maps [0, 255]
+// to [-128, 127], so every output is ifm + shift - 128
+void run_shift_fold(network& network, int64_t batch) {
+    auto& engine = network.get_engine();
+    auto bin_in = engine.allocate_memory({{1, shift_fold_ofm, 1, 1}, data_types::f32, format::bfyx});
+    set_values(bin_in, std::vector<float>(shift_fold_ofm, 0.0f));
+    auto input = engine.allocate_memory({{batch, shift_fold_ifm, shift_fold_spatial, shift_fold_spatial}, data_types::u8, format::bfyx});
+    set_values(input, std::vector<uint8_t>(input->count(), 1));
+    network.set_input_data("binary_add_input", bin_in);
+    network.set_input_data("input", input);
+    auto outputs = network.execute();
+
+    const auto conv_inst = network.get_primitive("conv");
+    ASSERT_TRUE(conv_inst->get_impl()->is_onednn());
+    ASSERT_EQ(conv_inst->get_impl_params()->fused_desc.size(), 3u) << "Expected add_bin, add_shift and q to be fused into the convolution";
+
+    const float expected = static_cast<float>(shift_fold_ifm) + shift_fold_shift - 128.0f;
+    auto output = outputs.at("output").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output->count(), static_cast<size_t>(batch * shift_fold_ofm * shift_fold_spatial * shift_fold_spatial));
+    for (size_t j = 0; j < output->count(); ++j)
+        ASSERT_EQ(expected, output_ptr[j]) << "batch " << batch << " index " << j;
+}
+}  // namespace
+
+TEST(convolution_gpu_onednn, eltw_and_bin_shift_applied_once_with_dynamic_shape) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP();
+
+    network network(build_shift_fold_program(engine), 0);
+    // Every batch change builds the oneDNN attributes of the convolution again; the last batch returns to an earlier shape
+    for (int64_t batch : {1, 2, 1})
+        ASSERT_NO_FATAL_FAILURE(run_shift_fold(network, batch));
+}
+
+TEST(convolution_gpu_onednn, eltw_and_bin_shift_applied_once_with_two_networks) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP();
+
+    // The networks of one program share its constants, as the streams of a compiled model do, and each one builds the
+    // oneDNN attributes of the convolution on its first run
+    auto program = build_shift_fold_program(engine);
+    network network0(program, 0);
+    network network1(program, 1);
+    ASSERT_NO_FATAL_FAILURE(run_shift_fold(network0, 1));
+    ASSERT_NO_FATAL_FAILURE(run_shift_fold(network1, 1));
+    ASSERT_NO_FATAL_FAILURE(run_shift_fold(network0, 1));
+}
+
 TEST(convolution_gpu_onednn, has_proper_synchronization) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad)
