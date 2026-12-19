@@ -66,10 +66,15 @@ std::string canonical_device_name(const std::string& device_name) {
 void pre_load_transform(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& props);
 
 std::size_t find_device_index(const std::vector<std::string>& devices, const std::string& device_name) {
-    const auto canonical_name = canonical_device_name(device_name);
-    const auto it = std::find_if(devices.begin(), devices.end(), [&](const std::string& candidate) {
-        return canonical_device_name(candidate) == canonical_name;
-    });
+    // Prefer the exact name so that e.g. NPU.4000 and NPU.5010 stay distinguishable, then fall back to the
+    // canonical (un-indexed) name: an execution device like "NPU.0" matches a plain "NPU" entry.
+    auto it = std::find(devices.begin(), devices.end(), device_name);
+    if (it == devices.end()) {
+        const auto canonical_name = canonical_device_name(device_name);
+        it = std::find_if(devices.begin(), devices.end(), [&](const std::string& candidate) {
+            return canonical_device_name(candidate) == canonical_name;
+        });
+    }
     NPUW_ASSERT(it != devices.end());
     return static_cast<std::size_t>(it - devices.begin());
 }
@@ -1503,7 +1508,7 @@ void ov::npuw::CompiledModel::ensure_phase0_compatibility() const {
         const auto& subm = m_compiled_submodels[idx];
         const auto name = format_subgraph_name(idx, "");
         const auto real_idx = subm.replaced_by.value_or(idx);
-        const auto device = submodel_device(real_idx);
+        const auto device = export_device(real_idx);
         auto fail = [&](const auto& feature) {
             OPENVINO_THROW("Cannot produce ORC-compatible blob: subgraph ",
                            idx,
@@ -1580,7 +1585,7 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
             auto& subm = const_cast<CompiledModelDesc&>(m_compiled_submodels[idx]);
             const auto real_idx = subm.replaced_by.value_or(idx);
-            const auto device_index = real_idx == idx ? find_device_index(m_dev_list, submodel_device(real_idx)) : 0u;
+            const auto device_index = real_idx == idx ? find_device_index(m_dev_list, export_device(real_idx)) : 0u;
             ov::npuw::orc::with_leaf_section(body_stream,
                                              CompiledModelDesc::kOrcType,
                                              CompiledModelDesc::kOrcVersion,
@@ -1722,7 +1727,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             plugin,
             submodel.compiled_model,
             [&](std::size_t device_index) {
-                return compiled->m_dev_list.at(device_index);
+                // Remember the target so that a blob imported without a physical device can be exported again
+                submodel.compile_device = compiled->m_dev_list.at(device_index);
+                return submodel.compile_device;
             },
             [&](const std::string& device) {
                 return make_submodel_import_config(device, compiled->m_cfg);
@@ -2025,7 +2032,8 @@ void ov::npuw::CompiledModel::reconstruct_closure() {
                 continue;
             }
             NPUW_ASSERT(desc_closure.closure_uid[cidx] != -1);
-            desc_closure.closure[cidx] = m_weights_bank->get(desc_closure.closure_uid[cidx], submodel_device(real_idx));
+            desc_closure.closure[cidx] =
+                m_weights_bank->get(desc_closure.closure_uid[cidx], weights_bank_device(real_idx));
         }
     }
 }
@@ -2071,7 +2079,7 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                                             comp_model_desc.scales.size(),
                                             comp_model_desc.zerops.size());
 
-            std::string preferred_device = submodel_device(real_idx);
+            std::string preferred_device = weights_bank_device(real_idx);
             for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
                     continue;  // host-side closure
@@ -2108,7 +2116,7 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                 }
                 const auto& uid = desc_closure.closure_uid[tidx];
                 NPUW_ASSERT(uid != -1);  // All tensors should be registered at this point
-                desc_closure.closure[tidx] = m_weights_bank->get(uid, submodel_device(real_idx));
+                desc_closure.closure[tidx] = m_weights_bank->get(uid, weights_bank_device(real_idx));
                 // FIXME: find a more reliable way to do so
                 desc_closure.is_remote[tidx] = m_weights_bank->is_remote(uid);
             }
@@ -2319,10 +2327,16 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
     // Captures the model as weak_ptr so that detach_memory() can truly release it when
     // no runtime fallback is expected. If the model has been cleared and failover fires
     // anyway, the lock() fails and the factory throws, which failsafe propagates correctly.
-    auto make_factory = [this](const std::shared_ptr<ov::Model>& model,
-                               const std::string& profile_suffix) -> ov::npuw::failsafe::CompiledModel::Factory {
+    // Device the main (un-suffixed) model was last compiled for. Shared with the factories, which may be invoked
+    // again later on runtime failover, so desc.compile_device is copied from it once, right after compilation.
+    auto main_compile_device = std::make_shared<std::string>();
+
+    auto make_factory = [this, main_compile_device](
+                            const std::shared_ptr<ov::Model>& model,
+                            const std::string& profile_suffix) -> ov::npuw::failsafe::CompiledModel::Factory {
         std::weak_ptr<ov::Model> weak_model = model;
-        return [this, weak_model, profile_suffix](const std::string& device) -> ov::SoPtr<ov::ICompiledModel> {
+        return [this, weak_model, profile_suffix, main_compile_device](
+                   const std::string& device) -> ov::SoPtr<ov::ICompiledModel> {
             auto locked_model = weak_model.lock();
             OPENVINO_ASSERT(locked_model, "Failsafe factory: ov::Model was released before recompilation");
             ov::SoPtr<ov::ICompiledModel> compiled;
@@ -2330,6 +2344,10 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
             m_profile["compile/" + device + profile_suffix].record([&]() {
                 compiled = compile_submodel(locked_model, device);
             });
+            // Custom compile executors (e.g. MoE) may only use suffixed models: keep the first device then
+            if (profile_suffix.empty() || main_compile_device->empty()) {
+                *main_compile_device = device;
+            }
             return compiled;
         };
     };
@@ -2389,6 +2407,7 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
     } else {
         desc.compiled_model = make_wrapped(desc.model, "", main_candidates);
     }
+    desc.compile_device = *main_compile_device;
 
     if (auto* pyramid_attn = ov::npuw::attn::get_compiled_pyramid(desc.pipeline.context)) {
         LOG_INFO("Compiling pyramid attention submodels for Subgraph[" << id << "]...");
@@ -3061,6 +3080,25 @@ std::string ov::npuw::CompiledModel::submodel_device(const std::size_t idx) cons
     const auto exec_devs =
         comp_subm_desc.compiled_model->get_property(ov::execution_devices.name()).as<std::vector<std::string>>();
     return exec_devs.empty() ? "" : exec_devs.front();
+}
+
+std::string ov::npuw::CompiledModel::export_device(const std::size_t idx) const {
+    // Device name for serialization. A model compiled off-device reports no execution device, so fall back to the
+    // device it was compiled for. Deliberately separate from submodel_device(): runtime memory/failover decisions
+    // must not see a device that is not physically there.
+    auto device = submodel_device(idx);
+    if (!device.empty()) {
+        return device;
+    }
+    const std::size_t real_idx = m_compiled_submodels.at(idx).replaced_by.value_or(idx);
+    const auto& desc = m_compiled_submodels.at(real_idx);
+    return desc.compiled_model ? desc.compile_device : std::string{};
+}
+
+std::string ov::npuw::CompiledModel::weights_bank_device(const std::size_t idx) const {
+    // No physical device to allocate on (off-device compilation): keep the weights in host memory
+    auto device = submodel_device(idx);
+    return device.empty() ? "CPU" : device;
 }
 
 bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx) const {

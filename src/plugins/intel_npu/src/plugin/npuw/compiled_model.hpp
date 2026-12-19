@@ -222,6 +222,8 @@ private:
     void detach_memory();
     std::string global_mem_device() const;
     std::string funcall_mem_device(const std::size_t idx) const;
+    std::string export_device(const std::size_t idx) const;
+    std::string weights_bank_device(const std::size_t idx) const;
 
     std::shared_ptr<::intel_npu::OptionsDesc> m_options_desc;
     ::intel_npu::Config m_cfg;
@@ -287,6 +289,11 @@ private:
         ov::SoPtr<ov::ICompiledModel> compiled_model;
 
         std::optional<std::size_t> replaced_by;
+
+        // NPUW device this subgraph was compiled for. Used only for serialization when the compiled model
+        // reports no execution device (off-device compilation). Not serialized itself: the blob stores the
+        // index into NPUW_DEVICES instead.
+        std::string compile_device;
 
         Subgraph::Gather host_gather;
         Subgraph::QuantUnpackGather quant_unpack_gather;
