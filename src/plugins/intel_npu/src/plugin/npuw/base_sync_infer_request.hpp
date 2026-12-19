@@ -43,6 +43,8 @@ public:
 
     // Execution API - explicitly "finalize" the infer() here
     void infer() override;  // final - not final yet
+    // Binds the closures (weights) to the subrequests again, after in-place weights were recovered.
+    virtual void rebind_closures() {}
 
     // I/O APIs - supply default implementations
     ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override;
@@ -63,6 +65,7 @@ public:
     using sptr = std::shared_ptr<IBaseInferRequest>;
     using Completed = std::function<void(std::exception_ptr)>;
 
+    void infer_once();
     virtual void prepare_for_infer() = 0;
     virtual bool valid_subrequest(std::size_t idx) const = 0;  // FIXME: Get rid of this!
     virtual void start_subrequest(std::size_t idx) = 0;

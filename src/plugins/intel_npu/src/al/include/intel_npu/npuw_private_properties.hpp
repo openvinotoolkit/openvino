@@ -4,9 +4,12 @@
 
 #pragma once
 
+#include <functional>
+
 #include "intel_npu/config/npuw.hpp"
 #include "openvino/runtime/file_handle.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/runtime/tensor.hpp"
 
 namespace ov::intel_npu::detail {
 
@@ -21,6 +24,20 @@ inline constexpr NPUWProperty<Option> npuw_property{::intel_npu::NPUWOptionMeta<
 namespace ov::intel_npu::npuw {
 
 inline constexpr ov::Property<ov::FileHandleProvider> weights_handle_provider{"NPUW_WEIGHTS_HANDLE_PROVIDER"};
+// Experimental. An NPU remote tensor that already holds the weights file (created by the caller from an externally
+// allocated buffer). NPUW uses the weights in place: no mmap of the file and no copy into NPUW allocated memory.
+inline constexpr ov::Property<ov::Tensor> weights_pool{"NPUW_WEIGHTS_POOL"};
+
+// Experimental. Same as NPUW_WEIGHTS_POOL, but the memory can be reclaimed behind NPUW's back (NpuManager evicts the
+// buffer under memory pressure), and NPUW recovers by itself. The caller gives a callback that returns the current pool
+// as an NPU remote tensor:
+//  - while the memory was not reclaimed it returns the same remote tensor every time;
+//  - after a reclaim it restores the buffer's content and returns a new remote tensor over it.
+// NPUW calls it once at import, and again after an inference failed. If it returns a different tensor than before, the
+// pool was replaced: NPUW makes the in-place weights views of the new pool, binds them again in every infer request and
+// runs the failed inference again. If it returns the same tensor, the failure has another cause and is rethrown.
+using WeightsPoolProviderFn = std::function<ov::Tensor()>;
+inline constexpr ov::Property<WeightsPoolProviderFn> weights_pool_provider{"NPUW_WEIGHTS_POOL_PROVIDER"};
 
 }  // namespace ov::intel_npu::npuw
 

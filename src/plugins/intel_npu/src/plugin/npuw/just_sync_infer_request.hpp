@@ -103,6 +103,7 @@ protected:
     ////////////////////////////////////
     // implement IBaseInferRequest
     void prepare_for_infer() override;
+    void rebind_closures() override;
     bool valid_subrequest(std::size_t idx) const override;
     void start_subrequest(std::size_t idx) override;
     void run_subrequest_for_success(std::size_t idx) override;

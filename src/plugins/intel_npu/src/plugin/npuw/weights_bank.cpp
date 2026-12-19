@@ -305,6 +305,22 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         NPUW_ASSERT(iter_device_registered != device_bank.registered_tensors.end() &&
                     "Tensor should be registered first!");
         auto uid = iter_device_registered->second;
+        if (const auto pool = lt.inplace_pool()) {
+            // In-place weight: the bank tensor is a view into the externally provided pool (an NPU remote tensor),
+            // nothing to allocate or copy.
+            auto& stored = device_bank.storage.at(uid);
+            stored.tensor = lt.eval();
+            stored.inplace = {pool, lt.inplace_offset()};
+            // Same as for the tensors the bank allocates itself: register it as a shared weight source (no-op without a
+            // weight sharing context)
+            this->register_tensor_as_shared_weight_source(uid, device, stored.tensor);
+            if (std::find(m_inplace_keepalive.begin(), m_inplace_keepalive.end(), pool->keepalive) ==
+                m_inplace_keepalive.end()) {
+                m_inplace_keepalive.push_back(pool->keepalive);
+            }
+            const_cast<LazyTensor&>(stored.lt).detach();
+            continue;
+        }
         uids_to_allocated.push_back(
             {lt.eval_meta(), ov::Tensor(), uid, device_bank.storage.at(uid).params.value_or(ov::AnyMap{})});
     }
@@ -354,6 +370,37 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         // Note: this is the non-CPU path!
         const_cast<LazyTensor&>(stored_tensor.lt).detach();
     });
+}
+
+bool Bank::is_inplace(int64_t uid) const {
+    std::unique_lock guard(m_mutex);
+    for (const auto& bank : m_device_banks) {
+        const auto it = bank.second.storage.find(uid);
+        if (it != bank.second.storage.end() && it->second.inplace.pool) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Bank::refresh_inplace(const ov::npuw::s11n::InplacePoolPtr& pool) {
+    std::unique_lock guard(m_mutex);
+    std::size_t refreshed = 0;
+    for (auto& bank : m_device_banks) {
+        for (auto& [uid, stored] : bank.second.storage) {
+            if (stored.inplace.pool != pool) {
+                continue;
+            }
+            stored.tensor = ov::Tensor(stored.tensor.get_element_type(),
+                                       stored.tensor.get_shape(),
+                                       pool->base + stored.inplace.offset);
+            ++refreshed;
+        }
+    }
+    // The old pool's imported memory must go, so that the driver can release it.
+    m_inplace_keepalive.clear();
+    m_inplace_keepalive.push_back(pool->keepalive);
+    LOG_INFO("NPUW in-place weights: " << refreshed << " weights are views of the recovered pool");
 }
 
 bool Bank::is_remote(int64_t uid) const {

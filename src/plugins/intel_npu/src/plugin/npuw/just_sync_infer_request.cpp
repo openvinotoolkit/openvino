@@ -781,6 +781,20 @@ void ov::npuw::JustInferRequest::propagate_params_to_subrequests() {
     }
 }
 
+void ov::npuw::JustInferRequest::rebind_closures() {
+    for (size_t i = 0; i < m_num_submodels; i++) {
+        auto& comp_model_desc = m_npuw_model->m_compiled_submodels[i];
+        if (!comp_model_desc.compiled_model || !comp_model_desc.replaced_by) {
+            continue;
+        }
+        const auto real_idx = comp_model_desc.replaced_by.value();
+        auto& func_desc = m_npuw_model->m_compiled_submodels[real_idx];
+        if (!m_closure_update_required || func_desc.forced_to_fcall) {
+            unpack_closure(i, m_subrequests[real_idx]);
+        }
+    }
+}
+
 void ov::npuw::JustInferRequest::bind_global_parameters(std::size_t idx) {
     auto& comp_model_desc = m_npuw_model->m_compiled_submodels[idx];
     const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
