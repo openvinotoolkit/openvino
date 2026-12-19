@@ -976,7 +976,7 @@ private:
     template <typename AttrValue>
     void verify(const std::string& name, const AttrValue& attr_value);
 
-    void verify_mem_buf(const std::string& name, const std::shared_ptr<ov::AlignedBuffer>& buffer);
+    void verify_mem_buf(const std::string& name, const std::shared_ptr<ov::util::IMutableBuffer>& buffer);
     void verify_string_aligned_buffer(const std::string& name, const std::shared_ptr<ov::StringAlignedBuffer>& buffer);
 
     using ModelAccessor = ov::ValueAccessor<std::shared_ptr<ov::Model>>;

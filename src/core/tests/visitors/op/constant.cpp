@@ -243,7 +243,7 @@ TEST(attributes, constant_op_from_shared_buffer_range) {
 }
 
 namespace {
-// Neither an AlignedBuffer nor a MappedMemory, so the Constant exposes it to the visitors as a view.
+// Neither an AlignedBuffer nor a MappedMemory.
 class ViewBuffer final : public ov::util::IMutableBuffer {
 public:
     explicit ViewBuffer(std::vector<float> values) : m_values{std::move(values)} {}
@@ -273,16 +273,16 @@ private:
 // Replaces the value attribute with the given buffer.
 class SetValueVisitor final : public ov::AttributeVisitor {
 public:
-    explicit SetValueVisitor(std::shared_ptr<ov::AlignedBuffer> value) : m_value{std::move(value)} {}
+    explicit SetValueVisitor(std::shared_ptr<ov::util::IMutableBuffer> value) : m_value{std::move(value)} {}
 
     void on_adapter(const std::string&, ov::ValueAccessor<void>& adapter) override {
-        if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+        if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
             a->set(m_value);
         }
     }
 
 private:
-    std::shared_ptr<ov::AlignedBuffer> m_value;
+    std::shared_ptr<ov::util::IMutableBuffer> m_value;
 };
 }  // namespace
 

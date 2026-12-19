@@ -63,11 +63,11 @@ protected:
 };
 
 template <>
-class OPENVINO_API AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>
-    : public DirectValueAccessor<std::shared_ptr<ov::AlignedBuffer>> {
+class OPENVINO_API AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>
+    : public DirectValueAccessor<std::shared_ptr<ov::util::IMutableBuffer>> {
 public:
-    AttributeAdapter(std::shared_ptr<ov::AlignedBuffer>& value);
+    AttributeAdapter(std::shared_ptr<ov::util::IMutableBuffer>& value);
     ~AttributeAdapter() override;
-    OPENVINO_RTTI("AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>");
+    OPENVINO_RTTI("AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>");
 };
 }  // namespace ov
