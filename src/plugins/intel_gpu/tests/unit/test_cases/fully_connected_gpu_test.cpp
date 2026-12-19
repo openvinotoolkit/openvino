@@ -11500,11 +11500,11 @@ TEST(fully_connected_gpu, bf_tiled_sym_int8_dq_slm) {
     auto cfg_dq = get_test_default_config(engine);
     cfg_dq.set_property(ov::intel_gpu::optimize_data(true));
     cfg_dq.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    cfg_dq.set_property(ov::hint::dynamic_quantization_group_size(32));
+    cfg_dq.set_user_property(ov::hint::dynamic_quantization_group_size(32));
     cfg_dq.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", fc_impl}}));
 
     auto cfg_ref = cfg_dq;
-    cfg_ref.set_property(ov::hint::dynamic_quantization_group_size(0));
+    cfg_ref.set_user_property(ov::hint::dynamic_quantization_group_size(0));
 
     network net_dq(engine, topo, cfg_dq);
     network net_ref(engine, topo, cfg_ref);
@@ -11612,7 +11612,7 @@ TEST(fully_connected_gpu, bf_tiled_sym_int8_dq_slm_fp32_group_accumulation) {
     auto cfg = get_test_default_config(engine);
     cfg.set_property(ov::intel_gpu::optimize_data(true));
     cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    cfg.set_property(ov::hint::dynamic_quantization_group_size(32));
+    cfg.set_user_property(ov::hint::dynamic_quantization_group_size(32));
     cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", fc_impl}}));
 
     network net(engine, topo, cfg);
