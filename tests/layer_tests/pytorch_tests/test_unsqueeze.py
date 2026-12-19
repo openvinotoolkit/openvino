@@ -109,3 +109,44 @@ class TestUnsqueezeWithComplex(PytorchLayerTest):
     @pytest.mark.precommit_fx_backend
     def test_unsqueeze(self, inplace, dim, ie_device, precision, ir_version):
         self._test(*self.create_model(inplace, dim), ie_device, precision, ir_version)
+
+
+class TestUnsqueezeWithSplitComplex(PytorchLayerTest):
+    # torch.complex and torch.polar are converted to a ComplexTypeMark with separate real and imaginary inputs
+    def _prepare_input(self):
+        # the first input is non-negative, torch.polar takes it as the absolute value
+        return (self.random.uniform(0, 10, (2, 3)), self.random.randn(2, 3))
+
+    def create_model(self, source, inplace, dim):
+        import torch
+
+        class aten_unsqueeze(torch.nn.Module):
+            def __init__(self, source, dim):
+                super().__init__()
+                self.source = torch.complex if source == "complex" else torch.polar
+                self.dim = dim
+
+            def forward(self, x, y):
+                return torch.view_as_real(torch.unsqueeze(self.source(x, y), self.dim))
+
+        class aten_unsqueeze_(torch.nn.Module):
+            def __init__(self, source, dim):
+                super().__init__()
+                self.source = torch.complex if source == "complex" else torch.polar
+                self.dim = dim
+
+            def forward(self, x, y):
+                return torch.view_as_real(self.source(x, y).unsqueeze_(self.dim))
+
+        model_class, op = (aten_unsqueeze, "aten::unsqueeze") if not inplace else (aten_unsqueeze_, "aten::unsqueeze_")
+
+        return model_class(source, dim), [f"aten::{source}", op]
+
+    @pytest.mark.parametrize("source", ["complex", "polar"])
+    @pytest.mark.parametrize("inplace", [False, True])
+    @pytest.mark.parametrize("dim", [0, 1, -1, -2])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_unsqueeze_split_complex(self, source, inplace, dim, ie_device, precision, ir_version):
+        self._test(*self.create_model(source, inplace, dim), ie_device, precision, ir_version)

@@ -23,7 +23,7 @@ OutputVector base_expand(const NodeContext& context, const Output<Node>& x, cons
     auto complex = as_type_ptr<ComplexTypeMark>(data.get_node_shared_ptr());
     bool is_complex = complex != nullptr;
     if (is_complex) {
-        data = complex->get_input_source_output(0);
+        data = complex->get_data();
         auto two = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {2}));
         if (shape.get_element_type() != element::i32) {
             two = context.mark_node(std::make_shared<v1::ConvertLike>(two, shape));
