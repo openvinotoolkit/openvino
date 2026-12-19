@@ -4,11 +4,15 @@
 
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 
+#include <algorithm>
+
 #include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/read_value.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sparse_attention.hpp"
@@ -236,6 +240,20 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     model->add_results(m_results.items());
     model->add_parameters(m_params.items());
     model->validate_nodes_and_infer_types();
+
+    const auto ops = model->get_ops();
+    const bool has_relative_bias = std::any_of(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& node) {
+        const auto pa = ov::as_type_ptr<ov::op::PagedAttentionExtension>(node);
+        return pa && pa->get_input_partial_shape(28).rank() == 3;
+    });
+    if (has_relative_bias) {
+        for (const auto& node : ops) {
+            OPENVINO_ASSERT(
+                !ov::is_type<ov::op::util::ReadValueBase>(node) && !ov::is_type<ov::op::util::AssignBase>(node),
+                "PagedAttention with relative bias cannot retain unconverted state: ",
+                node->get_friendly_name());
+        }
+    }
 
     return true;
 }
