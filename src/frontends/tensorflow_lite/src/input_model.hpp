@@ -25,9 +25,18 @@ class InputModel : public ov::frontend::InputModel {
     ////// Subgraph Handling /////
     std::vector<std::shared_ptr<InputModel>> get_subgraphs() const;
 
+    ////// Opt-in translators (set from FrontEnd load options) /////
+    /// \brief Enables the `gated_delta_update` custom op translator for this model and its subgraphs.
+    void set_gated_delta_update_enabled(bool enabled);
+
 public:
     explicit InputModel(const ov::frontend::tensorflow_lite::GraphIterator::Ptr& graph_iterator,
                         const std::shared_ptr<TelemetryExtension>& telemetry = {});
+
+    /// \brief Whether the `gated_delta_update` custom op translator is enabled for this model.
+    bool is_gated_delta_update_enabled() const {
+        return m_gated_delta_update_enabled;
+    }
 
     /////  Searching for places  /////
     std::vector<ov::frontend::Place::Ptr> get_inputs() const override;
@@ -52,6 +61,9 @@ public:
     void override_all_inputs(const std::vector<ov::frontend::Place::Ptr>& inputs) override;
     void extract_subgraph(const std::vector<ov::frontend::Place::Ptr>& inputs,
                           const std::vector<ov::frontend::Place::Ptr>& outputs) override;
+
+private:
+    bool m_gated_delta_update_enabled = false;
 };
 
 }  // namespace ov::frontend::tensorflow_lite

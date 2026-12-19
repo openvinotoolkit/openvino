@@ -12,6 +12,7 @@
 #include <map>
 #include <openvino/core/op_extension.hpp>
 #include <openvino/core/partial_shape.hpp>
+#include <openvino/op/gated_delta_net.hpp>
 #include <openvino/op/group_query_attention.hpp>
 #include <openvino/openvino.hpp>
 #include <ov_ops/dynamic_quantize.hpp>
@@ -477,6 +478,7 @@ int main(int argc, char* argv[]) {
             std::make_shared<ov::OpExtension<ov::op::internal::RMS>>(),
             std::make_shared<ov::OpExtension<ov::op::internal::RoPE>>(),
             std::make_shared<ov::OpExtension<ov::op::internal::GroupQueryAttention>>(),
+            std::make_shared<ov::OpExtension<ov::op::internal::GatedDeltaNet>>(),
             std::make_shared<ov::OpExtension<ov::op::internal::DynamicQuantize>>(),
             std::make_shared<ov::OpExtension<ov::op::internal::MOECompressed>>(),
             std::make_shared<ov::OpExtension<ov::intel_npu::op::FlashAttentionTile>>()});

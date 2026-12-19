@@ -20,6 +20,17 @@ namespace ov::frontend::tensorflow_lite {
 using CreatorFunction = std::function<ov::OutputVector(const ov::frontend::tensorflow_lite::NodeContext&)>;
 using TranslatorDictionaryType = std::map<std::string, CreatorFunction>;
 
+/// \brief FrontEnd for TensorFlow Lite models.
+///
+/// load() accepts the model (file path or GraphIterator::Ptr), optionally followed by an ov::AnyMap of
+/// load options, optionally followed by the bool reserved for frontend configuration. Supported options:
+///  - "enable_gated_delta_update" (bool, default false): translate the litert-torch `gated_delta_update`
+///    TFLite custom op into ov::op::internal::GatedDeltaNet for the loaded model. This translator is not
+///    registered by default; a translator registered through add_extension() for the same op type takes
+///    precedence. It applies to convert() and convert_partially() of that model (also when decoder
+///    transformation extensions are registered), but not to convert(const std::shared_ptr<Model>&) on an
+///    already partially converted model, which does not carry the load options.
+/// Unknown options or options of the wrong type make load() throw and supported() return false.
 class TENSORFLOW_LITE_FRONTEND_API FrontEnd : public ov::frontend::FrontEnd {
 public:
     FrontEnd();
