@@ -35,3 +35,30 @@ TEST(ExecutorManagerTests, returnTheSameExecutorForTheSameDevice) {
     ASSERT_EQ(executor, executor2);
     ASSERT_EQ(2, executorMgr->get_executors_number());
 }
+
+TEST(ExecutorManagerTests, idleExecutorReuseRespectsCpuNumaBinding) {
+    auto executorMgr = ov::threading::executor_manager();
+    executorMgr->clear();
+    auto make_config = [](bool numa_binding) {
+        return ov::threading::IStreamsExecutor::Config{"CPUStreamsExecutor",
+                                                       1,
+                                                       1,
+                                                       ov::hint::SchedulingCoreType::ANY_CORE,
+                                                       false,
+                                                       false,
+                                                       true,
+                                                       {},
+                                                       {},
+                                                       true,
+                                                       numa_binding};
+    };
+    auto bound = executorMgr->get_idle_cpu_streams_executor(make_config(true));
+    auto unbound = executorMgr->get_idle_cpu_streams_executor(make_config(false));
+    ASSERT_NE(bound, unbound);
+
+    executorMgr->clear();
+    auto unboundFirst = executorMgr->get_idle_cpu_streams_executor(make_config(false));
+    auto boundSecond = executorMgr->get_idle_cpu_streams_executor(make_config(true));
+    ASSERT_NE(unboundFirst, boundSecond);
+    executorMgr->clear();
+}

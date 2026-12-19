@@ -93,17 +93,35 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     const auto& core = m_plugin->get_core();
     OPENVINO_ASSERT(core, "Unable to get API version. Core is unavailable");
 
+    const bool cpu_pinning = m_cfg.streamExecutorConfig.get_cpu_pinning();
+    const bool cpu_numa_binding = m_cfg.streamExecutorConfig.get_cpu_numa_binding();
     IStreamsExecutor::Config executor_config;
     if (m_cfg.exclusiveAsyncRequests) {
         // special case when all InferRequests are muxed into a single queue
-        m_task_executor = m_plugin->get_executor_manager()->get_executor("CPU");
+        IStreamsExecutor::Config exclusive_config{"CPU",
+                                                  1,
+                                                  0,
+                                                  ov::hint::SchedulingCoreType::ANY_CORE,
+                                                  false,
+                                                  false,
+                                                  true,
+                                                  {},
+                                                  {},
+                                                  true,
+                                                  cpu_numa_binding};
+        m_task_executor = m_plugin->get_executor_manager()->get_executor("CPU", exclusive_config);
     } else {
         executor_config = m_cfg.numSubStreams > 0 ? IStreamsExecutor::Config{"CPUMainStreamExecutor",
                                                                              1,
                                                                              1,
                                                                              ov::hint::SchedulingCoreType::ANY_CORE,
                                                                              false,
-                                                                             true}
+                                                                             cpu_pinning,
+                                                                             true,
+                                                                             {},
+                                                                             {},
+                                                                             true,
+                                                                             cpu_numa_binding}
                                                   : m_cfg.streamExecutorConfig;
         m_task_executor = m_plugin->get_executor_manager()->get_idle_cpu_streams_executor(executor_config);
     }
@@ -169,10 +187,12 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                                                                     1,
                                                                     ov::hint::SchedulingCoreType::ANY_CORE,
                                                                     false,
-                                                                    true,
+                                                                    cpu_pinning,
                                                                     true,
                                                                     std::move(sub_streams_table),
-                                                                    sub_cfg.streamsRankTable[i]};
+                                                                    sub_cfg.streamsRankTable[i],
+                                                                    true,
+                                                                    cpu_numa_binding};
             m_sub_compiled_models.push_back(
                 std::make_shared<CompiledModel>(model, plugin, sub_cfg, loaded_from_cache, m_sub_memory_manager));
         }

@@ -36,6 +36,19 @@ public:
     virtual std::shared_ptr<ov::threading::ITaskExecutor> get_executor(const std::string& id) = 0;
 
     /**
+     * @brief Returns executor by unique identificator with explicit executor configuration
+     * @param id An unique identificator of device (Usually string representation of TargetDevice)
+     * @param config Streams executor configuration for a newly created executor
+     * @return A shared pointer to existing or newly ITaskExecutor
+     */
+    virtual std::shared_ptr<ov::threading::ITaskExecutor> get_executor(
+        const std::string& id,
+        const ov::threading::IStreamsExecutor::Config& config) {
+        (void)config;
+        return get_executor(id);
+    }
+
+    /**
      * @brief Returns idle cpu streams executor
      *
      * @param config Streams executor config

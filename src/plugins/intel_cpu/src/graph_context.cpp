@@ -54,8 +54,9 @@ GraphContext::GraphContext(Config config,
     // primitive/executors can be shared across sub-stream
     // but scratch pad cannot be shared.
     int numaNum = std::max(m_numaNodeId + 1, m_numNumaNodes);
+    const bool cpu_numa_binding = m_config.streamExecutorConfig.get_cpu_numa_binding();
     for (int i = 0; i < numaNum; i++) {
-        m_rtScratchPads.push_back(std::make_shared<DnnlScratchPad>(getEngine(), numaNodeId < 0 ? -1 : i));
+        m_rtScratchPads.push_back(std::make_shared<DnnlScratchPad>(getEngine(), cpu_numa_binding ? i : -1));
     }
 
     if (!m_cpuParallel) {

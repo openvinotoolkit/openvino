@@ -73,6 +73,9 @@ struct CPUStreamsExecutor::Impl {
                                               ((impl->_config.get_streams() + impl->_usedNumaNodes.size() - 1) /
                                                impl->_usedNumaNodes.size()))
                     : impl->_usedNumaNodes.at(_streamId % impl->_usedNumaNodes.size());
+            if (!impl->_config.get_cpu_numa_binding()) {
+                _numaNodeId = -1;
+            }
 #if OV_THREAD == OV_THREAD_TBB || OV_THREAD == OV_THREAD_TBB_AUTO || OV_THREAD == OV_THREAD_TBB_ADAPTIVE
             if (impl->_config.get_streams_info_table().size() > 0) {
                 init_stream(impl);
