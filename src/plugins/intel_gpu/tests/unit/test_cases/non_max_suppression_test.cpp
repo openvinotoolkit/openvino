@@ -449,6 +449,40 @@ struct non_max_suppression_basic : public testing::Test {
         ASSERT_EQ(expected_out_num, third_output_ptr[0]);
     }
 
+    void test_iou_threshold_boundary() {
+        auto& engine = tests::get_test_engine();
+        const layout bl{ov::PartialShape{1, 2, 4}, data_type, format::bfyx}, sl{ov::PartialShape{1, 1, 2}, data_type, format::bfyx},
+            cl{ov::PartialShape{1}, data_types::f32, format::bfyx};
+        auto bm = engine.allocate_memory(bl), sm = engine.allocate_memory(sl), nm = engine.allocate_memory(cl), im = engine.allocate_memory(cl);
+        tests::set_values(
+            bm,
+            std::vector<DataType>{DataType(0.f), DataType(0.f), DataType(2.f), DataType(2.f), DataType(0.f), DataType(0.f), DataType(2.f), DataType(1.f)});
+        tests::set_values(sm, std::vector<DataType>{DataType(0.9f), DataType(0.8f)});
+        tests::set_values(nm, {2.f});
+        tests::set_values(im, {0.5f});
+        topology topo;
+        topo.add(input_layout("boxes", bl));
+        topo.add(input_layout("scores", sl));
+        topo.add(data("num_per_class", nm));
+        topo.add(data("iou_threshold", im));
+        topo.add(reorder("reformat_boxes", input_info("boxes"), layout_format, data_type));
+        topo.add(reorder("reformat_scores", input_info("scores"), layout_format, data_type));
+        topo.add(non_max_suppression("nms", input_info("reformat_boxes"), input_info("reformat_scores"), 2, false, true, "num_per_class", "iou_threshold"));
+        topo.add(reorder("plane_nms", input_info("nms"), format::bfyx, data_types::i32));
+        network net{engine, topo, get_test_default_config(engine)};
+        net.set_input_data("boxes", bm);
+        net.set_input_data("scores", sm);
+        auto res = net.execute();
+        mem_lock<int32_t, mem_lock_type::read> out(res.at("plane_nms").get_memory(), get_test_stream());
+        ASSERT_EQ(out.size(), 6);
+        EXPECT_EQ(out[0], 0);
+        EXPECT_EQ(out[1], 0);
+        EXPECT_EQ(out[2], 0);
+        EXPECT_EQ(out[3], 0);
+        EXPECT_EQ(out[4], 0);
+        EXPECT_EQ(out[5], 1);
+    }
+
     void test_multiple_outputs(bool is_caching_test) {
         auto& engine = tests::get_test_engine();
 
@@ -896,6 +930,10 @@ TYPED_TEST(non_max_suppression_basic, optional_outputs) {
 
 TYPED_TEST(non_max_suppression_basic, multiple_outputs) {
     this->test_multiple_outputs(false);
+}
+
+TYPED_TEST(non_max_suppression_basic, iou_threshold_boundary) {
+    this->test_iou_threshold_boundary();
 }
 
 TYPED_TEST(non_max_suppression_basic, iou_threshold) {
