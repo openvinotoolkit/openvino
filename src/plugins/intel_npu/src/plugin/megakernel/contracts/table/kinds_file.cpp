@@ -33,13 +33,13 @@ void checkLayerKinds(const fs::path& directory, const Manifest& m) {
     while (!lines.empty() && lines.back().find_first_not_of(" \t") == std::string::npos) {
         lines.pop_back();
     }
-    OPENVINO_ASSERT(lines.size() == m.layers.size(),
+    OPENVINO_ASSERT(lines.size() == m.table.layers.size(),
                     "Megakernel: ",
                     file,
                     ": ",
                     lines.size(),
                     " layers, the model has ",
-                    m.layers.size());
+                    m.table.layers.size());
     for (std::size_t i = 0; i < lines.size(); ++i) {
         std::istringstream row(lines[i]);
         std::vector<std::string> fields;
@@ -54,7 +54,7 @@ void checkLayerKinds(const fs::path& directory, const Manifest& m) {
                         ": expected `<kind>` or `<layer> <kind> <kv source>`");
         const auto& kind = fields.size() == 1 ? fields[0] : fields[1];
         if (fields.size() == 3) {
-            OPENVINO_ASSERT(parseIndexNumber(fields[0]) == i && parseIndexNumber(fields[2]) == m.kvSource[i],
+            OPENVINO_ASSERT(parseIndexNumber(fields[0]) == i && parseIndexNumber(fields[2]) == m.table.kvSource[i],
                             "Megakernel: ",
                             file,
                             ": layer ",
@@ -64,9 +64,9 @@ void checkLayerKinds(const fs::path& directory, const Manifest& m) {
                             " and takes its KV state from layer ",
                             fields[2],
                             ", the model expects ",
-                            m.kvSource[i]);
+                            m.table.kvSource[i]);
         }
-        const auto& expected = m.layerKinds[m.layers[i]].tag();
+        const auto& expected = m.table.layerKinds[m.table.layers[i]].tag();
         OPENVINO_ASSERT(kind == expected,
                         "Megakernel: ",
                         file,

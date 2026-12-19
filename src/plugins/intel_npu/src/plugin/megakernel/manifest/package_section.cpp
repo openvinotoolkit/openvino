@@ -18,10 +18,10 @@ void parsePackageSection(Context& ctx) {
     for (const auto& g : m.globals) {
         m.weights.push_back({g.first, -1, g.second});
     }
-    for (std::size_t i = 0; i < m.layers.size(); ++i) {
-        for (const auto c : m.layerKinds[m.layers[i]].perLayer) {
-            if (m.perLayer[c].kind == PerLayerKind::Weight) {
-                m.weights.push_back({m.perLayer[c].name, static_cast<int>(i), m.perLayer[c].bytes});
+    for (std::size_t i = 0; i < m.table.layers.size(); ++i) {
+        for (const auto c : m.table.layerKinds[m.table.layers[i]].perLayer) {
+            if (m.table.perLayer[c].kind == PerLayerKind::Weight) {
+                m.weights.push_back({m.table.perLayer[c].name, static_cast<int>(i), m.table.perLayer[c].bytes});
             }
         }
     }
@@ -42,7 +42,7 @@ void parsePackageSection(Context& ctx) {
     for (const auto& f : array(key(package, "layers", "package"), "package.layers")) {
         p.layers.push_back(text(f, "package.layers"));
     }
-    if (p.layers.size() != m.layers.size()) {
+    if (p.layers.size() != m.table.layers.size()) {
         bad("package.layers", "must name one file per layer");
     }
     if (p.alignment == 0 || (p.alignment & (p.alignment - 1)) != 0) {

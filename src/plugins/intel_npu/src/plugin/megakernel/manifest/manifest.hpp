@@ -79,7 +79,7 @@ struct LayerKindDesc {
     std::string table;                  // the table parameter of the kind's own layer table; empty: one table for all
     std::vector<std::uint32_t> header;  // the header words of the kind's rows of the one table; empty: word 0 is `id`
     std::string fileTag;                // what the package's kinds file calls a layer of this kind; empty: `name`
-    std::vector<std::size_t> perLayer;  // indices into Manifest::perLayer
+    std::vector<std::size_t> perLayer;  // indices into LayerTable::perLayer
     const std::string& tag() const {
         return fileTag.empty() ? name : fileTag;
     }
@@ -104,6 +104,32 @@ struct PackageDesc {
 struct KvRing {
     std::uint64_t length = 0;
     std::uint64_t window = 0;
+};
+
+// The layer table of the layer-table kernel contract (contracts/table/): the columns every layer has (weights and
+// state), the kinds of layer, and which kind each layer is. Nothing else in the Manifest depends on it.
+struct LayerTable {
+    std::uint32_t headerWords = 0;
+    std::vector<PerLayerDesc> perLayer;
+    std::vector<LayerKindDesc> layerKinds;
+    std::vector<std::size_t> layers;       // the kind of every layer
+    std::vector<std::size_t> kvSource;     // the layer whose state a layer uses: itself, or an earlier one that shares
+    std::map<std::string, KvRing> kvRing;  // pipeline.kv_ring: the state columns that are rings, by name
+
+    std::uint32_t nLayers() const {
+        return static_cast<std::uint32_t>(layers.size());
+    }
+    // Every kind has its own layer table, a row per layer of the kind; else one table has a row per layer.
+    bool kindTables() const {
+        return !layerKinds.empty() && !layerKinds.front().table.empty();
+    }
+    // The words of a row of the one layer table (every column), or of the table of a kind.
+    std::uint32_t rowWords() const {
+        return headerWords + 2 * static_cast<std::uint32_t>(perLayer.size());
+    }
+    std::uint32_t rowWords(std::size_t kind) const {
+        return headerWords + 2 * static_cast<std::uint32_t>(layerKinds[kind].perLayer.size());
+    }
 };
 
 // The model.json of a package (written by the package exporter of the npu_dsl repository), validated. Only what a
@@ -131,16 +157,11 @@ struct Manifest {
     // > 0: the kernels take the embeddings of the tokens (io embeds: f16 rows of this many elements, built by the host)
     // instead of token ids; 0: they take ids
     std::uint32_t embedWidth = 0;
-    std::uint32_t headerWords = 0;
     // pipeline: the prefill kernel only fills the caches, no logits (the last token of a step goes through decode), the
-    // logits are soft-capped (cap * tanh(x / cap); 0: not), and the state columns that are rings, by name
+    // logits are soft-capped (cap * tanh(x / cap); 0: not)
     bool prefillKvOnly = false;
     float logitSoftcap = 0;
-    std::map<std::string, KvRing> kvRing;
-    std::vector<PerLayerDesc> perLayer;
-    std::vector<LayerKindDesc> layerKinds;
-    std::vector<std::size_t> layers;    // the kind of every layer
-    std::vector<std::size_t> kvSource;  // the layer whose state a layer uses: itself, or an earlier one that shares
+    LayerTable table;
     KernelDesc decode;
     KernelDesc prefill;
     // pipeline.decode_alt: a decode step at a position from `from` on runs this kernel instead of `decode`
@@ -168,21 +189,6 @@ struct Manifest {
     PackageDesc package;
     std::map<std::string, std::uint64_t> globals;  // name -> bytes, union of both kernels
     std::vector<WeightDesc> weights;               // globals first, then the layers' per-layer weights in table order
-
-    std::uint32_t nLayers() const {
-        return static_cast<std::uint32_t>(layers.size());
-    }
-    // Every kind has its own layer table, a row per layer of the kind; else one table has a row per layer.
-    bool kindTables() const {
-        return !layerKinds.empty() && !layerKinds.front().table.empty();
-    }
-    // The words of a row of the one layer table (every column), or of the table of a kind.
-    std::uint32_t rowWords() const {
-        return headerWords + 2 * static_cast<std::uint32_t>(perLayer.size());
-    }
-    std::uint32_t rowWords(std::size_t kind) const {
-        return headerWords + 2 * static_cast<std::uint32_t>(layerKinds[kind].perLayer.size());
-    }
 };
 
 // Throws (naming the field) when the text is not a manifest this plugin can run.

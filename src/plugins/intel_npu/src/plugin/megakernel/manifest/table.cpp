@@ -17,9 +17,9 @@ void parseTable(Context& ctx) {
     Manifest& m = ctx.m;
     // the layer table, its kinds and layers
     const auto& table = key(root, "table", "table");
-    m.headerWords = u32(key(table, "header_words", "table"), "table.header_words");
+    m.table.headerWords = u32(key(table, "header_words", "table"), "table.header_words");
     const auto rows = u32(key(table, "rows", "table"), "table.rows");
-    if (m.headerWords == 0 || m.headerWords > 64) {
+    if (m.table.headerWords == 0 || m.table.headerWords > 64) {
         bad("table.header_words", "must be 1..64");
     }
     auto& columnNames = ctx.columnNames;
@@ -68,20 +68,20 @@ void parseTable(Context& ctx) {
             bad(cf, "duplicate column");
         }
         columnNames.insert(d.name);
-        m.perLayer.push_back(std::move(d));
+        m.table.perLayer.push_back(std::move(d));
     }
-    if (m.perLayer.empty()) {
+    if (m.table.perLayer.empty()) {
         bad("table.columns", "must not be empty");
     }
-    for (const auto& c : m.perLayer) {  // a name is one column of every kind, or one column per kind, never both
-        for (const auto& o : m.perLayer) {
+    for (const auto& c : m.table.perLayer) {  // a name is one column of every kind, or one column per kind, never both
+        for (const auto& o : m.table.perLayer) {
             if (&o != &c && o.name == c.name && (c.scope.empty() || o.scope.empty())) {
                 bad("table.columns." + c.name, "a column of every kind and a column of one kind share the name");
             }
         }
     }
     const PerLayerDesc* firstPaged = nullptr;  // one KvPool serves every paged column, so their pages must be alike
-    for (const auto& c : m.perLayer) {
+    for (const auto& c : m.table.perLayer) {
         if (!c.paged) {
             continue;
         }
@@ -105,8 +105,8 @@ void parseTable(Context& ctx) {
             for (const auto& w : array(k.at("header"), kf + ".header")) {
                 d.header.push_back(u32(w, kf + ".header"));
             }
-            if (d.header.size() != m.headerWords) {
-                bad(kf + ".header", "must have table.header_words (" + std::to_string(m.headerWords) + ") words");
+            if (d.header.size() != m.table.headerWords) {
+                bad(kf + ".header", "must have table.header_words (" + std::to_string(m.table.headerWords) + ") words");
             }
         }
         if (k.contains("file_tag")) {
@@ -121,7 +121,7 @@ void parseTable(Context& ctx) {
                 bad(kf + ".table", "must not be empty");
             }
         }
-        if (!kindIndex.emplace(d.name, m.layerKinds.size()).second) {
+        if (!kindIndex.emplace(d.name, m.table.layerKinds.size()).second) {
             bad(kf, "duplicate kind");
         }
         if (d.header.empty() && !kindIds.insert(d.id).second) {  // kinds with a header may share an id
@@ -130,13 +130,14 @@ void parseTable(Context& ctx) {
         std::set<std::size_t> seen;
         for (const auto& c : array(key(k, "columns", kf), kf + ".columns")) {
             const auto name = text(c, kf + ".columns");
-            std::size_t found = m.perLayer.size();  // the column of this kind, else the one every kind shares
-            for (std::size_t i = 0; i < m.perLayer.size(); ++i) {
-                if (m.perLayer[i].name == name && (m.perLayer[i].scope == d.name || m.perLayer[i].scope.empty())) {
+            std::size_t found = m.table.perLayer.size();  // the column of this kind, else the one every kind shares
+            for (std::size_t i = 0; i < m.table.perLayer.size(); ++i) {
+                if (m.table.perLayer[i].name == name &&
+                    (m.table.perLayer[i].scope == d.name || m.table.perLayer[i].scope.empty())) {
                     found = i;
                 }
             }
-            if (found == m.perLayer.size()) {
+            if (found == m.table.perLayer.size()) {
                 bad(kf + ".columns", "unknown column \"" + name + "\"");
             }
             const auto index = found;
@@ -146,14 +147,14 @@ void parseTable(Context& ctx) {
             d.perLayer.push_back(index);
             owned.insert(index);
         }
-        m.layerKinds.push_back(std::move(d));
+        m.table.layerKinds.push_back(std::move(d));
     }
-    if (m.layerKinds.empty()) {
+    if (m.table.layerKinds.empty()) {
         bad("kinds", "must not be empty");
     }
     std::set<std::string> kindTableNames;
-    for (const auto& k : m.layerKinds) {
-        if (k.table.empty() != m.layerKinds.front().table.empty()) {
+    for (const auto& k : m.table.layerKinds) {
+        if (k.table.empty() != m.table.layerKinds.front().table.empty()) {
             bad("kinds." + k.name + ".table", "every kind has its own table, or none does");
         }
         if (!k.table.empty() && !kindTableNames.insert(k.table).second) {
@@ -163,9 +164,9 @@ void parseTable(Context& ctx) {
             bad("kinds." + k.name + ".header", "a kind with a table of its own has no header words to set");
         }
     }
-    for (std::size_t c = 0; c < m.perLayer.size(); ++c) {
+    for (std::size_t c = 0; c < m.table.perLayer.size(); ++c) {
         if (owned.count(c) == 0) {
-            bad("table.columns." + m.perLayer[c].name, "no layer kind owns it");
+            bad("table.columns." + m.table.perLayer[c].name, "no layer kind owns it");
         }
     }
     for (const auto& layer : array(key(root, "layers", "layers"), "layers")) {
@@ -174,9 +175,9 @@ void parseTable(Context& ctx) {
         if (it == kindIndex.end()) {
             bad("layers", "unknown layer kind \"" + name + "\"");
         }
-        m.layers.push_back(it->second);
+        m.table.layers.push_back(it->second);
     }
-    if (m.layers.empty() || m.layers.size() != rows) {
+    if (m.table.layers.empty() || m.table.layers.size() != rows) {
         bad("layers", "must have one entry per table row");
     }
 }
@@ -185,12 +186,12 @@ void parseKvSource(Context& ctx) {
     const value& root = ctx.root;
     Manifest& m = ctx.m;
     // A layer may use the state of an earlier layer of the same columns (a shared KV cache).
-    for (std::size_t i = 0; i < m.layers.size(); ++i) {
-        m.kvSource.push_back(i);
+    for (std::size_t i = 0; i < m.table.layers.size(); ++i) {
+        m.table.kvSource.push_back(i);
     }
     if (root.contains("kv_source")) {
         const auto& source = array(root.at("kv_source"), "kv_source");
-        if (source.size() != m.layers.size()) {
+        if (source.size() != m.table.layers.size()) {
             bad("kv_source", "must have one entry per layer");
         }
         for (std::size_t i = 0; i < source.size(); ++i) {
@@ -200,27 +201,28 @@ void parseKvSource(Context& ctx) {
                     "layer " + std::to_string(i) + " shares the state of layer " + std::to_string(s) +
                         ", which comes later");
             }
-            m.kvSource[i] = s;
+            m.table.kvSource[i] = s;
         }
     }
-    for (std::size_t i = 0; i < m.layers.size(); ++i) {
-        const auto s = m.kvSource[i];
+    for (std::size_t i = 0; i < m.table.layers.size(); ++i) {
+        const auto s = m.table.kvSource[i];
         if (s == i) {
             continue;
         }
-        for (const auto c : m.layerKinds[m.layers[i]].perLayer) {
-            if (m.perLayer[c].kind != PerLayerKind::State) {
+        for (const auto c : m.table.layerKinds[m.table.layers[i]].perLayer) {
+            if (m.table.perLayer[c].kind != PerLayerKind::State) {
                 continue;
             }
-            const auto& own = m.layerKinds[m.layers[s]].perLayer;
+            const auto& own = m.table.layerKinds[m.table.layers[s]].perLayer;
             const auto twin = std::find_if(own.begin(), own.end(), [&](std::size_t o) {
-                return m.perLayer[o].kind == PerLayerKind::State && m.perLayer[o].name == m.perLayer[c].name &&
-                       m.perLayer[o].bytes == m.perLayer[c].bytes;
+                return m.table.perLayer[o].kind == PerLayerKind::State &&
+                       m.table.perLayer[o].name == m.table.perLayer[c].name &&
+                       m.table.perLayer[o].bytes == m.table.perLayer[c].bytes;
             });
             if (twin == own.end()) {
                 bad("kv_source",
                     "layer " + std::to_string(i) + " shares the state of layer " + std::to_string(s) +
-                        ", which has no state " + m.perLayer[c].name + " of the same size");
+                        ", which has no state " + m.table.perLayer[c].name + " of the same size");
             }
         }
     }

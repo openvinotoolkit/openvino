@@ -237,7 +237,8 @@ Not measured yet: a comparison with NPUW, other platforms.
 ## Limits and open points
 
 - Only the contract of the layer table exists. Another kernel contract needs its own part of the manifest and its own
-  class beside `TableContract`; the manifest still holds the types of the layer table.
+  class beside `TableContract` (the session only sees `KernelContract`); the layer-table fields are grouped in
+  `Manifest::table`, but kernel parameter roles and config binds still name the layer table's.
 - The weights, the KV pages and the shared scratch are still reached by device addresses (the launch list and the layer
   table), not as graph tensors: the compiler does not know them, and a tensor above 2 GB is not tried yet.
 - The format string `npudsl-model` is that of the package exporter, which lives in another repository.

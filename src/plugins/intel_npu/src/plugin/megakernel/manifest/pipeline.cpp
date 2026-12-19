@@ -71,9 +71,10 @@ void parsePipeline(Context& ctx) {
             } else if (name == "kv_ring") {
                 for (const auto& ring : object(item.value(), pf).items()) {
                     const std::string rf = pf + "." + ring.key();
-                    const bool flatState = std::any_of(m.perLayer.begin(), m.perLayer.end(), [&](const auto& c) {
-                        return c.name == ring.key() && c.kind == PerLayerKind::State && !c.paged;
-                    });
+                    const bool flatState =
+                        std::any_of(m.table.perLayer.begin(), m.table.perLayer.end(), [&](const auto& c) {
+                            return c.name == ring.key() && c.kind == PerLayerKind::State && !c.paged;
+                        });
                     if (!flatState) {
                         bad(rf, ring.key() + " is not a state column that is not paged");
                     }
@@ -83,7 +84,7 @@ void parsePipeline(Context& ctx) {
                     if (r.window == 0 || r.window > r.length) {
                         bad(rf, "window must be 1..length");
                     }
-                    m.kvRing[ring.key()] = r;
+                    m.table.kvRing[ring.key()] = r;
                 }
             } else {
                 bad(pf,

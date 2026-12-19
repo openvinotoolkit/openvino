@@ -31,21 +31,21 @@ TEST(MegakernelManifest, ReadsTheFixture) {
     EXPECT_EQ(m.maxSeq, kMaxSeq);
     EXPECT_EQ(m.maxTokens, 16u);
     EXPECT_EQ(m.logitsRows, kVocab);
-    EXPECT_EQ(m.nLayers(), kLayers);
-    EXPECT_EQ(m.rowWords(), 5u);
+    EXPECT_EQ(m.table.nLayers(), kLayers);
+    EXPECT_EQ(m.table.rowWords(), 5u);
 
-    ASSERT_EQ(m.perLayer.size(), 2u);
-    EXPECT_EQ(m.perLayer[0].name, "wq");
-    EXPECT_EQ(m.perLayer[0].kind, PerLayerKind::Weight);
-    EXPECT_FALSE(m.perLayer[0].paged);
-    EXPECT_EQ(m.perLayer[1].kind, PerLayerKind::State);
-    ASSERT_TRUE(m.perLayer[1].paged);
-    EXPECT_EQ(m.perLayer[1].pages.page, kPage);
-    EXPECT_EQ(m.perLayer[1].pages.maxPages, kMaxPages);
-    EXPECT_EQ(m.perLayer[1].pages.kBytes + m.perLayer[1].pages.vBytes, std::uint64_t(kPageBytes));
-    ASSERT_EQ(m.layerKinds.size(), 1u);
-    EXPECT_EQ(m.layerKinds[0].id, kKindId);
-    EXPECT_EQ(m.layers, (std::vector<std::size_t>{0, 0}));
+    ASSERT_EQ(m.table.perLayer.size(), 2u);
+    EXPECT_EQ(m.table.perLayer[0].name, "wq");
+    EXPECT_EQ(m.table.perLayer[0].kind, PerLayerKind::Weight);
+    EXPECT_FALSE(m.table.perLayer[0].paged);
+    EXPECT_EQ(m.table.perLayer[1].kind, PerLayerKind::State);
+    ASSERT_TRUE(m.table.perLayer[1].paged);
+    EXPECT_EQ(m.table.perLayer[1].pages.page, kPage);
+    EXPECT_EQ(m.table.perLayer[1].pages.maxPages, kMaxPages);
+    EXPECT_EQ(m.table.perLayer[1].pages.kBytes + m.table.perLayer[1].pages.vBytes, std::uint64_t(kPageBytes));
+    ASSERT_EQ(m.table.layerKinds.size(), 1u);
+    EXPECT_EQ(m.table.layerKinds[0].id, kKindId);
+    EXPECT_EQ(m.table.layers, (std::vector<std::size_t>{0, 0}));
 
     // the globals come first, then each layer's weights in table order
     ASSERT_EQ(m.weights.size(), 3u);
@@ -224,27 +224,27 @@ TEST(MegakernelManifest, NotJsonAtAll) {
 
 TEST(MegakernelManifestKinds, TheKindsFixtureIsRead) {
     const Manifest m = parseManifest(kindsFixtureJson());
-    ASSERT_TRUE(m.kindTables());
-    ASSERT_EQ(m.layerKinds.size(), 2u);
-    EXPECT_EQ(m.layerKinds[0].table, "tabA");
-    EXPECT_EQ(m.layerKinds[1].table, "tabB");
-    EXPECT_EQ(m.rowWords(0), kTableAWords);
-    EXPECT_EQ(m.rowWords(1), kTableBWords);
-    EXPECT_EQ(m.kvSource, (std::vector<std::size_t>{0, 1, 0}));
+    ASSERT_TRUE(m.table.kindTables());
+    ASSERT_EQ(m.table.layerKinds.size(), 2u);
+    EXPECT_EQ(m.table.layerKinds[0].table, "tabA");
+    EXPECT_EQ(m.table.layerKinds[1].table, "tabB");
+    EXPECT_EQ(m.table.rowWords(0), kTableAWords);
+    EXPECT_EQ(m.table.rowWords(1), kTableBWords);
+    EXPECT_EQ(m.table.kvSource, (std::vector<std::size_t>{0, 1, 0}));
     // a column is the column of its own kind: wq of A and wq of B are two columns of two sizes
-    ASSERT_EQ(m.perLayer.size(), 5u);
-    EXPECT_EQ(m.perLayer[1].scope, "A");
-    EXPECT_EQ(m.perLayer[4].scope, "B");
-    EXPECT_EQ(m.perLayer[1].bytes, 16u);
-    EXPECT_EQ(m.perLayer[4].bytes, 32u);
-    EXPECT_FALSE(m.perLayer[1].paged);
+    ASSERT_EQ(m.table.perLayer.size(), 5u);
+    EXPECT_EQ(m.table.perLayer[1].scope, "A");
+    EXPECT_EQ(m.table.perLayer[4].scope, "B");
+    EXPECT_EQ(m.table.perLayer[1].bytes, 16u);
+    EXPECT_EQ(m.table.perLayer[4].bytes, 32u);
+    EXPECT_FALSE(m.table.perLayer[1].paged);
     EXPECT_EQ(m.decode.params[4].role, ParamRole::Ones);
     EXPECT_EQ(m.statusCmx, 3u);
     EXPECT_TRUE(m.prefillKvOnly);
     EXPECT_FLOAT_EQ(m.logitSoftcap, 2.0f);
-    ASSERT_EQ(m.kvRing.count("k"), 1u);
-    EXPECT_EQ(m.kvRing.at("k").length, 8u);
-    EXPECT_EQ(m.kvRing.at("k").window, 4u);
+    ASSERT_EQ(m.table.kvRing.count("k"), 1u);
+    EXPECT_EQ(m.table.kvRing.at("k").length, 8u);
+    EXPECT_EQ(m.table.kvRing.at("k").window, 4u);
     // the weights a layer has are those of its kind: layer 1 (B) has nb, layers 0 and 2 (A) do not
     std::size_t nb = 0;
     for (const auto& w : m.weights) {
@@ -254,8 +254,8 @@ TEST(MegakernelManifestKinds, TheKindsFixtureIsRead) {
 }
 
 TEST(MegakernelManifestKinds, OneTableKeepsItsRowOfEveryColumn) {
-    EXPECT_FALSE(parseManifest(fixtureJson()).kindTables());
-    EXPECT_EQ(parseManifest(fixtureJson()).kvSource, (std::vector<std::size_t>{0, 1}));
+    EXPECT_FALSE(parseManifest(fixtureJson()).table.kindTables());
+    EXPECT_EQ(parseManifest(fixtureJson()).table.kvSource, (std::vector<std::size_t>{0, 1}));
     EXPECT_FALSE(parseManifest(fixtureJson()).prefillKvOnly);
     EXPECT_EQ(parseManifest(fixtureJson()).logitSoftcap, 0.0f);
 }
@@ -263,13 +263,13 @@ TEST(MegakernelManifestKinds, OneTableKeepsItsRowOfEveryColumn) {
 TEST(MegakernelManifestKinds, AStateThatIsNotPagedIsRead) {
     const auto flat = replaceFirst(fixtureJson(), R"(,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16})", "");
     const Manifest m = parseManifest(flat);
-    EXPECT_FALSE(m.perLayer[1].paged);
+    EXPECT_FALSE(m.table.perLayer[1].paged);
 }
 
 TEST(MegakernelManifestKinds, PagedColumnsOfSeveralKindsAreReadWhenTheirPagesAreAlike) {
     const Manifest m = parseManifest(pagedKindsFixtureJson());
     std::size_t paged = 0;
-    for (const auto& c : m.perLayer) {
+    for (const auto& c : m.table.perLayer) {
         paged += c.paged ? 1 : 0;
     }
     EXPECT_EQ(paged, 2u);
@@ -277,12 +277,12 @@ TEST(MegakernelManifestKinds, PagedColumnsOfSeveralKindsAreReadWhenTheirPagesAre
 
 TEST(MegakernelManifestKinds, AKindWithItsOwnHeaderAndFileTagIsReadAndMayShareAnId) {
     const Manifest m = parseManifest(headerKindFixtureJson());
-    ASSERT_EQ(m.layerKinds.size(), 2u);
-    EXPECT_TRUE(m.layerKinds[0].header.empty());
-    EXPECT_EQ(m.layerKinds[0].tag(), "L");
-    EXPECT_EQ(m.layerKinds[1].header, (std::vector<std::uint32_t>{9}));
-    EXPECT_EQ(m.layerKinds[1].id, m.layerKinds[0].id);
-    EXPECT_EQ(m.layerKinds[1].tag(), "L") << "the file tag, not the name";
+    ASSERT_EQ(m.table.layerKinds.size(), 2u);
+    EXPECT_TRUE(m.table.layerKinds[0].header.empty());
+    EXPECT_EQ(m.table.layerKinds[0].tag(), "L");
+    EXPECT_EQ(m.table.layerKinds[1].header, (std::vector<std::uint32_t>{9}));
+    EXPECT_EQ(m.table.layerKinds[1].id, m.table.layerKinds[0].id);
+    EXPECT_EQ(m.table.layerKinds[1].tag(), "L") << "the file tag, not the name";
 }
 
 TEST(MegakernelManifestKinds, AHeaderIsRefusedByTheNameOfTheField) {
@@ -355,7 +355,10 @@ TEST(MegakernelManifestKinds, PagedColumnsWithDifferentPagesAreRefusedByName) {
     const auto json = replaceFirst(pagedKindsFixtureJson(),
                                    R"("kind":"B","pages":{"page":4,"max_pages":4)",
                                    R"("kind":"B","pages":{"page":8,"max_pages":4)");
-    EXPECT_THAT(refusal([&] { parseManifest(json); }), HasSubstr("same pages as k"));
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(json);
+                }),
+                HasSubstr("same pages as k"));
 }
 
 TEST(MegakernelManifestKinds, TheStagesOfAnOptionalFullPrefillAreInThePackageAndNotRun) {

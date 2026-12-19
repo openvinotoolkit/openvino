@@ -118,25 +118,25 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
         if (role == "table") {
             d.role = ParamRole::Table;
             ++tables;
-            if (m.kindTables()) {
+            if (m.table.kindTables()) {
                 // one table per kind: this parameter is the table of the kind that names it, with room for its layers
-                std::size_t kind = m.layerKinds.size();
-                for (std::size_t i = 0; i < m.layerKinds.size(); ++i) {
-                    if (m.layerKinds[i].table == d.name) {
+                std::size_t kind = m.table.layerKinds.size();
+                for (std::size_t i = 0; i < m.table.layerKinds.size(); ++i) {
+                    if (m.table.layerKinds[i].table == d.name) {
                         kind = i;
                     }
                 }
-                if (kind == m.layerKinds.size()) {
+                if (kind == m.table.layerKinds.size()) {
                     bad(pf, "is not the table of any layer kind");
                 }
-                const auto count = std::count(m.layers.begin(), m.layers.end(), kind);
-                const std::uint64_t rowBytes = std::uint64_t(m.rowWords(kind)) * 4;
+                const auto count = std::count(m.table.layers.begin(), m.table.layers.end(), kind);
+                const std::uint64_t rowBytes = std::uint64_t(m.table.rowWords(kind)) * 4;
                 if (d.bytes % rowBytes != 0 || d.bytes < std::uint64_t(count) * rowBytes) {
                     bad(pf + ".bytes",
                         "is not a whole number of rows of the kind, or has no room for its " + std::to_string(count) +
                             " layers");
                 }
-            } else if (d.bytes != std::uint64_t(m.layers.size()) * m.rowWords() * 4) {
+            } else if (d.bytes != std::uint64_t(m.table.layers.size()) * m.table.rowWords() * 4) {
                 bad(pf + ".bytes", "is not rows x row_words x 4");
             }
         } else if (role == "ones") {
@@ -179,7 +179,7 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
         }
         k.params.push_back(std::move(d));
     }
-    const std::size_t wantTables = m.kindTables() ? m.layerKinds.size() : 1;
+    const std::size_t wantTables = m.table.kindTables() ? m.table.layerKinds.size() : 1;
     if (tables != wantTables) {
         bad(field + ".params", "a whole-model kernel has exactly one layer table (one per kind with kind tables)");
     }
