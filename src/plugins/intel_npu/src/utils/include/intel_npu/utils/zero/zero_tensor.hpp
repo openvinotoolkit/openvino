@@ -28,11 +28,14 @@ public:
      * @param type Data type of tensor elements
      * @param shape Tensor shape
      * @param is_input Indicates if the tensor is used as a network input ( true) or output (false)
+     * @param info What the memory is used for and the name of the tensor, only reported in the memory allocation logs.
+     * A default info is reported as an unknown purpose with the name "other:-".
      */
     ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                const ov::element::Type element_type,
                const ov::Shape& shape,
-               const bool is_input);
+               const bool is_input,
+               const AllocationInfo& info = {});
 
     /**
      * @brief Creates a ZeroTensor from the given tensor. This constructor will throw if the memory of the given tensor
@@ -40,8 +43,12 @@ public:
      * imported in that context ( to be implemented). ZeroTensor will keep a reference to the source tensor.
      * @param init_structs Shared pointer to ZeroInitStructsHolder
      * @param user_tensor Tensor to create ZeroTensor from
+     * @param info What the memory is used for and the name of the tensor, only reported in the memory allocation logs.
+     * A default info is reported as an unknown purpose with the name "other:-".
      */
-    ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, const ov::SoPtr<ov::ITensor>& user_tensor);
+    ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+               const ov::SoPtr<ov::ITensor>& user_tensor,
+               const AllocationInfo& info = {});
 
     void* data() override;
     void* data(const ov::element::Type& type) override;
@@ -98,6 +105,7 @@ private:
     void* _ptr = nullptr;
     bool _reset_tensor_memory = false;
     bool _is_input = false;
+    AllocationInfo _alloc_info;
     bool _can_be_reused = false;
 
     std::shared_ptr<ZeroMem> _mem_ref;
