@@ -222,11 +222,14 @@ set(CPU_UNIT_TESTS_ARM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_matmul_test_3d_weight.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_reduce_multi_axis.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_reduce_no_keep_dims.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/decompose_reduce_l2_f16.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/deconv_1d_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/grid_sample_decomposition.cpp
 )
 
 set(CPU_UNIT_TESTS_AARCH64_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/aarch64/reduce_f16_supported_operation_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/aarch64/reduce_f16_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/dnnl/convolution_sve_fp16_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/kernels/aarch64/jit_sdot_convolution_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/softmax_kernel_fp16_test.cpp
