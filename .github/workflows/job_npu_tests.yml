@@ -34,6 +34,8 @@ env:
   PYTHON_VERSION: '3.11'
   HF_HUB_CACHE_WIN: "C:\\mount\\caches\\huggingface"
   HF_TOKEN_PATH_WIN: "C:\\mount\\secrets\\huggingface\\token-secondary"
+  # torchvision weights go through torch.hub, which is not covered by the HF proxy.
+  TORCH_HOME_WIN: "C:/mount/caches/huggingface/torch"
   # To debug NPU compiler, set OV_NPU_LOG_LEVEL=LOG_INFO or higher
   # OV_NPU_LOG_LEVEL: 'LOG_INFO'
 
@@ -80,6 +82,7 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "HF_HUB_CACHE=${{ env.HF_HUB_CACHE_WIN }}"
           Add-Content -Path $env:GITHUB_ENV -Value "HUGGINGFACE_HUB_CACHE=${{ env.HF_HUB_CACHE_WIN }}"
           Add-Content -Path $env:GITHUB_ENV -Value "HF_TOKEN_PATH=${{ env.HF_TOKEN_PATH_WIN }}"
+          Add-Content -Path $env:GITHUB_ENV -Value "TORCH_HOME=${{ env.TORCH_HOME_WIN }}"
 
       - name: Extract OpenVINO tests package
         run: Expand-Archive openvino_tests.zip -DestinationPath . -Verbose
@@ -156,6 +159,89 @@ jobs:
         run: |
           python3 -m pip install -r ${{ env.INSTALL_TEST_DIR }}\requirements_pytorch `
             -r ${{ env.INSTALL_TEST_DIR }}\model_hub_tests\pytorch\envs\npu_models.txt
+
+      # Five platform legs share TORCH_HOME. torch.hub downloads when the file is
+      # absent and, on Windows, shutil.move falls back to copy2 when the destination
+      # already exists, which truncates it. Hold an exclusive lock across that
+      # check-and-download so the legs populate the cache one at a time. The tests
+      # then find the files and do not download them again.
+      - name: Populate Torch Hub cache
+        if: ${{ !cancelled() && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).PyTorch_FE) }}
+        run: |
+          $code = @'
+          import os
+          import re
+          import threading
+          import time
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          torch_home = Path(os.environ["TORCH_HOME"])
+          torch_home.mkdir(parents=True, exist_ok=True)
+          lock_path = torch_home / "download.lock"
+          deadline = time.time() + 50 * 60
+          while True:
+              try:
+                  fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                  break
+              except FileExistsError:
+                  try:
+                      stale = time.time() - lock_path.stat().st_mtime > 3 * 60
+                  except FileNotFoundError:
+                      continue
+                  if stale:
+                      try:
+                          lock_path.unlink()
+                      except FileNotFoundError:
+                          pass
+                      continue
+                  if time.time() > deadline:
+                      raise TimeoutError(f"timed out waiting for {lock_path}")
+                  time.sleep(5)
+          token = f"{os.getpid()}-{time.time()}\n".encode()
+          os.write(fd, token)
+          stop = threading.Event()
+
+          def heartbeat():
+              while not stop.wait(30):
+                  try:
+                      os.utime(lock_path, None)
+                  except OSError:
+                      return
+
+          threading.Thread(target=heartbeat, daemon=True).start()
+          try:
+              from torch.hub import download_url_to_file, get_dir
+              from torchvision.models import get_model_weights
+
+              tests = Path(os.environ["INSTALL_TEST_DIR"]) / "model_hub_tests" / "pytorch" / "test_npu_models.py"
+              names = re.findall(r'source="torchvision",\s*repo="([^"]+)"', tests.read_text(encoding="utf-8"))
+              if not names:
+                  raise RuntimeError(f"found no torchvision models in {tests}")
+              checkpoint_dir = Path(get_dir()) / "checkpoints"
+              checkpoint_dir.mkdir(parents=True, exist_ok=True)
+              for name in names:
+                  url = get_model_weights(name).DEFAULT.url
+                  filename = os.path.basename(urlparse(url).path)
+                  destination = checkpoint_dir / filename
+                  if destination.exists():
+                      print(f"cached {name}: {destination}", flush=True)
+                      continue
+                  match = re.search(r"-([a-f0-9]*)\.", filename)
+                  download_url_to_file(
+                      url, str(destination), match.group(1) if match else None, progress=False)
+                  print(f"downloaded {name}: {destination}", flush=True)
+          finally:
+              stop.set()
+              os.close(fd)
+              try:
+                  current = lock_path.read_bytes()
+              except FileNotFoundError:
+                  current = b""
+              if current == token:
+                  lock_path.unlink(missing_ok=True)
+          '@
+          $code | python3 -
 
       - name: PyTorch Models Tests - NPU compile-only
         if: ${{ !cancelled() && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).PyTorch_FE) }}
