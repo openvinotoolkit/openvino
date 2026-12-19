@@ -274,6 +274,15 @@ INSTANTIATE_TEST_SUITE_P(smoke, layout_cmp_test,
          layout{ov::PartialShape{4, 1, 16, 16}, data_types::f16, format::byxf}, false, true},
         {layout{ov::PartialShape{2, 1, 2, 4}, data_types::f16, format::bfyx, padding({0, 0, 1, 0}, {0, 0, 1, 0})},
          layout{ov::PartialShape{2, 1, 2, 4}, data_types::f16, format::bfyx, padding({0, 1, 0, 0}, {0, 0, 0, 0})}, false, false},
+        // Exactly 16 features: channels-last and single-block fsv16 have the same memory order.
+        {layout{ov::PartialShape{1, 16, 3, 4, 5}, data_types::f16, format::bzyxf},
+         layout{ov::PartialShape{1, 16, 3, 4, 5}, data_types::f16, format::b_fs_zyx_fsv16}, false, true},
+        {layout{ov::PartialShape{2, 16, 4, 5}, data_types::f16, format::b_fs_yx_fsv16},
+         layout{ov::PartialShape{2, 16, 4, 5}, data_types::f16, format::byxf}, false, true},
+        {layout{ov::PartialShape{1, 8, 3, 4, 5}, data_types::f16, format::bzyxf},
+         layout{ov::PartialShape{1, 8, 3, 4, 5}, data_types::f16, format::b_fs_zyx_fsv16}, false, false},
+        {layout{ov::PartialShape{1, 32, 3, 4, 5}, data_types::f16, format::bzyxf},
+         layout{ov::PartialShape{1, 32, 3, 4, 5}, data_types::f16, format::b_fs_zyx_fsv16}, false, false},
     }));
 
 struct layouts_transform_test_params {
