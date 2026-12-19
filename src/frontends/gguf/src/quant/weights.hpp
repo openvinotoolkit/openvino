@@ -67,6 +67,9 @@ struct WeightTensors {
     ov::Tensor weight;
     ov::Tensor scales;
     ov::Tensor zero_point;
+    // The tensors are storage the frontend allocated itself (not views of caller or file memory), so the constants
+    // built over them own their memory for as long as they live.
+    bool frontend_allocated = false;
 };
 
 bool same_weight_conversion_policy(const std::string& lhs, const std::string& rhs);
