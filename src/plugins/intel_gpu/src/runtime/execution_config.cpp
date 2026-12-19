@@ -14,6 +14,7 @@
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
+#include "intel_gpu/runtime/onednn_support.hpp"
 #include "intel_gpu/runtime/stream.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
@@ -409,15 +410,8 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_lp_transformations = info.supports_imad || info.supports_immad;
     }
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    if (!is_set_by_user(ov::intel_gpu::use_onednn)) {
-#    if defined(OV_GPU_VENDOR_NVIDIA)
-        // oneDNN is the main backend on NVIDIA GPUs
+    if (!is_set_by_user(ov::intel_gpu::use_onednn) && cldnn::onednn::is_device_supported(info)) {
         m_use_onednn = true;
-#    else
-        if (info.supports_immad) {
-            m_use_onednn = true;
-        }
-#    endif
     }
     if (auto* const external_queue = dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue()) {
         m_queue_type = dynamic_cast<const RemoteContextImpl*>(context)->get_engine().create_stream(*this, external_queue)->get_queue_type();

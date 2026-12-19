@@ -16,7 +16,7 @@ using namespace cldnn;
 
 const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<gru_seq>::get_implementations() {
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
-        OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::GRUSeqImplementationManager, shape_types::static_shape)
+        OV_GPU_CREATE_INSTANCE_ONEDNN_INTEL(onednn::GRUSeqImplementationManager, shape_types::static_shape)
     };
 
     return impls;

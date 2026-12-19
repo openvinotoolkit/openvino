@@ -3,6 +3,7 @@
 //
 
 #include "kernels_cache.hpp"
+#include <algorithm>
 #include <regex>
 
 #ifdef ENABLE_CM_FOR_GPU
@@ -278,12 +279,20 @@ kernels_cache::kernels_cache(engine& engine,
                              uint32_t prog_id,
                              std::shared_ptr<ov::threading::ITaskExecutor> task_executor,
                              const std::map<std::string, std::string>& batch_headers)
-    : _device(engine.get_device())
-    , _builder(engine.create_kernel_builder())
+    : _engine(engine)
+    , _device(engine.get_device())
     , _task_executor(task_executor)
     , _config(config)
     , _prog_id(prog_id)
     , batch_headers(std::move(batch_headers)) { }
+
+kernel_builder& kernels_cache::get_builder() {
+    std::call_once(_builder_once, [this] {
+        _builder = _engine.create_kernel_builder();
+        OPENVINO_ASSERT(_builder, "[GPU] Failed to create a kernel builder");
+    });
+    return *_builder;
+}
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 // GRF size in bytes of the device. It is needed to locate the end of the host kernel thread payload when checking that
@@ -320,6 +329,7 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
         return;
     }
 
+    auto& builder = get_builder();
     std::string current_dump_file_name;
     if (dump_sources) {
         current_dump_file_name = std::move(dump_sources_dir);
@@ -351,10 +361,10 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
     }
     std::vector<kernel::ptr> kernels;
     if (!precompiled.empty()) {
-        _builder->build_kernels(precompiled.data(), precompiled.size(), KernelFormat::NATIVE_BIN, "", kernels);
+        builder.build_kernels(precompiled.data(), precompiled.size(), KernelFormat::NATIVE_BIN, "", kernels);
     } else {
         auto combined_source = join_strings(batch.source);
-        _builder->build_kernels(combined_source.data(), combined_source.size(), KernelFormat::SOURCE, batch.options, kernels);
+        builder.build_kernels(combined_source.data(), combined_source.size(), KernelFormat::SOURCE, batch.options, kernels);
         OPENVINO_ASSERT(!kernels.empty(), "[GPU] Expected to compile more than 0 kernels in the batch");
         OPENVINO_ASSERT(kernels.size() == batch.kernels_counter, "[GPU] Number of compiled kernels is different than kernel batch size");
         if (dump_sources && dump_file.good()) {
@@ -376,7 +386,7 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
             if (!gemmstone::microkernel::fuse(binary, combined_source.c_str(), grf_bytes)) {
                 GPU_DEBUG_LOG << "[GPU] Microkernels were fused, but their registers could not be checked against the host kernel payload" << std::endl;
             }
-            _builder->build_kernels(binary.data(), binary.size(), KernelFormat::NATIVE_BIN, "", kernels);
+            builder.build_kernels(binary.data(), binary.size(), KernelFormat::NATIVE_BIN, "", kernels);
 #else  // OV_GPU_WITH_ONEDNN_MICROKERNELS
             OPENVINO_THROW("[GPU] Can't compile kernel w/ microkernels as onednn is not available");
 #endif  // OV_GPU_WITH_ONEDNN_MICROKERNELS
@@ -453,6 +463,11 @@ void kernels_cache::build_all() {
         get_program_source(_kernels_code, &batches);
     }
 
+    // Fail before dispatching any batches if the builder cannot be initialized.
+    if (std::any_of(batches.begin(), batches.end(), [](const batch_program& batch) { return batch.kernels_counter != 0; })) {
+        get_builder();
+    }
+
     // build_batch crashes randomly when threaded while running from a Microsoft Store app
     // it seems to be a bug in Intel's graphics driver, disabling threading is a work around
     auto use_threads{true};
@@ -464,23 +479,25 @@ void kernels_cache::build_all() {
 #endif
 
     if (_task_executor && use_threads) {
-        std::exception_ptr exception;
+        // Each worker owns its exception slot; inspect them only after all tasks finish.
+        std::vector<std::exception_ptr> exceptions(batches.size());
         std::vector<ov::threading::Task> tasks;
         for (size_t idx = 0; idx < batches.size(); idx++) {
-            auto& batch = batches[idx];
-            tasks.push_back([this, &batch, &exception] {
+            tasks.push_back([this, &batches, &exceptions, idx] {
                 try {
-                    build_batch(batch, _kernels);
+                    build_batch(batches[idx], _kernels);
                 } catch (...) {
-                    exception = std::current_exception();
+                    exceptions[idx] = std::current_exception();
                 }
             });
         }
         _task_executor->run_and_wait(tasks);
         tasks.clear();
 
-        if (exception) {
-            std::rethrow_exception(exception);
+        for (const auto& exception : exceptions) {
+            if (exception) {
+                std::rethrow_exception(exception);
+            }
         }
     } else {
         for (size_t idx = 0; idx < batches.size(); idx++) {
@@ -619,7 +636,7 @@ void kernels_cache::load(BinaryInputBuffer& ib) {
 
         for (auto& precompiled_kernel : precompiled_kernels) {
             std::vector<kernel::ptr> kernels;
-            _builder->build_kernels(precompiled_kernel.second.data(), precompiled_kernel.second.size(), KernelFormat::NATIVE_BIN, "", kernels);
+            get_builder().build_kernels(precompiled_kernel.second.data(), precompiled_kernel.second.size(), KernelFormat::NATIVE_BIN, "", kernels);
             for (auto& k : kernels) {
                 const auto& entry_point = k->get_id();
                 std::string cached_kernel_id = entry_point + "@" + std::to_string(precompiled_kernel.first);

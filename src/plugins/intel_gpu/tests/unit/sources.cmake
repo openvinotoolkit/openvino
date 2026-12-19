@@ -69,6 +69,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/graph_manipulation_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/impls_registry_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/impls_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/kernels_cache_lifecycle_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/input_output_alias_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/jitter_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/kernel_impl_params_relevance_test.cpp
@@ -599,6 +600,14 @@ set(GPU_UNIT_TESTS_ONEDNN_SRCS
 )
 if(ENABLE_ONEDNN_FOR_GPU)
     list(APPEND GPU_UNIT_TESTS_SRCS ${GPU_UNIT_TESTS_ONEDNN_SRCS})
+endif()
+
+# Tests specific to the NVIDIA backend; runtime support is checked by the tests.
+set(GPU_UNIT_TESTS_NVIDIA_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/nvidia/onednn_runtime_test.cpp
+)
+if(GPU_VENDOR STREQUAL "NVIDIA")
+    list(APPEND GPU_UNIT_TESTS_SRCS ${GPU_UNIT_TESTS_NVIDIA_SRCS})
 endif()
 
 # MLIR (Graph Compiler) tests - only compiled when ENABLE_MLIR_FOR_GPU is ON.

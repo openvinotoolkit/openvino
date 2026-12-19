@@ -556,3 +556,51 @@ TEST(execution_config, moe_offload_zero_preserves_default_cache_options) {
     EXPECT_FALSE(config.get_enable_weightless());
     EXPECT_EQ(config.get_cache_mode(), ov::CacheMode::OPTIMIZE_SPEED);
 }
+
+TEST(execution_config, onednn_default_follows_device_support) {
+    auto& engine = get_test_engine();
+#if defined(OV_GPU_ONEDNN_INTEL)
+    // Device discovery already clears IMMAD for hardware unknown to oneDNN.
+    EXPECT_EQ(onednn::is_device_supported(engine.get_device_info()), engine.get_device_info().supports_immad);
+#endif
+    ExecutionConfig config;
+    config.finalize(engine);
+
+    EXPECT_EQ(config.get_use_onednn(), onednn::is_device_supported(engine.get_device_info()));
+    if (config.get_use_onednn()) {
+        EXPECT_EQ(config.get_queue_type(), QueueTypes::in_order);
+    }
+}
+
+TEST(execution_config, onednn_test_queue_preserves_existing_policy) {
+    auto& engine = get_test_engine();
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    const bool previously_required_in_order = onednn::is_device_supported(engine.get_device_info());
+#else
+    const bool previously_required_in_order = engine.get_device_info().supports_immad;
+#endif
+    const auto config = get_test_default_config(engine, ov::intel_gpu::queue_type(QueueTypes::out_of_order));
+    const auto expected = previously_required_in_order ? QueueTypes::in_order : QueueTypes::out_of_order;
+    EXPECT_EQ(config.get_queue_type(), expected);
+}
+
+TEST(execution_config, onednn_explicit_disable_is_preserved) {
+    auto& engine = get_test_engine();
+    ExecutionConfig config;
+    config.set_user_property(ov::intel_gpu::use_onednn(false));
+    config.finalize(engine);
+
+    EXPECT_FALSE(config.get_use_onednn());
+}
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+TEST(execution_config, onednn_explicit_enable_is_preserved) {
+    auto& engine = get_test_engine();
+    ExecutionConfig config;
+    config.set_user_property(ov::intel_gpu::use_onednn(true));
+    config.finalize(engine);
+
+    EXPECT_TRUE(config.get_use_onednn());
+    EXPECT_EQ(config.get_queue_type(), QueueTypes::in_order);
+}
+#endif

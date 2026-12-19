@@ -101,6 +101,7 @@ struct some_impl : public typed_primitive_impl<some_primitive>  {
     }
 };
 
+// Mock manager: exercises oneDNN implementation selection without using the oneDNN backend.
 struct SomeImplementationManager : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("test::some_impl")
     SomeImplementationManager(shape_types shape_type, ValidateFunc vf) : ImplementationManager(impl_types::onednn, shape_type, vf) {}
@@ -198,13 +199,13 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<some_
     }
 
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
-        OV_GPU_CREATE_INSTANCE_ONEDNN(SomeImplementationManager, shape_types::static_shape,
+        std::make_shared<SomeImplementationManager>(shape_types::static_shape,
             [](const program_node& node) {
                 auto p = node.as<some_primitive>().get_primitive()->param;
                 if (one_of(p, { some_primitive::SomeParameter::SUPPORTED_VALUE_ONEDNN_1 }))
                     return true;
                 return false;
-        })
+        }),
         OV_GPU_GET_INSTANCE_OCL(some_primitive, shape_types::static_shape,
             [](const program_node& node) {
                 auto p = node.as<some_primitive>().get_primitive()->param;
@@ -213,13 +214,13 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<some_
                     return false;
                 return true;
         })
-        OV_GPU_CREATE_INSTANCE_ONEDNN(SomeImplementationManager, shape_types::static_shape,
+        std::make_shared<SomeImplementationManager>(shape_types::static_shape,
             [](const program_node& node) {
                 auto p = node.as<some_primitive>().get_primitive()->param;
                 if (one_of(p, { some_primitive::SomeParameter::SUPPORTED_VALUE_ONEDNN_2 }))
                     return true;
                 return false;
-        })
+        }),
         OV_GPU_CREATE_INSTANCE_OCL(NullReturningImplementationManager, shape_types::dynamic_shape,
             [](const program_node& node) {
                 auto p = node.as<some_primitive>().get_primitive()->param;
@@ -243,6 +244,51 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<some_
 }  // namespace intel_gpu
 }  // namespace ov
 
+
+TEST(impls_test, existing_onednn_managers_are_intel_only) {
+    program::init_primitives();
+    using Managers = std::vector<std::shared_ptr<ImplementationManager>>;
+    struct Registration {
+        const Managers& (*get)();
+        const char* name;
+        bool has_dynamic;
+    };
+    const Registration registrations[] = {
+        {ov::intel_gpu::Registry<concatenation>::get_implementations, "onednn::concat", false},
+        {ov::intel_gpu::Registry<convolution>::get_implementations, "onednn::conv", false},
+        {ov::intel_gpu::Registry<deconvolution>::get_implementations, "onednn::deconv", false},
+        {ov::intel_gpu::Registry<fully_connected>::get_implementations, "onednn::fc", true},
+        {ov::intel_gpu::Registry<gemm>::get_implementations, "onednn::gemm", false},
+        {ov::intel_gpu::Registry<gru_seq>::get_implementations, "onednn::gru_seq", false},
+        {ov::intel_gpu::Registry<grouped_matmul>::get_implementations, "onednn::grouped_gemm", false},
+        {ov::intel_gpu::Registry<lstm_seq>::get_implementations, "onednn::lstm_seq", false},
+        {ov::intel_gpu::Registry<moe_gemm>::get_implementations, "onednn::moe_gemm", false},
+        {ov::intel_gpu::Registry<pooling>::get_implementations, "onednn::pool", false},
+        {ov::intel_gpu::Registry<reduce>::get_implementations, "onednn::reduce", false},
+        {ov::intel_gpu::Registry<reorder>::get_implementations, "onednn::reorder", false},
+        {ov::intel_gpu::Registry<scaled_dot_product_attention>::get_implementations, "onednn::sdpa", true},
+    };
+    for (const auto& registration : registrations) {
+        SCOPED_TRACE(registration.name);
+        Managers onednn_managers;
+        for (const auto& manager : registration.get()) {
+            ASSERT_NE(manager, nullptr);
+            if (manager->get_impl_type() == impl_types::onednn)
+                onednn_managers.push_back(manager);
+        }
+#if defined(OV_GPU_ONEDNN_INTEL)
+        ASSERT_EQ(onednn_managers.size(), registration.has_dynamic ? 2u : 1u);
+        for (const auto& manager : onednn_managers)
+            EXPECT_STREQ(manager->get_type_info().name, registration.name);
+        EXPECT_EQ(onednn_managers[0]->get_shape_type(), shape_types::static_shape);
+        if (registration.has_dynamic) {
+            EXPECT_EQ(onednn_managers[1]->get_shape_type(), shape_types::dynamic_shape);
+        }
+#else
+        EXPECT_TRUE(onednn_managers.empty());
+#endif
+    }
+}
 
 TEST(impls_test, has_2_not_null_impls) {
     auto list = some_primitive::type_id()->get_all_implementations();
@@ -364,12 +410,10 @@ TEST_P(PrimitiveTypeTest, has_impl_for_test) {
     auto& node = p.get_or_create(prim);
     node.recalc_output_layout();
 
-#if OV_GPU_WITH_ONEDNN
-    p.get_layout_optimizer().add_all_onednn_impls_optimization_attribute();
+    // The mock manager is available independently of the compiled oneDNN backend.
     if (param_value == some_primitive::SomeParameter::SUPPORTED_VALUE_ONEDNN_1 || param_value == some_primitive::SomeParameter::SUPPORTED_VALUE_ONEDNN_2) {
         p.get_layout_optimizer().enable_onednn_for<some_primitive>();
     }
-#endif
 
     ASSERT_EQ(some_primitive::type_id()->has_impl_for(node, impl_type, shape_type), expected_has_impl) << (int)param_value;
     if (param_value != some_primitive::SomeParameter::UNSUPPORTED_VALUE_ALL)
