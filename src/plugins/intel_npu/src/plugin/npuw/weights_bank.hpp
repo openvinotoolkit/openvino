@@ -17,6 +17,7 @@
 #include "openvino/runtime/tensor.hpp"
 #include "orc.hpp"
 #include "orc/schema_npuw.hpp"
+#include "tensor_alloc_modifiers.hpp"
 #include "weight_sharing_context_adapter.hpp"
 
 namespace ov {
@@ -63,8 +64,11 @@ public:
 
     std::string get_name() const;
 
+    void set_tensor_import_modifiers(TensorAllocModifiers params);
+
     struct Statistics {
         std::string to_string() const;
+        void reset();
         std::unordered_map<std::string, std::size_t> values;
     };
 
@@ -76,7 +80,7 @@ private:
     struct StoredTensor {
         LazyTensor lt;
         ov::Tensor tensor;
-        std::optional<ov::AnyMap> params;
+        TensorAllocModifier params;
         bool is_evaluated() const;
     };
     // Bank for specified device and their allocated memory
@@ -93,8 +97,11 @@ private:
 
     void serialize(ov::npuw::orc::Stream& stream);
     void deserialize(ov::npuw::orc::Stream& stream);
-    void deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream);
-    void read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const std::string& device);
+    void deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream, const TensorImportAllocator& allocate);
+    void read_and_add_tensor(ov::npuw::orc::Stream& stream,
+                             int64_t uid,
+                             const std::string& device,
+                             const TensorImportAllocator& allocate);
 
     mutable std::mutex m_mutex;
     std::mutex m_weight_sharing_mutex;
@@ -102,6 +109,7 @@ private:
     std::string m_alloc_device;
     int64_t uid_count = 0;
     std::string m_bank_name;
+    TensorAllocModifiers m_tensor_params;
     std::unordered_map<std::string, Statistics> m_statistics;
 };
 

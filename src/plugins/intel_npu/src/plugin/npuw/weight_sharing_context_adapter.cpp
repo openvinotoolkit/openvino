@@ -432,7 +432,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
 
 std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharingContextAccessor::consume_from(
     ov::npuw::orc::Stream& stream,
-    const ov::ICore& core) {
+    const TensorImportAllocator& allocate) {
     NPUW_ASSERT(stream.input() && "WeightSharingContextAccessor::consume_from must receive an input stream");
 
     // TODO who will create the m_context if it is not already created?
@@ -451,7 +451,6 @@ std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharin
         stream & storage_size;
         LOG_DEBUG("WeightSharingContextAccessor::consume_from - total weights for device " << device << ": "
                                                                                            << storage_size);
-        auto remote_ctx = device == "CPU" ? nullptr : core.get_default_context(device)._ptr;
         for (std::size_t j = 0; j < storage_size; ++j) {
             UID_Type uid = -1;
             stream & uid;
@@ -473,7 +472,7 @@ std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharin
                 if (device == "CPU") {
                     buffer = this->request_shared_weight_source_buffer(uid, type, shape, device);
                 } else {
-                    ov::Tensor tensor = tensor_factory(remote_ctx, type, shape, nullptr);
+                    ov::Tensor tensor = allocate(uid, device, type, shape);
                     buffer = this->register_tensor_as_shared_weight_source(uid, device, tensor);
                 }
                 NPUW_ASSERT(buffer && "Buffer allocator returned an empty buffer");

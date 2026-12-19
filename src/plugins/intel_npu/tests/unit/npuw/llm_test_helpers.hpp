@@ -67,7 +67,7 @@ inline std::shared_ptr<ov::Model> build_longrope_llm_test_model(int64_t context_
     return mb.build_llm(cfg);
 }
 
-/// Build an LLM test model with no position_ids input, mirroring models with NoPE 
+/// Build an LLM test model with no position_ids input, mirroring models with NoPE
 /// such as granite-4.0-h-micro. An identity RoPE leaves setup_position_ids with
 /// no RoPE Range pattern, so the builder creates no position_ids Parameter and
 /// AddPositionIdsParam stays a no-op during compilation.
@@ -422,16 +422,21 @@ class MockSubCompiledModel : public ov::npuw::ICompiledModel_v0 {
 public:
     MockSubCompiledModel(const std::shared_ptr<ov::Model>& model,
                          const std::shared_ptr<const ov::IPlugin>& plugin,
-                         const ov::AnyMap&)
+                         const ov::AnyMap&,
+                         std::string device = "CPU")
         : ov::npuw::ICompiledModel_v0(model, plugin),
-          m_model(model) {}
+          m_model(model),
+          m_device(std::move(device)) {}
 
     void export_model(std::ostream&) const override {}
     std::shared_ptr<const ov::Model> get_runtime_model() const override {
         return m_model;
     }
     void set_property(const ov::AnyMap&) override {}
-    ov::Any get_property(const std::string&) const override {
+    ov::Any get_property(const std::string& name) const override {
+        if (name == ov::execution_devices.name()) {
+            return std::vector<std::string>{m_device};
+        }
         return {};
     }
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override {
@@ -448,7 +453,7 @@ public:
                                                         ::intel_npu::make_executor("mock_sub_callback", 1));
     }
     std::string submodel_device(std::size_t) const override {
-        return "CPU";
+        return m_device;
     }
     std::size_t num_submodels() const override {
         return 0;
@@ -463,6 +468,7 @@ public:
 
 private:
     std::shared_ptr<ov::Model> m_model;
+    std::string m_device;
 };
 
 inline MockSubInferRequest::MockSubInferRequest(std::shared_ptr<const MockSubCompiledModel> compiled_model)
