@@ -135,6 +135,9 @@ struct Manifest {
     std::uint32_t maxSeq = 0;
     std::uint32_t maxTokens = 0;
     std::uint32_t logitsRows = 0;
+    // The tokens the model has (limits.model_vocab, default vocab): a padded head writes `vocab` rows, the ones past it are
+    // no tokens.
+    std::uint32_t modelVocab = 0;
     // > 0: the kernels take the embeddings of the tokens (io embeds: f16 rows of this many elements, built by the host)
     // instead of token ids; 0: they take ids
     std::uint32_t embedWidth = 0;

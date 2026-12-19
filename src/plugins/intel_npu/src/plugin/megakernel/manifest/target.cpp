@@ -72,6 +72,10 @@ void parseLimits(Context& ctx) {
     if (m.logitsRows == 0 || m.logitsRows > m.vocab) {
         bad("limits.logits_rows", "must be 1..vocab");
     }
+    m.modelVocab = limits.contains("model_vocab") ? u32(limits.at("model_vocab"), "limits.model_vocab") : m.vocab;
+    if (m.modelVocab == 0 || m.modelVocab > m.vocab) {
+        bad("limits.model_vocab", "must be 1..vocab");
+    }
 }
 
 }  // namespace intel_npu::megakernel::manifest_detail

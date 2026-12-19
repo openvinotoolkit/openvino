@@ -126,7 +126,7 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
                     m.maxSeq,
                     " positions");
     for (std::size_t i = 0; m.embedWidth == 0 && i < n; ++i) {
-        OPENVINO_ASSERT(input.tokens[i] < m.vocab, "Megakernel: token ", input.tokens[i], " is outside the vocabulary");
+        OPENVINO_ASSERT(input.tokens[i] < m.modelVocab, "Megakernel: token ", input.tokens[i], " is outside the vocabulary");
     }
     m_contract->validate(pickKernel(m, n, pos), n);
 }

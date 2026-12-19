@@ -104,8 +104,7 @@ void InferRequest::infer() {
         session.reset();
     }
     const auto out = tensorNamed(get_outputs(), "logits");
-    const std::size_t modelVocab = m_compiledModel->modelVocab();
-    const std::size_t vocab = modelVocab != 0 ? modelVocab : manifest.vocab;
+    const std::size_t vocab = manifest.modelVocab;
     out->set_shape(ov::Shape{1, 1, vocab});
     auto* logits = static_cast<float*>(out->data());
 

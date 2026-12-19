@@ -93,15 +93,12 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 
     const auto& manifest = m_package->manifest();
     const std::size_t portVocab = checkPorts(*model, manifest.embedWidth);
-    // a package pads its vocabulary to a multiple of its tiles; the rows past the model's own are not tokens
-    constexpr std::size_t kMaxVocabPadding = 1024;
-    OPENVINO_ASSERT(portVocab == 0 || (portVocab <= manifest.vocab && manifest.vocab - portVocab < kMaxVocabPadding),
+    OPENVINO_ASSERT(portVocab == 0 || portVocab == manifest.modelVocab,
                     "Megakernel: the model's logits have ",
                     portVocab,
                     " entries, the package has ",
-                    manifest.vocab,
+                    manifest.modelVocab,
                     ": this is not the model the package was made for");
-    m_modelVocab = portVocab;
     OPENVINO_ASSERT(manifest.logitsRows == manifest.vocab,
                     "Megakernel: the package has a partial logits head: it is not a language model");
 }

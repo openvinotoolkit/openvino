@@ -39,9 +39,6 @@ public:
         return m_package;
     }
     // The vocabulary the model's logits port states (the package's may be padded beyond it); 0: the port does not say.
-    std::size_t modelVocab() const {
-        return m_modelVocab;
-    }
 
 protected:
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
@@ -49,7 +46,6 @@ protected:
 private:
     std::shared_ptr<const ov::Model> m_model;
     std::shared_ptr<Package> m_package;
-    std::size_t m_modelVocab = 0;
 };
 
 }  // namespace intel_npu::megakernel

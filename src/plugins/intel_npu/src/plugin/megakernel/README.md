@@ -142,10 +142,10 @@ a buffer of one 16-bit value (`fill_u16`, f16 1.0 for the kernels' `ones`).
   When the prefill kernel only
   fills the state and returns no logits (`prefill_kv_only`), the last token of a step that has the logits goes through
   decode.
-- After a launch every SHAVE's status must be the manifest's `ok`; the first `vocab` logits (f16 or f32) go through the
-  `LogitsEpilogue`: converted to float, each finite, then soft-capped if the package says so. A package may write more
-  rows than the model's output port has (a padded vocabulary, fewer than 1024 more): the rows past the port are not
-  read.
+- After a launch every SHAVE's status must be the manifest's `ok`; the first `model_vocab` logits (f16 or f32) go through
+  the `LogitsEpilogue`: converted to float, each finite, then soft-capped if the package says so. A package with a padded
+  head says so (`limits.model_vocab` < `limits.vocab`); the rows past `model_vocab` are not read, and the model's logits
+  port must be exactly `model_vocab` wide.
 - A paged KV cache grows as the context does: the pages of every directory are added, zeroed when added, and the
   kernels find them through the directory. A state is allocated whole; two table words that point at one resource share
   it. A paged cache can be rewound to any position the session holds (chat history); a ring while no later

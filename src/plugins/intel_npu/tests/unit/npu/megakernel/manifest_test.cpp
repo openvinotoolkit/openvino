@@ -92,6 +92,18 @@ TEST(MegakernelManifest, ThePrefillBufferMustHoldTheWholeContext) {
                 HasSubstr("fewer than limits.max_seq"));
 }
 
+TEST(MegakernelManifest, ThePaddedRowsOfAHeadAreNoTokens) {
+    EXPECT_EQ(parseManifest(fixtureJson()).modelVocab, kVocab) << "no padding unless the package says so";
+    const auto padded = replaceFirst(fixtureJson(), R"("limits":{"vocab":8,)", R"("limits":{"vocab":8,"model_vocab":6,)");
+    EXPECT_EQ(parseManifest(padded).modelVocab, 6u);
+    EXPECT_EQ(parseManifest(padded).vocab, kVocab);
+    const auto beyond = replaceFirst(fixtureJson(), R"("limits":{"vocab":8,)", R"("limits":{"vocab":8,"model_vocab":9,)");
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(beyond);
+                }),
+                HasSubstr("limits.model_vocab"));
+}
+
 TEST(MegakernelManifest, FirstKernelBarrierIsRequired) {
     // A package without it would give the NPU compiler every barrier and the kernels' own barrier writes would be
     // dropped.
