@@ -38,6 +38,8 @@ bool is_otd_capable_moe(const ov::Node* node);
 bool is_moe_otd_eligible(const ov::Node* node, std::string* reason = nullptr);
 /// Whether the constant is a routed weight of eligible MoE layers only, i.e. partially uploaded when OFFLOAD_RATIO > 0.
 bool is_moe_constant_offloadable(const std::shared_ptr<ov::op::v0::Constant>& op);
+/// Number of device-resident expert slots of the offloaded layers that consume the routed weight `op`, 0 for any other constant.
+size_t get_routed_weight_slot_count(const std::shared_ptr<ov::op::v0::Constant>& op, size_t offload_ratio);
 
 /// Determines the role of a Constant feeding into MOECompressed.
 MoEConstantRole get_moe_constant_role(const std::shared_ptr<ov::op::v0::Constant>& op);

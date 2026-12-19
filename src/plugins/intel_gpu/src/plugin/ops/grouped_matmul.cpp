@@ -4,10 +4,13 @@
 
 #include "intel_gpu/primitives/grouped_matmul.hpp"
 
+#include <filesystem>
+
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
+#include "moe_offload_constant.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "ov_ops/grouped_matmul_compressed.hpp"
@@ -161,6 +164,18 @@ static void CreateGroupedMatMulCompressedOp(ProgramBuilder& p,
     cldnn::grouped_matmul prim(layer_name, base_inputs, scale, zp, output_dt);
     if (has_scalar_zp) {
         prim.decompression_zero_point_scalar = zp_scalar_value;
+    }
+    const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
+    if (const auto slots = weights ? get_routed_weight_slot_count(weights, p.get_config().get_offload_ratio()) : 0) {
+        OPENVINO_ASSERT(p.get_config().get_num_streams() == 1,
+                        "[GPU] OFFLOAD_RATIO=",
+                        p.get_config().get_offload_ratio(),
+                        " supports a single stream only, but the model is compiled with ",
+                        p.get_config().get_num_streams(),
+                        " streams.");
+        const std::filesystem::path weights_path = p.get_config().get_weights_path();
+        // The expert weight provider takes the offsets of the 3 weights of a MoE layer, a GroupedMatMul has the first only
+        prim._otd = {{get_weights_file_offset(*weights, weights_path), 0, 0}, weights_path, slots};
     }
     p.add_primitive(*op, prim);
 }
