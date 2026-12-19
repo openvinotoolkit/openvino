@@ -6,6 +6,7 @@
 // into i32 stay exact on CPU (openvinotoolkit/openvino#38719). x64 only, like the KeepReduceProdI64 pass:
 //
 //   Parameter(i32) -> Convert(i64) -> ReduceProd -> Result
+//   Parameter(i64) -> ReduceProd -> Result
 
 #include <algorithm>
 #include <cmath>
@@ -22,29 +23,33 @@
 namespace ov {
 namespace test {
 
-using ReduceProdI64Params = std::tuple<ov::Shape,             // input shape
+using ReduceProdI64Params = std::tuple<ov::element::Type,     // input type
+                                       ov::Shape,             // input shape
                                        std::vector<int64_t>,  // axes
                                        bool>;                 // keep dims
 
 class ReduceProdI64CPUTest : public testing::WithParamInterface<ReduceProdI64Params>, public SubgraphBaseStaticTest {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<ReduceProdI64Params>& obj) {
-        const auto& [shape, axes, keep_dims] = obj.param;
+        const auto& [type, shape, axes, keep_dims] = obj.param;
         std::ostringstream result;
-        result << "IS=" << ov::test::utils::vec2str(shape) << "_axes=" << ov::test::utils::vec2str(axes)
-               << "_keepDims=" << keep_dims;
+        result << "IT=" << type << "_IS=" << ov::test::utils::vec2str(shape)
+               << "_axes=" << ov::test::utils::vec2str(axes) << "_keepDims=" << keep_dims;
         return result.str();
     }
 
 protected:
     void SetUp() override {
         targetDevice = utils::DEVICE_CPU;
-        const auto& [shape, axes, keep_dims] = GetParam();
+        const auto& [type, shape, axes, keep_dims] = GetParam();
 
-        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, shape);
-        auto convert = std::make_shared<ov::op::v0::Convert>(param, ov::element::i64);
+        auto param = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        ov::Output<ov::Node> data = param;
+        if (type != ov::element::i64) {
+            data = std::make_shared<ov::op::v0::Convert>(param, ov::element::i64);
+        }
         auto axes_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
-        auto prod = std::make_shared<ov::op::v1::ReduceProd>(convert, axes_const, keep_dims);
+        auto prod = std::make_shared<ov::op::v1::ReduceProd>(data, axes_const, keep_dims);
         function = std::make_shared<ov::Model>(ov::OutputVector{prod}, ov::ParameterVector{param}, "ReduceProdI64");
     }
 
@@ -52,7 +57,7 @@ protected:
         inputs.clear();
         const auto funcInput = function->input(0);
         const auto& shape = targetInputStaticShapes[0];
-        const auto& axes = std::get<1>(GetParam());
+        const auto& axes = std::get<2>(GetParam());
 
         // Fixed inputs whose products overflow i32 but stay within i64, so the reference never overflows:
         // every element has magnitude in [m / 2, m], where m^k <= INT64_MAX for k reduced elements.
@@ -82,10 +87,14 @@ protected:
         const int64_t low = m / 2;
 
         ov::Tensor tensor(funcInput.get_element_type(), shape);
-        auto* data = tensor.data<int32_t>();
         for (size_t i = 0; i < tensor.get_size(); ++i) {
             const auto magnitude = low + static_cast<int64_t>(i) % (m - low + 1);
-            data[i] = static_cast<int32_t>(i % 3 == 0 ? -magnitude : magnitude);
+            const auto value = i % 3 == 0 ? -magnitude : magnitude;
+            if (tensor.get_element_type() == ov::element::i64) {
+                tensor.data<int64_t>()[i] = value;
+            } else {
+                tensor.data<int32_t>()[i] = static_cast<int32_t>(value);
+            }
         }
         inputs.insert({funcInput.get_node_shared_ptr(), tensor});
     }
@@ -121,11 +130,13 @@ TEST_P(ReduceProdI64CPUTest, CompareWithRefs) {
 
 INSTANTIATE_TEST_SUITE_P(smoke_ReduceProdI64,
                          ReduceProdI64CPUTest,
-                         ::testing::Values(ReduceProdI64Params{{8}, {0}, false},
-                                           ReduceProdI64Params{{2, 5}, {1}, false},
-                                           ReduceProdI64Params{{3, 4, 5}, {0, 2}, true},
-                                           ReduceProdI64Params{{2, 3, 4, 5}, {1}, false},
-                                           ReduceProdI64Params{{2, 0, 4}, {1}, false}),  // empty reduction -> 1
+                         ::testing::Values(ReduceProdI64Params{ov::element::i32, {8}, {0}, false},
+                                           ReduceProdI64Params{ov::element::i32, {2, 5}, {1}, false},
+                                           ReduceProdI64Params{ov::element::i32, {3, 4, 5}, {0, 2}, true},
+                                           ReduceProdI64Params{ov::element::i32, {2, 3, 4, 5}, {1}, false},
+                                           ReduceProdI64Params{ov::element::i32, {2, 0, 4}, {1}, false},  // empty -> 1
+                                           ReduceProdI64Params{ov::element::i64, {8}, {0}, false},
+                                           ReduceProdI64Params{ov::element::i64, {3, 4, 5}, {0, 2}, true}),
                          ReduceProdI64CPUTest::getTestCaseName);
 
 }  // namespace test

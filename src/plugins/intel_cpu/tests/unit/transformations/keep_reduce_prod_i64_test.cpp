@@ -101,12 +101,30 @@ TEST_F(KeepReduceProdI64Tests, InternalConsumerGoesThroughConvert) {
 TEST_F(KeepReduceProdI64Tests, NonConvertProducerGetsInputConvert) {
     {
         auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{4});
+        auto add = std::make_shared<ov::op::v1::Add>(data, ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
+        auto prod = make_reduce_prod(add);
+        model = std::make_shared<ov::Model>(ov::OutputVector{prod}, ov::ParameterVector{data});
+    }
+    {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{4});
+        auto add = std::make_shared<ov::op::v1::Add>(data, ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
+        auto convert = keep_i64(std::make_shared<ov::op::v0::Convert>(add, ov::element::i64));
+        auto prod = keep_i64(make_reduce_prod(convert));
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{prod}, ov::ParameterVector{data});
+    }
+}
+
+// A Parameter goes through i32, otherwise the i64 -> i64 Convert would be eliminated as a no-op later.
+TEST_F(KeepReduceProdI64Tests, ParameterProducerGoesThroughI32) {
+    {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{4});
         auto prod = make_reduce_prod(data);
         model = std::make_shared<ov::Model>(ov::OutputVector{prod}, ov::ParameterVector{data});
     }
     {
         auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{4});
-        auto convert = keep_i64(std::make_shared<ov::op::v0::Convert>(data, ov::element::i64));
+        auto to_i32 = std::make_shared<ov::op::v0::Convert>(data, ov::element::i32);
+        auto convert = keep_i64(std::make_shared<ov::op::v0::Convert>(to_i32, ov::element::i64));
         auto prod = keep_i64(make_reduce_prod(convert));
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{prod}, ov::ParameterVector{data});
     }

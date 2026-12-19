@@ -121,6 +121,8 @@ class TestProdIntegerOverflow(PytorchLayerTest):
         ([1000, 1000, 1000, 1000], "int32", None),  # 1e12: overflows int32
         ([[70000, 70000], [3, 5]], "int32", 1),     # 4.9e9 along a dim
         ([[70000, 70000], [70000, 5]], "int32", 0),
+        ([1000, 1000, 1000, 1000], "int64", None),  # int64 input: no Convert before prod
+        ([[70000, 70000], [3, 5]], "int64", 1),
     ])
     @pytest.mark.nightly
     @pytest.mark.precommit

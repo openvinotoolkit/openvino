@@ -12,6 +12,7 @@
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/pass/matcher_pass.hpp"
@@ -39,6 +40,15 @@ KeepReduceProdI64::KeepReduceProdI64() {
         auto data = reduce->input_value(0);
         auto in_convert = ov::as_type_ptr<ov::op::v0::Convert>(data.get_node_shared_ptr());
         if (!in_convert || in_convert->get_output_target_inputs(0).size() != 1) {
+            if (ov::is_type<ov::op::v0::Parameter>(data.get_node())) {
+                // A Parameter keeps its i64 type, so an i64 -> i64 Convert after it would be eliminated as a no-op and
+                // a later ConvertPrecision would lower the ReduceProd input to i32. Go through i32 explicitly (the
+                // plugin reads i64 inputs as i32 anyway), so that the i32 -> i64 Convert is preserved.
+                const auto to_i32 = std::make_shared<ov::op::v0::Convert>(data, ov::element::i32);
+                to_i32->set_friendly_name(reduce->get_friendly_name() + "/convert_to_i32");
+                ov::copy_runtime_info(reduce, to_i32);
+                data = to_i32;
+            }
             in_convert = std::make_shared<ov::op::v0::Convert>(data, ov::element::i64);
             in_convert->set_friendly_name(reduce->get_friendly_name() + "/convert_to_i64");
             ov::copy_runtime_info(reduce, in_convert);
