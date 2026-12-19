@@ -4,24 +4,37 @@
 
 #pragma once
 
-#include "acl_utils.hpp"
-#include "arm_compute/runtime/NEON/NEFunctions.h"
+#include <cstddef>
+#include <memory>
+#include <vector>
+
+#include "arm_compute/core/TensorInfo.h"
+#include "arm_compute/core/Types.h"
+#include "cpu_types.h"
+#include "memory_desc/cpu_memory_desc.h"
+#include "nodes/executors/executor.hpp"
 #include "nodes/executors/pooling.hpp"
-#include "utils/debug_capabilities.h"
 
 namespace ov::intel_cpu {
 
-class AclPoolingExecutor : public PoolingExecutor {
+class AclPoolingExecutor final : public Executor {
 public:
-    AclPoolingExecutor(ExecutorContext::CPtr context);
+    explicit AclPoolingExecutor(std::shared_ptr<const PoolingRuntimeParams> runtime);
+    ~AclPoolingExecutor() override;
 
-    bool init(const PoolingAttrs& poolingAttrs,
-              const std::vector<MemoryDescPtr>& srcDescs,
-              const std::vector<MemoryDescPtr>& dstDescs,
-              const dnnl::primitive_attr& attr) override;
-    void exec(const std::vector<MemoryCPtr>& src,
-              const std::vector<MemoryPtr>& dst,
-              std::unordered_map<int, MemoryPtr> postOpsArgs) override;
+    bool update(const MemoryArgs& memory) override;
+    void execute(const MemoryArgs& memory) override;
+
+    // This executor has no graph scratchpad or NUMA-owned memory to migrate.
+    void moveMemToNumaNode(int) override {}
+
+    [[nodiscard]] impl_desc_type implType() const override {
+        return impl_desc_type::acl;
+    }
+
+    static bool isSupported(const PoolingAttrs& poolingAttrs,
+                            const std::vector<MemoryDescPtr>& srcDescs,
+                            const std::vector<MemoryDescPtr>& dstDescs);
 
     static bool isSupported(const arm_compute::TensorInfo& srcTensorInfo,
                             const arm_compute::TensorInfo& dstTensorInfo,
@@ -34,111 +47,10 @@ public:
                             arm_compute::Pooling3dLayerInfo* pool3d_info,
                             bool ignoreOutShapeErrors = false);
 
-    [[nodiscard]] impl_desc_type getImplType() const override {
-        return implType;
-    }
-
 private:
-    std::unique_ptr<arm_compute::IFunction> ifunc;
-    PoolingAttrs poolingAttrs;
-    impl_desc_type implType = impl_desc_type::acl;
-
-    arm_compute::Tensor srcTensor;
-    arm_compute::Tensor dstTensor;
-    arm_compute::Tensor indTensor;
-    std::unique_ptr<arm_compute::NEPoolingLayer> pooling = nullptr;
-};
-
-class AclPoolingExecutorBuilder : public PoolingExecutorBuilder {
-public:
-    [[nodiscard]] bool isSupported(const PoolingAttrs& poolingAttrs,
-                                   const std::vector<MemoryDescPtr>& srcDescs,
-                                   const std::vector<MemoryDescPtr>& dstDescs) const override {
-        if (!aclSupported({srcDescs[0], dstDescs[0]})) {
-            DEBUG_LOG("ACL common preconditions are not met");
-            return false;
-        }
-        auto isSupportedPrecision = [](const ov::element::Type precision) {
-            return any_of(precision, ov::element::f32, ov::element::f16, ov::element::u8, ov::element::i8);
-        };
-        const bool hasSecondSrc = srcDescs.size() == 2U;
-        const bool isSrc0PrecisionSupported = isSupportedPrecision(srcDescs[0]->getPrecision());
-        const bool isSrc1PrecisionSupported = !hasSecondSrc || isSupportedPrecision(srcDescs[1]->getPrecision());
-        const bool isDst0PrecisionSupported = isSupportedPrecision(dstDescs[0]->getPrecision());
-
-        if (!isSrc0PrecisionSupported || !isSrc1PrecisionSupported || !isDst0PrecisionSupported) {
-            if (hasSecondSrc) {
-                DEBUG_LOG("AclPoolingExecutor does not support precisions:",
-                          " src[0]=",
-                          srcDescs[0]->getPrecision(),
-                          " src[1]=",
-                          srcDescs[1]->getPrecision(),
-                          " dst[0]=",
-                          dstDescs[0]->getPrecision());
-            } else {
-                DEBUG_LOG("AclPoolingExecutor does not support precisions:",
-                          " src[0]=",
-                          srcDescs[0]->getPrecision(),
-                          " dst[0]=",
-                          dstDescs[0]->getPrecision());
-            }
-            return false;
-        }
-
-        if (dstDescs.size() == 2U && none_of(dstDescs[1]->getPrecision(), ov::element::u32, ov::element::i32)) {
-            DEBUG_LOG("AclPoolingExecutor supports U32 as indices precisions only. ",
-                      "Passed indices precision: ",
-                      dstDescs[1]->getPrecision());
-            return false;
-        }
-
-        if (srcDescs[0]->getShape().getRank() < 5) {
-            if ((!srcDescs[0]->hasLayoutType(LayoutType::ncsp) || !dstDescs[0]->hasLayoutType(LayoutType::ncsp)) &&
-                (!srcDescs[0]->hasLayoutType(LayoutType::nspc) || !dstDescs[0]->hasLayoutType(LayoutType::nspc))) {
-                DEBUG_LOG("NEPoolingLayer does not support layouts:",
-                          " src=",
-                          srcDescs[0]->serializeFormat(),
-                          " dst=",
-                          dstDescs[0]->serializeFormat());
-                return false;
-            }
-            if (srcDescs.size() == 2U &&
-                (!srcDescs[0]->hasLayoutType(LayoutType::ncsp) || !srcDescs[1]->hasLayoutType(LayoutType::ncsp) ||
-                 !dstDescs[0]->hasLayoutType(LayoutType::ncsp)) &&
-                (!srcDescs[0]->hasLayoutType(LayoutType::nspc) || !srcDescs[1]->hasLayoutType(LayoutType::nspc) ||
-                 !dstDescs[0]->hasLayoutType(LayoutType::nspc))) {
-                DEBUG_LOG("NEPoolingLayer does not support layouts:",
-                          " src[0]=",
-                          srcDescs[0]->serializeFormat(),
-                          " src[1]=",
-                          srcDescs[1]->serializeFormat(),
-                          " dst=",
-                          dstDescs[0]->serializeFormat());
-                return false;
-            }
-        } else {
-            if ((!srcDescs[0]->hasLayoutType(LayoutType::nspc) || !dstDescs[0]->hasLayoutType(LayoutType::nspc)) &&
-                (!srcDescs[0]->hasLayoutType(LayoutType::nspc) || !dstDescs[0]->hasLayoutType(LayoutType::nspc))) {
-                DEBUG_LOG("Pooling3dLayer does not support layouts:",
-                          " src=",
-                          srcDescs[0]->serializeFormat(),
-                          " dst=",
-                          dstDescs[0]->serializeFormat());
-                return false;
-            }
-        }
-        if (poolingAttrs.postOps.size() > 1U ||
-            (poolingAttrs.postOps.size() == 1U && !std::any_cast<FakeQuantizePostOp>(poolingAttrs.postOps.data()))) {
-            DEBUG_LOG("AclPoolingExecutor supports only one post op of type FakeQuantize.");
-            return false;
-        }
-
-        return true;
-    }
-
-    [[nodiscard]] PoolingExecutorPtr makeExecutor(const ExecutorContext::CPtr context) const override {
-        return std::make_shared<AclPoolingExecutor>(context);
-    }
+    struct State;
+    const std::shared_ptr<const PoolingRuntimeParams> m_runtime;
+    std::unique_ptr<State> m_state;
 };
 
 }  // namespace ov::intel_cpu

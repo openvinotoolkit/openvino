@@ -195,6 +195,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_fullyconnected_primitive.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_matmul_primitive.cpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_matmul_primitive.hpp
+    ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_pooling.cpp
+    ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_pooling.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_post_op_data.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_shape_agnostic_data.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_utils.cpp
@@ -236,10 +238,9 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/executors/mvn_list.hpp
     ${CPU_SRC_DIR}/nodes/executors/paged_selective_ssm_config.hpp
     ${CPU_SRC_DIR}/nodes/executors/paged_selective_ssm_implementations.cpp
-    ${CPU_SRC_DIR}/nodes/executors/pooling.cpp
     ${CPU_SRC_DIR}/nodes/executors/pooling.hpp
-    ${CPU_SRC_DIR}/nodes/executors/pooling_list.cpp
-    ${CPU_SRC_DIR}/nodes/executors/pooling_list.hpp
+    ${CPU_SRC_DIR}/nodes/executors/pooling_descriptors.hpp
+    ${CPU_SRC_DIR}/nodes/executors/pooling_implementations.cpp
     ${CPU_SRC_DIR}/nodes/executors/precision_matcher.cpp
     ${CPU_SRC_DIR}/nodes/executors/precision_matcher.hpp
     ${CPU_SRC_DIR}/nodes/executors/precision_translation.cpp
@@ -254,6 +255,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/executors/ref/eltwise.hpp
     ${CPU_SRC_DIR}/nodes/executors/ref/gdn_ref_executor.cpp
     ${CPU_SRC_DIR}/nodes/executors/ref/gdn_ref_executor.hpp
+    ${CPU_SRC_DIR}/nodes/executors/ref/ref_pooling.cpp
+    ${CPU_SRC_DIR}/nodes/executors/ref/ref_pooling.hpp
     ${CPU_SRC_DIR}/nodes/executors/repacking_subgraph.hpp
     ${CPU_SRC_DIR}/nodes/executors/selective_ssm_config.hpp
     ${CPU_SRC_DIR}/nodes/executors/selective_ssm_implementations.cpp
