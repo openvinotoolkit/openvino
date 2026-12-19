@@ -238,6 +238,7 @@ TEST_F(CompatibilityStringGPU, ImportRejectsMismatchedRuntimeRequirements) {
     const size_t descriptor_offset =
         sizeof(ov::CacheMode) + sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t);
     ASSERT_GT(data.size(), descriptor_offset);
+    ASSERT_EQ(data.substr(descriptor_offset, requirements.size()), requirements);
 
     // Sanity: the untouched blob imports cleanly.
     {
@@ -250,6 +251,43 @@ TEST_F(CompatibilityStringGPU, ImportRejectsMismatchedRuntimeRequirements) {
     data[descriptor_offset] ^= 0x01;
     std::stringstream blob(data);
     EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
+
+    const auto architecture = core.get_property(ov::test::utils::DEVICE_GPU, ov::device::architecture);
+    if (architecture.find("vendor=0x10de") != std::string::npos &&
+        requirements.find("rt=SYCL") != std::string::npos) {
+        // Keep the driver and SM count identical while changing only compute capability.
+        const auto ip_field = requirements.find(";ip=");
+        ASSERT_NE(ip_field, std::string::npos);
+        const auto ip_begin = ip_field + std::string(";ip=").size();
+        const auto ip_end = requirements.find(';', ip_begin);
+        ASSERT_NE(ip_end, std::string::npos);
+        const auto compute_capability = requirements.substr(ip_begin, ip_end - ip_begin);
+        ASSERT_NE(compute_capability, "0.0.0") << "NVIDIA architecture must be included in the descriptor";
+
+        std::string different_compute_capability;
+        if (compute_capability == "7.5.0") {
+            different_compute_capability = "8.6.0";
+        } else if (compute_capability == "8.6.0") {
+            different_compute_capability = "7.5.0";
+        } else {
+            different_compute_capability = compute_capability;
+            const auto major_minor_separator = different_compute_capability.find('.');
+            ASSERT_NE(major_minor_separator, std::string::npos);
+            const auto minor_digit = major_minor_separator + 1;
+            ASSERT_LT(minor_digit, different_compute_capability.size());
+            ASSERT_GE(different_compute_capability[minor_digit], '0');
+            ASSERT_LE(different_compute_capability[minor_digit], '9');
+            different_compute_capability[minor_digit] = different_compute_capability[minor_digit] == '9' ? '8' : '9';
+        }
+        ASSERT_EQ(different_compute_capability.size(), compute_capability.size());
+
+        std::string different_architecture_data = good_blob.str();
+        different_architecture_data.replace(descriptor_offset + ip_begin,
+                                            compute_capability.size(),
+                                            different_compute_capability);
+        std::stringstream different_architecture_blob(different_architecture_data);
+        EXPECT_THROW((void)core.import_model(different_architecture_blob, ov::test::utils::DEVICE_GPU), ov::Exception);
+    }
 }
 
 // Mirror of the ONNX Runtime OrtCompiledModelCompatibility states that the GPU plugin

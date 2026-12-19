@@ -100,16 +100,15 @@ gfx_version parse_version(uint32_t gmdid) {
     return {major, minor, revision};
 }
 
-uint32_t query_device_ip_version(const ::sycl::device& device) {
+uint32_t query_device_architecture_id(const ::sycl::device& device) {
 #if SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE
     namespace syclex = ::sycl::ext::oneapi::experimental;
 
     try {
-        // arch = 0xAABBBBCCCCCCCCDD
-        // for Intel GPU, AA=0x00, BBBB=reserved, CCCCCCCC=GMDID, DD=reserved
+        // arch = 0xAABBBBCCCCCCCCDD. CCCCCCCC contains the Intel GMDID or NVIDIA SM version ID.
         const auto arch = device.get_info<syclex::info::device::architecture>();
 
-        // extract GMDID from arch
+        // Extract CCCCCCCC from the device architecture value.
         return static_cast<uint32_t>(static_cast<uint64_t>(arch) >> 8);
     } catch (const ::sycl::exception&) {
         return 0;
@@ -118,6 +117,11 @@ uint32_t query_device_ip_version(const ::sycl::device& device) {
     (void)device;
     return 0;
 #endif
+}
+
+gfx_version parse_nvidia_compute_capability(uint32_t architecture_id) {
+    // NVIDIA SM architecture IDs encode the compute capability as two hexadecimal digits.
+    return {static_cast<uint16_t>(architecture_id >> 4), static_cast<uint8_t>(architecture_id & 0xF), 0};
 }
 
 std::optional<pci_bus_info> get_pci_bus_info(const ::sycl::device& device) {
@@ -295,7 +299,7 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
         }
 #endif
 
-        const uint32_t ip_version = query_device_ip_version(device);
+        const uint32_t ip_version = query_device_architecture_id(device);
         if (ip_version != 0) {
             // Same check as the OCL runtime (gfx_ver >= 12.70); discrete GPUs are already set above
             info.has_separate_cache = info.has_separate_cache || parse_version(ip_version) >= gfx_version{12, 70, 0};
@@ -306,7 +310,7 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
             info.has_separate_cache = info.has_separate_cache || info.arch >= gpu_arch::xe_hpg;
         }
     } else if (info.vendor_id == NVIDIA_VENDOR_ID) {
-        info.gfx_ver = {0, 0, 0}; // no corresponding info in SYCL
+        info.gfx_ver = parse_nvidia_compute_capability(query_device_architecture_id(device));
     } else {
         info.gfx_ver = {0, 0, 0};
         info.device_id = driver_dev_id(get_pci_bus_info(device));
