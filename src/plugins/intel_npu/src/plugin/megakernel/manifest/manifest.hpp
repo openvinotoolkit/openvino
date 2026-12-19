@@ -132,8 +132,8 @@ struct Manifest {
     // instead of token ids; 0: they take ids
     std::uint32_t embedWidth = 0;
     std::uint32_t headerWords = 0;
-    // pipeline: the prefill kernel only fills the caches (the last token of a step goes through decode), the logits are
-    // soft-capped (cap * tanh(x / cap); 0: not), and the state columns that are rings, by name
+    // pipeline: the prefill kernel only fills the caches, no logits (the last token of a step goes through decode), the
+    // logits are soft-capped (cap * tanh(x / cap); 0: not), and the state columns that are rings, by name
     bool prefillKvOnly = false;
     float logitSoftcap = 0;
     std::map<std::string, KvRing> kvRing;

@@ -115,7 +115,9 @@ The manifest states, among others:
   such as a layer with another quantization of its experts, shares its id) and be called by another name in the
   package's kinds file (`file_tag`). Several kinds may have a paged column when their pages are alike.
 - `kv_source`: a layer that uses the state of an earlier layer (a shared KV cache), by layer number.
-- `pipeline`: `prefill_kv_only` (the prefill kernel only fills the state), `logit_softcap` (`cap * tanh(x / cap)` on the
+- `pipeline`: `prefill_kv_only` (the prefill kernel only fills the state and returns no logits; independent of
+  `kv_source`: a Gemma4 prefill stops after the last layer that writes a cache, a package without shared state can set it
+  too), `logit_softcap` (`cap * tanh(x / cap)` on the
   logits), `kv_ring` (a state column that is a ring of `length` positions read through a `window`), `decode_alt` (a
   decode step from position `from` on runs another kernel, `stage`) and `long_rope` (a sequence longer than `from`
   tokens reads the global `table` from the package file `file`: the keys are cached after RoPE, so the long table
@@ -143,7 +145,8 @@ Every other parameter is a named buffer; `ones` is a buffer of f16 1.0.
   `want_logits`, plus constants of the build.
 - A step of one token goes to the decode kernel, a longer one to the prefill kernel; a prompt longer than one prefill
   launch is cut into chunks whose caches are filled and only the last one returns logits. When the prefill kernel only
-  fills the state (`prefill_kv_only`), the last token of a step that has the logits goes through decode.
+  fills the state and returns no logits (`prefill_kv_only`), the last token of a step that has the logits goes through
+  decode.
 - After a launch every SHAVE's status must be the manifest's `ok`; the first `vocab` logits (f16 or f32) go through the
   `LogitsEpilogue`: converted to float, each finite, then soft-capped if the package says so. A package may write more
   rows than the model's output port has (a padded vocabulary, fewer than 1024 more): the rows past the port are not

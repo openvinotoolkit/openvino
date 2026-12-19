@@ -33,8 +33,9 @@ struct StepPlan {
     std::size_t size = 0;
 };
 
-// One launch, or (pipeline.prefill_kv_only: the prefill kernel only fills the state) the first n - 1 tokens through the
-// prefill kernel and the last one, which has the logits, through decode.
+// One launch, or (pipeline.prefill_kv_only: the prefill kernel only fills the state and returns no logits, whether or
+// not the layers share a KV cache) the first n - 1 tokens through the prefill kernel and the last one, which has the
+// logits, through decode.
 StepPlan planStep(std::size_t n, bool wantLogits, bool prefillKvOnly);
 
 // The kernel a launch of `n` tokens at `pos` takes: decode for one token (the alternative decode kernel from
