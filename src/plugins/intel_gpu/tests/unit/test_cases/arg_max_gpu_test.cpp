@@ -16,6 +16,7 @@
 
 #include "program_wrapper.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -1792,6 +1793,14 @@ std::vector<float> topk_radix_rounded(const std::vector<float>& values) {
     return rounded;
 }
 
+// Mirrors the radix kernel's selection requirements (Validate and get_required_device_features_key) on
+// the real device. The plugin enables sub-group emulation, so khr sub-groups also count.
+bool topk_radix_device_supported(const cldnn::device_info& info) {
+    const bool subgroups = info.supports_intel_subgroups || info.supports_khr_subgroups;
+    const auto& simd = info.supported_simd_sizes;
+    return subgroups && info.supports_intel_required_subgroup_size && std::find(simd.begin(), simd.end(), 16) != simd.end() && info.max_work_group_size >= 256;
+}
+
 // Runs TopK on `shapes` one after another, with networks built for `network_shape`, and checks that
 // `kernel` ran, that the indices match the reference and that every value is the input element at
 // its index. The kernel is forced unless `force_kernel` is false, which checks the default choice.
@@ -1806,6 +1815,9 @@ void run_topk_radix_case(const ov::PartialShape& network_shape,
                          const std::string& kernel = "arg_max_min_topk_radix",
                          bool force_kernel = true) {
     auto& engine = get_test_engine();
+    if (force_kernel && kernel == "arg_max_min_topk_radix" && !topk_radix_device_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Device lacks the sub-group features required by " << kernel;
+    }
     const data_types dt = ov::element::from<T>();
 
     auto config = get_test_default_config(engine);
@@ -2244,6 +2256,8 @@ TEST(arg_max_gpu_topk_radix, chunk_config_follows_device_rows_and_k) {
         params.engineInfo.maxWorkGroupSize = 256;
         params.engineInfo.maxLocalMemSize = 65536;
         params.engineInfo.maxThreadsPerDevice = c.threads;
+        params.engineInfo.supportedSimdSizes = {8, 16, 32};
+        params.engineInfo.supports_intel_required_subgroup_size = true;
 
         kernel_selector::ArgMaxMinKernelTopKRadix kernel;
         auto kernels_data = kernel.GetKernelsData(params);
@@ -2255,6 +2269,101 @@ TEST(arg_max_gpu_topk_radix, chunk_config_follows_device_rows_and_k) {
             ASSERT_EQ(kd.internalBuffers[1].byte_count, sizeof(uint32_t) * c.chunks * c.top_k * c.rows);
         }
     }
+}
+
+// The kernel is built for SIMD16 sub-groups and must not be picked on devices without them.
+TEST(arg_max_gpu_topk_radix, rejected_without_simd16) {
+    kernel_selector::arg_max_min_params params;
+    params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{8400, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor(std::vector<size_t>{300, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+    params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+    params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+    params.topK = 300;
+    params.outputs_num = 1;
+    params.engineInfo.maxWorkGroupSize = 256;
+    params.engineInfo.maxLocalMemSize = 65536;
+    params.engineInfo.supportedSimdSizes = {8};
+    params.engineInfo.supports_intel_required_subgroup_size = true;
+
+    kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+    ASSERT_TRUE(kernel.GetKernelsData(params).empty());
+
+    params.engineInfo.supportedSimdSizes = {8, 16};
+    ASSERT_EQ(kernel.GetKernelsData(params).size(), size_t(1));
+}
+
+TEST(arg_max_gpu_topk_radix, rejected_with_small_work_group) {
+    kernel_selector::arg_max_min_params params;
+    params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{8400, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor(std::vector<size_t>{300, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+    params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+    params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+    params.topK = 300;
+    params.outputs_num = 1;
+    params.engineInfo.maxWorkGroupSize = 128;
+    params.engineInfo.maxLocalMemSize = 65536;
+    params.engineInfo.supportedSimdSizes = {8, 16};
+    params.engineInfo.supports_intel_required_subgroup_size = true;
+
+    kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+    ASSERT_TRUE(kernel.GetKernelsData(params).empty());
+
+    params.engineInfo.maxWorkGroupSize = 256;
+    ASSERT_EQ(kernel.GetKernelsData(params).size(), size_t(1));
+}
+
+// Without cl_intel_required_subgroup_size, REQD_SUB_GROUP_SIZE expands to nothing and supportedSimdSizes
+// is a default list, so the SIMD16 check alone does not pin the sub-group size.
+TEST(arg_max_gpu_topk_radix, rejected_without_required_subgroup_size) {
+    kernel_selector::arg_max_min_params params;
+    params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{8400, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor(std::vector<size_t>{300, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+    params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+    params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+    params.topK = 300;
+    params.outputs_num = 1;
+    params.engineInfo.maxWorkGroupSize = 256;
+    params.engineInfo.maxLocalMemSize = 65536;
+    params.engineInfo.supportedSimdSizes = {8, 16, 32};
+    params.engineInfo.supports_intel_required_subgroup_size = false;
+
+    kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+    ASSERT_TRUE(kernel.GetKernelsData(params).empty());
+
+    params.engineInfo.supports_intel_required_subgroup_size = true;
+    ASSERT_EQ(kernel.GetKernelsData(params).size(), size_t(1));
+}
+
+// The selector drops an implementation whose required device features the engine does not report
+// (kernel_selector_base::GetAllImplementations), so the kernel must declare its sub-group needs.
+TEST(arg_max_gpu_topk_radix, requires_subgroup_device_features) {
+    kernel_selector::arg_max_min_params params;
+    params.inputs[0] = kernel_selector::DataTensor(std::vector<size_t>{8400, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.outputs[0] = kernel_selector::DataTensor(std::vector<size_t>{100, 1, 1, 1}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx);
+    params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::X;
+    params.argMaxMinOut = kernel_selector::ArgMaxMinOut::MAX;
+    params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
+    params.topK = 100;
+    params.outputs_num = 1;
+
+    kernel_selector::ArgMaxMinKernelTopKRadix kernel;
+    const auto required = kernel.get_required_device_features_key(params);
+    kernel_selector::DeviceFeaturesKey subgroups;
+    subgroups.requires_subgroups();
+    kernel_selector::DeviceFeaturesKey reqd_subgroup_size;
+    reqd_subgroup_size.requires_reqd_subgroup_size();
+    ASSERT_TRUE(required.supports(subgroups));
+    ASSERT_TRUE(required.supports(reqd_subgroup_size));
+
+    params.engineInfo.supports_intel_subgroups = false;
+    params.engineInfo.supports_khr_subgroups = false;
+    ASSERT_FALSE(params.engineInfo.get_supported_device_features_key().supports(required));
+
+    params.engineInfo.supports_intel_subgroups = true;
+    ASSERT_TRUE(params.engineInfo.get_supported_device_features_key().supports(required));
 }
 
 // Verify that arg_max_min_axis is selected over radix for small sort_size and k=1

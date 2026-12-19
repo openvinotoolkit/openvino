@@ -168,12 +168,36 @@ ParamsKey ArgMaxMinKernelTopKRadix::GetSupportedKey() const {
     return k;
 }
 
+DeviceFeaturesKey ArgMaxMinKernelTopKRadix::get_required_device_features_key(const Params& params) const {
+    DeviceFeaturesKey k;
+    k.requires_subgroups();
+    k.requires_reqd_subgroup_size();
+
+    return k;
+}
+
 bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
     if (!ArgMaxMinKernelBase::Validate(p)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
     const auto& params = static_cast<const arg_max_min_params&>(p);
+
+    // The kernel is compiled with REQD_SUB_GROUP_SIZE(kSubGroupSize), which expands to nothing without
+    // cl_intel_required_subgroup_size. Without that extension supportedSimdSizes is also a default
+    // list rather than a device query, so require the extension before trusting the SIMD16 check.
+    if (!params.engineInfo.supports_intel_required_subgroup_size) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (!IsSIMDSizeSupported(params.engineInfo, kSubGroupSize)) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    // Each row is handled by one work-group of kWgSize work-items (see SetDefault).
+    if (params.engineInfo.maxWorkGroupSize < kWgSize) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
 
     // Radix approach relies on bit manipulation of the IEEE-754 representation
     if (params.inputs[0].GetDType() != Datatype::F16 && params.inputs[0].GetDType() != Datatype::F32) {
