@@ -38,6 +38,7 @@ struct PhiloxGeneratorCallArgs {
     const void* n_ptr = nullptr;
     const void* min_ptr = nullptr;
     const void* range_ptr = nullptr;
+    void* scratch_ptr = nullptr;
     uint64_t work_amount = 0LU;
 };
 
