@@ -11,6 +11,7 @@
 #include "embedding/prepare_embedding_model.hpp"
 #include "embedding/redirect_new_kv_to_output.hpp"
 #include "embedding/remove_empty_kv_inputs.hpp"
+#include "host_causal_templates.hpp"
 #include "infer_request_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "intel_npu/npu_private_properties.hpp"
@@ -58,6 +59,7 @@
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "openvino/util/common_util.hpp"
 #include "partitioning/patterns/pre_compute.hpp"
 #include "partitioning/patterns/sdpa.hpp"
 #include "serialization.hpp"
@@ -373,17 +375,10 @@ std::map<std::string, std::string> any_copy(const ov::AnyMap& params) {
     return result;
 }
 
-// Partitioning turns the Sub128 shifts of a shared vocabulary into one i8 closure only in function
-// subgraphs that go through Partitioner::optimize(): NPUW_FOLD and NPUW_FUNCALL_FOR_ALL, with
-// NPUW_HOST_GATHER on. NPUW_CWAI is not enough: it is used only without NPUW_FOLD, and its pipeline does not
-// run optimize(), so the shifts would stay in the function body. Without a closure the shifts reach the
-// compiler as they are: no memory is saved, and the LM head becomes several times slower.
-// The options are read with the option set of the stage itself, to get the same defaults and values.
-bool vocab_is_closure(const ov::AnyMap& stage_config) {
+template <typename... Options>
+bool stage_options_enabled(const ov::AnyMap& stage_config) {
     ov::AnyMap selected;
-    for (const auto key : {::intel_npu::NPUW_FOLD::key(),
-                           ::intel_npu::NPUW_FUNCALL_FOR_ALL::key(),
-                           ::intel_npu::NPUW_HOST_GATHER::key()}) {
+    for (const auto key : {Options::key()...}) {
         if (const auto it = stage_config.find(std::string(key)); it != stage_config.end()) {
             selected.insert(*it);
         }
@@ -392,8 +387,19 @@ bool vocab_is_closure(const ov::AnyMap& stage_config) {
     ::intel_npu::registerNPUWOptions(*options_desc);
     ::intel_npu::Config stage_cfg(options_desc);
     stage_cfg.update(any_copy(selected));
-    return stage_cfg.get<::intel_npu::NPUW_FOLD>() && stage_cfg.get<::intel_npu::NPUW_FUNCALL_FOR_ALL>() &&
-           stage_cfg.get<::intel_npu::NPUW_HOST_GATHER>();
+    return (stage_cfg.get<Options>() && ...);
+}
+
+// Partitioning turns the Sub128 shifts of a shared vocabulary into one i8 closure only in function
+// subgraphs that go through Partitioner::optimize(): NPUW_FOLD and NPUW_FUNCALL_FOR_ALL, with
+// NPUW_HOST_GATHER on. NPUW_CWAI is not enough: it is used only without NPUW_FOLD, and its pipeline does not
+// run optimize(), so the shifts would stay in the function body. Without a closure the shifts reach the
+// compiler as they are: no memory is saved, and the LM head becomes several times slower.
+// The options are read with the option set of the stage itself, to get the same defaults and values.
+bool vocab_is_closure(const ov::AnyMap& stage_config) {
+    return stage_options_enabled<::intel_npu::NPUW_FOLD,
+                                 ::intel_npu::NPUW_FUNCALL_FOR_ALL,
+                                 ::intel_npu::NPUW_HOST_GATHER>(stage_config);
 }
 
 // Without an NPU descriptor, the default stays.
@@ -458,6 +464,20 @@ bool has_per_layer_inputs(const std::shared_ptr<ov::Model>& model) {
         return true;
     }
     return false;
+}
+
+void add_keep_blocks_tag(ov::AnyMap& stage_config, const std::string& tag) {
+    const auto keep_key = "NPUW_ONLINE_KEEP_BLOCKS_TAGGED";
+    auto keep = stage_config.find(keep_key);
+    if (keep == stage_config.end() || keep->second.as<std::string>().empty()) {
+        stage_config[keep_key] = tag;
+        return;
+    }
+    const auto value = keep->second.as<std::string>();
+    const auto tags = ov::util::split(value);
+    if (std::find(tags.begin(), tags.end(), tag) == tags.end()) {
+        keep->second = value + "," + tag;
+    }
 }
 
 ov::element::Type choose_kv_cache_storage_type(const std::shared_ptr<ov::Model>& model,
@@ -1198,6 +1218,26 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                     "Use a STATIC, PYRAMID or HFA attention hint, or an f16 KV-cache.");
 
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
+    bool prefill_host_mask = false;
+    if (prefill_attn_hfa && m_use_chunk_prefill && !m_is_embedding) {
+        auto effective_prefill_config =
+            prefill_config_opt.value_or(get_default_prefill_config(prefill_model, npudesc)).as<ov::AnyMap>();
+        merge_config_with(effective_prefill_config, other_props);
+        if (prefill_config_addition) {
+            merge_config_with(effective_prefill_config, prefill_config_addition->as<ov::AnyMap>());
+        }
+        const bool host_mask = stage_options_enabled<::intel_npu::NPUW_ATTN_HFA_HOST_MASK>(effective_prefill_config);
+        if (host_mask && optimize_v_tensors) {
+            if (stage_options_enabled<::intel_npu::NPUW_FOLD>(effective_prefill_config)) {
+                ov::npuw::ReplaceHFAHostMask pass;
+                prefill_host_mask = pass.run_on_model(prefill_model);
+                m_prefill_host_mask_inputs = pass.host_mask_inputs();
+            } else {
+                LOG_INFO("NPUW_ATTN_HFA_HOST_MASK is off for prefill because NPUW_FOLD is off.");
+            }
+        }
+    }
+
     if (optimize_v_tensors) {
         LOG_DEBUG("Check and apply opt layout");
         LOG_BLOCK();
@@ -1375,6 +1415,11 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                 prefill_config["NPUW_ONLINE_KEEP_BLOCKS_TAGGED"] = "attn";
             }
             LOG_INFO("Gemma-4 cross-group KV model: setting NPUW_ONLINE_KEEP_BLOCKS=3 for prefill");
+        }
+        // A host-mask attention block must become an HFA function, also when the model
+        // has fewer such blocks than NPUW_ONLINE_KEEP_BLOCKS (Gemma-3-270M: 3 global layers).
+        if (prefill_host_mask) {
+            add_keep_blocks_tag(prefill_config, "attn");
         }
     }
 
@@ -1748,7 +1793,8 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
             m_kvcache_desc.v_tensors_transposed_gen & m_prefill_chunk_size & m_use_chunk_prefill & m_max_lora_rank &
             m_enable_prefix_caching & m_prefix_caching_block_size & m_prefix_caching_max_num_blocks &
             m_longrope_context_limit & m_is_whisper & m_eos_token_id & m_decomposed_sdpa_size & m_is_eagle &
-            m_is_embedding & m_is_block_kv_cache & m_is_encoder_embedding & m_swa_window_size;
+            m_is_embedding & m_is_block_kv_cache & m_is_encoder_embedding & m_swa_window_size &
+            m_prefill_host_mask_inputs;
 
         // LongRoPE cos/sin tables: the transformed graphs have npuw_lr_cos/npuw_lr_sin
         // inputs the host must fill every call, but deserialization imports already-
@@ -1964,7 +2010,8 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
             compiled->m_prefix_caching_block_size & compiled->m_prefix_caching_max_num_blocks &
             compiled->m_longrope_context_limit & compiled->m_is_whisper & compiled->m_eos_token_id &
             compiled->m_decomposed_sdpa_size & compiled->m_is_eagle & compiled->m_is_embedding &
-            compiled->m_is_block_kv_cache & compiled->m_is_encoder_embedding & compiled->m_swa_window_size;
+            compiled->m_is_block_kv_cache & compiled->m_is_encoder_embedding & compiled->m_swa_window_size &
+            compiled->m_prefill_host_mask_inputs;
 
         // Not serialized: derived from the restored inputs, the same way as at compile time.
         compiled->m_attention_mask_is_4d_float = is_4d_float_attention_mask(ov_model);

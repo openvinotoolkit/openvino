@@ -15,6 +15,7 @@
 #include "attn/attn_subgraph.hpp"
 #include "flux2_compiled_model.hpp"
 #include "gqa_compiled_model.hpp"
+#include "host_causal_templates.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "just_sync_infer_request.hpp"
 #include "logging.hpp"
@@ -717,6 +718,9 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                                                                          subgraph._sinks,
                                                                          subgraph._parameters,
                                                                          m_name + '_' + std::to_string(id));
+            // HFA is created only for functions.
+            OPENVINO_ASSERT(!has_hfa_host_mask(m_compiled_submodels[id].model),
+                            "NPUW_ATTN_HFA_HOST_MASK: an attention subgraph was not converted to HFA");
             m_compiled_submodels[id].pipeline.registration = subgraph._pipeline.registration;
             m_compiled_submodels[id].pipeline.context = subgraph._pipeline.context;
             if (subgraph._pipeline.compile_stage) {
@@ -756,6 +760,8 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                     }
                     m_compiled_submodels[id].model = hfa._final_tile_model;
                 } else {
+                    OPENVINO_ASSERT(!has_hfa_host_mask(fcn_template._model),
+                                    "NPUW_ATTN_HFA_HOST_MASK: attention function was not converted to HFA");
                     m_compiled_submodels[id].model = fcn_template._model;
                 }
 
@@ -3315,6 +3321,7 @@ void ov::npuw::CompiledModel::implement_properties() {
                           BIND(npuw::partitioning::dcoff_type, NPUW_DCOFF_TYPE),
                           BIND(npuw::partitioning::dcoff_with_scale, NPUW_DCOFF_SCALE),
                           BIND(npuw::partitioning::attn_hfa_fused, NPUW_ATTN_HFA_FUSED),
+                          BIND(npuw::partitioning::attn_hfa_host_mask, NPUW_ATTN_HFA_HOST_MASK),
                           BIND(npuw::parallel_compilation, NPUW_PARALLEL_COMPILE),
                           BIND(npuw::ensure_compatibility, NPUW_ENSURE_COMPATIBILITY),
                           BIND(npuw::funcall_async, NPUW_FUNCALL_ASYNC),

@@ -17,6 +17,7 @@
 #include "logging.hpp"
 #include "moe/moe_subgraph.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/runtime/iremote_tensor.hpp"
 #include "util.hpp"
 
 ov::npuw::IBaseInferRequest::IBaseInferRequest(const std::shared_ptr<ov::npuw::CompiledModel>& compiled_model)
@@ -152,7 +153,8 @@ void ov::npuw::IBaseInferRequest::handle_set_remote_input(const ov::Output<const
             // is properly allocated externally, to prevent runtime copy as well.
             // Also we can get a strided remote tensor. The copy can be avoided only if the port
             // is listed among "strided" in the compilation parameters (NPU_ENABLE_STRIDES_FOR).
-            if (m_is_npu_global_mem) {
+            // A remote tensor has no host memory to look up.
+            if (m_is_npu_global_mem && !std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
                 auto remote_ctx =
                     m_npuw_model->get_plugin()->get_core()->get_default_context(m_npuw_model->global_mem_device())._ptr;
                 auto zrh = remote_ctx->get_property().at(ov::intel_npu::l0_context.name());
