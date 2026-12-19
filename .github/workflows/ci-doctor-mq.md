@@ -330,6 +330,14 @@ The job may still skip the proposal (too generic, duplicate, previously rejected
 
 ## Mandatory Output Requirement — Merge-Queue Safe Outputs
 
+**Mandatory standard notification — DO NOT SKIP**
+
+For every completed standard investigation (excluding valid `noop` and `missing_data`-only outcomes), call the `notify_teams` safe-output tool exactly once, regardless of whether a PR is identified or whether the failure is recurring. This call is mandatory and must contain the complete investigation report.
+
+`notify_teams_recurring` is an additional notification, not a replacement for `notify_teams`. Call it only when the 3+ occurrences in 12 hours condition is met. Never use `notify_teams_recurring` as a substitute for `notify_teams`.
+
+Do not finish the investigation or call `report_incomplete` merely because the recurring notification was sent. Ensure the standard `notify_teams` output is also submitted.
+
 In addition to `notify_teams`, `noop` and `missing_data` from the shared protocol, this workflow may call (all numeric-looking fields, including `recent_count`, as JSON strings):
 
 - **`notify_teams_recurring`**: Send a recurring-failure escalation alert. Call this **only** if Phase 5.5 determines that there are 3+ occurrences in the last 12 hours. Call at most once per run.
