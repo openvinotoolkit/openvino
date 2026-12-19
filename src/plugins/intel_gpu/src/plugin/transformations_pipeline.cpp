@@ -1479,13 +1479,27 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             kv_cache_config.valueCacheQuantBychannel = false;
             kv_cache_config.valueCacheGroupSize = 0;
 
-            manager.register_pass<ov::pass::ConvertPagedAttnInputs>(kv_cache_config,
-                [&infer_precision](const ov::element::Type& precision,
-                const bool bychannel,
-                const size_t group_num,
-                int64_t& head_size,
-                int64_t& block_size) {
+            // In ACCURACY mode the inference precision is dynamic (size 0), but the kernels store the scale/zp of a compressed
+            // cache, and the state tables, in the activation type of the paged ops. Both callbacks below run while
+            // ConvertPagedAttnInputs does, after ConvertPrecision, so they read that type from the model then.
+            auto get_activation_type = [infer_precision, func]() {
+                return infer_precision == ov::element::dynamic ? get_paged_ops_activation_type(*func) : infer_precision;
+            };
+
+            manager.register_pass<ov::pass::ConvertPagedAttnInputs>(
+                kv_cache_config,
+                [get_activation_type](const ov::element::Type& precision,
+                                      const bool bychannel,
+                                      const size_t group_num,
+                                      int64_t& head_size,
+                                      int64_t& block_size) {
                     OPENVINO_ASSERT(precision != ov::element::dynamic, "[GPU] kv_cache precision should be specified.");
+                    // Only a compressed cache has scale/zp to make room for.
+                    if (precision != ov::element::i8 && precision != ov::element::u8 && precision != ov::element::i4 && precision != ov::element::u4) {
+                        return;
+                    }
+                    const auto activation_type = get_activation_type();
+                    OPENVINO_ASSERT(activation_type.is_static(), "[GPU] Can't resolve the activation type for the scale/zp of a compressed KV cache.");
                     if (bychannel) {
                         // TODO: need to handle group size != block size case
                         if (precision == ov::element::i8 || precision == ov::element::u8) {
@@ -1493,23 +1507,27 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                             OPENVINO_ASSERT(block_size % kv_sub_block_size == 0,
                                             "[GPU] Invalid key cache block size for BY_CHANNEL quantization: ",
                                             block_size);
-                            block_size += (block_size / kv_sub_block_size) * infer_precision.size() * 2;
+                            block_size += (block_size / kv_sub_block_size) * activation_type.size() * 2;
                         } else if (precision == ov::element::i4 || precision == ov::element::u4) {
-                            // INT4 BY_CHANNEL: a channel's 16 u4 tokens take 8 bytes, plus its scale/zp (4 bytes in f16):
-                            // the page is [16 tokens][head_size / 2] bytes, then the per-channel pairs (paged_attention.hpp)
-                            block_size = block_size / 2 + infer_precision.size() * 2;
+                            // INT4 BY_CHANNEL: a channel's 16 u4 tokens take 8 bytes, plus its scale/zp (2 elements of the activation type,
+                            // 4 bytes in f16): the page is [16 tokens][head_size / 2] bytes, then the per-channel pairs (paged_attention.hpp)
+                            block_size = block_size / 2 + activation_type.size() * 2;
                         }
                     } else {
                         if (precision == ov::element::i8 || precision == ov::element::u8) {
-                            head_size += infer_precision.size() * 2 * group_num;
+                            head_size += activation_type.size() * 2 * group_num;
                         } else if (precision == ov::element::i4 || precision == ov::element::u4) {
                             head_size = align_to(head_size / 2, 16);
                             // INT4 per-token quantization: always need scale + zp per token row
-                            head_size += infer_precision.size() * 2;  // fp16 scale + fp16 zp = 4 bytes
+                            head_size += activation_type.size() * 2;  // one scale + one zp, each in the activation type
                         }
                     }
                 },
-                [&] (ov::element::Type& precision) {
+                [&, get_activation_type](ov::element::Type& precision) {
+                    // The state tables are typed by the (dynamic in ACCURACY mode) inference precision: use the resolved type.
+                    if (precision == ov::element::dynamic) {
+                        precision = get_activation_type();
+                    }
                     // Use u8/i8 for cache even if the inference precision is i4/u4,
                     // to avoid issue that u4-type cache is called by ov::RemoteTensor in genai.
                     if (precision == ov::element::i4 || precision == ov::element::u4) {
