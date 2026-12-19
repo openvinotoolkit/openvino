@@ -72,7 +72,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_OpName,
 ```
 
 **Test naming:** Use the `smoke_` prefix for basic functionality tests,
-`nightly_` for exhaustive tests.
+`nightly_` for exhaustive tests. Which suites CI runs is described in
+[Which tests run in CI](../../../../src/plugins/intel_cpu/tests/README.md#which-tests-run-in-ci).
+
+**Precision:** Configure the test precision following
+[Inference precision in functional tests](../../../../src/plugins/intel_cpu/tests/README.md#inference-precision-in-functional-tests).
 
 ### 2. Custom CPU Single-Layer Tests (Recommended)
 

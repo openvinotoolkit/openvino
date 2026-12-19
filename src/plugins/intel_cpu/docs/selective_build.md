@@ -3,7 +3,7 @@
 Selective build or conditional compilation can significantly reduce OpenVINO™ binaries size by excluding unnecessary components for particular model's inference.
 
 ## In-code conditional compilation
-Two families of macros let CPU plugin code participate in conditional compilation. They are the in-code counterpart of the build workflow described below: the COLLECT build records which branches are actually exercised, and the selective build then drops the rest.
+Three families of macros let CPU plugin code participate in conditional compilation. They are the in-code counterpart of the build workflow described below: the COLLECT build records which branches are actually exercised, and the selective build then drops the rest.
 
 **`OV_SWITCH` / `OV_CASE`** — runtime element-type dispatch that the build system can prune. Defined in the shared conditional-compilation component, [`openvino/cc/selective_build.h`](../../../common/conditional_compilation/include/openvino/cc/selective_build.h). Inside the CPU plugin they are pulled in via [`selective_build.h`](../src/selective_build.h). Use them for per-precision dispatch instead of a manual `if/else`/`switch` on the element type — a manual chain compiles in every type unconditionally and defeats selective build.
 
@@ -15,6 +15,8 @@ OV_SWITCH(intel_cpu, OpNameExecute, ctx, precision,
 ```
 
 **`OV_CPU_INSTANCE_*`** — architecture/backend guards for executor implementation lists, defined in [`src/utils/arch_macros.h`](../src/utils/arch_macros.h): `OV_CPU_INSTANCE_COMMON`, `OV_CPU_INSTANCE_X64`, `OV_CPU_INSTANCE_ARM64`, `OV_CPU_INSTANCE_ACL`, `OV_CPU_INSTANCE_ACL32`, `OV_CPU_INSTANCE_ACL64`, `OV_CPU_INSTANCE_DNNL`, `OV_CPU_INSTANCE_DNNL_X64`, `OV_CPU_INSTANCE_DNNL_ARM64`, `OV_CPU_INSTANCE_MLAS_X64`, `OV_CPU_INSTANCE_MLAS_ARM64`, `OV_CPU_INSTANCE_RISCV64`, `OV_CPU_INSTANCE_KLEIDIAI`. Each wraps an `ExecutorImplementation` so code for unavailable platforms is compiled away — see [executors/README.md](../src/nodes/executors/README.md#getimplementations-and-the-ov_cpu_instance-macros) for the full macro-to-condition table and how they're used in `getImplementations()`.
+
+**`CPU_GRAPH_OPTIMIZER_SCOPE(region)`** — marks one graph optimization in `graph_optimizer.cpp` as a region that selective build can remove, defined in [`src/itt.h`](../src/itt.h) (`CPU_LPT_SCOPE` does the same for LPT). The region name is a single identifier, so the macro can't tell template instances apart: put it in non-template wrappers, and split a template into match and rewrite helpers.
 
 For the OpenVINO-wide conditional-compilation guide see [docs/dev/conditional_compilation.md](../../../../docs/dev/conditional_compilation.md).
 

@@ -65,7 +65,8 @@ SKILL.md lists all step files with their purpose and execution order.
      in `<op_name>_implementations.cpp`) for performance-critical ops.
    - Create oneDNN executor implementations using `DnnlExecutor` wrapper for
      ops that map to oneDNN primitives.
-   - Use `CpuParallel` for multi-threaded execution within executors.
+   - Use `CpuParallel` for multi-threaded execution within executors; see
+     [executors/README.md](../../src/plugins/intel_cpu/src/nodes/executors/README.md#cpuparallel-multithreading).
    - ISA dispatch is handled by `supports()` predicates in executor
      implementations, not by ad-hoc `mayiuse()` checks in the node.
 5. Run **Testing** skill:
@@ -74,7 +75,8 @@ SKILL.md lists all step files with their purpose and execution order.
    - Custom CPU single-layer tests
      (`src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/`).
    - Validate: static shapes, dynamic shapes, all supported precisions,
-     edge cases.
+     edge cases. See [tests/README.md](../../src/plugins/intel_cpu/tests/README.md) for how CI selects
+     tests and how to test bf16/f16 inference.
 6. Report `success` + test results to OV Orchestrator.
 
 ## Key File Locations
