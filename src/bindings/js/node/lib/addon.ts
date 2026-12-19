@@ -574,8 +574,16 @@ export interface InferRequest {
   };
   /**
    * It infers specified input(s) in the asynchronous mode.
+   * @remarks
+   * The caller must wait for the returned Promise to settle before reusing this
+   * request or accessing its output buffers. Until then, keep the input tensors
+   * and their backing memory (such as a TypedArray) unchanged. Overlapping calls
+   * on one request are no longer serialized. They are unsupported and may produce
+   * incorrect results without a busy error. For parallel inference, use separate
+   * requests and output buffers.
    * @param inputData Either an object mapping input names to tensors, or an array
    * of tensors in model input order.
+   * @returns A Promise resolving to copies of the output tensors.
    */
   inferAsync(
     inputData: { [inputName: string]: Tensor } | Tensor[],
@@ -725,7 +733,9 @@ export interface PartialShape {
 /**
  * Callback function type for AsyncInferQueue operations.
  * @param inferRequest The {@link InferRequest} object from the queue's pool.
- * It allows to access input and output tensors.
+ * The queue can reuse this request as soon as the callback returns. To keep
+ * results beyond the callback, copy the output data inside it. Do not start a
+ * separate inference on this request.
  * @param userData User data that was passed to the startAsync method. If data was not
  * passed, it will be undefined.
  * @param error Optional error that occurred during inference, if any.
