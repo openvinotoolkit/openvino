@@ -708,6 +708,24 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_3d) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_per_output_channel) {
+    auto model = convert_model("qlinear_conv_per_output_channel.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input(std::vector<uint8_t>{5, 6, 7, 8});
+    test_case.add_expected_output<uint8_t>({1, 3, 1, 2}, {41, 45, 50, 58, 54, 63});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_singleton_weight_params) {
+    auto model = convert_model("qlinear_conv_singleton_weight_params.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input(std::vector<uint8_t>{5, 6});
+    test_case.add_expected_output<uint8_t>({1, 3, 1, 2}, {33, 35, 32, 35, 36, 40});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_onnx_example) {
     auto model = convert_model("quantization/quant_conv_linear_onnx_example.onnx");
 
