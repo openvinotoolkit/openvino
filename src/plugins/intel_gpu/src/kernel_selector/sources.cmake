@@ -328,6 +328,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_fs_byx_fsv32.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_gemv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_gemv.h
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_swiglu_mixed.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_swiglu_mixed.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_imad.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_imad.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_mmad.cpp
@@ -860,6 +862,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_fb_oi_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_fs_byx_fsv32.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_gemv.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_swiglu_mixed.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_imad.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_yxfb_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/gather_elements_ref.cl

@@ -22,6 +22,7 @@
 #include "fully_connected_kernel_bf_tiled.h"
 #include "fully_connected_kernel_bf_tiled_dyn_b.h"
 #include "fully_connected_kernel_gemv.h"
+#include "fully_connected_kernel_swiglu_mixed.h"
 
 namespace kernel_selector {
 
@@ -47,6 +48,7 @@ fully_connected_kernel_selector::fully_connected_kernel_selector() {
     // Standalone is kept at low priority for force_implementations test support.
     Attach<FullyConnected_bf_tiled_dyn_b>();
     Attach<FullyConnected_GEMV>();
+    Attach<FullyConnected_swiglu_mixed>();
 }
 
 KernelsData fully_connected_kernel_selector::GetBestKernels(const Params& params) const {

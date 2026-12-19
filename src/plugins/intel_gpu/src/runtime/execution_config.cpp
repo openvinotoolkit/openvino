@@ -190,13 +190,22 @@ bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
     // The envelope selector is not part of the existing positional graph codec.
     auto properties = m_user_properties;
     properties.erase(ov::intel_gpu::export_hsm_format.name());
+    // Persist the opt-in by name without changing the existing positional option layout.
+    const auto& swiglu_option = ov::intel_gpu::enable_experimental_mixed_swiglu;
+    if (get_enable_experimental_mixed_swiglu()) {
+        properties[swiglu_option.name()] = true;
+    } else {
+        properties.erase(swiglu_option.name());
+    }
     visitor.on_attribute("m_user_properties", properties);
+    const auto swiglu = properties.find(swiglu_option.name());
+    m_enable_experimental_mixed_swiglu.set_any(swiglu != properties.end() && swiglu->second.as<bool>());
     if (const auto it = m_user_properties.find(ov::intel_gpu::export_hsm_format.name()); it != m_user_properties.end()) {
         properties.insert(*it);
     }
     m_user_properties = std::move(properties);
     for (auto& [name, option] : m_options_map) {
-        if (name != ov::intel_gpu::export_hsm_format.name()) {
+        if (name != ov::intel_gpu::export_hsm_format.name() && name != swiglu_option.name()) {
             visitor.on_attribute(name + "__internal", option);
         }
     }

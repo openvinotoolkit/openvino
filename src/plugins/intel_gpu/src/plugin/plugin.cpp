@@ -566,6 +566,10 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
     config_properties.erase(ov::hint::compiled_blob.name());
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
     ExecutionConfig config = configs.at(device_id);
+    // The blob's setting takes precedence over a GPU-wide default, but not an explicit import override.
+    if (config_properties.count(ov::intel_gpu::enable_experimental_mixed_swiglu.name()) == 0) {
+        config.remove_user_property(ov::intel_gpu::enable_experimental_mixed_swiglu.name());
+    }
     set_gpu_user_properties(config, std::move(config_properties));
 
     const auto encryption_callbacks = config.get_cache_encryption_callbacks();
@@ -971,6 +975,7 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
         // Separate legacy and HSM cache entries.
         ov::PropertyName{ov::intel_gpu::export_hsm_format.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::enable_experimental_mixed_swiglu.name(), PropertyMutability::RW},
     };
 
     return caching_properties;
@@ -1049,6 +1054,7 @@ std::vector<ov::PropertyName> Plugin::get_supported_internal_properties() {
         ov::PropertyName{ov::internal::query_model_ratio.name(), PropertyMutability::RW},
         ov::PropertyName{ov::internal::caching_with_mmap.name(), PropertyMutability::RO},
         ov::PropertyName{ov::internal::cache_header_alignment.name(), PropertyMutability::RO},
+        ov::PropertyName{ov::intel_gpu::enable_experimental_mixed_swiglu.name(), PropertyMutability::RW},
         ov::PropertyName{ov::internal::device_id_map.name(), ov::PropertyMutability::WO}};
     return supported_internal_properties;
 }
