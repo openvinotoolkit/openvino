@@ -3,12 +3,12 @@ Interface OutputInfo
 
 .. code-block:: ts
 
-   interfaceOutputInfo {
+   interface OutputInfo {
        tensor(): OutputTensorInfo;
    }
 
 * **Defined in:**
-  `addon.ts:617 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L617>`__
+  `addon.ts:696 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L696>`__
 
 
 Methods
@@ -26,5 +26,5 @@ Methods
    * **Returns** :doc:`OutputTensorInfo <OutputTensorInfo>`
 
    * **Defined in:**
-     `addon.ts:618 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L618>`__
+     `addon.ts:697 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L697>`__
 
