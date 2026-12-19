@@ -69,7 +69,9 @@ bool InnerProductKey::operator==(const InnerProductKey& rhs) const {
 InnerProduct::InnerProduct(const dnnl::engine& eng,
                            const std::shared_ptr<ThreadPool>& thread_pool,
                            const InnerProductKey& key)
-    : m_stream(make_stream(eng, thread_pool)) {
+    : m_eng(eng),
+      m_stream(make_stream(eng, thread_pool)),
+      m_bias_md(key.bias_md) {
     const auto& src_md = key.src_md;
     const auto& weights_md = key.weights_md;
     auto scale_shape = key.scale_shape;
@@ -104,52 +106,46 @@ InnerProduct::InnerProduct(const dnnl::engine& eng,
     m_input_md = src_md;
     m_output_md = dnnl::memory::desc(dnnl::memory::dims({M, N}), key.dst_data_type, dnnl::memory::format_tag::ab);
 
-    const auto& bias_md = key.bias_md;
+    // The library scratchpad belongs to the primitive, so concurrent exec() calls would share it.
+    m_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
     auto ip_prim_desc = dnnl::inner_product_forward::primitive_desc(eng,
                                                                     dnnl::prop_kind::forward_inference,
                                                                     m_input_md,
                                                                     weights_md,
-                                                                    bias_md,
+                                                                    m_bias_md,
                                                                     m_output_md,
                                                                     m_attr);
 
     m_impl_type = parse_impl_name(ip_prim_desc.impl_info_str());
     m_wei_md = ip_prim_desc.weights_desc();
+    m_scratchpad_md = ip_prim_desc.scratchpad_desc();
     m_prim = dnnl::inner_product_forward(ip_prim_desc);
 
-    dnnl::memory inp_memory(m_input_md, eng, DNNL_MEMORY_NONE);
-    dnnl::memory out_memory(m_output_md, eng, DNNL_MEMORY_NONE);
-    dnnl::memory wei_memory(m_wei_md, eng, DNNL_MEMORY_NONE);
-    dnnl::memory bias_memory;
-    if (!bias_md.is_zero()) {
-        bias_memory = dnnl::memory(bias_md, eng, DNNL_MEMORY_NONE);
-    }
-    dnnl::memory scale_memory;
-    if (!scale_shape.empty()) {
-        scale_memory = dnnl::memory(m_scale_md, eng, DNNL_MEMORY_NONE);
-    }
-    dnnl::memory zp_memory;
-    if (!zp_shape.empty()) {
-        zp_memory = dnnl::memory(m_zp_md, eng, DNNL_MEMORY_NONE);
-    }
-    m_args = make_args(inp_memory, out_memory, wei_memory, bias_memory, scale_memory, zp_memory);
+    m_args.push_back(make_args());
 }
 
-void InnerProduct::exec(void* src, void* dst, void* weight, void* bias, void* scale, void* zp) {
-    m_args[DNNL_ARG_SRC].set_data_handle(src);
-    m_args[DNNL_ARG_DST].set_data_handle(dst);
-    m_args[DNNL_ARG_WEIGHTS].set_data_handle(weight);
+void InnerProduct::reserve_arg_sets(size_t arg_sets) {
+    while (m_args.size() < arg_sets) {
+        m_args.push_back(make_args());
+    }
+}
+
+void InnerProduct::exec(size_t arg_set, void* src, void* dst, void* weight, void* bias, void* scale, void* zp) {
+    auto& args = m_args[arg_set];
+    args[DNNL_ARG_SRC].set_data_handle(src);
+    args[DNNL_ARG_DST].set_data_handle(dst);
+    args[DNNL_ARG_WEIGHTS].set_data_handle(weight);
     if (bias) {
-        m_args[DNNL_ARG_BIAS].set_data_handle(bias);
+        args[DNNL_ARG_BIAS].set_data_handle(bias);
     }
     if (scale) {
-        m_args[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS].set_data_handle(scale);
+        args[DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS].set_data_handle(scale);
     }
     if (zp) {
-        m_args[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS].set_data_handle(zp);
+        args[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS].set_data_handle(zp);
     }
-    m_prim.execute(m_stream, m_args);
+    m_prim.execute(m_stream, args);
 }
 
 void InnerProduct::init_w_scales(const VectorDims& scale_shape) {
@@ -165,24 +161,22 @@ void InnerProduct::init_w_zp(const VectorDims& zp_shape, dnnl::memory::data_type
     m_zp_md = dnnl::memory::desc(zp_dims, data_type, dnnl::memory::format_tag::ba);
 }
 
-std::unordered_map<int, dnnl::memory> InnerProduct::make_args(dnnl::memory& src,
-                                                              dnnl::memory& dst,
-                                                              dnnl::memory& weight,
-                                                              dnnl::memory& bias,
-                                                              dnnl::memory& scale,
-                                                              dnnl::memory& zp) {
+std::unordered_map<int, dnnl::memory> InnerProduct::make_args() const {
     std::unordered_map<int, dnnl::memory> args;
-    args.insert({DNNL_ARG_SRC, src});
-    args.insert({DNNL_ARG_WEIGHTS, weight});
-    args.insert({DNNL_ARG_DST, dst});
-    if (bias) {
-        args.insert({DNNL_ARG_BIAS, bias});
+    args.insert({DNNL_ARG_SRC, dnnl::memory(m_input_md, m_eng, DNNL_MEMORY_NONE)});
+    args.insert({DNNL_ARG_WEIGHTS, dnnl::memory(m_wei_md, m_eng, DNNL_MEMORY_NONE)});
+    args.insert({DNNL_ARG_DST, dnnl::memory(m_output_md, m_eng, DNNL_MEMORY_NONE)});
+    if (!m_bias_md.is_zero()) {
+        args.insert({DNNL_ARG_BIAS, dnnl::memory(m_bias_md, m_eng, DNNL_MEMORY_NONE)});
     }
-    if (scale) {
-        args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, scale});
+    if (!m_scale_md.is_zero()) {
+        args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, dnnl::memory(m_scale_md, m_eng, DNNL_MEMORY_NONE)});
     }
-    if (zp) {
-        args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp});
+    if (!m_zp_md.is_zero()) {
+        args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, dnnl::memory(m_zp_md, m_eng, DNNL_MEMORY_NONE)});
+    }
+    if (!m_scratchpad_md.is_zero()) {
+        args.insert({DNNL_ARG_SCRATCHPAD, dnnl::memory(m_scratchpad_md, m_eng)});
     }
     return args;
 }
