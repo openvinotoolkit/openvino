@@ -297,6 +297,17 @@ def main():
             "pool_type": pooling_type
         }
         adaptive_pool2d(pooling_type + "AdaptivePool2D_test1", data_NCHW, paddle_attrs)
+        # one output dim is 1: must not be treated as global pooling (#41224)
+        paddle_attrs = {
+            "pool_size": [1, 3],
+            "pool_type": pooling_type
+        }
+        adaptive_pool2d(pooling_type + "AdaptivePool2D_test2", data_NCHW, paddle_attrs)
+        paddle_attrs = {
+            "pool_size": [3, 1],
+            "pool_type": pooling_type
+        }
+        adaptive_pool2d(pooling_type + "AdaptivePool2D_test3", data_NCHW, paddle_attrs)
 
 
 if __name__ == "__main__":
