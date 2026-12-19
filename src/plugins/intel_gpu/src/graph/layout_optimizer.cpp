@@ -1214,7 +1214,7 @@ bool is_dynamic_batch_byxf_shape_whitelisted(const convolution_node& node) {
 //    An exception applies when the model has SDPA and at most 5 such convolutions.
 //
 // 2. Per-node selection:
-//    The convolution has rank 4, uses f16, and has a dynamic batch.
+//    The convolution has rank 4, uses f16 or bf16, and has a dynamic batch.
 //    Its non-constant inputs and users pass is_byxf_onednn_conv_compatible().
 //    This check limits the risk of extra reorders and slower kernels in adjacent nodes.
 //    Its static parameters match an entry in dynamic_batch_byxf_conv_shapes.
@@ -1247,8 +1247,9 @@ void layout_optimizer::set_onednn_dyn_conv_preferred_format(convolution_node& no
             return is_byxf_onednn_conv_compatible(user->type());
         });
     };
-    const bool dynamic_batch_byxf = rank == 4 && input_layout.data_type == data_types::f16 && output_layout.get_partial_shape()[0].is_dynamic() &&
-                                    byxf_compatible_neighbors() && is_dynamic_batch_byxf_shape_whitelisted(node);
+    const bool is_16bit_float_input = input_layout.data_type == data_types::f16 || input_layout.data_type == data_types::bf16;
+    const bool dynamic_batch_byxf = rank == 4 && is_16bit_float_input && output_layout.get_partial_shape()[0].is_dynamic() && byxf_compatible_neighbors() &&
+                                    is_dynamic_batch_byxf_shape_whitelisted(node);
 
     if (_optimization_attributes.byxf_onednn_convolution || dynamic_batch_byxf) {
         if (rank <= 4) {
@@ -1264,7 +1265,6 @@ void layout_optimizer::set_onednn_dyn_conv_preferred_format(convolution_node& no
     // Data type classification
     bool i8_u8_input = (input_layout.data_type == data_types::u8 || input_layout.data_type == data_types::i8);
     bool i8_u8_output = (output_layout.data_type == data_types::u8 || output_layout.data_type == data_types::i8);
-    bool is_fp16_input = (input_layout.data_type == data_types::f16);
     bool is_fp32_input = (input_layout.data_type == data_types::f32);
 
     // Helper functions to get appropriate formats based on rank
@@ -1303,14 +1303,11 @@ void layout_optimizer::set_onednn_dyn_conv_preferred_format(convolution_node& no
         if (output_channels > 0 && output_channels <= 16) {
             node.set_preferred_output_fmt(0, get_f_inner_planar_format(rank));
         }
-    } else if (is_fp16_input) {
-        // Set default formats for FP16 input
+    } else if (is_16bit_float_input) {
         node.set_preferred_input_fmt(0, get_fsv16_format(rank));
         node.set_preferred_output_fmt(0, get_fsv16_format(rank));
 
-        // Override with default planar format for small channels (<= 8).
-        // Matches oneDNN jit:ir small-channel threshold for FP16 (get_default_mad_block(f16) / 2 = 8),
-        // where fsv16 (aBcd16b) is rejected and falls back to ocl:ref:any.
+        // oneDNN jit:ir uses the same small-channel threshold for f16 and bf16.
         if (input_channels > 0 && input_channels <= 8) {
             node.set_preferred_input_fmt(0, format::get_default_format(rank));
         }
