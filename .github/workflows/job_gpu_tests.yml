@@ -39,6 +39,11 @@ on:
         type: boolean
         required: false
         default: false
+      python-version:
+        description: 'Python version to use for the tests'
+        type: string
+        required: false
+        default: '3.12'
 
 permissions: read-all
 
@@ -72,6 +77,17 @@ jobs:
       NEO_CACHE_DIR: /root/.cache/neo_compiler_cache 
       NEO_CACHE_MAX_SIZE: 10737418240 # 10GB
     steps:
+      - name: Update CA certificates
+        run: update-ca-certificates
+
+      - name: Fetch actions
+        uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
+        timeout-minutes: 15
+        with:
+          sparse-checkout: |
+            .github/actions
+          sparse-checkout-cone-mode: false
+          submodules: 'false'
 
       - name: Download OpenVINO artifacts (package)
         uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
@@ -95,16 +111,16 @@ jobs:
         timeout-minutes: 5
         run: clinfo
 
+      - name: Setup Python ${{ inputs.python-version }}
+        uses: ./.github/actions/setup_python
+        with:
+          version: ${{ inputs.python-version }}
+          set-pip-install-path: 'false'
+          self-hosted-runner: 'true'
+
       #
       # Samples
       #
-
-      # git and pip use the system CA bundle, so add the proxy root CA (mounted at
-      # /usr/local/share/ca-certificates) to it before accessing HTTPS,
-      # otherwise git fails with "server certificate verification failed".
-      - name: Add proxy CA certificate to system trust store
-        if: ${{ env.USE_SUITE_BATCHING == 'true' }}
-        run: update-ca-certificates
 
       - name: Clone test models
         if: ${{ inputs.test_type == 'unit' }}
