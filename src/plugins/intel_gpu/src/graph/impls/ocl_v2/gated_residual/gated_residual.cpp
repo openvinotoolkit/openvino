@@ -802,6 +802,7 @@ protected:
         // Gain chunks are independent of the norm: preload up to 16 (64 GRFs) while the row is still being reduced.
         jit.make("GR_GPF", desc->hidden_size <= 2560 ? std::min<size_t>(nch / s, 16) : 0);
         jit.make("GR_KPERM", m_decode && gr_decode_kperm(params) ? 1 : 0);
+        jit.make("GR_RBAR_FUSED_WRITE", desc->mode == gated_residual::Mode::WRITE_READ ? 1 : 0);
         return jit;
     }
 
@@ -817,10 +818,18 @@ protected:
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         using Idx = GrOp::ReadInputIdx;
-        return {gr_residual_arg(*params.typed_desc<gated_residual>()),
-                gr_input(Idx::NORM_WEIGHT),
-                gr_scratch(GatedResidualInternalBufIdx::RBAR),
-                gr_num_rows_arg()};
+        const auto desc = params.typed_desc<gated_residual>();
+        if (desc->mode == gated_residual::Mode::WRITE_READ) {
+            const size_t input_count = params.get_input_layout_size();
+            return {gr_input(Idx::RESIDUAL),
+                    gr_input(GrOp::sublayer_y_idx(desc->mode, input_count)),
+                    gr_input(GrOp::write_gate_idx(desc->mode, input_count)),
+                    gr_output(GrOp::residual_output_idx(desc->produce_write_gate)),
+                    gr_input(Idx::NORM_WEIGHT),
+                    gr_scratch(GatedResidualInternalBufIdx::RBAR),
+                    gr_num_rows_arg()};
+        }
+        return {gr_input(Idx::RESIDUAL), gr_input(Idx::NORM_WEIGHT), gr_scratch(GatedResidualInternalBufIdx::RBAR), gr_num_rows_arg()};
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -830,6 +839,12 @@ protected:
             }
             const auto desc = params.typed_desc<gated_residual>();
             const size_t num_rows = rows_of(params, *desc);
+            if (desc->mode == gated_residual::Mode::WRITE_READ) {
+                const size_t input_count = params.get_input_layout_size();
+                OPENVINO_ASSERT(params.get_input_layout(GrOp::sublayer_y_idx(desc->mode, input_count)).count() == num_rows * desc->hidden_size &&
+                                    params.get_input_layout(GrOp::write_gate_idx(desc->mode, input_count)).count() == num_rows * desc->hc_count,
+                                "[GPU][OCL] gated_residual (WRITE): sub-layer output and write gate must have one row per residual row");
+            }
             auto& wgs = kd.params.workGroups;
             // S subgroups per (branch, row) reduce the branch norm through SLM; one work-group per row.
             const size_t s = rbar_split(*desc, decode);
@@ -1423,7 +1438,7 @@ public:
             return {&gr_write};
         }
         auto stages = read_stages_for(params, rows);
-        if (desc->mode == gated_residual::Mode::WRITE_READ && !read_applies_write(params, rows)) {
+        if (desc->mode == gated_residual::Mode::WRITE_READ && !read_applies_write(params, rows) && !rbar_applies_write(params, rows)) {
             // R' = R + S_prev * Y is what the READ stages read
             stages.insert(stages.begin(), &gr_write);
         }
@@ -1433,6 +1448,17 @@ public:
     /// Whether the READ stages apply a WRITE_READ's WRITE themselves: the decode DOWN_PROJs that fold RBAR in.
     static bool read_applies_write(const RuntimeParams& params, size_t rows) {
         return can_use_dpas_gr_read(params) && (gr_gemv1(params, rows) || gr_fused_rbar(params, read_plan(params, rows)));
+    }
+
+    /// Whether the 3-dispatch READ pipeline's gr_rbar stage applies WRITE_READ's WRITE itself
+    /// (GR_RBAR_FUSED_WRITE), eliminating the separate gr_write dispatch and R' round-trip.
+    /// The gemv1 pair, the fused-RBAR DOWN_PROJ and the single-kernel READ do not run gr_rbar.
+    static bool rbar_applies_write(const RuntimeParams& params, size_t rows) {
+        if (!can_use_dpas_gr_read(params) || gr_gemv1(params, rows)) {
+            return false;
+        }
+        const auto p = read_plan(params, rows);
+        return !p.single && !gr_fused_rbar(params, p);
     }
 
     std::vector<Stage::Ptr*> read_stages_for(const RuntimeParams& params, size_t rows) {
