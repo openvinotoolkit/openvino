@@ -68,7 +68,7 @@ private:
     void* allocate(std::uint64_t bytes);
     void ensureUsable() const;
     void check(const StepInput& input, std::size_t n, std::size_t pos) const;
-    void evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count);
+    void launch(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count);
     void enterLongRope();
     void run(std::size_t kernel);
 

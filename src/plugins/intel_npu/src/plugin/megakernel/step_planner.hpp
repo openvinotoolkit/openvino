@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -12,21 +11,10 @@
 #include "megakernel/manifest/manifest.hpp"
 
 // What the pipeline of a model.json asks of the launches, with no knowledge of how a kernel finds its memory: how a
-// step is cut into launches, which kernel a launch takes and what the long-rope switch needs the session to remember.
-// Pure functions and plain state, so it is tested on the host and holds for any kernel contract.
+// request is cut into chunks, which kernel a launch takes and what the long-rope switch needs the session to remember.
+// Pure functions and plain state, so it is tested on the host.
 
 namespace intel_npu::megakernel {
-
-// A step of `n` tokens that asks for the logits of its last token, cut into launches.
-struct StepPlan {
-    struct Part {
-        std::size_t first = 0;  // the token the launch starts at
-        std::size_t count = 0;
-        bool logits = false;  // the launch writes the logits of its last token
-    };
-    std::array<Part, 2> parts;
-    std::size_t size = 0;
-};
 
 // A request of `n` tokens cut into launches of at most `chunk` tokens (a launch of tens of seconds hangs the device):
 // calls `launch(first, count, last)` for each; only the `last` one is the step that may have the logits.
@@ -37,11 +25,6 @@ void forEachChunk(std::size_t n, std::size_t chunk, Launch&& launch) {
         launch(first, count, first + count == n);
     }
 }
-
-// One launch, or (pipeline.prefill_kv_only: the prefill kernel only fills the state and returns no logits, whether or
-// not the layers share a KV cache) the first n - 1 tokens through the prefill kernel and the last one, which has the
-// logits, through decode.
-StepPlan planStep(std::size_t n, bool wantLogits, bool prefillKvOnly);
 
 // The kernel a launch of `n` tokens at `pos` takes: decode for one token (the alternative decode kernel from
 // pipeline.decode_alt.from on), else prefill.

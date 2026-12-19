@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// What the pipeline asks of the launches (step_planner.hpp): how a step is cut, which kernel a launch takes and the
+// What the pipeline asks of the launches (step_planner.hpp): how a request is cut, which kernel a launch takes and the
 // long-rope bookkeeping. Pure host code.
 
 #include "megakernel/step_planner.hpp"
@@ -13,21 +13,6 @@
 
 namespace intel_npu::megakernel {
 namespace {
-
-TEST(MegakernelStepPlanner, OneLaunchWhenThePrefillKernelWritesLogits) {
-    const auto plan = planStep(7, true, false);
-    ASSERT_EQ(plan.size, 1u);
-    EXPECT_EQ(plan.parts[0].first, 0u);
-    EXPECT_EQ(plan.parts[0].count, 7u);
-    EXPECT_TRUE(plan.parts[0].logits);
-}
-
-TEST(MegakernelStepPlanner, StateOnlyStepHasNoLogits) {
-    const auto plan = planStep(7, false, true);
-    ASSERT_EQ(plan.size, 1u);
-    EXPECT_EQ(plan.parts[0].count, 7u);
-    EXPECT_FALSE(plan.parts[0].logits);
-}
 
 TEST(MegakernelStepPlanner, ARequestIsCutIntoChunksAndOnlyTheLastMayHaveLogits) {
     struct Chunk {
@@ -47,24 +32,6 @@ TEST(MegakernelStepPlanner, ARequestIsCutIntoChunksAndOnlyTheLastMayHaveLogits) 
     EXPECT_EQ(chunks(3, 4), (V{{0, 3, 1}}));
     EXPECT_EQ(chunks(1, 4), (V{{0, 1, 1}}));
     EXPECT_TRUE(chunks(0, 4).empty());
-}
-
-TEST(MegakernelStepPlanner, PrefillKvOnlySendsTheLastTokenThroughDecode) {
-    const auto plan = planStep(7, true, true);
-    ASSERT_EQ(plan.size, 2u);
-    EXPECT_EQ(plan.parts[0].first, 0u);
-    EXPECT_EQ(plan.parts[0].count, 6u);
-    EXPECT_FALSE(plan.parts[0].logits);
-    EXPECT_EQ(plan.parts[1].first, 6u);
-    EXPECT_EQ(plan.parts[1].count, 1u);
-    EXPECT_TRUE(plan.parts[1].logits);
-}
-
-TEST(MegakernelStepPlanner, PrefillKvOnlyKeepsASingleTokenStepWhole) {
-    const auto plan = planStep(1, true, true);
-    ASSERT_EQ(plan.size, 1u);
-    EXPECT_EQ(plan.parts[0].count, 1u);
-    EXPECT_TRUE(plan.parts[0].logits);
 }
 
 TEST(MegakernelStepPlanner, PicksDecodeForOneTokenAndPrefillForMore) {

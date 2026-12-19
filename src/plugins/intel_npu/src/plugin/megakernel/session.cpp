@@ -140,24 +140,21 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
 
 void Session::fill(const StepInput& input, std::size_t n, std::size_t pos) {
     check(input, n, pos);
-    evaluate(input, n, pos, nullptr, 0);
+    launch(input, n, pos, nullptr, 0);
 }
 
 void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
     check(input, n, pos);
     OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");
-    const auto plan = planStep(n, true, manifest().prefillKvOnly);
-    for (std::size_t i = 0; i < plan.size; ++i) {
-        const auto& part = plan.parts[i];
-        evaluate(input.from(part.first, manifest().embedWidth),
-                 part.count,
-                 pos + part.first,
-                 part.logits ? logits : nullptr,
-                 part.logits ? count : 0);
+    if (n > 1 && manifest().prefillKvOnly) {  // the prefill kernel returns no logits: the last token goes through decode
+        launch(input, n - 1, pos, nullptr, 0);
+        launch(input.from(n - 1, manifest().embedWidth), 1, pos + n - 1, logits, count);
+        return;
     }
+    launch(input, n, pos, logits, count);
 }
 
-void Session::evaluate(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
+void Session::launch(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
     expectLength(pos + n);
     const std::size_t kernel = pickKernel(manifest(), n, pos);
     m_contract->prepare(kernel, input, n, pos, logits != nullptr);
