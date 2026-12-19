@@ -19,10 +19,12 @@ set(SNIPPETS_TESTS_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowered/pass/pass_pipeline.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowered/pass/serialize_data_flow.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowered/pass/set_buffer_reg_group.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/lowered/pass/solve_buffer_memory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowered/pass/split_loops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lowering_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/canonicalization.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/collapse_subgraph.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/defer_softmax_normalization.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/fake_quantize_decomposition_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/fuse_transpose_brgemm.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/gated_mlp_tokenization.cpp

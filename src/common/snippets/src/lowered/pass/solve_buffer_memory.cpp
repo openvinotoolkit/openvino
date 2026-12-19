@@ -21,6 +21,7 @@
 #include "snippets/lowered/expression.hpp"
 #include "snippets/lowered/expressions/buffer_expression.hpp"
 #include "snippets/lowered/linear_ir.hpp"
+#include "snippets/lowered/loop_manager.hpp"
 #include "snippets/op/loop.hpp"
 #include "snippets/utils/utils.hpp"
 
@@ -96,7 +97,21 @@ std::vector<ov::MemorySolver::Box> SolveBufferMemory::init_boxes(const Buffers& 
         const auto& buffer_ins = buffer_expr->get_input_port_connectors();
         for (const auto& buffer_in : buffer_ins) {
             const auto& source = buffer_in->get_source();
-            e_start = casted_execution_number(source.get_expr());
+            const auto& source_expr = source.get_expr();
+            e_start = casted_execution_number(source_expr);
+
+            // A Buffer filled from inside a Loop it is not part of is written on every iteration of that Loop, so it
+            // is live from the Loop's first iteration rather than from the position of its producer in the body.
+            // The reading side needs nothing: the LoopEnd of a Loop that reads the Buffer is one of its consumers.
+            const auto& source_loops = source_expr->get_loop_ids();
+            const auto& buffer_loops = buffer_expr->get_loop_ids();
+            const auto outermost = std::find_if(source_loops.cbegin(), source_loops.cend(), [&](size_t loop_id) {
+                return std::find(buffer_loops.cbegin(), buffer_loops.cend(), loop_id) == buffer_loops.cend();
+            });
+            if (outermost != source_loops.cend()) {
+                const auto loop_begin = linear_ir.get_loop_manager()->get_loop_bounds(linear_ir, *outermost).first;
+                e_start = std::min(e_start, casted_execution_number(*loop_begin));
+            }
 
             const auto buffer_siblings = buffer_in->get_consumers();
             for (const auto& sibling : buffer_siblings) {
