@@ -3932,3 +3932,352 @@ TEST(qsa_ops_perf_sweep, DISABLED_pair) {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// DSA k-pool mode of the dense indexer (QSAIndexer::Config::dsa_kpool)
+// ---------------------------------------------------------------------------
+namespace {
+
+/// One batch row of a DSA call: `past` tokens are already in the state, `q_len` tokens are new.
+struct dsa_row {
+    size_t past = 0;
+    std::vector<float> query;        // [q_len, Hiq, Di], used as given
+    std::vector<float> raw;          // [q_len, 2 * Di], rows [key | gate]
+    std::vector<float> weights;      // [q_len, Hiq]
+    std::vector<float> past_blocks;  // [past / r, Di], keys of the cached complete blocks
+    std::vector<float> past_raw;     // [past % r, 2 * Di], staged rows of the incomplete block
+};
+
+/// Reference of the gated pooling: per channel c, sum_s softmax_s(gate[s][c] + ape[c][s]) * key[s][c].
+std::vector<float> dsa_pool(const std::vector<const float*>& rows, const std::vector<float>& ape, size_t Di, size_t r) {
+    std::vector<float> out(Di);
+    for (size_t c = 0; c < Di; c++) {
+        double mx = -std::numeric_limits<double>::infinity();
+        for (size_t s = 0; s < r; s++) {
+            mx = std::max(mx, static_cast<double>(rows[s][Di + c]) + ape[c * r + s]);
+        }
+        double num = 0.0, den = 0.0;
+        for (size_t s = 0; s < r; s++) {
+            const double e = std::exp(static_cast<double>(rows[s][Di + c]) + ape[c * r + s] - mx);
+            num += e * rows[s][c];
+            den += e;
+        }
+        out[c] = static_cast<float>(ov::float16(static_cast<float>(num / den)));
+    }
+    return out;
+}
+
+/// Runs one dense DSA call of rows with a common `q_len` and checks the block keys, the staged rows and the
+/// selections against the reference: score(block) = sum_h weights[h] * max(0, q[h] . key(block)).
+void run_dsa_dense_test(size_t Hiq, size_t Di, size_t block_topk, const std::vector<size_t>& pasts, size_t q_len) {
+    if (!qsa_ops_available()) {
+        GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
+    }
+    using Out = ov::op::internal::QSAIndexer::OutputIdx;
+    constexpr size_t r = 4;
+    const size_t batch = pasts.size();
+    const size_t W = 2 * Di;
+    auto& engine = get_test_engine();
+
+    const auto values = [](size_t count, uint32_t seed, float scale) {
+        auto v = lcg_vec(count, seed, scale);
+        quantize_f16(v);
+        return v;
+    };
+    const auto ape = values(Di * r, 11, 2.0f);
+    std::vector<dsa_row> rows(batch);
+    size_t cap = 1;
+    for (size_t b = 0; b < batch; b++) {
+        auto& row = rows[b];
+        const auto seed = static_cast<uint32_t>(100 * (b + 1));
+        row.past = pasts[b];
+        row.query = values(q_len * Hiq * Di, seed + 1, 1.0f);
+        row.raw = values(q_len * W, seed + 2, 2.0f);
+        row.weights = values(q_len * Hiq, seed + 3, 1.0f);  // both signs
+        row.past_blocks = values((row.past / r) * Di, seed + 4, 1.0f);
+        row.past_raw = values((row.past % r) * W, seed + 5, 2.0f);
+        cap = std::max(cap, (row.past + q_len) / r);
+    }
+
+    std::vector<float> index_query, raw_keys, weights, cache(batch * cap * Di, 0.0f), raw_state(batch * (r - 1) * W, 0.0f);
+    std::vector<int32_t> key_length;
+    for (size_t b = 0; b < batch; b++) {
+        const auto& row = rows[b];
+        append(index_query, row.query);
+        append(raw_keys, row.raw);
+        append(weights, row.weights);
+        std::copy(row.past_blocks.begin(), row.past_blocks.end(), cache.begin() + b * cap * Di);
+        std::copy(row.past_raw.begin(), row.past_raw.end(), raw_state.begin() + b * (r - 1) * W);
+        key_length.push_back(static_cast<int32_t>(row.past + q_len));
+    }
+
+    ov::op::internal::QSAIndexer::Config cfg;
+    cfg.key_block_size = r;
+    cfg.block_topk = block_topk;
+    cfg.num_selection_heads = 1;
+    cfg.indexer_rotary_dim = 0;
+    cfg.indexer_head_dim = Di;
+    cfg.scale = 1.0f;
+    cfg.query_norm = false;
+    cfg.query_rope = false;
+    cfg.dsa_kpool = true;
+
+    const auto B = I(batch);
+    const auto q = I(q_len);
+    const std::vector<float> ones(Di, 1.0f);
+    topology topo;
+    topo.add(input_layout("index_query", layout{{B, q, I(Hiq), I(Di)}, data_types::f16, format::bfyx}));
+    topo.add(input_layout("raw_index_keys", layout{{B, q, 1, I(W)}, data_types::f16, format::bfyx}));
+    // DSA has no RoPE: the cos / sin rows and the incomplete RoPE row are zero-size.
+    topo.add(input_layout("rope_cos", layout{{B, q, 0}, data_types::f16, format::bfyx}));
+    topo.add(input_layout("rope_sin", layout{{B, q, 0}, data_types::f16, format::bfyx}));
+    topo.add(data("key_length", make_i32(engine, {B}, key_length)));
+    topo.add(data("q_norm", make_f16(engine, {I(Di)}, ones)));
+    topo.add(data("k_norm", make_f16(engine, {I(Di)}, ones)));
+    topo.add(input_layout("block_index_keys_cache", layout{{B, 1, I(cap), I(Di)}, data_types::f16, format::bfyx}));
+    topo.add(input_layout("raw_state", layout{{B, 1, I(r - 1), I(W)}, data_types::f16, format::bfyx}));
+    topo.add(input_layout("rope_state", layout{{B, 0}, data_types::f16, format::bfyx}));
+    topo.add(data("pool_ape", make_f16(engine, {I(Di), I(r)}, ape)));
+    topo.add(input_layout("head_weights", layout{{B, q, I(Hiq)}, data_types::f16, format::bfyx}));
+    static_assert(DenseIdxIn::COUNT_DSA == 12, "keep the test input order in sync with QSAIndexer::InputIdx");
+    topo.add(qsa_indexer("indexer",
+                         {input_info("index_query"),
+                          input_info("raw_index_keys"),
+                          input_info("rope_cos"),
+                          input_info("rope_sin"),
+                          input_info("key_length"),
+                          input_info("q_norm"),
+                          input_info("k_norm"),
+                          input_info("block_index_keys_cache"),
+                          input_info("raw_state"),
+                          input_info("rope_state"),
+                          input_info("pool_ape"),
+                          input_info("head_weights")},
+                         cfg));
+    auto net = make_network(engine, topo, false);
+    const auto empty = [&](const ov::PartialShape& shape) {
+        return engine.allocate_memory(layout{shape, data_types::f16, format::bfyx});
+    };
+    net->set_input_data("index_query", make_f16(engine, {B, q, I(Hiq), I(Di)}, index_query));
+    net->set_input_data("raw_index_keys", make_f16(engine, {B, q, 1, I(W)}, raw_keys));
+    net->set_input_data("rope_cos", empty({B, q, 0}));
+    net->set_input_data("rope_sin", empty({B, q, 0}));
+    net->set_input_data("block_index_keys_cache", make_f16(engine, {B, 1, I(cap), I(Di)}, cache));
+    net->set_input_data("raw_state", make_f16(engine, {B, 1, I(r - 1), I(W)}, raw_state));
+    net->set_input_data("rope_state", empty({B, 0}));
+    net->set_input_data("head_weights", make_f16(engine, {B, q, I(Hiq)}, weights));
+    net->execute();
+    // The test config may use an out-of-order queue: wait for every kernel before reading back.
+    net->get_stream().finish();
+
+    auto indexer = net->get_primitive("indexer");
+    const auto sel = read_i32(indexer->output_memory_ptr(Out::SELECTED_BLOCK_INDICES));
+    const auto count = read_i32(indexer->output_memory_ptr(Out::SELECTED_BLOCK_COUNT));
+    const auto summary = read_f16(indexer->output_memory_ptr(Out::BLOCK_INDEX_KEYS_CACHE));
+    const auto staged = read_f16(indexer->output_memory_ptr(Out::PAST_INCOMPLETE_RAW_K));
+    ASSERT_GE(sel.size(), batch * q_len * block_topk);
+    ASSERT_GE(count.size(), batch * q_len);
+    ASSERT_GE(summary.size(), batch * cap * Di);
+    ASSERT_GE(staged.size(), batch * (r - 1) * W);
+
+    for (size_t b = 0; b < batch; b++) {
+        const auto& row = rows[b];
+        const size_t total = row.past + q_len;
+        const size_t past_blocks = row.past / r;
+        SCOPED_TRACE("row " + std::to_string(b) + " past=" + std::to_string(row.past) + " q_len=" + std::to_string(q_len));
+        // Token p: a staged row of the incomplete past block, or a new row.
+        const auto token = [&](size_t p) {
+            return p < row.past ? row.past_raw.data() + (p - past_blocks * r) * W : row.raw.data() + (p - row.past) * W;
+        };
+
+        // Block keys: the cached ones are kept as they are, the ones completed by this call are pooled.
+        std::vector<std::vector<float>> keys(total / r);
+        size_t mismatches = 0;
+        for (size_t blk = 0; blk < total / r; blk++) {
+            if (blk < past_blocks) {
+                keys[blk].assign(row.past_blocks.begin() + blk * Di, row.past_blocks.begin() + (blk + 1) * Di);
+            } else {
+                keys[blk] = dsa_pool({token(blk * r), token(blk * r + 1), token(blk * r + 2), token(blk * r + 3)}, ape, Di, r);
+            }
+            for (size_t c = 0; c < Di; c++) {
+                const float got = summary[(b * cap + blk) * Di + c];
+                const float expected = keys[blk][c];
+                const bool ok = blk < past_blocks ? got == expected : std::fabs(got - expected) <= 1e-2f + 1e-2f * std::fabs(expected);
+                if (!ok && mismatches++ < 8) {
+                    ADD_FAILURE() << "block key[" << blk << "][" << c << "] gpu=" << got << " ref=" << expected;
+                }
+            }
+        }
+
+        // The incomplete block: every token of it, key and gate halves, at slot p % r.
+        for (size_t p = (total / r) * r; p < total; p++) {
+            for (size_t i = 0; i < W; i++) {
+                const float got = staged[(b * (r - 1) + p % r) * W + i];
+                if (got != token(p)[i] && mismatches++ < 8) {
+                    ADD_FAILURE() << "staged token " << p << "[" << i << "] gpu=" << got << " ref=" << token(p)[i];
+                }
+            }
+        }
+        EXPECT_EQ(mismatches, 0u);
+
+        // Selections: the top blocks among the complete ones up to each query position, by the weighted ReLU score.
+        for (size_t l = 0; l < q_len; l++) {
+            const size_t visible = (row.past + l + 1) / r;
+            const size_t expected_count = std::min(block_topk, visible);
+            ASSERT_EQ(static_cast<size_t>(count[b * q_len + l]), expected_count) << "l=" << l;
+            if (expected_count == 0) {
+                continue;
+            }
+            std::vector<float> score(visible, 0.0f);
+            for (size_t blk = 0; blk < visible; blk++) {
+                double total_score = 0.0;
+                for (size_t h = 0; h < Hiq; h++) {
+                    double dot = 0.0;
+                    for (size_t c = 0; c < Di; c++) {
+                        dot += static_cast<double>(row.query[(l * Hiq + h) * Di + c]) * keys[blk][c];
+                    }
+                    total_score += dot > 0.0 ? dot * row.weights[l * Hiq + h] : 0.0;
+                }
+                score[blk] = static_cast<float>(total_score);
+            }
+            auto sorted = score;
+            std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+            const float kth = sorted[expected_count - 1];
+            const float tol = 1e-2f * std::max(1.0f, std::fabs(kth));
+            std::set<int32_t> seen;
+            for (size_t i = 0; i < expected_count; i++) {
+                const int32_t blk = sel[(b * q_len + l) * block_topk + i];
+                ASSERT_GE(blk, 0) << "l=" << l << " i=" << i;
+                ASSERT_LT(static_cast<size_t>(blk), visible) << "l=" << l << " selected a block that is not complete yet";
+                ASSERT_TRUE(seen.insert(blk).second) << "l=" << l << " selected block " << blk << " twice";
+                EXPECT_GE(score[blk], kth - tol) << "l=" << l << " block " << blk << " is not in the top-" << expected_count;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(qsa_ops_gpu_test, dsa_paged_decode_completes_partial_block_on_remapped_page) {
+    if (!qsa_ops_available()) {
+        GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
+    }
+    auto& engine = get_test_engine();
+    constexpr size_t D = 16, W = 2 * D, H = 4, r = 4, page = 16, spp = page / r, tokens = page + r;
+    const std::vector<int32_t> pages{1, 0};
+    auto raw_cache = make_f16(engine, {2, 1, page, W}, std::vector<float>(2 * page * W, -1.f));
+    auto summaries = make_f16(engine, {2, 1, spp, D}, std::vector<float>(2 * spp * D, -1.f));
+    std::vector<float> raw(tokens * W), ape(D * r);
+    for (size_t c = 0; c < D; ++c) {
+        ape[c * r + 1] = 0.5f;
+        for (size_t p = 0; p < tokens; ++p) {
+            // Opposite slopes on the two scored channels. Every input is exactly representable in f16.
+            raw[p * W + c] = static_cast<float>(c == 1 ? tokens - p : p) / 8.f;
+            raw[p * W + D + c] = static_cast<float>((p + c) % r) / 2.f;
+        }
+    }
+    ov::op::internal::PagedQSAIndexer::Config cfg;
+    cfg.key_block_size = r;
+    cfg.block_topk = 2;
+    cfg.indexer_head_dim = D;
+    cfg.scale = 1.f;
+    cfg.query_norm = false;
+    cfg.query_rope = false;
+    cfg.dsa_kpool = true;
+
+    // Reuse the same device caches. Decode must read the last three prefill rows from physical page zero.
+    for (const size_t past : {size_t{0}, tokens - 1}) {
+        const size_t n = past ? 1 : tokens - 1;
+        const auto q = I(n);
+        std::vector<float> query(n * H * D), weights(n * H);
+        for (size_t i = 0; i < n; ++i) {
+            query[i * H * D] = query[(i * H + 1) * D + 1] = 1.f;
+            weights[i * H] = past ? 2.f : 0.25f;
+            weights[i * H + 1] = past ? 0.25f : 2.f;
+        }
+        topology topo;
+        std::vector<input_info> args;
+        std::vector<std::pair<primitive_id, memory::ptr>> bindings;
+        const auto bind_input = [&](const primitive_id& id, const memory::ptr& mem) {
+            topo.add(input_layout(id, mem->get_layout()));
+            args.emplace_back(id);
+            bindings.emplace_back(id, mem);
+        };
+        const auto empty = [&](const ov::PartialShape& shape) {
+            return engine.allocate_memory(layout{shape, data_types::f16, format::bfyx});
+        };
+        bind_input("index_query", make_f16(engine, {q, H * D}, query));
+        bind_input("raw_index_keys", make_f16(engine, {q, W}, std::vector<float>(raw.begin() + past * W, raw.begin() + (past + n) * W)));
+        bind_input("rope_cos", empty({q, 0}));
+        bind_input("rope_sin", empty({q, 0}));
+        bind_input("q_norm", make_f16(engine, {D}, std::vector<float>(D, 1.f)));
+        bind_input("k_norm", make_f16(engine, {D}, std::vector<float>(D, 1.f)));
+        bind_input("past_lens", make_i32(engine, {1}, {static_cast<int32_t>(past)}));
+        bind_input("subsequence_begins", make_i32(engine, {2}, {0, static_cast<int32_t>(n)}));
+        bind_input("block_indices", make_i32(engine, {2}, pages));
+        bind_input("block_indices_begins", make_i32(engine, {2}, {0, 2}));
+        bind_input("raw_k_cache", raw_cache);
+        bind_input("rope_cache", empty({2, spp, 0}));
+        bind_input("block_index_keys_cache", summaries);
+        bind_input("pool_ape", make_f16(engine, {D, r}, ape));
+        bind_input("head_weights", make_f16(engine, {q, H}, weights));
+        ASSERT_EQ(args.size(), PagedIn::COUNT_DSA);
+        topo.add(paged_qsa_indexer("indexer", args, cfg));
+        auto net = make_network(engine, topo, false);
+        for (const auto& [id, mem] : bindings) {
+            net->set_input_data(id, mem);
+        }
+        net->execute();
+        net->get_stream().finish();
+        const auto cached = read_f16(raw_cache);
+        const auto pooled = read_f16(summaries);
+        const auto indexer = net->get_primitive("indexer");
+        const auto sel = read_i32(indexer->output_memory_ptr(0));
+        const auto counts = read_i32(indexer->output_memory_ptr(1));
+        ASSERT_GE(cached.size(), 2 * page * W);
+        ASSERT_GE(pooled.size(), 2 * spp * D);
+        ASSERT_GE(sel.size(), n * cfg.block_topk);
+        ASSERT_GE(counts.size(), n);
+        for (size_t p = 0; p < past + n; ++p) {
+            const size_t slot = pages[p / page] * page + p % page;
+            for (size_t c = 0; c < W; ++c) {
+                ASSERT_EQ(cached[slot * W + c], raw[p * W + c]) << "token " << p << " channel " << c;
+            }
+        }
+        for (size_t b = 0; b < (past + n) / r; ++b) {
+            const auto row = raw.data() + b * r * W;
+            const auto expected = dsa_pool({row, row + W, row + 2 * W, row + 3 * W}, ape, D, r);
+            const size_t slot = pages[b / spp] * spp + b % spp;
+            for (size_t c = 0; c < D; ++c) {
+                EXPECT_NEAR(pooled[slot * D + c], expected[c], 0.003f) << "block " << b << " channel " << c;
+            }
+        }
+        // Prefill favors the decreasing channel (earliest blocks), decode the increasing one (latest blocks).
+        for (size_t i = 0; i < n; ++i) {
+            const size_t visible = (past + i + 1) / r;
+            const auto count = std::min(visible, cfg.block_topk);
+            ASSERT_EQ(counts[i], static_cast<int32_t>(count));
+            std::set<int32_t> expected;
+            for (size_t j = 0; j < count; ++j) {
+                expected.insert(static_cast<int32_t>(past ? visible - 1 - j : j));
+            }
+            const auto first = sel.begin() + i * cfg.block_topk;
+            EXPECT_EQ(std::set<int32_t>(first, first + count), expected) << "token " << past + i;
+        }
+    }
+}
+
+// A decode step that completes a block from three staged rows and the new one, next to a row that only stages.
+TEST(qsa_ops_gpu_test, dsa_dense_decode_pools_staged_and_new_rows) {
+    run_dsa_dense_test(4, 16, 2, {11, 13}, 1);
+}
+
+// A prefill from an empty state: every block is pooled from new rows, the tail is staged.
+TEST(qsa_ops_gpu_test, dsa_dense_prefill_matches_reference) {
+    run_dsa_dense_test(4, 16, 2, {0}, 22);
+}
+
+// A continuation that keeps cached block keys, completes the staged block and stages a new tail; wide heads.
+TEST(qsa_ops_gpu_test, dsa_dense_continuation_wide_heads_matches_reference) {
+    run_dsa_dense_test(4, 128, 3, {9, 18}, 9);
+}

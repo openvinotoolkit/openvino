@@ -53,6 +53,7 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/depth_to_space.cpp
     ${CMAKE_CURRENT_LIST_DIR}/detection_output.cpp
     ${CMAKE_CURRENT_LIST_DIR}/divide.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/dsa_prepare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dyn_reshape.cpp
     ${CMAKE_CURRENT_LIST_DIR}/einsum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/elu.cpp
