@@ -11,15 +11,24 @@
 #include <utility>
 
 #include "cpu_parallel.hpp"
+#include "cpu_types.h"
 #include "memory_desc/blocked_memory_desc.h"
+#include "memory_desc/cpu_memory_desc.h"
+#include "nodes/executors/executor.hpp"
+#include "nodes/executors/executor_config.hpp"
+#include "nodes/executors/memory_arguments.hpp"
+#include "nodes/executors/pooling.hpp"
+#include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
+#include "openvino/core/type/element_type.hpp"
+#include "openvino/op/util/attr_types.hpp"
 
 namespace ov::intel_cpu {
 namespace {
 
 bool isPlanarF32(const MemoryDesc& desc) {
     const auto* blocked = dynamic_cast<const BlockedMemoryDesc*>(&desc);
-    return blocked && desc.getPrecision() == ov::element::f32 && desc.getShape().getRank() == 4 &&
+    return blocked != nullptr && desc.getPrecision() == ov::element::f32 && desc.getShape().getRank() == 4 &&
            blocked->getOrder() == VectorDims{0, 1, 2, 3};
 }
 
@@ -78,7 +87,7 @@ public:
           m_parallel(context->getCpuParallel()) {}
 
     bool update(const MemoryArgs& memory) override {
-        if (memory.size() != 2 || !memory.count(ARG_SRC) || !memory.count(ARG_DST) ||
+        if (memory.size() != 2 || !memory.contains(ARG_SRC) || !memory.contains(ARG_DST) ||
             !supportsAttrs(m_runtime->attrs)) {
             return false;
         }
@@ -92,10 +101,7 @@ public:
         }
         const auto& in = src->getStaticDims();
         const auto& out = dst->getStaticDims();
-        if (in[0] != out[0] || in[1] != out[1]) {
-            return false;
-        }
-        return true;
+        return in[0] == out[0] && in[1] == out[1];
     }
 
     void execute(const MemoryArgs& memory) override {
@@ -135,7 +141,7 @@ public:
     }
 
     // This executor has no graph scratchpad or NUMA-owned memory to migrate.
-    void moveMemToNumaNode(int) override {}
+    void moveMemToNumaNode(int /*numaID*/) override {}
 
     [[nodiscard]] impl_desc_type implType() const override {
         return impl_desc_type::ref_any;
@@ -151,12 +157,12 @@ private:
 bool supportsRefPooling(const executor::Config<PoolingExecutorAttrs>& config) {
     const auto& descs = config.descs;
     return config.attrs.runtime && config.attrs.runtime->requestedImpl == impl_desc_type::ref_any &&
-           supportsAttrs(config.attrs.runtime->attrs) && descs.size() == 2 && descs.count(ARG_SRC) &&
-           descs.count(ARG_DST) && isPlanarF32(*descs.at(ARG_SRC)) && isPlanarF32(*descs.at(ARG_DST));
+           supportsAttrs(config.attrs.runtime->attrs) && descs.size() == 2 && descs.contains(ARG_SRC) &&
+           descs.contains(ARG_DST) && isPlanarF32(*descs.at(ARG_SRC)) && isPlanarF32(*descs.at(ARG_DST));
 }
 
 ExecutorPtr makeRefPoolingExecutor(const PoolingExecutorAttrs& attrs,
-                                   const MemoryArgs&,
+                                   const MemoryArgs& /*memory*/,
                                    const ExecutorContext::CPtr& context) {
     return std::make_shared<RefPoolingExecutor>(attrs.runtime, context);
 }

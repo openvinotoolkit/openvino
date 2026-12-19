@@ -9,22 +9,36 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <oneapi/dnnl/dnnl.hpp>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
-#include "cpu_memory.h"
+#include "cpu_types.h"
 #include "dnnl_extension_utils.h"
 #include "fake_quantize.h"
+#include "graph_context.h"
+#include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "memory_desc/dnnl_blocked_memory_desc.h"
 #include "node.h"
 #include "nodes/common/blocked_desc_creator.h"
 #include "nodes/executors/dnnl/dnnl_pooling.hpp"
+#include "nodes/executors/executor.hpp"
 #include "nodes/executors/executor_factory.hpp"
+#include "nodes/executors/memory_arguments.hpp"
+#include "nodes/executors/pooling.hpp"
+#include "nodes/node_config.h"
+#include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
+#include "openvino/core/node.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/core/type.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/max_pool.hpp"
+#include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
 #include "openvino/op/util/max_pool_base.hpp"
 #include "post_ops.hpp"
@@ -33,6 +47,10 @@
 #include "utils/general_utils.h"
 
 #if defined(OV_CPU_WITH_ACL)
+#    include <arm_compute/core/CoreTypes.h>
+#    include <arm_compute/core/TensorInfo.h>
+#    include <arm_compute/core/Types.h>
+
 #    include "nodes/executors/acl/acl_pooling.hpp"
 #    include "nodes/executors/acl/acl_utils.hpp"
 #    include "nodes/executors/common/common_utils.hpp"
@@ -144,18 +162,16 @@ bool Pooling::canFusePooling([[maybe_unused]] ov::element::Type dstType,
                              [[maybe_unused]] const std::vector<float>& outputScale,
                              [[maybe_unused]] const std::vector<float>& outputShift) const {
     // Dilated pooling is not supported by the x64 JIT; its oneDNN reference path applies AvgPool FQ twice.
-    if (std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](ptrdiff_t d) {
-            return d != 1;
-        })) {
-        return false;
-    }
+    const bool unitDilation = std::all_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](ptrdiff_t d) {
+        return d == 1;
+    });
 #if defined(OV_CPU_WITH_ACL)
     const auto srcPrecision = getOriginalInputPrecisionAtPort(0);
-    return !promoteAvgPool(poolingAttrs, srcPrecision) &&
+    return unitDilation && !promoteAvgPool(poolingAttrs, srcPrecision) &&
            supportsAclProposal(selectionInput(), srcPrecision, dstType) && perTensor &&
            canFoldFakeQuantizeOutputShift(outputScale, outputShift);
 #else
-    return true;
+    return unitDilation;
 #endif
 }
 
@@ -369,7 +385,7 @@ std::vector<Pooling::PoolingDescriptor> Pooling::discoverDnnl(const Shape& dummy
                   impl_type_to_string(implPriorities.front()));
     }
 #endif
-    for (auto it = begin; it != end; ++it) {
+    for (const auto* it = begin; it != end; ++it) {
         MemoryDescArgs seed{{ARG_SRC, std::make_shared<DnnlBlockedMemoryDesc>(inputShape, srcType, *it)},
                             {ARG_DST, std::make_shared<DnnlBlockedMemoryDesc>(outputShapes.front(), dstType, *it)}};
         dnnl::primitive_desc pd = makeDnnlDescriptor(seed, dummyInput, effective);

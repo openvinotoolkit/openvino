@@ -13,6 +13,7 @@
 #include "cpu_types.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "nodes/executors/executor.hpp"
+#include "nodes/executors/executor_config.hpp"
 #include "nodes/executors/pooling.hpp"
 
 namespace arm_compute {
@@ -31,11 +32,13 @@ public:
     void execute(const MemoryArgs& memory) override;
 
     // This executor has no graph scratchpad or NUMA-owned memory to migrate.
-    void moveMemToNumaNode(int) override {}
+    void moveMemToNumaNode(int /*numaID*/) override {}
 
     [[nodiscard]] impl_desc_type implType() const override {
         return impl_desc_type::acl;
     }
+
+    static bool supports(const executor::Config<PoolingExecutorAttrs>& config);
 
     static bool isSupported(const PoolingAttrs& poolingAttrs,
                             const std::vector<MemoryDescPtr>& srcDescs,

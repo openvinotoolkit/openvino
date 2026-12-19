@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <oneapi/dnnl/dnnl.hpp>
 #include <optional>
 #include <string>
 #include <vector>
@@ -15,7 +16,7 @@
 #include "node.h"
 #include "nodes/executors/pooling.hpp"
 #include "nodes/node_config.h"
-#include "oneapi/dnnl/dnnl.hpp"
+#include "onednn/iml_type_mapper.h"
 #include "openvino/core/node.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -50,7 +51,7 @@ private:
     // Graph copies retain the PortDesc objects until finalization, even when graph filtering compacts its list.
     struct PoolingDescriptor {
         NodeConfig config;
-        impl_desc_type requestedImpl;
+        impl_desc_type requestedImpl = impl_desc_type::undef;
     };
 
     static bool supportsPoolingIndicesKernel(const ov::Shape& kernel);

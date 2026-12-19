@@ -2,19 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <memory>
 #include <vector>
 
 #include "memory_desc/cpu_memory_desc.h"
 #include "nodes/executors/dnnl/dnnl_pooling.hpp"
+#include "nodes/executors/executor.hpp"
 #include "nodes/executors/executor_config.hpp"
 #include "nodes/executors/executor_implementation.hpp"
 #include "nodes/executors/implementations.hpp"
+#include "nodes/executors/memory_arguments.hpp"
 #include "nodes/executors/pooling.hpp"
 #include "nodes/executors/ref/ref_pooling.hpp"
 #include "utils/arch_macros.h"
 
 #if defined(OV_CPU_WITH_ACL)
+#    include <memory>
+
 #    include "nodes/executors/acl/acl_pooling.hpp"
 #endif
 
@@ -30,27 +33,10 @@ bool isDnnlDescriptor(const MemoryDesc& src) {
 
 bool supportsDnnl(const Config& config) {
     // Keep shape-agnostic oneDNN from pruning the planar FP32 reference family.
-    return config.descs.count(ARG_SRC) && config.descs.count(ARG_DST) && !config.descs.count(poolingIndicesArg) &&
-           isDnnlDescriptor(*config.descs.at(ARG_SRC)) && isDnnlDescriptor(*config.descs.at(ARG_DST));
+    const auto& descs = config.descs;
+    return descs.contains(ARG_SRC) && descs.contains(ARG_DST) && !descs.contains(poolingIndicesArg) &&
+           isDnnlDescriptor(*descs.at(ARG_SRC)) && isDnnlDescriptor(*descs.at(ARG_DST));
 }
-
-#if defined(OV_CPU_WITH_ACL)
-std::vector<MemoryDescPtr> aclOutputDescs(const MemoryDescArgs& descs) {
-    auto outputs = std::vector<MemoryDescPtr>{descs.at(ARG_DST)};
-    if (const auto it = descs.find(poolingIndicesArg); it != descs.end()) {
-        outputs.push_back(it->second);
-    }
-    return outputs;
-}
-
-bool supportsAcl(const Config& config) {
-    return config.attrs.runtime->requestedImpl == impl_desc_type::undef && config.descs.count(ARG_SRC) &&
-           config.descs.count(ARG_DST) && !isDnnlDescriptor(*config.descs.at(ARG_SRC)) &&
-           AclPoolingExecutor::isSupported(config.attrs.runtime->attrs,
-                                           {config.descs.at(ARG_SRC)},
-                                           aclOutputDescs(config.descs));
-}
-#endif
 
 }  // namespace
 
@@ -60,7 +46,7 @@ const std::vector<ExecutorImplementation<PoolingExecutorAttrs>>& getImplementati
         OV_CPU_INSTANCE_ACL("pooling_acl",
                             ExecutorType::Acl,
                             OperationType::Pooling,
-                            supportsAcl,
+                            AclPoolingExecutor::supports,
                             nullptr,
                             nullptr,
                             [](const PoolingExecutorAttrs& attrs, const MemoryArgs&, const ExecutorContext::CPtr&) {

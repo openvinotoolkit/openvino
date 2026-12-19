@@ -28,8 +28,10 @@
 #include "cpu_types.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "nodes/executors/common/common_utils.hpp"
-#include "nodes/executors/executor.hpp"
+#include "nodes/executors/executor_config.hpp"
+#include "nodes/executors/memory_arguments.hpp"
 #include "nodes/executors/pooling.hpp"
+#include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/util/attr_types.hpp"
@@ -45,6 +47,21 @@ AclPoolingExecutor::AclPoolingExecutor(std::shared_ptr<const PoolingRuntimeParam
     : m_runtime(std::move(runtime)) {}
 
 AclPoolingExecutor::~AclPoolingExecutor() = default;
+
+bool AclPoolingExecutor::supports(const executor::Config<PoolingExecutorAttrs>& config) {
+    const auto& descs = config.descs;
+    const auto& runtime = *config.attrs.runtime;
+    if (runtime.requestedImpl != impl_desc_type::undef || !descs.contains(ARG_SRC) || !descs.contains(ARG_DST) ||
+        descs.at(ARG_SRC)->getType() == MemoryDescType::DnnlBlocked) {
+        return false;
+    }
+
+    std::vector<MemoryDescPtr> outputs{descs.at(ARG_DST)};
+    if (const auto it = descs.find(poolingIndicesArg); it != descs.end()) {
+        outputs.push_back(it->second);
+    }
+    return isSupported(runtime.attrs, {descs.at(ARG_SRC)}, outputs);
+}
 
 bool AclPoolingExecutor::isSupported(const PoolingAttrs& poolingAttrs,
                                      const std::vector<MemoryDescPtr>& srcDescs,

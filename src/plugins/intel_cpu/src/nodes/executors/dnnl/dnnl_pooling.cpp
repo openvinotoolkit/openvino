@@ -4,15 +4,27 @@
 
 #include "dnnl_pooling.hpp"
 
+#include <oneapi/dnnl/dnnl_types.h>
+
+#include <cstddef>
 #include <memory>
+#include <oneapi/dnnl/dnnl.hpp>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "common/primitive_attr.hpp"
 #include "common/primitive_hashing.hpp"
 #include "common/primitive_hashing_utils.hpp"
+#include "common/utils.hpp"
+#include "cpu_memory.h"
 #include "dnnl_extension_utils.h"
+#include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/dnnl_memory_desc.h"
+#include "nodes/executors/executor.hpp"
+#include "nodes/executors/memory_arguments.hpp"
+#include "nodes/executors/pooling.hpp"
+#include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
 #include "thread_pool_imp.hpp"
 #include "utils/debug_capabilities.h"
@@ -150,7 +162,12 @@ public:
 
         m_args.clear();
         for (const auto& [arg, mem] : memory) {
-            const auto dnnlArg = arg == ARG_SRC ? DNNL_ARG_SRC : (arg == ARG_DST ? DNNL_ARG_DST : arg);
+            auto dnnlArg = arg;
+            if (arg == ARG_SRC) {
+                dnnlArg = DNNL_ARG_SRC;
+            } else if (arg == ARG_DST) {
+                dnnlArg = DNNL_ARG_DST;
+            }
             m_args.emplace(dnnlArg, mem->getPrimitive());
         }
         m_args.emplace(DNNL_ARG_SCRATCHPAD, m_scratchPad->getPrimitive());
@@ -165,7 +182,7 @@ public:
         return true;
     }
 
-    void execute(const MemoryArgs&) override {
+    void execute(const MemoryArgs& /*memory*/) override {
         // IMemory updates the data handles of these bound oneDNN memories when buffers are rebound.
         m_primitive->primitive.execute(m_stream, m_args);
     }
