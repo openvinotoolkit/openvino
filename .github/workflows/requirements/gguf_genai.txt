@@ -1,6 +1,8 @@
 # Versions validated by GGUF GenAI acceptance tests.
 pytest==9.1.1
 numpy==2.4.6
+torch==2.15.0
+torchvision==0.29.2
 sentencepiece==0.2.2
 accelerate==1.15.0
 gguf==0.19.0
