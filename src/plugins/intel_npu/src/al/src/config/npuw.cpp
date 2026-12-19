@@ -4,6 +4,9 @@
 
 #include "intel_npu/config/npuw.hpp"
 
+#include <string>
+#include <unordered_set>
+
 using namespace intel_npu;
 using namespace ov::intel_npu;
 
@@ -30,6 +33,29 @@ void intel_npu::registerNPUWKokoroOptions(OptionsDesc& desc) {
         using Opt = typename decltype(tag)::type;
         desc.add<Opt>();
     });
+}
+
+intel_npu::Config::ConfigMap intel_npu::dropFileAccessNPUWOptions(const Config::ConfigMap& options) {
+    // Keep in sync with the option definitions: any new option that reads or writes files must be listed here
+    static const std::unordered_set<std::string> file_access = {
+        std::string(NPUW_DUMP_FULL::key()),
+        std::string(NPUW_DUMP_SUBS::key()),
+        std::string(NPUW_DUMP_SUBS_DIR::key()),
+        std::string(NPUW_DUMP_SUBS_ON_FAIL::key()),
+        std::string(NPUW_DUMP_IO::key()),
+        std::string(NPUW_DUMP_IO_ITERS::key()),
+        std::string(NPUW_ONLINE_DUMP_PLAN::key()),
+        std::string(NPUW_CACHE_DIR::key()),
+        std::string(NPUW_PLAN::key()),
+    };
+
+    Config::ConfigMap out;
+    for (const auto& p : options) {
+        if (file_access.count(p.first) == 0) {
+            out.emplace(p);
+        }
+    }
+    return out;
 }
 
 std::string ov::npuw::s11n::anyToString(const ov::Any& var) {
