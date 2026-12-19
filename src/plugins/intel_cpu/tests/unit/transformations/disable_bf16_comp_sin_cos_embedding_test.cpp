@@ -37,7 +37,8 @@ const std::string name_relu = "relu";
 
 std::shared_ptr<ov::Model> getModelSinCos(const ov::Output<ov::Node>& angle,
                                           const ov::ParameterVector& params,
-                                          bool with_cos = true) {
+                                          bool with_cos = true,
+                                          bool with_concat = true) {
     auto sin = std::make_shared<ov::op::v0::Sin>(angle);
     sin->set_friendly_name(name_sin);
     if (!with_cos) {
@@ -45,12 +46,17 @@ std::shared_ptr<ov::Model> getModelSinCos(const ov::Output<ov::Node>& angle,
     }
     auto cos = std::make_shared<ov::op::v0::Cos>(angle);
     cos->set_friendly_name(name_cos);
+    if (!with_concat) {
+        return std::make_shared<ov::Model>(ov::OutputVector{sin, cos}, params);
+    }
     auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{sin, cos}, -1);
     concat->set_friendly_name(name_concat);
     return std::make_shared<ov::Model>(ov::OutputVector{concat}, params);
 }
 
-std::shared_ptr<ov::Model> getModelTimestepEmbedding(bool freq_on_first_input, bool use_reshape = false) {
+std::shared_ptr<ov::Model> getModelTimestepEmbedding(bool freq_on_first_input,
+                                                      bool use_reshape = false,
+                                                      bool with_concat = true) {
     auto timestep = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
 
     auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1000.0f});
@@ -73,7 +79,7 @@ std::shared_ptr<ov::Model> getModelTimestepEmbedding(bool freq_on_first_input, b
                                         : std::make_shared<ov::op::v1::Multiply>(x, freqs);
     freq_mul->set_friendly_name(name_freq_mul);
 
-    return getModelSinCos(freq_mul, {timestep});
+    return getModelSinCos(freq_mul, {timestep}, true, with_concat);
 }
 
 std::shared_ptr<ov::Model> getModelAngle(const ov::PartialShape& x_shape,
@@ -119,6 +125,7 @@ protected:
             EXPECT_EQ(ov::is_conversion_disabled(op, ov::element::f16),
                       expected_marked.count(op->get_friendly_name()) > 0)
                 << "Unexpected precision conversion mark on node: " << op->get_friendly_name();
+            EXPECT_FALSE(ov::is_conversion_disabled(op, ov::element::f32, ov::element::bf16));
         }
     }
 
@@ -146,7 +153,7 @@ protected:
         DisableBF16CompSinCosEmbeddingTest::SetUp();
         model = getModelTimestepEmbedding(GetParam());
         model_ref = getModelTimestepEmbedding(GetParam());
-        expect_marked({name_scale_mul, name_unsqueeze, name_freq_mul, name_sin, name_cos});
+        expect_marked({name_scale_mul, name_unsqueeze, name_freq_mul, name_sin, name_cos, name_concat});
     }
 };
 
@@ -160,13 +167,25 @@ INSTANTIATE_TEST_SUITE_P(DisableBF16CompSinCosEmbedding,
 TEST_F(DisableBF16CompSinCosEmbeddingTest, ReshapeToColumn) {
     model = getModelTimestepEmbedding(false, true);
     model_ref = getModelTimestepEmbedding(false, true);
-    expect_marked({name_scale_mul, name_reshape, name_freq_mul, name_sin, name_cos});
+    expect_marked({name_scale_mul, name_reshape, name_freq_mul, name_sin, name_cos, name_concat});
 }
 
 TEST_F(DisableBF16CompSinCosEmbeddingTest, ParameterInput) {
     model = getModelAngle({-1, 1}, {1, 128});
     model_ref = getModelAngle({-1, 1}, {1, 128});
-    expect_marked({name_freq_mul, name_sin, name_cos});
+    expect_marked({name_freq_mul, name_sin, name_cos, name_concat});
+}
+
+TEST_F(DisableBF16CompSinCosEmbeddingTest, SinCosWithoutConcatConsumer) {
+    model = getModelTimestepEmbedding(false, false, false);
+    model_ref = getModelTimestepEmbedding(false, false, false);
+    expect_marked({name_scale_mul, name_unsqueeze, name_freq_mul, name_sin, name_cos});
+}
+
+TEST_F(DisableBF16CompSinCosEmbeddingTest, SinCosWithConcatConsumer) {
+    model = getModelTimestepEmbedding(false, false, true);
+    model_ref = getModelTimestepEmbedding(false, false, true);
+    expect_marked({name_scale_mul, name_unsqueeze, name_freq_mul, name_sin, name_cos, name_concat});
 }
 
 TEST_F(DisableBF16CompSinCosEmbeddingTest, MultiplyWithoutConstant_NoOp) {
