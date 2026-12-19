@@ -20,6 +20,8 @@ ParamsKey FullyConnected_GEMV::GetSupportedKey() const {
     k.EnableOutputDataType(Datatype::F32);
     k.EnableInputWeightsType(WeightsType::INT4);
     k.EnableInputWeightsType(WeightsType::UINT4);
+    k.EnableInputWeightsType(WeightsType::INT8);
+    k.EnableInputWeightsType(WeightsType::UINT8);
     k.EnableInputLayout(DataLayout::bf);
     k.EnableInputLayout(DataLayout::bfyx);
     k.EnableOutputLayout(DataLayout::bf);
@@ -40,6 +42,11 @@ ParamsKey FullyConnected_GEMV::GetSupportedKey() const {
 DeviceFeaturesKey FullyConnected_GEMV::get_required_device_features_key(const Params& params) const {
     auto k = get_common_subgroups_device_features_key(params);
     k.requires_subgroup_broadcast();
+    const auto& fc_params = static_cast<const fully_connected_params&>(params);
+    const auto wt = fc_params.weights.GetDType();
+    if (wt == WeightsType::INT8 || wt == WeightsType::UINT8) {
+        k.requires_subgroup_reduce();
+    }
     k.requires_blocked_read_write();
     k.requires_blocked_read_write_char();
     k.requires_blocked_read_write_short();
@@ -51,6 +58,11 @@ namespace {
 // Weights layout the GEMV kernel runs with (the layout weights are reordered to, or the given blocked layout).
 WeightsLayout get_gemv_weights_layout(const fully_connected_params& fc_params) {
     auto output_f = get_output_aligned_bf_size(fc_params, false).second;
+
+    // INT8/UINT8 GEMV runs in the zero-reorder os_iyx_osv32 layout (matches bf_tiled output layout).
+    if (fc_params.weights.GetDType() == WeightsType::INT8 || fc_params.weights.GetDType() == WeightsType::UINT8) {
+        return WeightsLayout::os_iyx_osv32;
+    }
 
     WeightsLayout weights_layout = WeightsLayout::os_iyx_osv16;
     if (is_swiglu_fused(fc_params)) {
@@ -83,11 +95,31 @@ WeightsLayout get_gemv_weights_layout(const fully_connected_params& fc_params) {
     return weights_layout;
 }
 
-// Dispatch: GWS = {OFM / ofm_per_work_item, 1, 16}, LWS = {16, 1, 16}. Shared by Validate and SetDefault.
+// Dispatch: GWS = {OFM / ofm_per_work_item, 1, k_split}, LWS = {16, 1, k_split}. Shared by Validate and SetDefault.
 constexpr size_t gemv_lws[3] = {16, 1, 16};
+
+size_t get_gemv_k_split(const fully_connected_params& fc_params) {
+    const auto wt = fc_params.weights.GetDType();
+    const bool is_int8 = (wt == WeightsType::INT8 || wt == WeightsType::UINT8);
+    if (!is_int8) {
+        return gemv_lws[2];
+    }
+    const size_t n_groups = fc_params.weights.OFM().v / 32;
+    const size_t k_blocks = fc_params.weights.IFM().v / 16;
+    const size_t max_lws_ks = fc_params.engineInfo.maxWorkGroupSize >= simd ? (fc_params.engineInfo.maxWorkGroupSize / simd) : 16;
+    // For single-token INT8 GEMV (~32 FMAs per 512B block), >= 256 active subgroups (N/32 >= 32 workgroups * 8)
+    // issue >= 1,024 in-flight 128B cacheline reads to saturate LPDDR5 while halving SLM reduction fan-in;
+    // narrower N (< 1024) scales K-split to 16 so active subgroups still reach 256.
+    size_t ks = 8;
+    if (n_groups * ks < 256 && k_blocks >= 16 && max_lws_ks >= 16) {
+        ks = 16;
+    }
+    return ks;
+}
 
 size_t get_ofm_per_work_item(WeightsLayout wl) {
     switch (wl) {
+    case WeightsLayout::os_iyx_osv32:
     case WeightsLayout::os_is_yx_osv32_isv2:
         return 2;
     case WeightsLayout::os_is_yx_osv64_isv2:
@@ -107,6 +139,8 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
     const auto& input = fc_params.inputs[0];
     const auto& output = fc_params.outputs[0];
     const auto& weights = fc_params.weights;
+    const auto wl = weights.GetLayout();
+    const size_t wo = weights.OFM().v;
 
     if (!fc_params.compressed) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
@@ -116,9 +150,11 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
-    // Data type re-check: only support f16:int4:f16
-    if (input.GetDType() != Datatype::F16 || (output.GetDType() != Datatype::F16 && output.GetDType() != Datatype::F32) ||
-        (weights.GetDType() != WeightsType::INT4 && weights.GetDType() != WeightsType::UINT4)) {
+    // Data type re-check: support f16:(int4|uint4|int8|uint8):f16|f32
+    const auto wt = weights.GetDType();
+    const bool is_int4 = (wt == WeightsType::INT4 || wt == WeightsType::UINT4);
+    const bool is_int8 = (wt == WeightsType::INT8 || wt == WeightsType::UINT8);
+    if (input.GetDType() != Datatype::F16 || (output.GetDType() != Datatype::F16 && output.GetDType() != Datatype::F32) || (!is_int4 && !is_int8)) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
@@ -136,6 +172,66 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
     const size_t ofm_per_work_item = get_ofm_per_work_item(get_gemv_weights_layout(fc_params));
     if (weights.OFM().v % (ofm_per_work_item * gemv_lws[0]) != 0) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
+    }
+
+    if (is_int8) {
+        // Per-channel / per-tensor INT8 GEMV in os_iyx_osv32 layout (zero-reorder match with bf_tiled)
+        // Target non-immad integrated GPUs where K-splitting hides DRAM latency.
+        if (fc_params.is_shape_agnostic || fc_params.engineInfo.supports_immad || fc_params.engineInfo.deviceType == dev_type::discrete_gpu) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (fc_params.engineInfo.maxWorkGroupSize < simd * get_gemv_k_split(fc_params)) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (input_size.first != 1 || input_size.second != weights.IFM().v) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        // Require at least one 16-element K-block per K-split subgroup (16 * 16 = 256).
+        if (weights.IFM().v < 256) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (weights.X().v != 1 || weights.Y().v != 1) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (input.GetFirstElementOffset() != 0 || output.GetFirstElementOffset() != 0 || weights.GetFirstElementOffset() != 0) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (input.PitchesDifferFromLogicalDims() || output.PitchesDifferFromLogicalDims()) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (wo % 32 != 0) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (wl != WeightsLayout::os_iyx_osv32 && wl != WeightsLayout::oiyx) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        const auto& scale = fc_params.decompression_scale;
+        const auto scale_dt = scale.GetDType();
+        if ((scale_dt != Datatype::F16 && scale_dt != Datatype::F32) || scale.Feature().v != 1 || scale.GetFirstElementOffset() != 0) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (scale.LogicalSize() != 1 && (scale.LogicalSize() != wo || scale.Batch().v != wo || scale.PitchesDifferFromLogicalDims())) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (fc_params.has_decompression_zp && !fc_params.scalar_zp) {
+            const auto& zp = fc_params.decompression_zero_point;
+            const auto zp_dt = zp.GetDType();
+            if ((zp_dt != Datatype::INT8 && zp_dt != Datatype::UINT8 && zp_dt != Datatype::F16 && zp_dt != Datatype::F32) || zp.Feature().v != 1 ||
+                zp.GetFirstElementOffset() != 0) {
+                DO_NOT_USE_THIS_KERNEL(params.layerID);
+            }
+            if (zp.LogicalSize() != 1 && (zp.LogicalSize() != wo || zp.Batch().v != wo || zp.PitchesDifferFromLogicalDims())) {
+                DO_NOT_USE_THIS_KERNEL(params.layerID);
+            }
+        }
+        if (!fc_params.bias.empty()) {
+            const auto& bias = fc_params.bias[0];
+            const auto bias_dt = bias.GetDType();
+            if ((bias_dt != Datatype::F16 && bias_dt != Datatype::F32) || bias.LogicalSize() != wo || bias.GetFirstElementOffset() != 0 ||
+                bias.PitchesDifferFromLogicalDims()) {
+                DO_NOT_USE_THIS_KERNEL(params.layerID);
+            }
+        }
     }
 
     if (input.GetLayout() == DataLayout::bfyx) {
@@ -159,8 +255,9 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
 FullyConnected_GEMV::DispatchData FullyConnected_GEMV::SetDefault(const fully_connected_params& params, int /*autoTuneIndex*/, int /*kernel_number*/) const {
     auto dispatchData = Parent::SetDefault(params);
 
-    dispatchData.gws = {params.weights.OFM().v / get_ofm_per_work_item(params.weights.GetLayout()), 1, gemv_lws[2]};
-    dispatchData.lws = {gemv_lws[0], gemv_lws[1], gemv_lws[2]};
+    const size_t k_split = get_gemv_k_split(params);
+    dispatchData.gws = {params.weights.OFM().v / get_ofm_per_work_item(get_gemv_weights_layout(params)), 1, k_split};
+    dispatchData.lws = {gemv_lws[0], gemv_lws[1], k_split};
 
     return dispatchData;
 }
@@ -196,19 +293,32 @@ JitConstants FullyConnected_GEMV::GetJitConstants(const fully_connected_params& 
         jit.AddConstant(MakeJitConstant("FILTER_LAYOUT_OS_IS_YX_TYPE", 1));
     } else if (params.weights.GetLayout() == WeightsLayout::os_is_yx_osv64_isv2) {
         jit.AddConstant(MakeJitConstant("FILTER_LAYOUT_OS_IS_YX_TYPE", 2));
+    } else if (params.weights.GetLayout() == WeightsLayout::os_iyx_osv32) {
+        jit.AddConstant(MakeJitConstant("FILTER_LAYOUT_OS_IS_YX_TYPE", 3));
     } else {
         OPENVINO_THROW("GEMV doesn't support this weights layout: ", params.weights.GetLayout());
     }
 
     if (params.weights.GetDType() == WeightsType::UINT4) {
         jit.AddConstant(MakeJitConstant("WEI_UINT4", 1));
+        jit.AddConstant(MakeJitConstant("WEI_INT8_MODE", 0));
     } else if (params.weights.GetDType() == WeightsType::INT4) {
         jit.AddConstant(MakeJitConstant("WEI_UINT4", 0));
+        jit.AddConstant(MakeJitConstant("WEI_INT8_MODE", 0));
+    } else if (params.weights.GetDType() == WeightsType::UINT8) {
+        jit.AddConstant(MakeJitConstant("WEI_UINT4", 0));
+        jit.AddConstant(MakeJitConstant("WEI_INT8_MODE", 1));
+        jit.AddConstant(MakeJitConstant("WEI_UINT8", 1));
+    } else if (params.weights.GetDType() == WeightsType::INT8) {
+        jit.AddConstant(MakeJitConstant("WEI_UINT4", 0));
+        jit.AddConstant(MakeJitConstant("WEI_INT8_MODE", 1));
+        jit.AddConstant(MakeJitConstant("WEI_UINT8", 0));
     } else {
-        OPENVINO_THROW("GEMV only support INT4 and UINT4, doesn't support ", static_cast<size_t>(params.weights.GetDType()));
+        OPENVINO_THROW("GEMV only supports INT4/UINT4/INT8/UINT8, doesn't support ", static_cast<size_t>(params.weights.GetDType()));
     }
 
     jit.AddConstant(MakeJitConstant("SIMD", simd));
+    jit.AddConstant(MakeJitConstant("GEMV_K_SPLIT", get_gemv_k_split(params)));
     jit.AddConstant(MakeJitConstant("WEIGHTS_K", params.weights.IFM().v));
     jit.AddConstant(MakeJitConstant("WEIGHTS_N", params.weights.OFM().v));
 
@@ -221,10 +331,10 @@ JitConstants FullyConnected_GEMV::GetJitConstants(const fully_connected_params& 
     jit.Merge(MakeActivationJitConstants(params.activations, activation_dt, "_TYPED"));
 
     if (!params.fused_ops.empty() && !is_swiglu_fused(params)) {
-        std::vector<std::string> idx_order = {"0", "0", "(cur_n + 16 * i)", "0"};
-        if (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) {
-            idx_order = {"0", "0", "(cur_n + i)", "0"};
-        }
+        const std::string n_idx = (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) ? "(cur_n + i)" : "(cur_n + 16 * i)";
+        const bool is_2d =
+            (params.outputs[0].GetLayout() == DataLayout::bf) || (params.outputs[0].Y().v == 1 && params.outputs[0].Feature().v == params.weights.OFM().v);
+        std::vector<std::string> idx_order = is_2d ? std::vector<std::string>{"0", n_idx, "0", "0"} : std::vector<std::string>{"0", "0", n_idx, "0"};
         FusedOpsConfiguration conf_vec = {"_VEC", idx_order, "sum_value[i]", activation_dt, 1};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf_vec}));
     }
