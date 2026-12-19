@@ -6,6 +6,7 @@ import sys
 import re
 import numpy as np
 from collections import defaultdict
+from math import lcm
 from pathlib import Path
 from importlib.util import find_spec
 
@@ -91,7 +92,7 @@ def verify_objects_to_be_used(objects_to_be_used_map: dict[str, list[str]], info
 def get_input_data(paths_to_input, app_input_info):
     image_mapping, numpy_mapping, binary_mapping = get_input_file_mappings(paths_to_input, app_input_info)
 
-    image_sizes = get_image_sizes(app_input_info)
+    image_ports = [port for port, info in enumerate(app_input_info) if info.is_image]
     batch_sizes_map = get_batch_sizes_per_input_map(app_input_info)
 
     images_to_be_used_map = {input_name: len(images)
@@ -111,7 +112,7 @@ def get_input_data(paths_to_input, app_input_info):
             elif info.name in binary_mapping:
                 verify_objects_to_be_used(binaries_to_be_used_map, info, total_frames, "binaries")
             else:
-                if not (info.is_image_info and len(image_sizes) == 1):
+                if not (info.is_image_info and len(image_ports) == 1):
                     logger.warning(f"No input files were given for input '{info.name}'!. This input will be filled with random values!")
         else:
             if info.name in image_mapping:
@@ -122,6 +123,7 @@ def get_input_data(paths_to_input, app_input_info):
                 raise Exception(f"Input {info.name} is dynamic. Provide data shapes!")
 
     data = {}
+    image_info_ports = []
     for port, info in enumerate(app_input_info):
         if info.name in image_mapping:
             data[port] = get_image_tensors(image_mapping[info.name][:images_to_be_used_map[info.name]], info, batch_sizes_map[info.name])
@@ -132,13 +134,25 @@ def get_input_data(paths_to_input, app_input_info):
         elif info.name in binary_mapping:
             data[port] = get_binary_tensors(binary_mapping[info.name][:binaries_to_be_used_map[info.name]], info, batch_sizes_map[info.name])
 
-        elif info.is_image_info and len(image_sizes) == 1:
-            image_size = image_sizes[0]
-            logger.info(f"Create input tensors for input '{info.name}' with image sizes: {image_size}")
-            data[port] = get_image_info_tensors(image_size, info)
+        elif info.is_image_info and len(image_ports) == 1:
+            image_info_ports.append(port)
         else:
             logger.info(f"Fill input '{info.name}' with random values ")
             data[port] = fill_tensors_with_random(info)
+
+    # File inputs can supply the spatial dimensions at load time.
+    if image_info_ports:
+        image_port = image_ports[0]
+        layout = app_input_info[image_port].layout
+        width_axis = layout.get_index_by_name("W")
+        height_axis = layout.get_index_by_name("H")
+        image_sizes = [(t.shape[width_axis], t.shape[height_axis]) for t in data[image_port]]
+        if len(set(image_sizes)) == 1:
+            image_sizes = image_sizes[:1]
+        for port in image_info_ports:
+            info = app_input_info[port]
+            logger.info(f"Create image size tensors for input '{info.name}'")
+            data[port] = get_image_info_tensors(image_sizes, info)
 
     return DataQueue(data, get_group_batch_sizes(app_input_info))
 
@@ -320,29 +334,18 @@ def get_binary_tensors(binary_paths: list[str], info: AppInputInfo, batch_sizes:
     return tensors
 
 
-def get_image_sizes(app_input_info):
-    image_sizes = []
-    for info in app_input_info:
-        if info.is_image:
-            if info.is_static:
-                image_sizes.append((info.width, info.height))
-            else:
-                info_image_sizes = []
-                for w, h in zip(info.widths, info.heights):
-                    info_image_sizes.append((w, h))
-                image_sizes.append(info_image_sizes)
-    return image_sizes
-
-
 def get_image_info_tensors(image_sizes, layer):
     im_infos = []
-    for shape, image_size in zip(layer.shapes, image_sizes):
-        im_info = np.ndarray(shape, dtype=get_dtype(layer.element_type))
-        for b in range(shape[0]):
-            for i in range(shape[1]):
-                im_info[b][i] = image_size if i in [0, 1] else 1
+    shapes = layer.shapes
+    # DataQueue cycles each input independently; preserve both sequences.
+    for i in range(lcm(len(shapes), len(image_sizes))):
+        shape = shapes[i % len(shapes)]
+        size = image_sizes[i % len(image_sizes)]
+        im_info = np.ones(shape, dtype=get_dtype(layer.element_type))
+        im_info[:, :2] = size[:shape[1]]
         im_infos.append(Tensor(im_info))
     return im_infos
+
 
 def get_random_4bit_tensor(shape, element_type, rs):
     pack_shape = [x for x in shape]
