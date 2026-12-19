@@ -23,6 +23,7 @@
 #include "transformations/common_optimizations/common_optimizations.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
+#include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace ov;
@@ -1574,35 +1575,169 @@ TEST_F(TransformationTestsF, NopTile) {
     }
 }
 
-TEST_F(TransformationTestsF, EliminateSliceBeforeGatherElements) {
-    {
-        auto data = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, -1, -1, -1});
-
+namespace {
+std::shared_ptr<ov::Model> make_slice_gather_elements(const PartialShape& data_shape,
+                                                      const PartialShape& indices_shape,
+                                                      int64_t slice_axis,
+                                                      bool with_slice) {
+    auto data = std::make_shared<v0::Parameter>(element::f32, data_shape);
+    auto indices = std::make_shared<v0::Parameter>(element::i64, indices_shape);
+    Output<Node> gather_data = data;
+    if (with_slice) {
         auto start = v0::Constant::create(element::i32, Shape{1}, {0});
         auto stop = v0::Constant::create(element::i32, Shape{1}, {2});
         auto step = v0::Constant::create(element::i32, Shape{1}, {1});
-        auto axis = v0::Constant::create(element::i32, Shape{1}, {-1});
-        auto slice = std::make_shared<op::v8::Slice>(data, start, stop, step, axis);
+        auto axis = v0::Constant::create(element::i32, Shape{1}, {slice_axis});
+        gather_data = std::make_shared<op::v8::Slice>(data, start, stop, step, axis);
+    }
+    auto gather_elements = std::make_shared<op::v6::GatherElements>(gather_data, indices, 2);
+    auto relu = std::make_shared<op::v0::Relu>(gather_elements);
+    return std::make_shared<ov::Model>(OutputVector{relu}, ParameterVector{data, indices});
+}
 
-        auto indices = std::make_shared<v0::Parameter>(element::i64, PartialShape{-1, -1, -1, -1});
-        auto gather_elements = std::make_shared<op::v6::GatherElements>(slice, indices, 2);
+// Element i holds i % modulo; with modulo == 0 element i holds i.
+ov::Tensor make_test_tensor(const element::Type& type, const Shape& shape, int64_t modulo = 0) {
+    ov::Tensor tensor(type, shape);
+    for (size_t i = 0; i < tensor.get_size(); ++i) {
+        const auto value = modulo ? static_cast<int64_t>(i) % modulo : static_cast<int64_t>(i);
+        if (type == element::f32)
+            tensor.data<float>()[i] = static_cast<float>(value);
+        else
+            tensor.data<int64_t>()[i] = value;
+    }
+    return tensor;
+}
 
-        auto relu = std::make_shared<op::v0::Relu>(gather_elements);
-        auto result = std::make_shared<v0::Result>(relu);
-        model = std::make_shared<ov::Model>(ResultVector{result}, ParameterVector{data, indices});
+std::vector<float> evaluate_gather_model(const std::shared_ptr<ov::Model>& model, const ov::TensorVector& inputs) {
+    const auto outputs = ov::test::utils::infer_on_template(model, inputs);
+    const auto* data = outputs[0].data<float>();
+    return {data, data + outputs[0].get_size()};
+}
+
+template <class TPass>
+void check_slice_eliminated_and_outputs_unchanged(const std::shared_ptr<ov::Model>& model,
+                                                  const ov::TensorVector& inputs) {
+    const auto original = model->clone();
+    pass::Manager manager;
+    manager.register_pass<TPass>();
+    manager.run_passes(model);
+    EXPECT_EQ(count_ops_of_type<op::v8::Slice>(model), 0);
+    EXPECT_EQ(evaluate_gather_model(model, inputs), evaluate_gather_model(original, inputs));
+}
+}  // namespace
+
+TEST_F(TransformationTestsF, EliminateSliceBeforeGatherElements) {
+    // Sliced non-gather dimension is provably equal to the indices dimension
+    PartialShape data_shape{-1, -1, -1, -1}, indices_shape{-1, -1, -1, -1};
+    auto symbol = std::make_shared<ov::Symbol>();
+    data_shape[3].set_symbol(symbol);
+    indices_shape[3].set_symbol(symbol);
+    model = make_slice_gather_elements(data_shape, indices_shape, -1, true);
+    manager.register_pass<ov::pass::EliminateSliceBeforeGatherElements>();
+    model_ref = make_slice_gather_elements(data_shape, indices_shape, -1, false);
+}
+
+TEST_F(TransformationTestsF, EliminateSliceBeforeGatherElementsOnGatherAxis) {
+    model = make_slice_gather_elements(PartialShape{-1, -1, -1, -1}, PartialShape{-1, -1, -1, -1}, -2, true);
+    manager.register_pass<ov::pass::EliminateSliceBeforeGatherElements>();
+    model_ref = make_slice_gather_elements(PartialShape{-1, -1, -1, -1}, PartialShape{-1, -1, -1, -1}, -2, false);
+}
+
+TEST_F(TransformationTestsF, EliminateSliceBeforeGatherElementsUnchangedNonGatherDims) {
+    {
+        auto data = std::make_shared<v0::Parameter>(element::f32, Shape{4, 6});
+        auto start = v0::Constant::create(element::i64, Shape{2}, {0, 0});
+        auto stop = v0::Constant::create(element::i64, Shape{2}, {4, 3});
+        auto step = v0::Constant::create(element::i64, Shape{2}, {1, 1});
+        auto slice = std::make_shared<op::v8::Slice>(data, start, stop, step);
+        auto indices = std::make_shared<v0::Parameter>(element::i64, Shape{4, 2});
+        auto gather = std::make_shared<op::v6::GatherElements>(slice, indices, -1);
+        model = std::make_shared<ov::Model>(OutputVector{gather}, ParameterVector{data, indices});
         manager.register_pass<ov::pass::EliminateSliceBeforeGatherElements>();
     }
     {
-        auto data = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, -1, -1, -1});
-        auto indices = std::make_shared<v0::Parameter>(element::i64, PartialShape{-1, -1, -1, -1});
-
-        auto gather_elements = std::make_shared<op::v6::GatherElements>(data, indices, 2);
-
-        auto relu = std::make_shared<op::v0::Relu>(gather_elements);
-        auto result = std::make_shared<v0::Result>(relu);
-        model_ref = std::make_shared<ov::Model>(ResultVector{result}, ParameterVector{data, indices});
+        auto data = std::make_shared<v0::Parameter>(element::f32, Shape{4, 6});
+        auto indices = std::make_shared<v0::Parameter>(element::i64, Shape{4, 2});
+        auto gather = std::make_shared<op::v6::GatherElements>(data, indices, -1);
+        model_ref = std::make_shared<ov::Model>(OutputVector{gather}, ParameterVector{data, indices});
     }
 }
+
+TEST_F(TransformationTestsF, PreserveSliceBeforeGatherElementsOnNonGatherAxis) {
+    model = make_slice_gather_elements(PartialShape{-1, -1, -1, -1}, PartialShape{-1, -1, -1, -1}, -1, true);
+    manager.register_pass<ov::pass::EliminateSliceBeforeGatherElements>();
+}
+
+TEST_F(TransformationTestsF, PreserveSliceBeforeGatherElementsOnNonGatherAxisDistinctSymbols) {
+    PartialShape data_shape{-1, -1, -1, -1}, indices_shape{-1, -1, -1, -1};
+    data_shape[3].set_symbol(std::make_shared<ov::Symbol>());
+    indices_shape[3].set_symbol(std::make_shared<ov::Symbol>());
+    model = make_slice_gather_elements(data_shape, indices_shape, -1, true);
+    manager.register_pass<ov::pass::EliminateSliceBeforeGatherElements>();
+}
+
+TEST(TransformationTests, EliminateSliceBeforeGatherElementsSharedSymbolKeepsOutputs) {
+    PartialShape data_shape{-1, -1, -1, -1}, indices_shape{-1, -1, -1, -1};
+    auto symbol = std::make_shared<ov::Symbol>();
+    data_shape[3].set_symbol(symbol);
+    indices_shape[3].set_symbol(symbol);
+    // Valid runtime shapes: the sliced axis 3 matches the indices; gather axis 2 has 5 elements, index values 0..4
+    check_slice_eliminated_and_outputs_unchanged<ov::pass::EliminateSliceBeforeGatherElements>(
+        make_slice_gather_elements(data_shape, indices_shape, -1, true),
+        {make_test_tensor(element::f32, Shape{2, 3, 5, 2}), make_test_tensor(element::i64, Shape{2, 3, 4, 2}, 5)});
+}
+
+TEST(TransformationTests, EliminateSliceBeforeGatherElementsOnGatherAxisKeepsOutputs) {
+    // Slice keeps 2 of 5 elements on gather axis 2; non-negative index values 0..1
+    check_slice_eliminated_and_outputs_unchanged<ov::pass::EliminateSliceBeforeGatherElements>(
+        make_slice_gather_elements(PartialShape{-1, -1, -1, -1}, PartialShape{-1, -1, -1, -1}, -2, true),
+        {make_test_tensor(element::f32, Shape{2, 3, 5, 4}), make_test_tensor(element::i64, Shape{2, 3, 3, 4}, 2)});
+}
+
+TEST(TransformationTests, EliminateSliceBeforeGatherElementsAfterSymbolicPropagation) {
+    // Indices are derived from the data, so symbolic propagation proves the sliced non-gather dimension is equal
+    auto data = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, -1, -1, -1});
+    auto start = v0::Constant::create(element::i32, Shape{1}, {0});
+    auto stop = v0::Constant::create(element::i32, Shape{1}, {2});
+    auto step = v0::Constant::create(element::i32, Shape{1}, {1});
+    auto axis = v0::Constant::create(element::i32, Shape{1}, {-1});
+    auto slice = std::make_shared<op::v8::Slice>(data, start, stop, step, axis);
+    auto indices = std::make_shared<v0::Convert>(data, element::i64);
+    auto gather_elements = std::make_shared<op::v6::GatherElements>(slice, indices, 2);
+    auto model = std::make_shared<ov::Model>(OutputVector{gather_elements}, ParameterVector{data});
+
+    // Data values 0..3 are valid indices on gather axis 2 of size 4
+    check_slice_eliminated_and_outputs_unchanged<ov::pass::SymbolicOptimizations>(
+        model,
+        {make_test_tensor(element::f32, Shape{2, 3, 4, 2}, 4)});
+    EXPECT_EQ(gather_elements->get_input_node_shared_ptr(0), data);
+}
+
+class PreserveSliceBeforeGatherElements : public testing::WithParamInterface<PartialShape>,
+                                          public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        auto data = std::make_shared<v0::Parameter>(element::f32, GetParam());
+        auto start = v0::Constant::create(element::i64, Shape{2}, {0, 0});
+        auto stop = v0::Constant::create(element::i64, Shape{2}, {2, 6});
+        auto step = v0::Constant::create(element::i64, Shape{2}, {1, 1});
+        auto slice = std::make_shared<op::v8::Slice>(data, start, stop, step);
+        auto indices = std::make_shared<v0::Parameter>(element::i64, Shape{2, 3});
+        auto gather = std::make_shared<op::v6::GatherElements>(slice, indices, 1);
+        model = std::make_shared<ov::Model>(OutputVector{gather}, ParameterVector{data, indices});
+        manager.register_pass<ov::pass::EliminateSliceBeforeGatherElements>();
+    }
+};
+
+TEST_P(PreserveSliceBeforeGatherElements, SmallerNonGatheredDimension) {}
+
+INSTANTIATE_TEST_SUITE_P(NopElimination,
+                         PreserveSliceBeforeGatherElements,
+                         testing::Values(PartialShape{4, 6}, PartialShape{-1, -1}),
+                         [](const testing::TestParamInfo<PartialShape>& info) {
+                             return info.param.is_static() ? "StaticData" : "DynamicData";
+                         });
 
 TEST_F(TransformationTestsF, EliminateConcatStridedSlice) {
     {
