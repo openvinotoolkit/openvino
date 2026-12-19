@@ -1311,11 +1311,23 @@ void layout_optimizer::set_onednn_dyn_conv_preferred_format(convolution_node& no
         // Override with default planar format for small channels (<= 8).
         // Matches oneDNN jit:ir small-channel threshold for FP16 (get_default_mad_block(f16) / 2 = 8),
         // where fsv16 (aBcd16b) is rejected and falls back to ocl:ref:any.
-        if (input_channels > 0 && input_channels <= 8) {
+        // jit:ir also rejects fsv16 for grouped convolution unless every 16-channel block holds whole groups
+        // (per-group channels divisible by 16, or 16 divisible by per-group channels with a matching group count).
+        const auto groups = static_cast<int64_t>(node.get_groups());
+        const bool depthwise = input_channels == groups && output_channels == groups;
+        auto fsv16_splits_groups = [&](int64_t channels) {
+            if (groups <= 1 || depthwise || channels <= 0 || channels % groups != 0) {
+                return false;
+            }
+            const auto per_group = channels / groups;
+            return per_group % 16 != 0 && (16 % per_group != 0 || groups % (16 / per_group) != 0);
+        };
+
+        if (input_channels > 0 && (input_channels <= 8 || fsv16_splits_groups(input_channels))) {
             node.set_preferred_input_fmt(0, format::get_default_format(rank));
         }
 
-        if (output_channels > 0 && output_channels <= 8) {
+        if (output_channels > 0 && (output_channels <= 8 || fsv16_splits_groups(output_channels))) {
             node.set_preferred_output_fmt(0, format::get_default_format(rank));
         }
     } else if (is_fp32_input) {
