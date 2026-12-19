@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <utility>
 
@@ -54,6 +56,11 @@ struct GroupNormalizationFsv16Opt : public GroupNormalizationBase {
         }
 
         constexpr size_t fsv = 16;
+        const auto& supported_simd_sizes = node.get_program().get_engine().get_device_info().supported_simd_sizes;
+        if (std::find(supported_simd_sizes.begin(), supported_simd_sizes.end(), fsv) == supported_simd_sizes.end()) {
+            return false;
+        }
+
         // feature paddings should be multiples of fsv.
         return in0_layout.data_padding._lower_size[1] % fsv == 0;
     }

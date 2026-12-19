@@ -20,6 +20,7 @@
 #include "ocl_v2/primitive_ocl_base.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <tuple>
 
 
@@ -1087,6 +1088,216 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            gn_padded_per_channel_case{"control_b2_c32_spatial_pad", {2, 32, 1, 1}, 8, padding({0, 0, 1, 2}, {0, 0, 2, 1})},
                                            gn_padded_per_channel_case{"control_b1_c32_no_pad", {1, 32, 1, 1}, 8, padding()}),
                          [](const ::testing::TestParamInfo<gn_padded_per_channel_case>& info) {
+                             return info.param.name;
+                         });
+
+// Tests for optimized group_normalization_fsv16 (multi-WG spatial splitting, SIMD16 block I/O,
+// dynamic S=1 <-> S>1 routing, fused Swish / eltwise_sum+Swish, and padding/tail edge cases).
+enum class gn_fsv16_fused { none, swish, sum_swish };
+
+struct gn_fsv16_opt_params {
+    std::string name;
+    std::vector<std::vector<int64_t>> shapes;
+    int64_t groups;
+    data_types dt;
+    padding in_pad;
+    padding out_pad;
+    bool dynamic;
+    gn_fsv16_fused fused;
+};
+
+std::shared_ptr<primitive_inst> gn_fsv16_opt_find_inst(network& net) {
+    for (const auto& id : net.get_all_primitive_ids()) {
+        if (id != "_optimized_" && net.get_primitive(id)->type() == group_normalization::type_id()) {
+            return net.get_primitive(id);
+        }
+    }
+    return nullptr;
+}
+
+std::vector<float> gn_fsv16_opt_quantized_values(tests::random_generator& rg, size_t count, data_types dt, float lo, float hi) {
+    auto values = rg.generate_random_1d<float>(count, lo, hi);
+    if (dt == data_types::f16) {
+        for (auto& v : values) {
+            v = static_cast<float>(ov::float16(v));
+        }
+    }
+    return values;
+}
+
+void gn_fsv16_opt_check_dispatch(primitive_inst& inst) {
+    ASSERT_NE(inst.get_impl(), nullptr);
+    ASSERT_NE(inst.get_impl()->get_type_info().find("GroupNormalizationFsv16OptImpl"), std::string::npos) << inst.get_impl()->get_type_info();
+    auto* impl = dynamic_cast<ov::intel_gpu::ocl::PrimitiveImplOCL*>(inst.get_impl());
+    ASSERT_NE(impl, nullptr);
+    const size_t max_wg = inst.get_network().get_engine().get_device_info().max_work_group_size;
+    const auto exec_stages = impl->get_stages_execution_order(*inst.get_impl_params());
+    ASSERT_FALSE(exec_stages.empty());
+    for (const size_t s : exec_stages) {
+        ASSERT_LT(s, impl->_stages.size());
+        const auto& wgs = impl->_stages[s]->kd.params.workGroups;
+        ASSERT_EQ(wgs.global.size(), 3u);
+        ASSERT_EQ(wgs.local.size(), 3u);
+        size_t wg_size = 1;
+        for (size_t i = 0; i < wgs.global.size(); i++) {
+            ASSERT_NE(wgs.local[i], 0u) << "stage " << s << " axis " << i;
+            ASSERT_EQ(wgs.global[i] % wgs.local[i], 0u) << "stage " << s << " axis " << i << ": gws=" << wgs.global[i] << " lws=" << wgs.local[i];
+            wg_size *= wgs.local[i];
+        }
+        ASSERT_LE(wg_size, max_wg) << "stage " << s;
+    }
+}
+
+class group_normalization_fsv16_opt_gpu_test : public ::testing::TestWithParam<gn_fsv16_opt_params> {};
+
+TEST_P(group_normalization_fsv16_opt_gpu_test, accuracy) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    const float epsilon = 1e-6f;
+    const int64_t channels = p.shapes[0][1];
+    const bool has_sum = p.fused == gn_fsv16_fused::sum_swish;
+    const bool has_swish = p.fused == gn_fsv16_fused::swish || p.fused == gn_fsv16_fused::sum_swish;
+
+    const auto data_pshape = p.dynamic
+                                 ? ov::PartialShape{ov::Dimension::dynamic(), ov::Dimension(channels), ov::Dimension::dynamic(), ov::Dimension::dynamic()}
+                                 : ov::PartialShape(p.shapes[0]);
+    const layout sb_layout{ov::PartialShape{1, channels, 1, 1}, data_types::f32, format::bfyx};
+
+    topology tp;
+    tp.add(input_layout{"data", layout{data_pshape, data_types::f32, format::bfyx}});
+    tp.add(input_layout{"scale", sb_layout});
+    tp.add(input_layout{"bias", sb_layout});
+    tp.add(reorder{"data_r", input_info("data"), layout{data_pshape, p.dt, format::b_fs_yx_fsv16, p.in_pad}});
+
+    input_info scale_in("scale");
+    input_info bias_in("bias");
+    if (p.dt != data_types::f32) {
+        tp.add(reorder{"scale_r", scale_in, format::bfyx, p.dt});
+        tp.add(reorder{"bias_r", bias_in, format::bfyx, p.dt});
+        scale_in = input_info("scale_r");
+        bias_in = input_info("bias_r");
+    }
+
+    group_normalization gn{"gn", input_info("data_r"), scale_in, bias_in, p.groups, epsilon};
+    gn.output_paddings = {p.out_pad};
+    tp.add(gn);
+
+    primitive_id last = "gn";
+    if (has_sum) {
+        tp.add(input_layout{"eltw", layout{data_pshape, data_types::f32, format::bfyx}});
+        tp.add(reorder{"eltw_r", input_info("eltw"), layout{data_pshape, p.dt, format::b_fs_yx_fsv16}});
+        tp.add(eltwise{"sum", {input_info(last), input_info("eltw_r")}, eltwise_mode::sum});
+        last = "sum";
+    }
+    if (has_swish) {
+        tp.add(activation{"swish", input_info(last), activation_func::swish, {1.0f, 0.0f}});
+        last = "swish";
+    }
+    tp.add(reorder{"output", input_info(last), format::bfyx, data_types::f32});
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, tp, config);
+
+    auto inst = gn_fsv16_opt_find_inst(net);
+    ASSERT_NE(inst, nullptr);
+    const auto in_l = inst->get_input_layout(0);
+    ASSERT_EQ(in_l.format, format::b_fs_yx_fsv16);
+    ASSERT_EQ(in_l.data_type, p.dt);
+    ASSERT_EQ(in_l.data_padding, p.in_pad);
+    ASSERT_EQ(inst->get_node().get_fused_primitives().size(), static_cast<size_t>(has_sum) + static_cast<size_t>(has_swish));
+
+    tests::random_generator rg{"group_normalization_fsv16_opt_" + p.name};
+    const auto scale = gn_fsv16_opt_quantized_values(rg, static_cast<size_t>(channels), p.dt, -1.0f, 1.0f);
+    const auto bias = gn_fsv16_opt_quantized_values(rg, static_cast<size_t>(channels), p.dt, -0.5f, 0.5f);
+    auto scale_mem = engine.allocate_memory(sb_layout);
+    auto bias_mem = engine.allocate_memory(sb_layout);
+    set_values(scale_mem, scale);
+    set_values(bias_mem, bias);
+
+    const float tolerance = p.dt == data_types::f16 ? 0.03f : 5e-4f;
+
+    for (const auto& dims : p.shapes) {
+        const ov::Shape shape(dims.begin(), dims.end());
+        const size_t count = ov::shape_size(shape);
+        ASSERT_EQ(dims[1], channels);
+
+        const auto data = gn_fsv16_opt_quantized_values(rg, count, p.dt, -1.0f, 1.0f);
+        const auto eltw = has_sum ? gn_fsv16_opt_quantized_values(rg, count, p.dt, -1.0f, 1.0f) : std::vector<float>{};
+
+        auto data_mem = engine.allocate_memory(layout{shape, data_types::f32, format::bfyx});
+        set_values(data_mem, data);
+        net.set_input_data("data", data_mem);
+        net.set_input_data("scale", scale_mem);
+        net.set_input_data("bias", bias_mem);
+        if (has_sum) {
+            auto eltw_mem = engine.allocate_memory(layout{shape, data_types::f32, format::bfyx});
+            set_values(eltw_mem, eltw);
+            net.set_input_data("eltw", eltw_mem);
+        }
+
+        auto outputs = net.execute();
+        net.get_stream().finish();
+
+        ASSERT_NO_FATAL_FAILURE(gn_fsv16_opt_check_dispatch(*inst));
+        const auto& gn_out_l = inst->output_memory_ptr()->get_layout();
+        ASSERT_EQ(gn_out_l.format, format::b_fs_yx_fsv16);
+        ASSERT_EQ(gn_out_l.data_type, p.dt);
+        ASSERT_EQ(gn_out_l.data_padding, p.out_pad);
+        ASSERT_EQ(gn_out_l.get_shape(), shape);
+
+        std::vector<float> expected(count);
+        ov::reference::group_normalization(data.data(), scale.data(), bias.data(), expected.data(), shape, p.groups, epsilon);
+        for (size_t i = 0; i < count; i++) {
+            float v = expected[i];
+            if (has_sum) {
+                v += eltw[i];
+            }
+            if (has_swish) {
+                v = v / (1.0f + std::exp(-v));
+            }
+            expected[i] = v;
+        }
+
+        auto out_mem = outputs.at("output").get_memory();
+        cldnn::mem_lock<float, mem_lock_type::read> actual(out_mem, get_test_stream());
+        ASSERT_EQ(actual.size(), count);
+        size_t bad = 0;
+        float max_err = 0.0f;
+        for (size_t i = 0; i < count; i++) {
+            const float err = std::fabs(actual[i] - expected[i]);
+            max_err = std::max(max_err, err);
+            bad += !(err <= tolerance);
+        }
+        ASSERT_EQ(bad, 0u) << "shape " << shape << " max_err=" << max_err << " tol=" << tolerance;
+    }
+}
+
+// clang-format off
+const std::vector<gn_fsv16_opt_params> gn_fsv16_opt_cases = {
+    // SD-3.5 VAE static shapes (f16, num_groups=32, fused Swish)
+    {"sd35_vae_1x128x512x512_f16_swish", {{1, 128, 512, 512}}, 32, data_types::f16, padding(), padding(), false, gn_fsv16_fused::swish},
+    {"sd35_vae_1x256x256x256_f16_swish", {{1, 256, 256, 256}}, 32, data_types::f16, padding(), padding(), false, gn_fsv16_fused::swish},
+    {"sd35_vae_1x512x128x128_f16_swish", {{1, 512, 128, 128}}, 32, data_types::f16, padding(), padding(), false, gn_fsv16_fused::swish},
+    {"sd35_vae_1x512x64x64_f16_swish", {{1, 512, 64, 64}}, 32, data_types::f16, padding(), padding(), false, gn_fsv16_fused::swish},
+    // SD-3.5 VAE dynamic shapes exercising S=1 <-> S>1 transitions and buffer resizing
+    {"dyn_sd35_c512_s1_s8_s1_f16_swish", {{1, 512, 64, 64}, {1, 512, 128, 128}, {1, 512, 64, 64}}, 32, data_types::f16, padding(), padding(), true, gn_fsv16_fused::swish},
+    {"dyn_sd35_c128_s1_s32_s16_f16_swish", {{1, 128, 32, 32}, {1, 128, 512, 512}, {1, 128, 256, 256}}, 32, data_types::f16, padding(), padding(), true, gn_fsv16_fused::swish},
+    {"dyn_sd35_c256_batch_growth_f16_swish", {{1, 256, 256, 256}, {2, 256, 256, 256}}, 32, data_types::f16, padding(), padding(), true, gn_fsv16_fused::swish},
+    // Edge cases: InstanceNorm (group_size=1), small group_size=2 with odd spatial + sum+swish, group_size>16, F%16!=0, spatial+feature padding
+    {"instancenorm_1x128x128x128_f32", {{1, 128, 128, 128}}, 128, data_types::f32, padding(), padding(), false, gn_fsv16_fused::none},
+    {"group_size2_odd_spatial_sum_swish_f16", {{2, 32, 33, 17}}, 16, data_types::f16, padding(), padding(), false, gn_fsv16_fused::sum_swish},
+    {"group_size64_odd_spatial_split_f32", {{1, 128, 130, 129}}, 2, data_types::f32, padding(), padding(), false, gn_fsv16_fused::none},
+    {"unaligned_f40_odd_spatial_split_f32_swish", {{1, 40, 129, 97}}, 8, data_types::f32, padding(), padding(), false, gn_fsv16_fused::swish},
+    {"spatial_in_pad_feature_out_pad_split_f16_swish", {{1, 64, 128, 128}}, 16, data_types::f16, padding({0, 0, 1, 2}, {0, 0, 2, 1}), padding({0, 16, 1, 1}, {0, 0, 1, 1}), false, gn_fsv16_fused::swish},
+};
+// clang-format on
+
+INSTANTIATE_TEST_SUITE_P(group_normalization_fsv16_opt,
+                         group_normalization_fsv16_opt_gpu_test,
+                         ::testing::ValuesIn(gn_fsv16_opt_cases),
+                         [](const ::testing::TestParamInfo<gn_fsv16_opt_params>& info) {
                              return info.param.name;
                          });
 }  // namespace
