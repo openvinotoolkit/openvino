@@ -397,7 +397,7 @@ macro(ov_add_frontend)
                     DESTINATION ${FRONTEND_INSTALL_INCLUDE}
                     COMPONENT ${dev_component}
                     ${OV_CPACK_COMP_CORE_DEV_EXCLUDE_ALL}
-                    FILES_MATCHING PATTERN "*.hpp")
+                    FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h")
         endif()
     else()
         # skipped frontend has to be installed in static libraries case
