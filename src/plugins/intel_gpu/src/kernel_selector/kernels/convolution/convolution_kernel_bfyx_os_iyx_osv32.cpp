@@ -9,6 +9,23 @@
 
 namespace kernel_selector {
 
+// Without XMX this kernel runs instead of oneDNN. A half accumulator loses accuracy over the IFM * filter reduction
+// (stable-diffusion-v1-5 FP16 on MTL: similarity 0.933 vs 0.998 on CPU), so accumulate in float there.
+// The float accumulator costs registers and time, so it is limited to the reductions where it was measured to matter:
+// very short reductions (e.g. the 4-channel input convolution) gain nothing, and the long ones gave little accuracy
+// per unit of time (SD1.5 UNet: reductions below 3000 taps recover most of the accuracy for +4.5% time, all of
+// them for +19%).
+static constexpr size_t fp32_acc_min_reduction = 100;
+static constexpr size_t fp32_acc_max_reduction = 3000;
+
+static bool use_fp32_accumulation(const convolution_params& cp) {
+    if (cp.engineInfo.supports_immad) {
+        return false;
+    }
+    const size_t reduction = cp.weights.IFM().v * cp.filterSize.x * cp.filterSize.y;
+    return reduction >= fp32_acc_min_reduction && reduction < fp32_acc_max_reduction;
+}
+
 static constexpr size_t sub_group_size = 16;
 
 // The kernel only supports F16, so an input read always covers a whole sub-group.
@@ -49,7 +66,8 @@ static size_t get_min_register_usage(const convolution_params& cp, size_t block_
     const size_t units_per_thread = (cp.weights.OFM().v > sub_group_size) ? 2 : 1;
 
     size_t weights_registers = units_per_thread;
-    size_t output_registers = block_width * block_height * units_per_thread;
+    // float accumulators take twice the registers of half ones
+    size_t output_registers = block_width * block_height * units_per_thread * (use_fp32_accumulation(cp) ? 2 : 1);
     size_t input_registers = get_bfyx_req_input_block_dims(block_width,
                                                            block_height,
                                                            cp.filterSize,
@@ -58,6 +76,10 @@ static size_t get_min_register_usage(const convolution_params& cp, size_t block_
                                                            sub_group_size,
                                                            read_chunk_size,
                                                            sub_group_size).first;
+
+    if (use_fp32_accumulation(cp)) {
+        input_registers *= 2;  // the input block is kept as float too
+    }
 
     return weights_registers + output_registers + input_registers;
 }
@@ -279,6 +301,7 @@ JitConstants ConvolutionKernel_bfyx_os_iyx_osv32::GetJitConstants(const convolut
         jit.Merge(MakeFusedOpsJitConstants(params, {conf_scalar}));
     }
 
+    jit.AddConstant(MakeJitConstant("ACCUMULATE_FP32", use_fp32_accumulation(params) ? 1 : 0));
     jit.AddConstant(MakeJitConstant("OSV_SIZE", 32));
     jit.AddConstant(MakeJitConstant("SUB_GROUP_SIZE", sub_group_size));
     jit.AddConstant(MakeJitConstant("OUTPUT_BLOCK_WIDTH", dispatchData.cldnnStyle.blockWidth));
