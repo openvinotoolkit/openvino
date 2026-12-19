@@ -275,6 +275,18 @@ TEST(type_prop, extractimagepatches_sizes_has_no_two_elements) {
                     HasSubstr("Attribute sizes should be in [size_rows, size_cols] format"));
 }
 
+TEST(type_prop, extractimagepatches_sizes_has_zero_value) {
+    auto data = make_shared<op::v0::Parameter>(element::f32, PartialShape{1, 3, 8, 8});
+    auto sizes = Shape{0, 2};
+    auto strides = Strides{1, 1};
+    auto rates = Shape{1, 1};
+    auto padtype_padding = op::PadType::VALID;
+    auto op = make_shared<op::v3::ExtractImagePatches>(data, sizes, strides, rates, padtype_padding);
+
+    EXPECT_EQ(op->get_output_element_type(0), element::f32);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 0, 8, 7}));
+}
+
 TEST(type_prop, extractimagepatches_strides_has_no_two_elements) {
     auto data = make_shared<op::v0::Parameter>(element::i64, PartialShape::dynamic());
     auto sizes = Shape{3, 3};
