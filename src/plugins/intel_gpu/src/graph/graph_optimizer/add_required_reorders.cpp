@@ -93,9 +93,8 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                 }
 
                 // A start offset cannot describe the concat stride at batch > 1 and is not bound for all readers.
-                const bool remove_feature_padding =
-                    feature_padding && has_in_place_concat_user(input) && node.get_preferred_impl_type() == impl_types::onednn &&
-                    !in_layout.is_dynamic() && !in_padding.is_dynamic();
+                const bool remove_feature_padding = feature_padding && has_in_place_concat_user(input) &&
+                                                    node.get_preferred_impl_type() == impl_types::onednn && !in_layout.is_dynamic() && !in_padding.is_dynamic();
 
                 if (spatial_padding || batch_padding || remove_feature_padding) {
                     cldnn::layout layout_wo_padding = in_layout;
@@ -111,8 +110,8 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                         const auto element_size = ov::element::Type(in_layout.data_type).bitwidth() / 8;
                         const auto features = in_layout.feature();
                         if (weights.is_constant() && (weights_type == data_types::i4 || weights_type == data_types::u4) &&
-                            fc.get_primitive()->weights_layout != ov::intel_gpu::op::FcWeightsLayout::GNK &&
-                            features % 2 != 0 && (element_size == 1 || element_size == 2)) {
+                            fc.get_primitive()->weights_layout != ov::intel_gpu::op::FcWeightsLayout::GNK && features % 2 != 0 &&
+                            (element_size == 1 || element_size == 2)) {
                             const auto alignment = 4 / element_size;
                             const auto padding_remainder = (in_padding._lower_size[1] + in_padding._upper_size[1]) % alignment;
                             if ((features + padding_remainder) % alignment == 0) {
@@ -120,7 +119,9 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                             }
                         }
                     }
-                    // In-place users rely on the producer padding to address the shared buffer.
+                    // F7: an in-place concat predecessor's padding positions it inside the concat buffer (set earlier by
+                    // prepare_buffer_fusing); clearing it would make the predecessor write at the wrong offsets and corrupt the
+                    // concat output. Give this node an unpadded copy instead, exactly as for non-reorder inputs.
                     if (input.is_type<reorder>() && !has_in_place_user(input)) {
                         input.set_output_padding(padding());
                         input.set_output_layout(layout_wo_padding, false, port);
