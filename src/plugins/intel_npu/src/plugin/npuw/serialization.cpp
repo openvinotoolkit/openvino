@@ -24,6 +24,32 @@
 #include "spatial.hpp"
 #include "util.hpp"
 
+namespace {
+constexpr std::size_t kMaxNpuwImportDepth = 32;
+thread_local std::size_t npuw_import_depth = 0;
+}  // namespace
+
+ov::npuw::s11n::ImportDepthGuard::ImportDepthGuard(bool only_if_depth_is_zero) {
+    if (only_if_depth_is_zero && npuw_import_depth != 0) {
+        return;
+    }
+    if (npuw_import_depth >= kMaxNpuwImportDepth) {
+        OPENVINO_THROW("NPUW import nesting exceeds the maximum depth of ", kMaxNpuwImportDepth);
+    }
+    ++npuw_import_depth;
+    m_active = true;
+}
+
+std::size_t ov::npuw::s11n::ImportDepthGuard::current_depth() {
+    return npuw_import_depth;
+}
+
+ov::npuw::s11n::ImportDepthGuard::~ImportDepthGuard() {
+    if (m_active) {
+        --npuw_import_depth;
+    }
+}
+
 std::shared_ptr<ov::MappedMemory> ov::npuw::s11n::mmap_weights(const ov::FileHandleProvider& handle_provider) {
     NPUW_ASSERT(handle_provider && "No weights handle provider to map the weights from!");
     const ov::FileHandle handle = handle_provider();

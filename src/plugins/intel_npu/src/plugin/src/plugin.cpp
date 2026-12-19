@@ -20,6 +20,7 @@
 #include "intel_npu/utils/vcl/vcl_api.hpp"
 #include "npuw/compiled_model.hpp"
 #include "npuw/gqa_compiled_model.hpp"
+#include "npuw/serialization.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
@@ -67,6 +68,11 @@ std::shared_ptr<ov::ICompiledModel> import_model_npuw(std::istream& stream,
                                                       ov::AnyMap& properties,
                                                       std::shared_ptr<const ov::IPlugin> pluginSO) {
     if (ov::npuw::ICompiledModel::is_npuw_blob(stream)) {
+        // NPUW only reaches this gateway while importing its own submodels. This also covers submodels reached
+        // through HETERO/AUTO/MULTI, which the NPU_USE_NPUW=NO override cannot.
+        OPENVINO_ASSERT(ov::npuw::s11n::ImportDepthGuard::current_depth() == 0,
+                        "A submodel blob inside an NPUW blob is itself an NPUW blob: nested NPUW imports are not "
+                        "supported. NPU_USE_NPUW of the outer import has no effect on this.");
         const auto use_npuw_it = properties.find(ov::intel_npu::use_npuw.name());
         const bool npuw_enabled = use_npuw_it == properties.end() || use_npuw_it->second.as<bool>();
         OPENVINO_ASSERT(npuw_enabled, "The blob was exported via NPUW, but NPU_USE_NPUW is disabled.");
