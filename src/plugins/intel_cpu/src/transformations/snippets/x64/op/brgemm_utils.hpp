@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <type_traits>
 
 #include "cpu/x64/cpu_isa_traits.hpp"
@@ -16,6 +17,7 @@
 #include "snippets/op/subgraph.hpp"
 #include "snippets/shape_types.hpp"
 #include "snippets/utils/utils.hpp"
+#include "utils/cpu_capabilities.hpp"
 #include "utils/general_utils.h"
 
 namespace ov {
@@ -129,6 +131,20 @@ inline bool is_i8_supported() {
     return dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx) ||
            dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_vnni) ||
            dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2_vnni);
+}
+
+/// \brief Capability a brgemm with an input of this precision needs
+inline std::string_view required_capability(const ov::element::Type& precision) {
+    if (precision == ov::element::bf16) {
+        return capability::brgemm_bf16;
+    }
+    if (precision == ov::element::f16) {
+        return capability::brgemm_f16;
+    }
+    if (precision == ov::element::i8 || precision == ov::element::u8) {
+        return capability::brgemm_i8;
+    }
+    return {};
 }
 
 namespace repacking {

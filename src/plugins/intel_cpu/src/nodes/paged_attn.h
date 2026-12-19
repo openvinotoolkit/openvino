@@ -15,6 +15,7 @@
 #include "nodes/kernels/scaled_attn/executor_pa_common.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "utils/cpu_capabilities.hpp"
 
 namespace ov::intel_cpu::node {
 
@@ -49,6 +50,7 @@ public:
     void execute(const dnnl::stream& strm) override;
     void createPrimitive() override;
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
+    static Capabilities requiredCapabilities();
 
     static bool isQuantByChannel(Config::CacheQuantMode mode, ov::element::Type precision, bool isKey);
     static size_t getKeyCacheParamsSize(const Config& cpuConfig);

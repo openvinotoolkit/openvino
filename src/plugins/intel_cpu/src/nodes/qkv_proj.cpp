@@ -22,6 +22,7 @@
 #include "openvino/runtime/system_conf.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "transformations/cpu_opset/x64/op/qkv_proj.hpp"
+#include "utils/cpu_capabilities.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 
@@ -440,6 +441,10 @@ void QKVProjection::initSupportedPrimitiveDescriptors() {
     addSupportedPrimDesc(inPortConfigs, outPortConfigs, impl_desc_type::ref_any);
 }
 
+Capabilities QKVProjection::requiredCapabilities(const std::shared_ptr<const ov::Node>& op) {
+    return {op->get_input_element_type(0) == ov::element::f16 ? capability::ov_amx_fp16 : capability::ov_amx_bf16};
+}
+
 bool QKVProjection::isSupportedOperation([[maybe_unused]] const std::shared_ptr<const ov::Node>& op,
                                          [[maybe_unused]] std::string& errorMessage,
                                          [[maybe_unused]] int concurrency,
@@ -448,6 +453,10 @@ bool QKVProjection::isSupportedOperation([[maybe_unused]] const std::shared_ptr<
     try {
         const auto node_qkv = ov::as_type_ptr<const QKVProjectionNode>(op);
         if (node_qkv) {
+            if (const auto missing = missing_capabilities(requiredCapabilities(op)); !missing.empty()) {
+                errorMessage = "QKVProjection needs " + missing;
+                return false;
+            }
             if (concurrency > 0) {
                 if (concurrency < 3) {
                     errorMessage = "QKVProjection needs at least 3 cores to work";

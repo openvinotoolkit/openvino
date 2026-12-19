@@ -688,6 +688,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/utils/codec_xor.hpp
     ${CPU_SRC_DIR}/utils/cpp/bit_cast.hpp
     ${CPU_SRC_DIR}/utils/cpp/to_underlying.hpp
+    ${CPU_SRC_DIR}/utils/cpu_capabilities.cpp
+    ${CPU_SRC_DIR}/utils/cpu_capabilities.hpp
     ${CPU_SRC_DIR}/utils/cpu_utils.hpp
     ${CPU_SRC_DIR}/utils/debug_capabilities.h
     ${CPU_SRC_DIR}/utils/debug_caps_config.h
@@ -700,6 +702,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/utils/graph_serializer/hsm_reader_handler.hpp
     ${CPU_SRC_DIR}/utils/graph_serializer/hsm_writer_handler.cpp
     ${CPU_SRC_DIR}/utils/graph_serializer/hsm_writer_handler.hpp
+    ${CPU_SRC_DIR}/utils/graph_serializer/runtime_requirements.cpp
+    ${CPU_SRC_DIR}/utils/graph_serializer/runtime_requirements.hpp
     ${CPU_SRC_DIR}/utils/graph_serializer/serializer.cpp
     ${CPU_SRC_DIR}/utils/graph_serializer/serializer.hpp
     ${CPU_SRC_DIR}/utils/memory_stats_dump.hpp
