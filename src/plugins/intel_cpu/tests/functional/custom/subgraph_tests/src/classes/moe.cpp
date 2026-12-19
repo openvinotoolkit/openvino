@@ -206,6 +206,17 @@ void MoECompressedWeightsSubgraphTest::SetUp() {
         rel_threshold = 0.05f;
         abs_threshold = 0.05f;
         }
+    // ARM f16 inference gets the bf16 tolerance. Per-channel weights (decompression_group_size == -1) run the KleidiAI
+    // kernels F16_I8_NEON_CHANNEL_SYM and F16_I4_NEON_CHANNEL_SYM (kleidiai_common.cpp), whose activation packer
+    // kai_lhs_quant_pack_qai8dxp_f16_neon quantizes 4 rows at a time with truncation instead of rounding. Truncation
+    // biases every activation toward zero, so the error adds up along K instead of cancelling, and outputs near zero
+    // exceed abs 0.1: The groupwise f16 kernels quantize the activations with
+    // kai_lhs_quant_pack_qsi8d32pscalef32_f16_neon, which does not truncate.
+    if (itr != configuration.end() && itr->second == ov::element::f16 &&
+        (ov::with_cpu_arm_dotprod() || ov::with_cpu_arm_i8mm())) {
+        rel_threshold = 0.1f;
+        abs_threshold = decompression_group_size == -1 ? 0.15f : 0.1f;
+    }
     // Quantizing the activations adds a small noise on top of u3's 8-level weights,
     // so such dynamic quantization path gets a slightly looser threshold.
     const bool is_bf16 = itr != configuration.end() && itr->second == ov::element::bf16;

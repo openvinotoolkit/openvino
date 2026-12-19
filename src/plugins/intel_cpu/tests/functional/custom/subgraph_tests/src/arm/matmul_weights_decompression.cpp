@@ -1,4 +1,5 @@
 // Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2026 FUJITSU LIMITED
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -22,9 +23,19 @@ namespace test {
 namespace {
 using namespace ov::test::utils;
 
-const ov::AnyMap enable_dyn_quant_config_kleidiai = {ov::hint::dynamic_quantization_group_size(UINT64_MAX)};
+const std::vector<ov::AnyMap> dyn_quant_configs_kleidiai = {
+    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f32)},
+#if !defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
+    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f16)},
+#endif
+};
+// The KleidiAI executor fuses an activation only into an f32 output
+const ov::AnyMap enable_dyn_quant_config_kleidiai = {ov::hint::dynamic_quantization_group_size(UINT64_MAX),
+                                                     ov::hint::inference_precision(ov::element::f32)};
 const std::vector<ov::test::ElementType> decompression_precisions = {ov::element::f32};
-const std::vector<fusingSpecificParams> fusing_params{emptyFusingSpec, fusingBias};
+// Fused activations are covered by the Kleidiai_Activations suites below
+const std::vector<fusingSpecificParams> fusing_params{emptyFusingSpec};
 
 const std::vector<ov::test::ElementType> weights_precisions_kleidiai = {ov::element::i8, ov::element::i4};
 const std::vector<MatMulDecompressionShapeParams> input_shapes_kleidiai = {
@@ -37,19 +48,19 @@ const std::vector<MatMulDecompressionShapeParams> input_shapes_kleidiai = {
 const std::vector<bool> transpose_weights_kleidiai = {true, false};
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_Kleidiai,
-    MatmulWeightsDecompression,
-    ::testing::Combine(::testing::ValuesIn(input_shapes_kleidiai),
-                       ::testing::ValuesIn(weights_precisions_kleidiai),
-                       ::testing::ValuesIn(decompression_precisions),
-                       ::testing::Values(ov::element::dynamic),
-                       ::testing::ValuesIn(transpose_weights_kleidiai),
-                       ::testing::Values(DecompressionType::full),
-                       ::testing::Values(DecompressionType::empty),
-                       ::testing::Values(false),
-                       ::testing::Values(enable_dyn_quant_config_kleidiai),
-                       ::testing::ValuesIn(fusing_params),
-                       ::testing::Values(true)),
-    MatmulWeightsDecompression::getTestCaseName);
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes_kleidiai),
+                                            ::testing::ValuesIn(weights_precisions_kleidiai),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::ValuesIn(transpose_weights_kleidiai),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(dyn_quant_configs_kleidiai),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(true)),
+                         MatmulWeightsDecompression::getTestCaseName);
 
 // The KleidiAI executor runs a single supported activation after a compressed FullyConnected.
 // The fused ops of the fusing params must be inside the FullyConnected and the other post-ops must stay outside it.
@@ -196,74 +207,99 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_Kleidiai_IntegerPostOps,
     MatmulWeightsDecompression::getTestCaseName);
 
 const std::vector<MatMulDecompressionShapeParams> group_input_shape_params_kleidiai = {
-    // dynamic batch dim, multiple concrete shapes exercised, IC/group_size=64/32 -> numGroups=2
+    // dynamic batch dim, multiple concrete shapes exercised, IC/group_size=64/64 -> numGroups=1 (per-channel kernel)
     {
-        {{-1, -1, -1}, {{10, 40, 64}, {11, 40, 64}}}, // data_shape
-        {64, 128},  // weights_shape
-        64        // group size
+        {{-1, -1, -1}, {{10, 40, 64}, {11, 40, 64}}},  // data_shape
+        {64, 128},                                     // weights_shape
+        64                                             // group size
     },
-    // group size not a multiple of 32 -> fall back to FP32 path
+    // dynamic batch dim, multiple concrete shapes exercised, IC/group_size=64/32 -> numGroups=2 (group-wise kernel)
     {
-        {{-1, -1, -1}, {{1, 4, 16}, {10, 16, 16}}}, // data_shape
-        {16, 32},  // weights_shape
-        16        // group size
+        {{-1, -1, -1}, {{10, 40, 64}, {11, 40, 64}}},  // data_shape
+        {64, 128},                                     // weights_shape
+        32                                             // group size
+    },
+    // group_size == IC=16 -> numGroups=1, runs the per-channel kernel
+    {
+        {{-1, -1, -1}, {{1, 4, 16}, {10, 16, 16}}},  // data_shape
+        {16, 32},                                    // weights_shape
+        16                                           // group size
     },
     // small/fast smoke case, numGroups=2
-    {
-        {{}, {{1, 1, 64}}},
-        {64, 16},
-        32
-    },
+    {{{}, {{1, 1, 64}}}, {64, 16}, 32},
     // more than 2 groups
     {
         {{}, {{1, 4, 128}}},
         {128, 64},
-        32        // numGroups=4
+        32  // numGroups=4
     },
     // degenerate: group_size == IC -> numGroups=1, falls back to the non-group kernel path
-    {
-        {{}, {{1, 4, 32}}},
-        {32, 40},
-        32
-    }
-};
+    {{{}, {{1, 4, 32}}}, {32, 40}, 32}};
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeightsGrp_Kleidiai,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(group_input_shape_params_kleidiai),
+                                            ::testing::Values(ov::element::i4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::ValuesIn(transpose_weights_kleidiai),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(dyn_quant_configs_kleidiai),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(true)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
+// KleidiAI has no group-wise kernel for groups that are not a multiple of 32, so these weights are decompressed.
+const std::vector<MatMulDecompressionShapeParams> group_input_shape_params_kleidiai_fallback = {
+    {{{-1, -1, -1}, {{1, 4, 32}, {10, 16, 32}}}, {32, 32}, 16},  // IC/group_size=32/16 -> numGroups=2
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeightsGrp_Kleidiai_fallback,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(group_input_shape_params_kleidiai_fallback),
+                                            ::testing::Values(ov::element::i4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::ValuesIn(transpose_weights_kleidiai),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(dyn_quant_configs_kleidiai),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(false)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
+const std::vector<MatMulDecompressionShapeParams> input_shapes_with_groups = {
+    {{{}, {{1, 7, 256}}}, {256, 128}, 32lu},        // group_size = 32
+    {{{-1, -1, -1}, {{10, 40, 64}, {11, 40, 64}}},  // data_shape
+     {64, 128},                                     // weights_shape
+     32lu},                                         // group_size = 16
+};
+
+const std::vector<ov::AnyMap> enable_dyn_quant_config_kleidiai_asym = {
+    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision("f32")},
+#if !defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
+    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision("f16")},
+#endif
+};
+INSTANTIATE_TEST_SUITE_P(
+    smoke_MatMulCompressedWeightsGrp_Kleidiai_asym,
     MatmulWeightsDecompression,
-    ::testing::Combine(::testing::ValuesIn(group_input_shape_params_kleidiai),
-                       ::testing::Values(ov::element::i4),
+    ::testing::Combine(::testing::ValuesIn(input_shapes_with_groups),
+                       ::testing::Values(ov::element::u4),
                        ::testing::ValuesIn(decompression_precisions),
                        ::testing::Values(ov::element::dynamic),
-                       ::testing::ValuesIn(transpose_weights_kleidiai),
-                       ::testing::Values(DecompressionType::full),
-                       ::testing::Values(DecompressionType::empty),
+                       ::testing::Values(true),
+                       ::testing::Values(DecompressionType::full),  // group-wise requires full
+                       ::testing::Values(DecompressionType::full),  // asymmetric with zero-point
                        ::testing::Values(false),
-                       ::testing::Values(enable_dyn_quant_config_kleidiai),
+                       ::testing::ValuesIn(enable_dyn_quant_config_kleidiai_asym),
                        ::testing::ValuesIn(fusing_params),
-                       ::testing::Values(true)),
+                       ::testing::Values(true)),  // should_use_decompression_impl() can also be passed
     MatmulWeightsDecompression::getTestCaseName);
-
-const std::vector<MatMulDecompressionShapeParams> input_shapes_with_groups = {  
-    {{{}, {{1, 7, 256}}}, {256, 128}, 32lu},  // group_size = 32  
-    {    {{-1, -1, -1}, {{10, 40, 64}, {11, 40, 64}}}, // data_shape
-        {64, 128},  // weights_shape
-        32lu},   // group_size = 16  
-}; 
-
-INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeightsGrp_Kleidiai_asym,  
-                         MatmulWeightsDecompression,  
-                         ::testing::Combine(::testing::ValuesIn(input_shapes_with_groups),  
-                                            ::testing::Values(ov::element::u4),  
-                                            ::testing::ValuesIn(decompression_precisions),  
-                                            ::testing::Values(ov::element::dynamic),  
-                                            ::testing::Values(true),  
-                                            ::testing::Values(DecompressionType::full),  // group-wise requires full  
-                                            ::testing::Values(DecompressionType::full),  // asymmetric with zero-point  
-                                            ::testing::Values(false),  
-                                            ::testing::Values(enable_dyn_quant_config_kleidiai),  
-                                            ::testing::ValuesIn(fusing_params),  
-                                            ::testing::Values(true)),  // should_use_decompression_impl() can also be passed
-                         MatmulWeightsDecompression::getTestCaseName);
 
 const std::vector<ov::test::ElementType> weights_precisions = {ov::element::u8, ov::element::i8};
 

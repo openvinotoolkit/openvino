@@ -1085,6 +1085,7 @@ set(CPU_PLUGIN_AARCH64_SRCS
 
 set(CPU_PLUGIN_KLEIDIAI_SRCS
     ${CPU_SRC_DIR}/nodes/executors/kleidiai/kleidiai_common.hpp
+    ${CPU_SRC_DIR}/nodes/executors/kleidiai/kleidiai_common.cpp
     ${CPU_SRC_DIR}/nodes/executors/kleidiai/kleidiai_gathermatmul.cpp
     ${CPU_SRC_DIR}/nodes/executors/kleidiai/kleidiai_gathermatmul.hpp
     ${CPU_SRC_DIR}/nodes/executors/kleidiai/kleidiai_mm.cpp
@@ -1211,7 +1212,11 @@ if(ARM OR AARCH64)
 endif()
 
 if(AARCH64)
-    list(APPEND CPU_PLUGIN_SRCS ${CPU_PLUGIN_AARCH64_SRCS} ${CPU_PLUGIN_KLEIDIAI_SRCS})
+    list(APPEND CPU_PLUGIN_SRCS ${CPU_PLUGIN_AARCH64_SRCS})
+endif()
+
+if(OV_CPU_WITH_KLEIDIAI)
+    list(APPEND CPU_PLUGIN_SRCS ${CPU_PLUGIN_KLEIDIAI_SRCS})
 endif()
 
 if(RISCV64)
