@@ -4,11 +4,10 @@
 
 #pragma once
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
-
-#include "cpp/bit_cast.hpp"
 
 /**
  * The bfloat16_t class can be used as an arithmetic type. All arithmetic operations goes through conversion to the
@@ -41,7 +40,7 @@ public:
 
     operator float() const {  // NOLINT(google-explicit-constructor)
         auto bits = static_cast<uint32_t>(m_value) << 16;
-        return ov::intel_cpu::bit_cast<float>(bits);
+        return std::bit_cast<float>(bits);
     }
     static constexpr bfloat16_t from_bits(uint16_t bits) {
         return {bits, true};
@@ -51,17 +50,17 @@ public:
     }
 
     static uint16_t round_to_nearest_even(float x) {
-        auto bits = ov::intel_cpu::bit_cast<uint32_t>(x);
+        auto bits = std::bit_cast<uint32_t>(x);
         return static_cast<uint16_t>((bits + ((bits & 0x00010000U) >> 1)) >> 16);
     }
 
     static uint16_t round_to_nearest(float x) {
-        auto bits = ov::intel_cpu::bit_cast<uint32_t>(x);
+        auto bits = std::bit_cast<uint32_t>(x);
         return static_cast<uint16_t>((bits + 0x8000U) >> 16);
     }
 
     static uint16_t truncate(float x) {
-        auto bits = ov::intel_cpu::bit_cast<uint32_t>(x);
+        auto bits = std::bit_cast<uint32_t>(x);
         return static_cast<uint16_t>(bits >> 16);
     }
 
