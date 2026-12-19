@@ -306,6 +306,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_bf_tiled.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_bf_tiled_dyn_b.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_bf_tiled_dyn_b.h
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_f32_tiled.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_f32_tiled.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_bfyx_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_bfyx_ref.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/fully_connected/fully_connected_kernel_bs_f_bsv16_af8.cpp
@@ -849,6 +851,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_bf_io_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_bf_tiled.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_bf_tiled_dyn_b.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_f32_tiled.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_bfyx_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_bs_f_bsv16_af8_vload.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/fully_connected_gpu_bs_f_bsv16_b1.cl
