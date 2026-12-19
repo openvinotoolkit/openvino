@@ -37,7 +37,7 @@ constexpr std::uint32_t kMaxSeq = 16;
 constexpr std::uint32_t kPage = 4;           // positions per KV page
 constexpr std::uint32_t kMaxPages = 4;       // kMaxSeq / kPage
 constexpr std::uint32_t kPageBytes = 32;     // 16 of K, 16 of V
-constexpr std::uint32_t kPrefillTokens = 4;  // the token buffer of the prefill kernel
+constexpr std::uint32_t kPrefillTokens = 16;  // the token buffer of the prefill kernel: kMaxSeq
 constexpr std::uint32_t kWorkers = 2;
 constexpr std::uint32_t kStatusOk = 1;
 constexpr std::uint32_t kSlotWords = 4;  // status slot_bytes / 4
@@ -72,7 +72,7 @@ inline std::string fixtureJson() {
            R"("offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
            R"({"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"table","role":"table","bytes":40},)"
            R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},{"name":"ids",)"
-           R"("role":"io","bind":"tokens","dtype":"u32","bytes":16},{"name":"logits","role":"io","bind":"logits",)"
+           R"("role":"io","bind":"tokens","dtype":"u32","bytes":64},{"name":"logits","role":"io","bind":"logits",)"
            R"("dtype":"f32","bytes":32}]}},"package":{"index":"index.txt","globals":"globals.bin","alignment":64,)"
            R"("layers":["layer_00.bin","layer_01.bin"]}})";
 }
@@ -109,7 +109,7 @@ inline std::string kindsFixtureJson() {
            R"("offset":8,"bytes":4,"bind":"n_tokens"},{"name":"want_logits","offset":12,"bytes":4,)"
            R"("bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"tabA",)"
            R"("role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},{"name":"embed","role":"global",)"
-           R"("bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":16},{"name":"scr",)"
+           R"("bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":64},{"name":"scr",)"
            R"("role":"scratch","bytes":128},{"name":"ones","role":"const","bytes":8,"fill_u16":15360},)"
            R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
            R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin",)"
@@ -146,7 +146,7 @@ inline std::string headerKindFixtureJson() {
            R"("offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
            R"({"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"table","role":"table","bytes":40},)"
            R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},{"name":"ids",)"
-           R"("role":"io","bind":"tokens","dtype":"u32","bytes":16},{"name":"logits","role":"io","bind":"logits",)"
+           R"("role":"io","bind":"tokens","dtype":"u32","bytes":64},{"name":"logits","role":"io","bind":"logits",)"
            R"("dtype":"f32","bytes":32}]}},"package":{"index":"index.txt","globals":"globals.bin","alignment":64,)"
            R"("layers":["layer_00.bin","layer_01.bin"]}})";
 }
@@ -201,7 +201,7 @@ inline std::string pagedKindsFixtureJson() {
            R"("offset":8,"bytes":4,"bind":"n_tokens"},{"name":"want_logits","offset":12,"bytes":4,)"
            R"("bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"tabA",)"
            R"("role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},{"name":"embed","role":"global",)"
-           R"("bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":16},{"name":"scr",)"
+           R"("bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":64},{"name":"scr",)"
            R"("role":"scratch","bytes":128},{"name":"ones","role":"const","bytes":8,"fill_u16":15360},)"
            R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
            R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin",)"

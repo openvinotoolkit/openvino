@@ -230,6 +230,13 @@ void parseKernels(Context& ctx) {
     if (m.prefill.configBind("n_tokens") == nullptr) {
         bad("kernels.prefill.config", "needs an n_tokens bind");
     }
+    const std::uint64_t capacity = m.embedWidth != 0 ? prefillEmbeds->bytes / (std::uint64_t(m.embedWidth) * 2)
+                                                      : m.prefill.ioBind("tokens")->bytes / 4;
+    if (capacity < m.maxSeq) {
+        bad("kernels.prefill.params",
+            "the prefill kernel takes " + std::to_string(capacity) + " tokens, fewer than limits.max_seq (" +
+                std::to_string(m.maxSeq) + "): a request is one launch");
+    }
     if (m.decode.name == m.prefill.name) {
         bad("kernels", "decode and prefill must be distinct kernels");
     }

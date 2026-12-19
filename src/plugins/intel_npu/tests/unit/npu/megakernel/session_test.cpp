@@ -57,10 +57,6 @@ protected:
 
 // ---- what the session builds
 
-TEST_F(MegakernelSession, AStepTakesAsManyTokensAsTheTokenBufferOfThePrefillKernel) {
-    EXPECT_EQ(session->maxStepTokens(), kPrefillTokens);
-}
-
 TEST_F(MegakernelSession, StartsAtPositionZero) {
     EXPECT_EQ(session->position(), 0u);
     EXPECT_TRUE(session->canRewindTo(0));
@@ -92,7 +88,8 @@ TEST_F(MegakernelSession, TheKernelParametersAreTheConfigBlockThenTheManifestOrd
     step(3, 1);
     ASSERT_EQ(device().launches.size(), 2u);
     EXPECT_EQ(device().launches[0].config.size(), kConfigWords);
-    EXPECT_EQ(device().launches[1].tokens, (std::vector<std::uint32_t>{1, 2, 3, 0}));
+    EXPECT_EQ(std::vector<std::uint32_t>(device().launches[1].tokens.begin(), device().launches[1].tokens.begin() + 4),
+              (std::vector<std::uint32_t>{1, 2, 3, 0}));
 }
 
 // ---- steps
@@ -186,7 +183,8 @@ TEST(MegakernelSessionLogits, AnInfiniteF16LogitIsNamedByItsIndex) {
 TEST_F(MegakernelSession, TheTokenBufferHoldsTheTokensOfThePrefillStep) {
     const std::vector<std::uint32_t> tokens{7, 6, 5};
     session->fill(tokens.data(), 3, 0);
-    EXPECT_EQ(lastLaunch().tokens, (std::vector<std::uint32_t>{7, 6, 5, 0}));
+    EXPECT_EQ(std::vector<std::uint32_t>(lastLaunch().tokens.begin(), lastLaunch().tokens.begin() + 4),
+              (std::vector<std::uint32_t>{7, 6, 5, 0}));
 }
 
 // ---- the KV cache
@@ -327,37 +325,24 @@ TEST_F(MegakernelSession, TwoSessionsOfOnePackageShareTheWeightsAndNothingElse) 
 
 // ---- a request
 
-TEST_F(MegakernelSession, ARequestLongerThanAPrefillLaunchIsCutAndOnlyTheLastLaunchHasLogits) {
+TEST_F(MegakernelSession, ARequestIsOneLaunchWhateverItsLength) {
     const auto tokens = ids(0, 10);
     std::vector<float> logits(kVocab);
-    session->process(
-        [&](std::size_t first, std::size_t) {
-            return StepInput(tokens.data() + first);
-        },
-        10,
-        0,
-        logits.data(),
-        kVocab);
+    session->process(StepInput(tokens.data()), 10, 0, logits.data(), kVocab);
 
-    ASSERT_EQ(device().launches.size(), 3u);
-    const std::size_t counts[] = {kPrefillTokens, kPrefillTokens, 2};
-    for (std::size_t i = 0; i < 3; ++i) {
-        const auto& config = device().launches[i].config;
-        EXPECT_EQ(config.at(kPositionWord), i * kPrefillTokens);
-        EXPECT_EQ(config.at(kNTokensWord), counts[i]);
-    }
+    ASSERT_EQ(device().launches.size(), 1u);
+    EXPECT_EQ(device().launches[0].config.at(kPositionWord), 0u);
+    EXPECT_EQ(device().launches[0].config.at(kNTokensWord), 10u);
     EXPECT_EQ(session->position(), 10u);
 }
 
 TEST_F(MegakernelSession, ARequestThatContinuesBeforeThePositionOfTheSessionGoesBackToIt) {
-    step(kPrefillTokens, 0);
-    step(2, kPrefillTokens);
+    step(4, 0);
+    step(2, 4);
     const auto tokens = ids(3, 1);
     std::vector<float> logits(kVocab);
     session->process(
-        [&](std::size_t first, std::size_t) {
-            return StepInput(tokens.data() + first);
-        },
+        StepInput(tokens.data()),
         1,
         3,
         logits.data(),
@@ -372,9 +357,7 @@ TEST_F(MegakernelSession, ARequestBeyondThePositionOfTheSessionIsRefused) {
     std::vector<float> logits(kVocab);
     try {
         session->process(
-            [&](std::size_t first, std::size_t) {
-                return StepInput(tokens.data() + first);
-            },
+            StepInput(tokens.data()),
             1,
             5,
             logits.data(),
@@ -390,7 +373,7 @@ TEST_F(MegakernelSession, ARequestBeyondThePositionOfTheSessionIsRefused) {
 TEST_F(MegakernelSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) {
     const std::vector<std::uint32_t> good{1, 2};
     const std::vector<std::uint32_t> outside{kVocab, 1};
-    const std::vector<std::uint32_t> five{1, 2, 3, 4, 5};
+    const std::vector<std::uint32_t> tooMany(kMaxSeq + 1, 1);
     EXPECT_THAT(refusal([&] {
                     session->fill(good.data(), 2, 1);
                 }),
@@ -408,9 +391,9 @@ TEST_F(MegakernelSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) 
                 }),
                 HasSubstr("outside the vocabulary"));
     EXPECT_THAT(refusal([&] {
-                    session->fill(five.data(), 5, 0);
+                    session->fill(tooMany.data(), kMaxSeq + 1, 0);
                 }),
-                HasSubstr("exceed the token buffer of the prefill kernel"));
+                HasSubstr("positions"));
     EXPECT_THAT(refusal([&] {
                     session->eval(good.data(), 1, 0, nullptr);
                 }),
@@ -892,24 +875,24 @@ TEST_F(MegakernelLongRope, ASequenceThatGrowsPastItRunsTheTokensHeldAgainWithThe
     EXPECT_TRUE(longTable(1)) << "the run again";
     EXPECT_EQ(device().launches[1].config.at(kPositionWord), 0u);
     EXPECT_EQ(device().launches[1].config.at(kNTokensWord), 4u);
-    EXPECT_EQ(device().launches[1].tokens, ids(0, 4)) << "the tokens of the first step";
+    EXPECT_EQ(std::vector<std::uint32_t>(device().launches[1].tokens.begin(), device().launches[1].tokens.begin() + 4),
+              ids(0, 4))
+        << "the tokens of the first step";
     EXPECT_TRUE(longTable(2));
     EXPECT_EQ(device().launches[2].config.at(kPositionWord), 4u);
     EXPECT_EQ(session->position(), 8u);
 }
 
-TEST_F(MegakernelLongRope, TheTokensHeldAreRunAgainInLaunchesOfAtMostTheTokenBuffer) {
+TEST_F(MegakernelLongRope, TheTokensHeldAreRunAgainInOneLaunch) {
     fill(4, 0);
     fill(2, 4);
-    fill(1, 6);  // 7 tokens: past 6, six held: a launch of 4 and one of 2
-    ASSERT_EQ(device().launches.size(), 5u);
+    fill(1, 6);  // 7 tokens: past 6, six held
+    ASSERT_EQ(device().launches.size(), 4u);
     EXPECT_EQ(device().launches[2].config.at(kPositionWord), 0u);
-    EXPECT_EQ(device().launches[2].config.at(kNTokensWord), 4u);
-    EXPECT_EQ(device().launches[3].config.at(kPositionWord), 4u);
-    EXPECT_EQ(device().launches[3].config.at(kNTokensWord), 2u);
-    EXPECT_EQ(device().launches[4].kernel, "decode");
-    EXPECT_EQ(device().launches[4].config.at(kPositionWord), 6u);
-    EXPECT_TRUE(longTable(4));
+    EXPECT_EQ(device().launches[2].config.at(kNTokensWord), 6u);
+    EXPECT_EQ(device().launches[3].kernel, "decode");
+    EXPECT_EQ(device().launches[3].config.at(kPositionWord), 6u);
+    EXPECT_TRUE(longTable(3));
 }
 
 TEST_F(MegakernelLongRope, ASeekBackKeepsTheLongTableAndAResetGoesBackToTheShortOne) {

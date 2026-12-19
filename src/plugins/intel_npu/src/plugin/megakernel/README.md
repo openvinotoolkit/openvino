@@ -36,7 +36,7 @@ flowchart TB
     GenAI["GenAI StatefulLLMPipeline / ov::InferRequest"] --> CM
     subgraph plugin["NPU plugin (src/plugin/megakernel)"]
         CM["CompiledModel<br/>ports, GenAI properties"] --> PKG["Package<br/>manifest, kernels, weights, scratch,<br/>launch mutex, unsafe flag"]
-        IR["InferRequest<br/>ports, chunking, rewind"] --> SES["Session<br/>position, KV pool, state"]
+        IR["InferRequest<br/>ports, rewind"] --> SES["Session<br/>position, KV pool, state"]
         SES --> TC["TableContract<br/>tables, config words,<br/>status, logits"]
         SES --> KV["KvPool + PageDirectory<br/>paged KV cache"]
         SES --> GL["GraphLaunch"]
@@ -50,10 +50,10 @@ flowchart TB
 | Part | File | Role |
 |---|---|---|
 | `CompiledModel` | `compiled_model.*` | Loads the package, checks the ports, answers the properties GenAI reads. |
-| `InferRequest` | `infer_request.*` | Maps `input_ids` and `attention_mask` to a position and tokens, splits a long prompt into prefill launches, returns the last token's logits, exposes the KV cache as one resettable state. |
+| `InferRequest` | `infer_request.*` | Maps `input_ids` and `attention_mask` to a position and tokens, returns the last token's logits, exposes the KV cache as one resettable state. |
 | `Package` | `package/package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per weight file), shared scratch. Shared by the requests of a compiled model. The package's files (text files, the weight index and the weight files) are read in `package/package_files.*`. |
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
-| `StepPlanner` | `step_planner.*` | What the model's pipeline asks of the launches, with no knowledge of a kernel's memory: how a request is cut into chunks, which kernel a launch takes (`decode_alt`) and what the long-rope switch (`long_rope`) keeps. Host-tested. |
+| `StepPlanner` | `step_planner.*` | What the model's pipeline asks of the launches, with no knowledge of a kernel's memory: which kernel a launch takes (`decode_alt`) and what the long-rope switch (`long_rope`) keeps. Host-tested. |
 | `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
 | `LogitsEpilogue` | `logits_epilogue.*` | Turns the logits a kernel wrote into those of the output port: f16 to f32, the check that each is finite, the soft-cap and the cut to the model's vocabulary. Only a function of one logit and a cut-off of the rows: no sampling. |
 | `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
@@ -76,14 +76,9 @@ sequenceDiagram
     alt position < session position
         R->>S: seek(position) (paged state only)
     end
-    loop prompt chunks longer than one prefill launch
-        R->>S: fill(chunk)
-        S->>K: ensure(pages up to position + n)
-        S->>C: prepare (tokens, config words)
-        S->>N: launch prefill kernel
-        S->>C: verifyStatus (every SHAVE)
-    end
-    R->>S: eval(last tokens)
+    R->>S: process(tokens)
+    S->>K: ensure(pages up to position + n)
+    S->>C: prepare (tokens, config words)
     S->>N: launch decode (1 token) or prefill kernel
     S->>C: verifyStatus, readLogits
     R-->>G: logits [1, 1, vocab]
@@ -141,8 +136,10 @@ a buffer of one 16-bit value (`fill_u16`, f16 1.0 for the kernels' `ones`).
   io), then the status area.
 - The config block carries the step through binds: `position`, `token` (decode) or `n_tokens` (prefill),
   `want_logits`, plus constants of the build (the layer count among them).
-- A step of one token goes to the decode kernel, a longer one to the prefill kernel; a prompt longer than one prefill
-  launch is cut into chunks whose caches are filled and only the last one returns logits. When the prefill kernel only
+- A step of one token goes to the decode kernel, a longer one to the prefill kernel; a request is one launch, however
+  long (the prefill kernel's token buffer holds `max_seq` tokens; the manifest says so or is refused). A launch that
+  runs 60 s hangs the device: the kernels are to split long prompts themselves, until then that is a known limit.
+  When the prefill kernel only
   fills the state and returns no logits (`prefill_kv_only`), the last token of a step that has the logits goes through
   decode.
 - After a launch every SHAVE's status must be the manifest's `ok`; the first `vocab` logits (f16 or f32) go through the

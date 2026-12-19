@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// What the pipeline asks of the launches (step_planner.hpp): how a request is cut, which kernel a launch takes and the
+// What the pipeline asks of the launches (step_planner.hpp): which kernel a launch takes and the
 // long-rope bookkeeping. Pure host code.
 
 #include "megakernel/step_planner.hpp"
@@ -13,26 +13,6 @@
 
 namespace intel_npu::megakernel {
 namespace {
-
-TEST(MegakernelStepPlanner, ARequestIsCutIntoChunksAndOnlyTheLastMayHaveLogits) {
-    struct Chunk {
-        std::size_t first, count;
-        bool last;
-    };
-    const auto chunks = [](std::size_t n, std::size_t chunk) {
-        std::vector<std::vector<std::size_t>> out;
-        forEachChunk(n, chunk, [&](std::size_t first, std::size_t count, bool last) {
-            out.push_back({first, count, last});
-        });
-        return out;
-    };
-    using V = std::vector<std::vector<std::size_t>>;
-    EXPECT_EQ(chunks(10, 4), (V{{0, 4, 0}, {4, 4, 0}, {8, 2, 1}}));
-    EXPECT_EQ(chunks(8, 4), (V{{0, 4, 0}, {4, 4, 1}})) << "a request of whole chunks ends with a full one";
-    EXPECT_EQ(chunks(3, 4), (V{{0, 3, 1}}));
-    EXPECT_EQ(chunks(1, 4), (V{{0, 1, 1}}));
-    EXPECT_TRUE(chunks(0, 4).empty());
-}
 
 TEST(MegakernelStepPlanner, PicksDecodeForOneTokenAndPrefillForMore) {
     Manifest m;

@@ -115,38 +115,21 @@ void InferRequest::infer() {
         std::transform(ids, ids + n, tokens.begin(), [](std::int64_t id) {
             return static_cast<std::uint32_t>(id);
         });
-        session.process(
-            [&tokens](std::size_t first, std::size_t) {
-                return StepInput(tokens.data() + first);
-            },
-            n,
-            pos0,
-            logits,
-            vocab);
+        session.process(StepInput(tokens.data()), n, pos0, logits, vocab);
         return;
     }
     const std::size_t width = manifest.embedWidth;
     const bool half = input->get_element_type() == ov::element::f16;
-    std::vector<std::uint16_t> rows;  // the f16 bits of the rows of one launch
-    session.process(
-        [&](std::size_t first, std::size_t count) {
-            rows.resize(count * width);
-            if (half) {
-                std::memcpy(rows.data(),
-                            static_cast<const std::uint16_t*>(input->data()) + first * width,
-                            rows.size() * sizeof(std::uint16_t));
-            } else {
-                const auto* src = static_cast<const float*>(input->data()) + first * width;
-                std::transform(src, src + rows.size(), rows.begin(), [](float v) {
-                    return ov::float16(v).to_bits();
-                });
-            }
-            return StepInput::embeddings(rows.data());
-        },
-        n,
-        pos0,
-        logits,
-        vocab);
+    std::vector<std::uint16_t> rows(n * width);  // the f16 bits of the rows
+    if (half) {
+        std::memcpy(rows.data(), input->data(), rows.size() * sizeof(std::uint16_t));
+    } else {
+        const auto* src = static_cast<const float*>(input->data());
+        std::transform(src, src + rows.size(), rows.begin(), [](float v) {
+            return ov::float16(v).to_bits();
+        });
+    }
+    session.process(StepInput::embeddings(rows.data()), n, pos0, logits, vocab);
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {

@@ -84,15 +84,14 @@ void Session::enterLongRope() {
     ensureUsable();
     m_longRope.enter();
     m_contract->useLongRope(true);
-    // The tokens held were cached with the short table: run them again, from position 0, state only.
-    forEachChunk(m_position, m_contract->maxStepTokens(), [&](std::size_t first, std::size_t count, bool) {
-        const std::size_t kernel = pickKernel(manifest(), count, first);
-        m_contract->prepare(kernel, StepInput(m_longRope.tokens() + first), count, first, false);
+    if (m_position != 0) {  // the tokens held were cached with the short table: run them again, state only
+        const std::size_t kernel = pickKernel(manifest(), m_position, 0);
+        m_contract->prepare(kernel, StepInput(m_longRope.tokens()), m_position, 0, false);
         run(kernel);
-    });
+    }
 }
 
-void Session::process(const InputAt& input, std::size_t n, std::size_t pos0, float* logits, std::size_t count) {
+void Session::process(const StepInput& input, std::size_t n, std::size_t pos0, float* logits, std::size_t count) {
     if (pos0 != m_position) {
         OPENVINO_ASSERT(pos0 < m_position && canRewindTo(pos0),
                         "Megakernel: the request continues at position ",
@@ -103,13 +102,7 @@ void Session::process(const InputAt& input, std::size_t n, std::size_t pos0, flo
         seek(pos0);
     }
     expectLength(pos0 + n);  // before the first launch: the long table applies from position 0
-    forEachChunk(n, maxStepTokens(), [&](std::size_t first, std::size_t chunk, bool last) {
-        if (last) {
-            eval(input(first, chunk), chunk, pos0 + first, logits, count);
-        } else {
-            fill(input(first, chunk), chunk, pos0 + first);
-        }
-    });
+    eval(input, n, pos0, logits, count);
 }
 
 void Session::ensureUsable() const {

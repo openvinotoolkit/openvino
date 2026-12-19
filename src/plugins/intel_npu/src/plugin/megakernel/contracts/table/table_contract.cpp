@@ -231,15 +231,6 @@ void TableContract::validate(std::size_t index, std::size_t n) const {
     }
 }
 
-std::size_t TableContract::maxStepTokens() const {
-    const auto& m = m_package.manifest();
-    const auto& prefill = *m_kernels[kPrefillKernel].desc;
-    const std::uint64_t capacity = m.embedWidth != 0
-                                       ? prefill.ioBind("embeds")->bytes / (std::uint64_t(m.embedWidth) * 2)
-                                       : prefill.ioBind("tokens")->bytes / 4;
-    return static_cast<std::size_t>(std::min<std::uint64_t>(capacity, m.maxSeq));
-}
-
 void TableContract::prepare(std::size_t index,
                             const StepInput& input,
                             std::size_t n,

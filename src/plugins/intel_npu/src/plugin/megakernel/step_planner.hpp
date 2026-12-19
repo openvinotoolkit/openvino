@@ -10,21 +10,11 @@
 
 #include "megakernel/manifest/manifest.hpp"
 
-// What the pipeline of a model.json asks of the launches, with no knowledge of how a kernel finds its memory: how a
-// request is cut into chunks, which kernel a launch takes and what the long-rope switch needs the session to remember.
+// What the pipeline of a model.json asks of the launches, with no knowledge of how a kernel finds its memory: which
+// kernel a launch takes and what the long-rope switch needs the session to remember.
 // Pure functions and plain state, so it is tested on the host.
 
 namespace intel_npu::megakernel {
-
-// A request of `n` tokens cut into launches of at most `chunk` tokens (a launch of tens of seconds hangs the device):
-// calls `launch(first, count, last)` for each; only the `last` one is the step that may have the logits.
-template <class Launch>
-void forEachChunk(std::size_t n, std::size_t chunk, Launch&& launch) {
-    for (std::size_t first = 0; first < n; first += chunk) {
-        const std::size_t count = n - first < chunk ? n - first : chunk;
-        launch(first, count, first + count == n);
-    }
-}
 
 // The kernel a launch of `n` tokens at `pos` takes: decode for one token (the alternative decode kernel from
 // pipeline.decode_alt.from on), else prefill.

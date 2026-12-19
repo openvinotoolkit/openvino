@@ -67,7 +67,7 @@ TEST(MegakernelManifest, ReadsTheFixture) {
     EXPECT_EQ(m.decode.configBind("position")->offset, 4u);
     EXPECT_EQ(m.decode.configBind("n_tokens"), nullptr);
     ASSERT_NE(m.prefill.ioBind("tokens"), nullptr);
-    EXPECT_EQ(m.prefill.ioBind("tokens")->bytes, 16u);
+    EXPECT_EQ(m.prefill.ioBind("tokens")->bytes, kPrefillTokens * 4u);
     EXPECT_EQ(m.package.alignment, 64u);
     EXPECT_EQ(m.package.layers.size(), 2u);
 }
@@ -81,6 +81,15 @@ TEST(MegakernelManifest, ConstantConfigFieldsAreKept) {
     EXPECT_EQ(m.decode.config[4].value, 1u);
     EXPECT_TRUE(m.prefill.config[3].hasValue);
     EXPECT_EQ(m.prefill.config[3].value, 2u);
+}
+
+TEST(MegakernelManifest, ThePrefillBufferMustHoldTheWholeContext) {
+    const auto small =
+        replaceFirst(fixtureJson(), R"("bind":"tokens","dtype":"u32","bytes":64)", R"("bind":"tokens","dtype":"u32","bytes":60)");
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(small);
+                }),
+                HasSubstr("fewer than limits.max_seq"));
 }
 
 TEST(MegakernelManifest, FirstKernelBarrierIsRequired) {
