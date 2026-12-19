@@ -147,6 +147,7 @@
 #include "openvino/op/inverse.hpp"
 #include "openvino/op/irdft.hpp"
 #include "openvino/op/istft.hpp"
+#include "openvino/op/log_softmax.hpp"
 #include "openvino/op/logical_not.hpp"
 #include "openvino/op/lrn.hpp"
 #include "openvino/op/lstm_cell.hpp"
@@ -757,6 +758,7 @@ const IStaticShapeInferFactory::TRegistry IStaticShapeInferFactory::registry{
     OV_OP_SHAPE_INFER_NON_TEMPLATE_REG(op::v0::Convert, ShapeInferCopy),
     OV_OP_SHAPE_INFER_NON_TEMPLATE_REG(op::v0::HardSigmoid, ShapeInferBase),
     OV_OP_SHAPE_INFER_NON_TEMPLATE_REG(op::v1::LogicalNot, ShapeInferCopy),
+    OV_OP_SHAPE_INFER_NON_TEMPLATE_REG(op::v5::LogSoftmax, ShapeInferCopy),
     OV_OP_SHAPE_INFER_NON_TEMPLATE_REG(op::v0::LRN, ShapeInferBase),
     OV_OP_SHAPE_INFER_NON_TEMPLATE_REG(op::v0::NormalizeL2, ShapeInferBase),
     OV_OP_SHAPE_INFER_NON_TEMPLATE_REG(op::v0::PRelu, ShapeInferBase),
