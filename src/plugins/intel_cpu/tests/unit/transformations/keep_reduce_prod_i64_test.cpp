@@ -6,10 +6,12 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <memory>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/type.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -38,6 +40,21 @@ protected:
         TransformationTestsF::SetUp();
         manager.register_pass<KeepReduceProdI64>();
     }
+
+    // The graph comparison checks only the rt_info keys present in the reference graph, so it can't detect
+    // a DisablePrecisionConversion mark that the pass sets by mistake. Such nodes are checked explicitly.
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (!get_unmarked_convert || HasFatalFailure()) {
+            return;
+        }
+        const auto convert = get_unmarked_convert();
+        ASSERT_TRUE(ov::is_type<ov::op::v0::Convert>(convert));
+        EXPECT_FALSE(ov::is_conversion_disabled(convert, ov::element::i64, ov::element::i32));
+    }
+
+    // Returns the Convert of the transformed model that must still be lowered to i32.
+    std::function<std::shared_ptr<ov::Node>()> get_unmarked_convert;
 };
 
 // i32 -> Convert(i64) -> ReduceProd -> Result: both nodes are kept in i64, the graph is unchanged otherwise.
@@ -74,6 +91,10 @@ TEST_F(KeepReduceProdI64Tests, InternalConsumerGoesThroughConvert) {
         auto add = std::make_shared<ov::op::v1::Add>(internal, ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{prod, add}, ov::ParameterVector{data});
     }
+    get_unmarked_convert = [this] {
+        const auto add = model->get_results()[1]->get_input_node_shared_ptr(0);
+        return add->get_input_node_shared_ptr(0);
+    };
 }
 
 // A producer that is not a Convert gets a dedicated i64 Convert inserted in front of ReduceProd.
@@ -106,6 +127,9 @@ TEST_F(KeepReduceProdI64Tests, SharedConvertIsNotReused) {
         auto prod = keep_i64(make_reduce_prod(own_convert));
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{prod, convert}, ov::ParameterVector{data});
     }
+    get_unmarked_convert = [this] {
+        return model->get_results()[1]->get_input_node_shared_ptr(0);
+    };
 }
 
 TEST_F(KeepReduceProdI64Tests, FloatReduceProdIsNotChanged) {
