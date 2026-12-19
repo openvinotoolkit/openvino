@@ -37,9 +37,6 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_directory.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/kernel_contract.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/make_contract.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/make_contract.hpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_pool.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.cpp

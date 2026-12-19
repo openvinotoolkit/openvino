@@ -56,7 +56,7 @@ flowchart TB
 | `InferRequest` | `infer_request.*` | Maps `input_ids` and `attention_mask` to a position and tokens, splits a long prompt into prefill launches, returns the last token's logits, exposes the KV cache as one resettable state. |
 | `Package` | `package/package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per weight file), shared scratch. Shared by the requests of a compiled model. The package's files (text files, the weight index and the weight files) are read in `package/package_files.*`. |
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
-| `StepPlanner` | `step_planner.*` | What the model's pipeline asks of the launches, with no knowledge of a kernel's memory: how a step is cut into launches (`prefill_kv_only`), which kernel a launch takes (`decode_alt`) and what the long-rope switch (`long_rope`) keeps. Host-tested; the same for any kernel contract. |
+| `StepPlanner` | `step_planner.*` | What the model's pipeline asks of the launches, with no knowledge of a kernel's memory: how a step is cut into launches (`prefill_kv_only`), which kernel a launch takes (`decode_alt`) and what the long-rope switch (`long_rope`) keeps. Host-tested. |
 | `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
 | `LogitsEpilogue` | `logits_epilogue.*` | Turns the logits a kernel wrote into those of the output port: f16 to f32, the check that each is finite, the soft-cap and the cut to the model's vocabulary. Only a function of one logit and a cut-off of the rows: no sampling. |
 | `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
@@ -238,7 +238,7 @@ Not measured yet: a comparison with NPUW, other platforms.
 ## Limits and open points
 
 - Only the contract of tables and named buffers exists. Another kernel contract needs its own part of the manifest and
-  its own class beside `TableContract` (the session only sees `KernelContract`).
+  its own class beside `TableContract` (split `TableContract` behind an interface then, not before).
 - The weights, the KV pages and the shared scratch are still reached by device addresses (the launch list and the layer
   table), not as graph tensors: the compiler does not know them, and a tensor above 2 GB is not tried yet.
 - The format string `npudsl-model` is that of the package exporter, which lives in another repository.

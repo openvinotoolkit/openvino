@@ -11,21 +11,18 @@
 #include <memory>
 #include <vector>
 
-#include "megakernel/contracts/kernel_contract.hpp"
+#include "megakernel/contracts/table/table_contract.hpp"
 #include "megakernel/device/graph_device.hpp"
 #include "megakernel/package/package.hpp"
 #include "megakernel/step_planner.hpp"
 
 namespace intel_npu::megakernel {
 
-// One conversation on a package: its state (the contract's), its position. It launches the kernels
-// the contract (contracts/kernel_contract.hpp) asks for, one at a time under the package's lock, and takes itself
-// out of use when a launch fails.
+// One conversation on a package: its state (the TableContract's), its position. It launches the kernels
+// the contract asks for, one at a time under the package's lock, and takes itself out of use when a launch fails.
 class Session final {
 public:
     explicit Session(std::shared_ptr<Package> package);
-    // With the contract `factory` builds (a test uses one of its own).
-    Session(std::shared_ptr<Package> package, const ContractFactory& factory);
     ~Session();  // the launches first, then the memory they use
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
@@ -77,7 +74,7 @@ private:
 
     std::shared_ptr<Package> m_package;
     std::vector<void*> m_allocations;
-    std::unique_ptr<KernelContract> m_contract;
+    std::unique_ptr<TableContract> m_contract;
     std::vector<std::unique_ptr<GraphLaunch>> m_launches;  // one per kernel of the contract
     std::size_t m_position = 0;
     std::size_t m_ringHigh = 0;  // the furthest position written since the reset (a seek leaves it)

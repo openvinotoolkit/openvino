@@ -8,18 +8,15 @@
 #include <cstring>
 #include <mutex>
 
-#include "megakernel/contracts/make_contract.hpp"
 #include "openvino/core/except.hpp"
 
 namespace intel_npu::megakernel {
 
-Session::Session(std::shared_ptr<Package> package) : Session(std::move(package), ContractFactory(makeContract)) {}
-
-Session::Session(std::shared_ptr<Package> package, const ContractFactory& factory)
+Session::Session(std::shared_ptr<Package> package)
     : m_package(std::move(package)),
       m_longRope(m_package->manifest()) {
     try {
-        m_contract = factory(*m_package, [this](std::uint64_t bytes) {
+        m_contract = std::make_unique<TableContract>(*m_package, [this](std::uint64_t bytes) {
             return allocate(bytes);
         });
         for (std::size_t k = 0; k < m_contract->kernelCount(); ++k) {
