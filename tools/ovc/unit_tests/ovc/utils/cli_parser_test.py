@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 
+import numpy as np
 import openvino as ov
 from openvino import PartialShape
 
@@ -15,6 +16,7 @@ from openvino.tools.ovc.cli_parser import input_to_input_cut_info, \
      get_all_cli_parser, get_mo_convert_params, parse_inputs, get_model_name_from_args
 from openvino.tools.ovc.convert_impl import pack_params_to_args_namespace, arguments_post_parsing, args_to_argv
 from openvino.tools.ovc.error import Error
+from openvino.tools.ovc.moc_frontend.type_utils import is_type
 from unit_tests.ovc.unit_test_with_mocked_telemetry import UnitTestWithMockedTelemetry
 
 
@@ -610,3 +612,37 @@ class GetModelNameTest(unittest.TestCase):
         argv = argparse.Namespace(input_model="/",)
         with self.assertRaisesRegex(Exception, ".*Could not derive model name from input model. Please provide 'output_model' parameter.*"):
             get_model_name_from_args(argv)
+
+
+class TestNumpyDtypeInput(unittest.TestCase):
+    def test_is_type_accepts_np_dtype(self):
+        self.assertTrue(is_type(np.dtype("float32")))
+        self.assertTrue(is_type(np.dtype("int64")))
+        self.assertTrue(is_type(np.zeros((1,), dtype=np.float16).dtype))
+        self.assertFalse(is_type("float32"))
+
+    def test_single_tuple_with_np_dtype(self):
+        inputs = input_to_input_cut_info(("x", [1, 3, 224, 224], np.dtype("float32")))
+        self.assertEqual(inputs, [_InputCutInfo(name="x", shape=PartialShape([1, 3, 224, 224]), type=ov.Type.f32)])
+
+    def test_standalone_np_dtype(self):
+        inputs = input_to_input_cut_info(np.dtype("int64"))
+        self.assertEqual(inputs, [_InputCutInfo(name=None, shape=None, type=ov.Type.i64)])
+
+    def test_dict_with_np_dtype(self):
+        inputs = input_to_input_cut_info({
+            "x": np.dtype("float16"),
+            "y": ([1, 4], np.dtype("int32")),
+        })
+        self.assertEqual(inputs, [
+            _InputCutInfo(name="x", shape=None, type=ov.Type.f16),
+            _InputCutInfo(name="y", shape=PartialShape([1, 4]), type=ov.Type.i32),
+        ])
+
+    def test_list_with_array_dtype(self):
+        arr = np.zeros((2, 3), dtype=np.uint8)
+        inputs = input_to_input_cut_info([("a", [2, 3], arr.dtype), np.dtype("bool")])
+        self.assertEqual(inputs, [
+            _InputCutInfo(name="a", shape=PartialShape([2, 3]), type=ov.Type.u8),
+            _InputCutInfo(name=None, shape=None, type=ov.Type.boolean),
+        ])
