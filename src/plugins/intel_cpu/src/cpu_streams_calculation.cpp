@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "cgroup_cpu_quota.hpp"
 #include "config.h"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
@@ -840,7 +841,9 @@ struct StreamsInfoBuilder {
             n_threads_per_stream = (n_threads / n_streams);
             adjust_threads_per_stream();
         } else {
-            n_threads_per_stream = model_threads > 0 ? model_threads : (n_threads / n_streams);
+            // An incomplete final stream would exceed the available thread budget.
+            n_streams = n_threads / model_threads;
+            n_threads_per_stream = model_threads;
         }
     }
 
@@ -967,8 +970,8 @@ struct StreamsInfoBuilder {
             }
         }
 
-        // Pass 3: overflow — pack remaining streams into whatever capacity is left.
-        if (n_streams > 0) {
+        // Pass 3: only fixed-width streams can use mixed cores. Adaptive E-core pairs must fit on one node.
+        if (n_streams > 0 && n_threads_per_stream > 0) {
             std::vector<std::vector<int>> remain_proc_type_table(proc_type_table);
             size_t stream_table_size = streams_info_table.size();
 
@@ -1455,6 +1458,41 @@ int get_model_prefer_threads(const int num_streams,
     return config.modelPreferThreads;
 }
 
+// Limit only this model's candidates, keeping the original processor IDs available for pinning.
+static void apply_cpu_quota(int quota, std::vector<std::vector<int>>& table) {
+    if (quota < 0 || quota >= table[0][ALL_PROC]) {
+        return;
+    }
+    if (quota == 0) {
+        table.clear();
+        return;
+    }
+
+    // Prefer physical cores over HT and, within a type, the current NUMA node (sorted first).
+    const size_t first_node = table.size() == 1 ? 0 : 1;
+    for (int type = MAIN_CORE_PROC; type <= HYPER_THREADING_PROC; ++type) {
+        for (size_t i = first_node; i < table.size(); ++i) {
+            auto& row = table[i];
+            const int kept = std::min(row[type], quota);
+            const int removed = row[type] - kept;
+            row[type] = kept;
+            row[ALL_PROC] -= removed;
+            if (i != 0) {
+                table[0][type] -= removed;
+                table[0][ALL_PROC] -= removed;
+            }
+            quota -= kept;
+        }
+    }
+    std::erase_if(table, [](const auto& row) {
+        return row[ALL_PROC] == 0;
+    });
+    if (table.size() == 2) {
+        // A single remaining node needs no aggregate row.
+        table.erase(table.begin());
+    }
+}
+
 bool is_caller_thread_sync_candidate(const Config& config) {
     return config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests &&
            config.modelDistributionPolicy.find(ov::hint::ModelDistributionPolicy::TENSOR_PARALLEL) ==
@@ -1539,7 +1577,8 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
                                                    const std::shared_ptr<ov::Model>& model,
                                                    Config& config,
                                                    std::vector<std::vector<int>>& proc_type_table,
-                                                   int preferred_nthreads_per_stream) {
+                                                   int preferred_nthreads_per_stream,
+                                                   int cpu_quota) {
     OPENVINO_ASSERT(!proc_type_table.empty() && proc_type_table[0][ALL_PROC] != 0,
                     "proc_type_table is empty. No CPU resources available!");
     int model_prefer_threads = preferred_nthreads_per_stream;
@@ -1549,16 +1588,16 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
                                             config.changedHyperThreading,
                                             ov::util::to_string(config.hintPerfMode),
                                             proc_type_table);
-    if (-1 == preferred_nthreads_per_stream) {
-        model_prefer_threads = get_model_prefer_threads(streams, proc_type_table, model, config);
-    }
-
     if (proc_type_table.size() > 1) {
         int cur_numa_node_id = input_numa_node_id < 0 ? get_current_numa_node_id() : input_numa_node_id;
         sort_table_by_numa_node_id(cur_numa_node_id, proc_type_table);
     }
+    apply_cpu_quota(cpu_quota, proc_type_table);
     OPENVINO_ASSERT(!proc_type_table.empty() && proc_type_table[0][ALL_PROC] != 0,
                     "proc_type_table is empty. No valid CPU resources available!");
+    if (-1 == preferred_nthreads_per_stream) {
+        model_prefer_threads = get_model_prefer_threads(streams, proc_type_table, model, config);
+    }
     // One decision for planning and execution. Sub-streams only exist with the TENSOR_PARALLEL policy, which the
     // candidate gate excludes, so the plan below never needs a sub-stream fallback.
     const bool run_sync_in_caller_thread = is_caller_thread_sync_candidate(config);
@@ -1624,11 +1663,20 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
 }
 
 void get_num_streams(const int streams, const std::shared_ptr<ov::Model>& model, Config& config) {
+    const int cpu_quota = get_cgroup_cpu_quota();
     {
         std::lock_guard<std::mutex> lock{_streams_executor_mutex};
         std::vector<std::vector<int>> proc_type_table = get_proc_type_table();
+        int effective_quota = cpu_quota;
+        if (effective_quota > 0 && config.enableCpuReservation) {
+            const auto org_proc_type_table = get_org_proc_type_table();
+            if (!org_proc_type_table.empty() && !proc_type_table.empty()) {
+                const int reserved = std::max(0, org_proc_type_table[0][ALL_PROC] - proc_type_table[0][ALL_PROC]);
+                effective_quota = std::max(0, effective_quota - reserved);
+            }
+        }
 
-        generate_stream_info(streams, -1, model, config, proc_type_table);
+        generate_stream_info(streams, -1, model, config, proc_type_table, -1, effective_quota);
     }
 }
 
