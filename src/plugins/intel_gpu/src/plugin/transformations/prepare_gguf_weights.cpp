@@ -6,6 +6,7 @@
 #include "prepare_gguf_weights.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <set>
 #include <unordered_set>
@@ -26,12 +27,27 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 #include "ov_ops/gather_compressed.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace ov::intel_gpu {
 namespace {
+
+bool has_singleton_batch_prefix(const PartialShape& shape) {
+    const auto rank = shape.rank();
+    if (rank != 3 && rank != 4) {
+        return false;
+    }
+    for (int64_t axis = 0; axis < rank.get_length() - 2; ++axis) {
+        if (shape[axis] != Dimension(1)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 namespace gguf = ov::frontend::gguf;
 using ov::op::internal::GGUFFileWeight;
@@ -78,17 +94,49 @@ bool supports_consumer(const Input<Node>& weight, size_t width) {
     return false;
 }
 
+std::vector<int64_t> inverse_column_permutation(const GGUFFileWeight& weight) {
+    const auto& columns = weight.get_columns();
+    if (columns.empty() || columns.size() != weight.get_source_shape().back()) {
+        return {};
+    }
+    std::vector<int64_t> inverse(columns.size(), -1);
+    for (size_t logical = 0; logical < columns.size(); ++logical) {
+        const auto source = static_cast<size_t>(columns[logical]);
+        if (source >= inverse.size() || inverse[source] != -1) {
+            return {};
+        }
+        inverse[source] = static_cast<int64_t>(logical);
+    }
+    return inverse;
+}
+
 bool supports_weight(const GGUFFileWeight& weight, const ModelNodes& nodes) {
     const auto type = weight.get_gguf_type();
-    if (!supports_file_type(type) || weight.get_input_size() != 1 || weight.has_column_selection()) {
+    if (!supports_file_type(type) || weight.get_input_size() == 0 ||
+        (weight.has_column_selection() && inverse_column_permutation(weight).empty())) {
         return false;
     }
-    const auto* packed = as_type<const ov::op::v0::Constant>(weight.get_input_node_ptr(0));
     const auto shape = weight.get_output_shape(0);
     const auto packed_type = gguf::gguf_native_element_type(type);
-    if (!packed || shape.size() != 2 || !ov::element::is_gguf_block(packed_type) || packed->get_element_type() != packed_type ||
-        packed->get_shape() != shape || shape.back() % ov::element::gguf_block_elem_count(packed_type) != 0 ||
-        packed->get_byte_size() != gguf::gguf_packed_byte_size(static_cast<gguf::GgufTensorType>(type), shape)) {
+    if (shape.size() != 2 || !ov::element::is_gguf_block(packed_type) ||
+        shape.back() % ov::element::gguf_block_elem_count(packed_type) != 0) {
+        return false;
+    }
+    auto remaining_rows = shape.front();
+    for (const auto& fragment : weight.input_values()) {
+        const auto* packed = as_type<const ov::op::v0::Constant>(fragment.get_node());
+        if (!packed || packed->get_element_type() != packed_type) {
+            return false;
+        }
+        const auto& fragment_shape = packed->get_shape();
+        if (fragment_shape.size() != 2 || fragment_shape.back() != shape.back() || fragment_shape.front() == 0 ||
+            fragment_shape.front() > remaining_rows ||
+            packed->get_byte_size() != gguf::gguf_packed_byte_size(static_cast<gguf::GgufTensorType>(type), fragment_shape)) {
+            return false;
+        }
+        remaining_rows -= fragment_shape.front();
+    }
+    if (remaining_rows != 0) {
         return false;
     }
     const auto consumers = weight.output(0).get_target_inputs();
@@ -100,7 +148,8 @@ bool supports_weight(const GGUFFileWeight& weight, const ModelNodes& nodes) {
         }
         const auto downstream = consumer->output(0).get_target_inputs();
         const auto& controls = consumer->get_control_dependents();
-        if (!supports_consumer(input, shape.back()) ||
+        if ((weight.has_column_selection() && !is_type<ov::op::v0::MatMul>(consumer)) ||
+            !supports_consumer(input, shape.back()) ||
             std::any_of(downstream.begin(), downstream.end(), [&](const auto& target) {
                 return !nodes.count(target.get_node());
             }) ||
@@ -110,6 +159,23 @@ bool supports_weight(const GGUFFileWeight& weight, const ModelNodes& nodes) {
         has_local_consumer = true;
     }
     return has_local_consumer;
+}
+
+Output<Node> pack_native_weight(const GGUFFileWeight& weight) {
+    if (weight.get_input_size() == 1) {
+        return weight.input_value(0);
+    }
+    const auto shape = weight.get_output_shape(0);
+    const auto type = static_cast<gguf::GgufTensorType>(weight.get_gguf_type());
+    auto packed = std::make_shared<ov::op::v0::Constant>(gguf::gguf_native_element_type(type), shape);
+    auto* destination = const_cast<char*>(packed->get_data_ptr<char>());
+    for (const auto& fragment : weight.input_values()) {
+        const auto* source = as_type<const ov::op::v0::Constant>(fragment.get_node());
+        std::memcpy(destination, source->get_data_ptr(), source->get_byte_size());
+        destination += source->get_byte_size();
+    }
+    packed->set_friendly_name(weight.get_friendly_name());
+    return packed;
 }
 
 bool supports_file_metadata(const Model& model, const std::set<int64_t>& visible_types) {
@@ -130,14 +196,27 @@ bool supports_file_metadata(const Model& model, const std::set<int64_t>& visible
 
 std::shared_ptr<Node> make_native_fc(const std::shared_ptr<Node>& matmul,
                                     const Output<Node>& packed,
+                                    const std::shared_ptr<ov::op::v0::Constant>& inverse_columns,
+                                    bool preserve_output_type,
                                     bool fp16_prefill = false) {
     auto activation = matmul->input_value(0);
     const auto output_type = matmul->get_output_element_type(0);
+    if (inverse_columns) {
+        const auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {-1});
+        activation = std::make_shared<ov::op::v8::Gather>(activation, inverse_columns, axis);
+    }
     if (fp16_prefill && activation.get_element_type() != element::f16) {
         activation = std::make_shared<ov::op::v0::Convert>(activation, element::f16);
     }
     std::shared_ptr<Node> restore_shape;
-    if (activation.get_partial_shape().rank().get_length() == 4) {
+    std::shared_ptr<Node> batch_axes;
+    const auto& activation_shape = activation.get_partial_shape();
+    if (has_singleton_batch_prefix(activation_shape)) {
+        const auto rank = activation_shape.rank().get_length();
+        batch_axes = rank == 3 ? ov::op::v0::Constant::create(element::i64, Shape{1}, {0})
+                               : ov::op::v0::Constant::create(element::i64, Shape{2}, {0, 1});
+        activation = std::make_shared<ov::op::v0::Squeeze>(activation, batch_axes);
+    } else if (activation_shape.rank() == 4) {
         const auto weights_shape = packed.get_shape();
         const auto shape = std::make_shared<ov::op::v3::ShapeOf>(activation);
         const auto index = [](int64_t value) {
@@ -154,23 +233,27 @@ std::shared_ptr<Node> make_native_fc(const std::shared_ptr<Node>& matmul,
     const auto bias = std::make_shared<op::Placeholder>();
     const auto scale = ov::op::v0::Constant::create(element::f16, Shape{1}, {1.f});
     const auto zero_point = std::make_shared<op::Placeholder>();
+    const auto fc_output_type = fp16_prefill ? element::f16 : preserve_output_type ? output_type : element::dynamic;
     const auto fc = std::make_shared<op::FullyConnectedCompressed>(activation,
                                                                   packed,
                                                                   bias,
                                                                   scale,
                                                                   zero_point,
-                                                                  fp16_prefill ? element::f16 : output_type);
+                                                                  fc_output_type);
+    std::shared_ptr<Node> result = fc;
+    if (batch_axes) {
+        result = std::make_shared<ov::op::v0::Unsqueeze>(result, batch_axes);
+    } else if (restore_shape) {
+        result = std::make_shared<ov::op::v1::Reshape>(result, restore_shape, false);
+    }
     if (fp16_prefill && output_type != element::f16) {
+        result = std::make_shared<ov::op::v0::Convert>(result, output_type);
+    }
+    if (result != fc) {
         copy_runtime_info(matmul, fc);
         fc->set_friendly_name(matmul->get_friendly_name() + "/gguf_fc");
-        return std::make_shared<ov::op::v0::Convert>(fc, output_type);
     }
-    if (!restore_shape) {
-        return fc;
-    }
-    copy_runtime_info(matmul, fc);
-    fc->set_friendly_name(matmul->get_friendly_name() + "/gguf_fc");
-    return std::make_shared<ov::op::v1::Reshape>(fc, restore_shape, false);
+    return result;
 }
 
 }  // namespace
@@ -220,9 +303,9 @@ bool can_execute_native_gguf_weights(const Model& model, bool opencl_fp16, bool 
                 return false;
             }
             const auto max_rows = std::numeric_limits<int>::max() / std::max(weight_shape[0], weight_shape[1]);
-            if (activation.rank() == 2) {
-                const auto min_rows = activation[0].get_min_length();
-                if (min_rows <= 0 || static_cast<size_t>(min_rows) > max_rows) {
+            if (activation.rank() == 2 || has_singleton_batch_prefix(activation)) {
+                const auto& rows = activation[activation.rank().get_length() - 2];
+                if (rows == Dimension(0) || static_cast<size_t>(rows.get_min_length()) > max_rows) {
                     return false;
                 }
             } else if (activation.rank() == 4 && activation.is_static()) {
@@ -265,7 +348,9 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
         if (!weight) {
             continue;
         }
-        const auto packed = weight->input_value(0);
+        const auto packed = pack_native_weight(*weight);
+        const auto inverse = inverse_column_permutation(*weight);
+        const auto inverse_columns = inverse.empty() ? nullptr : Constant::create(element::i64, {inverse.size()}, inverse);
         std::shared_ptr<Constant> shuffled;
         for (const auto& input : weight->output(0).get_target_inputs()) {
             if (!nodes.count(input.get_node())) {
@@ -277,14 +362,18 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
                 const auto& activation = consumer->get_input_partial_shape(0);
                 const auto& shape = packed.get_shape();
                 const auto weight_type = packed.get_element_type();
+                const auto& rows = activation[activation.size() - 2];
+                const bool unbounded = rows.get_max_length() == -1;
                 const bool shuffle_candidate = (weight_type == element::ggufq4k || weight_type == element::ggufq5k ||
                                                 weight_type == element::ggufq6k || weight_type == element::ggufq80) &&
-                                               activation.rank() == 2 && shape[1] % 256 == 0;
-                const auto max_rows = shuffle_candidate ? activation[0].get_max_length() : -1;
-                const bool shuffle_decode = shuffle_candidate && shuffle_decode_weights && activation[0] == Dimension(1) &&
+                                               (activation.rank() == 2 ||
+                                                (unbounded && has_singleton_batch_prefix(activation))) &&
+                                               shape[1] % 256 == 0;
+                const auto max_rows = unbounded ? 2 : rows.get_max_length();
+                const bool shuffle_decode = shuffle_candidate && shuffle_decode_weights && rows == Dimension(1) &&
                                             shape[0] > 0 && shape[0] % 16 == 0 && shape[1] > 0 &&
                                             shape[0] <= std::numeric_limits<int>::max() / shape[1];
-                const bool shuffle_prefill = max_rows > 1 && fp16_prefill_engine &&
+                const bool shuffle_prefill = shuffle_candidate && max_rows > 1 && fp16_prefill_engine &&
                                              ocl::can_execute_q4k_prefill(*fp16_prefill_engine,
                                                                           max_rows,
                                                                           shape[0],
@@ -298,9 +387,10 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
                         }
                         shuffled->get_rt_info()[gguf_shuffle_pending] = true;
                     }
-                    replacement = make_native_fc(consumer, shuffled, shuffle_prefill);
+                    replacement = make_native_fc(consumer, shuffled, inverse_columns, true, shuffle_prefill);
                 } else {
-                    replacement = make_native_fc(consumer, packed);
+                    replacement = make_native_fc(consumer, packed, inverse_columns,
+                                                 !unbounded && (shuffle_decode_weights || fp16_prefill_engine));
                 }
             } else {
                 const auto scale = Constant::create(element::f16, Shape{}, {1.f});

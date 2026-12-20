@@ -731,6 +731,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
         };
 
         auto fc_supports_fusings = [&](fully_connected_node& node) -> bool {
+            if (ov::element::is_gguf_block(node.get_input_layout(1).data_type)) {
+                return false;
+            }
             auto& fused_prims = node.get_fused_primitives();
             if (std::any_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& f_desc) {
                     return f_desc.is_type<swiglu>();

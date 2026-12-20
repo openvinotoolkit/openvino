@@ -30,8 +30,18 @@ struct PrefillTile {
 };
 
 constexpr PrefillTile prefill_tile{4, 4, 16, 2, true};
+constexpr PrefillTile narrow_prefill_tile{4, 4, 8, 1, true};
 constexpr PrefillTile small_m_tile{2, 1, 4, 1, false};
 constexpr size_t small_m_threshold = 64;
+
+const PrefillTile& get_prefill_tile(const RuntimeParams& params, bool small_m) {
+    if (small_m)
+        return small_m_tile;
+    const auto& weights = params.get_input_layout(1);
+    return weights.data_type == element::ggufq4k && weights.get_shape()[0] % prefill_tile.channels() == 0
+               ? prefill_tile
+               : narrow_prefill_tile;
+}
 
 bool use_prefill_tail(size_t rows) {
     const auto tail = rows % prefill_tile.rows();
@@ -179,7 +189,7 @@ protected:
         jit.add(make_type_jit_constants("INPUT0", params.get_input_layout(0).data_type));
         jit.add(make_type_jit_constants("OUTPUT", params.get_output_layout(0).data_type));
         jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
-        const auto& tile = m_stage == Q4kStage::small_m ? small_m_tile : prefill_tile;
+        const auto& tile = get_prefill_tile(params, m_stage == Q4kStage::small_m);
         jit.make("ROW_GROUPS", tile.row_groups);
         jit.make("TOKEN_GROUPS", tile.token_groups);
         jit.make("TOKEN_LOCAL", tile.token_local);
@@ -207,20 +217,24 @@ protected:
 
     [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
         auto options = KernelGenerator::get_build_options(params);
-        if ((m_stage == Q4kStage::small_m ? small_m_tile : prefill_tile).large_grf) {
+        if (get_prefill_tile(params, m_stage == Q4kStage::small_m).large_grf) {
             options += " -cl-intel-256-GRF-per-thread";
         }
         return options;
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
-        return DispatchDataFunc{[tile = m_stage == Q4kStage::small_m ? small_m_tile : prefill_tile](
+        return DispatchDataFunc{[small_m = m_stage == Q4kStage::small_m](
                                     const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
             if (params.get_input_layout(0).is_dynamic()) {
                 return;
             }
             const auto activation = params.get_input_layout(0).get_shape();
             const auto weights = params.get_input_layout(1).get_shape();
+            const auto& tile = get_prefill_tile(params, small_m);
+            OPENVINO_ASSERT(activation[0] <= static_cast<size_t>(std::numeric_limits<int>::max()) /
+                                                 std::max(weights[0], weights[1]),
+                            "[GPU] GGUF prefill exceeds the kernel index range");
             kd.params.workGroups.global = {weights[0] / tile.channels() * subgroup_size,
                                            ((activation[0] + tile.rows() - 1) / tile.rows()) * tile.token_local,
                                            1};
@@ -318,7 +332,7 @@ public:
 
 bool can_execute_q4k_prefill(const cldnn::engine& engine, size_t rows, size_t channels, size_t width) {
     constexpr auto max_index = static_cast<size_t>(std::numeric_limits<int>::max());
-    if (rows <= 1 || channels == 0 || channels % prefill_tile.channels() != 0 ||
+    if (rows <= 1 || channels == 0 || channels % narrow_prefill_tile.channels() != 0 ||
         width == 0 || width % ov::element::gguf_block_elem_count(element::ggufq4k) != 0 ||
         channels > max_index / width || rows > max_index / std::max(width, channels)) {
         return false;
@@ -365,15 +379,18 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
             return false;
         }
         const auto& rows = activation_shape[0];
+        const auto max_rows = rows.get_max_length() == -1 ? 2 : rows.get_max_length();
         if (rows != ov::Dimension(1) &&
-            (rows.get_max_length() <= 1 || input.data_type != element::f16 || output.data_type != element::f16 ||
-             !can_execute_q4k_prefill(node.get_program().get_engine(), rows.get_max_length(), weight_shape[0], weight_shape[1]))) {
+            (max_rows <= 1 || input.data_type != element::f16 || output.data_type != element::f16 ||
+             !can_execute_q4k_prefill(node.get_program().get_engine(), max_rows, weight_shape[0], weight_shape[1]))) {
             return false;
         }
     }
     return prim->weights_transposed && prim->weights_layout == op::FcWeightsLayout::NK && !prim->bias.is_valid() &&
            !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 && node.get_fused_primitives().empty() &&
-            activation_shape[0].get_min_length() > 0 && weight_shape[0] > 0 && weight_shape[1] > 0 &&
+           activation_shape[0] != ov::Dimension(0) &&
+           weight_shape[0] > 0 &&
+           weight_shape[1] > 0 &&
            weight_shape[1] % ov::element::gguf_block_elem_count(weight_type) == 0 &&
             activation_shape[1] == ov::Dimension(weight_shape[1]) && output_shape[0] == activation_shape[0] &&
             output_shape[1] == ov::Dimension(weight_shape[0]) && weights.count() <= std::numeric_limits<int>::max() &&

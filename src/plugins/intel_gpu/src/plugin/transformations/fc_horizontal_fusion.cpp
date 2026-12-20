@@ -93,7 +93,8 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
             // weight (e.g. weights provided as runtime inputs) it cannot fold, survives to program
             // build, and may hit formats/types without a Concat implementation. Even when a Concat
             // impl exists, concatenating weights on every inference is pure overhead with no benefit.
-            if (!is_constant(fc_user->get_input_node_shared_ptr(1))) {
+            if (ov::element::is_gguf_block(fc_user->get_input_element_type(1)) ||
+                !is_constant(fc_user->get_input_node_shared_ptr(1))) {
                 return false;
             }
 

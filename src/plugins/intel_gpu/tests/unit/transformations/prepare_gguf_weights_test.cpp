@@ -24,9 +24,11 @@
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
@@ -71,6 +73,53 @@ std::shared_ptr<Model> make_model(int64_t gather_axis = 0,
     projection->set_friendly_name("gguf_projection");
     gather->set_friendly_name("gguf_gather");
     return std::make_shared<Model>(OutputVector{projection, gather}, ParameterVector{activation});
+}
+
+TEST(PrepareGGUFWeights, NativeRawProjectionFollowsActivationPrecision) {
+    const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, 1, -1, 256});
+    const auto history = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, 1, 3, 2});
+    const auto projection = std::make_shared<ov::op::v0::MatMul>(activation, make_weight(gguf::GGUF_TYPE_Q4_K), false, true);
+    const auto joined = std::make_shared<ov::op::v0::Concat>(OutputVector{history, projection}, 2);
+    const auto model = std::make_shared<Model>(OutputVector{joined}, ParameterVector{activation, history});
+    ASSERT_TRUE(lower_native_gguf_weights(model));
+    ASSERT_EQ(model->output(0).get_element_type(), element::f32);
+
+    activation->set_element_type(element::f16);
+    history->set_element_type(element::f16);
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+    EXPECT_EQ(model->output(0).get_element_type(), element::f16);
+}
+
+TEST(PrepareGGUFWeights, NativeSiblingProjectionsKeepPostOpsSeparate) {
+    Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
+        GTEST_SKIP() << "No OpenVINO GPU device";
+    }
+    const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{Dimension::dynamic(), 256});
+    OutputVector projections;
+    for (size_t projection = 0; projection < 3; ++projection) {
+        projections.push_back(std::make_shared<ov::op::v0::MatMul>(activation, make_weight(gguf::GGUF_TYPE_Q8_0), false, true));
+    }
+    const auto product = std::make_shared<ov::op::v1::Multiply>(projections[0], projections[1]);
+    const auto model = std::make_shared<Model>(OutputVector{product, projections[2]}, ParameterVector{activation});
+    ASSERT_TRUE(can_execute_native_gguf_weights(*model, true, true));
+    ASSERT_TRUE(lower_native_gguf_weights(model));
+    auto request = core.compile_model(model, "GPU", ov::hint::inference_precision(element::f32)).create_infer_request();
+    Tensor input(element::f32, {2, 256});
+    std::fill_n(input.data<float>(), 256, 1.f);
+    std::fill_n(input.data<float>() + 256, 256, 2.f);
+    request.set_input_tensor(input);
+    request.infer();
+    const auto multiplied = request.get_output_tensor(0);
+    const auto projected = request.get_output_tensor(1);
+    ASSERT_EQ(multiplied.get_shape(), (Shape{2, 2}));
+    ASSERT_EQ(projected.get_shape(), (Shape{2, 2}));
+    const std::array<float, 4> expected{256.f, 512.f, 512.f, 1024.f};
+    for (size_t index = 0; index < expected.size(); ++index) {
+        EXPECT_FLOAT_EQ(projected.data<const float>()[index], expected[index]);
+        EXPECT_FLOAT_EQ(multiplied.data<const float>()[index], expected[index] * expected[index]);
+    }
 }
 
 TEST(PrepareGGUFWeights, CrossChecksFileMetadataAgainstVisibleBlocks) {
@@ -169,11 +218,17 @@ TEST(PrepareGGUFWeights, ExecutionGateMatchesCurrentFcAndGatherSupport) {
         *make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {Dimension(1, -1), 256}), true, true));
     EXPECT_TRUE(can_execute_native_gguf_weights(
         *make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {2, 1, 3, 256}), true, true));
-    for (const auto& unsupported : {make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {-1, 256}),
+    EXPECT_TRUE(can_execute_native_gguf_weights(
+        *make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 1, 256}), true, true));
+    EXPECT_TRUE(can_execute_native_gguf_weights(
+        *make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {-1, 256}), true, true));
+    for (const auto& unsupported : {make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {0, 256}),
                                    make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {0, 1, 3, 256}),
                                    make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {32768, 32768, 3, 256}),
                                    make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {-1, 1, 3, 256}),
-                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 1, 256})}) {
+                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 0, 256}),
+                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 1, 0, 256}),
+                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {2, 1, 256})}) {
         EXPECT_EQ(get_gguf_weight_eligibility(*unsupported), GgufWeightEligibility::NativeCandidate);
         EXPECT_FALSE(can_execute_native_gguf_weights(*unsupported, true, true));
     }
@@ -183,6 +238,156 @@ TEST(PrepareGGUFWeights, ExecutionGateMatchesCurrentFcAndGatherSupport) {
     EXPECT_FALSE(can_execute_native_gguf_weights(*model, true, true));
     EXPECT_FALSE(lower_native_gguf_weights(model));
     EXPECT_EQ(model->get_ordered_ops(), before);
+}
+
+TEST(PrepareGGUFWeights, SegmentedDuplicateColumnsRequestAtomicCompatibilityFallback) {
+    const auto contiguous = make_weight(gguf::GGUF_TYPE_Q8_0);
+    const auto first = make_weight(gguf::GGUF_TYPE_Q8_0);
+    const auto second = make_weight(gguf::GGUF_TYPE_Q8_0);
+    std::vector<int64_t> columns(256);
+    for (size_t index = 0; index < columns.size(); ++index) {
+        columns[index] = static_cast<int64_t>(index % 32);
+    }
+    const auto segmented = std::make_shared<GGUFFileWeight>(OutputVector{first->input_value(0), second->input_value(0)},
+                                                           Shape{4, 256},
+                                                           gguf::GGUF_TYPE_Q8_0,
+                                                           "segmented.weight",
+                                                           columns);
+    const auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, Dimension(1, -1), 256});
+    const auto native_candidate = std::make_shared<ov::op::v0::MatMul>(input, contiguous, false, true);
+    const auto needs_compatibility = std::make_shared<ov::op::v0::MatMul>(input, segmented, false, true);
+    {
+        const auto control = std::make_shared<Model>(OutputVector{native_candidate}, ParameterVector{input});
+        ASSERT_TRUE(can_execute_native_gguf_weights(*control, true, true));
+    }
+    const auto model = std::make_shared<Model>(OutputVector{native_candidate, needs_compatibility}, ParameterVector{input});
+    const auto before = model->get_ordered_ops();
+    ASSERT_EQ(get_gguf_weight_eligibility(*model), GgufWeightEligibility::Compatibility);
+    EXPECT_FALSE(can_execute_native_gguf_weights(*model, true, true));
+    EXPECT_FALSE(lower_native_gguf_weights(model));
+    EXPECT_EQ(model->get_ordered_ops(), before);
+    EXPECT_EQ(model->get_results()[0]->input_value(0).get_node_shared_ptr(), native_candidate);
+    EXPECT_EQ(model->get_results()[1]->input_value(0).get_node_shared_ptr(), needs_compatibility);
+}
+
+TEST(PrepareGGUFWeights, PartialColumnSelectionRequestsCompatibilityFallback) {
+    const auto original = make_weight(gguf::GGUF_TYPE_Q8_0);
+    std::vector<int64_t> columns(128);
+    for (size_t column = 0; column < columns.size(); ++column) {
+        columns[column] = static_cast<int64_t>(column + 128);
+    }
+    const auto weight = std::make_shared<GGUFFileWeight>(original->input_value(0),
+                                                        original->get_output_shape(0),
+                                                        gguf::GGUF_TYPE_Q8_0,
+                                                        "partial.weight",
+                                                        columns);
+    const auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, 128});
+    const auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
+    const auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{input});
+    const auto before = model->get_ordered_ops();
+    EXPECT_EQ(get_gguf_weight_eligibility(*model), GgufWeightEligibility::Compatibility);
+    EXPECT_FALSE(lower_native_gguf_weights(model));
+    EXPECT_EQ(model->get_ordered_ops(), before);
+}
+
+TEST(PrepareGGUFWeights, RowGatherWithColumnPermutationRequestsCompatibilityFallback) {
+    const auto original = make_weight(gguf::GGUF_TYPE_Q8_0);
+    const auto shape = original->get_output_shape(0);
+    std::vector<int64_t> columns(shape.back());
+    for (size_t column = 0; column < columns.size(); ++column) {
+        columns[column] = static_cast<int64_t>((column + 32) % columns.size());
+    }
+    const auto weight = std::make_shared<GGUFFileWeight>(original->input_value(0),
+                                                        shape,
+                                                        gguf::GGUF_TYPE_Q8_0,
+                                                        "permuted.weight",
+                                                        columns);
+    const auto indices = Constant::create(element::i32, Shape{1}, {0});
+    const auto axis = Constant::create(element::i64, Shape{}, {0});
+    const auto gather = std::make_shared<ov::op::v8::Gather>(weight, indices, axis);
+    const auto model = std::make_shared<Model>(OutputVector{gather}, ParameterVector{});
+    const auto before = model->get_ordered_ops();
+    EXPECT_EQ(get_gguf_weight_eligibility(*model), GgufWeightEligibility::Compatibility);
+    EXPECT_FALSE(lower_native_gguf_weights(model));
+    EXPECT_EQ(model->get_ordered_ops(), before);
+}
+
+void check_native_segmented_q80_projection(bool permute_columns) {
+    Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
+        GTEST_SKIP() << "No OpenVINO GPU device";
+    }
+    constexpr size_t width = 256;
+    constexpr size_t channels = 3;
+    constexpr size_t block_bytes = 34;
+    constexpr size_t row_bytes = width / 32 * block_bytes;
+    std::vector<uint8_t> packed(channels * row_bytes);
+    for (size_t channel = 0; channel < channels; ++channel) {
+        for (size_t offset = channel * row_bytes; offset < (channel + 1) * row_bytes; offset += block_bytes) {
+            packed[offset + 1] = 0x3c;
+            const auto block = offset % row_bytes / block_bytes;
+            std::fill_n(packed.begin() + offset + 2, 32, static_cast<uint8_t>((channel + 1) * (block + 1)));
+        }
+    }
+    const auto head = std::make_shared<Constant>(element::ggufq80, Shape{2, width}, packed.data());
+    const auto tail = std::make_shared<Constant>(element::ggufq80, Shape{1, width}, packed.data() + 2 * row_bytes);
+    std::vector<int64_t> columns;
+    if (permute_columns) {
+        for (size_t column = 0; column < width; ++column) {
+            columns.push_back(static_cast<int64_t>(column < 96 ? (column + 32) % 96 : column));
+        }
+    }
+    const auto weights = std::make_shared<GGUFFileWeight>(OutputVector{tail, head},
+                                                         Shape{channels, width},
+                                                         gguf::GGUF_TYPE_Q8_0,
+                                                         "segmented.weight",
+                                                         columns);
+    const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, width});
+    const auto matmul = std::make_shared<ov::op::v0::MatMul>(activation, weights, false, true);
+    const auto model = std::make_shared<Model>(OutputVector{matmul}, ParameterVector{activation});
+    ASSERT_TRUE(can_execute_native_gguf_weights(*model, true, true));
+    ASSERT_TRUE(lower_native_gguf_weights(model));
+    const auto fc = as_type_ptr<op::FullyConnectedCompressed>(model->get_results()[0]->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(fc);
+    EXPECT_EQ(is_type<ov::op::v8::Gather>(fc->get_input_node_ptr(0)), permute_columns);
+    const auto combined = as_type_ptr<Constant>(fc->get_input_node_shared_ptr(1));
+    ASSERT_TRUE(combined);
+    ASSERT_EQ(combined->get_element_type(), element::ggufq80);
+    ASSERT_EQ(combined->get_byte_size(), packed.size());
+    const auto* bytes = combined->get_data_ptr<uint8_t>();
+    EXPECT_TRUE(std::equal(packed.begin() + 2 * row_bytes, packed.end(), bytes));
+    EXPECT_TRUE(std::equal(packed.begin(), packed.begin() + 2 * row_bytes, bytes + row_bytes));
+
+    auto request = core.compile_model(model, "GPU", ov::enable_profiling(true), ov::hint::inference_precision(element::f32))
+                       .create_infer_request();
+    Tensor input(element::f32, {1, width});
+    std::fill_n(input.data<float>(), width, permute_columns ? 0.f : 1.f);
+    if (permute_columns) {
+        input.data<float>()[0] = 1.f;
+    }
+    request.set_input_tensor(input);
+    request.infer();
+    const auto profile = request.get_profiling_info();
+    EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
+        return entry.status == ProfilingInfo::Status::EXECUTED && entry.exec_type.find("fc_gguf") != std::string::npos;
+    }));
+    const auto output = request.get_output_tensor();
+    ASSERT_EQ(output.get_shape(), (Shape{1, channels}));
+    ASSERT_EQ(output.get_element_type(), element::f32);
+    const auto* values = output.data<const float>();
+    const auto expected = permute_columns ? 2.f : 32.f * (1 + 2 + 3 + 4 + 5 + 6 + 7 + 8);
+    EXPECT_EQ(values[0], 3.f * expected);
+    EXPECT_EQ(values[1], expected);
+    EXPECT_EQ(values[2], 2.f * expected);
+}
+
+TEST(PrepareGGUFWeights, NativeSegmentedQ80ProjectionPreservesRowOrder) {
+    check_native_segmented_q80_projection(false);
+}
+
+TEST(PrepareGGUFWeights, NativeSegmentedQ80ProjectionInvertsColumnPermutation) {
+    check_native_segmented_q80_projection(true);
 }
 
 TEST(PrepareGGUFWeights, NativeLoweringLeavesOtherModelsSharingWeightsUnchanged) {
@@ -507,7 +712,8 @@ void check_native_k_quant_fc(element::Type weight_type,
                              decltype(gguf::GGUF_TYPE_Q4_K) gguf_type,
                              size_t block_bytes,
                              bool dynamic = false,
-                             bool rank_four = false) {
+                             size_t rank = 2,
+                             bool test_empty_rows = false) {
     Core core;
     const auto devices = core.get_available_devices();
     if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
@@ -517,39 +723,61 @@ void check_native_k_quant_fc(element::Type weight_type,
     constexpr size_t channels = 3;
     constexpr size_t width = 512;
     const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, {channels, width});
-    const auto activation_shape = rank_four ? PartialShape{2, 2, 3, width}
-                                            : PartialShape{dynamic ? Dimension(1, -1) : Dimension(3), width};
+    std::vector<Dimension> dimensions(rank - 2, Dimension(1));
+    dimensions.insert(dimensions.end(), {dynamic ? Dimension(test_empty_rows ? 0 : 1, -1) : Dimension(3), width});
+    const auto activation_shape = !dynamic && rank == 4 ? PartialShape{2, 2, 3, width} : PartialShape(dimensions);
     const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, activation_shape);
     const auto projection = std::make_shared<ov::op::v0::MatMul>(activation, weights.packed, false, true);
     const auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{activation});
     ASSERT_TRUE(can_execute_native_gguf_weights(*model, true, true));
     ASSERT_TRUE(lower_native_gguf_weights(model));
 
+    const auto ops = model->get_ordered_ops();
+    ASSERT_TRUE(std::none_of(ops.begin(), ops.end(), [](const auto& node) {
+        return node->get_rt_info().count(gguf_shuffle_pending) != 0;
+    }));
     auto request = core.compile_model(model, "GPU", ov::enable_profiling(true), ov::hint::inference_precision(element::f32))
                        .create_infer_request();
-    const auto input_shapes = rank_four ? std::vector<Shape>{{2, 2, 3, width}}
-                                        : (dynamic ? std::vector<Shape>{{1, width}, {5, width}, {2, width}}
-                                                   : std::vector<Shape>{{3, width}});
+    std::vector<Shape> input_shapes;
+    if (dynamic) {
+        const auto sequence = test_empty_rows ? std::vector<size_t>{0, 1, 0, 33, 1} : std::vector<size_t>{1, 5, 2};
+        for (const auto rows : sequence) {
+            Shape shape(rank - 2, 1);
+            shape.insert(shape.end(), {rows, width});
+            input_shapes.push_back(shape);
+        }
+    } else {
+        input_shapes.push_back(activation_shape.to_shape());
+    }
     for (const auto& input_shape : input_shapes) {
         const auto rows = shape_size(input_shape) / width;
         SCOPED_TRACE(rows);
         Tensor input(element::f32, input_shape);
-        auto* activation_values = input.data<float>();
+        auto* activation_values = rows == 0 ? nullptr : input.data<float>();
         for (size_t index = 0; index < input.get_size(); ++index) {
             activation_values[index] = 0.25f * (static_cast<int>((5 * index + 3 * (index / width) + rows) % 23) - 11);
         }
         request.set_input_tensor(input);
         request.infer();
         const auto profile = request.get_profiling_info();
-        EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
-            return entry.status == ProfilingInfo::Status::EXECUTED &&
-                   entry.exec_type.find("fc_gguf") != std::string::npos;
-        }));
+        const auto native_fc = std::find_if(profile.begin(), profile.end(), [](const auto& entry) {
+            return entry.exec_type.find("fc_gguf") != std::string::npos;
+        });
+        if (rows != 0) {
+            ASSERT_NE(native_fc, profile.end());
+            EXPECT_EQ(native_fc->status, ProfilingInfo::Status::EXECUTED);
+        } else if (&input_shape == &input_shapes.front() && native_fc != profile.end()) {
+            EXPECT_EQ(native_fc->real_time.count(), 0);
+        }
         const auto output = request.get_output_tensor();
         ASSERT_EQ(output.get_element_type(), element::f32);
         auto output_shape = input_shape;
         output_shape.back() = channels;
         ASSERT_EQ(output.get_shape(), output_shape);
+        if (rows == 0) {
+            EXPECT_EQ(output.get_size(), 0);
+            continue;
+        }
         const auto* values = output.data<const float>();
         for (size_t row = 0; row < rows; ++row) {
             for (size_t channel = 0; channel < channels; ++channel) {
@@ -561,6 +789,18 @@ void check_native_k_quant_fc(element::Type weight_type,
             }
         }
     }
+}
+
+TEST(PrepareGGUFWeights, NativeDynamicRawQ4KFcRecoversAfterEmptyRows) {
+    check_native_k_quant_fc(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, true, 2, true);
+}
+
+TEST(PrepareGGUFWeights, NativeDynamicRawRank3Q4KFcRecoversAfterEmptyRows) {
+    check_native_k_quant_fc(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, true, 3, true);
+}
+
+TEST(PrepareGGUFWeights, NativeDynamicRawRank4Q6KFcRecoversAfterEmptyRows) {
+    check_native_k_quant_fc(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, true, 4, true);
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KFcMatchesIndependentFp32Reference) {
@@ -903,7 +1143,9 @@ void check_native_q4k_shuffled_graph(bool with_gemm) {
     ASSERT_FALSE(std::filesystem::exists(cache.path));
     auto cache_config = config;
     cache_config.insert(ov::cache_dir(cache.path.string()));
-    auto raw_cached = core.compile_model(raw_model, "GPU", cache_config);
+    auto raw_cache_config = cache_config;
+    raw_cache_config[ov::hint::inference_precision.name()] = element::f32;
+    auto raw_cached = core.compile_model(raw_model, "GPU", raw_cache_config);
     EXPECT_FALSE(raw_cached.get_property(ov::loaded_from_cache));
     check(raw_cached, false);
     for (const bool expected_hit : {false, true}) {
@@ -921,38 +1163,54 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillGraphSharesDecodeWeightsAfterImport) {
     check_native_q4k_shuffled_graph(true);
 }
 
-void check_dynamic_prefill_graph_after_import(element::Type weight_type,
-                                              gguf::GgufTensorType gguf_type,
-                                              size_t block_bytes,
-                                              const std::string& format) {
+struct DynamicPrefillFormat {
+    element::Type weight_type;
+    gguf::GgufTensorType gguf_type;
+    size_t block_bytes;
+    std::string name;
+};
+
+void check_dynamic_prefill_graph_after_import(const std::vector<DynamicPrefillFormat>& formats, size_t channels = 128) {
     auto& engine = ::tests::get_test_engine();
     constexpr size_t width = 512;
-    constexpr size_t channels = 128;
     constexpr size_t max_rows = 289;
     if (!ocl::can_execute_q4k_prefill(engine, max_rows, channels, width)) {
         GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
     }
 
-    const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, {channels, width});
-    const auto make_model = [&](const Dimension& rows) {
-        auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{rows, width});
-        auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights.packed, false, true);
-        return std::make_shared<Model>(OutputVector{projection}, ParameterVector{input});
+    std::vector<KQuantWeights> weights;
+    for (const auto& format : formats) {
+        weights.push_back(make_k_quant_weights(format.weight_type, format.gguf_type, format.block_bytes, {channels, width}));
+    }
+    const auto make_model = [&](const PartialShape& shape) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, shape);
+        OutputVector outputs;
+        for (size_t index = 0; index < formats.size(); ++index) {
+            auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights[index].packed, false, true);
+            projection->set_friendly_name("projection_" + formats[index].name);
+            outputs.push_back(projection);
+        }
+        return std::make_shared<Model>(outputs, ParameterVector{input});
     };
-    const auto unbounded = make_model(Dimension(1, -1));
+    const auto unbounded = make_model({1, 1, Dimension::dynamic(), width});
     ASSERT_TRUE(lower_native_gguf_weights(unbounded, true, &engine));
-    const auto raw = unbounded->get_results()[0]->get_input_node_shared_ptr(0);
-    ASSERT_TRUE(is_type<op::FullyConnectedCompressed>(raw));
-    EXPECT_EQ(raw->get_input_node_shared_ptr(1), weights.packed->get_input_node_shared_ptr(0));
-
-    const auto model = make_model(Dimension(1, max_rows));
+    const auto model = make_model({Dimension(1, max_rows), width});
     ASSERT_TRUE(lower_native_gguf_weights(model, true, &engine));
-    const auto convert = model->get_results()[0]->get_input_node_shared_ptr(0);
-    ASSERT_TRUE(is_type<ov::op::v0::Convert>(convert));
-    const auto fc = as_type_ptr<op::FullyConnectedCompressed>(convert->get_input_node_shared_ptr(0));
-    ASSERT_TRUE(fc);
-    EXPECT_EQ(fc->get_input_node_shared_ptr(1)->get_rt_info().count(gguf_shuffle_pending), 1u);
-    EXPECT_EQ(fc->get_output_element_type(0), element::f16);
+    for (size_t index = 0; index < formats.size(); ++index) {
+        SCOPED_TRACE(formats[index].name);
+        const auto unbounded_convert = unbounded->get_results()[index]->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(is_type<ov::op::v0::Convert>(unbounded_convert));
+        const auto restore = unbounded_convert->get_input_node_shared_ptr(0);
+        const auto unbounded_fc = as_type_ptr<op::FullyConnectedCompressed>(restore->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(unbounded_fc);
+        EXPECT_EQ(unbounded_fc->get_input_node_shared_ptr(1)->get_rt_info().count(gguf_shuffle_pending), 1u);
+        const auto convert = model->get_results()[index]->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(is_type<ov::op::v0::Convert>(convert));
+        const auto fc = as_type_ptr<op::FullyConnectedCompressed>(convert->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(fc);
+        EXPECT_EQ(fc->get_input_node_shared_ptr(1)->get_rt_info().count(gguf_shuffle_pending), 1u);
+        EXPECT_EQ(fc->get_output_element_type(0), element::f16);
+    }
 
     Core core;
     const AnyMap config{enable_profiling(true), ov::hint::inference_precision(element::f16)};
@@ -960,11 +1218,14 @@ void check_dynamic_prefill_graph_after_import(element::Type weight_type,
     std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
     compiled.export_model(blob);
     blob.seekg(0);
-    for (auto executable : {compiled, core.import_model(blob, "GPU", config)}) {
+    for (auto executable : {compiled, core.import_model(blob, "GPU", config), core.compile_model(unbounded, "GPU", config)}) {
         auto request = executable.create_infer_request();
-        for (const size_t rows : {1, 33, 65, 288, 1}) {
+        const bool high_rank = executable.input().get_partial_shape().rank() == 4;
+        for (const size_t rows : {0, 1, 33, 65, 288, 0, 1}) {
+            if (rows == 0 && !high_rank)
+                continue;
             SCOPED_TRACE(rows);
-            Tensor input(element::f32, Shape{rows, width});
+            Tensor input(element::f32, high_rank ? Shape{1, 1, rows, width} : Shape{rows, width});
             auto* values = input.data<float>();
             for (size_t index = 0; index < input.get_size(); ++index) {
                 values[index] = 0.25f * (static_cast<int>((index + 7 * rows) % 23) - 11);
@@ -972,22 +1233,28 @@ void check_dynamic_prefill_graph_after_import(element::Type weight_type,
             request.set_input_tensor(input);
             request.infer();
             const auto profile = request.get_profiling_info();
-            ASSERT_TRUE(std::any_of(profile.begin(), profile.end(), [&](const auto& entry) {
-                return entry.status == ProfilingInfo::Status::EXECUTED &&
-                       entry.exec_type.starts_with("fc_gguf_" + format + "_dynamic__");
-            }));
-            const auto output = request.get_output_tensor();
-            ASSERT_EQ(output.get_shape(), (Shape{rows, channels}));
-            ASSERT_EQ(output.get_element_type(), element::f32);
-            const auto* actual = output.data<const float>();
-            for (size_t row = 0; row < rows; ++row) {
-                for (size_t channel = 0; channel < channels; ++channel) {
-                    float dot = 0.f;
-                    for (size_t index = 0; index < width; ++index) {
-                        const auto weight = weights.dense[channel * width + index];
-                        dot += values[row * width + index] * (rows == 1 ? weight : static_cast<float>(float16(weight)));
+            for (size_t index = 0; index < formats.size(); ++index) {
+                const auto& format = formats[index].name;
+                SCOPED_TRACE(format);
+                ASSERT_TRUE(rows == 0 || std::any_of(profile.begin(), profile.end(), [&](const auto& entry) {
+                    return entry.status == ProfilingInfo::Status::EXECUTED &&
+                           entry.exec_type.starts_with("fc_gguf_" + format + "_dynamic__");
+                }));
+                const auto output = request.get_output_tensor(index);
+                ASSERT_EQ(output.get_shape(), (high_rank ? Shape{1, 1, rows, channels} : Shape{rows, channels}));
+                ASSERT_EQ(output.get_element_type(), element::f32);
+                const auto* actual = output.data<const float>();
+                for (size_t row = 0; row < rows; ++row) {
+                    for (size_t channel = 0; channel < channels; ++channel) {
+                        float dot = 0.f;
+                        for (size_t column = 0; column < width; ++column) {
+                            const auto weight = weights[index].dense[channel * width + column];
+                            dot += values[row * width + column] *
+                                   (rows == 1 ? weight : static_cast<float>(float16(weight)));
+                        }
+                        ASSERT_EQ(actual[row * channels + channel], static_cast<float>(ov::float16(dot)))
+                            << "row=" << row << ", channel=" << channel;
                     }
-                    ASSERT_EQ(actual[row * channels + channel], static_cast<float>(ov::float16(dot)));
                 }
             }
         }
@@ -995,19 +1262,26 @@ void check_dynamic_prefill_graph_after_import(element::Type weight_type,
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KDynamicPrefillGraphAfterImport) {
-    check_dynamic_prefill_graph_after_import(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, "q4k");
+    check_dynamic_prefill_graph_after_import({{element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, "q4k"}});
 }
 
 TEST(PrepareGGUFWeights, NativeQ5KDynamicPrefillGraphAfterImport) {
-    check_dynamic_prefill_graph_after_import(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k");
+    check_dynamic_prefill_graph_after_import({{element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k"}});
 }
 
 TEST(PrepareGGUFWeights, NativeQ6KDynamicPrefillGraphAfterImport) {
-    check_dynamic_prefill_graph_after_import(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k");
+    check_dynamic_prefill_graph_after_import({{element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k"}});
 }
 
 TEST(PrepareGGUFWeights, NativeQ80DynamicPrefillGraphAfterImport) {
-    check_dynamic_prefill_graph_after_import(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0");
+    check_dynamic_prefill_graph_after_import({{element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0"}}, 64);
+}
+
+TEST(PrepareGGUFWeights, NativeMixedFormatsDynamicPrefillGraphAfterImport) {
+    check_dynamic_prefill_graph_after_import({{element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, "q4k"},
+                                              {element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k"},
+                                              {element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k"},
+                                              {element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0"}});
 }
 
 TEST(PrepareGGUFWeights, NativeQ80DecodeKeepsRawWeightsWithoutShuffleAlignment) {
@@ -1025,7 +1299,15 @@ TEST(PrepareGGUFWeights, NativeQ80DecodeKeepsRawWeightsWithoutShuffleAlignment) 
 }
 
 TEST(PrepareGGUFWeights, NativeRankFourQ4KFcRestoresOutputAndMatchesIndependentFp32Reference) {
-    check_native_k_quant_fc(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, false, true);
+    check_native_k_quant_fc(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, false, 4);
+}
+
+TEST(PrepareGGUFWeights, NativeDynamicRankThreeQ4KFcRestoresOutputAndMatchesIndependentFp32Reference) {
+    check_native_k_quant_fc(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, true, 3);
+}
+
+TEST(PrepareGGUFWeights, NativeDynamicRankFourQ6KFcRestoresOutputAndMatchesIndependentFp32Reference) {
+    check_native_k_quant_fc(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, true, 4);
 }
 
 TEST(PrepareGGUFWeights, NativeQ5KFcMatchesIndependentFp32Reference) {

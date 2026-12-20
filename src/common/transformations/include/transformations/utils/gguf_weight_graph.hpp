@@ -141,6 +141,12 @@ public:
     bool has_column_selection() const {
         return !m_columns.empty();
     }
+    const Shape& get_source_shape() const {
+        return m_shape;
+    }
+    const std::vector<int64_t>& get_columns() const {
+        return m_columns;
+    }
     element::Type get_compatibility_weight_type() const;
     std::shared_ptr<Node> materialize() const;
 
