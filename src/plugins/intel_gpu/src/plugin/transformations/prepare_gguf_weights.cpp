@@ -277,7 +277,8 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
                 const auto& activation = consumer->get_input_partial_shape(0);
                 const auto& shape = packed.get_shape();
                 const auto weight_type = packed.get_element_type();
-                const bool shuffle_candidate = (weight_type == element::ggufq4k || weight_type == element::ggufq5k) &&
+                const bool shuffle_candidate = (weight_type == element::ggufq4k || weight_type == element::ggufq5k ||
+                                                weight_type == element::ggufq6k) &&
                                                activation.rank() == 2;
                 const auto max_rows = shuffle_candidate ? activation[0].get_max_length() : -1;
                 const bool shuffle_decode = shuffle_candidate && shuffle_decode_weights && activation[0] == Dimension(1) &&

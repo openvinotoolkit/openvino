@@ -106,10 +106,18 @@ protected:
     }
 };
 
+const char* shuffled_format_define(element::Type type) {
+    if (type == element::ggufq6k)
+        return "GG_FMT_Q6_K";
+    if (type == element::ggufq5k)
+        return "GG_FMT_Q5_K";
+    return "GG_FMT_Q4_K";
+}
+
 class FCGGUFDecodeGenerator : public FCGGUFShuffleGenerator {
 public:
-    explicit FCGGUFDecodeGenerator(bool q5k = false)
-        : FCGGUFShuffleGenerator(q5k ? "fc_gguf_q5k_sg" : "fc_gguf_q4k_sg", q5k ? "GG_FMT_Q5_K" : "GG_FMT_Q4_K") {}
+    FCGGUFDecodeGenerator(const char* entry, element::Type type)
+        : FCGGUFShuffleGenerator(entry, shuffled_format_define(type)) {}
 
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
@@ -125,7 +133,7 @@ protected:
         jit.make("SG_SIZE", subgroup_size);
         jit.make("OPG", subgroup_size);
         jit.make("KSPLIT", gguf_shuffle_choose_ksplit(weights[0], weights[1]));
-        jit.make(params.get_input_layout(1).data_type == element::ggufq5k ? "GG_FMT_Q5_K" : "GG_FMT_Q4_K", 1);
+        jit.make(shuffled_format_define(params.get_input_layout(1).data_type), 1);
         jit.make("HAS_FUSED_OPS", 0);
         jit.make("HAS_FUSED_OPS_DECLS", 0);
         return jit;
@@ -180,7 +188,7 @@ protected:
         jit.make("GG_SKIP_INACTIVE", m_stage == Q4kStage::tail ? 1 : 0);
         jit.make("GG_A_F32", 0);
         jit.make("GG_OUT_F32", 0);
-        jit.make(params.get_input_layout(1).data_type == element::ggufq5k ? "GG_FMT_Q5_K" : "GG_FMT_Q4_K", 1);
+        jit.make(shuffled_format_define(params.get_input_layout(1).data_type), 1);
         jit.make("HAS_FUSED_OPS", 0);
         jit.make("HAS_FUSED_OPS_DECLS", 0);
         return jit;
@@ -234,18 +242,21 @@ public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::FCGGUFOptImpl)
 
     Stage::Ptr fc = make_stage<FCGGUFOptGenerator>();
-    Stage::Ptr q4k_decode = make_stage<FCGGUFDecodeGenerator>();
+    Stage::Ptr q4k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q4k_sg", element::ggufq4k);
     Stage::Ptr q4k_prefill = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::regular);
     Stage::Ptr q4k_small_m = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::small_m);
     Stage::Ptr q4k_tail = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::tail);
-    Stage::Ptr q5k_decode = make_stage<FCGGUFDecodeGenerator>(true);
+    Stage::Ptr q5k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q5k_sg", element::ggufq5k);
+    Stage::Ptr q6k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q6k_sg", element::ggufq6k);
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
         if (params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
-            const bool q5k = params.get_input_layout(1).data_type == element::ggufq5k;
-            auto& decode = q5k ? q5k_decode : q4k_decode;
-            const std::string format = q5k ? "q5k" : "q4k";
+            const auto weight_type = params.get_input_layout(1).data_type;
+            const bool q5k = weight_type == element::ggufq5k;
+            const bool q6k = weight_type == element::ggufq6k;
+            auto& decode = q6k ? q6k_decode : (q5k ? q5k_decode : q4k_decode);
+            const std::string format = q6k ? "q6k" : (q5k ? "q5k" : "q4k");
             if (params.get_input_layout(0).is_dynamic()) {
                 add_stage(decode, params);
                 add_stage(q4k_prefill, params);
@@ -345,7 +356,7 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto weight_shape = weights.get_shape();
         const auto& output_shape = output.get_partial_shape();
     if (prim->gguf_weights_shuffled) {
-        if ((weight_type != element::ggufq4k && weight_type != element::ggufq5k) ||
+        if ((weight_type != element::ggufq4k && weight_type != element::ggufq5k && weight_type != element::ggufq6k) ||
             weight_shape[0] % subgroup_size != 0 ||
             weights.bytes_count() > std::numeric_limits<uint32_t>::max()) {
             return false;

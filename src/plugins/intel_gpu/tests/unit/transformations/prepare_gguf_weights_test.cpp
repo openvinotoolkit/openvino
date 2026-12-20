@@ -764,6 +764,10 @@ TEST(PrepareGGUFWeights, NativeQ5KDynamicPrefillSwitchesShuffledStages) {
     check_dynamic_shuffled_stages(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k");
 }
 
+TEST(PrepareGGUFWeights, NativeQ6KDynamicPrefillSwitchesShuffledStages) {
+    check_dynamic_shuffled_stages(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k");
+}
+
 void check_native_q4k_shuffled_graph(bool with_gemm) {
     auto& engine = ::tests::get_test_engine();
     const auto& device = engine.get_device_info();
@@ -983,6 +987,10 @@ TEST(PrepareGGUFWeights, NativeQ4KDynamicPrefillGraphAfterImport) {
 
 TEST(PrepareGGUFWeights, NativeQ5KDynamicPrefillGraphAfterImport) {
     check_dynamic_prefill_graph_after_import(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k");
+}
+
+TEST(PrepareGGUFWeights, NativeQ6KDynamicPrefillGraphAfterImport) {
+    check_dynamic_prefill_graph_after_import(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k");
 }
 
 TEST(PrepareGGUFWeights, NativeRankFourQ4KFcRestoresOutputAndMatchesIndependentFp32Reference) {
