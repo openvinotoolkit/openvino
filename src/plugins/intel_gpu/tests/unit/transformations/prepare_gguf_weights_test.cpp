@@ -357,7 +357,7 @@ void check_native_q8_fc(bool dynamic) {
             dense_weights[block * block_elements + index] = scale * quant;
         }
     }
-    const auto packed = std::make_shared<Constant>(element::gguf_q8_0, weight_shape, bytes.data());
+    const auto packed = std::make_shared<Constant>(element::ggufq80, weight_shape, bytes.data());
     const auto weight = std::make_shared<GGUFFileWeight>(packed, weight_shape, gguf::GGUF_TYPE_Q8_0, "fc.weight");
     const PartialShape activation_shape{dynamic ? Dimension(1, -1) : Dimension(3), width};
     const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, activation_shape);
@@ -442,7 +442,7 @@ KQuantWeights make_k_quant_weights(element::Type weight_type,
     for (size_t block = 0; block < dense_weights.size() / block_elements; ++block) {
         auto* packed_block = bytes.data() + block * block_bytes;
         const auto scale = block % 2 == 0 ? 0.25f : 0.5f;
-        if (weight_type == element::gguf_q6_k) {
+        if (weight_type == element::ggufq6k) {
             packed_block[209] = block % 2 == 0 ? 0x34 : 0x38;
             for (size_t index = 0; index < block_elements; ++index) {
                 const auto group = index / 16;
@@ -459,7 +459,7 @@ KQuantWeights make_k_quant_weights(element::Type weight_type,
             continue;
         }
 
-        const bool q5_k = weight_type == element::gguf_q5_k;
+        const bool q5_k = weight_type == element::ggufq5k;
         const auto minimum_scale = block % 2 == 0 ? 0.5f : 0.25f;
         packed_block[1] = block % 2 == 0 ? 0x34 : 0x38;
         packed_block[3] = block % 2 == 0 ? 0x38 : 0x34;
@@ -554,7 +554,7 @@ void check_native_k_quant_fc(element::Type weight_type,
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KFcMatchesIndependentFp32Reference) {
-    check_native_k_quant_fc(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144);
+    check_native_k_quant_fc(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144);
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KDecodeDispatchesExplicitShuffledWeights) {
@@ -568,10 +568,10 @@ TEST(PrepareGGUFWeights, NativeQ4KDecodeDispatchesExplicitShuffledWeights) {
     constexpr size_t channels = 32;
     constexpr size_t width = 512;
     const Shape weight_shape{channels, width};
-    const auto weights = make_k_quant_weights(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
+    const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
     const auto bytes = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
     ASSERT_TRUE(bytes);
-    const cldnn::layout weight_layout{PartialShape(weight_shape), element::gguf_q4_k, cldnn::format::bfyx};
+    const cldnn::layout weight_layout{PartialShape(weight_shape), element::ggufq4k, cldnn::format::bfyx};
     const cldnn::layout input_layout{PartialShape{1, width}, element::f32, cldnn::format::bfyx};
     const auto input = engine.allocate_memory(input_layout);
     std::vector<float> activation(width);
@@ -582,7 +582,7 @@ TEST(PrepareGGUFWeights, NativeQ4KDecodeDispatchesExplicitShuffledWeights) {
     auto raw = engine.allocate_memory(weight_layout, false);
     raw->copy_from(engine.get_service_stream(), bytes->get_data_ptr(), 0, 0, bytes->get_byte_size(), true);
     cldnn::kernel::ptr shuffle_kernel;
-    auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::gguf_q4_k, weight_shape,
+    auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::ggufq4k, weight_shape,
                                                       bytes->get_data_ptr(), shuffle_kernel);
     ASSERT_NE(raw, shuffled);
     for (const bool use_shuffle : {false, true}) {
@@ -648,10 +648,10 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
         const auto [rows, channels, expected_impl] = test;
         SCOPED_TRACE(rows);
         const Shape weight_shape{channels, width};
-        const auto weights = make_k_quant_weights(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
+        const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
         const auto bytes = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
         ASSERT_TRUE(bytes);
-        const cldnn::layout weight_layout{PartialShape(weight_shape), element::gguf_q4_k, cldnn::format::bfyx};
+        const cldnn::layout weight_layout{PartialShape(weight_shape), element::ggufq4k, cldnn::format::bfyx};
         const cldnn::layout input_layout{PartialShape{rows, width}, element::f16, cldnn::format::bfyx};
         const auto input = engine.allocate_memory(input_layout);
         std::vector<ov::float16> activation(rows * width);
@@ -660,7 +660,7 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
         }
         ::tests::set_values(input, activation);
         cldnn::kernel::ptr shuffle_kernel;
-        auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::gguf_q4_k, weight_shape,
+        auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::ggufq4k, weight_shape,
                                                           bytes->get_data_ptr(), shuffle_kernel);
         ASSERT_TRUE(shuffled);
 
@@ -704,7 +704,7 @@ void check_native_q4k_shuffled_graph(bool with_gemm) {
     if (with_gemm && !ocl::can_execute_q4k_prefill(engine, 256, channels, width)) {
         GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
     }
-    const auto weights = make_k_quant_weights(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, {channels, width});
+    const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {channels, width});
     const auto row_counts = with_gemm ? std::vector<size_t>{1, 2, 33, 256, 280} : std::vector<size_t>{1, 2};
     std::vector<Shape> input_shapes;
     ParameterVector parameters;
@@ -831,27 +831,27 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillGraphSharesDecodeWeightsAfterImport) {
 }
 
 TEST(PrepareGGUFWeights, NativeRankFourQ4KFcRestoresOutputAndMatchesIndependentFp32Reference) {
-    check_native_k_quant_fc(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, false, true);
+    check_native_k_quant_fc(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, false, true);
 }
 
 TEST(PrepareGGUFWeights, NativeQ5KFcMatchesIndependentFp32Reference) {
-    check_native_k_quant_fc(element::gguf_q5_k, gguf::GGUF_TYPE_Q5_K, 176);
+    check_native_k_quant_fc(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176);
 }
 
 TEST(PrepareGGUFWeights, NativeQ6KFcMatchesIndependentFp32Reference) {
-    check_native_k_quant_fc(element::gguf_q6_k, gguf::GGUF_TYPE_Q6_K, 210);
+    check_native_k_quant_fc(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210);
 }
 
 TEST(PrepareGGUFWeights, NativeDynamicQ4KFcUpdatesRowsAndMatchesIndependentFp32Reference) {
-    check_native_k_quant_fc(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144, true);
+    check_native_k_quant_fc(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, true);
 }
 
 TEST(PrepareGGUFWeights, NativeDynamicQ5KFcUpdatesRowsAndMatchesIndependentFp32Reference) {
-    check_native_k_quant_fc(element::gguf_q5_k, gguf::GGUF_TYPE_Q5_K, 176, true);
+    check_native_k_quant_fc(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, true);
 }
 
 TEST(PrepareGGUFWeights, NativeDynamicQ6KFcUpdatesRowsAndMatchesIndependentFp32Reference) {
-    check_native_k_quant_fc(element::gguf_q6_k, gguf::GGUF_TYPE_Q6_K, 210, true);
+    check_native_k_quant_fc(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, true);
 }
 
 void check_native_k_quant_gather(element::Type weight_type,
@@ -915,15 +915,15 @@ void check_native_k_quant_gather(element::Type weight_type,
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KGatherMatchesIndependentReference) {
-    check_native_k_quant_gather(element::gguf_q4_k, gguf::GGUF_TYPE_Q4_K, 144);
+    check_native_k_quant_gather(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144);
 }
 
 TEST(PrepareGGUFWeights, NativeQ5KGatherMatchesIndependentReference) {
-    check_native_k_quant_gather(element::gguf_q5_k, gguf::GGUF_TYPE_Q5_K, 176);
+    check_native_k_quant_gather(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176);
 }
 
 TEST(PrepareGGUFWeights, NativeQ6KGatherMatchesIndependentReference) {
-    check_native_k_quant_gather(element::gguf_q6_k, gguf::GGUF_TYPE_Q6_K, 210);
+    check_native_k_quant_gather(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210);
 }
 
 }  // namespace

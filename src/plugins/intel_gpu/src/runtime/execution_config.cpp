@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/type/element_type_info.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 
 #include <algorithm>
@@ -87,11 +88,11 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
         return true;
     }
 
-    if (ov::is_type<ov::op::internal::GatherCompressed>(op) && op->get_input_element_type(0).is_gguf_block()) {
+    if (ov::is_type<ov::op::internal::GatherCompressed>(op) && ov::element::is_gguf_block(op->get_input_element_type(0))) {
         return true;
     }
 
-    if (ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(op) && op->get_input_element_type(1).is_gguf_block()) {
+    if (ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(op) && ov::element::is_gguf_block(op->get_input_element_type(1))) {
         return true;
     }
 

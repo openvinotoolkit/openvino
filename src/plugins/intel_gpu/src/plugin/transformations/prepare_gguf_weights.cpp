@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/type/element_type_info.hpp"
 #include "prepare_gguf_weights.hpp"
 
 #include <algorithm>
@@ -85,8 +86,8 @@ bool supports_weight(const GGUFFileWeight& weight, const ModelNodes& nodes) {
     const auto* packed = as_type<const ov::op::v0::Constant>(weight.get_input_node_ptr(0));
     const auto shape = weight.get_output_shape(0);
     const auto packed_type = gguf::gguf_native_element_type(type);
-    if (!packed || shape.size() != 2 || !packed_type.is_gguf_block() || packed->get_element_type() != packed_type ||
-        packed->get_shape() != shape || shape.back() % packed_type.block_elem_count() != 0 ||
+    if (!packed || shape.size() != 2 || !ov::element::is_gguf_block(packed_type) || packed->get_element_type() != packed_type ||
+        packed->get_shape() != shape || shape.back() % ov::element::gguf_block_elem_count(packed_type) != 0 ||
         packed->get_byte_size() != gguf::gguf_packed_byte_size(static_cast<gguf::GgufTensorType>(type), shape)) {
         return false;
     }
@@ -275,7 +276,7 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
             if (is_type<ov::op::v0::MatMul>(consumer)) {
                 const auto& activation = consumer->get_input_partial_shape(0);
                 const auto& shape = packed.get_shape();
-                const bool shuffle_candidate = packed.get_element_type() == element::gguf_q4_k &&
+                const bool shuffle_candidate = packed.get_element_type() == element::ggufq4k &&
                                                activation.rank() == 2 && activation.is_static();
                 const bool shuffle_decode = shuffle_candidate && shuffle_q4k_decode && activation[0] == Dimension(1) &&
                                             shape[0] > 0 && shape[0] % 16 == 0 && shape[1] > 0 &&

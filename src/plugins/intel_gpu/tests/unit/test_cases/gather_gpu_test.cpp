@@ -22,7 +22,7 @@ TEST(gather_gguf_gpu_test, static_q8_0_uses_packed_weights) {
     if (!engine.get_device_info().supports_fp16) {
         GTEST_SKIP() << "Requires OpenCL FP16";
     }
-    const layout weights_layout{ov::PartialShape{2, 32}, data_types::gguf_q8_0, format::bfyx};
+    const layout weights_layout{ov::PartialShape{2, 32}, data_types::ggufq80, format::bfyx};
     const layout indices_layout{ov::PartialShape{3}, data_types::i32, format::bfyx};
     const auto weights = engine.allocate_memory(weights_layout);
     const auto indices = engine.allocate_memory(indices_layout);
@@ -39,7 +39,7 @@ TEST(gather_gguf_gpu_test, static_q8_0_uses_packed_weights) {
     topology graph;
     graph.add(data("weights", weights));
     graph.add(input_layout("indices", indices_layout));
-    graph.add(gather_gguf("gather", input_info("weights"), input_info("indices"), ov::element::gguf_q8_0, 2, 32));
+    graph.add(gather_gguf("gather", input_info("weights"), input_info("indices"), ov::element::ggufq80, 2, 32));
     auto config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     network net(engine, graph, config);

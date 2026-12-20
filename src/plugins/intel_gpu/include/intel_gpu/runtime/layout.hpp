@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "openvino/core/type/element_type_info.hpp"
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -37,7 +38,7 @@ using data_types = ov::element::Type_t;
 struct data_type_traits {
     static size_t size_of(data_types data_type) {
         auto et = ov::element::Type(data_type);
-        OPENVINO_ASSERT(!et.is_gguf_block(), "[GPU] Use layout::bytes_count() for opaque GGUF block types");
+        OPENVINO_ASSERT(!ov::element::is_gguf_block(et), "[GPU] Use layout::bytes_count() for opaque GGUF block types");
         OPENVINO_ASSERT(et.bitwidth() >= 8, "[GPU] Unexpected data_type_traits::size_of call for type with bitwidth < 8 (", et.get_type_name(), ")");
         return et.size();
     }
@@ -53,7 +54,7 @@ struct data_type_traits {
 
     static bool is_i4_u4(data_types data_type) {
         auto et = ov::element::Type(data_type);
-        return !et.is_gguf_block() && et.bitwidth() == 4;
+        return !ov::element::is_gguf_block(et) && et.bitwidth() == 4;
     }
 
     static ov::element::Type max_type(ov::element::Type t1, ov::element::Type t2) {
@@ -348,7 +349,7 @@ struct layout {
     size_t bytes_count() const {
         const auto elements = get_linear_size();
         const auto type = ov::element::Type(data_type);
-        const auto bytes_of_layout = type.is_gguf_block() ? ov::util::get_memory_size(type, elements)
+        const auto bytes_of_layout = ov::element::is_gguf_block(type) ? ov::util::get_memory_size(type, elements)
                                                          : ((type.bitwidth() * elements + 7) >> 3);
         if (format == cldnn::format::custom) {
             auto desc_size = format.traits().desc_size;

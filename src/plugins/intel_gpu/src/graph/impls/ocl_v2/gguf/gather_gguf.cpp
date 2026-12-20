@@ -23,13 +23,13 @@ struct GgufBlockGeometry {
 
 GgufBlockGeometry gguf_block_geometry(ov::element::Type_t t) {
     switch (t) {
-    case ov::element::Type_t::gguf_q8_0:
+    case ov::element::Type_t::ggufq80:
         return {"GGUF_IS_Q8_0", 32, 34};
-    case ov::element::Type_t::gguf_q4_k:
+    case ov::element::Type_t::ggufq4k:
         return {"GGUF_IS_Q4_K", 256, 144};
-    case ov::element::Type_t::gguf_q5_k:
+    case ov::element::Type_t::ggufq5k:
         return {"GGUF_IS_Q5_K", 256, 176};
-    case ov::element::Type_t::gguf_q6_k:
+    case ov::element::Type_t::ggufq6k:
         return {"GGUF_IS_Q6_K", 256, 210};
     default:
         OPENVINO_THROW("[GPU] gather_gguf: unsupported GGUF element type ", ov::element::Type(t).get_type_name());

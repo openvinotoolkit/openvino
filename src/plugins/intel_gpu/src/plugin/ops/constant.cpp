@@ -140,7 +140,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
 #if defined(OV_GPU_WITH_OCL_RT)
         auto& engine = p.get_engine();
         const auto& device = engine.get_device_info();
-        OPENVINO_ASSERT(op->get_element_type() == element::gguf_q4_k && const_shape == op->get_shape() &&
+        OPENVINO_ASSERT(op->get_element_type() == element::ggufq4k && const_shape == op->get_shape() &&
                             !props.needsBatchInterpretation && device.supports_fp16 &&
                             device.supports_intel_required_subgroup_size && device.supports_intel_subgroups &&
                             device.supports_intel_subgroups_short,

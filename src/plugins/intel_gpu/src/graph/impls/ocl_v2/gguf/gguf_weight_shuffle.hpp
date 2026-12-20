@@ -1,5 +1,6 @@
 #pragma once
 
+#include "openvino/core/type/element_type_info.hpp"
 #include <algorithm>
 #include <array>
 #include <span>
@@ -25,15 +26,15 @@ inline cldnn::memory::ptr upload_shuffled_gguf_weights(cldnn::engine& engine,
                                                       const ov::Shape& shape,
                                                       std::span<const GgufWeightSegment> segments,
                                                       cldnn::kernel::ptr& compiled_kernel) {
-    const std::array<ov::element::Type, 4> formats = {ov::element::gguf_q4_k,
-                                                    ov::element::gguf_q5_k,
-                                                    ov::element::gguf_q6_k,
-                                                    ov::element::gguf_q8_0};
+    const std::array<ov::element::Type, 4> formats = {ov::element::ggufq4k,
+                                                    ov::element::ggufq5k,
+                                                    ov::element::ggufq6k,
+                                                    ov::element::ggufq80};
     const auto position = std::find(formats.begin(), formats.end(), type);
     OPENVINO_ASSERT(position != formats.end() && shape.size() == 2 && shape[0] != 0 && shape[1] != 0 &&
                         shape[0] % 16 == 0 && shape[1] % 256 == 0,
                     "Unsupported GPU GGUF shuffle geometry");
-    OPENVINO_ASSERT(layout.bytes_count() == ov::shape_size(shape) / type.block_elem_count() * type.block_byte_size(),
+    OPENVINO_ASSERT(layout.bytes_count() == ov::shape_size(shape) / ov::element::gguf_block_elem_count(type) * ov::element::gguf_block_byte_size(type),
                     "GPU GGUF shuffle requires an unpadded weight buffer");
     if (!compiled_kernel) {
         const auto source = SourcesDB::get_kernel_template("gguf_weight_shuffle");

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/core/type/element_type_info.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "transformations/utils/utils.hpp"
@@ -225,17 +226,17 @@ REGISTER_FACTORY_IMPL(v8, Gather);
 static void CreateGatherCompressedOp(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::GatherCompressed>& op) {
     validate_inputs_count(op, {4, 5});
     const auto weight_type = op->get_input_element_type(0);
-    if (weight_type.is_gguf_block()) {
+    if (ov::element::is_gguf_block(weight_type)) {
         const auto& data_pshape = op->get_input_partial_shape(0);
         const auto& indices_pshape = op->get_input_partial_shape(1);
         const auto indices_type = op->get_input_element_type(1);
         const auto output_type = op->get_output_element_type(0);
         const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(3));
-        OPENVINO_ASSERT((weight_type == ov::element::gguf_q4_k || weight_type == ov::element::gguf_q5_k ||
-                         weight_type == ov::element::gguf_q6_k || weight_type == ov::element::gguf_q8_0) &&
+        OPENVINO_ASSERT((weight_type == ov::element::ggufq4k || weight_type == ov::element::ggufq5k ||
+                         weight_type == ov::element::ggufq6k || weight_type == ov::element::ggufq80) &&
                             data_pshape.rank() == 2 && data_pshape.is_static() &&
                             data_pshape[0].get_length() > 0 && data_pshape[1].get_length() > 0 &&
-                            data_pshape[1].get_length() % weight_type.block_elem_count() == 0 &&
+                            data_pshape[1].get_length() % ov::element::gguf_block_elem_count(weight_type) == 0 &&
                             ov::is_type<ov::op::v0::Constant>(op->get_input_node_shared_ptr(0)) &&
                             (indices_pshape.rank() == 1 || indices_pshape.rank() == 2) &&
                             (indices_type == ov::element::i32 || indices_type == ov::element::i64) &&

@@ -22,10 +22,10 @@ namespace ov::intel_gpu::ocl {
 // per-format decoders in that kernel; other gguf_* types fall back to the FE dense f16 path.
 inline bool gather_gguf_supported_type(ov::element::Type_t t) {
     switch (t) {
-    case ov::element::Type_t::gguf_q8_0:
-    case ov::element::Type_t::gguf_q4_k:
-    case ov::element::Type_t::gguf_q5_k:
-    case ov::element::Type_t::gguf_q6_k:
+    case ov::element::Type_t::ggufq80:
+    case ov::element::Type_t::ggufq4k:
+    case ov::element::Type_t::ggufq5k:
+    case ov::element::Type_t::ggufq6k:
         return true;
     default:
         return false;
@@ -63,7 +63,7 @@ struct GatherGGUFRef : public ImplementationManager {
             return false;
         }
         const auto desc = node.as<gather_gguf>().get_primitive();
-        const auto block_items = desc->weight_type == ov::element::gguf_q8_0 ? 32 : 256;
+        const auto block_items = desc->weight_type == ov::element::ggufq80 ? 32 : 256;
         return desc->weight_type == in0_layout.data_type && desc->vocab_size > 0 && desc->hidden_size > 0 &&
                desc->hidden_size % block_items == 0 &&
                in0_layout.get_partial_shape() == ov::PartialShape{desc->vocab_size, desc->hidden_size};

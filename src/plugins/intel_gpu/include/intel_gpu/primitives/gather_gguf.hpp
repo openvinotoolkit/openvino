@@ -23,7 +23,7 @@ struct gather_gguf : public primitive_base<gather_gguf> {
     /// @param id           This primitive id.
     /// @param data         Raw GGUF block-quantised weight tensor [vocab, hidden].
     /// @param indices      Integer token indices (any rank); output is [*indices_dims, hidden].
-    /// @param weight_type  GGUF block element type of @p data (gguf_q4_1, gguf_q4_k, ...).
+    /// @param weight_type  GGUF block element type of @p data (ggufq41, ggufq4k, ...).
     /// @param vocab_size   Number of embedding rows (data shape[0]).
     /// @param hidden_size  Embedding width (data shape[1]).
     gather_gguf(const primitive_id& id,

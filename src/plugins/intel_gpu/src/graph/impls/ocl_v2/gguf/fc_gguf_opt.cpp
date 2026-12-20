@@ -1,6 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+#include "openvino/core/type/element_type_info.hpp"
 #include "fc_gguf_opt.hpp"
 
 #include <limits>
@@ -42,13 +43,13 @@ bool use_prefill_tail(size_t rows) {
 }
 
 const char* gguf_format_flag(element::Type type) {
-    if (type == element::gguf_q8_0)
+    if (type == element::ggufq80)
         return "GGUF_IS_Q8_0";
-    if (type == element::gguf_q4_k)
+    if (type == element::ggufq4k)
         return "GGUF_IS_Q4_K";
-    if (type == element::gguf_q5_k)
+    if (type == element::ggufq5k)
         return "GGUF_IS_Q5_K";
-    if (type == element::gguf_q6_k)
+    if (type == element::ggufq6k)
         return "GGUF_IS_Q6_K";
     return nullptr;
 }
@@ -75,8 +76,8 @@ protected:
         jit.make("OUTPUT_FEATURE_NUM", weights[0]);
         jit.make("FC_INPUT_RANK", 2);
         jit.make("FC_OUTPUT_RANK", 2);
-        jit.make("GGUF_BLOCK_ELEM", weight_type.block_elem_count());
-        jit.make("GGUF_BLOCK_BYTES", weight_type.block_byte_size());
+        jit.make("GGUF_BLOCK_ELEM", ov::element::gguf_block_elem_count(weight_type));
+        jit.make("GGUF_BLOCK_BYTES", ov::element::gguf_block_byte_size(weight_type));
         jit.make("SG_SIZE", subgroup_size);
         jit.make("NROW", 1);
         const auto* format_flag = gguf_format_flag(weight_type);
@@ -259,7 +260,7 @@ public:
 bool can_execute_q4k_prefill(const cldnn::engine& engine, size_t rows, size_t channels, size_t width) {
     constexpr auto max_index = static_cast<size_t>(std::numeric_limits<int>::max());
     if (rows <= 1 || channels == 0 || channels % prefill_tile.channels() != 0 ||
-        width == 0 || width % element::gguf_q4_k.block_elem_count() != 0 ||
+        width == 0 || width % ov::element::gguf_block_elem_count(element::ggufq4k) != 0 ||
         channels > max_index / width || rows > max_index / std::max(width, channels)) {
         return false;
     }
@@ -300,7 +301,7 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto weight_shape = weights.get_shape();
         const auto& output_shape = output.get_partial_shape();
     if (prim->gguf_weights_shuffled) {
-        if (weight_type != element::gguf_q4_k || !input.is_static() || weight_shape[0] % subgroup_size != 0 ||
+        if (weight_type != element::ggufq4k || !input.is_static() || weight_shape[0] % subgroup_size != 0 ||
             weights.bytes_count() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
@@ -313,7 +314,7 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     return prim->weights_transposed && prim->weights_layout == op::FcWeightsLayout::NK && !prim->bias.is_valid() &&
            !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 && node.get_fused_primitives().empty() &&
             activation_shape[0].get_min_length() > 0 && weight_shape[0] > 0 && weight_shape[1] > 0 &&
-           weight_shape[1] % weight_type.block_elem_count() == 0 &&
+           weight_shape[1] % ov::element::gguf_block_elem_count(weight_type) == 0 &&
             activation_shape[1] == ov::Dimension(weight_shape[1]) && output_shape[0] == activation_shape[0] &&
             output_shape[1] == ov::Dimension(weight_shape[0]) && weights.count() <= std::numeric_limits<int>::max() &&
             (!input.is_static() || input.count() <= std::numeric_limits<int>::max()) &&

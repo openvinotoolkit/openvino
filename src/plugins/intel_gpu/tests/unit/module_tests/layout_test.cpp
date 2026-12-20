@@ -11,10 +11,10 @@ using namespace cldnn;
 using namespace ::tests;
 
 TEST(gguf_layout_test, uses_packed_block_sizes) {
-    const std::pair<data_types, size_t> cases[] = {{data_types::gguf_q4_k, 288},
-                                                  {data_types::gguf_q5_k, 352},
-                                                  {data_types::gguf_q6_k, 420},
-                                                  {data_types::gguf_q8_0, 544}};
+    const std::pair<data_types, size_t> cases[] = {{data_types::ggufq4k, 288},
+                                                  {data_types::ggufq5k, 352},
+                                                  {data_types::ggufq6k, 420},
+                                                  {data_types::ggufq80, 544}};
     for (const auto& [type, bytes] : cases) {
         SCOPED_TRACE(ov::element::Type(type).get_type_name());
         const layout packed{ov::PartialShape{2, 256}, type, format::bfyx};
