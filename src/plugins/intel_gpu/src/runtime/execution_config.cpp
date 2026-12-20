@@ -426,7 +426,7 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_queue_type = remote_context->get_engine().create_stream(*this, external_queue)->get_queue_type();
     }
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    if (external_queue && m_use_onednn && m_queue_type == QueueTypes::out_of_order) {
+    if (external_queue != nullptr && m_use_onednn && m_queue_type == QueueTypes::out_of_order) {
         GPU_DEBUG_LOG << "oneDNN is disabled because the external OpenCL queue is out of order." << std::endl;
         m_use_onednn = false;
     }
