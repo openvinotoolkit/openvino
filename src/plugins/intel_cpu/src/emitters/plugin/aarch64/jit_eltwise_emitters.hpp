@@ -102,6 +102,11 @@ public:
 
     jit_divide_emitter(dnnl::impl::cpu::aarch64::jit_generator_t* host,
                        dnnl::impl::cpu::aarch64::cpu_isa_t host_isa,
+                       bool pythondiv,
+                       ov::element::Type exec_prc = ov::element::f32);
+
+    jit_divide_emitter(dnnl::impl::cpu::aarch64::jit_generator_t* host,
+                       dnnl::impl::cpu::aarch64::cpu_isa_t host_isa,
                        const std::shared_ptr<ov::Node>& node);
 
     size_t get_inputs_count() const override;
@@ -116,6 +121,8 @@ private:
 
     template <dnnl::impl::cpu::aarch64::cpu_isa_t isa>
     void emit_isa(const std::vector<size_t>& in_vec_idxs, const std::vector<size_t>& out_vec_idxs) const;
+
+    bool m_pythondiv = true;
 };
 
 class jit_equal_emitter : public jit_emitter {
