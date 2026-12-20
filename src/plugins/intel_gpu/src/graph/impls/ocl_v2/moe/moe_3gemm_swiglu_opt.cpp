@@ -1275,7 +1275,7 @@ public:
         if (_weight_provider->is_offloaded() || num_expert > dev_info.max_work_group_size) {
             return 0;
         }
-        return (!uses_int3_gemm() && dev_info.arch >= gpu_arch::xe2 && dev_info.supports_immad) ? kGroupedGpuMaskGenMaxTokens : 1;
+        return (!uses_int3_gemm() && dev_info.arch >= gpu_arch::xe2) ? kGroupedGpuMaskGenMaxTokens : 1;
     }
 
     // Resident single-token decode on the batched GEMV path uses none of the gather/scatter scratch buffers, unless the shared
@@ -1388,12 +1388,17 @@ public:
 
         batched_gemv_threshold = config.get_moe_batched_gemv_threshold();
         if (batched_gemv_threshold == 0) {
+            constexpr std::array routed_weights = {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2};
+            const bool all_routed_4bit = std::all_of(routed_weights.begin(), routed_weights.end(), [&](MOE3GemmInputIndex idx) {
+                return one_of(params.get_input_layout(static_cast<size_t>(idx)).data_type, {data_types::u4, data_types::i4});
+            });
             if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
                 // The u3 GEMV loses to the grouped GEMM much earlier than the other GEMVs
                 batched_gemv_threshold = MoE3GemmInt3Gemv::get_default_threshold(params);
-            } else if (prefill_impl == MoeGemmImpl::grouped_gemm && gpu_mask_gen_max_tokens == kGroupedGpuMaskGenMaxTokens) {
-                // From 6 tokens onward, XMX grouped GEMM with GPU mask gen outperforms per-(token, expert) SIMT
-                // batched GEMV across discrete and integrated Xe2/Xe3 GPUs while keeping 1..5-token steps on GEMV.
+            } else if (prefill_impl == MoeGemmImpl::grouped_gemm && gpu_mask_gen_max_tokens == kGroupedGpuMaskGenMaxTokens && all_routed_4bit) {
+                // For 4-bit routed weights from 6 tokens onward, XMX grouped GEMM with GPU mask gen outperforms per-(token, expert)
+                // SIMT batched GEMV across discrete and integrated Xe2/Xe3 GPUs while keeping 1..5-token steps on GEMV.
+                // 8-bit weights stay on the 32-token default because OneDNN grouped GEMM falls back to heuristic strategies there.
                 batched_gemv_threshold = 5;
             } else {
                 batched_gemv_threshold = 32;
