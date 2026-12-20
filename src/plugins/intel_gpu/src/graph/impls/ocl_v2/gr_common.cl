@@ -287,7 +287,7 @@ inline float8 FUNC(gr_ld8)(const __local float* p) {
 REQD_SUB_GROUP_SIZE(16)
 KERNEL(gr_dequant_weights)(const __global uchar* w, const __global ushort* scale, const __global uchar* zp, __global ushort* out) {
     const uint lane = get_sub_group_local_id();
-    const uint n0 = get_group_id(0) * 16;
+    const uint n0 = (get_global_id(0) / 16) * 16;
     const uint k = get_group_id(1) * GR_DQ_KCH;
     const __global uchar* brow = w + (size_t)(n0 + lane) * GR_DQ_RB;
 
@@ -303,8 +303,17 @@ KERNEL(gr_dequant_weights)(const __global uchar* w, const __global ushort* scale
         const half2 zpv = GR_WQ_ZP2(zp, GR_WQ_G((k >> 5) + s_, GR_DQ_GS32), GR_DQ_N, n0, lane);
 #endif
         const uint16 b = GR_WQ_DEQ32(rw, s_ * GR_WQ_RAW_PER_K32, zpv, scv);
-#if GR_DQ_PACKED
+#if GR_DQ_PACKED == 1
         __global uint* t_ = (__global uint*)(out + ((size_t)((k >> 5) + s_) * (GR_DQ_N / 16) + n0 / 16) * 512);
+        intel_sub_group_block_write8(t_, b.lo);
+        intel_sub_group_block_write8(t_ + 128, b.hi);
+#elif GR_DQ_PACKED == 2
+        const uint dt_tiles = GR_HIDDEN / 16;
+        const uint tile = n0 / 16;
+        const uint c_idx = tile / dt_tiles;
+        const uint dt_idx = tile % dt_tiles;
+        const uint k32_cnt = GR_DQ_K / 32;
+        __global uint* t_ = (__global uint*)(out + (((size_t)(dt_idx * GR_BRANCHES + c_idx) * k32_cnt + ((k >> 5) + s_)) * 512));
         intel_sub_group_block_write8(t_, b.lo);
         intel_sub_group_block_write8(t_ + 128, b.hi);
 #else
