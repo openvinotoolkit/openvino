@@ -939,7 +939,7 @@ TEST_F(TypePropGatedResidualTest, manifold_read_rejects_invalid_mix_eps) {
         config.mix_eps = eps;
         OV_EXPECT_THROW(std::ignore = std::make_shared<op::internal::GatedResidual>(read->input_values(), config),
                         NodeValidationFailure,
-                        testing::HasSubstr("finite positive mix_eps"));
+                        testing::HasSubstr("finite positive manifold_mix_eps"));
     }
 }
 

@@ -115,7 +115,8 @@ public:
         bool produce_write_gate{false};  ///< READ also outputs the write gate S
         Kind kind{Kind::GATED};          ///< gating and mixing scheme
         size_t sinkhorn_iterations{20};  ///< MANIFOLD: Sinkhorn iterations of comb (the first column pass counts)
-        float mix_eps{1e-6F};            ///< MANIFOLD: epsilon of the pre weights and the Sinkhorn normalization
+        float mix_eps{1e-6F};            ///< MANIFOLD (attribute manifold_mix_eps): epsilon of the pre weights and the
+                                         ///< Sinkhorn normalization, separate from the RMSNorm epsilon
     };
 
     GatedResidual() = default;

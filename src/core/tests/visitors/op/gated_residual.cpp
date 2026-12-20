@@ -112,7 +112,7 @@ TEST(attributes, gated_residual_manifold_write_attrs) {
     NodeBuilder builder(op, {residual, sublayer_y, post, comb});
     auto g_op = ov::as_type_ptr<op::internal::GatedResidual>(builder.create());
 
-    constexpr auto expected_attr_count = 9;  // with kind, sinkhorn_iterations and mix_eps
+    constexpr auto expected_attr_count = 9;  // with kind, sinkhorn_iterations and manifold_mix_eps
     EXPECT_EQ(builder.get_value_map_size(), expected_attr_count);
 
     EXPECT_EQ(g_op->get_config().kind, op::internal::GatedResidual::Kind::MANIFOLD);
@@ -141,7 +141,7 @@ TEST(attributes, gated_residual_manifold_read_attrs) {
     NodeBuilder builder(op, args);
     auto g_op = ov::as_type_ptr<op::internal::GatedResidual>(builder.create());
 
-    constexpr auto expected_attr_count = 9;  // with kind, sinkhorn_iterations and mix_eps
+    constexpr auto expected_attr_count = 9;  // with kind, sinkhorn_iterations and manifold_mix_eps
     EXPECT_EQ(builder.get_value_map_size(), expected_attr_count);
 
     EXPECT_EQ(g_op->get_config().kind, op::internal::GatedResidual::Kind::MANIFOLD);
