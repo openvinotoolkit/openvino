@@ -597,6 +597,8 @@ TEST(GGUFSharedLinearInputs, GroupedProjectionsRespectConvertersAndOutputOrder) 
     check({4, 4, 4}, 0.f);
     check({4, 2, 4}, 0.f);
     check({256, 64}, 0.f);
+    check({64, 256}, 0.f);
+    check({256, 256, 64}, 0.f);
     check({2, 5, 3}, 0.f);
     check({4}, 0.f);
     check({256, 64}, ov::float16{});
