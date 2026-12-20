@@ -8,12 +8,10 @@ Install OpenVINO™ Runtime on Linux From ZYPPER Repository
 
 .. note::
 
-   Note that the ZYPPER distribution:
-
-   * offers both C/C++ APIs
-   * does not offer support for NPU inference
-   * is dedicated to Linux users only
-   * additionally includes code samples
+   The native openSUSE RPMs include the C and C++ APIs and code samples.
+   On openSUSE Tumbleweed, Leap 16.0, and Leap 16.1, the optional Intel GPU and
+   NPU plug-ins are available only on x86-64. Both require compatible hardware
+   and drivers. The Intel NPU plug-in requires ``linux-npu-driver``.
 
    Before installing OpenVINO, see the
    :doc:`System Requirements page <../../../about-openvino/release-notes-openvino/system-requirements>`.
@@ -25,18 +23,18 @@ Step 1: Update the repository
 +++++++++++++++++++++++++++++
 
 
-1. Update the official factory repository to obtain the latest release:
+1. Refresh the repositories configured for your openSUSE release.
 
    .. code-block:: sh
 
       sudo zypper refresh
 
 
-2. To list available OpenVINO packages, use the following command:
+2. Check the available package versions and architectures.
 
    .. code-block:: sh
 
-      zypper se openvino
+      zypper search --details openvino
 
 Step 2: Install OpenVINO Runtime Using the ZYPPER Package Manager
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -44,11 +42,66 @@ Step 2: Install OpenVINO Runtime Using the ZYPPER Package Manager
 Install OpenVINO Runtime
 -------------------------
 
-Run the following command:
+Choose the instructions for the OpenVINO version available in your configured
+repositories. Keep the runtime, development files, CPU plug-in, and frontends
+on the same version.
+
+**OpenVINO 2026.5.1**
+
+If your repository provides OpenVINO 2026.5.1, install the CPU plug-in for your
+architecture. The 2026.5.1 spec uses the ``2651`` library suffix. Its
+``openvino-devel`` package requires ``libopenvino_gguf_frontend2651``, which
+ZYPPER installs automatically.
+
+On ARM64 (AArch64), run
+
+.. code-block:: sh
+
+   sudo zypper install openvino-devel=2026.5.1 openvino-sample=2026.5.1 \
+       openvino-arm-cpu-plugin=2026.5.1
+
+On x86-64, run
+
+.. code-block:: sh
+
+   sudo zypper install openvino-devel=2026.5.1 openvino-sample=2026.5.1 \
+       openvino-intel-cpu-plugin=2026.5.1
+
+**OpenVINO 2026.4.0 on openSUSE Leap 16.0 and 16.1**
+
+.. important::
+
+   The 2026.4.0 ARM64 CPU plug-in RPMs require Linux to expose address
+   authentication (``HWCAP_PACA``). Without it, ``retaa`` can cause ``SIGILL``
+   during device enumeration. In a virtual machine, check this capability
+   inside the guest.
+
+The 2026.4.0 CMake export references ``libopenvino_gguf_frontend.so.2026.4.0``
+even for ``find_package(OpenVINO REQUIRED COMPONENTS Runtime)``. Install the
+matching GGUF frontend explicitly with the CPU plug-in.
+
+On ARM64 with ``HWCAP_PACA``, run
+
+.. code-block:: sh
+
+   sudo zypper install openvino-devel=2026.4.0 openvino-sample=2026.4.0 \
+       openvino-arm-cpu-plugin=2026.4.0 libopenvino_gguf_frontend2640=2026.4.0
+
+On x86-64, run
+
+.. code-block:: sh
+
+   sudo zypper install openvino-devel=2026.4.0 openvino-sample=2026.4.0 \
+       openvino-intel-cpu-plugin=2026.4.0 libopenvino_gguf_frontend2640=2026.4.0
+
+**Other versions**
 
 .. code-block:: sh
 
    sudo zypper install openvino-devel openvino-sample
+
+For ARM64 CPU inference, also install the matching ``openvino-arm-cpu-plugin``
+if it was not installed automatically.
 
 Check for Installed Packages and Version
 -----------------------------------------
@@ -79,14 +132,14 @@ For C++ and C, just run the ``build_samples.sh`` script:
 
       .. code-block:: sh
 
-         /usr/share/openvino/samples/cpp/build_samples.sh
+         /usr/share/OpenVINO/samples/cpp/build_samples.sh
 
    .. tab-item:: C
       :sync: c
 
       .. code-block:: sh
 
-         /usr/share/openvino/samples/c/build_samples.sh
+         /usr/share/OpenVINO/samples/c/build_samples.sh
 
 
 
