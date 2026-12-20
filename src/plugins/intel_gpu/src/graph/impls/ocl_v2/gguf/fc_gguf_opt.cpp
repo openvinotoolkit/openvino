@@ -107,6 +107,8 @@ protected:
 };
 
 const char* shuffled_format_define(element::Type type) {
+    if (type == element::ggufq80)
+        return "GG_FMT_Q8_0";
     if (type == element::ggufq6k)
         return "GG_FMT_Q6_K";
     if (type == element::ggufq5k)
@@ -248,6 +250,7 @@ public:
     Stage::Ptr q4k_tail = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::tail);
     Stage::Ptr q5k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q5k_sg", element::ggufq5k);
     Stage::Ptr q6k_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q6k_sg", element::ggufq6k);
+    Stage::Ptr q8_0_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q8_0_sg", element::ggufq80);
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
@@ -255,8 +258,9 @@ public:
             const auto weight_type = params.get_input_layout(1).data_type;
             const bool q5k = weight_type == element::ggufq5k;
             const bool q6k = weight_type == element::ggufq6k;
-            auto& decode = q6k ? q6k_decode : (q5k ? q5k_decode : q4k_decode);
-            const std::string format = q6k ? "q6k" : (q5k ? "q5k" : "q4k");
+            const bool q8_0 = weight_type == element::ggufq80;
+            auto& decode = q8_0 ? q8_0_decode : (q6k ? q6k_decode : (q5k ? q5k_decode : q4k_decode));
+            const std::string format = q8_0 ? "q8_0" : (q6k ? "q6k" : (q5k ? "q5k" : "q4k"));
             if (params.get_input_layout(0).is_dynamic()) {
                 add_stage(decode, params);
                 add_stage(q4k_prefill, params);
@@ -356,8 +360,7 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto weight_shape = weights.get_shape();
         const auto& output_shape = output.get_partial_shape();
     if (prim->gguf_weights_shuffled) {
-        if ((weight_type != element::ggufq4k && weight_type != element::ggufq5k && weight_type != element::ggufq6k) ||
-            weight_shape[0] % subgroup_size != 0 ||
+        if (weight_shape[0] % subgroup_size != 0 || weight_shape[1] % 256 != 0 ||
             weights.bytes_count() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }

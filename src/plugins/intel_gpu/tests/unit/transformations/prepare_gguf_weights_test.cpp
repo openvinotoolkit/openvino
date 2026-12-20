@@ -435,14 +435,23 @@ KQuantWeights make_k_quant_weights(element::Type weight_type,
                                   decltype(gguf::GGUF_TYPE_Q4_K) gguf_type,
                                   size_t block_bytes,
                                   const Shape& weight_shape) {
-    constexpr size_t block_elements = 256;
+    const size_t block_elements = element::gguf_block_elem_count(weight_type);
     constexpr size_t group_elements = 32;
-    constexpr size_t groups = block_elements / group_elements;
+    constexpr size_t groups = 256 / group_elements;
     std::vector<float> dense_weights(shape_size(weight_shape));
     std::vector<uint8_t> bytes(dense_weights.size() / block_elements * block_bytes);
     for (size_t block = 0; block < dense_weights.size() / block_elements; ++block) {
         auto* packed_block = bytes.data() + block * block_bytes;
         const auto scale = block % 2 == 0 ? 0.25f : 0.5f;
+        if (weight_type == element::ggufq80) {
+            packed_block[1] = block % 2 == 0 ? 0x34 : 0x38;
+            for (size_t index = 0; index < block_elements; ++index) {
+                const auto quant = static_cast<int>((13 * index + 11 * block) % 256) - 128;
+                packed_block[2 + index] = static_cast<uint8_t>(quant);
+                dense_weights[block * block_elements + index] = scale * quant;
+            }
+            continue;
+        }
         if (weight_type == element::ggufq6k) {
             packed_block[209] = block % 2 == 0 ? 0x34 : 0x38;
             for (size_t index = 0; index < block_elements; ++index) {
@@ -768,6 +777,10 @@ TEST(PrepareGGUFWeights, NativeQ6KDynamicPrefillSwitchesShuffledStages) {
     check_dynamic_shuffled_stages(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k");
 }
 
+TEST(PrepareGGUFWeights, NativeQ80DynamicPrefillSwitchesShuffledStages) {
+    check_dynamic_shuffled_stages(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0");
+}
+
 void check_native_q4k_shuffled_graph(bool with_gemm) {
     auto& engine = ::tests::get_test_engine();
     const auto& device = engine.get_device_info();
@@ -991,6 +1004,24 @@ TEST(PrepareGGUFWeights, NativeQ5KDynamicPrefillGraphAfterImport) {
 
 TEST(PrepareGGUFWeights, NativeQ6KDynamicPrefillGraphAfterImport) {
     check_dynamic_prefill_graph_after_import(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k");
+}
+
+TEST(PrepareGGUFWeights, NativeQ80DynamicPrefillGraphAfterImport) {
+    check_dynamic_prefill_graph_after_import(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0");
+}
+
+TEST(PrepareGGUFWeights, NativeQ80DecodeKeepsRawWeightsWithoutShuffleAlignment) {
+    constexpr size_t width = 288;
+    constexpr size_t channels = 128;
+    const auto weights = make_k_quant_weights(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, {channels, width});
+    auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, width});
+    auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights.packed, false, true);
+    auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{input});
+    ASSERT_TRUE(lower_native_gguf_weights(model, true));
+    const auto fc = as_type_ptr<op::FullyConnectedCompressed>(model->get_results()[0]->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(fc);
+    EXPECT_EQ(fc->get_input_node_shared_ptr(1), weights.packed->get_input_node_shared_ptr(0));
+    EXPECT_EQ(fc->get_input_node_shared_ptr(1)->get_rt_info().count(gguf_shuffle_pending), 0u);
 }
 
 TEST(PrepareGGUFWeights, NativeRankFourQ4KFcRestoresOutputAndMatchesIndependentFp32Reference) {

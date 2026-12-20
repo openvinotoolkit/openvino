@@ -142,7 +142,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
         const auto& device = engine.get_device_info();
         const auto weight_type = op->get_element_type();
         OPENVINO_ASSERT((weight_type == element::ggufq4k || weight_type == element::ggufq5k ||
-                 weight_type == element::ggufq6k) &&
+                         weight_type == element::ggufq6k || weight_type == element::ggufq80) &&
                     const_shape == op->get_shape() &&
                             !props.needsBatchInterpretation && device.supports_fp16 &&
                             device.supports_intel_required_subgroup_size && device.supports_intel_subgroups &&
