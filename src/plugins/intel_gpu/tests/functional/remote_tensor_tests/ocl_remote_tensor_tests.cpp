@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef OV_GPU_WITH_OCL_RT
-
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 
@@ -18,7 +17,9 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
@@ -39,6 +40,10 @@ protected:
     std::shared_ptr<ov::Model> fn_ptr;
 
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+
         fn_ptr = ov::test::utils::make_split_multi_conv_concat();
     }
 };
@@ -73,6 +78,130 @@ std::ostream& operator<<(std::ostream& stream, RemoteTensorSharingType sharing_t
 }
 }  // namespace
 
+class OVRemotePermuteOutput_Test : public ov::test::TestsCommon, public testing::WithParamInterface<bool> {
+protected:
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
+
+    void* memory_handle(ov::Tensor tensor) {
+        if (GetParam()) {
+            auto usm_tensor = tensor.as<ov::intel_gpu::ocl::USMTensor>();
+            return usm_tensor.get();
+        }
+        auto buffer_tensor = tensor.as<ov::intel_gpu::ocl::ClBufferTensor>();
+        return buffer_tensor.get();
+    }
+
+    ov::CompiledModel compile_model(ov::Core& core, const ov::RemoteContext& context) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, -1});
+        auto producer = std::make_shared<ov::op::v0::Relu>(input);
+        auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 2, 1});
+        auto permute = std::make_shared<ov::op::v1::Transpose>(producer, order);
+        permute->set_friendly_name("permute");
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{permute}, ov::ParameterVector{input});
+        return core.compile_model(model, context, {ov::hint::inference_precision(ov::element::f32)});
+    }
+
+    void infer_and_check(ov::InferRequest& request,
+                         const ov::Shape& input_shape,
+                         const std::vector<float>& input_values,
+                         const std::vector<float>& expected) {
+        SCOPED_TRACE(testing::PrintToString(input_shape));
+        ov::Tensor input(ov::element::f32, input_shape);
+        ASSERT_EQ(input.get_size(), input_values.size());
+        std::copy(input_values.begin(), input_values.end(), input.data<float>());
+        request.set_input_tensor(input);
+        request.infer();
+        auto output = request.get_output_tensor();
+        EXPECT_EQ(output.get_shape(), (ov::Shape{input_shape[0], input_shape[2], input_shape[1]}));
+        expect_values(output, expected);
+        for (size_t index = 0; index < input_values.size(); ++index) {
+            EXPECT_FLOAT_EQ(input.data<float>()[index], input_values[index]) << "Input index " << index;
+        }
+    }
+
+    void expect_values(const ov::Tensor& tensor, const std::vector<float>& expected) {
+        ov::Tensor actual(ov::element::f32, tensor.get_shape());
+        tensor.copy_to(actual);
+        ASSERT_EQ(actual.get_size(), expected.size());
+        for (size_t index = 0; index < expected.size(); ++index) {
+            EXPECT_FLOAT_EQ(actual.data<float>()[index], expected[index]) << "Output index " << index;
+        }
+    }
+};
+
+TEST_P(OVRemotePermuteOutput_Test, plugin_owned_output_grows_while_bound) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
+    OpenCL opencl(context);
+    if (GetParam() && !opencl.supports_usm()) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    auto compiled_model = compile_model(core, context);
+    auto request = compiled_model.create_infer_request();
+    auto output = GetParam() ? context.create_usm_host_tensor(ov::element::f32, {1, 3, 1})
+                             : context.create_tensor(ov::element::f32, {1, 3, 1});
+    request.set_output_tensor(output);
+    infer_and_check(request, {1, 1, 3}, {1, 2, 3}, {1, 2, 3});
+
+    const auto original_handle = memory_handle(output);
+    output.set_shape({1, 3, 2});
+    EXPECT_NE(memory_handle(output), original_handle);
+    infer_and_check(request, {1, 2, 3}, {4, 5, 6, 7, 8, 9}, {4, 7, 5, 8, 6, 9});
+    EXPECT_EQ(memory_handle(request.get_output_tensor()), memory_handle(output));
+
+    output.set_shape({1, 6, 1});
+    infer_and_check(request, {1, 1, 6}, {10, 11, 12, 13, 14, 15}, {10, 11, 12, 13, 14, 15});
+    EXPECT_EQ(memory_handle(request.get_output_tensor()), memory_handle(output));
+}
+
+TEST_P(OVRemotePermuteOutput_Test, imported_output_reshapes_without_reallocation) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
+    OpenCL opencl(context);
+    if (GetParam() && !opencl.supports_usm()) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    const size_t bytes = 6 * sizeof(float);
+    auto free_usm = [&opencl](void* memory) { opencl.free_mem(memory); };
+    std::unique_ptr<void, decltype(free_usm)> usm(GetParam() ? opencl.allocate_usm_host_buffer(bytes) : nullptr, free_usm);
+    cl::Buffer buffer;
+    if (!GetParam()) {
+        buffer = cl::Buffer(opencl._context, CL_MEM_READ_WRITE, bytes);
+    }
+    auto compiled_model = compile_model(core, context);
+    auto request = compiled_model.create_infer_request();
+    ov::RemoteTensor output;
+    if (GetParam()) {
+        output = context.create_tensor(ov::element::f32, {1, 6, 1}, usm.get());
+    } else {
+        output = context.create_tensor(ov::element::f32, {1, 6, 1}, buffer);
+    }
+    const auto original_handle = memory_handle(output);
+    request.set_output_tensor(output);
+    infer_and_check(request, {1, 1, 6}, {1, 2, 3, 4, 5, 6}, {1, 2, 3, 4, 5, 6});
+
+    output.set_shape({1, 3, 2});
+    infer_and_check(request, {1, 2, 3}, {7, 8, 9, 10, 11, 12}, {7, 10, 8, 11, 9, 12});
+    EXPECT_EQ(memory_handle(output), original_handle);
+    EXPECT_EQ(memory_handle(request.get_output_tensor()), original_handle);
+
+    output.set_shape({1, 6, 1});
+    const std::vector<float> retained_values{13, 14, 15, 16, 17, 18};
+    infer_and_check(request, {1, 1, 6}, retained_values, retained_values);
+    EXPECT_EQ(memory_handle(output), original_handle);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         OVRemotePermuteOutput_Test,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "USMHost" : "OpenCLBuffer";
+                         });
+
 using RemoteTensorSharingTestOptionsParams = std::tuple<RemoteTensorSharingType, bool /*auto-batching*/, bool /*dynamic*/>;
 
 class OVRemoteTensorInputBlob_Test : public OVRemoteTensor_Test,
@@ -84,6 +213,9 @@ protected:
 
 public:
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         deviceName = ov::test::utils::DEVICE_GPU;
 
         const auto& [sharing_type, with_auto_batching, is_dynamic] = this->GetParam();
@@ -626,10 +758,135 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(ov_dynamic)),
         OVRemoteTensorInputBlob_Test::getTestCaseName);
 
+TEST(OVRemoteTensorTests, smoke_cpuVaTensorParamsRoundTrip) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+
+    // CPU_VA memory has to be cacheline aligned and its size a multiple of the cacheline, page alignment satisfies both
+    const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    ASSERT_GT(page_size, 0u);
+    const ov::Shape shape{page_size / sizeof(float)};
+    const size_t element_count = ov::shape_size(shape);
+    const size_t byte_size = element_count * sizeof(float);
+
+    void* ptr = ov::util::aligned_alloc(byte_size, page_size);
+    ASSERT_NE(ptr, nullptr);
+    auto* data = static_cast<float*>(ptr);
+    for (size_t i = 0; i < element_count; ++i) {
+        data[i] = static_cast<float>(i);
+    }
+
+    {
+        const ov::AnyMap params{{ov::intel_gpu::shared_mem_type.name(), ov::intel_gpu::SharedMemType::CPU_VA},
+                                {ov::intel_gpu::cpu_va.name(), static_cast<ov::intel_gpu::gpu_handle_param>(ptr)},
+                                {ov::intel_gpu::cpu_va_size.name(), static_cast<int64_t>(byte_size)},
+                                {ov::intel_gpu::cpu_va_access.name(), ov::intel_gpu::AccessMode::READ}};
+        auto tensor = context.create_tensor(ov::element::f32, shape, params);
+
+        // get_params() must expose everything create_tensor() needs to wrap the same memory again:
+        // not only the address, but also the buffer size (mandatory for create_tensor) and the access mode.
+        const auto reported = tensor.get_params();
+        ASSERT_EQ(reported.count(ov::intel_gpu::cpu_va.name()), 1u);
+        ASSERT_EQ(reported.count(ov::intel_gpu::cpu_va_size.name()), 1u);
+        ASSERT_EQ(reported.count(ov::intel_gpu::cpu_va_access.name()), 1u);
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va.name()).as<ov::intel_gpu::gpu_handle_param>(), ptr);
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va_size.name()).as<int64_t>(), static_cast<int64_t>(byte_size));
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va_access.name()).as<ov::intel_gpu::AccessMode>(),
+                  ov::intel_gpu::AccessMode::READ);
+
+        auto alias = context.create_tensor(ov::element::f32, shape, reported);
+        ov::Tensor host(ov::element::f32, shape);
+        alias.copy_to(host);
+        const auto* host_data = host.data<float>();
+        for (size_t i = 0; i < element_count; ++i) {
+            ASSERT_FLOAT_EQ(host_data[i], static_cast<float>(i)) << "Mismatch at index " << i;
+        }
+    }
+
+    ov::util::aligned_free(ptr);
+}
+
+TEST(OVRemoteTensorTests, smoke_cpuVaTensorDerivedSizeRoundTripReusesBuffer) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+
+    const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    ASSERT_GT(page_size, 0u);
+    const ov::Shape shape{page_size / sizeof(float)};
+
+    void* ptr = ov::util::aligned_alloc(page_size, page_size);
+    ASSERT_NE(ptr, nullptr);
+
+    {
+        // Size -1 means "derive from the tensor shape"; the access mode is left at its READ_WRITE default
+        const ov::AnyMap params{{ov::intel_gpu::shared_mem_type.name(), ov::intel_gpu::SharedMemType::CPU_VA},
+                                {ov::intel_gpu::cpu_va.name(), static_cast<ov::intel_gpu::gpu_handle_param>(ptr)},
+                                {ov::intel_gpu::cpu_va_size.name(), static_cast<int64_t>(-1)}};
+        auto tensor = context.create_tensor(ov::element::f32, shape, params);
+
+        const auto reported = tensor.get_params();
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va_size.name()).as<int64_t>(), static_cast<int64_t>(page_size));
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va_access.name()).as<ov::intel_gpu::AccessMode>(), ov::intel_gpu::AccessMode::READ_WRITE);
+
+        // Wrapping the same memory again with the reported (explicit) size must reuse the already imported buffer
+        // instead of importing the same host memory into a second buffer.
+        auto alias = context.create_tensor(ov::element::f32, shape, reported);
+        EXPECT_EQ(alias.get_params().at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>(),
+                  reported.at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>());
+    }
+
+    ov::util::aligned_free(ptr);
+}
+
+TEST(OVRemoteTensorTests, smoke_cpuVaTensorEmptyShapeReportsImportedSize) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+
+    const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    ASSERT_GT(page_size, 0u);
+    // An empty tensor imports its memory as if the zero dimension were 1, i.e. page_size bytes here
+    const ov::Shape shape{0, page_size / sizeof(float)};
+
+    void* ptr = ov::util::aligned_alloc(page_size, page_size);
+    ASSERT_NE(ptr, nullptr);
+
+    {
+        const ov::AnyMap params{{ov::intel_gpu::shared_mem_type.name(), ov::intel_gpu::SharedMemType::CPU_VA},
+                                {ov::intel_gpu::cpu_va.name(), static_cast<ov::intel_gpu::gpu_handle_param>(ptr)},
+                                {ov::intel_gpu::cpu_va_size.name(), static_cast<int64_t>(-1)}};
+        auto first = context.create_tensor(ov::element::f32, shape, params);
+        // The second tensor is served from the memory cache and must report the same imported size
+        auto second = context.create_tensor(ov::element::f32, shape, params);
+        for (const auto& tensor : {first, second}) {
+            EXPECT_EQ(tensor.get_params().at(ov::intel_gpu::cpu_va_size.name()).as<int64_t>(), static_cast<int64_t>(page_size));
+        }
+
+        // The reported parameters must be usable to wrap the memory again
+        ov::RemoteTensor alias;
+        OV_ASSERT_NO_THROW(alias = context.create_tensor(ov::element::f32, shape, second.get_params()));
+        EXPECT_EQ(alias.get_params().at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>(),
+                  first.get_params().at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>());
+    }
+
+    ov::util::aligned_free(ptr);
+}
+
 TEST(OVRemoteTensorTests, smoke_MixedTensorTypes) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto model = ov::test::behavior::getDefaultNGraphFunctionForTheDevice();
     std::map<size_t, ov::PartialShape> dynamic_shape = {{0, ov::PartialShape::dynamic(4)}};
@@ -753,6 +1010,9 @@ protected:
 
 public:
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         fn_ptr = ov::test::utils::make_split_multi_conv_concat();
         deviceName = ov::test::utils::DEVICE_GPU;
         auto with_auto_batching = this->GetParam();
@@ -1782,6 +2042,9 @@ TEST_F(OVRemoteTensor_Test, NV12toBGR_buffer) {
 
 class OVRemoteTensorBatched_Test : public ov::test::TestsCommon, public testing::WithParamInterface<size_t> {
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         num_batch = this->GetParam();
     };
 public:
@@ -2338,6 +2601,9 @@ TEST(OVRemoteContextGPU, smoke_CustomContextDeviceNames) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     std::vector<std::string> gpuDevices;
     std::vector<std::string> availableDevices = core.get_available_devices();
@@ -2371,6 +2637,9 @@ TEST(OVRemoteContextGPU, smoke_CantCreateContextForNullHandle) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     OV_EXPECT_THROW(ov::intel_gpu::ocl::ClContext(core, nullptr, 0), ov::Exception, HasSubstr("Can't create shared OCL context as user handle is nullptr!"));
 }
@@ -2379,6 +2648,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteContextPerDevice) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     std::vector<std::string> gpuDevices;
     std::vector<std::string> availableDevices = core.get_available_devices();
@@ -2406,6 +2678,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteContextCaching) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     std::vector<std::string> gpuDevices;
     std::vector<std::string> availableDevices = core.get_available_devices();
@@ -2447,6 +2722,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteContextSingleDevice) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
 
     auto default_ctx = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
@@ -2493,6 +2771,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteTensorSetShape) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -2507,6 +2788,9 @@ TEST(RemoteTensor, smoke_CopyToEmptyTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -2518,16 +2802,276 @@ TEST(RemoteTensor, smoke_CopyToEmptyTensor) {
                                   "Check '_impl != nullptr' failed");
 }
 
+TEST(RemoteTensor, smoke_CopyScalar) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const ov::Shape scalar_shape{};
+    constexpr float expected = 3.25f;
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
+
+    ov::Tensor input(ov::element::f32, scalar_shape);
+    *input.data<float>() = expected;
+    ov::Tensor output(ov::element::f32, scalar_shape);
+    *output.data<float>() = 0.0f;
+
+    auto remote = context.create_tensor(ov::element::f32, scalar_shape);
+    auto peer = context.create_tensor(ov::element::f32, scalar_shape);
+    remote.copy_from(input);
+    remote.copy_to(peer);
+    peer.copy_to(output);
+
+    ASSERT_EQ(output.get_shape(), scalar_shape);
+    EXPECT_FLOAT_EQ(*output.data<float>(), expected);
+}
+
+using SubByteTensorParams = std::tuple<ov::element::Type, ov::Shape>;
+
+struct RemoteTensorSubByteStrides : ::testing::TestWithParam<SubByteTensorParams> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
+    static std::string getTestCaseName(const ::testing::TestParamInfo<SubByteTensorParams>& obj) {
+        const auto& [et, shape] = obj.param;
+        std::ostringstream name;
+        name << et;
+        for (const auto dim : shape)
+            name << "_" << dim;
+        return name.str();
+    }
+};
+
+TEST_P(RemoteTensorSubByteStrides, smoke_StridesAndCopy) {
+#if defined(ANDROID)
+    GTEST_SKIP();
+#endif
+    const auto& [et, shape] = GetParam();
+    auto core = ov::Core();
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto is_byte_aligned = (shape.back() * et.bitwidth()) % 8 == 0;
+
+    auto remote_tensor = context.create_tensor(et, shape);
+    auto host_tensor = context.create_host_tensor(et, shape);
+    EXPECT_TRUE(remote_tensor.is_continuous());
+    EXPECT_TRUE(host_tensor.is_continuous());
+
+    if (is_byte_aligned) {
+        const auto expected_strides = ov::Tensor(et, shape).get_strides();
+        EXPECT_EQ(remote_tensor.get_strides(), expected_strides);
+        EXPECT_EQ(host_tensor.get_strides(), expected_strides);
+    } else {
+        EXPECT_TRUE(remote_tensor.get_strides().empty());
+        EXPECT_TRUE(host_tensor.get_strides().empty());
+    }
+
+    auto* src = static_cast<uint8_t*>(host_tensor.data());
+    for (size_t i = 0; i < host_tensor.get_byte_size(); ++i)
+        src[i] = static_cast<uint8_t>(i * 7 + 3);
+
+    ov::Tensor dst(et, shape);
+    OV_ASSERT_NO_THROW(host_tensor.copy_to(dst));
+    ASSERT_EQ(dst.get_byte_size(), host_tensor.get_byte_size());
+    EXPECT_EQ(0, std::memcmp(dst.data(), host_tensor.data(), dst.get_byte_size()));
+
+    ov::Tensor result(et, shape);
+    OV_ASSERT_NO_THROW(host_tensor.copy_to(remote_tensor));
+    OV_ASSERT_NO_THROW(remote_tensor.copy_to(result));
+    EXPECT_EQ(0, std::memcmp(result.data(), host_tensor.data(), result.get_byte_size()));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_RemoteTensorSubByteStrides,
+                         RemoteTensorSubByteStrides,
+                         ::testing::Combine(::testing::Values(ov::element::u1, ov::element::u2, ov::element::u4, ov::element::i4),
+                                            ::testing::Values(ov::Shape{16}, ov::Shape{2, 3, 8}, ov::Shape{1, 4, 32}, ov::Shape{3, 5})),
+                         RemoteTensorSubByteStrides::getTestCaseName);
+
 TEST(RemoteTensor, smoke_EmptyRoiTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
 
     auto empty_remote_tensor = ov::RemoteTensor();
 
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::RemoteTensor(empty_remote_tensor, ov::Coordinate{}, ov::Coordinate{}),
                                   ov::Exception,
                                   "Cannot create RoiRemoteTensor on top of empty tensor");
+}
+
+class RemoteTensorCopy : public testing::Test {
+protected:
+    void SetUp() override {
+        if (m_core.get_property(ov::test::utils::DEVICE_GPU, "GPU_RUNTIME_TYPE").as<std::string>() == "SYCL") {
+            GTEST_SKIP() << "Remote tensors are unavailable with the SYCL runtime";
+        }
+    }
+
+    ov::Core m_core;
+};
+
+TEST_F(RemoteTensorCopy, smoke_RejectRoiCopyToInsufficientShape) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::u8;
+    const ov::Shape shape{2, 4};
+    std::vector<uint8_t> input{11, 22, 33, 44, 55, 66, 77, 88};
+    auto source = context.create_tensor(type, shape);
+    source.copy_from(ov::Tensor(type, shape, input.data()));
+    ov::RemoteTensor roi(source, {0, 1}, {2, 3});
+
+    const std::vector<uint8_t> initial(8, 99);
+    auto output = initial;
+    // Keep enough backing storage while testing rejection of the logical shape.
+    ov::Tensor smaller(type, {2, 1}, output.data());
+    OV_EXPECT_THROW_HAS_SUBSTRING(roi.copy_to(smaller), ov::Exception, "does not fit destination tensor shape");
+    EXPECT_EQ(output, initial);
+
+    ov::Tensor larger(type, shape, output.data());
+    roi.copy_to(larger);
+    EXPECT_EQ(larger.get_shape(), shape);
+    EXPECT_EQ(output, (std::vector<uint8_t>{22, 33, 99, 99, 66, 77, 99, 99}));
+
+    ov::Tensor multi_batch(type, {2, 2, 2}, output.data());
+    OV_EXPECT_THROW_HAS_SUBSTRING(roi.copy_to(multi_batch), ov::Exception, "does not fit destination tensor shape");
+
+    const ov::Shape expanded_shape{1, 2, 2};
+    std::vector<uint8_t> expanded_output(4);
+    ov::Tensor expanded(type, expanded_shape, expanded_output.data());
+    roi.copy_to(expanded);
+    EXPECT_EQ(expanded.get_shape(), expanded_shape);
+    EXPECT_EQ(expanded_output, (std::vector<uint8_t>{22, 33, 66, 77}));
+
+    roi.set_shape(expanded_shape);
+    std::fill(expanded_output.begin(), expanded_output.end(), 0);
+    ov::Tensor unexpanded(type, {2, 2}, expanded_output.data());
+    roi.copy_to(unexpanded);
+    EXPECT_EQ(unexpanded.get_shape(), (ov::Shape{2, 2}));
+    EXPECT_EQ(expanded_output, (std::vector<uint8_t>{22, 33, 66, 77}));
+}
+
+TEST_F(RemoteTensorCopy, smoke_CopyRoiToRemoteWithLeadingSingleton) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::f32;
+    const ov::Shape owner_shape{2, 4};
+    std::vector<float> input{1.25f, 2.5f, 3.75f, 4.5f, 5.25f, 6.5f, 7.75f, 8.5f};
+    auto owner = context.create_tensor(type, owner_shape);
+    owner.copy_from(ov::Tensor(type, owner_shape, input.data()));
+    ov::RemoteTensor roi(owner, {0, 1}, {2, 3});
+
+    const ov::Shape destination_shape{1, 2, 3};
+    const std::vector<float> expected{2.5f, 3.75f, -1.0f, 6.5f, 7.75f, -1.0f};
+    auto destination = context.create_tensor(type, destination_shape);
+    std::vector<float> output(6, -1.0f);
+    ov::Tensor host(type, destination_shape, output.data());
+    destination.copy_from(host);
+    roi.copy_to(destination);
+    EXPECT_EQ(destination.get_shape(), destination_shape);
+    destination.copy_to(host);
+    EXPECT_EQ(output, expected);
+
+    roi.set_shape({1, 2, 2});
+    const ov::Shape unexpanded_shape{2, 3};
+    auto unexpanded = context.create_tensor(type, unexpanded_shape);
+    std::fill(output.begin(), output.end(), -1.0f);
+    ov::Tensor unexpanded_host(type, unexpanded_shape, output.data());
+    unexpanded.copy_from(unexpanded_host);
+    roi.copy_to(unexpanded);
+    EXPECT_EQ(unexpanded.get_shape(), unexpanded_shape);
+    unexpanded.copy_to(unexpanded_host);
+    EXPECT_EQ(output, expected);
+}
+
+TEST_F(RemoteTensorCopy, smoke_CopyRoiWithStridedHostTensor) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::u8;
+    const ov::Shape shape{2, 2};
+    const ov::Strides host_strides{4, 2};
+    const ov::Shape owner_shape{2, 4};
+    std::vector<uint8_t> initial(8);
+    auto owner = context.create_tensor(type, owner_shape);
+    owner.copy_from(ov::Tensor(type, owner_shape, initial.data()));
+    ov::RemoteTensor roi(owner, {0, 1}, {2, 3});
+
+    std::vector<uint8_t> strided_input{11, 99, 13, 99, 21, 99, 23, 99};
+    roi.copy_from(ov::Tensor(type, shape, strided_input.data(), host_strides));
+    std::vector<uint8_t> dense_output(4);
+    ov::Tensor dense(type, shape, dense_output.data());
+    roi.copy_to(dense);
+    EXPECT_EQ(dense_output, (std::vector<uint8_t>{11, 13, 21, 23}));
+
+    std::vector<uint8_t> dense_input{31, 33, 41, 43};
+    roi.copy_from(ov::Tensor(type, shape, dense_input.data()));
+    std::vector<uint8_t> strided_output(8, 99);
+    ov::Tensor strided(type, shape, strided_output.data(), host_strides);
+    roi.copy_to(strided);
+    EXPECT_EQ(strided_output, (std::vector<uint8_t>{31, 99, 33, 99, 41, 99, 43, 99}));
+}
+
+TEST_F(RemoteTensorCopy, smoke_CopyPackedRowsWithHostStride) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::u4;
+    const ov::Shape shape{2, 4};
+    const ov::Strides host_strides{3, 1};
+    auto remote = context.create_tensor(type, shape);
+
+    std::vector<uint8_t> strided_input{0x12, 0x34, 0x99, 0x56, 0x78, 0x99};
+    remote.copy_from(ov::Tensor(type, shape, strided_input.data(), host_strides));
+    std::vector<uint8_t> dense_output(4);
+    ov::Tensor dense(type, shape, dense_output.data());
+    remote.copy_to(dense);
+    EXPECT_EQ(dense_output, (std::vector<uint8_t>{0x12, 0x34, 0x56, 0x78}));
+
+    std::vector<uint8_t> dense_input{0x87, 0x65, 0x43, 0x21};
+    remote.copy_from(ov::Tensor(type, shape, dense_input.data()));
+    std::vector<uint8_t> strided_output(6, 0x99);
+    ov::Tensor strided(type, shape, strided_output.data(), host_strides);
+    remote.copy_to(strided);
+    EXPECT_EQ(strided_output, (std::vector<uint8_t>{0x87, 0x65, 0x99, 0x43, 0x21, 0x99}));
+}
+
+TEST_F(RemoteTensorCopy, smoke_RejectPackedRemoteRoiCopies) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
+    auto owner = context.create_tensor(ov::element::u4, {3, 4});
+    ov::RemoteTensor roi(owner, {1, 0}, {2, 4});
+    ov::Tensor host(ov::element::u4, roi.get_shape());
+    OV_EXPECT_THROW_HAS_SUBSTRING(roi.copy_to(host), ov::Exception, "ROI copy is not supported for sub-byte element type");
+    OV_EXPECT_THROW_HAS_SUBSTRING(roi.copy_from(host), ov::Exception, "ROI copy is not supported for sub-byte element type");
+}
+
+TEST_F(RemoteTensorCopy, smoke_CopyEmptyRoiWithoutHostBuffer) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::u8;
+    const ov::Shape shape{2, 2};
+    std::vector<uint8_t> initial{11, 13, 21, 23};
+    auto owner = context.create_tensor(type, shape);
+    owner.copy_from(ov::Tensor(type, shape, initial.data()));
+    ov::RemoteTensor roi(owner, {0, 1}, {2, 1});
+
+    ov::Tensor empty_host(type, {2, 0}, static_cast<void*>(nullptr));
+    EXPECT_NO_THROW(roi.copy_from(empty_host));
+    EXPECT_NO_THROW(roi.copy_to(empty_host));
+
+    std::vector<uint8_t> output(4);
+    ov::Tensor host(type, shape, output.data());
+    owner.copy_to(host);
+    EXPECT_EQ(output, initial);
+}
+
+TEST_F(RemoteTensorCopy, smoke_CopyEmptyTensorWithoutHostBuffer) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::f32;
+    const ov::Shape shape{2, 0, 3};
+    auto remote = context.create_tensor(type, shape);
+    ov::Tensor host(type, shape, static_cast<void*>(nullptr));
+    ASSERT_EQ(host.get_size(), 0);
+    EXPECT_NO_THROW(remote.copy_to(host));
+    EXPECT_NO_THROW(remote.copy_from(host));
+    EXPECT_EQ(remote.get_shape(), shape);
+    EXPECT_EQ(host.get_shape(), shape);
 }
 
 struct TestParams {
@@ -2537,7 +3081,13 @@ struct TestParams {
     ov::Coordinate end;
 };
 
-struct RemoteTensor : ::testing::TestWithParam<std::tuple<ov::element::Type, RemoteTensorSharingType, TestParams>> {};
+struct RemoteTensor : ::testing::TestWithParam<std::tuple<ov::element::Type, RemoteTensorSharingType, TestParams>> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
+};
 
 namespace {
 template <class T>
@@ -2611,6 +3161,7 @@ ov::RemoteTensor create_tensor(ov::intel_gpu::ocl::ClContext context,
     switch (sharing_type) {
         case RemoteTensorSharingType::PLUGIN_CL_TENSOR:
             return context.create_tensor(type, shape);
+        case RemoteTensorSharingType::PLUGIN_USM_HOST_TENSOR:
         case RemoteTensorSharingType::PLUGIN_HOST_TENSOR:
             return context.create_usm_host_tensor(type, shape);
         case  RemoteTensorSharingType::PLUGIN_USM_DEVICE_TENSOR:
@@ -2621,10 +3172,59 @@ ov::RemoteTensor create_tensor(ov::intel_gpu::ocl::ClContext context,
 }
 }  // namespace
 
+using RemoteTensorStridedCopy = testing::TestWithParam<RemoteTensorSharingType>;
+
+TEST_P(RemoteTensorStridedCopy, smoke_FloatRoiWithStridedHostTensor) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
+
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
+    const auto sharing_type = GetParam();
+    if (sharing_type != RemoteTensorSharingType::PLUGIN_CL_TENSOR && !OpenCL(context).supports_usm()) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+
+    const auto type = ov::element::f32;
+    const ov::Shape owner_shape{2, 4};
+    auto owner = create_tensor(context, sharing_type, type, owner_shape);
+    std::vector<float> owner_data(8, -1.0f);
+    ov::Tensor owner_host(type, owner_shape, owner_data.data());
+    owner.copy_from(owner_host);
+    ov::RemoteTensor roi(owner, {0, 1}, {2, 3});
+
+    std::vector<float> input{2.25f, -1.0f, 3.5f, -1.0f, 6.75f, -1.0f, 7.5f, -1.0f};
+    const ov::Strides input_strides{4 * sizeof(float), 2 * sizeof(float)};
+    roi.copy_from(ov::Tensor(type, {2, 2}, input.data(), input_strides));
+    owner.copy_to(owner_host);
+    EXPECT_EQ(owner_data, (std::vector<float>{-1.0f, 2.25f, 3.5f, -1.0f, -1.0f, 6.75f, 7.5f, -1.0f}));
+
+    const ov::Shape output_shape{1, 2, 3};
+    const ov::Strides output_strides{12 * sizeof(float), 6 * sizeof(float), 2 * sizeof(float)};
+    std::vector<float> output(12, -1.0f);
+    ov::Tensor host(type, output_shape, output.data(), output_strides);
+    roi.copy_to(host);
+    EXPECT_EQ(host.get_shape(), output_shape);
+    EXPECT_EQ(output, (std::vector<float>{2.25f, -1.0f, 3.5f, -1.0f, -1.0f, -1.0f, 6.75f, -1.0f, 7.5f, -1.0f, -1.0f, -1.0f}));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         RemoteTensorStridedCopy,
+                         testing::Values(RemoteTensorSharingType::PLUGIN_CL_TENSOR,
+                                         RemoteTensorSharingType::PLUGIN_USM_HOST_TENSOR,
+                                         RemoteTensorSharingType::PLUGIN_USM_DEVICE_TENSOR),
+                         [](const testing::TestParamInfo<RemoteTensorSharingType>& info) {
+                             return testing::PrintToString(info.param);
+                         });
+
 TEST(RemoteTensor, smoke_LockableHandling) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
 
     auto core = ov::Core();
     auto remote_context = core.get_default_context(ov::test::utils::DEVICE_GPU);
@@ -2819,6 +3419,11 @@ void expect_bytes_eq(const ov::Tensor& expected, const ov::Tensor& actual) {
 using RemoteTensorSubByteParams = std::tuple<ov::element::Type, RemoteTensorSharingType, ov::Shape>;
 
 struct RemoteTensorSubByte : ::testing::TestWithParam<RemoteTensorSubByteParams> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
     static std::string getTestCaseName(const testing::TestParamInfo<RemoteTensorSubByteParams>& obj) {
         const auto& [type, sharing_type, shape] = obj.param;
         std::ostringstream result;
@@ -2913,6 +3518,9 @@ TEST(RemoteTensor, smoke_CanSetRoiRemoteTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto model = ov::test::behavior::getDefaultNGraphFunctionForTheDevice();
 
@@ -2996,6 +3604,9 @@ protected:
 
 public:
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         deviceName = ov::test::utils::DEVICE_GPU;
         std::tie(element_type) = this->GetParam();
         config = {ov::hint::inference_precision(ov::element::f16),
@@ -3074,6 +3685,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_RemoteTensorDataType, OVRemoteTensorDataType_Test
                          OVRemoteTensorDataType_Test::getTestCaseName);
 
 TEST(GpuRemoteTensorFromCpu, smoke_allocAlignedCPUMemory) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     uint32_t cacheline_size = core.get_property(target_device, ov::intel_gpu::cacheline_size);
@@ -3115,6 +3729,9 @@ TEST(GpuRemoteTensorFromCpu, smoke_allocAlignedCPUMemory) {
 }
 
 TEST(GpuRemoteTensorFromCpu, smoke_reuseImportOfSameCPUMemory) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     uint32_t cacheline_size = core.get_property(target_device, ov::intel_gpu::cacheline_size);
@@ -3190,6 +3807,9 @@ protected:
 };
 
 TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_remappedFileIsNotServedFromCache) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     const ov::Shape shape{buffer_size / sizeof(float)};
@@ -3261,6 +3881,8 @@ TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_remappedFileIsNotServedFromCach
                                                                        ov::intel_gpu::AccessMode::READ)),
                  ov::Exception);
 }
+
+
 #endif  // !defined(_WIN32)
 
 
@@ -3277,6 +3899,9 @@ protected:
     std::filesystem::path m_file_path;
 
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         m_file_path = ov::test::utils::generateTestFilePrefix() + ".bin";
     }
 
@@ -3417,5 +4042,3 @@ INSTANTIATE_TEST_SUITE_P(smoke_mmapFileMemory,
                          GpuRemoteTensorFromFile,
                          ::testing::ValuesIn(generate_mmap_file_memory_params()),
                          GpuRemoteTensorFromFile::getTestCaseName);
-
-#endif  // OV_GPU_WITH_OCL_RT

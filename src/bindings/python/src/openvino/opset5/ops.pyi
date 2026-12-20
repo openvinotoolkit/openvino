@@ -1,6 +1,5 @@
 # type: ignore
 from __future__ import annotations
-from builtins import list as TensorShape
 from functools import partial
 from openvino._pyopenvino import Node
 from openvino._pyopenvino import Shape
@@ -25,6 +24,7 @@ from openvino.utils.types import make_constant_node
 import functools
 import numpy as np
 import openvino._pyopenvino
+import types
 import typing
 """
 Factory functions for all openvino ops.
@@ -32,7 +32,7 @@ Factory functions for all openvino ops.
 __all__: list[str] = ['Constant', 'Node', 'NodeFactory', 'NodeInput', 'NumericType', 'Parameter', 'ScalarData', 'Shape', 'TensorShape', 'as_node', 'as_nodes', 'assert_list_of_ints', 'batch_norm_inference', 'binary_op', 'check_valid_attributes', 'gather_nd', 'get_dtype', 'get_element_type', 'get_element_type_str', 'gru_sequence', 'hsigmoid', 'is_non_negative_value', 'is_positive_value', 'log_softmax', 'loop', 'lstm_sequence', 'make_constant_node', 'nameable_op', 'non_max_suppression', 'np', 'partial', 'rnn_sequence', 'round', 'unary_op']
 def batch_norm_inference(*args, **kwargs) -> openvino._pyopenvino.Node:
     """
-    Perform layer normalizes a input tensor by mean and variance with appling scale and offset.
+    Perform layer normalizes a input tensor by mean and variance with applying scale and offset.
     
         :param data: The input tensor with data for normalization.
         :param gamma: The scalar scaling for normalized value.
@@ -180,7 +180,7 @@ def round(*args, **kwargs) -> openvino._pyopenvino.Node:
     Apply Round operation on each element of input tensor.
     
         :param data: The tensor providing input data.
-        :param mode: Rule to round halfway cases. If set to 'half_to_even' then halfs round to the nearest even
+        :param mode: Rule to round halfway cases. If set to 'half_to_even' then halves round to the nearest even
             integer or rounding in such a way that the result heads away from zero if `mode` attribute is
             'half_away_from_zero`.
         :param name: An optional name of the output node.
@@ -190,4 +190,5 @@ def round(*args, **kwargs) -> openvino._pyopenvino.Node:
 NodeInput: typing._UnionGenericAlias  # value = typing.Union[openvino._pyopenvino.Node, int, float, numpy.ndarray]
 NumericType: typing._UnionGenericAlias  # value = typing.Union[type, numpy.dtype]
 ScalarData: typing._UnionGenericAlias  # value = typing.Union[int, float]
+TensorShape: types.GenericAlias  # value = list[int]
 _get_node_factory_opset5: functools.partial  # value = functools.partial(<function _get_node_factory at memory_address>, 'opset5')

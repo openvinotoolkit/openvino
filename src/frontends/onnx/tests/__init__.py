@@ -28,8 +28,11 @@ xfail_accuracy = xfail_test(reason="Accuracy")
 xfail_issue_69444 = xfail_test(reason="ONNX Resize - AssertionError: Mismatched elements.")
 skip_issue_67415 = pytest.mark.skip(reason="RuntimeError: Unsupported data type for when filling blob!")
 xfail_issue_67415 = xfail_test(reason="RuntimeError: Unsupported data type for when filling blob!")
-xfail_issue_33488 = xfail_test(reason="RuntimeError: OV does not support the following ONNX operations: "
-                                      "MaxUnpool")
+xfail_maxunpool_output_shape_onnx_ref = xfail_test(reason="MaxUnpool with output_shape: ONNX reference data places "
+                                                          "values in the inferred shape, onnxruntime and OV index "
+                                                          "flat(output_shape) (onnx/onnx#2398)")
+# GPU: wrong scatter result for a static rank-1 Constant data input
+skip_maxunpool_gpu = pytest.mark.skip_on_gpu
 skip_issue_38084 = pytest.mark.skip(reason="Aborted (core dumped) Assertion "
                                            "`(layer->get_output_partial_shape(i).is_static())' failed.")
 xfail_issue_33596 = xfail_test(reason="RuntimeError: OV does not support different sequence operations: "
@@ -41,7 +44,7 @@ xfail_issue_33651 = xfail_test(reason="RuntimeError: OV does not support the fol
                                       "TfIdfVectorizer")
 xfail_issue_90649 = xfail_test(reason="RuntimeError: OV does not support the following ONNX operations:"
                                       "DFT, LayerNormalization, "
-                                      "MelWeightMatrix, SequenceMap, STFT")
+                                      "MelWeightMatrix, SequenceMap")
 xfail_issue_35923 = xfail_test(reason="RuntimeError: PReLU without weights is not supported")
 xfail_issue_38091 = xfail_test(reason="AssertionError: Mismatched elements")
 xfail_issue_38699 = xfail_test(reason="RuntimeError: OV does not support the following ONNX operations: "
@@ -113,8 +116,6 @@ xfail_issue_58676 = xfail_test(reason="AssertionError: Not equal to tolerance rt
 skip_issue_58676 = pytest.mark.skip(reason="AssertionError: Not equal to tolerance rtol=0.001, atol=1e-07")
 xfail_issue_onnx_models_140 = xfail_test(reason="https://github.com/onnx/models/issues/140")
 
-xfail_issue_63043 = xfail_test(reason="Recurrent node expects constants as W, R, B inputs.")
-
 skip_rng_tests = pytest.mark.skip(reason="Tests use random number generator with no seed.")
 xfail_issue_63137 = xfail_test(reason="Unsupported operations: OptionalHasElement, OptionalGetElement")
 xfail_issue_68212 = xfail_test(reason="Unsupported reading model with bytes streams")
@@ -136,7 +137,6 @@ xfail_issue_119900 = xfail_test(reason="While validating ONNX node '<Node(Resize
                                        "is not supported. Choose one of the following modes: "
                                        "tf_half_pixel_for_nn, asymmetric, align_corners, pytorch_half_pixel, "
                                        "half_pixel")
-xfail_issue_119903 = xfail_test(reason="DeformConv operation is not supported")
 xfail_issue_119919 = xfail_test(reason="While validating ONNX node '<Node(Pad): y>': Unsupported padding mode: [wrap]")
 xfail_issue_119922 = xfail_test(reason="ai.onnx.ml operators domain isn't supported")
 xfail_issue_119925 = xfail_test(reason="AveragePool AssertionError: Not equal to tolerance rtol=0.001, atol=1e-07")
@@ -168,16 +168,12 @@ skip_issue_119896 = pytest.mark.skip(reason="Unsupported element type: FLOAT8")
 xfail_issue_171767 = pytest.mark.skip(reason="Unsupported element type: FLOAT4E2M1")
 xfail_issue_171771 = pytest.mark.skip(reason="Mismatches in tests: Top K values")
 
-# Attention op (ONNX opset 23/24) -- requires ONNX >= 1.23; CI uses ONNX 1.18.
-# Tests pass locally when ONNX >= 1.23 is installed.
-xfail_attention_onnx_version = pytest.mark.skip(reason="Attention op tests require ONNX >= 1.23; CI uses ONNX 1.18")
-
 # Attention op fully-masked-row / NaN-robustness tests that do not yet pass:
 xfail_attention_nan_robustness = pytest.mark.skip(reason="Attention fully-masked-row NaN robustness not yet handled in expanded/SDPA paths")
 
-# ONNX 1.22 (opset 24-27) — operators and data types not yet implemented in the
-# OpenVINO ONNX frontend, and reference-data changes exposed by the newer opset.
-# These were surfaced when bumping the bundled ONNX submodule to 1.22.0.
+# ONNX 1.22+ (opset 24-28) — operators and data types not yet implemented in
+# the OpenVINO ONNX frontend, and reference-data changes exposed by newer opsets.
+# These were surfaced while upgrading the bundled ONNX dependency.
 xfail_issue_onnx122_linearattention = xfail_test(
     reason="OV ONNX FE does not support LinearAttention-27 (new in ONNX opset 27)")
 xfail_issue_onnx122_causalconv = xfail_test(
@@ -188,19 +184,29 @@ xfail_issue_onnx122_bitcast = xfail_test(
     reason="OV ONNX FE does not support BitCast-26 (new in ONNX opset 26)")
 xfail_issue_onnx122_cumprod = xfail_test(
     reason="OV ONNX FE does not support CumProd-26 (new in ONNX opset 26)")
-xfail_issue_onnx122_tensorscatter = xfail_test(
-    reason="OV ONNX FE does not support TensorScatter-24 (new in ONNX opset 24)")
 xfail_issue_onnx122_attention = xfail_test(
     reason="OV ONNX FE does not fully support Attention-24 for these cases (ONNX opset 24)")
 xfail_issue_onnx122_newdtype = xfail_test(
     reason="OV ONNX FE does not support new sub-byte / float8 data types "
-           "(INT2/UINT2, INT4/UINT4, FLOAT4E2M1, FLOAT8E8M0, FLOAT8E*FNUZ) in Cast/CastLike/Quantize")
+           "(INT2/UINT2, INT4/UINT4, FLOAT4E2M1, FLOAT6E2M3/FLOAT6E3M2, "
+           "FLOAT8E8M0, FLOAT8E*FNUZ) "
+           "in Cast/CastLike/Quantize")
 xfail_issue_onnx122_accuracy = xfail_test(
-    reason="Accuracy / reference-data mismatch exposed by ONNX 1.22 (e.g. Cast inf-vs-FLT_MAX "
+    reason="Accuracy / reference-data mismatch exposed by ONNX 1.22+ (e.g. Cast inf-vs-FLT_MAX "
            "saturation, DFT rfft/irfft shape, NonMaxSuppression boundary, Range bfloat16)")
-# Plain float-width Cast/CastLike overflow: ONNX 1.22 expects +/-inf while OV core Cast saturates
+# Plain float-width Cast/CastLike overflow: ONNX 1.22+ expects +/-inf while OV core Cast saturates
 # to +/-FLT_MAX (infinity handling in OV core). Non-strict so the tests are not required to fail
 # and will not XPASS-fail once the core behavior is aligned.
 xfail_issue_onnx122_cast_infinity = xfail_test(
     reason="Cast/CastLike float-width overflow: infinity handling in OV core (saturates to FLT_MAX)",
     strict=False)
+
+# ONNX 1.23.2 — operators, data types and reference-data changes not yet handled
+# by the OpenVINO ONNX frontend. These were surfaced when bumping the bundled ONNX
+# dependency to 1.23.2 (opset 28). Tracked by CVS-190467 for a proper fix.
+xfail_issue_onnx123_mod = xfail_test(
+    reason="OV ONNX FE Mod-28 conversion fails for fmod float edge cases / mixed-sign "
+           "fmod by zero (ONNX opset 28)")
+xfail_issue_onnx123_attention = xfail_test(
+    reason="OV ONNX FE Attention accuracy mismatch for local/sliding-window variants and the "
+           "bfloat16 causal padded-KV expanded variant exposed by ONNX 1.23")

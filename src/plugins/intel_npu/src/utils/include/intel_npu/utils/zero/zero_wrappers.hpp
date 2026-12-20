@@ -23,7 +23,7 @@ namespace zero_hashing {
 inline constexpr uint64_t kFnvOffsetBasis64 = 1469598103934665603ULL;
 inline constexpr uint64_t kHashCombineConstant64 = 0x9e3779b97f4a7c15ULL;
 
-inline uint64_t hash_combine64(uint64_t seed, uint64_t value) {
+inline uint64_t hashCombine64(uint64_t seed, uint64_t value) {
     return seed ^ (value + kHashCombineConstant64 + (seed << 6) + (seed >> 2));
 }
 }  // namespace zero_hashing
@@ -37,6 +37,7 @@ public:
     CommandQueueDesc();
     CommandQueueDesc(ze_command_queue_priority_t priority,
                      std::optional<ze_command_queue_workload_type_t> workload,
+                     std::optional<ze_command_queue_qos_ext_t> qos,
                      uint32_t options,
                      const void* owner_tag,
                      bool shared_common_queue);
@@ -47,31 +48,36 @@ public:
     std::optional<ze_command_queue_workload_type_t> workload() const {
         return _workload;
     }
+    std::optional<ze_command_queue_qos_ext_t> qos() const {
+        return _qos;
+    }
     uint64_t key() const {
         return _key;
     }
+    bool sharedCommonQueue() const {
+        return _shared_common_queue;
+    }
+    uint32_t options() const {
+        return _options;
+    }
 
-    void set_priority(ze_command_queue_priority_t priority);
-    void set_workload(std::optional<ze_command_queue_workload_type_t> workload);
+    void setPriority(ze_command_queue_priority_t priority);
+    void setWorkload(std::optional<ze_command_queue_workload_type_t> workload);
+    void setQos(std::optional<ze_command_queue_qos_ext_t> qos);
 
     bool operator==(const CommandQueueDesc& other) const;
 
 private:
-    bool owner_tag_required() const;
-    void update_key();
+    bool ownerTagRequired() const;
+    void updateKey();
 
-    uint32_t options() const {
-        return _options;
-    }
-    const void* owner_tag() const {
+    const void* ownerTag() const {
         return _owner_tag;
-    }
-    bool shared_common_queue() const {
-        return _shared_common_queue;
     }
 
     ze_command_queue_priority_t _priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
     std::optional<ze_command_queue_workload_type_t> _workload = std::nullopt;
+    std::optional<ze_command_queue_qos_ext_t> _qos = std::nullopt;
     uint32_t _options = 0;
     const void* _owner_tag = nullptr;
     bool _shared_common_queue = true;
@@ -148,6 +154,9 @@ public:
     CommandQueue& operator=(const CommandQueue&) = delete;
     CommandQueue& operator=(CommandQueue&&) = delete;
 
+    void setPriority(ze_command_queue_priority_t priority) const;
+    void setQos(ze_command_queue_qos_ext_t qos) const;
+    ze_command_queue_qos_ext_properties_t getQos() const;
     void setWorkloadType(ze_command_queue_workload_type_t workloadType) const;
     void executeCommandList(CommandList& command_list) const;
     void executeCommandList(CommandList& command_list, Fence& fence) const;

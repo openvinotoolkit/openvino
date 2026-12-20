@@ -8,23 +8,15 @@ This API provides a simplified interface for OpenVINO functionality that allows 
 
 ## Supported OSes
 
-Currently the OpenVINO C API is supported on Ubuntu* 18.04/20.04/22.04 Microsoft Windows* 10/11 and CentOS* 7.3/10.15 and above OSes.
-Supported Python* versions:
-
-  - Ubuntu 22.04 long-term support (LTS), 64-bit (Kernel 5.15+)
-  - Ubuntu 20.04 long-term support (LTS), 64-bit (Kernel 5.15+)
-  - Ubuntu 18.04 long-term support (LTS) with limitations, 64-bit (Kernel 5.4+)
-  - Windows* 10
-  - Windows* 11
-  - macOS* 12.6 and above, 64-bit and ARM64
-  - Red Hat Enterprise Linux* 8, 64-bit
-  - CentOS 7 64-bit
+The C API is built as part of the OpenVINO Runtime distributions. Refer to the
+[OpenVINO system requirements](https://docs.openvino.ai/latest/about-openvino/release-notes-openvino/system-requirements.html)
+for the maintained operating-system and architecture matrix.
 
 ## Setting Up the Environment
 
 To configure the environment for the OpenVINO C* API, run:
 
-- On Ubuntu 20.04/22.04: `source <INSTALL_DIR>/setupvars.sh .`
+- On Linux: `source <INSTALL_DIR>/setupvars.sh`
 - On Windows 10/11:
 
   * `. <path-to-setupvars-folder>/setupvars.ps1` in PowerShell
@@ -314,6 +306,8 @@ OPENVINO_C_VAR(const char*) ov_property_key_optimal_batch_size;
 
 OPENVINO_C_VAR(const char*) ov_property_key_max_batch_size;
 
+OPENVINO_C_VAR(const char*) ov_property_key_qos_info;
+
 OPENVINO_C_VAR(const char*) ov_property_key_cache_dir;
 
 OPENVINO_C_VAR(const char*) ov_property_key_num_streams;
@@ -349,6 +343,8 @@ OPENVINO_C_VAR(const char*) ov_property_key_force_tbb_terminate;
 OPENVINO_C_VAR(const char*) ov_property_key_enable_mmap;
 
 OPENVINO_C_VAR(const char*) ov_property_key_auto_batch_timeout;
+
+OPENVINO_C_VAR(const char*) ov_property_key_qos;
 ```
 
 ### AUTO plugin specified properties
@@ -358,6 +354,7 @@ OPENVINO_C_VAR(const char*) ov_property_key_intel_auto_device_bind_buffer;
 OPENVINO_C_VAR(const char*) ov_property_key_intel_auto_enable_startup_fallback;
 
 OPENVINO_C_VAR(const char*) ov_property_key_intel_auto_enable_runtime_fallback;
+OPENVINO_C_VAR(const char*) ov_property_key_intel_auto_compile_for_all;
 ```
 
 ### GPU plugin specified properties

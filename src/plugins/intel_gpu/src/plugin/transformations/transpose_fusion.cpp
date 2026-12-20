@@ -89,15 +89,7 @@ TransposeFusion::TransposeFusion(bool supports_immad) {
 }
 
 TransposeVLSDPAMatcher::TransposeVLSDPAMatcher() {
-    auto is_fp_type = [](const ov::Output<ov::Node>& output) -> bool {
-        switch (output.get_element_type()) {
-        case ov::element::f16:
-        case ov::element::f32:
-            return true;
-        default:
-            return false;
-        }
-    };
+    auto is_supported_type = type_matches_any(op::SDPA::get_supported_precisions());
     auto not_transpose = [](const ov::Output<ov::Node>& output) -> bool {
         return ov::as_type_ptr<ov::op::v1::Transpose>(output.get_node_shared_ptr()) == nullptr;
     };
@@ -110,17 +102,17 @@ TransposeVLSDPAMatcher::TransposeVLSDPAMatcher() {
     auto transpose_q_order_m = wrap_type<ov::op::v0::Constant>(consumers_count(1));
     auto transpose_k_order_m = wrap_type<ov::op::v0::Constant>(consumers_count(1));
     auto transpose_v_order_m = wrap_type<ov::op::v0::Constant>(consumers_count(1));
-    auto transpose_q_m = wrap_type<ov::op::v1::Transpose>({input_q_m, transpose_q_order_m}, is_fp_type);
-    auto transpose_k_m = wrap_type<ov::op::v1::Transpose>({input_k_m, transpose_k_order_m}, is_fp_type);
-    auto transpose_v_m = wrap_type<ov::op::v1::Transpose>({input_v_m, transpose_v_order_m}, is_fp_type);
+    auto transpose_q_m = wrap_type<ov::op::v1::Transpose>({input_q_m, transpose_q_order_m}, is_supported_type);
+    auto transpose_k_m = wrap_type<ov::op::v1::Transpose>({input_k_m, transpose_k_order_m}, is_supported_type);
+    auto transpose_v_m = wrap_type<ov::op::v1::Transpose>({input_v_m, transpose_v_order_m}, is_supported_type);
 
     auto sdpa_m = wrap_type<ov::op::internal::VLSDPA>({transpose_q_m, transpose_k_m, transpose_v_m, input_cu_seqlens});
 
     // fuse output transpose into VLSDPA too
     auto transpose_o_order_m = wrap_type<ov::op::v0::Constant>(consumers_count(1));
-    auto transpose_o_m = wrap_type<ov::op::v1::Transpose>({sdpa_m, transpose_o_order_m}, is_fp_type);
+    auto transpose_o_m = wrap_type<ov::op::v1::Transpose>({sdpa_m, transpose_o_order_m}, is_supported_type);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto sdpa = ov::as_type_ptr<ov::op::internal::VLSDPA>(pattern_map.at(sdpa_m).get_node_shared_ptr());
 
@@ -213,17 +205,9 @@ TransposeVLSDPAMatcher::TransposeVLSDPAMatcher() {
 }
 
 TransposeSDPAMatcher::TransposeSDPAMatcher() {
-    auto is_fp_type = [](const ov::Output<ov::Node>& output) -> bool {
-        switch (output.get_element_type()) {
-        case ov::element::f16:
-        case ov::element::f32:
-            return true;
-        default:
-            return false;
-        }
-    };
-    auto not_transpose = [is_fp_type](const ov::Output<ov::Node>& output) -> bool {
-        return ov::as_type_ptr<ov::op::v1::Transpose>(output.get_node_shared_ptr()) == nullptr && is_fp_type(output);
+    auto is_supported_type = type_matches_any(op::SDPA::get_supported_precisions());
+    auto not_transpose = [is_supported_type](const ov::Output<ov::Node>& output) -> bool {
+        return ov::as_type_ptr<ov::op::v1::Transpose>(output.get_node_shared_ptr()) == nullptr && is_supported_type(output);
     };
 
     auto input_q_m = any_input(not_transpose);
@@ -234,9 +218,9 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
     auto transpose_q_order_m = wrap_type<ov::op::v0::Constant>(consumers_count(1));
     auto transpose_k_order_m = wrap_type<ov::op::v0::Constant>(consumers_count(1));
     auto transpose_v_order_m = wrap_type<ov::op::v0::Constant>(consumers_count(1));
-    auto transpose_q_m = wrap_type<ov::op::v1::Transpose>({input_q_m, transpose_q_order_m}, is_fp_type);
-    auto transpose_k_m = wrap_type<ov::op::v1::Transpose>({input_k_m, transpose_k_order_m}, is_fp_type);
-    auto transpose_v_m = wrap_type<ov::op::v1::Transpose>({input_v_m, transpose_v_order_m}, is_fp_type);
+    auto transpose_q_m = wrap_type<ov::op::v1::Transpose>({input_q_m, transpose_q_order_m}, is_supported_type);
+    auto transpose_k_m = wrap_type<ov::op::v1::Transpose>({input_k_m, transpose_k_order_m}, is_supported_type);
+    auto transpose_v_m = wrap_type<ov::op::v1::Transpose>({input_v_m, transpose_v_order_m}, is_supported_type);
 
     auto sdpa_in_q = std::make_shared<Or>(OutputVector{input_q_m, transpose_q_m});
     auto sdpa_in_k = std::make_shared<Or>(OutputVector{input_k_m, transpose_k_m});
@@ -248,7 +232,7 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
 
     auto sdpa_m = std::make_shared<Or>(OutputVector{sdpa_without_attn_mask_m, sdpa_with_attn_mask_m, sdpa_with_attn_mask_and_scale_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(m.get_match_root());
@@ -266,6 +250,20 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
         auto order_k = op::SDPA::default_order(sdpa->get_input_partial_shape(1).size());
         auto order_v = op::SDPA::default_order(sdpa->get_input_partial_shape(2).size());
         auto order_output = op::SDPA::default_order(sdpa->get_output_partial_shape(0).size());
+        if (gpu_sdpa) {
+            if (!gpu_sdpa->get_input0_transpose_order().empty()) {
+                order_q = gpu_sdpa->get_input0_transpose_order();
+            }
+            if (!gpu_sdpa->get_input1_transpose_order().empty()) {
+                order_k = gpu_sdpa->get_input1_transpose_order();
+            }
+            if (!gpu_sdpa->get_input2_transpose_order().empty()) {
+                order_v = gpu_sdpa->get_input2_transpose_order();
+            }
+            if (!gpu_sdpa->get_output_transpose_order().empty()) {
+                order_output = gpu_sdpa->get_output_transpose_order();
+            }
+        }
         size_t input_q_output_idx = sdpa->get_input_source_output(0).get_index();
         size_t input_k_output_idx = sdpa->get_input_source_output(1).get_index();
         size_t input_v_output_idx = sdpa->get_input_source_output(2).get_index();
@@ -275,12 +273,26 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
                                     std::vector<int64_t>& order,
                                     size_t& output_idx) {
             auto transpose_order_const = ov::as_type_ptr<ov::op::v0::Constant>(transpose_order_const_node);
+            const auto transpose_order = transpose_order_const->cast_vector<int64_t>();
 
-            order = transpose_order_const->cast_vector<int64_t>();
             // Allow any transposes without head_size dim position change
-            if (order.back() != static_cast<int64_t>(order.size() - 1)) {
+            if (transpose_order.back() != static_cast<int64_t>(transpose_order.size() - 1)) {
                 return false;
             }
+
+            if (order.size() != transpose_order.size()) {
+                return false;
+            }
+
+            // composed[i] = transpose_order[order[i]]: keep the order already set on the SDPA
+            std::vector<int64_t> composed(order.size());
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (order[i] < 0 || static_cast<size_t>(order[i]) >= transpose_order.size()) {
+                    return false;
+                }
+                composed[i] = transpose_order[static_cast<size_t>(order[i])];
+            }
+            order = composed;
 
             auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(transpose_node);
             output_idx = transpose->get_input_source_output(0).get_index();
@@ -338,7 +350,8 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
                                        order_v,
                                        order_output,
                                        output_type,
-                                       causal_mask_alignment);
+                                       causal_mask_alignment,
+                                       gpu_sdpa ? gpu_sdpa->get_sliding_window_size() : 0);
 
         sdpa_new->set_friendly_name(sdpa->get_friendly_name());
         ov::copy_runtime_info(m.get_matched_nodes(), sdpa_new);
@@ -388,7 +401,7 @@ TransposeMatMulMatcher::TransposeMatMulMatcher(bool supports_immad) {
 
     auto matmul_m = wrap_type<ov::op::v0::MatMul>({matmul_in_a, matmul_in_b}, matmul_predicate);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(pattern_map.at(matmul_m).get_node_shared_ptr());
@@ -464,7 +477,7 @@ TransposeMatMulTransposeMatcher::TransposeMatMulTransposeMatcher(bool supports_i
     auto transpose_c_order_m = wrap_type<ov::op::v0::Constant>(consumers_count(1));
     auto transpose_c_m = wrap_type<ov::op::v1::Transpose>({matmul_m, transpose_c_order_m}, output_transpose_predicate);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(pattern_map.at(matmul_m).get_node_shared_ptr());
@@ -556,7 +569,7 @@ TransposeSplitMatcher::TransposeSplitMatcher() {
     auto split_axis_m = wrap_type<ov::op::v0::Constant>();
     auto split_m = wrap_type<ov::op::v1::Split>({transpose_m, split_axis_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto split = ov::as_type_ptr<ov::op::v1::Split>(pattern_map.at(split_m).get_node_shared_ptr());
