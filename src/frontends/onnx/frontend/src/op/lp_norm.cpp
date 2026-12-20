@@ -6,6 +6,8 @@
 #include "exceptions.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
+#include "openvino/op/select.hpp"
 #include "utils/common.hpp"
 #include "utils/norm.hpp"
 using namespace ov::op;
@@ -26,13 +28,15 @@ ov::OutputVector lp_norm(const ov::frontend::onnx::Node& node) {
                      " Only normalization of 1st or 2nd order is supported.");
 
     const auto normalize_axis_const = v0::Constant::create(ov::element::i64, {}, {normalize_axis});
-    std::shared_ptr<ov::Node> norm = ov::op::util::lp_norm(data,
-                                                           normalize_axis_const,
-                                                           static_cast<std::size_t>(p_norm),
-                                                           std::numeric_limits<float>::epsilon(),
-                                                           true);
+    std::shared_ptr<ov::Node> norm =
+        ov::op::util::lp_norm(data, normalize_axis_const, static_cast<std::size_t>(p_norm), 0.0f, true);
 
-    return {std::make_shared<v1::Divide>(data, norm)};
+    // ONNX defines the output as 0 where the norm is 0. Replace those values instead of adding
+    // an epsilon to the norm, because an epsilon changes the result for small non-zero norms.
+    const auto zero = v0::Constant::create(data.get_element_type(), {}, {0});
+    const auto norm_is_zero = std::make_shared<v1::Equal>(norm, zero);
+    const auto normalized = std::make_shared<v1::Divide>(data, norm);
+    return {std::make_shared<v1::Select>(norm_is_zero, zero, normalized)};
 }
 
 ONNX_OP("LpNormalization", OPSET_SINCE(1), ai_onnx::opset_1::lp_norm);
