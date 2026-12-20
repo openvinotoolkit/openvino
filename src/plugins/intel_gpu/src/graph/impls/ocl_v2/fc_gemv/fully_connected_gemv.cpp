@@ -13,14 +13,19 @@
 #include <string_view>
 #include <vector>
 
+#include "activation_inst.h"
 #include "common_utils/jitter.hpp"
 #include "dynamic_quantize_inst.h"
+#include "eltwise_inst.h"
 #include "fully_connected_inst.h"
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
+#include "impls/ocl_v2/utils/fused_ops_jitter.hpp"
 #include "impls/ocl_v2/utils/jitter.hpp"
 #include "impls/ocl_v2/utils/kernel_generator.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "primitive_inst.h"
+#include "quantize_inst.h"
+#include "reorder_inst.h"
 
 #define FC_GEMV_REJECT(node, reason)                                                                    \
     do {                                                                                                \
@@ -45,14 +50,19 @@ enum class FcGemvZp : uint8_t {
     single = 3,  // a one-element tensor
 };
 
+// Element type of a zero point tensor (JIT ZP_KIND); u4 / i4 are packed like the weights.
+enum class FcGemvZpType : uint8_t { u8 = 0, i8 = 1, u4 = 2, i4 = 3, f16 = 4 };
+
 // Weights, scale and zero point of an FC the GEMV kernels can run, as validate_impl derives them.
 struct FcGemvWeights {
     int64_t N = 0;
     int64_t K = 0;
     int64_t group_size = 0;  // K for per-channel scales
-    bool weights_i8 = false;
+    int w_bits = 8;          // 8: u8 / i8, 4: u4 / i4 (two per byte, element 2i in the low nibble)
+    bool w_signed = false;
+    bool scale_f32 = false;
     FcGemvZp zp_mode = FcGemvZp::none;
-    bool zp_i8 = false;
+    FcGemvZpType zp_type = FcGemvZpType::u8;
     float zp_scalar = 0.0F;
 };
 
@@ -103,39 +113,52 @@ struct GemvTile {
     size_t ku;
 };
 
-// A K segment must be a multiple of the step (32 * KU) and, for grouped scales, of the group.
+// A K segment must be a multiple of the step (32 * KU) and, for grouped scales, of the group; a step must hold whole groups
+// or a part of one.
 bool valid_tile(const GemvTile& t, const FcGemvWeights& w) {
     const auto K = static_cast<size_t>(w.K);
-    if (K % t.ks != 0) {
+    const size_t step = 32 * t.ku;
+    if (K % t.ks != 0 || (K / t.ks) % step != 0) {
         return false;
     }
-    const size_t seg = K / t.ks;
-    const bool per_channel = w.group_size == w.K;
-    return seg % (32 * t.ku) == 0 && (per_channel || seg % static_cast<size_t>(w.group_size) == 0);
+    if (w.group_size == w.K) {
+        return true;
+    }
+    const auto group = static_cast<size_t>(w.group_size);
+    return (K / t.ks) % group == 0 && (group % step == 0 || step % group == 0);
 }
 
-// Tuned with cold weights and f16 activations on N x K = 256..248320 x 2048 and 2048 x 4096 (checked in a model for
-// K = 4096): a work-group reading a 16-row block of the weights with one 64 B piece of every row per sub-group keeps
-// the most bytes in flight. Very wide outputs do better with 128 B pieces, and 8+ rows of narrow outputs or of K >= 4096
-// with 64 B per load; 8+ rows of K >= 4096 also with fewer, longer segments.
+// Tuned with cold weights and f16 activations on N x K = 256..248320 x 2048, 2048 x 4096 (checked in a model for
+// K = 4096) and, for 4-bit weights, up to 14336 x 4096 / 4096 x 14336: a work-group reading a 16-row block of the
+// weights with one 64 B piece of every row per sub-group keeps the most bytes in flight. 8-bit: very wide outputs do
+// better with 128 B pieces, and 8+ rows of narrow outputs or of K >= 4096 with 64 B per load; 8+ rows of K >= 4096 also
+// with fewer, longer segments. 4-bit: a 64 B piece (128 k) in one load for every number of rows.
 GemvTile select_tile(const FcGemvWeights& w, GemvClass cls) {
     const auto K = static_cast<size_t>(w.K);
-    const bool many_rows = cls == GemvClass::m8 || cls == GemvClass::m16;
-    GemvTile t{std::min<size_t>(32, std::max<size_t>(1, K / 64)), 1};
-    if (K >= 4096) {
-        t = many_rows ? GemvTile{4, 2} : GemvTile{32, 2};
-    } else if (many_rows && w.N <= 2048) {
-        t.ku = 2;
+    GemvTile t{1, 1};
+    if (w.w_bits == 4) {
+        t = GemvTile{std::min<size_t>(32, std::max<size_t>(1, K / 128)), 4};
+    } else {
+        const bool many_rows = cls == GemvClass::m8 || cls == GemvClass::m16;
+        t = GemvTile{std::min<size_t>(32, std::max<size_t>(1, K / 64)), 1};
+        if (K >= 4096) {
+            t = many_rows ? GemvTile{4, 2} : GemvTile{32, 2};
+        } else if (many_rows && w.N <= 2048) {
+            t.ku = 2;
+        }
     }
     if (w.N >= 65536) {
         t.ks = std::min<size_t>(t.ks, 16);
     }
-    // Shrink the split until the segments fit the step and the groups.
-    while (t.ks > 1 && !valid_tile(t, w)) {
-        t.ks /= 2;
-    }
-    if (!valid_tile(t, w)) {
-        t.ku = 1;
+    // Shrink the split, then the step, until the segments fit the step and the groups (KS = KU = 1 always does: K and
+    // the groups are multiples of 32).
+    for (const size_t ks0 = t.ks; !valid_tile(t, w);) {
+        if (t.ks > 1) {
+            t.ks /= 2;
+        } else {
+            t.ku /= 2;
+            t.ks = ks0;
+        }
     }
     return t;
 }
@@ -179,28 +202,104 @@ bool group_major(const cldnn::layout& l, bool n_major, int64_t N, int64_t G) {
     return ps[0].get_length() == G && ps[1].get_length() == N && l.format == format::bfyx;
 }
 
+// An outer input of a fused primitive is indexed with the output coordinates: each of its dims must be 1 or the output's (a
+// single element always lines up). Its dynamic dims are checked per execution by primitive_inst::is_valid_fusion.
+bool lines_up_with_output(const cldnn::layout& in, const ov::PartialShape& out) {
+    const auto& ps = in.get_partial_shape();
+    if (in.format != format::bfyx || ps.rank().is_dynamic()) {
+        return false;
+    }
+    if (in.is_static() && in.count() == 1) {
+        return true;
+    }
+    if (ps.size() != out.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < ps.size(); ++i) {
+        const bool fits = ps[i].is_dynamic() || ps[i].get_length() == 1 || (out[i].is_static() && out[i].get_length() == ps[i].get_length());
+        if (!fits) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Fused primitives the epilogue runs through the fused ops jit: activations, eltwise sum / prod / sub / div, quantize, and a
+// reorder of the precision only, on a 2D / 3D output, with outer inputs that line up with the output. No f32 constant
+// inputs: for an FC with oneDNN impls, create_onednn_primitive_attributes() runs on every impl update and may fold a fused
+// eltwise into such a buffer in place (program_node::try_optimize_post_ops), which the fused ops jit would apply again.
+bool supported_fused_ops(const fully_connected_node& fc_node) {
+    const auto& out = fc_node.get_output_layout(0).get_partial_shape();
+    if (fc_node.has_fused_primitives() && out.size() > 3) {
+        return false;
+    }
+    for (const auto& fd : fc_node.get_fused_primitives()) {
+        if (fd.is_type<eltwise>()) {
+            // the modes the fused ops jit generates code for (prepare_primitive_fusing fuses no others into an FC today)
+            const auto mode = fd.typed_desc<eltwise>()->mode;
+            if (!one_of(mode, {eltwise_mode::sum, eltwise_mode::prod, eltwise_mode::sub, eltwise_mode::div})) {
+                return false;
+            }
+        } else if (!fd.is_type<activation>() && !fd.is_type<quantize>() && !fd.is_type<reorder>()) {
+            return false;
+        }
+        for (const auto& in : fd.inputs) {
+            if (in.m_type != FusedInputType::EXTERNAL) {
+                continue;
+            }
+            const auto& l = fc_node.get_input_layout(in.m_idx);
+            if (!lines_up_with_output(l, out) || (fc_node.get_dependency(in.m_idx).is_type<data>() && l.data_type == data_types::f32)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The zero point tensor types the kernels read.
+std::optional<FcGemvZpType> zp_type_of(data_types dt) {
+    switch (dt) {
+    case data_types::u8:
+        return FcGemvZpType::u8;
+    case data_types::i8:
+        return FcGemvZpType::i8;
+    case data_types::u4:
+        return FcGemvZpType::u4;
+    case data_types::i4:
+        return FcGemvZpType::i4;
+    case data_types::f16:
+        return FcGemvZpType::f16;
+    default:
+        return std::nullopt;
+    }
+}
+
 // The weights / scale / zero point description if the kernels support them, nullopt otherwise. Scales and zero points must
 // be physically [groups, N] (N innermost): per-channel [N, 1], [groups, N] in bfyx, or [N, groups] that
-// prepare_quantization reordered to fbyx. A scalar zero point (decompression_zero_point_scalar) is supported too.
+// prepare_quantization reordered to fbyx (not for packed 4-bit zero points). Groups are multiples of 32 along K. A scalar
+// zero point (decompression_zero_point_scalar) is supported too.
 std::optional<FcGemvWeights> fc_gemv_weights(const fully_connected& prim,
                                              const cldnn::layout& weights,
                                              const cldnn::layout& scale,
                                              const std::optional<cldnn::layout>& zero_point) {
     FcGemvWeights w;
-    if (!one_of(weights.data_type, {data_types::u8, data_types::i8}) || weights.format != format::bfyx || weights.data_padding ||
-        !weights_dims(weights, w.N, w.K)) {
+    if (!one_of(weights.data_type, {data_types::u8, data_types::i8, data_types::u4, data_types::i4}) || weights.format != format::bfyx ||
+        weights.data_padding || !weights_dims(weights, w.N, w.K)) {
         return std::nullopt;
     }
-    w.weights_i8 = weights.data_type == data_types::i8;
-    if (w.K % 32 != 0 || scale.data_type != data_types::f16 || scale.is_dynamic() || scale.count() == 0 || scale.count() % static_cast<size_t>(w.N) != 0) {
+    w.w_bits = static_cast<int>(ov::element::Type(weights.data_type).bitwidth());
+    w.w_signed = ov::element::Type(weights.data_type).is_signed();
+    if (w.K % 32 != 0 || !one_of(scale.data_type, {data_types::f16, data_types::f32}) || scale.is_dynamic() || scale.count() == 0 ||
+        scale.count() % static_cast<size_t>(w.N) != 0) {
         return std::nullopt;
     }
+    w.scale_f32 = scale.data_type == data_types::f32;
     const auto G = static_cast<int64_t>(scale.count()) / w.N;
     if (w.K % G != 0) {
         return std::nullopt;
     }
     w.group_size = w.K / G;
-    if (G != 1 && w.group_size != 64 && w.group_size != 128) {
+    if (G != 1 && w.group_size % 32 != 0) {
         return std::nullopt;
     }
     if (!group_major(scale, prim.transpose_b_scale, w.N, G)) {
@@ -209,28 +308,31 @@ std::optional<FcGemvWeights> fc_gemv_weights(const fully_connected& prim,
     // A scalar zero point is decompression_zero_point_scalar, which the plugin also passes as a one-element tensor on
     // devices with DPAS (fc_has_scalar_zero_point); a one-element tensor without the scalar is read by the kernel.
     const bool scalar = prim.decompression_zero_point_scalar.has_value() && (!zero_point.has_value() || fc_has_scalar_zero_point(prim, *zero_point));
-    if (scalar) {
-        // ZP_SCALAR is an integer JIT constant, and the kernel takes 1024 + bias + zp off as an f16: exact while it stays
-        // below 2048, so |zp| <= 512 (bias <= 128).
-        const float zp = prim.decompression_zero_point_scalar.value();
-        if (zp != std::floor(zp) || std::fabs(zp) > 512.0F) {
-            return std::nullopt;
-        }
+    // ZP_SCALAR is an integer JIT constant, and the f16 values the kernel derives from it (1024 + bias + zp, for 4-bit
+    // weights also 1024 + 16 (bias + zp)) are exact for |zp| <= 512. Other scalars are read from the one-element tensor.
+    const float zp_scalar = scalar ? prim.decompression_zero_point_scalar.value() : 0.0F;
+    if (scalar && zp_scalar == std::floor(zp_scalar) && std::fabs(zp_scalar) <= 512.0F) {
         w.zp_mode = FcGemvZp::scalar;
-        w.zp_scalar = zp;
+        w.zp_scalar = zp_scalar;
     } else if (zero_point.has_value()) {
         const auto& zp = *zero_point;
-        if (!one_of(zp.data_type, {data_types::u8, data_types::i8}) || zp.is_dynamic() || zp.data_padding) {
+        const auto type = zp_type_of(zp.data_type);
+        if (!type.has_value() || zp.is_dynamic() || zp.data_padding) {
             return std::nullopt;
         }
-        w.zp_i8 = zp.data_type == data_types::i8;
+        w.zp_type = *type;
+        const bool packed = ov::element::Type(zp.data_type).bitwidth() == 4;
         if (zp.count() == 1) {
             w.zp_mode = FcGemvZp::single;
-        } else if (static_cast<int64_t>(zp.count()) == G * w.N && group_major(zp, prim.transpose_b_zp, w.N, G)) {
+        } else if (static_cast<int64_t>(zp.count()) == G * w.N && group_major(zp, prim.transpose_b_zp, w.N, G) &&
+                   // packed zero points only in their original order (a reorder to fbyx is not meant for 4-bit data)
+                   (!packed || G == 1 || zp.format == format::bfyx)) {
             w.zp_mode = FcGemvZp::tensor;
         } else {
             return std::nullopt;
         }
+    } else if (scalar) {
+        return std::nullopt;
     }
     return w;
 }
@@ -279,27 +381,45 @@ protected:
         jit.make("K_SIZE", w.K);
         jit.make("N_SIZE", w.N);
         jit.make("GROUP_SIZE", w.group_size);
-        jit.make("W_I8", w.weights_i8 ? 1 : 0);
+        jit.make("W_BITS", w.w_bits);
+        jit.make("W_SIGNED", w.w_signed ? 1 : 0);
+        jit.make("SCALE_F32", w.scale_f32 ? 1 : 0);
         jit.make("ZP_MODE", static_cast<int>(w.zp_mode));
-        jit.make("ZP_I8", w.zp_i8 ? 1 : 0);
+        jit.make("ZP_KIND", static_cast<int>(w.zp_type));
         jit.make("ZP_SCALAR", static_cast<int>(std::lround(w.zp_scalar)));
-        jit.make("OUT_F32", params.get_output_layout(0).data_type == data_types::f32 ? 1 : 0);
         jit.make("HAS_BIAS", desc.bias.is_valid() ? 1 : 0);
         jit.make("BIAS_F32", desc.bias.is_valid() && params.get_input_layout(2).data_type == data_types::f32 ? 1 : 0);
         jit.make("KS", t.ks);
         jit.make("KU", t.ku);
         jit.make("MT", class_mt(m_cls));
         jit.make("MTILES", class_mtiles(m_cls));
+        const auto& out = params.get_output_layout(0);
+        if (params.has_fused_primitives()) {
+            // The fused ops take the f32 result `s` of row m and column n at the output coordinates (ob, of, oy, ox) of
+            // the [rows, N] / [B, F, N] output (FC_COORDS); dims of a dynamic output come from shape_info.
+            jit.add(make_layout_jit_constants("OUTPUT", out, params.out_port_to_shape_info_offset.at(0)));
+            jit.make("FC_OUT_RANK", out.get_partial_shape().size());
+            const FusedOpsConfiguration conf{"", {"ob", "of", "oy", "ox"}, "s", data_types::f32};
+            jit.add(make_fused_ops_jit_constants(params, {conf}));
+        } else {
+            jit.add(make_type_jit_constants("OUTPUT", out.data_type));
+        }
         return jit;
     }
 
-    // x, w, scale, [zp], [bias], y, M. get_arguments() passes x, w, scale, then the zero point and the bias when the FC has
-    // them; the kernel reads the zero point as a tensor only (not the scalar, a JIT constant).
+    // [shape info], x, w, scale, [zp], [bias], y, M, [fused op inputs]. get_arguments() passes x, w, scale, then the zero point
+    // and the bias when the FC has them; the kernel reads the zero point as a tensor only (not the scalar, a JIT constant).
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         using T = ArgumentDescriptor::Types;
         const auto& desc = *params.typed_desc<fully_connected>();
+        Arguments args;
+        if (params.is_dynamic()) {
+            args.push_back({T::SHAPE_INFO, 0});
+        }
+        args.push_back({T::INPUT, 0});
+        args.push_back({T::INPUT, 1});
+        args.push_back({T::INPUT, 2});
         const auto zp_mode = weights_of(params).zp_mode;
-        Arguments args = {{T::INPUT, 0}, {T::INPUT, 1}, {T::INPUT, 2}};
         if (zp_mode == FcGemvZp::tensor || zp_mode == FcGemvZp::single) {
             args.push_back({T::INPUT, 3});
         }
@@ -308,6 +428,7 @@ protected:
         }
         args.push_back({T::OUTPUT, 0});
         args.push_back({T::SCALAR, 0});
+        add_fused_ops_arguments(args, params);
         return args;
     }
 
@@ -375,7 +496,7 @@ public:
     }
 
     // x, weights, scale, [zero point], [bias]: get_arguments_desc() picks the ones the kernel reads. The dynamic quantization
-    // outputs that follow are empty when it is skipped.
+    // outputs that follow are empty when it is skipped. Then the inputs of the fused primitives and the shape info.
     [[nodiscard]] kernel_arguments_data get_arguments(const primitive_inst& instance) const override {
         const auto& fc = static_cast<const fully_connected_inst&>(instance);
         const auto& desc = *instance.get_impl_params()->typed_desc<fully_connected>();
@@ -389,6 +510,10 @@ public:
             args.inputs.push_back(fc.bias_memory());
         }
         args.outputs = {instance.output_memory_ptr(0)};
+        for (size_t i = 0; i < instance.get_fused_mem_count(); ++i) {
+            args.fused_op_inputs.push_back(instance.fused_memory(i));
+        }
+        args.shape_info = instance.shape_info_memory_ptr();
         return args;
     }
 };
@@ -419,7 +544,7 @@ bool FullyConnectedGemv::validate_impl(const program_node& node) const {
         prim.decompression_zero_point_after_scale || !prim.decompression_scale.is_valid()) {
         FC_GEMV_REJECT(node, "weights compression");
     }
-    if (!fc_node.get_fused_primitives().empty()) {
+    if (!supported_fused_ops(fc_node)) {
         FC_GEMV_REJECT(node, "fused primitives");
     }
     if (!fc_node.weights().is_type<data>()) {
@@ -428,8 +553,14 @@ bool FullyConnectedGemv::validate_impl(const program_node& node) const {
     if (activation_type(fc_node) != data_types::f16 || fc_node.get_input_layout(0).format != format::bfyx) {
         FC_GEMV_REJECT(node, "activations");
     }
+    // f16 / f32, or what the fused primitives make of it (e.g. a quantize to i8 / u8)
     const auto& out = fc_node.get_output_layout(0);
-    if (!one_of(out.data_type, {data_types::f16, data_types::f32}) || out.format != format::bfyx) {
+    const bool float_out = one_of(out.data_type, {data_types::f16, data_types::f32});
+    const bool quantized_out = fc_node.has_fused_primitives() && one_of(out.data_type, {data_types::i8, data_types::u8});
+    if (!float_out && !quantized_out) {
+        FC_GEMV_REJECT(node, "output");
+    }
+    if (out.format != format::bfyx || out.get_partial_shape().rank().is_dynamic() || out.get_partial_shape().size() > 4) {
         FC_GEMV_REJECT(node, "output");
     }
 

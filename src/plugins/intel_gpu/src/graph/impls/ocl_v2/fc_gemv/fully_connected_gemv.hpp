@@ -13,9 +13,11 @@ using namespace cldnn;  // TODO: Remove once namespaces are aligned
 
 namespace ov::intel_gpu::ocl {
 
-// FullyConnected with u8 / i8 compressed weights for few rows of f16 activations (M <= fc_gemv_max_rows, at most 16) on
-// devices with DPAS: fully_connected_gemv.cl. Asymmetric (u8 / i8 zero point tensor or integer scalar) and symmetric
-// weights, per-channel scales or groups of 64 / 128 along K, f16 / f32 output, optional bias, no fused primitives.
+// FullyConnected with u8 / i8 / u4 / i4 compressed weights for few rows of f16 activations (M <= fc_gemv_max_rows, at most
+// 16) on devices with DPAS: fully_connected_gemv.cl. Asymmetric (u8 / i8 / u4 / i4 / f16 zero point tensor, or a scalar) and
+// symmetric weights; f16 / f32 per-channel scales or groups of a multiple of 32 along K; optional bias; f16 / f32 output.
+// Fused activations, eltwise sum / prod / sub / div, quantize and precision reorders run through the fused ops jit on a
+// 2D / 3D output, with outer inputs that line up with the output and are not f32 constants.
 //
 // The manager is registered for dynamic shapes after oneDNN, which keeps the preferred impl type (and so the fusions and
 // formats) of the FC. oneDNN has no dynamic FC impl, so the GEMV becomes the shape-agnostic impl and serves every M up to
