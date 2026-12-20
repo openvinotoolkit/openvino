@@ -58,7 +58,6 @@ public:
     void eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count = kAllLogits);
 
 private:
-    friend struct SessionTestAccess;
     void* allocate(std::uint64_t bytes);
     void ensureUsable() const;
     void check(const StepInput& input, std::size_t n, std::size_t pos) const;

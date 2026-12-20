@@ -28,22 +28,12 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
 
-namespace intel_npu::megakernel {
-
-// Runs a step of the session's own kernels without asking for logits (the production path always does).
-struct SessionTestAccess {
-    static void fill(Session& session, const StepInput& input, std::size_t n, std::size_t pos) {
-        session.check(input, n, pos);
-        session.launch(input, n, pos, nullptr, 0);
-    }
-};
-
-}  // namespace intel_npu::megakernel
-
 namespace intel_npu::megakernel::test {
 
+// A step whose logits the test does not look at.
 inline void fillState(Session& session, const StepInput& input, std::size_t n, std::size_t pos) {
-    SessionTestAccess::fill(session, input, n, pos);
+    std::vector<float> sink(8);
+    session.eval(input, n, pos, sink.data());
 }
 
 // What the fixture package below states; the tests compare against these.
@@ -324,6 +314,7 @@ public:
     bool statusOk = true;       // every SHAVE reports success...
     int failingShave = -1;      // ...except this one, when it is >= 0
     std::vector<float> logits = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f};
+    std::vector<float> prefillLogits;  // when set, the prefill kernel writes these instead
     std::vector<LaunchRecord> launches;
     std::vector<std::string> kernels;  // the kernels created, in order
     std::vector<std::size_t> kernelSizes;
@@ -420,7 +411,8 @@ private:
                     m_device.statusOk && static_cast<int>(w) != m_device.failingShave ? kStatusOk : 3;
             }
             void* logits = params.at(params.size() - 2);
-            std::memcpy(logits, m_device.logits.data(), m_device.logits.size() * sizeof(float));
+            const auto& written = prefill && !m_device.prefillLogits.empty() ? m_device.prefillLogits : m_device.logits;
+            std::memcpy(logits, written.data(), written.size() * sizeof(float));
         }
 
     private:

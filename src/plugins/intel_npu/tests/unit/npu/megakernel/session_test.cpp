@@ -113,7 +113,6 @@ TEST_F(MegakernelSession, TheConfigWordsCarryTheStep) {
     EXPECT_EQ(config[kNLayersWord], kLayers);
     EXPECT_EQ(config[kPositionWord], 0u);
     EXPECT_EQ(config[kTokenWord], 5u);
-    EXPECT_EQ(config[kWantLogitsWord], 0u) << "a fill asks for no logits";
     EXPECT_EQ(config[kModeWord], 1u) << "a constant of the decode kernel";
 
     std::vector<float> logits(kVocab);
@@ -471,15 +470,6 @@ TEST_F(MegakernelSession, ANonFiniteLogitPoisonsTheSession) {
                 HasSubstr("poisoned"));
 }
 
-TEST_F(MegakernelSession, AFillIsNotPoisonedByLogitsItDoesNotRead) {
-    device().logits[3] = std::numeric_limits<float>::infinity();
-    EXPECT_EQ(refusal([&] {
-                  step(1, 0);
-              }),
-              kNoException);
-    EXPECT_EQ(session->position(), 1u);
-}
-
 // ---- memory
 
 TEST_F(MegakernelSession, ASessionReleasesItsMemory) {
@@ -582,13 +572,29 @@ TEST_F(MegakernelKinds, ALayerThatSharesStateUsesTheStateOfItsSource) {
 }
 
 TEST_F(MegakernelKinds, TheOnesAreF16OneAndOneBufferOfTheSession) {
-    fill(1, 0);
-    const auto* decodeOnes = static_cast<const std::uint16_t*>(lastLaunch().params.at(5));
+    std::vector<float> logits(kVocab);
+    const auto one = ids(0, 1);
+    session->eval(one.data(), 1, 0, logits.data());
+    const auto* decodeOnes = static_cast<const std::uint16_t*>(device().launches.at(0).params.at(5));
     for (std::size_t i = 0; i < 4; ++i) {
         EXPECT_EQ(decodeOnes[i], 0x3C00) << i;
     }
-    fill(2, 1);
-    EXPECT_EQ(static_cast<const void*>(decodeOnes), lastLaunch().params.at(6)) << "both kernels get the same buffer";
+    const auto three = ids(1, 3);
+    session->eval(three.data(), 3, 1, logits.data());
+    ASSERT_EQ(device().launches.at(1).kernel, "prefill");
+    EXPECT_EQ(static_cast<const void*>(decodeOnes), device().launches.at(1).params.at(6))
+        << "both kernels get the same buffer";
+}
+
+TEST_F(MegakernelKinds, TheLogitsOfALaunchThatReturnsNoneAreNotRead) {
+    device().prefillLogits.assign(kVocab, std::numeric_limits<float>::infinity());
+    std::vector<float> logits(kVocab);
+    const auto tokens = ids(0, 3);
+    EXPECT_EQ(refusal([&] {
+                  session->eval(tokens.data(), 3, 0, logits.data());
+              }),
+              kNoException);
+    EXPECT_EQ(session->position(), 3u);
 }
 
 TEST_F(MegakernelKinds, ThePrefillThatOnlyFillsTheStateLeavesTheLastTokenToDecode) {
@@ -606,18 +612,6 @@ TEST_F(MegakernelKinds, ThePrefillThatOnlyFillsTheStateLeavesTheLastTokenToDecod
     EXPECT_EQ(second.config.at(kTokenWord), tokens[2]);
     EXPECT_EQ(second.config.at(kWantLogitsWord), 1u);
     EXPECT_EQ(session->position(), 3u);
-}
-
-TEST_F(MegakernelKinds, OneTokenWithLogitsIsOneDecodeAndAFillOfSeveralIsOnePrefill) {
-    std::vector<float> logits(kVocab);
-    const auto one = ids(0, 1);
-    session->eval(one.data(), 1, 0, logits.data());
-    EXPECT_EQ(device().launches.size(), 1u);
-    EXPECT_EQ(lastLaunch().kernel, "decode");
-    fill(3, 1);
-    EXPECT_EQ(device().launches.size(), 2u);
-    EXPECT_EQ(lastLaunch().kernel, "prefill");
-    EXPECT_EQ(lastLaunch().config.at(kNTokensWord), 3u);
 }
 
 TEST_F(MegakernelKinds, ResetZeroesTheStateThatIsNotPaged) {
