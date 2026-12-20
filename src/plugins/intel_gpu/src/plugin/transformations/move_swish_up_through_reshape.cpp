@@ -26,7 +26,7 @@ MoveSwishUpThroughReshape::MoveSwishUpThroughReshape() {
     auto swish_no_beta_m = wrap_type<ov::op::v4::Swish>({reshape_m});
     auto root_m = swish_m | swish_no_beta_m;
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto swish = ov::as_type_ptr<ov::op::v4::Swish>(m.get_match_root());
         const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(pattern_map.at(reshape_m).get_node_shared_ptr());
