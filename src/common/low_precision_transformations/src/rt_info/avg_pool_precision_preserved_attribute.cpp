@@ -5,7 +5,12 @@
 #include "low_precision/rt_info/avg_pool_precision_preserved_attribute.hpp"
 
 #include <memory>
+#include <sstream>
 #include <vector>
+
+namespace ov {
+class Any;
+}  // namespace ov
 
 using namespace ov;
 using namespace ov;

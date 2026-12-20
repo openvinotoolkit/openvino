@@ -4,11 +4,24 @@
 
 #pragma once
 
+#include <map>
+#include <memory>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "openvino/core/core_visibility.hpp"
+#include "openvino/core/node_output.hpp"
+#include "openvino/core/node_vector.hpp"
+#include "openvino/core/rtti.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/block_util.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
+
+namespace ov {
+class Node;
+}  // namespace ov
 
 namespace {
 

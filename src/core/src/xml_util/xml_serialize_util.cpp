@@ -4,16 +4,39 @@
 
 #include "openvino/xml_util/xml_serialize_util.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <pugixml.hpp>
+#include <set>
+#include <sstream>
 #include <string_view>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
+#include "openvino/core/attribute_adapter.hpp"
+#include "openvino/core/coordinate_diff.hpp"
+#include "openvino/core/descriptor/tensor.hpp"
 #include "openvino/core/descriptor_tensor.hpp"
+#include "openvino/core/dimension.hpp"
+#include "openvino/core/enum_names.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/meta_data.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/node.hpp"
+#include "openvino/core/node_input.hpp"
+#include "openvino/core/node_output.hpp"
+#include "openvino/core/node_vector.hpp"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/runtime_attribute.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/core/type.hpp"
 #include "openvino/op/binary_convolution.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
@@ -21,16 +44,27 @@
 #include "openvino/op/loop.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
 #include "openvino/op/util/deformable_convolution_base.hpp"
 #include "openvino/op/util/framework_node.hpp"
 #include "openvino/op/util/max_pool_base.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
+#include "openvino/op/util/variable.hpp"
 #include "openvino/pass/constant_folding.hpp"
+#include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/string_aligned_buffer.hpp"
 #include "openvino/xml_util/constant_writer.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
+
+namespace ov {
+namespace op {
+namespace v0 {
+class Parameter;
+}  // namespace v0
+}  // namespace op
+}  // namespace ov
 
 namespace ov::util {
 

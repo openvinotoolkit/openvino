@@ -16,10 +16,12 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace ov {
 
 class CacheGuard;
+
 /**
  * @brief This class represents RAII guard class to protect multiple threads to modify the same cached network
  * Use CacheGuard::getHashLock(hash) to acquire lock for specific cache entry identified by its 'hash'

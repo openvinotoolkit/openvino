@@ -4,6 +4,12 @@
 
 #include "transformations/rt_info/transpose_sinking_attr.hpp"
 
+#include <string>
+
+#include "openvino/core/any.hpp"
+#include "openvino/core/node_output.hpp"
+#include "openvino/core/type.hpp"
+
 using namespace ov;
 
 void ov::mark_as_no_sinking_node(const std::shared_ptr<Node>& node) {

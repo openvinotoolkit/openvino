@@ -4,9 +4,15 @@
 
 #pragma once
 
+#include "openvino/core/core_visibility.hpp"
+#include "openvino/core/node_vector.hpp"
 #include "openvino/op/op.hpp"
 
 namespace ov {
+class Node;
+template <typename NodeType>
+class Output;
+
 namespace op {
 namespace v10 {
 /// \brief Boolean mask that maps infinite values to true.

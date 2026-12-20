@@ -5,7 +5,12 @@
 #include "openvino/pass/pattern/op/block.hpp"
 
 #include "openvino/core/log_util.hpp"
+#include "openvino/core/node.hpp"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/type/element_type.hpp"
+#include "openvino/pass/pattern/matcher.hpp"
+#include "openvino/pass/pattern/op/predicate.hpp"
 #include "openvino/util/log.hpp"
 
 using namespace ov;

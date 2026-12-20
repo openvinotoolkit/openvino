@@ -4,10 +4,20 @@
 
 #pragma once
 
+#include <cstddef>
+#include <memory>
+#include <vector>
 
 #include "convolution.hpp"
+#include "low_precision/lpt_visibility.hpp"
+#include "openvino/core/node.hpp"
+#include "openvino/core/rtti.hpp"
 
 namespace ov {
+namespace element {
+class Type;
+}  // namespace element
+
 namespace pass {
 namespace low_precision {
 

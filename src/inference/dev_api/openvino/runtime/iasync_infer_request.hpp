@@ -9,8 +9,17 @@
 
 #pragma once
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 #include "openvino/runtime/common.hpp"
 #include "openvino/runtime/exception.hpp"

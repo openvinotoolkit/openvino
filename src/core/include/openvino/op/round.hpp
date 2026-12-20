@@ -4,9 +4,21 @@
 
 #pragma once
 
+#include <iosfwd>
+
+#include "openvino/core/attribute_adapter.hpp"
+#include "openvino/core/core_visibility.hpp"
+#include "openvino/core/node_vector.hpp"
+#include "openvino/core/rtti.hpp"
+#include "openvino/op/op.hpp"
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
+#include "openvino/runtime/tensor.hpp"
 
 namespace ov {
+class Node;
+template <typename NodeType>
+class Output;
+
 namespace op {
 namespace v5 {
 /// \brief Elementwise round operation. The output is round to the nearest integer

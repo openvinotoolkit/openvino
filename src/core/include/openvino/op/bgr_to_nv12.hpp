@@ -3,7 +3,16 @@
 //
 #pragma once
 
+#include "openvino/core/core_visibility.hpp"
+#include "openvino/core/node_vector.hpp"
+#include "openvino/op/op.hpp"
 #include "openvino/op/util/convert_color_to_nv12_base.hpp"
+
+namespace ov {
+class Node;
+template <typename NodeType>
+class Output;
+}  // namespace ov
 
 namespace ov::op::v17 {
 /// \brief Color conversion operation from BGR to NV12 format.

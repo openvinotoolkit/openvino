@@ -4,6 +4,7 @@
 
 #include "openvino/runtime/system_conf.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -28,6 +30,7 @@
 #if !defined(BARE_METAL) && !defined(__APPLE__) && !defined(__OpenBSD__) && (defined(__arm__) || defined(__aarch64__))
 #    include <asm/hwcap.h> /* Get HWCAP bits from asm/hwcap.h */
 #    include <sys/auxv.h>
+
 #    define ARM_COMPUTE_CPU_FEATURE_HWCAP_FPHP    (1 << 9)
 #    define ARM_COMPUTE_CPU_FEATURE_HWCAP_ASIMDHP (1 << 10)
 #    define ARM_COMPUTE_CPU_FEATURE_HWCAP2_I8MM   (1 << 13)
@@ -39,6 +42,7 @@
 
 #include "dev/threading/parallel_custom_arena.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/parallel.hpp"
 #include "openvino/core/visibility.hpp"
 #include "openvino/runtime/threading/cpu_streams_executor_internal.hpp"
 #include "openvino/runtime/threading/cpu_streams_info.hpp"

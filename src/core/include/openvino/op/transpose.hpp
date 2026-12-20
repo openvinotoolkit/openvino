@@ -4,9 +4,19 @@
 
 #pragma once
 
+#include <cstddef>
+
+#include "openvino/core/core_visibility.hpp"
+#include "openvino/core/descriptor/tensor.hpp"
+#include "openvino/core/node_vector.hpp"
 #include "openvino/op/op.hpp"
+#include "openvino/runtime/tensor.hpp"
 
 namespace ov {
+class Node;
+template <typename NodeType>
+class Output;
+
 namespace op {
 namespace v1 {
 /// \brief Tensor transpose operation.

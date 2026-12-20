@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <string>
+
+#include "openvino/core/deprecated.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/common.hpp"
 

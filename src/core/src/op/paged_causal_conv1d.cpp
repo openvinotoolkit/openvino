@@ -4,8 +4,18 @@
 
 #include "openvino/op/paged_causal_conv1d.hpp"
 
+#include <memory>
+#include <vector>
+
 #include "itt.hpp"
+#include "openvino/core/attribute_visitor.hpp"
+#include "openvino/core/except.hpp"
+#include "openvino/core/node.hpp"
+#include "openvino/core/node_output.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/core/validation_util.hpp"
+#include "openvino/itt.hpp"
 #include "openvino/op/op.hpp"
 #include "paged_causal_conv1d_shape_inference.hpp"
 
