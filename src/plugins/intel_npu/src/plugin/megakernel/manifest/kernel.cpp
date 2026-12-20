@@ -141,9 +141,8 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
                 bad(pf + ".bind", "bind \"" + d.bind + "\" used twice");
             }
             if (d.bind == "logits") {
-                if ((d.dtype != "f16" && d.dtype != "f32") ||
-                    d.bytes != std::uint64_t(m.logitsRows) * dtypeBytes(d.dtype)) {
-                    bad(pf, "logits must be limits.logits_rows (default vocab) x f16 or f32");
+                if (d.dtype != "f32" || d.bytes != std::uint64_t(m.logitsRows) * dtypeBytes(d.dtype)) {
+                    bad(pf, "logits must be limits.logits_rows (default vocab) x f32: the kernel writes the final logits");
                 }
             } else if (d.bind == "tokens") {
                 if (d.dtype != "u32" || d.bytes % 4 != 0) {

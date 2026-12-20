@@ -5,6 +5,7 @@
 #include "megakernel/contracts/table/table_contract.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -17,13 +18,6 @@ namespace intel_npu::megakernel {
 namespace {
 
 constexpr std::uint32_t kNotWritten = 0xFFFFFFFFu;
-
-bool halfLogits(const Manifest& m) {
-    const auto kernels = m.kernels();
-    return std::any_of(kernels.begin(), kernels.end(), [](const KernelDesc* k) {
-        return k->ioBind("logits")->dtype == "f16";
-    });
-}
 
 }  // namespace
 
@@ -81,9 +75,7 @@ BoundKernel bindKernel(Package& package,
 
 }  // namespace
 
-TableContract::TableContract(Package& package, const Allocate& allocate)
-    : m_package(package),
-      m_epilogue(package.manifest().logitSoftcap, halfLogits(package.manifest())) {
+TableContract::TableContract(Package& package, const Allocate& allocate) : m_package(package) {
     const auto& m = package.manifest();
     // The memory of every resource: the package's weights; the session's state and page directories, zero at the start.
     std::vector<const void*> memory;
@@ -294,11 +286,17 @@ void TableContract::verifyStatus(std::size_t kernel) const {
 
 void TableContract::readLogits(std::size_t kernel, float* logits, std::size_t count) const {
     count = std::min<std::size_t>(count, m_package.manifest().logitsRows);
-    const void* src = m_io.at("logits");
-    if (m_kernels[kernel].desc->ioBind("logits")->dtype == "f16") {
-        m_epilogue.fromHalf(static_cast<const std::uint16_t*>(src), logits, count);
-    } else {
-        m_epilogue.fromFloat(static_cast<const float*>(src), logits, count);
+    std::memcpy(logits, m_io.at("logits"), count * sizeof(float));
+    std::uint32_t nonFinite = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        nonFinite |= (std::bit_cast<std::uint32_t>(logits[i]) & 0x7F800000u) == 0x7F800000u ? 1u : 0u;
+    }
+    if (nonFinite != 0) {
+        std::size_t at = 0;
+        while (std::isfinite(logits[at])) {
+            ++at;
+        }
+        OPENVINO_THROW("Megakernel: ", m_kernels[kernel].desc->name, ": nonfinite logit at index ", at);
     }
 }
 

@@ -37,7 +37,6 @@ if(ENABLE_INTEL_NPU_MEGAKERNEL)
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/pipeline.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/resources.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/manifest/target.cpp
-        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/logits_epilogue.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package/package.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package/package_files.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/session.cpp

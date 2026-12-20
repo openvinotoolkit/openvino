@@ -48,8 +48,6 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/npu_device.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/logits_epilogue.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/logits_epilogue.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/json_reader.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/kernel.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest/manifest.cpp

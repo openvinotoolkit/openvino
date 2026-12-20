@@ -306,7 +306,6 @@ TEST(MegakernelManifestKinds, TheKindsFixtureIsRead) {
     EXPECT_EQ(m.decode.params[4].fill, 0x3C00);
     EXPECT_EQ(m.statusCmx, 3u);
     EXPECT_TRUE(m.prefillKvOnly);
-    EXPECT_FLOAT_EQ(m.logitSoftcap, 2.0f);
     // the weights are those the resources name: nb is only layer 1's
     std::size_t nb = 0;
     for (const auto& w : m.weights) {
@@ -318,7 +317,6 @@ TEST(MegakernelManifestKinds, TheKindsFixtureIsRead) {
 TEST(MegakernelManifestKinds, TheOneTableFixtureHasNoOptions) {
     const Manifest m = parseManifest(fixtureJson());
     EXPECT_FALSE(m.prefillKvOnly);
-    EXPECT_EQ(m.logitSoftcap, 0.0f);
 }
 
 TEST(MegakernelManifestKinds, PageDirectoriesOfSeveralTablesShareThePool) {
@@ -387,8 +385,8 @@ TEST(MegakernelManifestKinds, ALongRopeIsRefusedByTheNameOfTheField) {
 TEST(MegakernelManifestKinds, TheStagesOfAnOptionalFullPrefillAreInThePackageAndNotRun) {
     const auto withStages = replaceFirst(
         replaceFirst(kindsFixtureJson(),
-                     R"("prefill_kv_only":true,)",
-                     R"("prefill_kv_only":true,"prefill_full":{"stages":["pf_a","pf_b"],"max_tokens":4},)"),
+                     R"("prefill_kv_only":true})",
+                     R"("prefill_kv_only":true,"prefill_full":{"stages":["pf_a","pf_b"],"max_tokens":4}})"),
         R"("kernels":{)",
         R"("kernels":{"pf_a":{"name":"x"},"pf_b":{},)");
     const Manifest m = parseManifest(withStages);
@@ -402,8 +400,8 @@ TEST(MegakernelManifestKinds, TheStagesOfAnOptionalFullPrefillAreInThePackageAnd
                 HasSubstr("kernels.other"));
     // the stages have to be listed
     const auto noStages = replaceFirst(kindsFixtureJson(),
-                                       R"("prefill_kv_only":true,)",
-                                       R"("prefill_kv_only":true,"prefill_full":{"max_tokens":4},)");
+                                       R"("prefill_kv_only":true})",
+                                       R"("prefill_kv_only":true,"prefill_full":{"max_tokens":4}})");
     EXPECT_THAT(refusal([&] {
                     parseManifest(noStages);
                 }),
@@ -446,14 +444,17 @@ INSTANTIATE_TEST_SUITE_P(
                      R"("name":"k@0","bytes":16,"positions":{},)",
                      "positional state"},
         KindsRefused{"the kv_ring of version 1",
-                     R"("logit_softcap":2.0})",
-                     R"("logit_softcap":2.0,"kv_ring":{}})",
+                     R"("prefill_kv_only":true})",
+                     R"("prefill_kv_only":true,"kv_ring":{}})",
                      "pipeline.kv_ring"},
-        KindsRefused{"a soft cap of zero", R"("logit_softcap":2.0)", R"("logit_softcap":0)", "pipeline.logit_softcap"},
-        KindsRefused{"a soft cap that is a string",
-                     R"("logit_softcap":2.0)",
-                     R"("logit_softcap":"2")",
+        KindsRefused{"a soft cap: the kernel applies it",
+                     R"("prefill_kv_only":true})",
+                     R"("prefill_kv_only":true,"logit_softcap":2.0})",
                      "pipeline.logit_softcap"},
+        KindsRefused{"f16 logits: the kernel writes the final ones",
+                     R"("dtype":"f32","bytes":32)",
+                     R"("dtype":"f16","bytes":16)",
+                     "logits must be"},
         KindsRefused{"prefill_kv_only that is not a boolean",
                      R"("prefill_kv_only":true)",
                      R"("prefill_kv_only":1)",

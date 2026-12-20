@@ -139,37 +139,9 @@ TEST_F(MegakernelSession, EvalReturnsTheLogitsTheKernelWrote) {
     EXPECT_EQ(session->position(), 1u);
 }
 
-TEST(MegakernelSessionLogits, AnF16LogitsBufferIsConverted) {
-    TempPackage dir(replaceAll(fixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
+TEST(MegakernelSessionLogits, AnInfiniteLogitIsNamedByItsIndex) {
+    TempPackage dir(fixtureJson());
     auto loaded = load(dir);
-    loaded.device->logitsAsF16 = true;
-    Session session(loaded.package);
-    std::vector<float> logits(kVocab, -1.0f);
-    const std::vector<std::uint32_t> one{3};
-    session.eval(one.data(), 1, 0, logits.data());
-    EXPECT_EQ(logits, loaded.device->logits);
-}
-
-TEST(MegakernelSessionLogits, AnF16LogitsBufferKeepsSubnormalsExtremesAndSigns) {
-    TempPackage dir(replaceAll(fixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
-    auto loaded = load(dir);
-    loaded.device->logitsAsF16 = true;
-    loaded.device
-        ->logits = {0.0f, -0.0f, 65504.0f, -65504.0f, 6.103515625e-05f, 5.9604645e-08f, -3.0517578e-05f, -1.5f};
-    Session session(loaded.package);
-    std::vector<float> logits(kVocab, 9.0f);
-    const std::vector<std::uint32_t> one{3};
-    session.eval(one.data(), 1, 0, logits.data());
-    for (std::size_t i = 0; i < kVocab; ++i) {
-        EXPECT_EQ(std::signbit(logits[i]), std::signbit(loaded.device->logits[i])) << i;
-        EXPECT_EQ(logits[i], loaded.device->logits[i]) << i;
-    }
-}
-
-TEST(MegakernelSessionLogits, AnInfiniteF16LogitIsNamedByItsIndex) {
-    TempPackage dir(replaceAll(fixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
-    auto loaded = load(dir);
-    loaded.device->logitsAsF16 = true;
     loaded.device->logits[5] = -std::numeric_limits<float>::infinity();
     Session session(loaded.package);
     std::vector<float> logits(kVocab);
@@ -646,39 +618,6 @@ TEST_F(MegakernelKinds, OneTokenWithLogitsIsOneDecodeAndAFillOfSeveralIsOnePrefi
     EXPECT_EQ(device().launches.size(), 2u);
     EXPECT_EQ(lastLaunch().kernel, "prefill");
     EXPECT_EQ(lastLaunch().config.at(kNTokensWord), 3u);
-}
-
-TEST_F(MegakernelKinds, TheLogitsAreSoftCapped) {
-    std::vector<float> logits(kVocab);
-    const auto tokens = ids(0, 1);
-    session->eval(tokens.data(), 1, 0, logits.data());
-    for (std::size_t i = 0; i < kVocab; ++i) {
-        EXPECT_NEAR(logits[i], 2.0f * std::tanh(device().logits[i] / 2.0f), 1e-6f) << i;
-    }
-}
-
-TEST_F(MegakernelKinds, SoftCappedF16LogitsAreThoseOfTheF16ValuesTheKernelWrote) {
-    build(replaceAll(kindsFixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
-    device().logitsAsF16 = true;
-    device().logits = {0.0f, 1.5f, -1.5f, 65504.0f, -65504.0f, 5.9604645e-08f, 20.0f, -0.25f};
-    std::vector<float> logits(kVocab);
-    const auto tokens = ids(0, 1);
-    session->eval(tokens.data(), 1, 0, logits.data());
-    for (std::size_t i = 0; i < kVocab; ++i) {
-        EXPECT_FLOAT_EQ(logits[i], 2.0f * std::tanh(device().logits[i] / 2.0f)) << i;
-    }
-}
-
-TEST_F(MegakernelKinds, AnInfiniteF16LogitIsNamedEvenWhenSoftCapWouldHideIt) {
-    build(replaceAll(kindsFixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
-    device().logitsAsF16 = true;
-    device().logits[6] = std::numeric_limits<float>::infinity();
-    std::vector<float> logits(kVocab);
-    const auto tokens = ids(0, 1);
-    EXPECT_THAT(refusal([&] {
-                    session->eval(tokens.data(), 1, 0, logits.data());
-                }),
-                HasSubstr("nonfinite logit at index 6"));
 }
 
 TEST_F(MegakernelKinds, ResetZeroesTheStateThatIsNotPaged) {

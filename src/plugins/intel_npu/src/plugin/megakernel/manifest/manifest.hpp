@@ -141,10 +141,8 @@ struct Manifest {
     // > 0: the kernels take the embeddings of the tokens (io embeds: f16 rows of this many elements, built by the host)
     // instead of token ids; 0: they take ids
     std::uint32_t embedWidth = 0;
-    // pipeline: the prefill kernel only fills the caches, no logits (the last token of a step goes through decode), the
-    // logits are soft-capped (cap * tanh(x / cap); 0: not)
+    // pipeline: the prefill kernel only fills the caches, no logits (the last token of a step goes through decode)
     bool prefillKvOnly = false;
-    float logitSoftcap = 0;
     std::vector<ResourceDesc> resources;
     std::optional<PagesDesc> pages;  // the pool of the page directories, when there are any
     std::map<std::string, TableImage> tables;

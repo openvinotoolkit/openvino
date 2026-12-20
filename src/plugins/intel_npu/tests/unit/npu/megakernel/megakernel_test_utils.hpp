@@ -97,7 +97,7 @@ inline std::string kindsFixtureJson() {
            R"("bytes":32,"rewind":"ring","ring":{"length":8,"window":4}},{"type":"weight","file":"layer_02.bin",)"
            R"("tensor":"wq","bytes":64}],"pools":{},"tables":{"tabA":{"words":10,"init":[],"addresses":[[1,0],[3,1],)"
            R"([6,5],[8,1]]},"tabB":{"words":7,"init":[],"addresses":[[1,2],[3,3],[5,4]]}},"pipeline":{"type":"llm",)"
-           R"("prefill_kv_only":true,"logit_softcap":2.0},"kernels":{"decode":{"name":"decode","config_bytes":32,)"
+           R"("prefill_kv_only":true},"kernels":{"decode":{"name":"decode","config_bytes":32,)"
            R"("config":[{"name":"n_layers","offset":0,"bytes":4,"value":3},{"name":"position","offset":4,"bytes":4,)"
            R"("bind":"position"},{"name":"token","offset":8,"bytes":4,"bind":"token"},{"name":"want_logits",)"
            R"("offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":1}],)"
@@ -189,7 +189,7 @@ inline std::string pagedKindsFixtureJson() {
            R"("bytes":32},{"type":"weight","file":"layer_02.bin","tensor":"wq","bytes":64}],"pools":{"kv":{"page":4,)"
            R"("max_pages":4,"k_bytes":16,"v_bytes":16}},"tables":{"tabA":{"words":10,"init":[],"addresses":[[1,0],[3,)"
            R"(1],[6,5],[8,1]]},"tabB":{"words":7,"init":[],"addresses":[[1,2],[3,3],[5,4]]}},"pipeline":{"type":"llm",)"
-           R"("prefill_kv_only":true,"logit_softcap":2.0},"kernels":{"decode":{"name":"decode","config_bytes":32,)"
+           R"("prefill_kv_only":true},"kernels":{"decode":{"name":"decode","config_bytes":32,)"
            R"("config":[{"name":"n_layers","offset":0,"bytes":4,"value":3},{"name":"position","offset":4,"bytes":4,)"
            R"("bind":"position"},{"name":"token","offset":8,"bytes":4,"bind":"token"},{"name":"want_logits",)"
            R"("offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":1}],)"
@@ -307,7 +307,6 @@ public:
     bool launchThrows = false;  // the launch fails with an exception
     bool statusOk = true;       // every SHAVE reports success...
     int failingShave = -1;      // ...except this one, when it is >= 0
-    bool logitsAsF16 = false;   // the logits buffer holds f16
     std::vector<float> logits = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f};
     std::vector<LaunchRecord> launches;
     std::vector<std::string> kernels;  // the kernels created, in order
@@ -405,14 +404,7 @@ private:
                     m_device.statusOk && static_cast<int>(w) != m_device.failingShave ? kStatusOk : 3;
             }
             void* logits = params.at(params.size() - 2);
-            if (m_device.logitsAsF16) {
-                auto* half = static_cast<std::uint16_t*>(logits);
-                for (std::size_t i = 0; i < m_device.logits.size(); ++i) {
-                    half[i] = ov::float16(m_device.logits[i]).to_bits();
-                }
-            } else {
-                std::memcpy(logits, m_device.logits.data(), m_device.logits.size() * sizeof(float));
-            }
+            std::memcpy(logits, m_device.logits.data(), m_device.logits.size() * sizeof(float));
         }
 
     private:

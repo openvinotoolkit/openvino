@@ -60,18 +60,11 @@ void parsePipeline(Context& ctx) {
                 }
                 m.prefillKvOnly = item.value().get<bool>();
             } else if (name == "logit_softcap") {
-                if (!item.value().is_number()) {
-                    bad(pf, "must be a positive number");
-                }
-                const double cap = item.value().get<double>();
-                if (!(cap > 0) || cap > 1e6) {
-                    bad(pf, "must be a positive number");
-                }
-                m.logitSoftcap = static_cast<float>(cap);
+                bad(pf, "is not supported: the kernel applies the soft cap and writes the final logits");
             } else {
                 bad(pf,
-                    "is not supported (a plain llm pipeline, prefill_kv_only, logit_softcap, decode_alt, long_rope and "
-                    "prefill_full are)");
+                    "is not supported (a plain llm pipeline, prefill_kv_only, decode_alt, long_rope and prefill_full "
+                    "are)");
             }
         }
     }
