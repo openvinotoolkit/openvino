@@ -143,9 +143,13 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
     constexpr size_t num_expert = 4, capacity = 2, rows = 8, cols = 16, groups = 2;
     constexpr size_t weights_offset = 64, weight_bytes = rows * cols;
 
-    std::vector<uint8_t> file_data(weights_offset + num_expert * weight_bytes, 0xFF);
-    for (size_t e = 0; e < num_expert; e++) {
-        std::fill_n(file_data.begin() + weights_offset + e * weight_bytes, weight_bytes, static_cast<uint8_t>(e));
+    constexpr size_t projection_bytes = num_expert * weight_bytes;
+    const std::vector<size_t> offsets{weights_offset, weights_offset + projection_bytes, weights_offset + 2 * projection_bytes};
+    std::vector<uint8_t> file_data(offsets.back() + projection_bytes, 0xFF);
+    for (size_t projection = 0; projection < offsets.size(); ++projection) {
+        for (size_t expert = 0; expert < num_expert; ++expert) {
+            std::fill_n(file_data.begin() + offsets[projection] + expert * weight_bytes, weight_bytes, static_cast<uint8_t>(projection * num_expert + expert));
+        }
     }
     const auto path = std::filesystem::temp_directory_path() / "moe_expert_weight_provider_test.bin";
     {
@@ -157,10 +161,12 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
     const layout weight_slots_layout{ov::Shape{capacity, rows, cols}, data_types::u8, format::bfyx};
     const bool use_device_slots = engine.runtime_type() == runtime_types::ocl && engine.get_device_info().dev_type == device_type::discrete_gpu &&
                                   engine.supports_allocation(allocation_type::usm_host) && engine.supports_allocation(allocation_type::usm_device);
+    const bool use_host_slots = engine.get_device_info().dev_type == device_type::integrated_gpu && engine.supports_allocation(allocation_type::usm_host);
     // The partially uploaded weight constant: `capacity` experts, viewed with the full layout
     const auto allocate_weight_slots = [&]() {
-        const auto weights =
-            use_device_slots ? engine.allocate_memory(weight_slots_layout, allocation_type::usm_device) : engine.allocate_memory(weight_slots_layout);
+        const auto weights = use_host_slots     ? engine.allocate_memory(weight_slots_layout, allocation_type::usm_host)
+                             : use_device_slots ? engine.allocate_memory(weight_slots_layout, allocation_type::usm_device)
+                                                : engine.allocate_memory(weight_slots_layout);
         return engine.reinterpret_buffer(*weights, weight_layout);
     };
     // Scales already reordered by the regular pipeline, with every expert resident
@@ -177,13 +183,15 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
     MOECompressed::Config config{};
     config.num_expert = num_expert;
     {
-        OffloadExpertWeightProvider provider(capacity, config, {weights_offset, 0, 0}, path);
+        OffloadExpertWeightProvider provider(capacity, config, offsets, path);
         RoutedWeightViews inputs;
         inputs.scale[0] = scales;
         inputs.zp[0] = shared_zp;
         // The scale slots are an internal buffer of the primitive instance; a zero point shared by all the experts has none
         RoutedWeightViews slots;
-        slots.weight[0] = allocate_weight_slots();
+        for (auto& weight : slots.weight) {
+            weight = allocate_weight_slots();
+        }
         slots.scale[0] = engine.allocate_memory(get_slot_layout(scales_layout, capacity, num_expert));
 
         constexpr size_t scale_count = rows * groups;
@@ -191,8 +199,10 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
         std::vector<ov::float16> loaded_scales(scale_count);
         const auto verify_slot = [&](uint32_t expert, size_t slot) {
             ASSERT_LT(slot, capacity);
-            slots.weight[0]->copy_to(stream, loaded_weights.data(), slot * weight_bytes, 0, weight_bytes, true);
-            EXPECT_EQ(loaded_weights, std::vector<uint8_t>(weight_bytes, static_cast<uint8_t>(expert)));
+            for (size_t projection = 0; projection < offsets.size(); ++projection) {
+                slots.weight[projection]->copy_to(stream, loaded_weights.data(), slot * weight_bytes, 0, weight_bytes, true);
+                EXPECT_EQ(loaded_weights, std::vector<uint8_t>(weight_bytes, static_cast<uint8_t>(projection * num_expert + expert)));
+            }
             slots.scale[0]->copy_to(stream, loaded_scales.data(), slot * scale_count * sizeof(ov::float16), 0, scale_count * sizeof(ov::float16), true);
             EXPECT_EQ(loaded_scales, std::vector<ov::float16>(scale_data.begin() + expert * scale_count, scale_data.begin() + (expert + 1) * scale_count));
         };
@@ -209,6 +219,7 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
             }
         };
         ASSERT_NO_FATAL_FAILURE(verify_batch({1, 2, 1}));
+        ASSERT_NO_FATAL_FAILURE(verify_batch({2, 3, 2}));
         ASSERT_NO_FATAL_FAILURE(verify_batch({3, 0, 3}));
 
         const uint32_t expert = 1;

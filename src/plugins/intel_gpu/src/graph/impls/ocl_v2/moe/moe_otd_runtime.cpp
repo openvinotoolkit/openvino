@@ -141,7 +141,15 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
             fill_weights_memory(exec_stream, weight_reader, tensors, index, slot);
         }
     };
-    const auto workers = static_cast<int>(std::min(misses.size(), static_cast<size_t>(expert_worker_count())));
+    std::vector<const SlicedTensor*> file_tensors;
+    file_tensors.reserve(tensors.size());
+    for (const auto& tensor : tensors) {
+        if (!tensor.source) {
+            file_tensors.push_back(&tensor);
+        }
+    }
+    const auto task_count = misses.size() * file_tensors.size();
+    const auto workers = static_cast<int>(std::min(task_count, static_cast<size_t>(expert_worker_count())));
     cldnn::engine* staging_engine = nullptr;
     size_t staging_bytes = 0;
     const bool parallel_reads = workers > 1 && std::all_of(tensors.begin(), tensors.end(), [&](const SlicedTensor& tensor) {
@@ -183,36 +191,30 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
     ov::parallel_nt(workers, [&](int worker, int worker_count) {
         try {
             auto& reader = weight_reader.worker(worker);
-            for (size_t miss = worker; miss < misses.size(); miss += worker_count) {
-                const auto& [index, slot] = misses[miss];
-                for (const auto& tensor : tensors) {
-                    if (tensor.source) {
-                        continue;
+            for (size_t task = worker; task < task_count; task += worker_count) {
+                const auto& [index, slot] = misses[task / file_tensors.size()];
+                const auto& tensor = *file_tensors[task % file_tensors.size()];
+                const auto src_offset = checked_file_offset(reader, tensor, index);
+                const auto dst_offset = slot * tensor.slice_size;
+                const bool direct = can_read_directly(tensor);
+                auto* destination = direct ? static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset : static_cast<char*>(staging[worker]->buffer_ptr());
+                const auto start = std::chrono::steady_clock::now();
+                reader.read(destination, tensor.slice_size, src_offset);
+                const auto read_done = std::chrono::steady_clock::now();
+                if (!direct) {
+                    cldnn::event::ptr copy;
+                    {
+                        std::lock_guard<std::mutex> lock(queue_mutex);
+                        copy = tensor.slots->copy_from(exec_stream, *staging[worker], 0, dst_offset, tensor.slice_size, false);
                     }
-                    const auto src_offset = checked_file_offset(reader, tensor, index);
-                    const auto dst_offset = slot * tensor.slice_size;
-                    const bool direct = can_read_directly(tensor);
-                    auto* destination =
-                        direct ? static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset : static_cast<char*>(staging[worker]->buffer_ptr());
-                    const auto start = std::chrono::steady_clock::now();
-                    reader.read(destination, tensor.slice_size, src_offset);
-                    const auto read_done = std::chrono::steady_clock::now();
+                    copy->wait();
+                }
+                if (perf) {
+                    perf->disk_io_ns.fetch_add(static_cast<uint64_t>((read_done - start).count()), std::memory_order_relaxed);
                     if (!direct) {
-                        cldnn::event::ptr copy;
-                        {
-                            std::lock_guard<std::mutex> lock(queue_mutex);
-                            copy = tensor.slots->copy_from(exec_stream, *staging[worker], 0, dst_offset, tensor.slice_size, false);
-                        }
-                        copy->wait();
+                        perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - read_done).count()), std::memory_order_relaxed);
                     }
-                    if (perf) {
-                        perf->disk_io_ns.fetch_add(static_cast<uint64_t>((read_done - start).count()), std::memory_order_relaxed);
-                        if (!direct) {
-                            perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - read_done).count()),
-                                                        std::memory_order_relaxed);
-                        }
-                        perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
-                    }
+                    perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         } catch (...) {
