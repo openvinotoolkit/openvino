@@ -18,6 +18,7 @@
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/remote_context.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -260,6 +261,10 @@ void PagedGatedDeltaNetLayerTest::SetUp() {
     targetDevice = device;
     this->data_type = data_type;
     configuration[ov::hint::inference_precision.name()] = data_type;
+    if (device.find("GPU") != std::string::npos) {
+        // The GPU plugin keeps the state in f32 by default. The test feeds the state in the inference precision.
+        configuration[ov::internal::gated_delta_state_precision.name()] = data_type;
+    }
     OPENVINO_ASSERT(!seq_lengths.empty());
     OPENVINO_ASSERT(seq_lengths.size() == cache_intervals.size());
 

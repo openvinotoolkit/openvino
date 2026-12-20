@@ -4,6 +4,7 @@
 
 #include <openvino/openvino.hpp>
 #include <openvino/op/paged_gated_delta_net.hpp>
+#include <openvino/runtime/internal_properties.hpp>
 #include <cstring>
 
 #include <algorithm>
@@ -573,7 +574,11 @@ void check_state_snapshots(const std::vector<int>& lengths) {
         args.push_back(p);
     auto op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(args, true);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, params);
-    auto compiled = core.compile_model(model, "GPU");
+    // The f32 state is the default. The f16 state, which rounds the state between tokens, is an explicit opt-in.
+    ov::AnyMap config;
+    if (!fp32)
+        config = {ov::internal::gated_delta_state_precision(ov::element::f16)};
+    auto compiled = core.compile_model(model, "GPU", config);
     auto context = compiled.get_context();
     std::vector<F> q(max_tokens * D), k(q.size()), v(q.size()), g(max_tokens, F(-.03f)), beta(max_tokens, F(.4f));
     std::vector<State> initial(S);

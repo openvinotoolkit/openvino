@@ -472,7 +472,7 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedCausalConv1DInputsPreci
     EXPECT_EQ(conv_state_table->get_element_type(), ov::element::f16);
 }
 
-TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedGatedDeltaNetPrecision) {
+void check_gated_delta_state_precision(const ov::element::Type& state_precision, const ov::element::Type& expected) {
     auto query = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, 2, 64});
     auto key = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, 2, 64});
     auto value = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, 2, 64});
@@ -518,6 +518,7 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedGatedDeltaNetPrecision)
 
     ov::pass::ConvertPagedAttnInputs::KVCacheConfig cacheConfig;
     cacheConfig.inferencePrecision = ov::element::f16;
+    cacheConfig.gatedDeltaStatePrecision = state_precision;
 
     ov::pass::Manager local_manager;
 
@@ -539,7 +540,19 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedGatedDeltaNetPrecision)
 
     // Verify no Convert node between Parameter and PagedGatedDeltaNet
     EXPECT_TRUE(ov::is_type<v0::Parameter>(paged_gdn->get_input_node_shared_ptr(3)));
-    EXPECT_EQ(gated_delta_state_table->get_element_type(), ov::element::f16);
+    EXPECT_EQ(gated_delta_state_table->get_element_type(), expected);
+}
+
+TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedGatedDeltaNetPrecision) {
+    check_gated_delta_state_precision(ov::element::dynamic, ov::element::f16);
+}
+
+TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedGatedDeltaNetStatePrecisionF32) {
+    check_gated_delta_state_precision(ov::element::f32, ov::element::f32);
+}
+
+TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedGatedDeltaNetStatePrecisionF16) {
+    check_gated_delta_state_precision(ov::element::f16, ov::element::f16);
 }
 
 TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedSelectiveSSMPrecision) {
