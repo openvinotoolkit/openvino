@@ -135,3 +135,12 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/npu_test_tool.hpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/skip_tests_config.cpp
 )
+
+set(OV_NPU_FUNCTIONAL_TEST_CHECK_SOURCES_EXCLUDE_FILES)
+if(ENABLE_OV_ONNX_FRONTEND)
+    list(APPEND OV_NPU_FUNCTIONAL_TEST_SOURCES
+        ${CMAKE_CURRENT_LIST_DIR}/behavior/ov_infer_request/qdq_add_output_buffer.cpp)
+else()
+    list(APPEND OV_NPU_FUNCTIONAL_TEST_CHECK_SOURCES_EXCLUDE_FILES
+        ${CMAKE_CURRENT_LIST_DIR}/behavior/ov_infer_request/qdq_add_output_buffer.cpp)
+endif()

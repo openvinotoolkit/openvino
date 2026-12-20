@@ -57,11 +57,16 @@ ov_add_test_target(
   openvino::runtime
   openvino::npu_al
   openvino::intel_npu_vm_runtime
+  CHECK_SOURCES_EXCLUDE_FILES ${OV_NPU_FUNCTIONAL_TEST_CHECK_SOURCES_EXCLUDE_FILES}
   CHECK_SOURCES_LISTED)
 
 if(ENABLE_INTEL_CPU)
     add_dependencies(${TARGET_NAME} openvino_intel_cpu_plugin)
     target_compile_definitions(${TARGET_NAME} PRIVATE WITH_CPU_PLUGIN)
+endif()
+
+if(ENABLE_OV_ONNX_FRONTEND)
+    add_dependencies(${TARGET_NAME} openvino_onnx_frontend)
 endif()
 
 if(WIN32)
