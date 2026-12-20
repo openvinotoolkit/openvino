@@ -30,12 +30,6 @@
 
 namespace intel_npu::megakernel::test {
 
-// A step whose logits the test does not look at.
-inline void fillState(Session& session, const StepInput& input, std::size_t n, std::size_t pos) {
-    std::vector<float> sink(8);
-    session.eval(input, n, pos, sink.data());
-}
-
 // What the fixture package below states; the tests compare against these.
 constexpr std::uint32_t kLayers = 2;
 constexpr std::uint32_t kVocab = 8;
@@ -56,6 +50,13 @@ constexpr std::uint32_t kWeightBytes = 64;
 // mode
 constexpr std::size_t kNLayersWord = 0, kPositionWord = 1, kTokenWord = 2, kNTokensWord = 2, kWantLogitsWord = 3,
                       kModeWord = 4;
+
+// A step whose logits the test does not look at. A package whose prefill only fills the state still runs its last
+// token through decode, as in production.
+inline void runStep(Session& session, const StepInput& input, std::size_t n, std::size_t pos) {
+    std::vector<float> logits(kVocab);
+    session.eval(input, n, pos, logits.data());
+}
 
 // model.json of a package of kLayers layers with one weight (wq) and one paged state (kv) each, a decode and a prefill
 // kernel. The text is formatted so that the tests can edit one field by its exact spelling.

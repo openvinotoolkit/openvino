@@ -46,7 +46,7 @@ protected:
     }
     void step(std::size_t n, std::size_t pos) {
         const auto tokens = ids(static_cast<std::uint32_t>(pos), n);
-        fillState(*session, tokens.data(), n, pos);
+        runStep(*session, tokens.data(), n, pos);
     }
 
     TempPackage dir;
@@ -108,7 +108,7 @@ TEST_F(MegakernelSession, OneTokenGoesThroughTheDecodeKernelAndSeveralThroughThe
 
 TEST_F(MegakernelSession, TheConfigWordsCarryTheStep) {
     const std::vector<std::uint32_t> one{5};
-    fillState(*session, one.data(), 1, 0);
+    runStep(*session, one.data(), 1, 0);
     auto config = lastLaunch().config;
     EXPECT_EQ(config[kNLayersWord], kLayers);
     EXPECT_EQ(config[kPositionWord], 0u);
@@ -122,7 +122,7 @@ TEST_F(MegakernelSession, TheConfigWordsCarryTheStep) {
     EXPECT_EQ(config[kWantLogitsWord], 1u) << "an eval asks for the logits";
 
     const auto four = ids(2, 4);
-    fillState(*session, four.data(), 4, 2);
+    runStep(*session, four.data(), 4, 2);
     config = lastLaunch().config;
     EXPECT_EQ(config[kNLayersWord], kLayers);
     EXPECT_EQ(config[kPositionWord], 2u);
@@ -153,7 +153,7 @@ TEST(MegakernelSessionLogits, AnInfiniteLogitIsNamedByItsIndex) {
 
 TEST_F(MegakernelSession, TheTokenBufferHoldsTheTokensOfThePrefillStep) {
     const std::vector<std::uint32_t> tokens{7, 6, 5};
-    fillState(*session, tokens.data(), 3, 0);
+    runStep(*session, tokens.data(), 3, 0);
     EXPECT_EQ(std::vector<std::uint32_t>(lastLaunch().tokens.begin(), lastLaunch().tokens.begin() + 4),
               (std::vector<std::uint32_t>{7, 6, 5, 0}));
 }
@@ -283,7 +283,7 @@ TEST_F(MegakernelSession, TwoSessionsOfOnePackageShareTheWeightsAndNothingElse) 
     Session other(loaded.package);
     step(4, 0);
     const std::vector<std::uint32_t> one{1};
-    fillState(other, one.data(), 1, 0);
+    runStep(other, one.data(), 1, 0);
     EXPECT_EQ(session->position(), 4u);
     EXPECT_EQ(other.position(), 1u);
     const auto& mine = device().launches[0].table;
@@ -346,23 +346,23 @@ TEST_F(MegakernelSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) 
     const std::vector<std::uint32_t> outside{kVocab, 1};
     const std::vector<std::uint32_t> tooMany(kMaxSeq + 1, 1);
     EXPECT_THAT(refusal([&] {
-                    fillState(*session, good.data(), 2, 1);
+                    runStep(*session, good.data(), 2, 1);
                 }),
                 HasSubstr("expected position 0"));
     EXPECT_THAT(refusal([&] {
-                    fillState(*session, nullptr, 1, 0);
+                    runStep(*session, nullptr, 1, 0);
                 }),
                 HasSubstr("no tokens"));
     EXPECT_THAT(refusal([&] {
-                    fillState(*session, good.data(), 0, 0);
+                    runStep(*session, good.data(), 0, 0);
                 }),
                 HasSubstr("no tokens"));
     EXPECT_THAT(refusal([&] {
-                    fillState(*session, outside.data(), 2, 0);
+                    runStep(*session, outside.data(), 2, 0);
                 }),
                 HasSubstr("outside the vocabulary"));
     EXPECT_THAT(refusal([&] {
-                    fillState(*session, tooMany.data(), kMaxSeq + 1, 0);
+                    runStep(*session, tooMany.data(), kMaxSeq + 1, 0);
                 }),
                 HasSubstr("positions"));
     EXPECT_THAT(refusal([&] {
@@ -374,7 +374,7 @@ TEST_F(MegakernelSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) 
 
     // none of these poisoned the session: the same session still works
     EXPECT_EQ(refusal([&] {
-                  fillState(*session, good.data(), 2, 0);
+                  runStep(*session, good.data(), 2, 0);
               }),
               kNoException);
     EXPECT_EQ(session->position(), 2u);
@@ -406,7 +406,7 @@ TEST_F(MegakernelSession, ALaunchThatThrowsPoisonsTheSessionAndThePackage) {
     Session fresh(loaded.package);  // another session of the package is refused too: the shared scratch may be in use
     const std::vector<std::uint32_t> one{1};
     EXPECT_THAT(refusal([&] {
-                    fillState(fresh, one.data(), 1, 0);
+                    runStep(fresh, one.data(), 1, 0);
                 }),
                 HasSubstr("poisoned"));
     EXPECT_EQ(device().launches.size(), launches) << "nothing was launched after the error";
@@ -433,7 +433,7 @@ TEST_F(MegakernelSession, ASHAVEThatDoesNotReportSuccessPoisonsTheSessionOnly) {
     Session fresh(loaded.package);
     const std::vector<std::uint32_t> one{1};
     EXPECT_EQ(refusal([&] {
-                  fillState(fresh, one.data(), 1, 0);
+                  runStep(fresh, one.data(), 1, 0);
               }),
               kNoException)
         << "another session still runs";
@@ -534,7 +534,7 @@ protected:
     }
     void fill(std::size_t n, std::size_t pos) {
         const auto tokens = ids(static_cast<std::uint32_t>(pos), n);
-        fillState(*session, tokens.data(), n, pos);
+        runStep(*session, tokens.data(), n, pos);
     }
 
     std::unique_ptr<TempPackage> dir;
@@ -717,7 +717,7 @@ TEST(MegakernelSessionHeader, AKindWithAHeaderWritesItsWordsInsteadOfTheKindId) 
     auto loaded = load(dir);
     Session session(loaded.package);
     const std::vector<std::uint32_t> one{3};
-    fillState(session, one.data(), 1, 0);
+    runStep(session, one.data(), 1, 0);
     const auto& table = loaded.device->launches.back().table;
     constexpr std::size_t kRow = 5;  // header word, wq (2 words), kv (2 words)
     EXPECT_EQ(table.at(0), kKindId) << "a kind without a header: its id";
@@ -731,7 +731,7 @@ TEST(MegakernelSessionDecodeAlt, ADecodeStepFromThePositionOnRunsTheAlternativeK
     Session session(loaded.package);
     const auto step = [&](std::size_t n, std::size_t pos) {
         const auto tokens = ids(static_cast<std::uint32_t>(pos), n);
-        fillState(session, tokens.data(), n, pos);
+        runStep(session, tokens.data(), n, pos);
         return loaded.device->launches.back().kernel;
     };
     EXPECT_EQ(step(1, 0), "decode");
@@ -773,7 +773,7 @@ protected:
     }
     void fill(std::size_t n, std::size_t pos) {
         const auto tokens = ids(static_cast<std::uint32_t>(pos), n);
-        fillState(*session, tokens.data(), n, pos);
+        runStep(*session, tokens.data(), n, pos);
     }
     // Whether launch `i` was given the long table (params: the config, the layer table, then the global embed).
     bool longTable(std::size_t i) {
