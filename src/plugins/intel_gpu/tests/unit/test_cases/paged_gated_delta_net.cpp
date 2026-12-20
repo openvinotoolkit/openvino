@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "impls/ocl_v2/gated_delta_net_jit_utils.hpp"
 #include "paged_gated_delta_net_inst.h"
 #include "random_generator.hpp"
 #include "test_utils.h"
@@ -643,6 +644,9 @@ void check_state_snapshots(const std::vector<int>& lengths) {
     for (int n : lengths) {
         SCOPED_TRACE(n);
         const int interval = n == 8 ? 4 : 2;
+        // An f16 state is rounded between tokens only up to the rounding limit. A longer call, such as verification of 7
+        // draft tokens, must still match within the rounding.
+        const bool exact = !fp32 && n <= ov::intel_gpu::ocl::gated_delta_net_jit::max_round_state_tokens;
         auto multi = run(0, n, interval, initial);
         auto state = initial;
         std::vector<F> outputs;
@@ -659,15 +663,20 @@ void check_state_snapshots(const std::vector<int>& lengths) {
                     for (size_t j = 0; j < S; ++j) {
                         ASSERT_NEAR(snapshot[j], state[j], 1e-6f) << "token " << t + 1 << " state " << j;
                     }
-                } else {
+                } else if (exact) {
                     EXPECT_EQ(0, std::memcmp(snapshot, state.data(), S * sizeof(State))) << "snapshot after token " << t + 1;
+                } else {
+                    // A few f16 steps: measured up to 6.1e-5 on the Arc B390 at eight tokens.
+                    for (size_t j = 0; j < S; ++j) {
+                        ASSERT_NEAR(float(snapshot[j]), float(state[j]), 2.5e-4f) << "token " << t + 1 << " state " << j;
+                    }
                 }
             }
         }
         ASSERT_EQ(outputs.size(), multi.first.size());
-        if constexpr (fp32) {
+        if (!exact) {
             for (size_t j = 0; j < outputs.size(); ++j) {
-                ASSERT_NEAR(float(outputs[j]), float(multi.first[j]), 1e-5f) << "output " << j;
+                ASSERT_NEAR(float(outputs[j]), float(multi.first[j]), fp32 ? 1e-5f : 1e-4f) << "output " << j;
             }
         } else {
             EXPECT_EQ(0, std::memcmp(outputs.data(), multi.first.data(), outputs.size() * sizeof(F)));
@@ -676,7 +685,7 @@ void check_state_snapshots(const std::vector<int>& lengths) {
 }
 
 TEST(paged_gated_delta_net_gpu_test, f16_state_matches_single_token_calls_and_cache_snapshots) {
-    check_state_snapshots<ov::float16>({2, 3, 4});
+    check_state_snapshots<ov::float16>({2, 3, 4, 8});
 }
 
 TEST(paged_gated_delta_net_gpu_test, f32_state_with_f16_inputs_preserves_cache_precision) {
