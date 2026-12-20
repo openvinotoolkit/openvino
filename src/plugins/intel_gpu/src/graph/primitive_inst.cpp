@@ -1721,6 +1721,11 @@ bool primitive_inst::use_async_compilation() {
                 get_node().get_selected_impl()->get_kernel_name() == "ternocl_int2") {
                 compile_fc_impls = false;
             }
+            // The shape-agnostic 8-bit GEMV runs the rows it supports itself: a static oneDNN impl compiled for them in the
+            // background would take over from the cache. Larger M is compiled as before (no dynamic impl serves it).
+            if (get_node().get_selected_impl() != nullptr && get_node().get_selected_impl()->get_kernel_name() == "fully_connected_gemv") {
+                compile_fc_impls = false;
+            }
         } else {
             auto input_dt = fc_node.input().get_output_layout().data_type;
             auto weights_dt = fc_node.weights().get_output_layout().data_type;

@@ -12,6 +12,7 @@
     #include "impls/onednn/fully_connected_onednn.hpp"
 #endif
 #if OV_GPU_WITH_OCL
+    #include "impls/ocl_v2/fc_gemv/fully_connected_gemv.hpp"
     #include "impls/ocl_v2/ternocl_int2/fully_connected_ternocl_int2.hpp"
 #endif
 
@@ -46,6 +47,9 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
             [](const program_node& node) {
                 return node.get_program().get_engine().get_device_info().vendor_id != INTEL_VENDOR_ID;
         })
+        // Shape-agnostic 8-bit weight GEMV for few rows (support_shapes); larger M takes the static oneDNN impls above. Listed
+        // after oneDNN so that oneDNN stays the preferred impl type of the node (fusions, formats).
+        OV_GPU_CREATE_INSTANCE_OCL(ov::intel_gpu::ocl::FullyConnectedGemv, shape_types::dynamic_shape)
         OV_GPU_GET_INSTANCE_OCL(fully_connected, shape_types::static_shape,
             [](const program_node& node) {
                 return ocl_supports_weights_layout(node) && no_hadamard_input(node);
