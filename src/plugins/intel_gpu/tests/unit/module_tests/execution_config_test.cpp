@@ -5,6 +5,7 @@
 #include "test_utils.h"
 
 #include "intel_gpu/plugin/remote_context.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 
 #include "openvino/op/constant.hpp"
@@ -14,6 +15,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/subtract.hpp"
+#include "ov_ops/moe_compressed.hpp"
 
 using namespace cldnn;
 using namespace ov::intel_gpu;
@@ -151,6 +153,74 @@ static std::shared_ptr<ov::Model> make_pa_matmul_model(ov::element::Type weight_
                             pa_token_type_ids, pa_qq_bias, pa_qq_bias_begins});
 }
 
+// Build a minimal model containing an internal MOECompressed operation.
+static std::shared_ptr<ov::Model> make_moe_model() {
+    const size_t num_experts = 4;
+    const size_t hidden_size = 128;
+    const size_t inter_size = 256;
+    const size_t group_size = 128;
+    const size_t top_k = 2;
+
+    ov::op::internal::MOECompressed::Config config{};
+    config.hidden_size = hidden_size;
+    config.inter_size = inter_size;
+    config.num_expert = num_experts;
+    config.num_shared_expert = 1;
+    config.top_k = top_k;
+    config.group_size = group_size;
+    config.has_zp = true;
+    config.out_type = ov::element::f16;
+
+    size_t group_num = hidden_size / group_size;
+    size_t group_num2 = inter_size / group_size;
+
+    ov::OutputVector inputs;
+
+    // 0: hidden_states [1, 1, hidden_size]
+    auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, hidden_size});
+    inputs.push_back(hidden->output(0));
+
+    // 1: routing_weights [1, 1, top_k]
+    auto routing = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, top_k});
+    inputs.push_back(routing->output(0));
+
+    // 2: topk_indices [1, 1, top_k]
+    auto topk_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1, 1, top_k});
+    inputs.push_back(topk_idx->output(0));
+
+    auto make_const = [](ov::element::Type type, const ov::Shape& shape) {
+        return std::make_shared<ov::op::v0::Constant>(type, shape, 0);
+    };
+
+    // Routed experts (9 constants: gate/up/down x weight/scale/zp)
+    inputs.push_back(make_const(ov::element::u8, {num_experts, inter_size, group_size, group_num}));    // 3: w0_weight
+    inputs.push_back(make_const(ov::element::f16, {num_experts, inter_size, group_num, 1}));            // 4: w0_scale
+    inputs.push_back(make_const(ov::element::u8, {num_experts, inter_size, group_num, 1}));             // 5: w0_zp
+    inputs.push_back(make_const(ov::element::u8, {num_experts, inter_size, group_size, group_num}));    // 6: w1_weight
+    inputs.push_back(make_const(ov::element::f16, {num_experts, inter_size, group_num, 1}));            // 7: w1_scale
+    inputs.push_back(make_const(ov::element::u8, {num_experts, inter_size, group_num, 1}));             // 8: w1_zp
+    inputs.push_back(make_const(ov::element::u8, {num_experts, hidden_size, group_size, group_num2}));  // 9: w2_weight
+    inputs.push_back(make_const(ov::element::f16, {num_experts, hidden_size, group_num2, 1}));          // 10: w2_scale
+    inputs.push_back(make_const(ov::element::u8, {num_experts, hidden_size, group_num2, 1}));           // 11: w2_zp
+
+    // Shared experts (10 constants)
+    inputs.push_back(make_const(ov::element::u8, {1, inter_size, group_size, group_num}));              // 12: shared_gate_weight
+    inputs.push_back(make_const(ov::element::f16, {1, inter_size, group_num, 1}));                      // 13: shared_gate_scale
+    inputs.push_back(make_const(ov::element::u8, {1, inter_size, group_num, 1}));                       // 14: shared_gate_zp
+    inputs.push_back(make_const(ov::element::u8, {1, inter_size, group_size, group_num}));              // 15: shared_up_weight
+    inputs.push_back(make_const(ov::element::f16, {1, inter_size, group_num, 1}));                      // 16: shared_up_scale
+    inputs.push_back(make_const(ov::element::u8, {1, inter_size, group_num, 1}));                       // 17: shared_up_zp
+    inputs.push_back(make_const(ov::element::u8, {1, hidden_size, group_size, group_num2}));            // 18: shared_down_weight
+    inputs.push_back(make_const(ov::element::f16, {1, hidden_size, group_num2, 1}));                    // 19: shared_down_scale
+    inputs.push_back(make_const(ov::element::u8, {1, hidden_size, group_num2, 1}));                     // 20: shared_down_zp
+    inputs.push_back(make_const(ov::element::f16, {1, hidden_size}));                                   // 21: shared_gate_gate_weight
+
+    auto moe_node = std::make_shared<ov::op::internal::MOECompressed>(inputs, config);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{moe_node->output(0)},
+                                      ov::ParameterVector{hidden, routing, topk_idx});
+}
+
 TEST(execution_config, kv_cache_u4_weights_auto_detect_u4) {
     auto& engine = get_test_engine();
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
@@ -209,6 +279,44 @@ TEST(execution_config, kv_cache_user_override_wins) {
     ASSERT_EQ(config.get_kv_cache_precision(), ov::element::i8);
 }
 
+TEST(execution_config, dq_group_size_accuracy_mode_disables_default) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_pa_matmul_model(ov::element::u4);
+
+    ExecutionConfig perf_config;
+    perf_config.finalize(ctx.get(), model.get());
+    ASSERT_NE(perf_config.get_dynamic_quantization_group_size(), 0u);  // control: the device default enables DQ
+
+    ExecutionConfig config;
+    config.set_user_property(ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY));
+    config.finalize(ctx.get(), model.get());
+    ASSERT_EQ(config.get_dynamic_quantization_group_size(), 0u);
+}
+
+TEST(execution_config, dq_group_size_accuracy_mode_explicit_value_wins) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_pa_matmul_model(ov::element::u4);
+
+    ExecutionConfig config;
+    config.set_user_property({ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::dynamic_quantization_group_size(32)});
+    config.finalize(ctx.get(), model.get());
+    ASSERT_EQ(config.get_dynamic_quantization_group_size(), 32u);
+}
+
+TEST(execution_config, dq_group_size_accuracy_mode_ignores_rt_info) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_pa_matmul_model(ov::element::u4);
+    model->set_rt_info("32", "runtime_options", ov::hint::dynamic_quantization_group_size.name());
+
+    ExecutionConfig config;
+    config.set_user_property(ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY));
+    config.finalize(ctx.get(), model.get());
+    ASSERT_EQ(config.get_dynamic_quantization_group_size(), 0u);
+}
+
 TEST(execution_config, kv_cache_i4_normalized_to_u4) {
     auto& engine = get_test_engine();
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
@@ -243,4 +351,208 @@ TEST(execution_config, kv_cache_4bit_by_token_throws) {
     config.set_user_property(ov::internal::key_cache_quant_mode(ov::internal::CacheQuantMode::BY_TOKEN));
 
     ASSERT_ANY_THROW(config.finalize(ctx.get(), model.get()));
+}
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#include <oneapi/dnnl/dnnl.hpp>
+
+// RAII wrapper to restore the OneDNN verbose level after each test.
+struct ScopedDnnlVerbose {
+    explicit ScopedDnnlVerbose(int level) { dnnl::set_verbose(level); }
+    ~ScopedDnnlVerbose() { dnnl::set_verbose(0); }
+};
+
+TEST(execution_config, profiling_auto_enabled_when_onednn_verbose_profiling_active) {
+    ScopedDnnlVerbose verbose_guard(1);  // level1 includes exec_profile
+
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN not supported on this device; skipping test";
+
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    ExecutionConfig config;
+    config.finalize(ctx.get(), nullptr);
+
+    ASSERT_TRUE(config.get_enable_profiling());
+}
+
+TEST(execution_config, profiling_not_auto_enabled_without_onednn_verbose) {
+    // Explicitly disable verbose to avoid interference from environment variables.
+    ScopedDnnlVerbose verbose_guard(0);
+
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN not supported on this device; skipping test";
+
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    ExecutionConfig config;
+    config.finalize(ctx.get(), nullptr);
+
+    ASSERT_FALSE(config.get_enable_profiling());
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
+#ifdef ENABLE_DEBUG_CAPS
+// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+        set(value);
+    }
+
+    ~ScopedEnvVar() {
+        if (m_had_prev)
+            set(m_prev);
+        else
+            unset();
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    void set(const std::string& value) {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), value.c_str());
+#    else
+        ::setenv(m_name.c_str(), value.c_str(), 1);
+#    endif
+    }
+
+    void unset() {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), "");
+#    else
+        ::unsetenv(m_name.c_str());
+#    endif
+    }
+
+    std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
+};
+
+// The profiling dump options turn on queue profiling. PluginConfig::finalize() applies environment variables after
+// finalize_impl(), so an option that comes from the environment has to be detected as well.
+TEST(execution_config, profiling_auto_enabled_by_profiling_dump_env_options) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    for (const char* env_name : {"OV_GPU_DUMP_PROFILING_DATA_PATH", "OV_GPU_AVERAGE_COUNTERS"}) {
+        ScopedEnvVar env(env_name, "profiling_dump");
+
+        ExecutionConfig config;
+        config.finalize(ctx.get(), nullptr);
+
+        ASSERT_TRUE(config.get_enable_profiling()) << env_name;
+    }
+}
+#endif  // ENABLE_DEBUG_CAPS
+
+// finish_after_enqueue only works in debug builds and is turned on by an env var.
+// Check that it is set up and stays OFF by default so normal runs are not affected.
+TEST(execution_config, finish_after_enqueue_default_off) {
+    GPU_DEBUG_IF(ov::intel_gpu::ExecutionConfig::get_finish_after_enqueue()) {
+        GTEST_FAIL() << "finish_after_enqueue must default to OFF when OV_GPU_FINISH_AFTER_ENQUEUE is unset";
+    }
+}
+
+TEST(execution_config, moe_offload_enables_weightless_by_default) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_moe_model();
+
+    ExecutionConfig config;
+    config.set_user_property(ov::intel_gpu::offload_ratio(20));
+    config.finalize(ctx.get(), model.get());
+
+    ASSERT_TRUE(config.get_enable_weightless());
+}
+
+TEST(execution_config, moe_offload_rejects_explicitly_disabled_weightless) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_moe_model();
+
+    ExecutionConfig config;
+    config.set_user_property(ov::intel_gpu::offload_ratio(20));
+    config.set_user_property(ov::enable_weightless(false));
+
+    ASSERT_ANY_THROW(config.finalize(ctx.get(), model.get()));
+}
+
+TEST(execution_config, moe_offload_rejects_optimize_speed_cache_mode) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_moe_model();
+
+    ExecutionConfig config;
+    config.set_user_property(ov::intel_gpu::offload_ratio(20));
+    config.set_user_property(ov::cache_mode(ov::CacheMode::OPTIMIZE_SPEED));
+
+    ASSERT_ANY_THROW(config.finalize(ctx.get(), model.get()));
+}
+
+TEST(execution_config, moe_offload_accepts_optimize_size_cache_mode) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_moe_model();
+
+    ExecutionConfig config;
+    config.set_user_property(ov::intel_gpu::offload_ratio(20));
+    config.set_user_property(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
+    config.finalize(ctx.get(), model.get());
+
+    ASSERT_TRUE(config.get_enable_weightless());
+}
+
+TEST(execution_config, moe_offload_model_less_config_defaults_to_optimize_size) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    ExecutionConfig config;
+    config.set_user_property(ov::intel_gpu::offload_ratio(20));
+    config.finalize(ctx.get(), nullptr);
+
+    EXPECT_TRUE(config.get_enable_weightless());
+    EXPECT_EQ(config.get_cache_mode(), ov::CacheMode::OPTIMIZE_SIZE);
+}
+
+TEST(execution_config, moe_offload_model_less_config_rejects_incompatible_properties) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    const std::vector<ov::AnyMap> incompatible_properties = {
+        {ov::enable_weightless(false)},
+        {ov::cache_mode(ov::CacheMode::OPTIMIZE_SPEED)},
+        {ov::enable_weightless(true), ov::cache_mode(ov::CacheMode::OPTIMIZE_SPEED)},
+        {ov::enable_weightless(false), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE)},
+    };
+    for (size_t i = 0; i < incompatible_properties.size(); ++i) {
+        SCOPED_TRACE(i);
+        ExecutionConfig config;
+        config.set_user_property(ov::intel_gpu::offload_ratio(20));
+        config.set_user_property(incompatible_properties[i]);
+        EXPECT_THROW(config.finalize(ctx.get(), nullptr), ov::AssertFailure);
+    }
+}
+
+TEST(execution_config, moe_offload_zero_preserves_default_cache_options) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    ExecutionConfig config;
+    config.set_user_property({ov::intel_gpu::offload_ratio(0),
+                              ov::enable_weightless(false),
+                              ov::cache_mode(ov::CacheMode::OPTIMIZE_SPEED)});
+    config.finalize(ctx.get(), nullptr);
+
+    EXPECT_FALSE(config.get_enable_weightless());
+    EXPECT_EQ(config.get_cache_mode(), ov::CacheMode::OPTIMIZE_SPEED);
 }

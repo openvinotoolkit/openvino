@@ -13,9 +13,6 @@
 #include "common/blocked_desc_creator.h"
 #include "config.h"
 #include "cpu_types.h"
-#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
-#    include "cpu/x64/cpu_isa_traits.hpp"
-#endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include <cstdint>
 #    include <limits>
@@ -27,6 +24,9 @@
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "node.h"
 #include "node_config.h"
+#ifdef OPENVINO_ARCH_X86_64
+#    include "nodes/executors/dnnl/dnnl_inner_product_gemm.hpp"
+#endif
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/executor_factory.hpp"
 #include "nodes/executors/gathermatmul_config.hpp"
@@ -93,7 +93,7 @@ bool GatherMatmul::isSupportedOperation(const std::shared_ptr<const ov::Node>& o
 bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::shared_ptr<ov::Node>& op,
                                                   [[maybe_unused]] size_t IC,
                                                   [[maybe_unused]] size_t OC,
-                                                  [[maybe_unused]] size_t G,
+                                                  [[maybe_unused]] size_t group_size,
                                                   [[maybe_unused]] const Config& config) noexcept {
 #ifdef OPENVINO_ARCH_X86_64
     try {
@@ -102,34 +102,7 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
             return false;
         }
 
-        if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2)) {
-            return false;
-        }
-
-        if (dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx) &&
-            config.inferencePrecision == ov::element::bf16) {
-            // OneDNN AMX IP implementation has limited shapes support due to performance considerations. As a
-            // current solution conditions below are copied from OneDNN to make sure correct IP impl will be
-            // used since fallback one doesn't support weights decompression feature.
-            constexpr size_t simdWidth = 16;
-            constexpr size_t vnniFactor = 2;
-            constexpr size_t maxSize = 512;
-            constexpr size_t amxRow = vnniFactor * simdWidth;
-
-            if ((IC <= amxRow && OC <= amxRow) || (IC <= maxSize && OC <= maxSize && IC % amxRow != 0)) {
-                return false;
-            }
-        }
-
-        if (IC % G != 0) {
-            return false;  // sanity check IC must be evenly divided by the group size
-        }
-
-        if (IC / G < 4) {
-            return false;  // minimal group size should be 4
-        }
-
-        if (OC == 1) {
+        if (!utils::is_supported_compressed_inner_product(IC, OC, group_size, config.inferencePrecision)) {
             return false;
         }
     } catch (...) {
@@ -166,10 +139,10 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
 #endif
 }
 
-ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes([[maybe_unused]] bool apply_fp8) {
+ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes() {
     using ov::element::Type_t;
 #ifdef OPENVINO_ARCH_X86_64
-    return {Type_t::u8, Type_t::i8, Type_t::u4, Type_t::i4};
+    return utils::supported_compressed_weights_types();
 #elif defined(OPENVINO_ARCH_ARM64)
     return {Type_t::i8, Type_t::i4};
 #else
@@ -178,10 +151,11 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes([[maybe
 }
 
 ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
-    using ov::element::Type_t;
-    // @todo enable for bf16 as well
-    // after EnforceInferencePrecision is replaced with ConvertPrecision
-    return {Type_t::f32};
+#ifdef OPENVINO_ARCH_X86_64
+    return utils::supported_compressed_activations_types();
+#else
+    return {ov::element::f32};
+#endif
 }
 
 GatherMatmul::GatherMatmul(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context)
@@ -230,6 +204,8 @@ void GatherMatmul::initSupportedPrimitiveDescriptors() {
     descs[ARG_SRC_4] = algorithm == Algorithm::GatherMatmulCompressed ? makeSrcDesc(WEIGHT_ZERO_POINTS)
                                                                       : MemoryDescUtils::makeEmptyDesc();
     descs[ARG_DST] = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(dstTypes.front(), getOutputShapeAtPort(0));
+
+    m_attrs.dynamicQuantizationGroupSize = context->getConfig().fcDynamicQuantizationGroupSize;
 
     auto executionContext = std::make_shared<ExecutorContext>(context, getImplPriority(), privateWeightCache);
     m_factory = std::make_shared<ExecutorFactory<GatherMatmulAttrs>>(m_attrs, executionContext, descs);

@@ -11,11 +11,13 @@
 #include <vector>
 
 #include "graph.hpp"
+#include "intel_npu/common/iprofiling_decoder.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/common/option_support_cache.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "mem_usage.hpp"
 #include "model_serializer.hpp"
 #include "openvino/core/model.hpp"
@@ -76,11 +78,14 @@ DriverCompilerAdapter::DriverCompilerAdapter(const std::shared_ptr<ZeroInitStruc
 
     uint32_t graphExtVersion = _zeroInitStruct->getGraphDdiTable().version();
 
-    _compilerProperties = _zeroInitStruct->getCompilerProperties();
+    const auto compilerProperties = _zeroInitStruct->getCompilerProperties();
+    _compilerVersion.major = compilerProperties.versionMajor;
+    _compilerVersion.minor = compilerProperties.versionMinor;
+    _maxOpsetVersion = compilerProperties.maxOpsetVersionSupported;
 
     _logger.debug("DriverCompilerAdapter creating adapter using graphExtVersion");
 
-    _zeGraphExt = std::make_shared<ZeGraphExtWrappers>(_zeroInitStruct);
+    _zeGraphExt = std::make_shared<ZeroGraphExtWrappers>(_zeroInitStruct);
 
     _logger.info("initialize DriverCompilerAdapter complete, using graphExtVersion: %d.%d",
                  ZE_MAJOR_VERSION(graphExtVersion),
@@ -92,9 +97,7 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compile(const std::shared_ptr<con
                                                        const AdapterDescriptor& adapterDesc) const {
     OV_ITT_TASK_CHAIN(COMPILE_BLOB, itt::domains::NPUPlugin, "DriverCompilerAdapter", "compile");
 
-    const ze_graph_compiler_version_info_t& compilerVersion = _compilerProperties.compilerVersion;
-    const auto maxOpsetVersion = _compilerProperties.maxOVOpsetVersionSupported;
-    _logger.info("getSupportedOpsetVersion Max supported version of opset in CiD: %d", maxOpsetVersion);
+    _logger.info("getSupportedOpsetVersion Max supported version of opset in CiD: %d", _maxOpsetVersion);
 
     _logger.debug("serialize IR");
 
@@ -103,8 +106,8 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compile(const std::shared_ptr<con
         return is_option_supported(optionName, optionValue);
     };
     auto serializedIR = compiler_utils::serializeIR(model,
-                                                    compilerVersion,
-                                                    maxOpsetVersion,
+                                                    _compilerVersion,
+                                                    _maxOpsetVersion,
                                                     config.get<MODEL_SERIALIZER_VERSION>(),
                                                     isOptionValueSupportedByCompiler,
                                                     _zeGraphExt->isPluginModelHashSupported());
@@ -115,7 +118,8 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compile(const std::shared_ptr<con
     }
 
     std::string buildFlags;
-    const bool useIndices = !((compilerVersion.major < 5) || (compilerVersion.major == 5 && compilerVersion.minor < 9));
+    const bool useIndices =
+        !((_compilerVersion.major < 5) || (_compilerVersion.major == 5 && _compilerVersion.minor < 9));
     const auto isOptionSupportedByCompiler = [this](const std::string& optionName) {
         return is_option_supported(optionName);
     };
@@ -123,15 +127,19 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compile(const std::shared_ptr<con
     _logger.debug("build flags");
     buildFlags += compiler_utils::serializeIOInfo(model, useIndices);
     buildFlags += " ";
-    buildFlags += compiler_utils::serializeConfig(updatedConfig, compilerVersion, isOptionSupportedByCompiler);
+    buildFlags += compiler_utils::serializeConfig(updatedConfig, _compilerVersion, isOptionSupportedByCompiler);
 
     _logger.debug("compileIR Build flags : %s", buildFlags.c_str());
 
     _logger.debug("compile start");
-    auto graphDesc = _zeGraphExt->getGraphDescriptor(std::move(serializedIR),
-                                                     buildFlags,
-                                                     adapterDesc.bypassCache,
-                                                     adapterDesc.secureCompile);
+    auto graphDesc = _zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                               serializedIR.size,
+                                               serializedIR.hash,
+                                               buildFlags,
+                                               adapterDesc.bypassCache,
+                                               adapterDesc.secureCompile);
+    // the serialized model is not needed anymore, release it before the graph is wrapped
+    serializedIR = SerializedIR();
     _logger.debug("compile end");
 
     OV_ITT_TASK_NEXT(COMPILE_BLOB, "getNetworkMeta");
@@ -143,7 +151,9 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compile(const std::shared_ptr<con
                                    graphDesc,
                                    std::move(networkMeta),
                                    /* blob = */ std::nullopt,
-                                   get_compatibility_descriptor(graphDesc._handle));
+                                   get_compatibility_descriptor(graphDesc._handle),
+                                   false,
+                                   /* profilingDecoder = */ nullptr);
 }
 
 std::shared_ptr<IGraph> DriverCompilerAdapter::compileWS(std::shared_ptr<ov::Model>&& model,
@@ -151,16 +161,14 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
                                                          const AdapterDescriptor& adapterDesc) const {
     OV_ITT_TASK_CHAIN(COMPILE_BLOB, itt::domains::NPUPlugin, "DriverCompilerAdapter", "compileWS");
 
-    const ze_graph_compiler_version_info_t& compilerVersion = _compilerProperties.compilerVersion;
-    if ((compilerVersion.major < 6) || (compilerVersion.major == 6 && compilerVersion.minor < 3)) {
+    if ((_compilerVersion.major < 6) || (_compilerVersion.major == 6 && _compilerVersion.minor < 3)) {
         OPENVINO_THROW("Minimum compiler version required for weights separation: 6.3. Found: ",
-                       compilerVersion.major,
+                       _compilerVersion.major,
                        ".",
-                       compilerVersion.minor);
+                       _compilerVersion.minor);
     }
 
-    const auto maxOpsetVersion = _compilerProperties.maxOVOpsetVersionSupported;
-    _logger.info("getSupportedOpsetVersion Max supported version of opset in CiD: %d", maxOpsetVersion);
+    _logger.info("getSupportedOpsetVersion Max supported version of opset in CiD: %d", _maxOpsetVersion);
 
     if (config.get<SEPARATE_WEIGHTS_VERSION>() != ov::intel_npu::WSVersion::ITERATIVE) {
         OPENVINO_THROW("Invalid \"SEPARATE_WEIGHTS_VERSION\" value found within the \"compileWS\" call:",
@@ -174,8 +182,8 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
         return is_option_supported(optionName, optionValue);
     };
     auto serializedIR = compiler_utils::serializeIR(model,
-                                                    compilerVersion,
-                                                    maxOpsetVersion,
+                                                    _compilerVersion,
+                                                    _maxOpsetVersion,
                                                     config.get<MODEL_SERIALIZER_VERSION>(),
                                                     isOptionValueSupportedByCompiler,
                                                     _zeGraphExt->isPluginModelHashSupported(),
@@ -187,7 +195,8 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
     }
 
     std::string buildFlags;
-    const bool useIndices = !((compilerVersion.major < 5) || (compilerVersion.major == 5 && compilerVersion.minor < 9));
+    const bool useIndices =
+        !((_compilerVersion.major < 5) || (_compilerVersion.major == 5 && _compilerVersion.minor < 9));
 
     const std::string serializedIOInfo = compiler_utils::serializeIOInfo(model, useIndices);
 
@@ -221,13 +230,15 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
         _logger.debug("build flags");
         buildFlags = serializedIOInfo;
         buildFlags += " ";
-        buildFlags += compiler_utils::serializeConfig(updatedConfig, compilerVersion, isOptionSupportedByCompiler);
+        buildFlags += compiler_utils::serializeConfig(updatedConfig, _compilerVersion, isOptionSupportedByCompiler);
 
         _logger.debug("compile start");
-        auto graphDesc = _zeGraphExt->getGraphDescriptor(serializedIR,
-                                                         buildFlags,
-                                                         adapterDesc.bypassCache,
-                                                         adapterDesc.secureCompile);
+        auto graphDesc = _zeGraphExt->compileGraph(serializedIR.buffer.get(),
+                                                   serializedIR.size,
+                                                   serializedIR.hash,
+                                                   buildFlags,
+                                                   adapterDesc.bypassCache,
+                                                   adapterDesc.secureCompile);
         _logger.debug("compile end");
 
         OV_ITT_TASK_NEXT(COMPILE_BLOB, "getNetworkMeta");
@@ -265,16 +276,15 @@ std::shared_ptr<IGraph> DriverCompilerAdapter::compileWS(std::shared_ptr<ov::Mod
                                              /* initBlobs = */ std::nullopt,
                                              std::move(model),
                                              /* persistentBlob = */ false,
-                                             get_compatibility_descriptor(mainGraphHandle._handle));
+                                             get_compatibility_descriptor(mainGraphHandle._handle),
+                                             /* profilingDecoder = */ nullptr);
 }
 
 ov::SupportedOpsMap DriverCompilerAdapter::query(const std::shared_ptr<const ov::Model>& model,
                                                  const Config& config) const {
     OV_ITT_TASK_CHAIN(query_BLOB, itt::domains::NPUPlugin, "DriverCompilerAdapter", "query");
 
-    const ze_graph_compiler_version_info_t& compilerVersion = _compilerProperties.compilerVersion;
-    const auto maxOpsetVersion = _compilerProperties.maxOVOpsetVersionSupported;
-    _logger.info("getSupportedOpsetVersion Max supported version of opset in CiD: %d", maxOpsetVersion);
+    _logger.info("getSupportedOpsetVersion Max supported version of opset in CiD: %d", _maxOpsetVersion);
 
     _logger.debug("serialize IR");
     const auto isOptionValueSupportedByCompiler = [this](const std::string& optionName,
@@ -282,8 +292,8 @@ ov::SupportedOpsMap DriverCompilerAdapter::query(const std::shared_ptr<const ov:
         return is_option_supported(optionName, optionValue);
     };
     auto serializedIR = compiler_utils::serializeIR(model,
-                                                    compilerVersion,
-                                                    maxOpsetVersion,
+                                                    _compilerVersion,
+                                                    _maxOpsetVersion,
                                                     config.get<MODEL_SERIALIZER_VERSION>(),
                                                     isOptionValueSupportedByCompiler);
 
@@ -297,14 +307,14 @@ ov::SupportedOpsMap DriverCompilerAdapter::query(const std::shared_ptr<const ov:
     };
 
     std::string buildFlags;
-    buildFlags += compiler_utils::serializeConfig(updatedConfig, compilerVersion, isOptionSupportedByCompiler);
+    buildFlags += compiler_utils::serializeConfig(updatedConfig, _compilerVersion, isOptionSupportedByCompiler);
     _logger.debug("queryImpl build flags : %s", buildFlags.c_str());
 
     ov::SupportedOpsMap result;
     const std::string deviceName = "NPU";
 
     try {
-        const auto supportedLayers = _zeGraphExt->queryGraph(std::move(serializedIR), buildFlags);
+        const auto supportedLayers = _zeGraphExt->queryGraph(serializedIR.buffer.get(), serializedIR.size, buildFlags);
         for (auto&& layerName : supportedLayers) {
             result.emplace(layerName, deviceName);
         }
@@ -318,7 +328,7 @@ ov::SupportedOpsMap DriverCompilerAdapter::query(const std::shared_ptr<const ov:
 }
 
 uint32_t DriverCompilerAdapter::get_version() const {
-    return _zeroInitStruct->getCompilerVersion();
+    return ZE_MAKE_VERSION(_compilerVersion.major, _compilerVersion.minor);
 }
 
 std::vector<std::string> DriverCompilerAdapter::get_supported_options() const {
@@ -344,9 +354,8 @@ std::vector<std::string> DriverCompilerAdapter::get_supported_options() const {
     }
 
     // legacy path
-    const auto& compilerVersion = _compilerProperties.compilerVersion;
     for (const auto& prop : _supportedPropertiesWithVersions) {
-        if (isVersionSupportedByCompiler(prop.version, compilerVersion)) {
+        if (isVersionSupportedByCompiler(prop.version, _compilerVersion)) {
             compilerOpts.push_back(prop.name);
         }
     }
@@ -387,10 +396,9 @@ bool DriverCompilerAdapter::is_option_supported(const std::string& optName,
     }
 
     // legacy path
-    const auto& compilerVersion = _compilerProperties.compilerVersion;
     for (const auto& prop : _supportedPropertiesWithVersions) {
         if (prop.name == optName) {
-            const bool supported = isVersionSupportedByCompiler(prop.version, compilerVersion);
+            const bool supported = isVersionSupportedByCompiler(prop.version, _compilerVersion);
             // The legacy path resolves support from the option name alone, so the answer is cacheable
             // even when the query carried a value.
             _optionSupportCache.addSupportedOption(optName, supported);

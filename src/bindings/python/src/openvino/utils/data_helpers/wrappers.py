@@ -21,7 +21,7 @@ class _InferRequestWrapper(InferRequestBase):
     """InferRequest class with internal memory."""
 
     def __init__(self, other: InferRequestBase) -> None:
-        # Private memeber to store newly created shared memory data
+        # Private member to store newly created shared memory data
         self._inputs_data = None
         super().__init__(other)
 
@@ -43,7 +43,7 @@ class OVDict(Mapping):
     It is prohibited to assign new items or edit them.
 
     To revert to the previous behavior use `to_dict` method which
-    return shallow copy of underlaying dictionary.
+    return shallow copy of underlying dictionary.
     Note: It removes addressing feature! New dictionary keeps
           only `ConstOutput` keys.
 
@@ -137,12 +137,12 @@ class OVDict(Mapping):
         return tuple(self._names.values())
 
     def to_dict(self) -> dict[ConstOutput, np.ndarray]:
-        """Return underlaying native dictionary.
+        """Return a shallow copy of the underlying native dictionary.
 
         Function performs shallow copy, thus any modifications to
         returned values may affect this class as well.
         """
-        return self._dict
+        return dict(self._dict)
 
     def to_tuple(self) -> tuple:
         """Convert values of this dictionary to a tuple."""

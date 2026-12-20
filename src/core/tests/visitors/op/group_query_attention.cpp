@@ -18,11 +18,11 @@ TEST(attributes, group_query_attention_attrs) {
     NodeBuilder::opset().insert<GroupQueryAttention>();
 
     const auto f32 = ov::element::f32;
-    const ov::OutputVector args{std::make_shared<Parameter>(f32, PartialShape{1, 4, -1, 16}),
-                                std::make_shared<Parameter>(f32, PartialShape{1, 2, -1, 16}),
-                                std::make_shared<Parameter>(f32, PartialShape{1, 2, -1, 16}),
-                                std::make_shared<Parameter>(f32, PartialShape{1, 2, -1, 16}),
-                                std::make_shared<Parameter>(f32, PartialShape{1, 2, -1, 16}),
+    const ov::OutputVector args{std::make_shared<Parameter>(f32, PartialShape{1, 4, 3, 16}),
+                                std::make_shared<Parameter>(f32, PartialShape{1, 2, 3, 16}),
+                                std::make_shared<Parameter>(f32, PartialShape{1, 2, 3, 16}),
+                                std::make_shared<Parameter>(f32, PartialShape{1, 2, 5, 16}),
+                                std::make_shared<Parameter>(f32, PartialShape{1, 2, 5, 16}),
                                 std::make_shared<Parameter>(ov::element::i32, PartialShape{1}),
                                 std::make_shared<Parameter>(ov::element::i32, PartialShape{})};
     const auto op = std::make_shared<GroupQueryAttention>(args,
@@ -38,12 +38,15 @@ TEST(attributes, group_query_attention_attrs) {
                                                           /*sliding_window_cache*/ false,
                                                           /*smooth_softmax*/ true,
                                                           /*causal*/ true,
-                                                          /*softcap*/ 50.0f);
+                                                          /*softcap*/ 50.0f,
+                                                          /*qk_norm_epsilon*/ 1e-5f,
+                                                          ov::op::internal::GroupQueryAttentionQKOutput::AFTER_SOFTMAX,
+                                                          ov::op::internal::GroupQueryAttentionPresentKV::RUNTIME);
 
     NodeBuilder builder(op, args);
     const auto g_op = ov::as_type_ptr<GroupQueryAttention>(builder.create());
     ASSERT_NE(g_op, nullptr);
-    EXPECT_EQ(builder.get_value_map_size(), 13);
+    EXPECT_EQ(builder.get_value_map_size(), 16);
     EXPECT_EQ(g_op->get_num_heads(), op->get_num_heads());
     EXPECT_EQ(g_op->get_kv_num_heads(), op->get_kv_num_heads());
     EXPECT_EQ(g_op->get_scale(), op->get_scale());
@@ -51,5 +54,9 @@ TEST(attributes, group_query_attention_attrs) {
     EXPECT_EQ(g_op->get_smooth_softmax(), op->get_smooth_softmax());
     EXPECT_EQ(g_op->get_causal(), op->get_causal());
     EXPECT_EQ(g_op->get_softcap(), op->get_softcap());
+    EXPECT_EQ(g_op->get_qk_norm_epsilon(), op->get_qk_norm_epsilon());
+    EXPECT_EQ(g_op->get_qk_output(), op->get_qk_output());
+    EXPECT_EQ(g_op->get_present_kv(), op->get_present_kv());
+    EXPECT_EQ(g_op->get_output_size(), 4);
     EXPECT_EQ(g_op->get_output_partial_shape(0), op->get_output_partial_shape(0));
 }

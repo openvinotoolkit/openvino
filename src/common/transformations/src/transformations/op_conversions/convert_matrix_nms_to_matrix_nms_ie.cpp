@@ -24,7 +24,7 @@ ov::pass::ConvertMatrixNmsToMatrixNmsIE::ConvertMatrixNmsToMatrixNmsIE(bool forc
     MATCHER_SCOPE(ConvertMatrixNmsToMatrixNmsIE);
     auto nms = ov::pass::pattern::wrap_type<v8::MatrixNms>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto nms = ov::as_type_ptr<v8::MatrixNms>(m.get_match_root());
         if (!nms || transformation_callback(nms)) {
             return false;

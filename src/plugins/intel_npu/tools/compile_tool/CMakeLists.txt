@@ -22,7 +22,7 @@ endif()
 
 ov_add_target(TYPE EXECUTABLE
               NAME ${TARGET_NAME}
-              ROOT ${CMAKE_CURRENT_SOURCE_DIR}
+              SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
               LINK_LIBRARIES
                   PRIVATE
                       openvino::runtime::dev
@@ -33,7 +33,7 @@ ov_add_target(TYPE EXECUTABLE
 
 set_target_properties(${TARGET_NAME} PROPERTIES
                       FOLDER intel_npu_tools
-                      CXX_STANDARD 17)
+                      CXX_STANDARD ${CMAKE_CXX_STANDARD})
 
 # TODO: fix warnings and remove this exception
 if(CMAKE_COMPILER_IS_GNUCXX OR OV_COMPILER_IS_CLANG)

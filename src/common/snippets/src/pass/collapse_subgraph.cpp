@@ -23,6 +23,10 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/bitwise_and.hpp"
+#include "openvino/op/bitwise_not.hpp"
+#include "openvino/op/bitwise_or.hpp"
+#include "openvino/op/bitwise_xor.hpp"
 #include "openvino/op/ceiling.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
@@ -78,7 +82,6 @@
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
-#include "openvino/util/pp.hpp"
 #include "snippets/itt.hpp"
 #include "snippets/op/subgraph.hpp"
 #include "snippets/pass/fq_decomposition.hpp"
@@ -148,6 +151,9 @@ auto is_supported_op(const std::shared_ptr<const Node>& n) -> bool {
 
     auto is_supported_binary_eltwise_op = [](const std::shared_ptr<const Node>& n) -> bool {
         return ov::is_type_any_of<ov::op::v1::Add,
+                                  ov::op::v13::BitwiseAnd,
+                                  ov::op::v13::BitwiseOr,
+                                  ov::op::v13::BitwiseXor,
                                   ov::op::v1::Divide,
                                   ov::op::v1::Equal,
                                   ov::op::v1::FloorMod,
@@ -173,6 +179,7 @@ auto is_supported_op(const std::shared_ptr<const Node>& n) -> bool {
 
     auto is_supported_unary_eltwise_op = [](const std::shared_ptr<const Node>& n) -> bool {
         return ov::is_type_any_of<ov::op::v0::Abs,
+                                  ov::op::v13::BitwiseNot,
                                   ov::op::v0::Clamp,
                                   ov::op::v0::Floor,
                                   ov::op::v0::Ceiling,
@@ -285,7 +292,7 @@ TokenizeSnippets::TokenizeSnippets(const TokenizationConfig& config) {
                 ov::is_type_any_of<ov::op::v0::MatMul, ov::op::v1::Transpose>(n)) &&
                AppropriateForSubgraph(n);
     });
-    ov::graph_rewrite_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) -> bool {
+    ov::graph_rewrite_callback callback = [=, this](ov::pass::pattern::Matcher& m) -> bool {
         OV_ITT_SCOPED_TASK(ov::pass::itt::domains::SnippetsTransform, "Snippets::CreateSubgraph_callback")
         auto node = m.get_match_root();
         if (transformation_callback(node)) {

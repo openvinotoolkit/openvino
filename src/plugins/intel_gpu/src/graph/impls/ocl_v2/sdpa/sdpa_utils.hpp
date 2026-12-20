@@ -42,11 +42,42 @@ inline bool sdpa_has_runtime_attn_mask_input(const cldnn::kernel_impl_params& pa
         return false;
     }
 
-    const auto& attn_mask_pshape =
-        params.get_input_layout(cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::ATTN_MASK).get_partial_shape();
+    const auto& attn_mask_layout = params.get_input_layout(cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::ATTN_MASK);
+    const auto& attn_mask_pshape = attn_mask_layout.get_partial_shape();
 
-    // Keep scalar and 1D placeholders out of the real attention-mask path.
-    return !attn_mask_pshape.rank().is_static() || attn_mask_pshape.rank().get_length() > 1;
+    if (!attn_mask_pshape.rank().is_static()) {
+        return true;
+    }
+
+    // Per SDPA specification, the attention mask is either empty (a placeholder, e.g. when only a scalar
+    // attn_mask_val is provided or no mask is used at all) or has rank 2 or more. Shape canonicalization
+    // (SDPABase::static_canonicalize_shapes) keeps such a placeholder's shape at rank 0 instead of padding
+    // it up to rank 4, so a plain rank check is sufficient here.
+    return attn_mask_pshape.rank().get_length() > 1;
+}
+
+// A runtime (non-const) attention mask that is a single-element placeholder -- a rank-0 scalar or a
+// 1-element 1D tensor. Semantically it broadcasts: the one value is added to every logit, exactly
+// like a const scalar mask (STATIC_SCALAR_ATTN_MASK_VALUE). sdpa_has_runtime_attn_mask_input()
+// deliberately excludes such layouts from the tensor-mask path, so generators that want to consume
+// the placeholder (e.g. bind it as an input and read the single element) must detect it separately.
+inline bool has_scalar_runtime_attn_mask_input(const cldnn::kernel_impl_params& params) {
+    if (!params.is_type<cldnn::scaled_dot_product_attention>()) {
+        return false;
+    }
+
+    const auto& desc = *params.typed_desc<cldnn::scaled_dot_product_attention>();
+
+    if (desc.attn_mask_val.has_value()) {
+        return false;
+    }
+
+    if (get_data_inputs_num(desc) <= cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::ATTN_MASK) {
+        return false;
+    }
+
+    const auto& attn_mask_layout = params.get_input_layout(cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::ATTN_MASK);
+    return !attn_mask_layout.is_dynamic() && attn_mask_layout.count() == 1;
 }
 
 inline size_t ensure_positive_dim(int64_t value,
@@ -198,10 +229,11 @@ inline ChannelName get_transposed_channel(ChannelName c, const std::vector<int64
     return ChannelName::UNKNOWN;
 }
 
-inline bool is_prefill_stage(const RuntimeParams& params) {
+// Number of query rows, -1 if dynamic
+inline int64_t get_target_seq_len(const RuntimeParams& params) {
     auto desc = params.typed_desc<cldnn::scaled_dot_product_attention>();
     const auto target_seq_len = extract_dim(get_transposed_channel(ChannelName::Y, desc->input_q_transpose_order), params.input_layouts[0]);
-    return target_seq_len.is_static() ? target_seq_len.get_length() > 1 : false;
+    return target_seq_len.is_static() ? target_seq_len.get_length() : -1;
 }
 
 inline bool unaligned_head_size(const RuntimeParams& params) {

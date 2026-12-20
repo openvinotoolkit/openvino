@@ -152,6 +152,7 @@ const std::map<const ov::DiscreteTypeInfo, Eltwise::Initializer>& Eltwise::getIn
         {ov::op::v1::Divide::get_type_info_static(),
          [](const std::shared_ptr<ov::Node>& op, Eltwise& node) {
              node.algorithm = Algorithm::EltwiseDivide;
+             node.m_attrs.data.pythondiv = ov::as_type_ptr<ov::op::v1::Divide>(op)->is_pythondiv();
              node.m_attrs.broadcastingPolicy = determineBroadcastingPolicy(op);
          }},
         {ov::op::v0::SquaredDifference::get_type_info_static(),
@@ -318,8 +319,8 @@ const std::map<const ov::DiscreteTypeInfo, Eltwise::Initializer>& Eltwise::getIn
         {ov::op::v0::Clamp::get_type_info_static(),
          [](const std::shared_ptr<ov::Node>& op, Eltwise& node) {
              auto clampOp = getNgraphOpAs<ov::op::v0::Clamp>(op);
-             auto alpha_ = static_cast<float>(clampOp->get_min());
-             auto beta_ = static_cast<float>(clampOp->get_max());
+             auto alpha_ = clampOp->get_min();
+             auto beta_ = clampOp->get_max();
              if (clampOp->get_input_element_type(0).is_integral_number()) {
                  // according to spec, when Clamp has integer element type, min and max must be converted to
                  // integer
@@ -718,6 +719,15 @@ bool Eltwise::created() const {
 
 bool Eltwise::canFuse(const NodePtr& node) const {
     auto isIntegerComputeSupported = [](const Node* node) {
+#if defined(OPENVINO_ARCH_ARM64)
+        if (any_of(node->getAlgorithm(),
+                   Algorithm::EltwiseMinimum,
+                   Algorithm::EltwiseMaximum,
+                   Algorithm::EltwiseNegative,
+                   Algorithm::EltwiseFloor)) {
+            return all_of_values(node->getOriginalInputPrecisions(), ov::element::i32);
+        }
+#endif
         if (none_of(node->getAlgorithm(),
                     Algorithm::EltwiseAdd,
                     Algorithm::EltwiseMultiply,
@@ -726,7 +736,13 @@ bool Eltwise::canFuse(const NodePtr& node) const {
                     Algorithm::EltwiseDivide,
                     Algorithm::EltwiseSquaredDifference,
                     Algorithm::EltwiseClamp,
-                    Algorithm::EltwiseAbs)) {
+                    Algorithm::EltwiseAbs,
+                    Algorithm::EltwiseEqual,
+                    Algorithm::EltwiseNotEqual,
+                    Algorithm::EltwiseGreater,
+                    Algorithm::EltwiseGreaterEqual,
+                    Algorithm::EltwiseLess,
+                    Algorithm::EltwiseLessEqual)) {
             return false;
         }
 
@@ -743,6 +759,15 @@ bool Eltwise::canFuse(const NodePtr& node) const {
         !EltwiseJitExecutor::supports(eltwise->attrs(), eltwise->getInputShapeAtPort(0).getRank())) {
         return false;
     }
+#    if defined(OPENVINO_ARCH_ARM64)
+    if (all_of_values(eltwise->getOriginalInputPrecisions(), ov::element::i32) &&
+        !EltwiseJitExecutor::supports(eltwise->attrs(),
+                                      eltwise->getInputShapeAtPort(0).getRank(),
+                                      eltwise->getOriginalInputPrecisions())) {
+        // Integer Divide needs the reference executor, including when it follows an integer arithmetic node.
+        return false;
+    }
+#    endif
 #endif
 
     if (any_of(getAlgorithm(),
@@ -765,6 +790,15 @@ bool Eltwise::canFuse(const NodePtr& node) const {
     }
 
     bool isIntegerNode = isIntegerComputeSupported(this);
+    if (isIntegerNode && getAlgorithm() == Algorithm::EltwiseDivide &&
+        !EltwiseJitExecutor::supports(m_attrs,
+                                      inputShapes.front().getRank(),
+                                      getOriginalInputPrecisions(),
+                                      {getOriginalOutputPrecisionAtPort(0)})) {
+        // The integer reference executor handles Divide only and cannot apply fused eltwise post-operations.
+        return false;
+    }
+
     if (isIntegerNode && node->getType() != Type::Eltwise) {
         return false;
     }
@@ -955,7 +989,7 @@ void Eltwise::appendPostOpsImpl(dnnl::post_ops& ops,
         case dnnl::algorithm::eltwise_hsigmoid:
         case dnnl::algorithm::eltwise_round_half_to_even:
         case dnnl::algorithm::eltwise_round_half_away_from_zero:
-            ops.append_eltwise(getOneDnnAlgorithm(), getAlpha(), getBeta());
+            ops.append_eltwise(getOneDnnAlgorithm(), static_cast<float>(getAlpha()), static_cast<float>(getBeta()));
             break;
         default:
             CPU_NODE_THROW("Appending Eltwise node with name '", getName(), "' as post operation is not supported");
@@ -966,10 +1000,12 @@ void Eltwise::appendPostOpsImpl(dnnl::post_ops& ops,
     // per-tensor EltwisePowerStatic can be implemented with more well-supported eltwise postOps
     if (getAlgorithm() == Algorithm::EltwisePowerStatic) {
         // d = s*beta + gamma
-        ops.append_eltwise(dnnl::algorithm::eltwise_linear, getBeta(), getGamma());
+        ops.append_eltwise(dnnl::algorithm::eltwise_linear,
+                           static_cast<float>(getBeta()),
+                           static_cast<float>(getGamma()));
         if (getAlpha() != 1.0F) {
             // d = 1 * s^alpha
-            ops.append_eltwise(dnnl::algorithm::eltwise_pow, 1.0F, getAlpha());
+            ops.append_eltwise(dnnl::algorithm::eltwise_pow, 1.0F, static_cast<float>(getAlpha()));
         }
         return;
     }
@@ -1079,11 +1115,11 @@ bool Eltwise::appendAttrPostOps(DnnlPostOpsComposerLegacy& dnnlpoc,
         case dnnl::algorithm::eltwise_hsigmoid:
         case dnnl::algorithm::eltwise_round_half_to_even:
         case dnnl::algorithm::eltwise_round_half_away_from_zero:
-            dnnlpoc.appendEltwise(getOneDnnAlgorithm(), getAlpha(), getBeta());
+            dnnlpoc.appendEltwise(getOneDnnAlgorithm(), static_cast<float>(getAlpha()), static_cast<float>(getBeta()));
             break;
         case dnnl::algorithm::eltwise_linear:
             // call dnnlpoc's specialized API to generate optimized postOps sequence
-            dnnlpoc.appendLinear({getAlpha()}, {getBeta()}, isLastPostOp);
+            dnnlpoc.appendLinear({static_cast<float>(getAlpha())}, {static_cast<float>(getBeta())}, isLastPostOp);
             break;
         default:
             CPU_NODE_THROW("as post operation is not supported");
@@ -1127,6 +1163,14 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
     }
     const auto& input_precisions = parentNode->getOriginalInputPrecisions();
 
+    const auto src = input_precisions.front();
+    const auto dst = parentNode->getOriginalOutputPrecisionAtPort(0);
+    if ((src == ov::element::i32 && (dst.is_real() || any_of(dst, ov::element::i8, ov::element::u8))) ||
+        (src.is_real() && dst == ov::element::i32)) {
+        // Keep rounding and narrowing at the Convert boundary before eltwise execution.
+        return false;
+    }
+
     return EltwiseJitExecutor::supports(m_attrs, inputShapes.front().getRank(), input_precisions);
 #else
     const auto isSuitableParentNode = [](const Node* parentNode) {
@@ -1145,19 +1189,17 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
 }
 
 bool Eltwise::canFuseConvert(const NodePtr& convertNode) {
-    if (none_of(convertNode->getOriginalOutputPrecisionAtPort(0),
-                ov::element::i8,
-                ov::element::u8,
-                ov::element::f16,
-                ov::element::bf16,
-                ov::element::f32)) {
+    const auto src = convertNode->getOriginalInputPrecisionAtPort(0);
+    const auto dst = convertNode->getOriginalOutputPrecisionAtPort(0);
+    if (none_of(dst, ov::element::i8, ov::element::u8, ov::element::f16, ov::element::bf16, ov::element::f32)) {
+        return false;
+    }
+    if (src == ov::element::i32 && any_of(dst, ov::element::i8, ov::element::u8)) {
+        // The ARM64 fused store rounds large i32 values through f32 and clamps negative values to zero for u8.
         return false;
     }
     // Convert can be fused into Eltwise only if jit implementation is supported
-    return EltwiseJitExecutor::supports(m_attrs,
-                                        inputShapes.front().getRank(),
-                                        {},
-                                        {convertNode->getOriginalOutputPrecisionAtPort(0)});
+    return EltwiseJitExecutor::supports(m_attrs, inputShapes.front().getRank(), {}, {dst});
 }
 
 }  // namespace ov::intel_cpu::node
