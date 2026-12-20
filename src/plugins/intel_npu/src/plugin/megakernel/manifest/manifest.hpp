@@ -32,12 +32,27 @@ struct ConfigField {
 
 struct ParamDesc {
     std::string name;
-    std::string bind;  // io only: tokens | embeds | logits | token_out
+    std::string bind;  // io only: logits | token_out | input:<port of the model>
     std::string dtype;
     ParamRole role = ParamRole::Scratch;
     std::uint64_t bytes = 0;
     std::uint16_t fill = 0;  // const only
 };
+
+// An input port of the model whose rows the host copies to a buffer of the kernels (io bind "input:<port>"): one row of
+// `width` elements per token, in the buffer's dtype.
+struct ModelInput {
+    std::string port;
+    std::string bind;
+    std::string dtype;  // f16 | f32 | i32 | u32
+    std::uint32_t width = 0;
+    std::uint32_t rowBytes = 0;
+};
+
+// The token ids are the model input input_ids: the prefill kernel has them as the io input:input_ids (u32, the most ids one
+// launch takes), the decode kernel gets its one id as the config word `token`.
+constexpr const char* kIdsPort = "input_ids";
+constexpr const char* kIdsBind = "input:input_ids";
 
 struct KernelDesc {
     std::string name;
@@ -138,9 +153,11 @@ struct Manifest {
     // The tokens the model has (limits.model_vocab, default vocab): a padded head writes `vocab` rows, the ones past it are
     // no tokens.
     std::uint32_t modelVocab = 0;
-    // > 0: the kernels take the embeddings of the tokens (io embeds: f16 rows of this many elements, built by the host)
-    // instead of token ids; 0: they take ids
-    std::uint32_t embedWidth = 0;
+    // true: the kernels take the token ids (io input:input_ids of prefill, config word token of decode); false: they take
+    // the tokens as other model inputs only (the embeddings of the tokens, for one)
+    bool hasIds = false;
+    // The model inputs the kernels take per token beside the ids (io "input:<port>" of both kernels), in the manifest's order.
+    std::vector<ModelInput> inputs;
     // pipeline: the prefill kernel only fills the caches, no logits (the last token of a step goes through decode)
     bool prefillKvOnly = false;
     std::vector<ResourceDesc> resources;

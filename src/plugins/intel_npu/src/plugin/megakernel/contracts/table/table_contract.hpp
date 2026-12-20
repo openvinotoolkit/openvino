@@ -22,23 +22,20 @@ namespace intel_npu::megakernel {
 
 using Allocate = std::function<void*(std::uint64_t bytes)>;  // zeroed device memory
 
-// What a step is asked to run on: token ids, or (Manifest::embedWidth > 0) the f16 bits of one embedding row of that
-// width per token.
+// What a step is asked to run on: the token ids (Manifest::hasIds) and a block of rows per Manifest::inputs entry (in its
+// order and dtype), `n` rows each.
 struct StepInput {
     StepInput(const std::uint32_t* ids) : tokens(ids) {}
-    static StepInput embeddings(const std::uint16_t* rows) {
-        StepInput input(nullptr);
-        input.embeds = rows;
-        return input;
-    }
-    // The input from its token `first` on; `width`: the elements of an embedding row.
-    StepInput from(std::size_t first, std::size_t width) const {
+    // The input from its token `first` on.
+    StepInput from(std::size_t first, const Manifest& m) const {
         StepInput input(tokens ? tokens + first : nullptr);
-        input.embeds = embeds ? embeds + first * width : nullptr;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            input.rows.push_back(rows[i] ? rows[i] + first * m.inputs.at(i).rowBytes : nullptr);
+        }
         return input;
     }
     const std::uint32_t* tokens = nullptr;
-    const std::uint16_t* embeds = nullptr;
+    std::vector<const std::uint8_t*> rows;
 };
 
 // The kernel contract of the whole-model megakernels: the weights and the state of every layer are addressed through

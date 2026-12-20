@@ -205,7 +205,7 @@ void TableContract::reset() {
 
 void TableContract::validate(std::size_t index, std::size_t n) const {
     const BoundKernel& kernel = m_kernels[index];
-    if (const auto* ids = kernel.desc->ioBind("tokens")) {
+    if (const auto* ids = kernel.desc->ioBind(kIdsBind)) {
         OPENVINO_ASSERT(n <= ids->bytes / 4,
                         "Megakernel: ",
                         n,
@@ -213,11 +213,13 @@ void TableContract::validate(std::size_t index, std::size_t n) const {
                         kernel.desc->name,
                         " kernel");
     }
-    if (const auto* embeds = kernel.desc->ioBind("embeds")) {
-        OPENVINO_ASSERT(n * m_package.manifest().embedWidth * 2 <= embeds->bytes,
+    for (const auto& in : m_package.manifest().inputs) {
+        OPENVINO_ASSERT(n * in.rowBytes <= kernel.desc->ioBind(in.bind)->bytes,
                         "Megakernel: ",
                         n,
-                        " tokens exceed the embeddings buffer of the ",
+                        " tokens exceed the buffer of input ",
+                        in.port,
+                        " of the ",
                         kernel.desc->name,
                         " kernel");
     }
@@ -232,11 +234,12 @@ void TableContract::prepare(std::size_t index,
         m_kv->ensure(pos + n);
     }
     const BoundKernel& kernel = m_kernels[index];
-    if (kernel.desc->ioBind("tokens")) {
-        std::memcpy(m_io.at("tokens"), input.tokens, n * sizeof(*input.tokens));
+    if (kernel.desc->ioBind(kIdsBind)) {
+        std::memcpy(m_io.at(kIdsBind), input.tokens, n * sizeof(*input.tokens));
     }
-    if (kernel.desc->ioBind("embeds")) {
-        std::memcpy(m_io.at("embeds"), input.embeds, n * m_package.manifest().embedWidth * sizeof(*input.embeds));
+    const auto& inputs = m_package.manifest().inputs;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        std::memcpy(m_io.at(inputs[i].bind), input.rows.at(i), n * inputs[i].rowBytes);
     }
     kernel.set("position", static_cast<std::uint32_t>(pos));
     if (input.tokens) {

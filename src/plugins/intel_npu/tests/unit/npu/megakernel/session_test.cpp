@@ -846,5 +846,111 @@ TEST_F(MegakernelLongRope, ASeekBackKeepsTheLongTableAndAResetGoesBackToTheShort
     EXPECT_TRUE(longTable(device().launches.size() - 1));
 }
 
+// ---- model inputs beside the ids (io "input:<port>")
+
+class MegakernelSessionInputs : public ::testing::Test {
+protected:
+    void SetUp() override {
+        loaded = load(dir);
+        session = std::make_unique<Session>(loaded.package);
+    }
+    // `n` rows of the input, each byte of row r set to its index + 1
+    static std::vector<std::uint8_t> rows(std::size_t n) {
+        std::vector<std::uint8_t> bytes(n * kInputWidth * 2);
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<std::uint8_t>(i + 1);
+        }
+        return bytes;
+    }
+    static StepInput withRows(const std::vector<std::uint32_t>& tokens, const std::vector<std::uint8_t>& block) {
+        StepInput step(tokens.data());
+        step.rows.push_back(block.data());
+        return step;
+    }
+
+    TempPackage dir{inputFixtureJson()};
+    Loaded loaded;
+    std::unique_ptr<Session> session;  // last: it goes before the package
+};
+
+TEST_F(MegakernelSessionInputs, ADecodeStepWritesTheRowOfItsToken) {
+    const auto block = rows(1);
+    const auto tokens = ids(0, 1);
+    runStep(*session, withRows(tokens, block), 1, 0);
+    const auto& launch = loaded.device->launches.back();
+    ASSERT_EQ(launch.kernel, "decode");
+    EXPECT_EQ(std::memcmp(launch.params.at(kDecodeInputParam), block.data(), block.size()), 0);
+}
+
+TEST_F(MegakernelSessionInputs, APrefillStepWritesTheRowsOfEveryToken) {
+    const auto block = rows(4);
+    const auto tokens = ids(0, 4);
+    runStep(*session, withRows(tokens, block), 4, 0);
+    const auto& launch = loaded.device->launches.back();
+    ASSERT_EQ(launch.kernel, "prefill");
+    EXPECT_EQ(std::memcmp(launch.params.at(kPrefillInputParam), block.data(), block.size()), 0);
+}
+
+TEST_F(MegakernelSessionInputs, AStepWithoutTheRowsIsRefusedAndLaunchesNothing) {
+    const auto tokens = ids(0, 1);
+    EXPECT_THAT(refusal([&] {
+                    runStep(*session, tokens.data(), 1, 0);
+                }),
+                HasSubstr("the step has 0 model inputs, the package takes 1"));
+    EXPECT_TRUE(loaded.device->launches.empty());
+}
+
+TEST_F(MegakernelSessionInputs, AStepAsksForTheRowsFromItsTokenOn) {
+    const auto block = rows(4);
+    const auto tokens = ids(0, 4);
+    const auto tail = withRows(tokens, block).from(3, loaded.package->manifest());
+    EXPECT_EQ(tail.tokens, tokens.data() + 3);
+    ASSERT_EQ(tail.rows.size(), 1u);
+    EXPECT_EQ(tail.rows[0], block.data() + 3 * kInputWidth * 2);
+}
+
+TEST(MegakernelSessionNoIds, AStepOfRowsOnlyRunsWithoutTokens) {
+    TempPackage dir{noIdsFixtureJson()};
+    auto loaded = load(dir);
+    Session session(loaded.package);
+    std::vector<std::uint8_t> block(4 * kInputWidth * 2);
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        block[i] = static_cast<std::uint8_t>(i + 1);
+    }
+    StepInput prefill(nullptr);
+    prefill.rows.push_back(block.data());
+    runStep(session, prefill, 4, 0);
+    auto* launch = &loaded.device->launches.back();
+    ASSERT_EQ(launch->kernel, "prefill");
+    EXPECT_EQ(std::memcmp(launch->params.at(kDecodeInputParam), block.data(), block.size()), 0);
+    StepInput decode(nullptr);
+    decode.rows.push_back(block.data() + 3 * kInputWidth * 2);
+    runStep(session, decode, 1, 4);
+    launch = &loaded.device->launches.back();
+    ASSERT_EQ(launch->kernel, "decode");
+    EXPECT_EQ(std::memcmp(launch->params.at(kDecodeInputParam), block.data() + 3 * kInputWidth * 2, kInputWidth * 2), 0);
+    EXPECT_EQ(session.position(), 5u);
+}
+
+TEST(MegakernelSessionInputsAlt, TheDecodeAltKernelGetsTheRowToo) {
+    TempPackage dir{decodeAltFixtureJson(inputFixtureJson())};
+    dir.write("npu5010_decode_alt.elf", "alt-elf");
+    auto loaded = load(dir);
+    Session session(loaded.package);
+    const auto first = ids(0, 8);
+    std::vector<std::uint8_t> prefillRows(8 * kInputWidth * 2, 0x11);
+    StepInput prefill(first.data());
+    prefill.rows.push_back(prefillRows.data());
+    runStep(session, prefill, 8, 0);
+    const auto next = ids(8, 1);
+    const std::vector<std::uint8_t> row(kInputWidth * 2, 0x22);
+    StepInput decode(next.data());
+    decode.rows.push_back(row.data());
+    runStep(session, decode, 1, 8);
+    const auto& launch = loaded.device->launches.back();
+    ASSERT_EQ(launch.kernel, "decode_alt");
+    EXPECT_EQ(std::memcmp(launch.params.at(kDecodeInputParam), row.data(), row.size()), 0);
+}
+
 }  // namespace
 }  // namespace intel_npu::megakernel::test

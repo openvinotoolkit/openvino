@@ -168,8 +168,7 @@ inline std::string longRopeFixtureJson() {
 
 // The one-table fixture with a third kernel, decode_alt (the decode kernel under another name), that decode steps from
 // position 8 on run.
-inline std::string decodeAltFixtureJson() {
-    auto json = fixtureJson();
+inline std::string decodeAltFixtureJson(std::string json = fixtureJson()) {
     const auto begin = json.find(R"("decode":{)");
     const auto end = json.find(R"(,"prefill":{)");
     if (begin == std::string::npos || end == std::string::npos) {
@@ -223,6 +222,49 @@ inline std::string replaceAll(std::string text, const std::string& from, const s
         text.replace(at, from.size(), to);
     }
     return text;
+}
+
+// What the input fixture below states: the model input per_layer_inputs, 3 f16 values per token. A launch's parameters are
+// the config block, the table, embed, scr, then (decode) the input and logits, (prefill) ids, the input and logits.
+constexpr std::uint32_t kInputWidth = 3;
+constexpr const char* kInputPort = "per_layer_inputs";
+constexpr std::size_t kDecodeInputParam = 4, kPrefillInputParam = 5;
+
+// The one-table fixture whose kernels also take the model input per_layer_inputs (io bind "input:per_layer_inputs"): the
+// decode kernel's buffer is one row, the prefill kernel's kMaxSeq rows.
+inline std::string inputFixtureJson(const std::string& decodeBytes = "6", const std::string& prefillBytes = "96") {
+    const std::string logits = R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]})";
+    auto json = fixtureJson();
+    json = replaceFirst(json,
+                        logits + R"(,"prefill")",
+                        R"({"name":"pli","role":"io","bind":"input:per_layer_inputs","dtype":"f16","bytes":)" +
+                            decodeBytes + "}," + logits + R"(,"prefill")");
+    return replaceFirst(json,
+                        logits + R"(},"package")",
+                        R"({"name":"pli","role":"io","bind":"input:per_layer_inputs","dtype":"f16","bytes":)" +
+                            prefillBytes + "}," + logits + R"(},"package")");
+}
+
+// The input fixture without ids: the prefill kernel has no input_ids buffer and the decode kernel no token config word, the
+// tokens come as the model input per_layer_inputs only (as a package that takes the embeddings of the tokens). The
+// parameters are then the config block, the table, embed, scr, the input and logits in both kernels.
+inline std::string noIdsFixtureJson() {
+    return replaceFirst(replaceFirst(inputFixtureJson(),
+                                     R"({"name":"ids","role":"io","bind":"input:input_ids","dtype":"u32","bytes":64},)",
+                                     ""),
+                        R"({"name":"token","offset":8,"bytes":4,"bind":"token"},)",
+                        "");
+}
+
+// The input fixture without ids: the prefill kernel has no input_ids buffer and the decode kernel no token config word, the
+// tokens come as the model input per_layer_inputs only (as a package that takes the embeddings of the tokens). The
+// parameters are then the config block, the table, embed, scr, the input and logits in both kernels.
+inline std::string noIdsFixtureJson() {
+    return replaceFirst(replaceFirst(inputFixtureJson(),
+                                     R"({"name":"ids","role":"io","bind":"input:input_ids","dtype":"u32","bytes":64},)",
+                                     ""),
+                        R"({"name":"token","offset":8,"bytes":4,"bind":"token"},)",
+                        "");
 }
 
 // The message of what `f` throws; "<no exception>" when it does not.

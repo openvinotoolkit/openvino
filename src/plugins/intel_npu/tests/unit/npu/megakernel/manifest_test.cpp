@@ -66,8 +66,10 @@ TEST(MegakernelManifest, ReadsTheFixture) {
     ASSERT_NE(m.decode.configBind("position"), nullptr);
     EXPECT_EQ(m.decode.configBind("position")->offset, 4u);
     EXPECT_EQ(m.decode.configBind("n_tokens"), nullptr);
-    ASSERT_NE(m.prefill.ioBind("tokens"), nullptr);
-    EXPECT_EQ(m.prefill.ioBind("tokens")->bytes, kPrefillTokens * 4u);
+    ASSERT_NE(m.prefill.ioBind(kIdsBind), nullptr);
+    EXPECT_EQ(m.prefill.ioBind(kIdsBind)->bytes, kPrefillTokens * 4u);
+    EXPECT_TRUE(m.hasIds);
+    EXPECT_TRUE(m.inputs.empty());
     EXPECT_EQ(m.package.alignment, 64u);
     EXPECT_EQ(m.package.layers.size(), 2u);
 }
@@ -85,7 +87,7 @@ TEST(MegakernelManifest, ConstantConfigFieldsAreKept) {
 
 TEST(MegakernelManifest, ThePrefillBufferMustHoldTheWholeContext) {
     const auto small =
-        replaceFirst(fixtureJson(), R"("bind":"tokens","dtype":"u32","bytes":64)", R"("bind":"tokens","dtype":"u32","bytes":60)");
+        replaceFirst(fixtureJson(), R"("bind":"input:input_ids","dtype":"u32","bytes":64)", R"("bind":"input:input_ids","dtype":"u32","bytes":60)");
     EXPECT_THAT(refusal([&] {
                     parseManifest(small);
                 }),
@@ -472,6 +474,112 @@ INSTANTIATE_TEST_SUITE_P(
                      R"({"name":"ones","role":"const","bytes":7)",
                      "an even number of bytes"},
         KindsRefused{"a const without its fill", R"(,"fill_u16":15360)", "", "fill_u16"}));
+
+// ---- model inputs beside the ids (io "input:<port>")
+
+TEST(MegakernelManifest, ReadsTheModelInputsOfTheKernels) {
+    const Manifest m = parseManifest(inputFixtureJson());
+    ASSERT_EQ(m.inputs.size(), 1u);
+    EXPECT_EQ(m.inputs[0].port, kInputPort);
+    EXPECT_EQ(m.inputs[0].bind, std::string("input:") + kInputPort);
+    EXPECT_EQ(m.inputs[0].dtype, "f16");
+    EXPECT_EQ(m.inputs[0].width, kInputWidth);
+    EXPECT_EQ(m.inputs[0].rowBytes, kInputWidth * 2u);
+    EXPECT_TRUE(parseManifest(fixtureJson()).inputs.empty());
+}
+
+TEST(MegakernelManifest, AModelInputOfOneKernelOnlyIsRefused) {
+    const auto row = R"({"name":"pli","role":"io","bind":"input:per_layer_inputs","dtype":"f16","bytes":6},)";
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(replaceFirst(inputFixtureJson(), row, ""));
+                }),
+                HasSubstr("kernels.decode.params"));
+}
+
+TEST(MegakernelManifest, AModelInputBufferOfThePrefillKernelThatIsNotWholeRowsOrTooShortIsRefused) {
+    EXPECT_THAT(refusal([] {
+                    parseManifest(inputFixtureJson("6", "98"));
+                }),
+                HasSubstr("a whole number of its rows"));
+    EXPECT_THAT(refusal([] {
+                    parseManifest(inputFixtureJson("6", "90"));
+                }),
+                HasSubstr("fewer than limits.max_seq"));
+}
+
+TEST(MegakernelManifest, AModelInputOfAnotherDtypeThanTheKernelsIsRefused) {
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(inputFixtureJson(), R"("dtype":"f16","bytes":6)", R"("dtype":"f64","bytes":6)"));
+                }),
+                HasSubstr("f16, f32, i32 or u32"));
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(inputFixtureJson(), R"("bind":"input:per_layer_inputs")", R"("bind":"input:")"));
+                }),
+                HasSubstr("names no model port"));
+}
+
+TEST(MegakernelManifest, TheDecodeAltKernelTakesTheSameModelInputsAsDecode) {
+    EXPECT_EQ(parseManifest(decodeAltFixtureJson(inputFixtureJson())).inputs.size(), 1u);
+    auto json = decodeAltFixtureJson(inputFixtureJson());
+    const std::string row = R"({"name":"pli","role":"io","bind":"input:per_layer_inputs","dtype":"f16","bytes":6},)";
+    json.erase(json.find(row, json.find(row) + 1), row.size());  // the second one: the alternative kernel's
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(json);
+                }),
+                HasSubstr("kernels.alt"));
+}
+
+TEST(MegakernelManifest, ModelInputsWithLongRopeAreRefused) {
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(
+                        inputFixtureJson(),
+                        R"("kernels":{)",
+                        R"("pipeline":{"type":"llm","long_rope":{"from":6,"table":"embed","file":"rope_long.bin"}},"kernels":{)"));
+                }),
+                HasSubstr("pipeline.long_rope"));
+}
+
+TEST(MegakernelManifest, ThePackagesTokensAreInputIdsOrModelInputsOnly) {
+    EXPECT_TRUE(parseManifest(fixtureJson()).hasIds);
+    const Manifest noIds = parseManifest(noIdsFixtureJson());
+    EXPECT_FALSE(noIds.hasIds);
+    EXPECT_EQ(noIds.inputs.size(), 1u);
+}
+
+TEST(MegakernelManifest, APackageThatTakesNoTokensAtAllIsRefused) {
+    auto json = replaceFirst(fixtureJson(),
+                             R"({"name":"ids","role":"io","bind":"input:input_ids","dtype":"u32","bytes":64},)",
+                             "");
+    json = replaceFirst(json, R"({"name":"token","offset":8,"bytes":4,"bind":"token"},)", "");
+    EXPECT_THAT(refusal([&] {
+                    parseManifest(json);
+                }),
+                HasSubstr("takes no tokens"));
+}
+
+TEST(MegakernelManifest, TheTokenBindOfDecodeAndTheIdsOfPrefillGoTogether) {
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(noIdsFixtureJson(),
+                                               R"({"name":"mode","offset":16,"bytes":4,"value":1})",
+                                               R"({"name":"token","offset":16,"bytes":4,"bind":"token"})"));
+                }),
+                HasSubstr("has a token bind"));
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(fixtureJson(), R"("bind":"token")", R"("bind":"n_tokens")"));
+                }),
+                HasSubstr("needs a token bind"));
+}
+
+TEST(MegakernelManifest, TheEarlierTokensAndEmbedsBindsAreGone) {
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(fixtureJson(), R"("bind":"input:input_ids")", R"("bind":"tokens")"));
+                }),
+                HasSubstr("is gone"));
+    EXPECT_THAT(refusal([] {
+                    parseManifest(replaceFirst(inputFixtureJson(), R"("bind":"input:per_layer_inputs")", R"("bind":"embeds")"));
+                }),
+                HasSubstr("is gone"));
+}
 
 }  // namespace
 }  // namespace intel_npu::megakernel::test

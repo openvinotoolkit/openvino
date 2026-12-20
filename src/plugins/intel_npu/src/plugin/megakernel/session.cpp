@@ -113,8 +113,13 @@ void Session::ensureUsable() const {
 void Session::check(const StepInput& input, std::size_t n, std::size_t pos) const {
     const auto& m = manifest();
     ensureUsable();
-    OPENVINO_ASSERT((m.embedWidth != 0 ? input.embeds != nullptr : input.tokens != nullptr) && n != 0,
-                    "Megakernel: no tokens");
+    OPENVINO_ASSERT((!m.hasIds || input.tokens != nullptr) && n != 0, "Megakernel: no tokens");
+    OPENVINO_ASSERT(input.rows.size() == m.inputs.size() &&
+                        std::none_of(input.rows.begin(), input.rows.end(), [](const std::uint8_t* r) { return r == nullptr; }),
+                    "Megakernel: the step has ",
+                    input.rows.size(),
+                    " model inputs, the package takes ",
+                    m.inputs.size());
     OPENVINO_ASSERT(pos == m_position && pos <= m.maxSeq && n <= m.maxSeq - pos,
                     "Megakernel: position ",
                     pos,
@@ -125,7 +130,7 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
                     " and at most ",
                     m.maxSeq,
                     " positions");
-    for (std::size_t i = 0; m.embedWidth == 0 && i < n; ++i) {
+    for (std::size_t i = 0; m.hasIds && i < n; ++i) {
         OPENVINO_ASSERT(input.tokens[i] < m.modelVocab, "Megakernel: token ", input.tokens[i], " is outside the vocabulary");
     }
     m_contract->validate(pickKernel(m, n, pos), n);
@@ -136,7 +141,7 @@ void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float
     OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");
     if (n > 1 && manifest().prefillKvOnly) {  // the prefill kernel returns no logits: the last token goes through decode
         launch(input, n - 1, pos, nullptr, 0);
-        launch(input.from(n - 1, manifest().embedWidth), 1, pos + n - 1, logits, count);
+        launch(input.from(n - 1, manifest()), 1, pos + n - 1, logits, count);
         return;
     }
     launch(input, n, pos, logits, count);

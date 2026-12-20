@@ -115,7 +115,7 @@ The manifest states, among others:
   front and switches before its first token, a conversation that grows past it runs the tokens it holds again, in
   launches of at most the token buffer).
 - `kernels`: the decode and the prefill kernel (and the `decode_alt` stage), each with its config block fields and its
-  parameters. A kernel that takes `embeds` instead of token ids makes the model take `inputs_embeds` (text only).
+  parameters. A kernel that takes `input:inputs_embeds` instead of `input:input_ids` makes the model take `inputs_embeds` (text only).
 - `package`: the index, the globals file and the other weight files.
 
 Scope today: a decode and a prefill kernel (and a decode stage), batch 1, state that is paged, flat or a ring. A model
@@ -173,7 +173,7 @@ Each kernel is compiled **once**, by the NPU compiler, into a one-op graph aroun
 
 | | |
 |---|---|
-| Ports of the `ov::Model` | Inputs `input_ids` (or `inputs_embeds`, `f32` or `f16`, for a package whose kernels take embeddings: text only, `position_ids` must be the consecutive positions, no visual inputs) and `attention_mask` (`i64`, batch 1), output `logits`. Other ports (`position_ids`, `beam_idx`) are allowed and ignored. |
+| Ports of the `ov::Model` | Inputs `input_ids` (or `inputs_embeds`, `f32` or `f16`, for a package whose kernels take embeddings: text only, `position_ids` must be the consecutive positions, no visual inputs) and `attention_mask` (`i64`, batch 1), output `logits`. Other ports (`position_ids`, `beam_idx`) are allowed and ignored. A package whose kernels take more of the model's inputs per token (`input:<port>`, [PROTOCOL.md](PROTOCOL.md) section 5.4) needs those ports in the model too. |
 | Compiled-model properties | `EXECUTION_DEVICES` is `NPU`; `NPUW_LLM_MAX_PROMPT_LEN` (longest context less 512) and `NPUW_LLM_MIN_RESPONSE_LEN` (512) bound the KV cache for `StatefulLLMPipeline`. GenAI takes the longest prompt from its own `MAX_PROMPT_LEN` property (default 1024): set it for long prompts. |
 | VLMPipeline | The language model of a `VLMPipeline` takes `inputs_embeds` from the embedding models, which GenAI places on AUTO on the NPU: pass the package as `MODEL_PROPERTIES={"language_model": {"MEGAKERNEL_PACKAGE": ...}}` and build with the AUTO plugin. Pictures are not supported. |
 | State | One state, `megakernel_kv`; `reset_state()` starts the next conversation. |

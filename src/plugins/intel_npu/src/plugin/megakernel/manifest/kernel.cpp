@@ -46,6 +46,12 @@ std::uint32_t dtypeBytes(const std::string& dtype) {
     return 0;
 }
 
+constexpr const char* kInputPrefix = "input:";
+
+bool isInput(const ParamDesc& p) {
+    return p.role == ParamRole::Io && p.bind.rfind(kInputPrefix, 0) == 0;
+}
+
 KernelDesc parseKernel(const value& v, const std::string& field, const Manifest& m) {
     KernelDesc k;
     k.name = text(key(v, "name", field), field + ".name");
@@ -144,17 +150,23 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
                 if (d.dtype != "f32" || d.bytes != std::uint64_t(m.logitsRows) * dtypeBytes(d.dtype)) {
                     bad(pf, "logits must be limits.logits_rows (default vocab) x f32: the kernel writes the final logits");
                 }
-            } else if (d.bind == "tokens") {
-                if (d.dtype != "u32" || d.bytes % 4 != 0) {
-                    bad(pf, "tokens must be u32");
-                }
-            } else if (d.bind == "embeds") {
-                if (d.dtype != "f16" || d.bytes % 2 != 0) {
-                    bad(pf, "embeds must be f16");
-                }
+            } else if (d.bind == "tokens" || d.bind == "embeds") {
+                bad(pf + ".bind",
+                    "io bind \"" + d.bind + "\" is gone: a model input is \"input:<port>\" (\"input:input_ids\", "
+                    "\"input:inputs_embeds\")");
             } else if (d.bind == "token_out") {
                 if (d.dtype != "u32" || d.bytes < 4) {
                     bad(pf, "token_out must be u32");
+                }
+            } else if (d.bind.rfind(kInputPrefix, 0) == 0) {
+                if (d.bind.size() == std::string(kInputPrefix).size()) {
+                    bad(pf + ".bind", "names no model port after \"input:\"");
+                }
+                if (dtypeBytes(d.dtype) == 0 || d.bytes % dtypeBytes(d.dtype) != 0) {
+                    bad(pf, "an input row is f16, f32, i32 or u32 values: dtype and a whole number of elements");
+                }
+                if (d.bind == kIdsBind && d.dtype != "u32") {
+                    bad(pf, "input_ids must be u32");
                 }
             } else {
                 bad(pf + ".bind", "io bind \"" + d.bind + "\" is not supported");
@@ -203,48 +215,83 @@ void parseKernels(Context& ctx) {
         }
         m.decodeAlt = std::move(alt);
     }
-    const auto* decodeEmbeds = m.decode.ioBind("embeds");
-    const auto* prefillEmbeds = m.prefill.ioBind("embeds");
-    if ((decodeEmbeds != nullptr) != (prefillEmbeds != nullptr)) {
-        bad("kernels", "the decode and the prefill kernel must both take embeddings, or both take token ids");
+    // The token ids reach the prefill kernel as the io input:input_ids (the most ids one launch takes) and the decode
+    // kernel as its token config word.
+    const auto* prefillIds = m.prefill.ioBind(kIdsBind);
+    m.hasIds = prefillIds != nullptr;
+    if (m.decode.ioBind(kIdsBind) != nullptr) {
+        bad("kernels.decode.params", "input_ids reaches the decode kernel as its token config word, not as a buffer");
     }
-    if (decodeEmbeds != nullptr) {
-        if (m.decode.ioBind("tokens") != nullptr || m.prefill.ioBind("tokens") != nullptr ||
-            m.decode.configBind("token") != nullptr) {
-            bad("kernels", "a kernel takes embeddings or token ids, not both");
-        }
-        // the decode buffer is one row; the prefill buffer is the most rows one launch takes
-        if (decodeEmbeds->bytes > (1u << 20) || prefillEmbeds->bytes % decodeEmbeds->bytes != 0) {
-            bad("kernels.prefill.params", "the embeds buffer must be a whole number of rows of the decode kernel's");
-        }
-        m.embedWidth = static_cast<std::uint32_t>(decodeEmbeds->bytes / 2);
-    } else {
-        if (m.decode.configBind("token") == nullptr) {
-            bad("kernels.decode.config", "needs a token bind");
-        }
-        if (m.prefill.ioBind("tokens") == nullptr) {
-            bad("kernels.prefill.params", "needs a tokens io");
-        }
+    if (m.hasIds && m.decode.configBind("token") == nullptr) {
+        bad("kernels.decode.config", "needs a token bind");
+    }
+    if (!m.hasIds && m.decode.configBind("token") != nullptr) {
+        bad("kernels.decode.config", "has a token bind, but the prefill kernel takes no input_ids");
     }
     if (m.prefill.configBind("n_tokens") == nullptr) {
         bad("kernels.prefill.config", "needs an n_tokens bind");
     }
-    const std::uint64_t capacity = m.embedWidth != 0 ? prefillEmbeds->bytes / (std::uint64_t(m.embedWidth) * 2)
-                                                      : m.prefill.ioBind("tokens")->bytes / 4;
-    if (capacity < m.maxSeq) {
+    if (m.hasIds && prefillIds->bytes / 4 < m.maxSeq) {
         bad("kernels.prefill.params",
-            "the prefill kernel takes " + std::to_string(capacity) + " tokens, fewer than limits.max_seq (" +
+            "the prefill kernel takes " + std::to_string(prefillIds->bytes / 4) + " tokens, fewer than limits.max_seq (" +
                 std::to_string(m.maxSeq) + "): a request is one launch");
     }
     if (m.decode.name == m.prefill.name) {
         bad("kernels", "decode and prefill must be distinct kernels");
     }
 
-    if (m.decodeAlt && m.embedWidth != 0) {
-        bad("pipeline.decode_alt", "is not supported with embeddings");
+    // The other model inputs the kernels take per token: the decode kernel's buffer is one row, the prefill kernel's the
+    // most rows one launch takes.
+    for (const auto& p : m.decode.params) {
+        if (!isInput(p)) {
+            continue;
+        }
+        const auto* wide = m.prefill.ioBind(p.bind);
+        if (wide == nullptr) {
+            bad("kernels.prefill.params", "needs the io " + p.bind + " of the decode kernel");
+        }
+        if (wide->dtype != p.dtype || wide->bytes % p.bytes != 0) {
+            bad("kernels.prefill.params." + wide->name,
+                "must be the dtype of the decode kernel's and a whole number of its rows");
+        }
+        if (wide->bytes / p.bytes < m.maxSeq) {
+            bad("kernels.prefill.params." + wide->name,
+                "takes " + std::to_string(wide->bytes / p.bytes) + " rows, fewer than limits.max_seq (" +
+                    std::to_string(m.maxSeq) + "): a request is one launch");
+        }
+        m.inputs.push_back({p.bind.substr(std::string(kInputPrefix).size()),
+                            p.bind,
+                            p.dtype,
+                            static_cast<std::uint32_t>(p.bytes / dtypeBytes(p.dtype)),
+                            static_cast<std::uint32_t>(p.bytes)});
     }
-    if (m.longRope && m.embedWidth != 0) {
-        bad("pipeline.long_rope", "is not supported with embeddings (the session replays the token ids)");
+    for (const auto& p : m.prefill.params) {
+        if (isInput(p) && p.bind != kIdsBind && m.decode.ioBind(p.bind) == nullptr) {
+            bad("kernels.decode.params", "needs the io " + p.bind + " of the prefill kernel");
+        }
+    }
+    if (!m.hasIds && m.inputs.empty()) {
+        bad("kernels.prefill.params", "takes no tokens: needs the io input:input_ids or an input:<port> of the model");
+    }
+    if (m.decodeAlt) {  // the decode_alt kernel reads the same buffers as decode: one row of each input
+        const auto& alt = m.decodeAlt->kernel;
+        for (const auto& in : m.inputs) {
+            const auto* same = alt.ioBind(in.bind);
+            if (same == nullptr || same->dtype != in.dtype || same->bytes != in.rowBytes) {
+                bad("kernels." + altStage, "needs the io " + in.bind + " of the decode kernel, with the same row");
+            }
+        }
+        for (const auto& p : alt.params) {
+            if (isInput(p) && m.decode.ioBind(p.bind) == nullptr) {
+                bad("kernels." + altStage, "takes the model input " + p.bind + ", which the decode kernel does not");
+            }
+        }
+    }
+    if (!m.inputs.empty() && m.longRope) {
+        bad("pipeline.long_rope", "is not supported with model inputs beside input_ids (the session replays the token ids)");
+    }
+    if (!m.hasIds && m.longRope) {
+        bad("pipeline.long_rope", "needs input_ids (the session replays the token ids)");
     }
 
     // One buffer per name across the kernels: a name keeps one role and one size.
@@ -272,7 +319,7 @@ void parseKernels(Context& ctx) {
                     bad("kernels." + k->name + "." + p.name, "has different roles in the two kernels");
                 }
                 if (p.role == ParamRole::Io &&
-                    p.bind != "embeds") {  // the embeds buffer of decode is one row of prefill's
+                    !isInput(p)) {  // the input buffers of decode are one row of prefill's
                     const auto* same = other->ioBind(p.bind);
                     if (same != nullptr && same->bytes != p.bytes) {
                         bad("kernels." + k->name + "." + p.name, "io size differs between kernels");

@@ -100,7 +100,7 @@ N = P + 2 (`KernelDesc::launchParameters`). The role of each manifest parameter 
 | `table` | words the host writes once at session creation (section 6) | session |
 | `global` | a weight no layer owns, by name | package |
 | `scratch` | working memory, shared by all sessions, nothing in it outlives a launch | package |
-| `io` | buffer the host writes or reads: `tokens`, `embeds`, `logits`, `token_out` | session |
+| `io` | buffer the host writes or reads: `logits`, `token_out`, and `input:<port>` (an input of the model, section 5.4) | session |
 | `const` | `bytes` of one repeated 16-bit value `fill_u16` (f16 1.0 is `0x3C00`) | session |
 
 Qwen3-4B decode kernel:
@@ -115,7 +115,7 @@ Qwen3-4B decode kernel:
 | 10-18 | `H`, `HMid`, `Best`, `QR`, `Part`, `PartML`, `AttnO`, `GU`, `YDown` | scratch | |
 | 19 | status area | | workers x (slot + profile + trace) |
 
-The prefill kernel has the same shape plus an `Ids` io (`tokens`, u32, `max_seq` entries) and larger scratch.
+The prefill kernel has the same shape plus an `Ids` io (`input:input_ids`, u32, `max_seq` entries) and larger scratch.
 
 ### 5.3 Config block
 
@@ -131,6 +131,27 @@ kernel is bound):
 | `want_logits` | the kernel writes the logits of the last token | optional |
 
 Qwen3-4B decode: `n_layers` (constant 36) at 0, `position` at 4, `token` at 8.
+
+### 5.4 Model inputs
+
+Every input of the model that the kernels read is an `io` parameter with `bind` `input:<port>`, the name of the model's
+input port after the colon: the token ids (`input:input_ids`), the embeddings of the tokens (`input:inputs_embeds`), Gemma4's
+`per_layer_inputs`. There is no other io bind for an input.
+
+```json
+{ "name": "PerLayerIn", "role": "io", "bind": "input:per_layer_inputs", "dtype": "f16", "bytes": 8960 }
+```
+
+- `dtype` is `f16`, `f32`, `i32` or `u32`. The decode kernel's `bytes` is one row (so the row has `bytes / sizeof(dtype)`
+  elements); the prefill kernel's is a whole number of rows, at least `limits.max_seq` of them.
+- The ids, `input:input_ids` (u32), are the one input with its own rules: the prefill kernel has the buffer, the decode kernel
+  gets its one id as the config word `token` (no buffer); the host checks each id against the vocabulary. A package takes
+  the ids, or only other inputs (the embeddings): then the decode kernel has no `token` field.
+- The port is any input of the `ov::Model` whose elements per token (the product of the dimensions after the first two)
+  are the row's; the host converts its `f32`, `f16`, `i64`, `i32` or `u32` values to the buffer's dtype. A model without
+  the port, or a step whose tensor does not hold `n` rows, is refused.
+- Not supported with `pipeline.long_rope` (the session replays the token ids when a sequence grows past `from`, and does not
+  keep the rows). With `pipeline.decode_alt` the alternative kernel declares the same inputs as decode.
 
 ## 6. Tables (C)
 
@@ -255,9 +276,10 @@ sequenceDiagram
 ```
 
 1. **Kernel choice.** One token goes to the decode kernel, more to the prefill kernel. A request is one launch whatever
-   its length: the prefill `tokens` buffer holds `max_seq` tokens or the manifest is refused.
-2. **prepare.** `ensure(position + n)`; copy ids into the `tokens` io (u32) or embeddings into `embeds` (f16 rows of
-   `embedWidth`); write `position`, `token` (first id), `n_tokens`, `want_logits` where the kernel has such a field.
+   its length: the prefill `input:input_ids` buffer holds `max_seq` tokens or the manifest is refused.
+2. **prepare.** `ensure(position + n)`; copy the ids into the `input:input_ids` io (prefill) and the rows of each other
+   `input:<port>` into its buffer; write `position`, `token` (first id), `n_tokens`, `want_logits` where the kernel has such
+   a field.
 3. **Status area.** `workers x (slot_bytes + profile_bytes + trace_bytes)`, `workers = tiles x shaves_per_tile`. Slot of
    SHAVE `w` starts at word `w x slot_bytes / 4`:
 
@@ -287,6 +309,8 @@ sequenceDiagram
 | `kernels.decode`, `kernels.prefill` | `config` with a `position` bind; `params` with a `logits` io |
 | `params[].role = table` | the name is in `tables`; `bytes` at least `words x 4` |
 | `params[].role = io, bind = logits` | dtype f32, `bytes = logits_rows x 4` |
+| `params[].role = io, bind = input:<port>` | in both kernels; dtype f16, f32, i32 or u32; prefill `bytes` = a whole number of decode's rows, at least `max_seq` |
+| `params[].role = io, bind = input:input_ids` | prefill kernel only, u32, at least `max_seq` ids; decode has the config bind `token` instead (a package without ids has neither) |
 | `tables` | words in range, every word claimed once, `addresses` take two words |
 | anything else | refused with the name of the field |
 
@@ -310,7 +334,7 @@ So the rules of change are:
 |---|---|
 | refused at load, field named | section 9 |
 | `no contiguous device view of a page` | the allocator of the device (section 7.1) |
-| `exceed the token buffer` | `tokens` bytes / 4 of the prefill kernel against the prompt length |
+| `exceed the token buffer` | `input:input_ids` bytes / 4 of the prefill kernel against the prompt length |
 | status word 0 is not `ok` | which SHAVE and its detail word (section 8); `cmx_error` means the kernel was planned with more CMX than it has |
 | NPU page fault, DEVICE_LOST after the first launch | the table words (section 6) or the barrier limit (`first_kernel_barrier`) |
 | garbage tokens, no error | ELF and `model.json` from different specs (section 10); weight offsets against the index (section 3) |

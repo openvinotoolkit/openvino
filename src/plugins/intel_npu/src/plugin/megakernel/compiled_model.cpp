@@ -15,10 +15,10 @@ namespace intel_npu::megakernel {
 
 namespace {
 
-// The ports of the stateful-LLM contract (input_ids or, for a package that takes embeddings, inputs_embeds, and
-// attention_mask i64; logits); returns the logits' vocabulary size when the port states it, else 0. Other ports of a real
-// GenAI IR (position_ids, beam_idx) are allowed and ignored.
-std::size_t checkPorts(const ov::Model& model, std::uint32_t embedWidth) {
+// The ports of the stateful-LLM contract (attention_mask i64, input_ids i64 when the package takes ids; logits) and the
+// model inputs the package declares (Manifest::inputs); returns the logits' vocabulary size when the port states it,
+// else 0. Other ports of a real GenAI IR (position_ids, beam_idx) are allowed and ignored.
+std::size_t checkPorts(const ov::Model& model, const Manifest& manifest) {
     auto named = [](const std::vector<ov::Output<const ov::Node>>& ports,
                     const char* name) -> const ov::Output<const ov::Node>* {
         for (const auto& p : ports) {
@@ -30,8 +30,8 @@ std::size_t checkPorts(const ov::Model& model, std::uint32_t embedWidth) {
     };
     const auto ins = model.inputs();
     const auto outs = model.outputs();
-    for (const char* n : {"input_ids", "attention_mask"}) {
-        if (embedWidth != 0 && std::string(n) == "input_ids") {
+    for (const char* n : {kIdsPort, "attention_mask"}) {
+        if (!manifest.hasIds && std::string(n) == kIdsPort) {
             continue;
         }
         const auto* port = named(ins, n);
@@ -44,19 +44,39 @@ std::size_t checkPorts(const ov::Model& model, std::uint32_t embedWidth) {
             port->get_element_type(),
             ", the megakernel path takes i64");
     }
-    if (embedWidth != 0) {
-        const auto* embeds = named(ins, "inputs_embeds");
-        OPENVINO_ASSERT(embeds,
-                        "Megakernel: the package takes embeddings but the model has no input named inputs_embeds");
-        const auto shape = embeds->get_partial_shape();
-        OPENVINO_ASSERT(shape.rank().is_dynamic() || shape.rank().get_length() == 3,
-                        "Megakernel: inputs_embeds must be [batch, tokens, hidden]");
-        if (shape.rank().is_static() && shape[2].is_static()) {
-            OPENVINO_ASSERT(shape[2].get_length() == static_cast<std::int64_t>(embedWidth),
-                            "Megakernel: inputs_embeds has ",
-                            shape[2].get_length(),
+    for (const auto& in : manifest.inputs) {
+        const auto* port = named(ins, in.port.c_str());
+        OPENVINO_ASSERT(port,
+                        "Megakernel: the package takes the model input ",
+                        in.port,
+                        " but the model has no input of that name");
+        const auto type = port->get_element_type();
+        OPENVINO_ASSERT(type == ov::element::dynamic || type == ov::element::f32 || type == ov::element::f16 ||
+                            type == ov::element::i64 || type == ov::element::i32 || type == ov::element::u32,
+                        "Megakernel: input ",
+                        in.port,
+                        " is ",
+                        type,
+                        ", the megakernel path takes f32, f16, i64, i32 or u32 for it");
+        const auto shape = port->get_partial_shape();
+        if (shape.rank().is_static()) {
+            OPENVINO_ASSERT(shape.rank().get_length() >= 2,
+                            "Megakernel: input ",
+                            in.port,
+                            " must be [batch, tokens, ...]");
+            std::int64_t perToken = 1;
+            bool known = true;
+            for (std::int64_t d = 2; d < shape.rank().get_length(); ++d) {
+                known = known && shape[d].is_static();
+                perToken *= known ? shape[d].get_length() : 1;
+            }
+            OPENVINO_ASSERT(!known || perToken == static_cast<std::int64_t>(in.width),
+                            "Megakernel: input ",
+                            in.port,
+                            " has ",
+                            perToken,
                             " elements per token, the package takes ",
-                            embedWidth);
+                            in.width);
         }
     }
     const auto* logits = named(outs, "logits");
@@ -92,7 +112,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
         npuDeviceFactory(core.get(), turbo != properties.end() && turbo->second.as<bool>()));
 
     const auto& manifest = m_package->manifest();
-    const std::size_t portVocab = checkPorts(*model, manifest.embedWidth);
+    const std::size_t portVocab = checkPorts(*model, manifest);
     OPENVINO_ASSERT(portVocab == 0 || portVocab == manifest.modelVocab,
                     "Megakernel: the model's logits have ",
                     portVocab,
