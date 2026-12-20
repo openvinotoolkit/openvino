@@ -276,14 +276,14 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
             if (is_type<ov::op::v0::MatMul>(consumer)) {
                 const auto& activation = consumer->get_input_partial_shape(0);
                 const auto& shape = packed.get_shape();
-                const bool shuffle_candidate = packed.get_element_type() == element::ggufq4k &&
-                                               activation.rank() == 2 && activation.is_static();
+                const bool shuffle_candidate = packed.get_element_type() == element::ggufq4k && activation.rank() == 2;
+                const auto max_rows = shuffle_candidate ? activation[0].get_max_length() : -1;
                 const bool shuffle_decode = shuffle_candidate && shuffle_q4k_decode && activation[0] == Dimension(1) &&
                                             shape[0] > 0 && shape[0] % 16 == 0 && shape[1] > 0 &&
                                             shape[0] <= std::numeric_limits<int>::max() / shape[1];
-                const bool shuffle_prefill = shuffle_candidate && q4k_fp16_prefill_engine &&
+                const bool shuffle_prefill = max_rows > 1 && q4k_fp16_prefill_engine &&
                                              ocl::can_execute_q4k_prefill(*q4k_fp16_prefill_engine,
-                                                                          activation[0].get_length(),
+                                                                          max_rows,
                                                                           shape[0],
                                                                           shape[1]);
                 if (shuffle_decode || shuffle_prefill) {

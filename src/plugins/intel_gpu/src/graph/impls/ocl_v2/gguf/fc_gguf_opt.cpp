@@ -33,10 +33,6 @@ constexpr PrefillTile prefill_tile{4, 4, 16, 2, true};
 constexpr PrefillTile small_m_tile{2, 1, 4, 1, false};
 constexpr size_t small_m_threshold = 64;
 
-const PrefillTile& pick_prefill_tile(size_t rows) {
-    return rows <= small_m_threshold ? small_m_tile : prefill_tile;
-}
-
 bool use_prefill_tail(size_t rows) {
     const auto tail = rows % prefill_tile.rows();
     return rows > prefill_tile.rows() && rows <= 1024 && tail > 0 && tail <= 32;
@@ -147,9 +143,21 @@ protected:
     }
 };
 
+enum class Q4kStage { decode, regular, small_m, tail };
+
+Q4kStage pick_q4k_stage(size_t rows) {
+    if (rows == 1)
+        return Q4kStage::decode;
+    if (rows <= small_m_threshold)
+        return Q4kStage::small_m;
+    return use_prefill_tail(rows) ? Q4kStage::tail : Q4kStage::regular;
+}
+
 class FCGGUFQ4kPrefillGenerator : public KernelGenerator {
 public:
-    FCGGUFQ4kPrefillGenerator() : KernelGenerator("fc_gguf_gemm_opt") {}
+    explicit FCGGUFQ4kPrefillGenerator(Q4kStage stage)
+        : KernelGenerator("fc_gguf_gemm_opt", stage == Q4kStage::small_m ? "small_m" : stage == Q4kStage::tail ? "tail" : ""),
+          m_stage(stage) {}
 
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
@@ -157,8 +165,7 @@ protected:
         jit.add(make_type_jit_constants("INPUT0", params.get_input_layout(0).data_type));
         jit.add(make_type_jit_constants("OUTPUT", params.get_output_layout(0).data_type));
         jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
-        const auto rows = params.get_input_layout(0).get_shape()[0];
-        const auto& tile = pick_prefill_tile(rows);
+        const auto& tile = m_stage == Q4kStage::small_m ? small_m_tile : prefill_tile;
         jit.make("ROW_GROUPS", tile.row_groups);
         jit.make("TOKEN_GROUPS", tile.token_groups);
         jit.make("TOKEN_LOCAL", tile.token_local);
@@ -166,7 +173,7 @@ protected:
         jit.make("SLM_JBLK", 4);
         jit.make("PF_A", 1);
         jit.make("GG_N_BAND", 0);
-        jit.make("GG_SKIP_INACTIVE", use_prefill_tail(rows) ? 1 : 0);
+        jit.make("GG_SKIP_INACTIVE", m_stage == Q4kStage::tail ? 1 : 0);
         jit.make("GG_A_F32", 0);
         jit.make("GG_OUT_F32", 0);
         jit.make("GG_FMT_Q4_K", 1);
@@ -186,17 +193,20 @@ protected:
 
     [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
         auto options = KernelGenerator::get_build_options(params);
-        if (pick_prefill_tile(params.get_input_layout(0).get_shape()[0]).large_grf) {
+        if ((m_stage == Q4kStage::small_m ? small_m_tile : prefill_tile).large_grf) {
             options += " -cl-intel-256-GRF-per-thread";
         }
         return options;
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
-        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+        return DispatchDataFunc{[tile = m_stage == Q4kStage::small_m ? small_m_tile : prefill_tile](
+                                    const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            if (params.get_input_layout(0).is_dynamic()) {
+                return;
+            }
             const auto activation = params.get_input_layout(0).get_shape();
             const auto weights = params.get_input_layout(1).get_shape();
-            const auto& tile = pick_prefill_tile(activation[0]);
             kd.params.workGroups.global = {weights[0] / tile.channels() * subgroup_size,
                                            ((activation[0] + tile.rows() - 1) / tile.rows()) * tile.token_local,
                                            1};
@@ -210,6 +220,9 @@ protected:
             }
         }};
     }
+
+private:
+    Q4kStage m_stage;
 };
 
 class FCGGUFOptImpl : public PrimitiveImplOCL {
@@ -218,22 +231,38 @@ public:
 
     Stage::Ptr fc = make_stage<FCGGUFOptGenerator>();
     Stage::Ptr q4k_decode = make_stage<FCGGUFQ4kDecodeGenerator>();
-    Stage::Ptr q4k_prefill = make_stage<FCGGUFQ4kPrefillGenerator>();
+    Stage::Ptr q4k_prefill = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::regular);
+    Stage::Ptr q4k_small_m = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::small_m);
+    Stage::Ptr q4k_tail = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::tail);
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
         if (params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
-            const auto rows = params.get_input_layout(0).get_shape()[0];
-            if (rows == 1) {
+            if (params.get_input_layout(0).is_dynamic()) {
                 add_stage(q4k_decode, params);
-                _kernel_name = "fc_gguf_q4k_sg";
-            } else {
                 add_stage(q4k_prefill, params);
-                _kernel_name = "fc_gguf_gemm_q4k";
-                if (rows <= small_m_threshold) {
-                    _kernel_name += "_small_m";
-                } else if (use_prefill_tail(rows)) {
-                    _kernel_name += "_tail";
+                add_stage(q4k_small_m, params);
+                add_stage(q4k_tail, params);
+                OPENVINO_ASSERT(_order.size() == 4, "[GPU] fc_gguf_opt: missing dynamic Q4_K stage");
+                _kernel_name = "fc_gguf_q4k_dynamic";
+            } else {
+                switch (pick_q4k_stage(params.get_input_layout(0).get_shape()[0])) {
+                case Q4kStage::decode:
+                    add_stage(q4k_decode, params);
+                    _kernel_name = "fc_gguf_q4k_sg";
+                    break;
+                case Q4kStage::regular:
+                    add_stage(q4k_prefill, params);
+                    _kernel_name = "fc_gguf_gemm_q4k";
+                    break;
+                case Q4kStage::small_m:
+                    add_stage(q4k_small_m, params);
+                    _kernel_name = "fc_gguf_gemm_q4k_small_m";
+                    break;
+                case Q4kStage::tail:
+                    add_stage(q4k_tail, params);
+                    _kernel_name = "fc_gguf_gemm_q4k_tail";
+                    break;
                 }
             }
         } else {
@@ -244,6 +273,13 @@ public:
 
     [[nodiscard]] std::unique_ptr<cldnn::primitive_impl> clone() const override {
         return make_deep_copy<FCGGUFOptImpl>(this);
+    }
+
+    [[nodiscard]] std::vector<size_t> get_stages_execution_order(const RuntimeParams& params) const override {
+        if (_order.size() == 1) {
+            return _order;
+        }
+        return {_order[static_cast<size_t>(pick_q4k_stage(params.get_input_layout(0).get_shape()[0]))]};
     }
 
     [[nodiscard]] cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const override {
@@ -301,13 +337,14 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto weight_shape = weights.get_shape();
         const auto& output_shape = output.get_partial_shape();
     if (prim->gguf_weights_shuffled) {
-        if (weight_type != element::ggufq4k || !input.is_static() || weight_shape[0] % subgroup_size != 0 ||
+        if (weight_type != element::ggufq4k || weight_shape[0] % subgroup_size != 0 ||
             weights.bytes_count() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
-        const auto rows = input.get_shape()[0];
-        if (rows != 1 && (input.data_type != element::f16 || output.data_type != element::f16 ||
-                  !can_execute_q4k_prefill(node.get_program().get_engine(), rows, weight_shape[0], weight_shape[1]))) {
+        const auto& rows = activation_shape[0];
+        if (rows != ov::Dimension(1) &&
+            (rows.get_max_length() <= 1 || input.data_type != element::f16 || output.data_type != element::f16 ||
+             !can_execute_q4k_prefill(node.get_program().get_engine(), rows.get_max_length(), weight_shape[0], weight_shape[1]))) {
             return false;
         }
     }
