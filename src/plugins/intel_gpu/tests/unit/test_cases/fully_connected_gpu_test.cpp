@@ -2179,7 +2179,10 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_horizontal_dynamic_quantize_us
 
             auto fc_inst = test_net.get_primitive("fc_prim");
             ASSERT_NE(fc_inst, nullptr);
-            const int expected_tile_b = engine.get_device_info().supports_immad || scale_group_size < 128 ? 8 : tile_case.expected_non_xmx_tile_b;
+            const int expected_tile_b = engine.get_device_info().supports_immad ? 8
+                                        : scale_group_size < 128 && tile_case.ofm_num < 16384
+                                            ? 8
+                                            : (scale_group_size < 128 ? 5 : tile_case.expected_non_xmx_tile_b);
             EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst,
                                                       {"#define DYNAMIC_QUANTIZE 1",
                                                        "#define USE_SLM 0",
@@ -2208,36 +2211,39 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_horizontal_int8_dynamic_quanti
     const int batch_num = 35;
     const int ifm_num = 512;
     const int ofm_num = 18432;
-    const int scale_group_size = 128;
     auto weights_mem = engine.allocate_memory({{ofm_num, ifm_num}, data_types::u8, format::bfyx});
-    auto scale_mem = engine.allocate_memory({{ofm_num, ifm_num / scale_group_size}, data_types::f16, format::bfyx});
     auto zp_mem = engine.allocate_memory({{1, 1}, data_types::u8, format::bfyx});
     set_values(weights_mem, std::vector<uint8_t>(static_cast<size_t>(ofm_num) * ifm_num, 1));
-    set_values(scale_mem, std::vector<ov::float16>(static_cast<size_t>(ofm_num) * (ifm_num / scale_group_size), ov::float16(1.0f)));
     set_values(zp_mem, std::vector<uint8_t>(1, 0));
 
     const layout dyn_in_layout(ov::PartialShape{-1, -1, ifm_num}, data_types::f16, format::bfyx);
     auto input_mem = engine.allocate_memory(layout(ov::PartialShape{1, batch_num, ifm_num}, data_types::f16, format::bfyx));
     set_values(input_mem, std::vector<ov::float16>(static_cast<size_t>(batch_num) * ifm_num, ov::float16(1.0f)));
 
-    auto fc_prim = fully_connected("fc_prim", input_info("input"), "weights", "", "scale", "zp", data_types::f16, 3, 2);
-    fc_prim.compressed_weights = true;
-    fc_prim.decompression_zero_point = input_info("zp");
-    topology topo(input_layout("input", dyn_in_layout), data("weights", weights_mem), data("scale", scale_mem), data("zp", zp_mem), fc_prim);
-    network test_net(engine, topo, make_forced_fc_config(engine, "fully_connected_gpu_bf_tiled", true, true, 32));
-    test_net.set_input_data("input", input_mem);
-    test_net.execute();
+    for (const int scale_group_size : {128, 64}) {
+        SCOPED_TRACE(scale_group_size);
+        auto scale_mem = engine.allocate_memory({{ofm_num, ifm_num / scale_group_size}, data_types::f16, format::bfyx});
+        set_values(scale_mem, std::vector<ov::float16>(static_cast<size_t>(ofm_num) * (ifm_num / scale_group_size), ov::float16(1.0f)));
 
-    auto fc_inst = test_net.get_primitive("fc_prim");
-    ASSERT_NE(fc_inst, nullptr);
-    const int expected_tile_b = engine.get_device_info().supports_immad ? 8 : 5;
-    EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst,
-                                              {"#define DYNAMIC_QUANTIZE 1",
-                                               "#define USE_SLM 0",
-                                               "#define QUANTIZE_GROUP_SIZE 32",
-                                               "#define DECOMPRESSION_SCALE_GROUP_SIZE 128",
-                                               "#define TILE_B " + std::to_string(expected_tile_b)}))
-        << "Horizontal asymmetric INT8 dynamic quantization selected an unexpected tile size";
+        auto fc_prim = fully_connected("fc_prim", input_info("input"), "weights", "", "scale", "zp", data_types::f16, 3, 2);
+        fc_prim.compressed_weights = true;
+        fc_prim.decompression_zero_point = input_info("zp");
+        topology topo(input_layout("input", dyn_in_layout), data("weights", weights_mem), data("scale", scale_mem), data("zp", zp_mem), fc_prim);
+        network test_net(engine, topo, make_forced_fc_config(engine, "fully_connected_gpu_bf_tiled", true, true, 32));
+        test_net.set_input_data("input", input_mem);
+        test_net.execute();
+
+        auto fc_inst = test_net.get_primitive("fc_prim");
+        ASSERT_NE(fc_inst, nullptr);
+        const int expected_tile_b = engine.get_device_info().supports_immad || scale_group_size < 128 ? 8 : 5;
+        EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst,
+                                                  {"#define DYNAMIC_QUANTIZE 1",
+                                                   "#define USE_SLM 0",
+                                                   "#define QUANTIZE_GROUP_SIZE 32",
+                                                   "#define DECOMPRESSION_SCALE_GROUP_SIZE " + std::to_string(scale_group_size),
+                                                   "#define TILE_B " + std::to_string(expected_tile_b)}))
+            << "Horizontal asymmetric INT8 dynamic quantization selected an unexpected tile size for scale group " << scale_group_size;
+    }
 }
 
 TEST(fully_connected_gpu, bf_tiled_compressed_post_op_scale_large_k_accumulation_accuracy) {

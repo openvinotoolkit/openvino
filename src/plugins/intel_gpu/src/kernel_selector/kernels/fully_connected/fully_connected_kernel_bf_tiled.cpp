@@ -221,12 +221,17 @@ size_t get_max_tile_b(const fully_connected_params& params) {
         return compressed_int4 ? limited_max_tile_b : default_max_tile_b;
     }
 
-    if (get_scale_group_size(params) < min_scale_group_for_tile_b_limit) {
+    const auto output_f = get_output_aligned_bf_size(params, false).second;
+    if (!is_weight_horizontal(params, output_f)) {
         return default_max_tile_b;
     }
 
-    const auto output_f = get_output_aligned_bf_size(params, false).second;
-    if (!is_weight_horizontal(params, output_f)) {
+    const auto scale_group_size = get_scale_group_size(params);
+    if (compressed_int4 && output_f >= min_output_f_for_horizontal_dq_tile_b5 && scale_group_size < min_scale_group_for_tile_b_limit) {
+        return horizontal_dq_max_tile_b;
+    }
+
+    if (scale_group_size < min_scale_group_for_tile_b_limit) {
         return default_max_tile_b;
     }
 
