@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-20-20-30-29-245-50666432066",
+  "timestamp": "2026-12-20T20:30:29Z",
+  "run_id": "50666432066",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50666432066",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41007",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41007",
+  "author": "Kotomi-Du",
+  "category": "Network",
+  "title": "NPU Models Tests fail downloading TF Hub/Kaggle models - DNS resolution failure (getaddrinfo failed)",
+  "signature": "urlopen error errno 11001 getaddrinfo failed|Network",
+  "signature_hash": "688d70acdbdfc8ce",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) fails: 1 failed, 7 passed; TF Hub/Kaggle download raises URLError getaddrinfo failed (Errno 11001)"
+    },
+    {
+      "name": "NPU Models Tests / 5010",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) fails: 2 failed, 6 passed; downloads fail with getaddrinfo failed (Errno 11001) and WinError 10061 connection refused"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs step fails (exit 1) because the NPU Models Tests jobs failed"
+    }
+  ],
+  "key_errors": [
+    "E           URLError: <urlopen error [Errno 11001] getaddrinfo failed>\nFAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-imagenet\\efficientnet_v2_imagenet1k_b0\\feature_vector-https:\\www.kaggle.com\\...] - multiprocessing.context.ProcessError\n= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 136.88s (0:02:16) =",
+    "E           URLError: <urlopen error [WinError 10061] No connection could be made because the target machine actively refused it>\nE           URLError: <urlopen error [Errno 11001] getaddrinfo failed>\nFAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-imagenet\\resnet_v2_50\\feature_vector-https:\\www.kaggle.com\\...] - multiprocessing.context.ProcessError\nFAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-imagenet\\mobilenet_v1_100_224\\classification-https:\\www.kaggle.com\\...] - multiprocessing.context.ProcessError\n= 2 failed, 6 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 162.90s (0:02:42) =",
+    "##[error]Process completed with exit code 1.  (ci/gha_overall_status_windows, step: Check status of all jobs)"
+  ],
+  "root_cause": "The NPU model-hub tests download TensorFlow Hub / Kaggle models at test time inside the convert_model step. On the self-hosted Windows NPU runner (aks-win-4-cores-8gb-test) the download fails at the network layer: the host cannot resolve www.kaggle.com (getaddrinfo failed, Errno 11001), and on one runner a connection is actively refused (WinError 10061). Pytest reports these as ProcessError from multiprocessing_utils.py. The failure is environmental and independent of the PR: the PR (#41007) only touches src/plugins/intel_gpu/src/graph/network.cpp and an intel_gpu unit test, and no NPU or model-hub code is involved. The overall-status job fails only because the NPU jobs failed.",
+  "reproduction_steps": "N/A (requires the CI runner's network path to www.kaggle.com and the hf-proxy). To approximate locally with network access: build the install tree with NPU and TensorFlow tests enabled, then run `pytest install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py -k \"NPU and precommit\"` with PYTHONPATH set to install/tests/model_hub_tests.",
+  "recommended_actions": [
+    "No code change is needed for PR #41007; the failure is in the network path of the Windows NPU runner.",
+    "Attempt 2 (rerun of failed jobs) is already in progress by github-actions[bot]; confirm both NPU Models Tests jobs pass on attempt 2.",
+    "If the failure recurs on the same runner pool, escalate to infrastructure: check DNS and egress for www.kaggle.com and the hf-proxy service on aks-win-4-cores-8gb-test.",
+    "Consider pre-caching the TF Hub/Kaggle models used by the NPU model-hub precommit tests, or marking the Kaggle-hosted models as skipped on runners without internet access."
+  ],
+  "prevention_strategies": "Keep test-time model downloads behind a retry, or pre-stage the models in a cache or artifact. Track the known Kaggle/TF Hub DNS failure on the NPU runner pool in CI monitoring so it is classified as Network without consuming investigation time.",
+  "historical_context": "Same signature (688d70acdbdfc8ce, 'urlopen error errno 11001 getaddrinfo failed') recorded 4 earlier times on NPU Models Tests runs: 36375932375, 43558800317, 44933685181, 49123945635. Rerun-list entry 'getaddrinfo failed' (ticket 182238) already covers this string in .github/scripts/workflow_rerun/errors_to_look_for.json, so no new rerun pattern is proposed. Related signature 3e1b5f493929bf46 ('urlopen error winerror 10061 ... refused') also appeared in job 5010 and is noted here, not counted separately."
+}

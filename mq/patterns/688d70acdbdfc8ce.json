@@ -2,25 +2,27 @@
   "schema_version": "1.0",
   "signature": "urlopen error errno 11001 getaddrinfo failed|Network",
   "signature_hash": "688d70acdbdfc8ce",
-  "title": "NPU Models Tests fail downloading TF Hub Kaggle model - DNS resolution failure (getaddrinfo failed)",
+  "title": "NPU Models Tests fail downloading TF Hub/Kaggle models - DNS resolution failure (getaddrinfo failed)",
   "category": "Network",
-  "count": 4,
+  "count": 5,
   "first_seen": "2026-09-28T05:40:54Z",
-  "last_seen": "2026-12-13T16:30:02Z",
+  "last_seen": "2026-12-20T20:30:29Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50666432066",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49123945635",
     "https://github.com/openvinotoolkit/openvino/actions/runs/44933685181",
     "https://github.com/openvinotoolkit/openvino/actions/runs/43558800317",
     "https://github.com/openvinotoolkit/openvino/actions/runs/36375932375"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41007",
     "https://github.com/openvinotoolkit/openvino/pull/40886",
     "https://github.com/openvinotoolkit/openvino/pull/40088",
     "https://github.com/openvinotoolkit/openvino/pull/38762",
     "https://github.com/openvinotoolkit/openvino/pull/38400"
   ],
   "recent_timestamps": [
-    "2026-12-13T16:30:02Z"
+    "2026-12-20T20:30:29Z"
   ],
   "rerun_search_string": "urlopen error errno 11001 getaddrinfo failed"
 }
