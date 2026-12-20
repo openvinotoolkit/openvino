@@ -140,13 +140,15 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
 #if defined(OV_GPU_WITH_OCL_RT)
         auto& engine = p.get_engine();
         const auto& device = engine.get_device_info();
-        OPENVINO_ASSERT(op->get_element_type() == element::ggufq4k && const_shape == op->get_shape() &&
+        const auto weight_type = op->get_element_type();
+        OPENVINO_ASSERT((weight_type == element::ggufq4k || weight_type == element::ggufq5k) &&
+                    const_shape == op->get_shape() &&
                             !props.needsBatchInterpretation && device.supports_fp16 &&
                             device.supports_intel_required_subgroup_size && device.supports_intel_subgroups &&
                             device.supports_intel_subgroups_short,
-                        "[GPU] Q4_K shuffle requires an unmodified weight layout and Intel subgroup block reads");
-        auto memory = ocl::upload_shuffled_gguf_weights(engine, constLayout, op->get_element_type(),
-                                                        const_shape, data, p.ggufShuffleKernels[op->get_element_type()]);
+                        "[GPU] GGUF shuffle requires a supported weight type, unmodified layout and Intel subgroup block reads");
+        auto memory = ocl::upload_shuffled_gguf_weights(engine, constLayout, weight_type,
+                                                        const_shape, data, p.ggufShuffleKernels[weight_type]);
         p.add_primitive(*op, cldnn::data(initialconstPrimID, memory));
         return;
 #else

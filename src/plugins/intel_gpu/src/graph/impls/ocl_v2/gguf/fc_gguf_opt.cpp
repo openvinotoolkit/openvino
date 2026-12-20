@@ -106,7 +106,11 @@ protected:
     }
 };
 
-class FCGGUFQ4kDecodeGenerator : public FCGGUFQ4kSgGenerator {
+class FCGGUFDecodeGenerator : public FCGGUFShuffleGenerator {
+public:
+    explicit FCGGUFDecodeGenerator(bool q5k = false)
+        : FCGGUFShuffleGenerator(q5k ? "fc_gguf_q5k_sg" : "fc_gguf_q4k_sg", q5k ? "GG_FMT_Q5_K" : "GG_FMT_Q4_K") {}
+
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_base_jit_constants(params);
@@ -121,7 +125,7 @@ protected:
         jit.make("SG_SIZE", subgroup_size);
         jit.make("OPG", subgroup_size);
         jit.make("KSPLIT", gguf_shuffle_choose_ksplit(weights[0], weights[1]));
-        jit.make("GG_FMT_Q4_K", 1);
+        jit.make(params.get_input_layout(1).data_type == element::ggufq5k ? "GG_FMT_Q5_K" : "GG_FMT_Q4_K", 1);
         jit.make("HAS_FUSED_OPS", 0);
         jit.make("HAS_FUSED_OPS_DECLS", 0);
         return jit;
@@ -176,7 +180,7 @@ protected:
         jit.make("GG_SKIP_INACTIVE", m_stage == Q4kStage::tail ? 1 : 0);
         jit.make("GG_A_F32", 0);
         jit.make("GG_OUT_F32", 0);
-        jit.make("GG_FMT_Q4_K", 1);
+        jit.make(params.get_input_layout(1).data_type == element::ggufq5k ? "GG_FMT_Q5_K" : "GG_FMT_Q4_K", 1);
         jit.make("HAS_FUSED_OPS", 0);
         jit.make("HAS_FUSED_OPS_DECLS", 0);
         return jit;
@@ -230,38 +234,42 @@ public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::FCGGUFOptImpl)
 
     Stage::Ptr fc = make_stage<FCGGUFOptGenerator>();
-    Stage::Ptr q4k_decode = make_stage<FCGGUFQ4kDecodeGenerator>();
+    Stage::Ptr q4k_decode = make_stage<FCGGUFDecodeGenerator>();
     Stage::Ptr q4k_prefill = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::regular);
     Stage::Ptr q4k_small_m = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::small_m);
     Stage::Ptr q4k_tail = make_stage<FCGGUFQ4kPrefillGenerator>(Q4kStage::tail);
+    Stage::Ptr q5k_decode = make_stage<FCGGUFDecodeGenerator>(true);
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
         if (params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
+            const bool q5k = params.get_input_layout(1).data_type == element::ggufq5k;
+            auto& decode = q5k ? q5k_decode : q4k_decode;
+            const std::string format = q5k ? "q5k" : "q4k";
             if (params.get_input_layout(0).is_dynamic()) {
-                add_stage(q4k_decode, params);
+                add_stage(decode, params);
                 add_stage(q4k_prefill, params);
                 add_stage(q4k_small_m, params);
                 add_stage(q4k_tail, params);
                 OPENVINO_ASSERT(_order.size() == 4, "[GPU] fc_gguf_opt: missing dynamic Q4_K stage");
-                _kernel_name = "fc_gguf_q4k_dynamic";
+                _kernel_name = "fc_gguf_" + format + "_dynamic";
             } else {
                 switch (pick_q4k_stage(params.get_input_layout(0).get_shape()[0])) {
                 case Q4kStage::decode:
-                    add_stage(q4k_decode, params);
-                    _kernel_name = "fc_gguf_q4k_sg";
+                    add_stage(decode, params);
+                    _kernel_name = "fc_gguf_" + format + "_sg";
                     break;
                 case Q4kStage::regular:
                     add_stage(q4k_prefill, params);
-                    _kernel_name = "fc_gguf_gemm_q4k";
+                    _kernel_name = "fc_gguf_gemm_" + format;
                     break;
                 case Q4kStage::small_m:
                     add_stage(q4k_small_m, params);
-                    _kernel_name = "fc_gguf_gemm_q4k_small_m";
+                    _kernel_name = "fc_gguf_gemm_" + format + "_small_m";
                     break;
                 case Q4kStage::tail:
                     add_stage(q4k_tail, params);
-                    _kernel_name = "fc_gguf_gemm_q4k_tail";
+                    _kernel_name = "fc_gguf_gemm_" + format + "_tail";
                     break;
                 }
             }
@@ -337,7 +345,8 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
     const auto weight_shape = weights.get_shape();
         const auto& output_shape = output.get_partial_shape();
     if (prim->gguf_weights_shuffled) {
-        if (weight_type != element::ggufq4k || weight_shape[0] % subgroup_size != 0 ||
+        if ((weight_type != element::ggufq4k && weight_type != element::ggufq5k) ||
+            weight_shape[0] % subgroup_size != 0 ||
             weights.bytes_count() > std::numeric_limits<uint32_t>::max()) {
             return false;
         }
