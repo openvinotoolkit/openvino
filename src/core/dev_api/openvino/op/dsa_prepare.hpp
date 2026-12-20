@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <vector>
 
 #include "openvino/core/node.hpp"
 #include "openvino/op/op.hpp"
@@ -53,6 +55,9 @@ public:
     bool visit_attributes(ov::AttributeVisitor& visitor) override;
     void validate_and_infer_types() override;
     std::shared_ptr<Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
+
+    std::vector<PartialShape> infer_output_shapes(const std::vector<PartialShape>& shapes,
+                                                  const std::optional<std::vector<int64_t>>& lengths) const;
 
     int64_t get_key_block_size() const {
         return m_key_block_size;

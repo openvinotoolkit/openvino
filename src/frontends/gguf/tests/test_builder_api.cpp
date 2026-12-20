@@ -25,6 +25,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/runtime/core.hpp"
 #include "projector.hpp"
 
@@ -615,6 +616,8 @@ TEST(GGUFBuilderAPI, Glm5NextKeepsOneSequenceThroughStatefulAdaptation) {
         ASSERT_TRUE(pass::AdaptToGenAI().run_on_model(model));
         EXPECT_EQ(model->input("input_ids").get_partial_shape(), (ov::PartialShape{1, -1}));
         EXPECT_EQ(model->input("beam_idx").get_element_type(), ov::element::i32);
+        ASSERT_TRUE(ov::pass::SDPAToPagedAttention().run_on_model(model));
+        ASSERT_NO_THROW(model->reshape({{"input_ids", {7}}, {"position_ids", {7}}}));
     }
 }
 

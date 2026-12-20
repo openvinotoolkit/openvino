@@ -67,6 +67,10 @@ TEST(type_prop, dsa_prepare_constant_key_length_gives_block_count) {
                     ::testing::HasSubstr("cover the complete blocks of the past tokens"));
 
     inputs = make_dsa_prepare_inputs();
+    inputs[In::KEY_LENGTH] = Constant::create(element::i32, Shape{2}, {3, 2});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<DSAPrepare>(inputs, key_block_size),
+                    NodeValidationFailure,
+                    ::testing::HasSubstr("number of new rows"));
     inputs[In::KEY_LENGTH] = Constant::create(element::i32, Shape{1}, {-4});
     OV_EXPECT_THROW(std::ignore = std::make_shared<DSAPrepare>(inputs, key_block_size),
                     NodeValidationFailure,
