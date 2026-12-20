@@ -1477,6 +1477,62 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             }
 #endif
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            // Avoid fusing an eltwise peer whose broadcast pattern prevents oneDNN from collapsing
+            // outer batch dimensions into a small inner M for a 3D+ FullyConnected with 2D weights.
+            // E.g. FC [B, 4, N] x [K, N] + peer [B, 1, N] with large/dynamic B: the peer varies along B
+            // while broadcasting along M, forcing oneDNN to execute B separate small-M GEMMs instead of
+            // one collapsed [B*M, K] x [K, N] GEMM (~7-12x slower).
+            for (size_t i = 0; i < parents.size(); i++) {
+                auto& fc = *parents[i].first;
+                if (!can_fuse_parents[i] || !fc.is_type<fully_connected>()) {
+                    continue;
+                }
+                const auto& fc_node = fc.as<fully_connected>();
+                const auto fc_prim = fc_node.get_primitive();
+                if (fc_prim->weights_rank != 2 || fc_prim->input_size < 3 || lo.get_preferred_impl_type(fc, format::any /*dummy*/) != impl_types::onednn) {
+                    continue;
+                }
+                const auto& out_pshape = fc.get_output_pshape(0);
+                const auto& peer_pshape = parents[parents.size() - 1 - i].first->get_output_pshape(0);
+                if (out_pshape.rank().is_dynamic() || peer_pshape.rank().is_dynamic()) {
+                    continue;
+                }
+                const size_t rank = out_pshape.size();
+                if (rank < 3 || peer_pshape.size() > rank) {
+                    continue;
+                }
+                const size_t peer_offset = rank - peer_pshape.size();
+                auto peer_dim = [&](size_t axis) -> ov::Dimension {
+                    return axis < peer_offset ? ov::Dimension(1) : peer_pshape[axis - peer_offset];
+                };
+                constexpr int64_t large_batch_threshold = 8;
+                constexpr int64_t small_m_threshold = 16;
+                bool breaks_batch_collapse = false;
+                for (size_t b = 0; b + 2 < rank && !breaks_batch_collapse; b++) {
+                    const auto& fc_b = out_pshape[b];
+                    const auto peer_b = peer_dim(b);
+                    const bool batch_varies = (fc_b.is_dynamic() || fc_b.get_length() > large_batch_threshold) &&
+                                              (peer_b.is_dynamic() || peer_b.get_length() > large_batch_threshold);
+                    if (!batch_varies) {
+                        continue;
+                    }
+                    for (size_t m = b + 1; m + 1 < rank; m++) {
+                        const auto& fc_m = out_pshape[m];
+                        const auto peer_m = peer_dim(m);
+                        const bool small_m = fc_m.is_static() && fc_m.get_length() > 1 && fc_m.get_length() <= small_m_threshold;
+                        if (small_m && peer_m.is_static() && peer_m.get_length() == 1) {
+                            breaks_batch_collapse = true;
+                            break;
+                        }
+                    }
+                }
+                if (breaks_batch_collapse) {
+                    can_fuse_parents[i] = false;
+                }
+            }
+#endif
+
             // We should have at least one node to fuse
             if (!can_fuse_parents[0] && !can_fuse_parents[1]) {
                 return;

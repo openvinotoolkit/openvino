@@ -1616,4 +1616,84 @@ TEST_P(fc_fp16_eltwise_sum_post_op_cap, activation_chain) {
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_eltwise_sum_post_op_cap, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
     fully_connected_test_params{ CASE_FC_FP16_1, 0, 0 },
 }));
+
+struct fc_3d_batch_collapse_case {
+    ov::PartialShape in_pshape;
+    ov::Shape in_concrete;
+    ov::PartialShape peer_pshape;
+    ov::Shape peer_concrete;
+    bool expect_fused;
+};
+
+class fc_fp16_3d_batch_collapse_guard : public ::testing::TestWithParam<fc_3d_batch_collapse_case> {};
+
+TEST_P(fc_fp16_3d_batch_collapse_guard, check_fusion_and_accuracy) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN FC batch-collapse guard requires IMMAD device";
+    }
+    const auto p = GetParam();
+    const size_t K = 64;
+    const size_t N = 64;
+
+    auto weights_mem = engine.allocate_memory(layout{ov::PartialShape{N, K}, data_types::f16, format::oiyx});
+    auto in_mem = engine.allocate_memory(layout{ov::PartialShape(p.in_concrete), data_types::f16, format::bfyx});
+    auto peer_mem = engine.allocate_memory(layout{ov::PartialShape(p.peer_concrete), data_types::f16, format::bfyx});
+    set_values(weights_mem, std::vector<ov::float16>(N * K, ov::float16(0.01f)));
+    set_values(in_mem, std::vector<ov::float16>(in_mem->count(), ov::float16(1.0f)));
+    set_values(peer_mem, std::vector<ov::float16>(peer_mem->count(), ov::float16(0.5f)));
+
+    auto make_topo = [&]() {
+        topology t;
+        t.add(input_layout("input", layout{p.in_pshape, data_types::f16, format::bfyx}),
+              input_layout("peer", layout{p.peer_pshape, data_types::f16, format::bfyx}),
+              data("weights", weights_mem),
+              fully_connected("fc_prim", input_info("input"), "weights", "", 3, 2),
+              eltwise("add_prim", {input_info("fc_prim"), input_info("peer")}, eltwise_mode::sum),
+              reorder("out", input_info("add_prim"), format::bfyx, data_types::f32));
+        return t;
+    };
+
+    auto cfg_fused = get_test_default_config(engine);
+    cfg_fused.set_property(ov::intel_gpu::optimize_data(true));
+    cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto cfg_ref = cfg_fused;
+    cfg_ref.set_property(ov::intel_gpu::optimize_data(false));
+
+    network net_fused(engine, make_topo(), cfg_fused);
+    network net_ref(engine, make_topo(), cfg_ref);
+    net_fused.set_input_data("input", in_mem);
+    net_fused.set_input_data("peer", peer_mem);
+    net_ref.set_input_data("input", in_mem);
+    net_ref.set_input_data("peer", peer_mem);
+
+    auto out_fused = net_fused.execute();
+    auto out_ref = net_ref.execute();
+
+    const auto prims = net_fused.get_primitives_info();
+    const bool has_unfused_add = std::any_of(prims.begin(), prims.end(), [](const primitive_info& info) {
+        return info.original_id == "add_prim" && info.type_id == "eltwise";
+    });
+    EXPECT_EQ(!has_unfused_add, p.expect_fused);
+
+    cldnn::mem_lock<float> got_ptr(out_fused.at("out").get_memory(), get_test_stream());
+    cldnn::mem_lock<float> ref_ptr(out_ref.at("out").get_memory(), get_test_stream());
+    ASSERT_EQ(got_ptr.size(), ref_ptr.size());
+    for (size_t i = 0; i < got_ptr.size(); i++) {
+        ASSERT_NEAR(got_ptr[i], ref_ptr[i], 1e-2f) << "mismatch at " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu,
+                         fc_fp16_3d_batch_collapse_guard,
+                         ::testing::ValuesIn(std::vector<fc_3d_batch_collapse_case>{
+                             // Dynamic B, small static M=4, broadcast peer [?, 1, 64] -> keep unfused for batch-to-M collapse
+                             {ov::PartialShape{-1, 4, 64}, ov::Shape{32, 4, 64}, ov::PartialShape{-1, 1, 64}, ov::Shape{32, 1, 64}, false},
+                             // Static large B=32, small static M=4, broadcast peer [32, 1, 64] -> keep unfused
+                             {ov::PartialShape{32, 4, 64}, ov::Shape{32, 4, 64}, ov::PartialShape{32, 1, 64}, ov::Shape{32, 1, 64}, false},
+                             // Static large B=32, full-shape peer [32, 4, 64] -> batch collapse still works, keep fused
+                             {ov::PartialShape{32, 4, 64}, ov::Shape{32, 4, 64}, ov::PartialShape{32, 4, 64}, ov::Shape{32, 4, 64}, true},
+                             // Static B=1, peer [1, 1, 64] -> no batch collapse to lose, keep fused
+                             {ov::PartialShape{1, 4, 64}, ov::Shape{1, 4, 64}, ov::PartialShape{1, 1, 64}, ov::Shape{1, 1, 64}, true},
+                         }));
 #endif  // ENABLE_ONEDNN_FOR_GPU
