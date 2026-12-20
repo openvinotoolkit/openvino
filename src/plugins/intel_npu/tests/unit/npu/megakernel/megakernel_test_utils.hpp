@@ -28,7 +28,23 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
 
+namespace intel_npu::megakernel {
+
+// Runs a step of the session's own kernels without asking for logits (the production path always does).
+struct SessionTestAccess {
+    static void fill(Session& session, const StepInput& input, std::size_t n, std::size_t pos) {
+        session.check(input, n, pos);
+        session.launch(input, n, pos, nullptr, 0);
+    }
+};
+
+}  // namespace intel_npu::megakernel
+
 namespace intel_npu::megakernel::test {
+
+inline void fillState(Session& session, const StepInput& input, std::size_t n, std::size_t pos) {
+    SessionTestAccess::fill(session, input, n, pos);
+}
 
 // What the fixture package below states; the tests compare against these.
 constexpr std::uint32_t kLayers = 2;

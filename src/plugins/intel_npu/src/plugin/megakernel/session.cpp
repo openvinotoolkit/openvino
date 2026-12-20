@@ -131,11 +131,6 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
     m_contract->validate(pickKernel(m, n, pos), n);
 }
 
-void Session::fill(const StepInput& input, std::size_t n, std::size_t pos) {
-    check(input, n, pos);
-    launch(input, n, pos, nullptr, 0);
-}
-
 void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
     check(input, n, pos);
     OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");

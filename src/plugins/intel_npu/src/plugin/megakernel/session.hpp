@@ -51,14 +51,14 @@ public:
     // the first `count` logits of the last token to `logits`.
     void process(const StepInput& input, std::size_t n, std::size_t pos0, float* logits, std::size_t count);
 
-    // `n` tokens at `pos`, which must be the position of the session; the state only, no logits.
-    void fill(const StepInput& input, std::size_t n, std::size_t pos);
-    // The same, and the first `count` logits of the last token in `logits` (the model's vocabulary, which may be fewer
-    // than the kernel writes). A package whose prefill kernel only fills the state takes the last token through decode.
+    // `n` tokens at `pos`, which must be the position of the session, and the first `count` logits of the last token in
+    // `logits` (the model's vocabulary, which may be fewer than the kernel writes). A package whose prefill kernel only
+    // fills the state takes the last token through decode.
     static constexpr std::size_t kAllLogits = static_cast<std::size_t>(-1);
     void eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count = kAllLogits);
 
 private:
+    friend struct SessionTestAccess;
     void* allocate(std::uint64_t bytes);
     void ensureUsable() const;
     void check(const StepInput& input, std::size_t n, std::size_t pos) const;
