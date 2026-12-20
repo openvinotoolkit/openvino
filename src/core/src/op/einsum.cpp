@@ -124,8 +124,10 @@ void op::v7::Einsum::parse_equation(const std::string& equation,
         output_subscript = "";
         for (size_t ind = 0; ind < input_subscripts.size(); ++ind) {
             const auto& input_subscript = input_subscripts[ind];
-            for (const auto& label : extract_labels(input_subscript)) {
-                if (label != ellipsis && (is_label_elsewhere(input_subscripts, label, {ind}) == false)) {
+            const auto labels = extract_labels(input_subscript);
+            for (const auto& label : labels) {
+                if (label != ellipsis && std::count(labels.begin(), labels.end(), label) == 1 &&
+                    (is_label_elsewhere(input_subscripts, label, {ind}) == false)) {
                     output_subscript += label;
                 }
             }

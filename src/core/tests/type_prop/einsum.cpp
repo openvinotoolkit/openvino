@@ -273,6 +273,48 @@ TEST_F(TypePropEinsumTest, implicit_mode_repeated_symbols) {
                 ElementsAre(symbols_b[1], symbols_a[1], symbols_b[3], symbols_a[0]));
 }
 
+TEST_F(TypePropEinsumTest, implicit_mode_label_repeated_in_one_input_trace) {
+    // the following equation is equivalent to "ii->"
+    const std::string equation = "ii";
+    constexpr auto et = element::f32;
+
+    const auto inputs = make_inputs(et, PartialShapes{{3, 3}});
+    const auto o = make_op(inputs, equation);
+
+    EXPECT_EQ(o->get_equation(), equation);
+    EXPECT_EQ(o->get_element_type(), et);
+    EXPECT_EQ(o->get_output_size(), exp_einsum_outputs_count);
+    EXPECT_EQ(o->get_output_partial_shape(0), PartialShape({}));
+}
+
+TEST_F(TypePropEinsumTest, implicit_mode_label_repeated_in_one_input_keeps_single_label) {
+    // the following equation is equivalent to "iij->j"
+    const std::string equation = "iij";
+    constexpr auto et = element::i32;
+
+    const auto inputs = make_inputs(et, PartialShapes{{2, 2, 3}});
+    const auto o = make_op(inputs, equation);
+
+    EXPECT_EQ(o->get_equation(), equation);
+    EXPECT_EQ(o->get_element_type(), et);
+    EXPECT_EQ(o->get_output_size(), exp_einsum_outputs_count);
+    EXPECT_EQ(o->get_output_partial_shape(0), PartialShape({3}));
+}
+
+TEST_F(TypePropEinsumTest, implicit_mode_label_repeated_in_one_input_not_adjacent) {
+    // the following equation is equivalent to "iji->j"
+    const std::string equation = "iji";
+    constexpr auto et = element::f16;
+
+    const auto inputs = make_inputs(et, PartialShapes{{2, 3, 2}});
+    const auto o = make_op(inputs, equation);
+
+    EXPECT_EQ(o->get_equation(), equation);
+    EXPECT_EQ(o->get_element_type(), et);
+    EXPECT_EQ(o->get_output_size(), exp_einsum_outputs_count);
+    EXPECT_EQ(o->get_output_partial_shape(0), PartialShape({3}));
+}
+
 TEST_F(TypePropEinsumTest, dynamic_shape_implict_mode_inner_prod) {
     // the following equation is equivalent to "i,i->"
     const std::string equation = "i,i";
