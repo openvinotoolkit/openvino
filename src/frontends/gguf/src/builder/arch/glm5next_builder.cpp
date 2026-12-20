@@ -255,7 +255,11 @@ private:
     }
 
     Out hc_post(const Out& y, const Out& h, const Mix& mix) {
-        const auto update = reg(mix.y + "_update", reshape(y, {1, -1, m_cfg.n_embd}));
+        // Paged prefill changes the residual prefix from [1, T] to [T, 1].
+        const auto shape = std::make_shared<ov::op::v3::ShapeOf>(h, ov::element::i64);
+        const auto prefix = std::make_shared<ov::op::v8::Gather>(shape, ci64({0, 1}), ci64({0}));
+        const auto target = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{prefix, ci64({m_cfg.n_embd})}, 0);
+        const auto update = reg(mix.y + "_update", std::make_shared<ov::op::v1::Reshape>(y, target, false));
         return val(m_emit.add_op("GGML_OP_DSV4_HC_POST",
                                  mix.y + "_out",
                                  {reg(mix.y + "_residual", h), update, mix.post, mix.comb},

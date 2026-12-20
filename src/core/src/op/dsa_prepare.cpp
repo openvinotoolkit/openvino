@@ -66,11 +66,25 @@ void DSAPrepare::validate_and_infer_types() {
                           "DSAPrepare expects an i32 or i64 key_length input, got ",
                           key_length_et);
 
-    const auto& raw_ps = get_input_partial_shape(InputIdx::RAW_INDEX_KEYS);
-    const auto& past_blocks_ps = get_input_partial_shape(InputIdx::PAST_BLOCK_INDEX_KEYS);
-    const auto& key_length_ps = get_input_partial_shape(InputIdx::KEY_LENGTH);
-    const auto& past_raw_ps = get_input_partial_shape(InputIdx::PAST_INCOMPLETE_RAW_KEYS);
-    const auto& bias_ps = get_input_partial_shape(InputIdx::POOL_BIAS);
+    std::vector<PartialShape> shapes;
+    for (size_t i = 0; i < InputIdx::COUNT; ++i)
+        shapes.push_back(get_input_partial_shape(i));
+    std::optional<std::vector<int64_t>> lengths;
+    if (const auto key_length = ov::as_type_ptr<v0::Constant>(get_input_node_shared_ptr(InputIdx::KEY_LENGTH)))
+        lengths = key_length->cast_vector<int64_t>();
+    const auto outputs = infer_output_shapes(shapes, lengths);
+    for (size_t i = 0; i < outputs.size(); ++i)
+        set_output_type(i, data_et, outputs[i]);
+}
+
+std::vector<PartialShape> DSAPrepare::infer_output_shapes(const std::vector<PartialShape>& shapes,
+                                                         const std::optional<std::vector<int64_t>>& lengths) const {
+    NODE_VALIDATION_CHECK(this, shapes.size() == InputIdx::COUNT, "Expected five DSAPrepare input shapes");
+    const auto& raw_ps = shapes.at(InputIdx::RAW_INDEX_KEYS);
+    const auto& past_blocks_ps = shapes.at(InputIdx::PAST_BLOCK_INDEX_KEYS);
+    const auto& key_length_ps = shapes.at(InputIdx::KEY_LENGTH);
+    const auto& past_raw_ps = shapes.at(InputIdx::PAST_INCOMPLETE_RAW_KEYS);
+    const auto& bias_ps = shapes.at(InputIdx::POOL_BIAS);
     NODE_VALIDATION_CHECK(this,
                           raw_ps.rank().compatible(3),
                           "DSAPrepare expects raw_index_keys shaped [N, L, 2*Di], got ",
@@ -142,12 +156,15 @@ void DSAPrepare::validate_and_infer_types() {
 
     // The number of complete blocks of the longest sequence is known only from the key_length values.
     ov::Dimension num_blocks = ov::Dimension::dynamic();
-    if (const auto key_length = ov::as_type_ptr<v0::Constant>(get_input_node_shared_ptr(InputIdx::KEY_LENGTH))) {
+    if (lengths) {
         int64_t longest = 0;
         int64_t cached = 0;
         const bool new_tokens_known = raw_ps.rank().is_static() && raw_ps[1].is_static();
-        for (const auto length : key_length->cast_vector<int64_t>()) {
+        for (const auto length : *lengths) {
             NODE_VALIDATION_CHECK(this, length >= 0, "DSAPrepare expects non-negative key_length values, got ", length);
+            NODE_VALIDATION_CHECK(this,
+                                  raw_ps.rank().is_dynamic() || length >= raw_ps[1].get_min_length(),
+                                  "DSAPrepare expects key_length at least the number of new rows");
             longest = std::max(longest, length / m_key_block_size);
             if (new_tokens_known) {
                 const auto past = length - raw_ps[1].get_length();
@@ -166,8 +183,7 @@ void DSAPrepare::validate_and_infer_types() {
         }
     }
 
-    set_output_type(OutputIdx::BLOCK_INDEX_KEYS, data_et, ov::PartialShape{batch, num_blocks, head_size});
-    set_output_type(OutputIdx::INCOMPLETE_RAW_KEYS, data_et, ov::PartialShape{batch, m_key_block_size - 1, raw_width});
+    return {{batch, num_blocks, head_size}, {batch, m_key_block_size - 1, raw_width}};
 }
 
 }  // namespace ov::op::internal
