@@ -3,7 +3,11 @@
 //
 
 #include "weight_bias_params.h"
+
+#include <cassert>
 #include <sstream>
+
+#include "tensor_type.h"
 
 namespace kernel_selector {
 ParamsKey weight_bias_params::GetParamsKey() const {

@@ -4,16 +4,19 @@
 
 #pragma once
 
-#include <map>
-#include <list>
-#include <cstdint>
-#include <numeric>
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <list>
+#include <map>
+#include <numeric>
 #include <optional>
-#include <vector>
+#include <ostream>
+#include <stdexcept>
 #include <string>
 #include <utility>
-#include <stdexcept>
+#include <vector>
+
 #include "openvino/core/except.hpp"
 
 namespace cldnn {

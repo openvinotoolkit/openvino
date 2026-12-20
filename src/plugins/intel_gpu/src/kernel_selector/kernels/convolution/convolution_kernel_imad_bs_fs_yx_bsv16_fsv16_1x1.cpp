@@ -3,10 +3,17 @@
 //
 
 #include "convolution_kernel_imad_bs_fs_yx_bsv16_fsv16_1x1.h"
-#include "kernel_selector_utils.h"
-#include "common_tools.h"
-#include <vector>
+
 #include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common_tools.h"
+#include "convolution/convolution_kernel_base.h"
+#include "convolution/convolution_params.h"
+#include "jitter.h"
+#include "kernel_selector_utils.h"
 
 //
 // Kernel specific constants

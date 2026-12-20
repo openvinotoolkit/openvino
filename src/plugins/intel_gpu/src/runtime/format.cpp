@@ -5,7 +5,9 @@
 #include "intel_gpu/runtime/format.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <list>
+#include <map>
 #include <vector>
 
 #include "openvino/core/except.hpp"

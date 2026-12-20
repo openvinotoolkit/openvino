@@ -2,12 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_gpu/plugin/program_builder.hpp"
-#include "intel_gpu/plugin/common_utils.hpp"
-
 #include "openvino/op/reverse_sequence.hpp"
 
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "intel_gpu/plugin/common_utils.hpp"
+#include "intel_gpu/plugin/program_builder.hpp"
+#include "intel_gpu/primitives/primitive.hpp"
 #include "intel_gpu/primitives/reverse_sequence.hpp"
+#include "openvino/core/except.hpp"
 
 namespace ov::intel_gpu {
 

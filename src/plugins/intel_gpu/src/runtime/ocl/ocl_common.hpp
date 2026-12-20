@@ -5,11 +5,17 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <map>
+#include <sstream>
+#include <string>
 #include <vector>
 
+#include "intel_gpu/runtime/device_info.hpp"
 #include "ocl/ocl_device_detector.hpp"
 #include "ocl_wrapper.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace cldnn {
 namespace ocl {

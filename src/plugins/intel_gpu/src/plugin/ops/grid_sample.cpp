@@ -4,7 +4,10 @@
 
 #include "intel_gpu/primitives/grid_sample.hpp"
 
+#include <memory>
+
 #include "intel_gpu/plugin/program_builder.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/op/grid_sample.hpp"
 
 namespace ov::intel_gpu {

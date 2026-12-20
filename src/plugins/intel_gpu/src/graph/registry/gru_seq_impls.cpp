@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <memory>
+#include <vector>
+
+#include "intel_gpu/primitives/rnn.hpp"
 #include "primitive_inst.h"
 #include "registry.hpp"
-#include "intel_gpu/primitives/rnn.hpp"
+#include "registry/implementation_manager.hpp"
 
 #if OV_GPU_WITH_ONEDNN
     #include "impls/onednn/gru_seq_onednn.hpp"

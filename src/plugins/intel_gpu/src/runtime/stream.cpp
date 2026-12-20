@@ -6,6 +6,9 @@
 
 #include <stdexcept>
 
+#include "intel_gpu/runtime/event.hpp"
+#include "intel_gpu/runtime/execution_config.hpp"
+
 namespace cldnn {
 
 SyncMethods stream::get_expected_sync_method(const ExecutionConfig& config) {

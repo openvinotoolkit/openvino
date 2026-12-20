@@ -2,18 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/runtime/make_tensor.hpp"
-#include "intel_gpu/plugin/remote_context.hpp"
-#include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
-#include "intel_gpu/runtime/memory_caps.hpp"
-#include "intel_gpu/runtime/stream.hpp"
-#include "intel_gpu/runtime/layout.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
-#include <memory>
+
+#include <algorithm>
+#include <cstddef>
 #include <limits>
+#include <memory>
+#include <ostream>
+#include <string>
 #include <utility>
+#include <vector>
+
+#include "intel_gpu/plugin/common_utils.hpp"
+#include "intel_gpu/plugin/remote_context.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/engine.hpp"
+#include "intel_gpu/runtime/format.hpp"
+#include "intel_gpu/runtime/layout.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/memory_caps.hpp"
+#include "intel_gpu/runtime/shape_predictor.hpp"
+#include "intel_gpu/runtime/stream.hpp"
+#include "openvino/core/dimension.hpp"
+#include "openvino/core/except.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/core/strides.hpp"
+#include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/itensor.hpp"
+#include "openvino/runtime/make_tensor.hpp"
+#include "openvino/runtime/so_ptr.hpp"
+#include "variable.hpp"
 
 namespace ov::intel_gpu {
 

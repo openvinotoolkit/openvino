@@ -4,22 +4,29 @@
 
 #pragma once
 
-#include "device.hpp"
-#include "event.hpp"
-#include "kernel.hpp"
-#include "memory_caps.hpp"
-#include "memory_pool.hpp"
-#include "layout.hpp"
-#include "execution_config.hpp"
-#include "engine_configuration.hpp"
-#include "kernel_builder.hpp"
-#include "openvino/runtime/intel_gpu/remote_properties.hpp"
-
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
-#include <utility>
 #include <string>
-#include <atomic>
+#include <utility>
+
+#include "device.hpp"
+#include "engine_configuration.hpp"
+#include "event.hpp"
+#include "execution_config.hpp"
+#include "intel_gpu/runtime/device_info.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/stream.hpp"
+#include "kernel.hpp"
+#include "kernel_builder.hpp"
+#include "layout.hpp"
+#include "memory_caps.hpp"
+#include "memory_pool.hpp"
+#include "openvino/runtime/intel_gpu/remote_properties.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <oneapi/dnnl/dnnl.hpp>

@@ -4,14 +4,16 @@
 
 #pragma once
 
-#include "event.hpp"
-#include "kernel.hpp"
-#include "kernel_args.hpp"
-#include "execution_config.hpp"
-#include "command_recorder.hpp"
-
 #include <memory>
 #include <vector>
+
+#include "command_recorder.hpp"
+#include "event.hpp"
+#include "execution_config.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "kernel.hpp"
+#include "kernel_args.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <oneapi/dnnl/dnnl.hpp>

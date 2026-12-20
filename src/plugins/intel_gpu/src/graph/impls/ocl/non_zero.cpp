@@ -2,13 +2,36 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "primitive_base.hpp"
+#include "intel_gpu/primitives/non_zero.hpp"
 
-#include "non_zero_inst.h"
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <tuple>
+#include <vector>
+
+#include "intel_gpu/graph/kernel_impl_params.hpp"
+#include "intel_gpu/graph/network.hpp"
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/bind.hpp"
+#include "intel_gpu/primitives/implementation_desc.hpp"
+#include "intel_gpu/runtime/event.hpp"
+#include "intel_gpu/runtime/format.hpp"
+#include "intel_gpu/runtime/layout.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "kernel_base.h"
 #include "non_zero/count_nonzero_kernel_ref.h"
 #include "non_zero/count_nonzero_kernel_selector.h"
 #include "non_zero/gather_nonzero_kernel_ref.h"
 #include "non_zero/gather_nonzero_kernel_selector.h"
+#include "non_zero/gather_nonzero_params.h"
+#include "non_zero_inst.h"
+#include "ocl/kernel_selector_helper.h"
+#include "ocl/register.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/type/element_type.hpp"
+#include "primitive_base.hpp"
+#include "registry/implementation_map.hpp"
 
 namespace cldnn {
 namespace ocl {

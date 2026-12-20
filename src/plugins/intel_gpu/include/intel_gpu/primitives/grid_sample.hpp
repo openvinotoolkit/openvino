@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/helpers.hpp"
+#include "intel_gpu/runtime/utils.hpp"
 #include "openvino/op/grid_sample.hpp"
 #include "primitive.hpp"
 

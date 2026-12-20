@@ -4,7 +4,13 @@
 
 #pragma once
 
+#include <cstdint>
+
+#include "common_types.h"
+#include "jitter.h"
+#include "kernel_base.h"
 #include "kernel_base_opencl.h"
+#include "kernel_selector_common.h"
 #include "kernel_selector_params.h"
 
 namespace kernel_selector {

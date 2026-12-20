@@ -3,24 +3,32 @@
 //
 
 #include "intel_gpu/runtime/engine.hpp"
-#include "intel_gpu/runtime/event.hpp"
-#include "intel_gpu/runtime/memory.hpp"
-#include "intel_gpu/runtime/stream.hpp"
-#include "intel_gpu/runtime/device_query.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
 
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/device.hpp"
+#include "intel_gpu/runtime/device_query.hpp"
+#include "intel_gpu/runtime/engine_configuration.hpp"
+#include "intel_gpu/runtime/event.hpp"
+#include "intel_gpu/runtime/format.hpp"
+#include "intel_gpu/runtime/layout.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/memory_caps.hpp"
+#include "intel_gpu/runtime/stream.hpp"
 #include "ocl/ocl_engine_factory.hpp"
+#include "openvino/core/except.hpp"
 #include "ze/ze_engine_factory.hpp"
 #ifdef OV_GPU_WITH_SYCL_RT
 #include "sycl/sycl_engine_factory.hpp"
 #endif  // OV_GPU_WITH_SYCL_RT
 
-#include <string>
-#include <vector>
+#include <algorithm>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
-#include <algorithm>
+#include <string>
+#include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 # ifndef NOMINMAX
