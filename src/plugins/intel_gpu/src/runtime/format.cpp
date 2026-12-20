@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <list>
 #include <utility>
 #include <vector>
@@ -224,17 +225,34 @@ static format_traits_table build_format_traits_table() {
     return table;
 }
 
-static const format_traits_table& get_format_traits_table() {
-    // Function-local static: thread-safe and independent of static initialization order
+// Constant-initialized, so it is safe to read during static initialization of other translation units.
+static std::atomic<const format_traits_table*> format_traits_table_ptr{nullptr};
+
+// Cold path: builds the table once (thread-safe function-local static) and publishes the pointer.
+// Kept out of line so that the hot accessor below has no stack frame, stack protector or guard handling.
+[[gnu::noinline]] static const format_traits_table& init_format_traits_table() {
     static const format_traits_table table = build_format_traits_table();
+    format_traits_table_ptr.store(&table, std::memory_order_release);
     return table;
+}
+
+static inline const format_traits_table& get_format_traits_table() {
+    if (const auto* table = format_traits_table_ptr.load(std::memory_order_acquire); table != nullptr) {
+        return *table;
+    }
+    return init_format_traits_table();
+}
+
+[[noreturn, gnu::noinline, gnu::cold]] static void throw_invalid_format_value(int32_t value) {
+    OPENVINO_THROW("[GPU] Format description is missing in fmt traits for format value ", value);
 }
 
 const format_traits& format::traits(type fmt) {
     const auto& table = get_format_traits_table();
     const auto value = static_cast<int32_t>(fmt);
-    OPENVINO_ASSERT(value >= 0 && static_cast<size_t>(value) < table.size(),
-                    "[GPU] Format description is missing in fmt traits for format value ", value);
+    if (value < 0 || static_cast<size_t>(value) >= table.size()) {
+        throw_invalid_format_value(value);
+    }
     return table[static_cast<size_t>(value)];
 }
 
