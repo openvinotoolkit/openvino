@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <list>
+#include <utility>
 #include <vector>
 
 #include "openvino/core/except.hpp"
@@ -20,7 +21,10 @@
 
 namespace cldnn {
 
-static const std::map<format::type, format_traits> format_traits_map{
+using format_traits_table = std::array<format_traits, static_cast<size_t>(format::format_num)>;
+
+static format_traits_table build_format_traits_table() {
+    const std::vector<std::pair<format::type, format_traits>> entries{
     // B - number of Batch dimensions
     // F - number of Feature dimensions
     // S - number of Spatial dimensions
@@ -143,8 +147,6 @@ static const std::map<format::type, format_traits> format_traits_map{
     FMT_TRAITS(os_is_zyx_isv16_osv16, 1, 1, 3, 0, {0, 1, 2, 3, 4}, "oizyx", "oixyz", {{1, 16}, {0, 16}}, {{1, 16}, {0, 16}}),                         // NOLINT
     FMT_TRAITS(is_os_zyx_isv16_osv16, 1, 1, 3, 0, {1, 0, 2, 3, 4}, "iozyx", "oixyz", {{1, 16}, {0, 16}}, {{1, 16}, {0, 16}}),                         // NOLINT
     FMT_TRAITS(is_os_yx_isv16_osv16, 1, 1, 2, 0, {1, 0, 2, 3}, "ioyx", "oixy", {{1, 16}, {0, 16}}, {{1, 16}, {0, 16}}),                               // NOLINT
-    FMT_TRAITS(os_is_zyx_isa8_osv8_isv4, 1, 1, 3, 0, {0, 1, 2, 3, 4}, "oizyx", "oixyz", {{1, 8}, {0, 8}, {1, 4}}, {{1, 8}, {0, 8}, {1, 4}}),          // NOLINT
-    FMT_TRAITS(os_is_zyx_isa8_osv16_isv4, 1, 1, 3, 0, {0, 1, 2, 3, 4}, "oizyx", "oixyz", {{1, 8}, {0, 16}, {1, 4}}, {{1, 8}, {0, 16}, {1, 4}}),       // NOLINT
     FMT_TRAITS(os_is_yx_isa8_osv8_isv4, 1, 1, 2, 0, {0, 1, 2, 3}, "oiyx", "oixy", {{1, 8}, {0, 8}, {1, 4}}, {{1, 8}, {0, 8}, {1, 4}}),                // NOLINT
     FMT_TRAITS(os_is_zyx_isv8_osv16_isv2, 1, 1, 3, 0, {0, 1, 2, 3, 4}, "oizyx", "oixyz", {{1, 8}, {0, 16}, {1, 2}}, {{1, 8}, {0, 16}, {1, 2}}),       // NOLINT
     FMT_TRAITS(os_zyxi_osv16, 1, 1, 3, 0, {0, 2, 3, 4, 1}, "ozyxi", "oixyz", {{0, 16}}, {{0, 16}}),                                                   // NOLINT
@@ -204,25 +206,36 @@ static const std::map<format::type, format_traits> format_traits_map{
     FMT_TRAITS(giy_xs_os_xsv2_osv8__ao32, 1, 1, 2, 1, {0, 2, 3, 4, 1}, "giyxo", "oixy????g", {{2, 2}, {0, 8}}, {{4, 2}, {1, 8}}),                     // NOLINT
     FMT_TRAITS(giy_xs_os_xsv2_osv16__ao32, 1, 1, 2, 1, {0, 2, 3, 4, 1}, "giyxo", "oixy????g", {{2, 2}, {0, 16}}, {{4, 2}, {1, 16}}),                  // NOLINT
     FMT_TRAITS(is_os_yx_isv16_ternary, 1, 1, 2, 0, {1, 0, 2, 3}, "ioyx", "oixy", {{1, 16}}, {{1, 16}}),                                               // NOLINT
-};
+    };
+
+    // An empty `str` marks a slot without an entry (every real format has a non-empty name)
+    format_traits_table table{};
+    for (const auto& entry : entries) {
+        const auto value = static_cast<int32_t>(entry.first);
+        OPENVINO_ASSERT(value >= 0 && static_cast<size_t>(value) < table.size(),
+                        "[GPU] Format traits entry has an out-of-range format value: ", value);
+        const auto idx = static_cast<size_t>(value);
+        OPENVINO_ASSERT(table[idx].str.empty(), "[GPU] Duplicate format traits entry: ", entry.second.str);
+        table[idx] = entry.second;
+    }
+    for (size_t i = 0; i < table.size(); ++i) {
+        OPENVINO_ASSERT(!table[i].str.empty(), "[GPU] Format description is missing in fmt traits for format value ", i);
+    }
+    return table;
+}
+
+static const format_traits_table& get_format_traits_table() {
+    // Function-local static: thread-safe and independent of static initialization order
+    static const format_traits_table table = build_format_traits_table();
+    return table;
+}
 
 const format_traits& format::traits(type fmt) {
-    // Direct-indexed table (O(1)) instead of std::map lookup (O(log n) with poor cache locality).
-    // Function-local static keeps it safe w.r.t. static initialization order and is thread-safe.
-    static const std::array<const format_traits*, format::format_num> table = [] {
-        std::array<const format_traits*, format::format_num> t{};
-        for (const auto& kv : format_traits_map) {
-            const auto idx = static_cast<size_t>(kv.first);
-            if (idx < t.size()) {
-                t[idx] = &kv.second;
-            }
-        }
-        return t;
-    }();
-
-    const auto idx = static_cast<size_t>(fmt);
-    OPENVINO_ASSERT(idx < table.size() && table[idx] != nullptr, "[GPU] Format description is missing in fmt traits");
-    return *table[idx];
+    const auto& table = get_format_traits_table();
+    const auto value = static_cast<int32_t>(fmt);
+    OPENVINO_ASSERT(value >= 0 && static_cast<size_t>(value) < table.size(),
+                    "[GPU] Format description is missing in fmt traits for format value ", value);
+    return table[static_cast<size_t>(value)];
 }
 
 const format_traits& format::traits() const {
@@ -314,9 +327,10 @@ format format::adjust_to_rank(format fmt, size_t new_rank) {
         align_order(current_order, current_rank, new_rank);
     }
 
-    for (const auto& kv : format_traits_map) {
-        auto candidate_tag = kv.first;
-        auto candidate_traits = kv.second;
+    const auto& traits_table = get_format_traits_table();
+    for (size_t i = 0; i < traits_table.size(); ++i) {
+        const auto candidate_tag = static_cast<format::type>(i);
+        const auto& candidate_traits = traits_table[i];
         auto candidate_order = candidate_traits._order;
         auto candidate_blocking = candidate_traits.block_sizes;
         auto candidate_rank = candidate_traits.order.size();
@@ -369,16 +383,18 @@ format format::find_format(const std::vector<size_t>& order,
                            bool is_image_2d,
                            bool is_winograd,
                            bool is_nv12) {
-    auto is_suitable_traits = [&](const std::pair<format::type, format_traits>& traits) -> bool {
-        return traits.second._order == order && traits.second.block_sizes == block_sizes && format::is_weights_format(traits.first) == is_weights &&
-               format::is_grouped(traits.first) == is_grouped && format::is_image_2d(traits.first) == is_image_2d &&
-               format::is_winograd(traits.first) == is_winograd && format::is_nv12(traits.first) == is_nv12;
+    auto is_suitable_traits = [&](format::type fmt, const format_traits& traits) -> bool {
+        return traits._order == order && traits.block_sizes == block_sizes && format::is_weights_format(fmt) == is_weights &&
+               format::is_grouped(fmt) == is_grouped && format::is_image_2d(fmt) == is_image_2d && format::is_winograd(fmt) == is_winograd &&
+               format::is_nv12(fmt) == is_nv12;
     };
 
     std::vector<format> finded_formats;
-    for (const auto& traits : format_traits_map) {
-        if (is_suitable_traits(traits)) {
-            finded_formats.emplace_back(traits.first);
+    const auto& traits_table = get_format_traits_table();
+    for (size_t i = 0; i < traits_table.size(); ++i) {
+        const auto fmt = static_cast<format::type>(i);
+        if (is_suitable_traits(fmt, traits_table[i])) {
+            finded_formats.emplace_back(fmt);
         }
     }
 
