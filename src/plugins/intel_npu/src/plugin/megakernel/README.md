@@ -55,7 +55,6 @@ flowchart TB
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
 | `StepPlanner` | `step_planner.*` | What the model's pipeline asks of the launches, with no knowledge of a kernel's memory: which kernel a launch takes (`decode_alt`) and what the long-rope switch (`long_rope`) keeps. Host-tested. |
 | `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
-| `LogitsEpilogue` | `logits_epilogue.*` | Turns the logits a kernel wrote into those of the output port: f16 to f32, the check that each is finite, the soft-cap and the cut to the model's vocabulary. Only a function of one logit and a cut-off of the rows: no sampling. |
 | `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
 | `GraphDevice`, `GraphKernel`, `GraphLaunch` | `device/graph_device.hpp` | The device as the path uses it. The NPU implementation is in `device/npu_device.*` (it launches kernels built for the launch ABI `compiler_list_v1`, `device/launch_abi.hpp`); everything above it runs on any implementation (the unit tests use one on the host). |
 | `Manifest` | `manifest/manifest.*` | A strict `model.json` reader (nlohmann/json): whatever the plugin cannot run is refused by the field's name. `parseManifest` runs one parser per section of the file: `target.cpp` (target, status, limits), `resources.cpp` (resources, pools, tables), `pipeline.cpp`, `kernel.cpp` (kernels) and `package_section.cpp` (weights, package files); they share `parse.hpp` and the JSON readers of `json_reader.hpp`. |
@@ -110,8 +109,7 @@ The manifest states, among others:
   `addresses` ([word, resource]) the 64-bit device address of the resource, low word first. The exporter writes them;
   the plugin knows no layer, kind or column.
 - `pipeline`: `prefill_kv_only` (the prefill kernel only fills the state and returns no logits; a Gemma4 prefill stops
-  after the last layer that writes a cache, a package without shared state can set it too), `logit_softcap`
-  (`cap * tanh(x / cap)` on the logits), `decode_alt` (a decode step from position `from` on runs another kernel,
+  after the last layer that writes a cache, a package without shared state can set it too), `decode_alt` (a decode step from position `from` on runs another kernel,
   `stage`) and `long_rope` (a sequence longer than `from` tokens reads the global `table` from the package file `file`:
   the keys are cached after RoPE, so the long table applies from the first position; a request knows its length up
   front and switches before its first token, a conversation that grows past it runs the tokens it holds again, in
@@ -126,6 +124,9 @@ kernels, a staged or one-shot pipeline, a drafter, a partial logits head, pipeli
 refused with the name of the field.
 
 ## Kernel contract: tables and named buffers
+
+The full protocol, with the layer table, the KV directory and the step protocol worked through for Qwen3-4B, is in
+[PROTOCOL.md](PROTOCOL.md).
 
 A model step is one launch. The weights and the state of every layer are addressed through **tables** the manifest gives
 word for word (for the DSL kernels a layer table: a row per layer, its kind id and the device address of every weight
@@ -142,8 +143,9 @@ a buffer of one 16-bit value (`fill_u16`, f16 1.0 for the kernels' `ones`).
   When the prefill kernel only
   fills the state and returns no logits (`prefill_kv_only`), the last token of a step that has the logits goes through
   decode.
-- After a launch every SHAVE's status must be the manifest's `ok`; the first `model_vocab` logits (f16 or f32) go through
-  the `LogitsEpilogue`: converted to float, each finite, then soft-capped if the package says so. A package with a padded
+- After a launch every SHAVE's status must be the manifest's `ok`; the first `model_vocab` logits go to the output port as the
+  kernel wrote them (`logits` is f32 and final, the DSL's `--set logits_f32=1`: a Gemma4 kernel applies its soft cap; a package that declares f16 logits or
+  `pipeline.logit_softcap` is refused) after a check that each is finite. A package with a padded
   head says so (`limits.model_vocab` < `limits.vocab`); the rows past `model_vocab` are not read, and the model's logits
   port must be exactly `model_vocab` wide.
 - A paged KV cache grows as the context does: the pages of every directory are added, zeroed when added, and the
@@ -224,8 +226,7 @@ repository.
 Checks that are not speed: a sequence of 5200 tokens given in two steps (the second runs the first 3000 again with the
 long table) has bit-identical logits to one step; Qwen3.5-4B on `input_ids` gives the token ids of the exporter's
 runner; two sessions of one package give the same token ids as alone, and so do two threads with one request each
-(Qwen3-4B). Before the logits path was one pass, a Gemma4 step spent 1.5 ms in the soft-cap of 262144 logits; it is
-0.14 ms now.
+(Qwen3-4B). Final f32 logits and the soft cap in the kernel's head (one fused pass over each tile) against f16 logits converted and soft-capped by the host (paired A/B, 10 rounds of 100 steps, PTL, tuned kernels): Qwen3-4B 0.105 +- 0.041 ms a step faster, Gemma4-E2B no difference (-0.005 +- 0.062 ms); what is left on the host is the copy and finite check of the logits (73 + 29 us for E2B's 262144, 43 + 16 us for Qwen3's 151936).
 
 Not measured yet: a comparison with NPUW, other platforms.
 
