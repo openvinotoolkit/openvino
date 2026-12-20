@@ -18,6 +18,7 @@
 #include "gguf_writer.hpp"
 #include "helper_ops/gguf_constant.hpp"
 #include "op_test_utils.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
@@ -116,7 +117,7 @@ void GGUFParser::check_file_weight_parity(ov::Core& core, const std::string& dev
     const auto converted = frontend.convert(frontend.load(std::shared_ptr<GgufDecoder>(decoder)));
     const auto preserved = converted->get_results().front()->get_input_node_shared_ptr(0);
     ASSERT_TRUE(ov::is_type<ov::op::internal::GGUFFileWeight>(preserved));
-    ASSERT_EQ(preserved->get_input_element_type(0), ov::element::gguf_q8_0);
+    ASSERT_EQ(preserved->get_input_element_type(0), ov::element::ggufq80);
     const auto projection = std::make_shared<ov::op::v0::MatMul>(input, preserved, false, true);
     projection->set_friendly_name("projection");
     const auto deferred = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
@@ -151,9 +152,9 @@ TEST_F(GGUFParser, AllRecognizedBlockFormatsSurviveDefaultConversion) {
         SCOPED_TRACE(id);
         const auto type = static_cast<GgufTensorType>(id);
         const auto element = gguf_native_element_type(id);
-        ASSERT_TRUE(element.is_gguf_block());
-        ASSERT_EQ(element.block_elem_count(), layout.items_per_block);
-        ASSERT_EQ(element.block_byte_size(), layout.bytes_per_block);
+        ASSERT_TRUE(ov::element::is_gguf_block(element));
+        ASSERT_EQ(ov::element::gguf_block_elem_count(element), layout.items_per_block);
+        ASSERT_EQ(ov::element::gguf_block_byte_size(element), layout.bytes_per_block);
         const ov::Shape shape{1, layout.items_per_block};
         std::vector<uint8_t> bytes(layout.bytes_per_block);
         for (size_t index = 0; index < bytes.size(); ++index)
@@ -196,7 +197,7 @@ TEST_F(GGUFParser, DefaultConversionKeepsFileBackedQ4KConstant) {
     ASSERT_TRUE(ov::is_type<ov::op::internal::GGUFFileWeight>(weight));
     const auto block = ov::as_type_ptr<ov::op::v0::Constant>(weight->get_input_node_shared_ptr(0));
     ASSERT_TRUE(block);
-    EXPECT_EQ(block->get_element_type(), ov::element::gguf_q4_k);
+    EXPECT_EQ(block->get_element_type(), ov::element::ggufq4k);
     EXPECT_EQ(block->get_shape(), (ov::Shape{4, 256}));
     ASSERT_EQ(block->get_byte_size(), bytes.size());
     EXPECT_EQ(std::memcmp(block->get_data_ptr(), bytes.data(), bytes.size()), 0);

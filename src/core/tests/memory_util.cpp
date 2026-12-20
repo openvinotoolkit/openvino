@@ -10,6 +10,7 @@
 #include "common_test_utils/data_utils.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_iterator.hpp"
+#include "openvino/core/type/element_type_info.hpp"
 
 namespace ov::test {
 
@@ -29,12 +30,14 @@ public:
 constexpr auto max_dim = std::numeric_limits<size_t>::max();
 
 TEST(GGUFBlockMemory, q4_k_geometry_and_sizes) {
-    const element::Type type("gguf_q4_k");
-    EXPECT_EQ(type, element::gguf_q4_k);
-    EXPECT_TRUE(type.is_gguf_block());
+    const element::Type type("ggufq4k");
+    EXPECT_EQ(type, element::ggufq4k);
+    EXPECT_EQ(element::Type("GGUFQ4K"), type);
+    EXPECT_EQ(element::Type("GGUF_Q4_K"), type);
+    EXPECT_TRUE(element::is_gguf_block(type));
     EXPECT_FALSE(type.is_integral_number());
-    EXPECT_EQ(type.block_elem_count(), 256);
-    EXPECT_EQ(type.block_byte_size(), 144);
+    EXPECT_EQ(element::gguf_block_elem_count(type), 256);
+    EXPECT_EQ(element::gguf_block_byte_size(type), 144);
     EXPECT_EQ(ov::util::get_memory_size(type, 0), 0);
     EXPECT_EQ(ov::util::get_memory_size(type, 256), 144);
     EXPECT_EQ(ov::util::get_memory_size(type, 257), 288);
@@ -46,15 +49,15 @@ TEST(GGUFBlockMemory, q4_k_geometry_and_sizes) {
 }
 
 TEST(GGUFBlockMemory, q4_k_overflow_boundaries) {
-    const auto type = element::gguf_q4_k;
+    const auto type = element::ggufq4k;
     const auto expected_bytes = (max_dim / 256 + 1) * 144;
     EXPECT_EQ(ov::util::get_memory_size_safe(type, max_dim), std::optional<size_t>(expected_bytes));
     EXPECT_EQ(ov::util::get_memory_size(type, max_dim), expected_bytes);
     EXPECT_EQ(ov::util::get_memory_size_safe(type, Shape{2, max_dim}), std::nullopt);
     EXPECT_ANY_THROW(ov::util::get_elements_capacity(type, max_dim));
-    EXPECT_FALSE(element::f32.is_gguf_block());
-    EXPECT_EQ(element::f32.block_elem_count(), 0);
-    EXPECT_EQ(element::f32.block_byte_size(), 0);
+    EXPECT_FALSE(element::is_gguf_block(element::f32));
+    EXPECT_EQ(element::gguf_block_elem_count(element::f32), 0);
+    EXPECT_EQ(element::gguf_block_byte_size(element::f32), 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(

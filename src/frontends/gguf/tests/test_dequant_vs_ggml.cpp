@@ -267,7 +267,7 @@ TEST(GGUFDequant, FileWeightZeroPointPolicySurvivesCloneAndIRAndChangesCacheHash
     const auto minimum = ov::float16(-0.25f).to_bits();
     std::memcpy(payload.data(), &scale, sizeof(scale));
     std::memcpy(payload.data() + sizeof(scale), &minimum, sizeof(minimum));
-    const auto bytes = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_1, shape, payload.data());
+    const auto bytes = std::make_shared<ov::op::v0::Constant>(ov::element::ggufq41, shape, payload.data());
 
     const auto make_model = [&](bool fractional) {
         const auto weight = std::make_shared<FileWeight>(bytes->output(0),
@@ -318,7 +318,7 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
     for (size_t offset : {0, 2, 176, 178})
         std::memcpy(payload.data() + offset, &scale, sizeof(scale));
 
-    const auto first = std::make_shared<Constant>(ov::element::gguf_q5_k, ov::Shape{1, 256}, payload.data());
+    const auto first = std::make_shared<Constant>(ov::element::ggufq5k, ov::Shape{1, 256}, payload.data());
     const auto second = std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes}, payload.data() + row_bytes);
     const ov::OutputVector fragments{second, first};
     const ov::Tensor data(ov::element::u8, {payload.size()}, payload.data());
@@ -410,7 +410,7 @@ void check_file_weight_query_and_compile(ov::Core& core,
             }
         }
     }
-    auto bytes = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q8_0, weight_shape, payload.data());
+    auto bytes = std::make_shared<ov::op::v0::Constant>(ov::element::ggufq80, weight_shape, payload.data());
     if (npu) {
         using Attribute = ov::WeightlessCacheAttribute;
         bytes->get_rt_info()[Attribute::get_type_info_static()] =
