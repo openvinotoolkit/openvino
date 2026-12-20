@@ -68,6 +68,16 @@ if(ENABLE_ONEDNN_FOR_GPU)
             ov_add_compiler_flags(/WX-)
         endif()
 
+        # oneDNN enables ASM_MASM itself for Intel producer tracing on Windows/X64.
+        # Resolve ml64 here and forward the full path below: without it, the child
+        # configure falls back to the bare "ml64" name whenever the Visual Studio bin
+        # directory is not on PATH at build time, and the generated rules then fail
+        # to launch the assembler. A user-provided CMAKE_ASM_MASM_COMPILER is kept.
+        if(WIN32)
+            find_program(CMAKE_ASM_MASM_COMPILER NAMES ml64 ml64.exe
+                         HINTS "$ENV{VCINSTALLDIR}/bin/Hostx64/x64")
+        endif()
+
         # pass common variables
         # CMAKE_TOOLCHAIN_FILE is always passed: a toolchain such as conan_toolchain.cmake carries
         # Conan's prefix paths and CMakeDeps lookups (e.g. OpenCL) that the oneDNN build needs
@@ -75,6 +85,9 @@ if(ENABLE_ONEDNN_FOR_GPU)
                                CMAKE_VERBOSE_MAKEFILE CMAKE_GENERATOR
                                CMAKE_CXX_COMPILER CMAKE_C_COMPILER
                                CMAKE_CXX_COMPILER_LAUNCHER CMAKE_C_COMPILER_LAUNCHER)
+        if(WIN32 AND CMAKE_ASM_MASM_COMPILER)
+            list(APPEND cmake_vars_to_pass CMAKE_ASM_MASM_COMPILER)
+        endif()
         # pass the target system variables only when cross-compiling:
         # passing CMAKE_SYSTEM_NAME forces CMAKE_CROSSCOMPILING=TRUE in the oneDNN build
         if(CMAKE_CROSSCOMPILING)
