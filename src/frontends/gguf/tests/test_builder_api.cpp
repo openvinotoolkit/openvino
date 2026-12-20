@@ -23,6 +23,7 @@
 #include "openvino/frontend/gguf/make_stateful.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/core.hpp"
 #include "projector.hpp"
@@ -591,6 +592,17 @@ TEST(GGUFBuilderAPI, Glm5NextKeepsOneSequenceThroughStatefulAdaptation) {
         const auto definition = registry.find(env.context.metadata);
         ASSERT_TRUE(definition);
         const auto model = convert(definition->factory(env.context)->build());
+        // The indexer and KDA each use one joint projection including their narrower third output.
+        std::vector<std::vector<int64_t>> groups;
+        for (const auto& node : model->get_ops()) {
+            if (ov::is_type<ov::op::v1::VariadicSplit>(node) && node->get_output_size() == 3) {
+                const auto lengths = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(2));
+                ASSERT_TRUE(lengths);
+                groups.push_back(lengths->cast_vector<int64_t>());
+            }
+        }
+        std::sort(groups.begin(), groups.end());
+        EXPECT_EQ(groups, (std::vector<std::vector<int64_t>>{{8, 8, 2}, {8, 8, 4}}));
         EXPECT_EQ(calls["GGML_OP_DSV4_HC_PRE"], 4u);
         EXPECT_EQ(calls["GGML_OP_DSV4_HC_POST"], 4u);
         EXPECT_EQ(calls["GGML_OP_GATED_DELTA_NET"], 1u);

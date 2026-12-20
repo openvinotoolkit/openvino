@@ -17,6 +17,7 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/squeeze.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -72,9 +73,19 @@ void place_dynamic_token_axis(std::vector<int64_t>& tgt, const ov::PartialShape&
 OutputVector translate_view(const NodeContext& context) {
     num_inputs_check(context, 1, 2);
 
-    // op_case 106 (builder): expose [..., G, W] as G views of shape [..., W].
+    // op_case 106 (builder): recover projections in the order their weights were concatenated.
     if (context.get_op_case() == 106) {
         const auto input = context.get_input(0);
+        const auto widths = context.get_attribute<std::vector<int64_t>>("projection_widths", {});
+        if (!widths.empty()) {
+            const auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {-1});
+            const auto lengths = ov::op::v0::Constant::create(ov::element::i64, {widths.size()}, widths);
+            const auto split = std::make_shared<ov::op::v1::VariadicSplit>(input, axis, lengths);
+            split->set_friendly_name("projection_split_" + context.get_name());
+            return split->outputs();
+        }
+
+        // Equal widths use the existing [..., G, W] layout.
         const auto& shape = input.get_partial_shape();
         FRONT_END_OP_CONVERSION_CHECK(
             shape.rank().is_static() && shape.size() >= 2 && shape[-2].is_static() && shape[-2].get_length() > 0,

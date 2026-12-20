@@ -15,6 +15,8 @@
 #include "node_context.hpp"
 #include "op_table.hpp"
 #include "op_test_utils.hpp"
+#include "openvino/core/type/bfloat16.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
@@ -543,9 +545,15 @@ TEST(GGUFSharedLinearInputs, GeGLUQ4KRankFourPreservesBatchesAndTokens) {
 }
 
 TEST(GGUFSharedLinearInputs, GroupedProjectionsRespectConvertersAndOutputOrder) {
-    const std::vector<std::string> weights{"a.weight", "b.weight", "c.weight"};
-    const std::vector<std::string> names{"a", "b", "c"};
-    for (const size_t middle : {2, 4}) {
+    const auto check = [](const std::vector<size_t>& widths, auto value) {
+        using T = decltype(value);
+        SCOPED_TRACE(ov::element::from<T>().get_type_name());
+        SCOPED_TRACE(::testing::PrintToString(widths));
+        std::vector<std::string> weights, names;
+        for (size_t i = 0; i < widths.size(); ++i) {
+            names.push_back("projection" + std::to_string(i));
+            weights.push_back(names.back() + ".weight");
+        }
         GgufWeightTable table;
         auto translators = get_supported_ops();
         size_t calls = 0;
@@ -556,13 +564,13 @@ TEST(GGUFSharedLinearInputs, GroupedProjectionsRespectConvertersAndOutputOrder) 
         GraphEmitter emitter(table, "glm5next", &translators);
         const auto x = emitter.add_input("x", ov::element::f32, {2, 1, -1, 8});
         for (size_t i = 0; i < weights.size(); ++i) {
-            ov::Tensor data(ov::element::f32, {i == 1 ? middle : 4, 8});
+            ov::Tensor data(ov::element::from<T>(), {widths[i], 8});
             for (size_t j = 0; j < data.get_size(); ++j)
-                data.data<float>()[j] = static_cast<float>(i * 32 + j) / 16.f;
+                data.data<T>()[j] = T(static_cast<float>(i * 32 + j) / 16.f);
             table[weights[i]] = data;
         }
         blocks::grouped_projections(emitter, weights, "x", names);
-        EXPECT_EQ(calls, middle == 4 ? 1u : 2u);
+        EXPECT_EQ(calls, 1u);
         ov::OutputVector results;
         for (size_t i = 0; i < names.size(); ++i) {
             results.push_back(emitter.value(names[i]));
@@ -577,7 +585,7 @@ TEST(GGUFSharedLinearInputs, GroupedProjectionsRespectConvertersAndOutputOrder) 
                 input.data<float>()[i] = (static_cast<int>(i % 11) - 5) / 4.f;
             ov::TensorVector outputs;
             for (size_t i = 0; i < results.size(); ++i)
-                outputs.emplace_back(ov::element::f32, ov::Shape{2, 1, tokens, i / 2 == 1 ? middle : 4});
+                outputs.emplace_back(ov::element::f32, ov::Shape{2, 1, tokens, widths[i / 2]});
             ASSERT_TRUE(model->evaluate(outputs, {input}));
             for (size_t i = 0; i < outputs.size(); i += 2) {
                 ASSERT_EQ(outputs[i].get_shape(), outputs[i + 1].get_shape());
@@ -585,17 +593,24 @@ TEST(GGUFSharedLinearInputs, GroupedProjectionsRespectConvertersAndOutputOrder) 
                     EXPECT_FLOAT_EQ(outputs[i].data<float>()[j], outputs[i + 1].data<float>()[j]);
             }
         }
-    }
+    };
+    check({4, 4, 4}, 0.f);
+    check({4, 2, 4}, 0.f);
+    check({256, 64}, 0.f);
+    check({2, 5, 3}, 0.f);
+    check({4}, 0.f);
+    check({256, 64}, ov::float16{});
+    check({256, 64}, ov::bfloat16{});
 }
 
 TEST(GGUFSharedLinearInputs, IncompatibleProjectionsUseSeparateConverters) {
     const std::vector<std::string> weights{"a.weight", "b.weight"};
-    for (const std::string mode : {"quantized", "mixed", "width", "hadamard", "different_rows"}) {
+    for (const std::string mode : {"quantized", "mixed", "width", "hadamard"}) {
         SCOPED_TRACE(mode);
         GgufWeightTable table;
         table[weights[0]] = ov::Tensor(ov::element::f32, {4, 256});
-        table[weights[1]] = ov::Tensor(mode == "mixed" ? ov::element::f16 : ov::element::f32,
-                                       {mode == "different_rows" ? 2u : 4u, mode == "width" ? 128u : 256u});
+        table[weights[1]] =
+            ov::Tensor(mode == "mixed" ? ov::element::f16 : ov::element::f32, {4u, mode == "width" ? 128u : 256u});
         if (mode == "quantized") {
             auto& w = table[weights[1]];
             w.qtype = GGUF_TYPE_Q4_K;

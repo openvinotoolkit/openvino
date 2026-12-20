@@ -110,47 +110,38 @@ void grouped_projections(GraphEmitter& e,
     };
     const auto type = e.weight_qtype(weights.front());
     const auto& shape = e.weight_shape(weights.front());
-    const bool compatible = !e.has_hadamard() &&
-                            (type == GGUF_TYPE_F32 || type == GGUF_TYPE_F16 || type == GGUF_TYPE_BF16) &&
-                            shape.size() == 2 && std::all_of(weights.begin(), weights.end(), [&](const auto& name) {
-                                const auto& other = e.weight_shape(name);
-                                return e.weight_qtype(name) == type && other.size() == 2 && other[1] == shape[1];
-                            });
-    int64_t width = 0;
-    if (compatible) {
-        for (const auto& weight : weights)
-            width = std::max(width, e.weight_rows(weight));
-    }
-    const auto widest = [&](const std::string& w) {
-        return e.weight_rows(w) == width;
-    };
-    if (width == 0 || std::count_if(weights.begin(), weights.end(), widest) < 2) {
+    const bool compatible =
+        !e.has_hadamard() && (type == GGUF_TYPE_F32 || type == GGUF_TYPE_F16 || type == GGUF_TYPE_BF16) &&
+        shape.size() == 2 && std::all_of(weights.begin(), weights.end(), [&](const auto& name) {
+            const auto& other = e.weight_shape(name);
+            return e.weight_qtype(name) == type && other.size() == 2 && other[0] > 0 && other[1] == shape[1];
+        });
+    if (!compatible || weights.size() == 1) {
         for (size_t i = 0; i < weights.size(); ++i)
             project(i);
         return;
     }
-    std::vector<std::string> rows, names;
-    for (size_t i = 0; i < weights.size(); ++i) {
-        if (widest(weights[i])) {
-            rows.push_back(weights[i]);
-            names.push_back(outputs[i]);
-        } else {
-            project(i);
-        }
-    }
-    const auto prefix = names.front() + "_joint";
-    const auto weight = concat_weight_rows(e, prefix + ".weight", rows);
+
+    const auto prefix = outputs.front() + "_joint";
+    const auto weight = concat_weight_rows(e, prefix + ".weight", weights);
     const auto joint = e.add_op("GGML_OP_MUL_MAT", prefix, {weight, input});
+    const std::vector<std::string> extra_outputs(outputs.begin() + 1, outputs.end());
+    std::vector<int64_t> widths;
+    for (const auto& w : weights)
+        widths.push_back(e.weight_rows(w));
+    const auto width = widths.front();
+    if (!std::all_of(widths.begin(), widths.end(), [width](int64_t w) {
+            return w == width;
+        })) {
+        e.add_op("GGML_OP_VIEW", outputs.front(), {joint}, 106, {{"projection_widths", widths}}, extra_outputs);
+        return;
+    }
+
     const auto rank = e.value(joint).get_partial_shape().rank().get_length();
     std::vector<int64_t> target(rank - 1, 0);
-    target.insert(target.end(), {static_cast<int64_t>(rows.size()), width});
+    target.insert(target.end(), {static_cast<int64_t>(weights.size()), width});
     const auto grouped = reshape(e, joint, std::move(target), prefix + "_grouped");
-    e.add_op("GGML_OP_VIEW",
-             names.front(),
-             {grouped},
-             106,
-             {},
-             std::vector<std::string>(names.begin() + 1, names.end()));
+    e.add_op("GGML_OP_VIEW", outputs.front(), {grouped}, 106, {}, extra_outputs);
 }
 
 }  // namespace ov::frontend::gguf::blocks
