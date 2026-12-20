@@ -23,20 +23,21 @@
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/system_conf.hpp"
 
-#if (defined(OPENVINO_ARCH_ARM64) && defined(__linux__))
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    include <oneapi/dnnl/dnnl.hpp>
+#endif
+
+#if defined(OPENVINO_ARCH_ARM64) && defined(__linux__)
 #    include "cpu/aarch64/cpu_isa_traits.hpp"
 #else
-#    if !defined(OPENVINO_ARCH_RISCV64)
-#        include <oneapi/dnnl/dnnl.hpp>
-
-#        include "onednn/dnnl.h"
-#    endif
+#    include "onednn/dnnl.h"
 #    include "openvino/runtime/performance_heuristics.hpp"
 #endif
 #include "cpu_map_scheduling.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
+#include "openvino/util/log.hpp"
 #include "transformations/utils/utils.hpp"
 #include "utils/general_utils.h"
 
@@ -52,11 +53,6 @@ namespace ThreadPreferenceConstants {
 
 [[maybe_unused]] constexpr int INT8_EFFICIENCY_THRESHOLD = 4;
 [[maybe_unused]] constexpr int FP32_EFFICIENCY_THRESHOLD = 2;
-
-[[maybe_unused]] constexpr float ISA_THRESHOLD_SSE41 = 0.5F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_AVX2 = 1.0F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_VNNI = 2.0F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_AMX = 4.0F;
 
 [[maybe_unused]] constexpr float MEM_TOLERANCE_VERY_HIGH = 50.0F;
 [[maybe_unused]] constexpr float MEM_TOLERANCE_HIGH = 4.5F;
@@ -81,6 +77,8 @@ namespace ThreadPreferenceConstants {
 [[maybe_unused]] constexpr float ADD_RATIO_AUTO_VISION = 0.25F;
 [[maybe_unused]] constexpr float CONV_MEM_LIMITED_RATIO_AUTO_RESIDUAL_VISION = 0.3F;
 [[maybe_unused]] constexpr float ADD_RATIO_AUTO_RESIDUAL_VISION = 0.4F;
+[[maybe_unused]] constexpr float CONV_MEM_LIMITED_RATIO_STATIC_LOW_COMPUTE = 0.4F;
+[[maybe_unused]] constexpr float ADD_RATIO_STATIC_LOW_PRESSURE = 0.2F;
 
 [[maybe_unused]] constexpr float GEMM_RATIO_HIGH = 0.14F;
 [[maybe_unused]] constexpr float GEMM_RATIO_LOW = 0.05F;
@@ -105,8 +103,6 @@ namespace ThreadPreferenceConstants {
 
 }  // namespace ThreadPreferenceConstants
 
-namespace {
-
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 float get_isa_threshold_multiplier(dnnl::cpu_isa isa) {
     using namespace ThreadPreferenceConstants;
@@ -121,12 +117,16 @@ float get_isa_threshold_multiplier(dnnl::cpu_isa isa) {
     case dnnl::cpu_isa::avx2_vnni_2:
         return ISA_THRESHOLD_VNNI;
     case dnnl::cpu_isa::avx512_core_amx:
+    case dnnl::cpu_isa::avx512_core_amx_fp16:
+    case dnnl::cpu_isa::avx10_2_amx_2:
         return ISA_THRESHOLD_AMX;
     default:
         return ISA_THRESHOLD_AVX2;
     }
 }
 #endif
+
+namespace {
 
 bool should_use_all_cores_for_latency(int main_cores, int efficient_cores, bool int8_intensive) {
     using namespace ThreadPreferenceConstants;
@@ -163,6 +163,13 @@ bool is_main_core_case_4(const ov::MemBandwidthPressure& tolerance) {
     using namespace ThreadPreferenceConstants;
     return tolerance.ratio_mem_limited_convs > 0.0F && tolerance.ratio_compute_convs > 0.0F &&
            static_cast<float>(tolerance.total_light_convs) > CONV_RATIO_LOW * static_cast<float>(tolerance.total_convs);
+}
+
+bool is_main_core_light_fp_low_memory_pressure_profile(const ov::MemBandwidthPressure& tolerance) {
+    using namespace ThreadPreferenceConstants;
+    return tolerance.total_convs > 0 && is_main_core_case_3(tolerance) && tolerance.ratio_mem_limited_gemms == 0.0F &&
+           tolerance.ratio_mem_limited_adds == 0.0F && tolerance.max_mem_tolerance >= MEM_TOLERANCE_HIGH &&
+           tolerance.max_mem_tolerance < ov::MemBandwidthPressure::UNKNOWN;
 }
 
 bool is_static_partitioner_case_1(const ov::MemBandwidthPressure& tolerance) {
@@ -223,6 +230,24 @@ bool is_static_partitioner_case_5(const ov::MemBandwidthPressure& tolerance) {
            tolerance.ratio_compute_convs == 1.0F && tolerance.ratio_mem_limited_adds == 1.0F &&
            static_cast<float>(tolerance.total_heavy_convs) >
                CONV_RATIO_ULTRA_LOW * static_cast<float>(tolerance.total_nodes);
+}
+
+bool is_static_partitioner_low_compute_low_add_pressure_profile(const ov::MemBandwidthPressure& tolerance) {
+    using namespace ThreadPreferenceConstants;
+    return tolerance.total_convs > 0 && tolerance.ratio_compute_convs < CONV_RATIO_ULTRA_LOW &&
+           tolerance.ratio_mem_limited_convs < CONV_MEM_LIMITED_RATIO_STATIC_LOW_COMPUTE &&
+           tolerance.ratio_mem_limited_adds < ADD_RATIO_STATIC_LOW_PRESSURE &&
+           tolerance.ratio_mem_limited_gemms == 0.0F && tolerance.max_mem_tolerance >= MEM_TOLERANCE_VERY_LOW &&
+           tolerance.total_heavy_convs == 0;
+}
+
+bool is_static_partitioner_light_gemm_dominant_profile(const ov::MemBandwidthPressure& tolerance) {
+    using namespace ThreadPreferenceConstants;
+    return tolerance.total_convs > 0 && tolerance.ratio_compute_convs == 1.0F &&
+           tolerance.ratio_mem_limited_convs == 0.0F && tolerance.ratio_mem_limited_gemms == 0.0F &&
+           tolerance.ratio_mem_limited_adds < ADD_RATIO_STATIC_LOW_PRESSURE &&
+           tolerance.max_mem_tolerance >= MEM_TOLERANCE_HIGH && tolerance.total_heavy_convs == 0 &&
+           tolerance.total_light_gemms == tolerance.total_gemms && tolerance.total_light_gemms >= tolerance.total_convs;
 }
 
 bool is_all_core_auto_case(const ov::MemBandwidthPressure& tolerance) {
@@ -289,6 +314,15 @@ bool is_all_core_auto_case_low_tolerance_zero_adds_profile(const ov::MemBandwidt
            tolerance.ratio_mem_limited_convs <= CONV_RATIO_ULTRA_LOW && tolerance.total_gemms == 0;
 }
 
+bool is_all_core_auto_case_high_tolerance_non_light_conv_profile(const ov::MemBandwidthPressure& tolerance) {
+    using namespace ThreadPreferenceConstants;
+    return tolerance.total_convs > 0 && tolerance.total_light_convs == 0 && tolerance.ratio_compute_convs > 0.0F &&
+           tolerance.ratio_compute_convs < 1.0F && tolerance.ratio_mem_limited_convs == 0.0F &&
+           tolerance.ratio_mem_limited_gemms == 0.0F && tolerance.ratio_mem_limited_adds == 0.0F &&
+           tolerance.max_mem_tolerance >= MEM_TOLERANCE_HIGH &&
+           tolerance.max_mem_tolerance < ov::MemBandwidthPressure::UNKNOWN;
+}
+
 void determine_tbb_partitioner_and_threads(Config& config,
                                            const std::vector<std::vector<int>>& proc_type_table,
                                            const ov::MemBandwidthPressure& tolerance,
@@ -313,11 +347,18 @@ void determine_tbb_partitioner_and_threads(Config& config,
         }
     }
 
+    if (has_lp_ecores && !int8_intensive && is_main_core_light_fp_low_memory_pressure_profile(tolerance)) {
+        config.modelPreferThreadsLatency = proc_type_table[0][MAIN_CORE_PROC];
+        config.tbbPartitioner = TbbPartitioner::STATIC;
+        return;
+    }
+
     if (has_lp_ecores && (is_all_core_auto_case_high_lp_share_relaxed_profile(tolerance, lp_ecore_share) ||
                           is_all_core_auto_case_high_lp_share_vision_profile(tolerance, lp_ecore_share) ||
                           is_all_core_auto_case_high_lp_share_residual_vision_profile(tolerance, lp_ecore_share) ||
                           is_all_core_auto_case_low_tolerance_dense_conv_profile(tolerance) ||
                           is_all_core_auto_case_low_tolerance_zero_adds_profile(tolerance) ||
+                          (!int8_intensive && is_all_core_auto_case_high_tolerance_non_light_conv_profile(tolerance)) ||
                           (is_all_core_auto_case(tolerance) &&
                            !is_all_core_auto_case_small_conv_exclusion_profile(tolerance, lp_ecore_share)))) {
         config.modelPreferThreadsLatency = proc_type_table[0][MAIN_CORE_PROC] +
@@ -336,7 +377,9 @@ void determine_tbb_partitioner_and_threads(Config& config,
     bool static_case_5 = has_lp_ecores && is_static_partitioner_case_5(tolerance);
 
     if (is_static_partitioner_case_1(tolerance) || is_static_partitioner_case_2(tolerance) || static_case_3 ||
-        static_case_4 || static_case_5) {
+        static_case_4 || static_case_5 ||
+        (has_lp_ecores && (is_static_partitioner_low_compute_low_add_pressure_profile(tolerance) ||
+                           is_static_partitioner_light_gemm_dominant_profile(tolerance)))) {
         config.tbbPartitioner = TbbPartitioner::STATIC;
     } else {
         config.tbbPartitioner = TbbPartitioner::AUTO;
@@ -1140,6 +1183,27 @@ static void configure_arm64_linux_threads(Config& config,
 }
 #endif
 
+#if defined(OPENVINO_ARCH_ARM64) && defined(_WIN32)
+void configure_arm64_win_threads(Config& config,
+                                 const std::vector<std::vector<int>>& proc_type_table,
+                                 bool int8_intensive,
+                                 bool is_LLM) {
+    using namespace ThreadPreferenceConstants;
+    config.modelPreferThreadsThroughput = ARM64_THREADS_DEFAULT;
+
+    const int main_cores = proc_type_table[0][MAIN_CORE_PROC];
+    const int efficient_cores = proc_type_table[0][EFFICIENT_CORE_PROC];
+
+    bool use_all_cores = should_use_all_cores_for_latency(main_cores, efficient_cores, int8_intensive);
+
+    if (use_all_cores && (!is_LLM || should_use_ecores_for_llm(efficient_cores, main_cores))) {
+        config.modelPreferThreadsLatency = main_cores + efficient_cores;
+    } else {
+        config.modelPreferThreadsLatency = main_cores;
+    }
+}
+#endif
+
 #if defined(OPENVINO_ARCH_ARM) && defined(__linux__)
 void configure_arm_linux_threads(Config& config,
                                  const std::vector<std::vector<int>>& proc_type_table,
@@ -1221,13 +1285,14 @@ void configure_x86_hybrid_threads(Config& config,
                                   const std::vector<std::vector<int>>& proc_type_table,
                                   const ov::MemBandwidthPressure& tolerance,
                                   bool int8_intensive,
-                                  bool is_LLM) {
+                                  bool is_LLM,
+                                  bool has_blocked_cores) {
     const int main_cores = proc_type_table[0][MAIN_CORE_PROC];
     const int efficient_cores = proc_type_table[0][EFFICIENT_CORE_PROC];
     const int lp_efficient_cores = proc_type_table[0][LP_EFFICIENT_CORE_PROC];
 
     const bool is_hybrid_applicable = (main_cores < config.threads || config.threads == 0) &&
-                                      (ov::get_number_of_blocked_cores() != 0 || lp_efficient_cores > 0) &&
+                                      (has_blocked_cores || lp_efficient_cores > 0) &&
                                       efficient_cores <= 2 * main_cores;
 
     if (is_hybrid_applicable) {
@@ -1321,6 +1386,9 @@ int get_model_prefer_threads(const int num_streams,
 #if defined(OPENVINO_ARCH_ARM64) && defined(__linux__)
         configure_arm64_linux_threads(config, proc_type_table, int8_intensive, is_LLM);
         (void)isaSpecificThreshold;
+#elif defined(OPENVINO_ARCH_ARM64) && defined(_WIN32)
+        configure_arm64_win_threads(config, proc_type_table, int8_intensive, is_LLM);
+        (void)isaSpecificThreshold;
 #else
 
         if (isaSpecificThreshold == -1) {
@@ -1332,13 +1400,7 @@ int get_model_prefer_threads(const int num_streams,
         }
 
         const float memThresholdAssumeLimitedForISA = ov::MemBandwidthPressure::LIMITED / isaSpecificThreshold;
-#    if defined(OPENVINO_ARCH_RISCV64)
-        // oneDNN C++ API (dnnl::utils::get_cache_size) is not available on RISC-V;
-        // use a fallback value for L2 cache size.
-        const float L2_cache_size = 1.0F;
-#    else
         const auto L2_cache_size = static_cast<float>(dnnl::utils::get_cache_size(2 /*level*/, true /*per core */));
-#    endif
         ov::MemBandwidthPressure networkToleranceForLowCache =
             ov::mem_bandwidth_pressure_tolerance(model,
                                                  L2_cache_size,
@@ -1363,7 +1425,12 @@ int get_model_prefer_threads(const int num_streams,
         const int lp_efficient_cores = proc_type_table[0][LP_EFFICIENT_CORE_PROC];
 
         if (efficient_cores > 0 && main_cores > 0) {
-            configure_x86_hybrid_threads(config, proc_type_table, networkToleranceForLowCache, int8_intensive, is_LLM);
+            configure_x86_hybrid_threads(config,
+                                         proc_type_table,
+                                         networkToleranceForLowCache,
+                                         int8_intensive,
+                                         is_LLM,
+                                         ov::get_number_of_blocked_cores() != 0);
         } else if (efficient_cores == 0 && main_cores * 2 <= lp_efficient_cores) {
             configure_x86_hybrid_lp_threads(config, proc_type_table, networkToleranceForLowCache);
         } else {
@@ -1386,6 +1453,85 @@ int get_model_prefer_threads(const int num_streams,
     }
 
     return config.modelPreferThreads;
+}
+
+bool is_caller_thread_sync_candidate(const Config& config) {
+    return config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests &&
+           config.modelDistributionPolicy.find(ov::hint::ModelDistributionPolicy::TENSOR_PARALLEL) ==
+               config.modelDistributionPolicy.end();
+}
+
+// Planner thread budget for caller-thread sync, so get_streams_info_table() natively emits 1-thread streams with
+// accurate PROC_TYPE / NUMA / socket ids and the full stream count (no post-hoc rewriting of multi-thread rows).
+static int get_caller_thread_sync_planner_threads(const Config& config) {
+    const bool latency_mode = (!config.streamsChanged && config.hintPerfMode == ov::hint::PerformanceMode::LATENCY) ||
+                              (config.streamsChanged && config.streams == 1);
+    if (latency_mode) {
+        return MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+    }
+    if (config.streamsChanged && config.streams > 0) {
+        int threads = config.streams * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        if (config.hintNumRequests > 0) {
+            threads =
+                std::min(threads, static_cast<int>(config.hintNumRequests) * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM);
+        }
+        return config.threads > 0 ? std::min(threads, config.threads) : threads;
+    }
+    // THROUGHPUT without explicit streams: model_prefer_threads = 1 makes the planner size the stream count. The
+    // planner spreads all threads over num_requests streams, which force_single_thread_per_stream() would split back
+    // into one stream per thread, so the request hint must cap the thread budget as well.
+    if (config.hintNumRequests > 0) {
+        const int threads = static_cast<int>(config.hintNumRequests) * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        return config.threads > 0 ? std::min(config.threads, threads) : threads;
+    }
+    return config.threads;
+}
+
+// Splits every stream into MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM-thread streams on the same cores. The planner
+// already emits 1-thread rows for most topologies; this covers the rest (e.g. hybrid E-core pairs) without dropping
+// cores or leaving an orphaned ALL_PROC parent: a mixed stream is replaced by its per-core-type child rows, so
+// PROC_TYPE / NUMA / socket ids stay accurate for core-type selection and CPU reservation.
+static void force_single_thread_per_stream(std::vector<std::vector<int>>& streams_info_table) {
+    std::vector<std::vector<int>> result;
+    result.reserve(streams_info_table.size());
+    auto add_rows = [&](const std::vector<int>& row, const int num_streams) {
+        auto out = row;
+        out[NUMBER_OF_STREAMS] = num_streams * row[THREADS_PER_STREAM] / MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        out[THREADS_PER_STREAM] = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        if (out[NUMBER_OF_STREAMS] > 0) {
+            result.push_back(std::move(out));
+        }
+    };
+    for (size_t i = 0; i < streams_info_table.size(); i++) {
+        const auto& row = streams_info_table[i];
+        if (row[NUMBER_OF_STREAMS] <= 0) {
+            continue;  // child rows are handled with their parent; sub-streams never reach caller-thread mode
+        }
+        const bool has_children =
+            i + 1 < streams_info_table.size() && streams_info_table[i + 1][NUMBER_OF_STREAMS] == 0;
+        if (!has_children) {
+            add_rows(row, row[NUMBER_OF_STREAMS]);
+            continue;
+        }
+        for (size_t j = i + 1; j < streams_info_table.size() && streams_info_table[j][NUMBER_OF_STREAMS] == 0; j++) {
+            add_rows(streams_info_table[j], row[NUMBER_OF_STREAMS]);
+        }
+    }
+    streams_info_table = std::move(result);
+}
+
+// Rejects explicit ov::hint::enable_cpu_pinning(true) under caller-thread sync and forces pinning off, so no
+// later planner step (e.g. check_cpu_pinning() with enable_cpu_reservation) can re-enable it.
+static void resolve_caller_thread_sync_pinning(Config& config) {
+    OPENVINO_ASSERT(!config.changedCpuPinning || !config.enableCpuPinning,
+                    "ov::intel_cpu::multi_app_thread_sync_execution(true) cannot be used together with "
+                    "ov::hint::enable_cpu_pinning(true). Running inference on the calling application thread "
+                    "while CPU pinning is enabled silently changes that thread's CPU affinity. Remove "
+                    "ov::hint::enable_cpu_pinning(true) or set it to false.");
+    // Pinning would change the caller thread's affinity.
+    config.enableCpuPinning = false;
+    OPENVINO_INFO("[CPU] ov::hint::enable_cpu_pinning resolved to false because "
+                  "ov::intel_cpu::multi_app_thread_sync_execution(true) runs inference on application threads.");
 }
 
 std::vector<std::vector<int>> generate_stream_info(const int streams,
@@ -1413,9 +1559,17 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
     }
     OPENVINO_ASSERT(!proc_type_table.empty() && proc_type_table[0][ALL_PROC] != 0,
                     "proc_type_table is empty. No valid CPU resources available!");
+    // One decision for planning and execution. Sub-streams only exist with the TENSOR_PARALLEL policy, which the
+    // candidate gate excludes, so the plan below never needs a sub-stream fallback.
+    const bool run_sync_in_caller_thread = is_caller_thread_sync_candidate(config);
+    int planner_threads = config.threads;
+    if (run_sync_in_caller_thread) {
+        planner_threads = get_caller_thread_sync_planner_threads(config);
+        model_prefer_threads = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+    }
     auto streams_info_table = get_streams_info_table(config.streams,
                                                      config.streamsChanged,
-                                                     config.threads,
+                                                     planner_threads,
                                                      config.hintNumRequests,
                                                      model_prefer_threads,
                                                      config.enableTensorParallel,
@@ -1431,21 +1585,41 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
             get_streams_rank_table(streams_info_table, config.streamsRankLevel, config.numSubStreams);
     }
 
-    config.enableCpuPinning = check_cpu_pinning(config.enableCpuPinning,
-                                                config.changedCpuPinning,
-                                                config.enableCpuReservation,
-                                                streams_info_table);
+    OPENVINO_ASSERT(!run_sync_in_caller_thread || std::none_of(streams_info_table.begin(),
+                                                               streams_info_table.end(),
+                                                               [](const auto& row) {
+                                                                   return row[NUMBER_OF_STREAMS] < 0;
+                                                               }),
+                    "Caller-thread sync stream plan must not contain sub-streams");
 
-    config.streamExecutorConfig = IStreamsExecutor::Config{"CPUStreamsExecutor",
-                                                           config.streams,
-                                                           config.threadsPerStream,
-                                                           ov::hint::SchedulingCoreType::ANY_CORE,
-                                                           config.enableCpuReservation,
-                                                           config.enableCpuPinning,
-                                                           true,
-                                                           std::move(streams_info_table),
-                                                           {},
-                                                           false};
+    // check_cpu_pinning() is skipped entirely under caller-thread sync: it returns true whenever pinning was not set
+    // explicitly (and enable_cpu_reservation bypasses its hybrid-core exception), which would undo the decision.
+    if (run_sync_in_caller_thread) {
+        resolve_caller_thread_sync_pinning(config);
+    } else {
+        config.enableCpuPinning = check_cpu_pinning(config.enableCpuPinning,
+                                                    config.changedCpuPinning,
+                                                    config.enableCpuReservation,
+                                                    streams_info_table,
+                                                    proc_type_table);
+    }
+
+    if (run_sync_in_caller_thread) {
+        force_single_thread_per_stream(streams_info_table);
+        config.threadsPerStream = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+    }
+
+    config.streamExecutorConfig =
+        IStreamsExecutor::Config{run_sync_in_caller_thread ? CALLER_THREAD_STREAMS_EXECUTOR_NAME : "CPUStreamsExecutor",
+                                 config.streams,
+                                 config.threadsPerStream,
+                                 ov::hint::SchedulingCoreType::ANY_CORE,
+                                 config.enableCpuReservation,
+                                 config.enableCpuPinning,
+                                 true,
+                                 std::move(streams_info_table),
+                                 {},
+                                 false};
     return proc_type_table;
 }
 

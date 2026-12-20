@@ -17,8 +17,8 @@ namespace ov::intel_cpu {
 
 class HsmReaderHandler final : public runtime::hsm::ISectionReaderHandler {
 public:
-    /// @p source_blob keeps the memory behind the sections alive. Pass it when the Reader was opened over a buffer,
-    /// so the sections are mapped from it instead of copied.
+    /// @p source_blob keeps the memory behind the weights alive. Pass it when the Reader was opened over a buffer, so
+    /// the weights are mapped from it instead of copied. The model section is mapped without owning that buffer.
     explicit HsmReaderHandler(std::shared_ptr<ov::AlignedBuffer> source_blob = {});
 
     bool handle_section(const runtime::hsm::ManifestEntry& entry, const runtime::hsm::Section& section) override;

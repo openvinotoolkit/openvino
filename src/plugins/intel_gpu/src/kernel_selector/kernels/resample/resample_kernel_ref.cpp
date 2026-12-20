@@ -35,6 +35,7 @@ ParamsKey ResampleKernelRef::GetSupportedKey() const {
     k.EnableResampleType(ResampleType::BILINEAR_INTERP);
     k.EnableResampleType(ResampleType::CUBIC);
     k.EnableResampleType(ResampleType::LINEAR_ONNX);
+    k.EnableDynamicShapesSupport();
     return k;
 }
 
@@ -74,7 +75,8 @@ static size_t packing_factor(const resample_params& params) {
 }
 
 static bool use_packing(const resample_params& params) {
-    if (params.resampleType != ResampleType::NEAREST_NEIGHBOR) {
+    // Runtime dispatch-data updates use static shapes, so check is_shape_agnostic to stay consistent with the JIT.
+    if (params.resampleType != ResampleType::NEAREST_NEIGHBOR || params.is_shape_agnostic) {
         return false;
     }
 
@@ -159,9 +161,16 @@ static bool is_fast_caffe_bilinear_interp_case(const resample_params& params) {
 }
 
 JitConstants ResampleKernelRef::GetJitConstants(const resample_params& params, bool legacy_scale) const {
-    const auto fast_nearest_case = is_fast_nearest_case(params);
-    const auto fast_linear_onnx_case = is_fast_linear_onnx_case(params);
-    const auto fast_caffe_bilinear_interp_case = is_fast_caffe_bilinear_interp_case(params);
+    // Size-based fast-path checks cannot run for shape-agnostic kernels. Validate() guarantees there are no pads
+    // and batch/feature are not resized, which is all the size-independent variants below need.
+    const bool is_dynamic = params.has_dynamic_tensors();
+    const auto fast_nearest_case = is_dynamic ? (params.resampleType == ResampleType::NEAREST_NEIGHBOR &&
+                                                 params.coordTransMode == CoordinateTransformationMode::ASYMMETRIC &&
+                                                 params.nearestMode == NearestMode::FLOOR)
+                                              : is_fast_nearest_case(params);
+    const auto fast_linear_onnx_case = !is_dynamic && is_fast_linear_onnx_case(params);
+    const auto fast_caffe_bilinear_interp_case = is_dynamic ? params.resampleType == ResampleType::CAFFE_BILINEAR_INTERP
+                                                            : is_fast_caffe_bilinear_interp_case(params);
 
     JitConstants jit = ResampleKernelBase::GetJitConstants(params, fast_nearest_case || fast_linear_onnx_case || fast_caffe_bilinear_interp_case);
 

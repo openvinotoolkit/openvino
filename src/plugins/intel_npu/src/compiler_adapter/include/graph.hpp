@@ -10,17 +10,18 @@
 
 #include <mutex>
 
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/iprofiling_decoder.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
 
 class Graph : public IGraph {
 public:
-    Graph(const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+    Graph(const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
           const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
           const GraphDescriptor& graphDesc,
           NetworkMetadata metadata,
@@ -47,6 +48,8 @@ public:
 
     CommandQueueDesc get_command_queue_desc() const override;
     void set_workload_type(const ov::WorkloadType workloadType) override;
+    void set_qos(const ov::QoS qos) override;
+    ov::QoSInfo get_qos_info() const override;
     void set_model_priority(const ov::hint::Priority modelPriority) override;
 
     void set_last_submitted_event(const std::shared_ptr<Event>& event, size_t indexOfCommandList) override;
@@ -71,10 +74,12 @@ public:
 protected:
     void initialize_impl(const Config& config) override;
 
+    CommandQueueDesc create_command_queue_desc(const CommandQueueParams& commandQueueParams) const;
+
     bool release_blob(const Config& config);
     std::optional<size_t> determine_batch_size();
 
-    std::shared_ptr<ZeGraphExtWrappers> _zeGraphExt;
+    std::shared_ptr<ZeroGraphExtWrappers> _zeGraphExt;
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
 

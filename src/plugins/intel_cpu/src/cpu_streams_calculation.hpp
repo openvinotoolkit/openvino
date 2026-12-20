@@ -19,7 +19,40 @@
 #include "openvino/runtime/performance_heuristics.hpp"
 #include "openvino/runtime/properties.hpp"
 
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+namespace dnnl {
+enum class cpu_isa;
+}  // namespace dnnl
+#endif
+
 namespace ov::intel_cpu {
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+namespace ThreadPreferenceConstants {
+inline constexpr float ISA_THRESHOLD_SSE41 = 0.5F;
+inline constexpr float ISA_THRESHOLD_AVX2 = 1.0F;
+inline constexpr float ISA_THRESHOLD_VNNI = 2.0F;
+inline constexpr float ISA_THRESHOLD_AMX = 4.0F;
+}  // namespace ThreadPreferenceConstants
+
+float get_isa_threshold_multiplier(dnnl::cpu_isa isa);
+#endif
+
+// Forced per-stream thread budget under CPU_MULTI_APP_THREAD_SYNC_EXECUTION.
+constexpr int MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM = 1;
+
+// Executor name for caller-thread-sync models. ExecutorManager reuses idle executors by name, streams and
+// threads but not by pinning, so a separate name keeps them from sharing a pinned "CPUStreamsExecutor".
+constexpr const char* CALLER_THREAD_STREAMS_EXECUTOR_NAME = "CPUCallerThreadStreamsExecutor";
+
+/**
+ * @brief Single gate for planning and running sync inference on the calling application thread.
+ * @param[in] config plugin configuration
+ * @return true if ov::intel_cpu::multi_app_thread_sync_execution(true) is requested and the configuration supports
+ * it: no exclusive async requests and no TENSOR_PARALLEL model distribution policy (tensor parallel keeps the
+ * regular pipeline, with or without ov::intel_cpu::enable_tensor_parallel).
+ */
+bool is_caller_thread_sync_candidate(const Config& config);
+
 /**
  * @brief      Generate streams information table according to processors type table.
  * @param[in]  input_streams is the targeted number of streams set by user via ov::num_streams or the default value.
@@ -124,6 +157,13 @@ void get_num_streams(int streams, const std::shared_ptr<ov::Model>& model, Confi
 void sort_table_by_numa_node_id(int current_numa_node, std::vector<std::vector<int>>& proc_type_table);
 
 // Internal configure_* helpers are declared below and are publicly callable.
+#if defined(OPENVINO_ARCH_ARM64) && defined(_WIN32)
+void configure_arm64_win_threads(Config& config,
+                                 const std::vector<std::vector<int>>& proc_type_table,
+                                 bool int8_intensive,
+                                 bool is_LLM);
+#endif
+
 #if defined(OPENVINO_ARCH_ARM) && defined(__linux__)
 void configure_arm_linux_threads(Config& config,
                                  const std::vector<std::vector<int>>& proc_type_table,
@@ -147,7 +187,8 @@ void configure_x86_hybrid_threads(Config& config,
                                   const std::vector<std::vector<int>>& proc_type_table,
                                   const ov::MemBandwidthPressure& tolerance,
                                   bool int8_intensive,
-                                  bool is_LLM);
+                                  bool is_LLM,
+                                  bool has_blocked_cores = false);
 
 void configure_x86_hybrid_lp_threads(Config& config,
                                      const std::vector<std::vector<int>>& proc_type_table,

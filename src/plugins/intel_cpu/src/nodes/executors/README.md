@@ -179,7 +179,10 @@ A reference executor returns `impl_desc_type::ref`; a JIT executor wraps a kerne
 [emitters README](../../emitters/README.md)) and returns e.g.
 `impl_desc_type::jit_avx2`. ISA dispatch (`mayiuse(avx512_core)` vs `mayiuse(avx2)`)
 happens in the implementation's `supports()` predicate, **not** in the node or the
-executor.
+executor. This applies when ISA changes executor eligibility, descriptors, or
+selection priority. An executor may choose between internal kernel variants
+with the same contract, such as SDOT and SUDOT for the ARM64 INT8 convolution,
+after `supports()` has established that the baseline variant is available.
 
 ```cpp
 class JitOpNameExecutor : public Executor {

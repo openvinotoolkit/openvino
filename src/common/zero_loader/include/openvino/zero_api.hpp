@@ -108,7 +108,10 @@ namespace ov {
     symbol_statement(zeEventCounterBasedCreate)               \
     symbol_statement(zeCommandQueueSetQosExt)                 \
     symbol_statement(zeCommandQueueGetQosExt)                 \
-    symbol_statement(zeCommandListImmediateAppendCommandListsWithParameters)
+    symbol_statement(zeCommandListImmediateAppendCommandListsWithParameters) \
+    symbol_statement(zeImageGetAllocPropertiesExt)            \
+    symbol_statement(zeCommandListImmediateGetFlags)          \
+    symbol_statement(zeCommandListIsImmediate)
 // clang-format on
 
 /**

@@ -155,6 +155,10 @@ endpoint. There is no
 direct-download fallback if the proxy is unreachable. Models occupy local runner
 disk even when served from the proxy cache. The proxy covers Hugging Face Hub
 clients, not other model hosts such as Kaggle or torchvision.
+The serial PyTorch Scope2 nightly removes the Hub cache entries each Hugging Face
+model test downloaded, keeping entries that existed before the test, to limit disk usage.
+It refuses to run unless `HF_HUB_CACHE`, after resolving `..` and
+symlinks, is inside `RUNNER_TEMP`, so the proxy and shared caches are never cleared.
 
 ### Remote Storage Compiler Cache
 

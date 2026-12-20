@@ -17,6 +17,8 @@ ov_build_target_faster(openvino_gguf_frontend PCH)
 # Expose builder API headers to consumers of openvino::frontend::gguf in build and install trees.
 target_include_directories(openvino_gguf_frontend
                            PUBLIC $<BUILD_INTERFACE:${GGUF_FRONTEND_DEV_API}>)
+target_include_directories(openvino_gguf_frontend
+                           PRIVATE "${OpenVINO_SOURCE_DIR}/src/common/conditional_compilation/include")
 
 install(DIRECTORY "${GGUF_FRONTEND_DEV_API}/openvino"
         DESTINATION ${FRONTEND_INSTALL_INCLUDE}
