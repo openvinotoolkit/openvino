@@ -227,8 +227,8 @@ size_t get_max_tile_b(const fully_connected_params& params) {
     }
 
     const auto scale_group_size = get_scale_group_size(params);
-    if (compressed_int4 && output_f >= min_output_f_for_horizontal_dq_tile_b5 && scale_group_size < min_scale_group_for_tile_b_limit) {
-        return horizontal_dq_max_tile_b;
+    if (compressed_int4 && scale_group_size < min_scale_group_for_tile_b_limit) {
+        return output_f >= min_output_f_for_horizontal_dq_tile_b5 ? horizontal_dq_max_tile_b : limited_max_tile_b;
     }
 
     if (scale_group_size < min_scale_group_for_tile_b_limit) {

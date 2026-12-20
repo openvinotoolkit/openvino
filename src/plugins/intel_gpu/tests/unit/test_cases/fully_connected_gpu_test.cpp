@@ -2160,7 +2160,7 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_horizontal_dynamic_quantize_us
         int ofm_num;
         int expected_non_xmx_tile_b;
     };
-    for (const auto& tile_case : {TileCase{16384, 4}, TileCase{18432, 5}}) {
+    for (const auto& tile_case : {TileCase{14336, 4}, TileCase{16384, 4}, TileCase{18432, 5}}) {
         SCOPED_TRACE(tile_case.ofm_num);
         auto weights_mem = engine.allocate_memory({{tile_case.ofm_num, ifm_num}, data_types::u4, format::bfyx});
         set_values(weights_mem, std::vector<uint8_t>(static_cast<size_t>(tile_case.ofm_num) * ifm_num / 2, 0x11));
@@ -2179,10 +2179,9 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_horizontal_dynamic_quantize_us
 
             auto fc_inst = test_net.get_primitive("fc_prim");
             ASSERT_NE(fc_inst, nullptr);
-            const int expected_tile_b = engine.get_device_info().supports_immad ? 8
-                                        : scale_group_size < 128 && tile_case.ofm_num < 16384
-                                            ? 8
-                                            : (scale_group_size < 128 ? 5 : tile_case.expected_non_xmx_tile_b);
+            const int expected_tile_b = engine.get_device_info().supports_immad                ? 8
+                                        : scale_group_size < 128 && tile_case.ofm_num >= 16384 ? 5
+                                                                                               : tile_case.expected_non_xmx_tile_b;
             EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst,
                                                       {"#define DYNAMIC_QUANTIZE 1",
                                                        "#define USE_SLM 0",
