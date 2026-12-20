@@ -216,6 +216,12 @@ Also run from 1K to 32K: Qwen3-4B (g128 and g32), Qwen3-8B and Llama-3.1-8B (cha
 `input_ids` and, through `VLMPipeline`, on `inputs_embeds`). Their decode is at or above the case and their prefill per
 token mostly at or below it; the long-context prefill of the Qwen3 packages is 2 to 8 % slower and is not attributed.
 
+Gemma4-E2B, 12B and 26B-A4B (channel-wise) also run through `llm_bench` on their original IR directories (`VLMPipeline`, text only,
+the embedding models on AUTO; package with `inputs_embeds` and, for E2B, `per_layer_inputs`; 1037-token prompt, 32 new tokens):
+first token 231 / 2213 / 1214 ms, 20.9 / 83.3 / 40.7 ms per token. E2B generates the same text as the CPU pipeline; 12B and
+26B-A4B diverge after 85 and 115 characters (int4 near-ties of the logits, not proven). Qwen3.6-35B-A3B INT2 and Qwen4-4B were
+measured with stub models only: the former's IR is not stateful and the latter has no OpenVINO IR.
+
 Gemma4-26B g32 and g64 prefill slower than the cases (+45 to +67 %, decode +10 to +15 % faster). It is not the plugin:
 the exporter's runner on the same package and kernels is as fast (4K prompt: 4.37 against 4.56 ms per token, decode
 equal), and the package re-exported with the current kernels is as slow as the one exported earlier. The cases were
