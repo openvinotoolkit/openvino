@@ -7,16 +7,11 @@
 #include <memory>
 
 #include "openvino/core/node_output.hpp"
-#include "openvino/core/node_vector.hpp"
 #include "openvino/op/linear_attention.hpp"
 #include "openvino/pass/node_registry.hpp"
 #include "transformations_visibility.hpp"
 
 namespace ov {
-namespace pass {
-class NodeRegistry;
-}  // namespace pass
-
 namespace decomposition {
 
 /// \brief Lowers v17::LinearAttention to a v5::Loop over the sequence that carries the [dk, dv] state of every value

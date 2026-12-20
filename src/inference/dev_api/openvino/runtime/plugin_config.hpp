@@ -4,33 +4,15 @@
 
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <exception>
 #include <filesystem>
-#include <functional>
 #include <map>
-#include <ostream>
-#include <string>
 #include <string_view>
-#include <type_traits>
-#include <utility>
 
-#include "openvino/core/any.hpp"
-#include "openvino/core/attribute_adapter.hpp"
 #include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/log_util.hpp"
-#include "openvino/core/rtti.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/runtime/common.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/properties.hpp"
-
-namespace ov {
-class IRemoteContext;
-class Model;
-}  // namespace ov
 
 #define OV_CONFIG_DECLARE_OPTION(PropertyNamespace, PropertyVar, Visibility, ...)                           \
 public:                                                                                                     \

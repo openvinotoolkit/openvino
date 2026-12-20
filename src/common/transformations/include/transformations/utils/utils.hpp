@@ -6,49 +6,25 @@
 
 #include <assert.h>
 
-#include <algorithm>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
-#include <string>
 #include <tuple>
-#include <unordered_set>
-#include <utility>
 #include <variant>
 #include <vector>
 
-#include "openvino/core/any.hpp"
 #include "openvino/core/descriptor_tensor.hpp"
-#include "openvino/core/model.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_input.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/node_vector.hpp"
-#include "openvino/core/partial_shape.hpp"
 #include "openvino/core/rt_info.hpp"
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/random_uniform.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/pattern/op/op.hpp"
-#include "openvino/pass/pattern/op/predicate.hpp"
 #include "openvino/util/pp.hpp"
 #include "transformations/rt_info/attributes.hpp"
-#include "transformations/rt_info/decompression.hpp"
 #include "transformations_visibility.hpp"
 
 namespace ov {
-namespace pass {
-class ModelPass;
-}  // namespace pass
-
 namespace op {
 namespace v0 {
 class FakeQuantize;

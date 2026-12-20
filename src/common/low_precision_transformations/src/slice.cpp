@@ -2,25 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <memory>
+
 #include "low_precision/slice.hpp"
 
-#include <memory>
-#include <vector>
-
 #include "itt.hpp"
-#include "low_precision/common/fake_quantize_dequantization.hpp"
-#include "low_precision/layer_transformation.hpp"
-#include "low_precision/network_helper.hpp"
-#include "openvino/cc/pass/itt.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/op/slice.hpp"
-#include "openvino/opsets/opset8_decl.hpp"
-#include "openvino/pass/matcher_pass.hpp"
-#include "openvino/pass/pattern/matcher.hpp"
-#include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/log.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "openvino/opsets/opset8_decl.hpp"
+
+#include "low_precision/network_helper.hpp"
+#include "openvino/op/slice.hpp"
 
 namespace ov {
 namespace pass {

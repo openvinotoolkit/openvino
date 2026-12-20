@@ -2,73 +2,42 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "low_precision/network_helper.hpp"
-
 #include <algorithm>
-#include <cassert>
 #include <cmath>
-#include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
-#include <ostream>
 #include <queue>
-#include <set>
 #include <string>
-#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "low_precision/common/fake_quantize_dequantization.hpp"
 #include "low_precision/common/ie_lpt_exception.hpp"
 #include "low_precision/layer_transformation.hpp"
-#include "low_precision/quantization_details.hpp"
+#include "low_precision/network_helper.hpp"
 #include "low_precision/rt_info/intervals_alignment_attribute.hpp"
 #include "low_precision/rt_info/precision_preserved_attribute.hpp"
-#include "low_precision/rt_info/precisions_attribute.hpp"
 #include "low_precision/rt_info/quantization_alignment_attribute.hpp"
-#include "openvino/core/any.hpp"
-#include "openvino/core/dimension.hpp"
-#include "openvino/core/except.hpp"
-#include "openvino/core/graph_util.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_input.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/node_vector.hpp"
-#include "openvino/core/partial_shape.hpp"
 #include "openvino/core/rt_info.hpp"
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/core/validation_util.hpp"
-#include "openvino/op/add.hpp"
-#include "openvino/op/broadcast.hpp"
-#include "openvino/op/concat.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/convolution.hpp"
-#include "openvino/op/divide.hpp"
-#include "openvino/op/fake_quantize.hpp"
-#include "openvino/op/group_conv.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/read_value.hpp"
-#include "openvino/op/round.hpp"
-#include "openvino/op/shape_of.hpp"
-#include "openvino/op/subtract.hpp"
-#include "openvino/op/unsqueeze.hpp"
-#include "openvino/op/variadic_split.hpp"
-#include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset3_decl.hpp"
 #include "openvino/opsets/opset6_decl.hpp"
-#include "ov_ops/type_relaxed.hpp"
 #include "transformations/utils/utils.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/convolution.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/group_conv.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/round.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/variadic_split.hpp"
 
 namespace ov {
 namespace pass {

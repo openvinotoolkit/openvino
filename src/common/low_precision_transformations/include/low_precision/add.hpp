@@ -6,8 +6,6 @@
 
 
 #include "low_precision/eltwise_base_transformation.hpp"
-#include "low_precision/lpt_visibility.hpp"
-#include "openvino/core/rtti.hpp"
 
 namespace ov {
 namespace pass {

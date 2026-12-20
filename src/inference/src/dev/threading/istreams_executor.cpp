@@ -5,14 +5,11 @@
 #include "openvino/runtime/threading/istreams_executor.hpp"
 
 #include <algorithm>
-#include <cstddef>
-#include <exception>
 #include <future>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "openvino/core/except.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"

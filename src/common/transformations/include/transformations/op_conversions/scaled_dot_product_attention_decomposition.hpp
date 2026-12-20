@@ -4,9 +4,6 @@
 
 #pragma once
 
-#include <memory>
-
-#include "openvino/core/node.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "transformations_visibility.hpp"

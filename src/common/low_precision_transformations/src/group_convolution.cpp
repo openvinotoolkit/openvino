@@ -4,29 +4,16 @@
 
 #include "low_precision/group_convolution.hpp"
 
-#include <cassert>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "itt.hpp"
-#include "low_precision/convolution.hpp"
-#include "low_precision/network_helper.hpp"
-#include "low_precision/weightable_layer_transformation.hpp"
-#include "openvino/cc/pass/itt.hpp"
-#include "openvino/core/dimension.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "openvino/op/group_conv.hpp"
-#include "openvino/opsets/opset1_decl.hpp"
-#include "openvino/pass/matcher_pass.hpp"
-#include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "low_precision/network_helper.hpp"
+#include "itt.hpp"
+#include "openvino/op/group_conv.hpp"
 
 namespace ov {
-namespace element {
-class Type;
-}  // namespace element
-
 namespace pass {
 namespace low_precision {
 

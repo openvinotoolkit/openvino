@@ -7,9 +7,6 @@
 #include <memory>
 
 #include "low_precision/layer_transformation.hpp"
-#include "low_precision/lpt_visibility.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/rtti.hpp"
 
 namespace ov {
 namespace pass {

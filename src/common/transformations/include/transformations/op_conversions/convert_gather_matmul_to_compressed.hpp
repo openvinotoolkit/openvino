@@ -4,12 +4,10 @@
 
 #pragma once
 
-#include <cstddef>
 #include <functional>
 #include <memory>
 #include <vector>
 
-#include "openvino/core/type/element_type.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "transformations_visibility.hpp"

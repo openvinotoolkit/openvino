@@ -4,18 +4,9 @@
 
 #pragma once
 
-#include <memory>
-#include <vector>
-
 #include "layer_transformation.hpp"
-#include "low_precision/lpt_visibility.hpp"
-#include "openvino/core/node.hpp"
 
 namespace ov {
-namespace element {
-class Type;
-}  // namespace element
-
 namespace pass {
 namespace low_precision {
 

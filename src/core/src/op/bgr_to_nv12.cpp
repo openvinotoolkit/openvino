@@ -4,21 +4,9 @@
 
 #include "openvino/op/bgr_to_nv12.hpp"
 
-#include <cstddef>
-#include <memory>
-#include <utility>
-#include <vector>
-
 #include "itt.hpp"
-#include "openvino/core/except.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "openvino/core/validation_util.hpp"
-#include "openvino/itt.hpp"
 #include "rgb_bgr_to_nv12_shape_inference.hpp"
-
 ov::op::v17::BGRtoNV12::BGRtoNV12(const Output<Node>& arg) : util::ConvertColorToNV12Base(arg) {
     constructor_validate_and_infer_types();
 }

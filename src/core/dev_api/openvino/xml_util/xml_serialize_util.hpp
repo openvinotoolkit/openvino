@@ -4,37 +4,18 @@
 
 #pragma once
 
-#include <cstdint>
 #include <functional>
 #include <map>
-#include <memory>
 #include <pugixml.hpp>
 #include <string>
 #include <vector>
 
-#include "openvino/core/any.hpp"
-#include "openvino/core/attribute_visitor.hpp"
-#include "openvino/core/core_visibility.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/visibility.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/util/common_util.hpp"
 #include "openvino/xml_util/constant_writer.hpp"
-
-namespace ov {
-class Model;
-class Node;
-class RuntimeAttribute;
-namespace util {
-class ConstantWriter;
-}  // namespace util
-template <typename VAT>
-class ValueAccessor;
-}  // namespace ov
-namespace pugi {
-class xml_node;
-}  // namespace pugi
 
 namespace ov::util {
 

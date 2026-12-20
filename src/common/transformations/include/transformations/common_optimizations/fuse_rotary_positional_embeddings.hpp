@@ -4,17 +4,10 @@
 
 #pragma once
 
-#include <memory>
-#include <vector>
-
 #include "openvino/pass/graph_rewrite.hpp"
-#include "openvino/pass/matcher_pass.hpp"
-#include "openvino/pass/pass.hpp"
 #include "transformations_visibility.hpp"
 
 namespace ov {
-class Node;
-
 namespace pass {
 
 class TRANSFORMATIONS_API RoPEFusion;

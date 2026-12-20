@@ -5,19 +5,11 @@
 #include "low_precision/markup_quantization_granularity.hpp"
 
 #include <cassert>
-#include <cstddef>
 #include <memory>
-#include <utility>
 #include <vector>
-
+#include "openvino/core/node.hpp"
 #include "itt.hpp"
 #include "low_precision/rt_info/quantization_granularity_attribute.hpp"
-#include "openvino/cc/pass/itt.hpp"
-#include "openvino/core/any.hpp"
-#include "openvino/core/model.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_input.hpp"
-#include "openvino/core/type.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 
 using namespace ov;

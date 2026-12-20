@@ -3,17 +3,10 @@
 //
 
 #include "low_precision/cleanup_transformation.hpp"
-
-#include "low_precision/layer_transformation.hpp"
 #include "low_precision/network_helper.hpp"
 #include "low_precision/rt_info/disable_cleanup_attribute.hpp"
-#include "openvino/core/any.hpp"
 
 namespace ov {
-namespace element {
-class Type;
-}  // namespace element
-
 namespace pass {
 namespace low_precision {
 

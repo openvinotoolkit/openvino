@@ -3,33 +3,14 @@
 //
 
 #include "low_precision/weightable_layer_transformation.hpp"
+#include "low_precision/network_helper.hpp"
 
 #include <algorithm>
 #include <memory>
-#include <optional>
-#include <ostream>
 #include <string>
 #include <vector>
-
-#include "low_precision/common/fake_quantize_dequantization.hpp"
-#include "low_precision/common/ie_lpt_exception.hpp"
-#include "low_precision/layer_transformation.hpp"
-#include "low_precision/network_helper.hpp"
-#include "low_precision/quantization_details.hpp"
-#include "openvino/core/dimension.hpp"
-#include "openvino/core/except.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
-#include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/group_conv.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/subtract.hpp"
 
 namespace ov {
 namespace pass {

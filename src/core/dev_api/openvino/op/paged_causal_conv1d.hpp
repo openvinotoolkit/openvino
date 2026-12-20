@@ -3,17 +3,7 @@
 //
 #pragma once
 
-#include <cstddef>
-
-#include "openvino/core/core_visibility.hpp"
-#include "openvino/core/node_vector.hpp"
 #include "openvino/op/op.hpp"
-
-namespace ov {
-class Node;
-template <typename NodeType>
-class Output;
-}  // namespace ov
 
 namespace ov::op::internal {
 /// \note PagedCausalConv1D op class is under development and subject to change

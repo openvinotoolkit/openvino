@@ -5,18 +5,11 @@
 #include "openvino/op/experimental_detectron_detection_output.hpp"
 
 #include <memory>
-#include <utility>
 
 #include "experimental_detectron_detection_output_shape_inference.hpp"
 #include "experimental_detectron_shape_infer_utils.hpp"
 #include "itt.hpp"
 #include "openvino/core/attribute_visitor.hpp"
-#include "openvino/core/dimension.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/itt.hpp"
 
 namespace ov {
 op::v6::ExperimentalDetectronDetectionOutput::ExperimentalDetectronDetectionOutput(const Output<Node>& input_rois,

@@ -4,18 +4,6 @@
 
 #include "openvino/op/util/reduction_base.hpp"
 
-#include <algorithm>
-#include <cstddef>
-#include <memory>
-#include <utility>
-#include <vector>
-
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_input.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "reduce_shape_inference.hpp"

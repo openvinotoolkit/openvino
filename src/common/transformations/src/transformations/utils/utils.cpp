@@ -6,29 +6,17 @@
 
 #include <assert.h>
 
-#include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <istream>
-#include <iterator>
-#include <locale>
 #include <memory>
-#include <set>
 #include <tuple>
 #include <vector>
 
-#include "openvino/core/attribute_adapter.hpp"
 #include "openvino/core/attribute_visitor.hpp"
-#include "openvino/core/dimension.hpp"
-#include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
-#include "openvino/core/rt_info.hpp"
-#include "openvino/core/type/bfloat16.hpp"
-#include "openvino/core/type/float16.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
-#include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -51,21 +39,12 @@
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
-#include "openvino/op/util/attr_types.hpp"
-#include "openvino/op/util/gather_base.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/shape_of_base.hpp"
-#include "openvino/pass/pass.hpp"
-#include "openvino/pass/pattern/matcher.hpp"
-#include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/common_util.hpp"
-
-namespace {
-class NodeComparingVisitor;
-}
 
 using ov::pass::pattern::any_input;
 using ov::pass::pattern::wrap_type;

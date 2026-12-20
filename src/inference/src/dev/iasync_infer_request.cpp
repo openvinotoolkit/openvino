@@ -5,15 +5,11 @@
 #include "openvino/runtime/iasync_infer_request.hpp"
 
 #include <atomic>
-#include <compare>
 #include <memory>
 
-#include "openvino/core/except.hpp"
-#include "openvino/itt.hpp"
 #include "openvino/runtime/isync_infer_request.hpp"
 #include "openvino/runtime/ivariable_state.hpp"
 #include "openvino/runtime/plugin_itt.hpp"
-#include "openvino/runtime/so_ptr.hpp"
 #include "openvino/runtime/threading/immediate_executor.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/runtime/variable_state.hpp"

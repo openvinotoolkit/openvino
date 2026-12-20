@@ -4,14 +4,10 @@
 
 #pragma once
 
-#include <cstddef>
 #include <memory>
 #include <vector>
 
 #include "layer_transformation.hpp"
-#include "low_precision/lpt_visibility.hpp"
-#include "openvino/core/rtti.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/fake_quantize.hpp"
 
 namespace ov {

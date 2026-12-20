@@ -3,26 +3,13 @@
 //
 #include "openvino/op/transpose.hpp"
 
-#include <algorithm>
-#include <cstdint>
-#include <memory>
 #include <string>
-#include <vector>
 
 #include "bound_evaluate.hpp"
 #include "itt.hpp"
-#include "openvino/core/axis_vector.hpp"
-#include "openvino/core/except.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "openvino/core/validation_util.hpp"
-#include "openvino/itt.hpp"
 #include "openvino/reference/transpose.hpp"
 #include "transpose_shape_inference.hpp"
-#include "utils.hpp"
 
 namespace ov {
 namespace op {

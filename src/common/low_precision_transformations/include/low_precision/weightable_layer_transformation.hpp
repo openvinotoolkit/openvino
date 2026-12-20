@@ -4,25 +4,12 @@
 
 #pragma once
 
-#include <cstddef>
 #include <memory>
-#include <tuple>
-#include <vector>
-
 #include "layer_transformation.hpp"
-#include "low_precision/lpt_visibility.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/op/fake_quantize.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
+#include "openvino/op/fake_quantize.hpp"
 
 namespace ov {
-namespace op {
-namespace v0 {
-class FakeQuantize;
-}  // namespace v0
-}  // namespace op
-
 namespace pass {
 namespace low_precision {
 

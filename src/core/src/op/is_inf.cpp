@@ -4,15 +4,7 @@
 
 #include "openvino/op/is_inf.hpp"
 
-#include <memory>
-
 #include "itt.hpp"
-#include "openvino/core/attribute_visitor.hpp"
-#include "openvino/core/except.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/itt.hpp"
 
 namespace ov {
 op::v10::IsInf::IsInf(const Output<Node>& data) : op::Op{{data}} {

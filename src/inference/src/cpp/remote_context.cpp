@@ -4,16 +4,12 @@
 
 #include "openvino/runtime/remote_context.hpp"
 
-#include <algorithm>
 #include <exception>
-#include <utility>
 
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/iremote_context.hpp"
-#include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/itensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
-#include "openvino/runtime/so_ptr.hpp"
 
 #define OV_REMOTE_CONTEXT_STATEMENT(...)                                     \
     OPENVINO_ASSERT(_impl != nullptr, "RemoteContext was not initialized."); \

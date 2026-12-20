@@ -4,16 +4,10 @@
 
 #pragma once
 
-#include "openvino/core/axis_set.hpp"
 #include "openvino/core/core_visibility.hpp"
-#include "openvino/core/partial_shape.hpp"
 #include "openvino/op/op.hpp"
 
 namespace ov {
-class Node;
-template <typename NodeType>
-class Output;
-
 namespace op {
 namespace util {
 class OPENVINO_API ReductionBase : public Op {

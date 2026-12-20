@@ -4,40 +4,19 @@
 
 #include "low_precision/fake_quantize_decomposition.hpp"
 
-#include <algorithm>
-#include <cassert>
 #include <memory>
-#include <optional>
-#include <ostream>
-#include <set>
-#include <tuple>
+#include "openvino/opsets/opset1_decl.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
 
 #include "itt.hpp"
-#include "low_precision/common/fake_quantize_dequantization.hpp"
-#include "low_precision/common/ie_lpt_exception.hpp"
-#include "low_precision/layer_transformation.hpp"
-#include "low_precision/lpt_itt.hpp"
-#include "low_precision/network_helper.hpp"
-#include "low_precision/quantization_details.hpp"
-#include "low_precision/rt_info/intervals_alignment_attribute.hpp"
-#include "low_precision/rt_info/precisions_attribute.hpp"
-#include "low_precision/rt_info/quantization_alignment_attribute.hpp"
-#include "openvino/cc/pass/itt.hpp"
-#include "openvino/core/any.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_input.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/itt.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/subtract.hpp"
-#include "openvino/opsets/opset1_decl.hpp"
-#include "openvino/pass/matcher_pass.hpp"
-#include "openvino/pass/pattern/matcher.hpp"
-#include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/log.hpp"
+
+#include "low_precision/lpt_itt.hpp"
+#include "low_precision/common/ie_lpt_exception.hpp"
+#include "low_precision/rt_info/precisions_attribute.hpp"
+#include "low_precision/rt_info/intervals_alignment_attribute.hpp"
+#include "low_precision/rt_info/quantization_alignment_attribute.hpp"
+#include "low_precision/network_helper.hpp"
 
 namespace ov {
 namespace pass {

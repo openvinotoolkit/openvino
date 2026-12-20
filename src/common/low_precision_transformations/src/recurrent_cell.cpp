@@ -4,63 +4,36 @@
 
 #include "low_precision/recurrent_cell.hpp"
 
-#include <cstddef>
 #include <memory>
-#include <optional>
-#include <set>
-#include <string>
-#include <tuple>
-#include <unordered_set>
-#include <utility>
-#include <vector>
 
-#include "low_precision/common/fake_quantize_dequantization.hpp"
-#include "low_precision/network_helper.hpp"
-#include "low_precision/quantization_details.hpp"
-#include "low_precision/rt_info/disable_cleanup_attribute.hpp"
-#include "openvino/core/except.hpp"
 #include "openvino/core/node.hpp"
-#include "openvino/core/node_input.hpp"
-#include "openvino/core/node_output.hpp"
-#include "openvino/core/node_vector.hpp"
-#include "openvino/core/type.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/op/batch_to_space.hpp"
-#include "openvino/op/broadcast.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/depth_to_space.hpp"
-#include "openvino/op/fake_quantize.hpp"
-#include "openvino/op/gru_sequence.hpp"
-#include "openvino/op/interpolate.hpp"
-#include "openvino/op/lstm_sequence.hpp"
-#include "openvino/op/max_pool.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/pad.hpp"
-#include "openvino/op/reduce_max.hpp"
-#include "openvino/op/reduce_min.hpp"
-#include "openvino/op/relu.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/shuffle_channels.hpp"
-#include "openvino/op/space_to_batch.hpp"
-#include "openvino/op/squeeze.hpp"
-#include "openvino/op/strided_slice.hpp"
-#include "openvino/op/subtract.hpp"
-#include "openvino/op/transpose.hpp"
-#include "openvino/op/unsqueeze.hpp"
-#include "openvino/opsets/opset12_decl.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset2_decl.hpp"
 #include "openvino/opsets/opset3_decl.hpp"
 #include "openvino/opsets/opset5_decl.hpp"
-#include "openvino/pass/constant_folding.hpp"
-#include "openvino/pass/matcher_pass.hpp"
-#include "openvino/pass/pattern/matcher.hpp"
-#include "openvino/pass/pattern/op/label.hpp"
-#include "openvino/pass/pattern/op/op.hpp"
+#include "openvino/opsets/opset12_decl.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "transformations/rt_info/disable_constant_folding.hpp"
+
+#include "low_precision/network_helper.hpp"
+#include "low_precision/rt_info/disable_cleanup_attribute.hpp"
+#include "openvino/op/batch_to_space.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/depth_to_space.hpp"
+#include "openvino/op/gru_sequence.hpp"
+#include "openvino/op/interpolate.hpp"
+#include "openvino/op/lstm_sequence.hpp"
+#include "openvino/op/max_pool.hpp"
+#include "openvino/op/pad.hpp"
+#include "openvino/op/reduce_max.hpp"
+#include "openvino/op/reduce_min.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/op/shuffle_channels.hpp"
+#include "openvino/op/space_to_batch.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/strided_slice.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 
 namespace ov {
 namespace pass {

@@ -9,11 +9,8 @@
 
 #pragma once
 
-#include <cstddef>
 #include <exception>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -21,19 +18,10 @@
 #include "openvino/core/descriptor_tensor.hpp"
 #include "openvino/runtime/common.hpp"
 #include "openvino/runtime/iinfer_request.hpp"
-#include "openvino/runtime/itensor.hpp"
 #include "openvino/runtime/profiling_info.hpp"
-#include "openvino/runtime/so_ptr.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov {
-class ICompiledModel;
-class Node;
-namespace descriptor {
-class Tensor;
-}  // namespace descriptor
-template <typename NodeType>
-class Output;
 
 /**
  * @brief Interface for syncronous infer request
