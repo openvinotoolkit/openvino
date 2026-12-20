@@ -567,7 +567,11 @@ void check_state_snapshots(const std::vector<int>& lengths) {
             shape = {2};
         else
             shape = {1};
-        params.push_back(std::make_shared<ov::op::v0::Parameter>(i == 3 ? state_type : (i < 6 ? ov::element::f16 : ov::element::i32), shape));
+        // The state table is left undefined, as PagedGatedDeltaNetFusion leaves it, so that ConvertPagedAttnInputs sets its
+        // precision. A static f32 table would get a Convert to the inference precision first, and the kernel would update
+        // that copy and not the table bound to the request.
+        const auto type = i == 3 ? ov::element::dynamic : (i < 6 ? ov::element::f16 : ov::element::i32);
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(type, shape));
     }
     ov::OutputVector args;
     for (const auto& p : params)
@@ -579,6 +583,7 @@ void check_state_snapshots(const std::vector<int>& lengths) {
     if (!fp32)
         config = {ov::internal::gated_delta_state_precision(ov::element::f16)};
     auto compiled = core.compile_model(model, "GPU", config);
+    ASSERT_EQ(compiled.input(3).get_element_type(), state_type);
     auto context = compiled.get_context();
     std::vector<F> q(max_tokens * D), k(q.size()), v(q.size()), g(max_tokens, F(-.03f)), beta(max_tokens, F(.4f));
     std::vector<State> initial(S);
