@@ -357,7 +357,10 @@ TEST_F(ConvertGatedResidualToCompressedTests, PerTensorScaleIsKept) {
 }
 
 TEST(ConvertGatedResidualToCompressed, BothPatternsRequireGatedKind) {
+    // One probe per subpattern: 4 inputs (READ or FINAL_MIX; MANIFOLD WRITE also has 4) and 5 inputs (READ with
+    // W_inject; MANIFOLD READ also has 5).
     for (bool with_gate : {false, true}) {
+        SCOPED_TRACE(with_gate ? "with write gate" : "without write gate");
         ModelOptions opt;
         opt.with_gate = with_gate;
         const auto graph = getModel(opt);
