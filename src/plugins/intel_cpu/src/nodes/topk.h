@@ -88,6 +88,7 @@ public:
     void initSupportedPrimitiveDescriptors() override;
     bool needShapeInfer() const override;
     bool needPrepareParams() const override;
+    bool isExecutable() const override;
     void prepareParams() override;
     void createPrimitive() override;
     bool created() const override;
