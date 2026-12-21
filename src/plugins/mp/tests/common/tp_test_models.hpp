@@ -172,11 +172,8 @@ inline std::shared_ptr<ov::Node> make_weights(size_t in_features,
         }
     }
     ov::Shape shape = config.transpose_b ? ov::Shape{out, in} : ov::Shape{in, out};
-    if (grouped) {
-        const size_t axis = config.transpose_b ? 1 : 0;
-        shape[axis] = groups;
-        shape.insert(shape.begin() + axis + 1, width);
-    }
+    if (grouped)
+        shape = config.transpose_b ? ov::Shape{out, groups, width} : ov::Shape{groups, width, out};
     std::shared_ptr<ov::Node> decompressed =
         std::make_shared<ov::op::v0::Convert>(ov::op::v0::Constant::create(precision, shape, values), ov::element::f32);
 
@@ -186,7 +183,8 @@ inline std::shared_ptr<ov::Node> make_weights(size_t in_features,
     std::vector<Dim> dims =
         config.transpose_b ? std::vector<Dim>{Dim::OUT, Dim::GROUPS} : std::vector<Dim>{Dim::GROUPS, Dim::OUT};
     if (grouped)
-        dims.insert(dims.begin() + (config.transpose_b ? 2 : 1), Dim::ONE);
+        dims = config.transpose_b ? std::vector<Dim>{Dim::OUT, Dim::GROUPS, Dim::ONE}
+                                  : std::vector<Dim>{Dim::GROUPS, Dim::ONE, Dim::OUT};
     std::vector<int64_t> target;
     ov::Shape constant_shape;
     for (const auto dim : dims) {
@@ -266,7 +264,12 @@ inline std::shared_ptr<ov::Node> make_projection(const ov::Output<ov::Node>& inp
                                              config.transpose_b);
 
     if (with_bias) {
-        auto bias = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, out}, std::vector<float>(out, 0.1f));
+        std::vector<float> values;
+        for (const auto& span : outputs) {
+            for (size_t o = span.begin; o < span.end; ++o)
+                values.push_back(0.01f * static_cast<float>(value_at(seed, 3, o, 0, 0, 63)));
+        }
+        auto bias = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, out}, values);
         projection = std::make_shared<ov::op::v1::Add>(projection, bias);
     }
     return projection;

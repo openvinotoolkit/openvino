@@ -5,9 +5,11 @@
 The Model Parallel (`MP`) plugin is an OpenVINO meta-plugin that
 runs a single transformer model across multiple devices. The kind
 of parallelism is the caller's choice (`ov::mp::parallelism`). **Tensor parallelism**
-(`TENSOR`) is Megatron style: weights of large MatMuls are sharded
+(`TENSOR`, TP) is Megatron style: weights of large MatMuls are sharded
 across ranks and partial sums are summed back via in-graph AllReduce
-collectives. The collectives run in the device plugin of the ranks; this
+collectives. In this plugin a `TP` prefix in a name (`TPLayerAnalyzer`, the
+`tp_role` / `tp_shard` annotations, the `MP_TP_*` options) marks what serves
+tensor parallelism only. The collectives run in the device plugin of the ranks; this
 plugin talks to them only through the private collective contract
 (`openvino/runtime/mp/collective_contract.hpp`). How intel_gpu runs them is in
 [GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md](GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md);
@@ -160,7 +162,7 @@ vocabulary projection when it is sharded. The device plugin counts the collectiv
 model itself when it binds the model.
 The AllReduce count is the lower bound for Megatron-style TP and cannot be reduced without changing the parallelism scheme.
 
-## Data Flow Inside a Decoder Layer
+## Data Flow Inside a Decoder Layer (Tensor Parallelism)
 
 ```
   X (replicated on rank 0 and rank 1)

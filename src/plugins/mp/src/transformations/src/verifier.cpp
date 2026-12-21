@@ -755,6 +755,9 @@ private:
         for (auto& a : axes)
             a = ov::util::normalize(a, rank);
 
+        if (axes.empty())
+            return in[0];
+
         if (in[0].kind == State::SIZES) {
             const auto start = constant_values(node.input_value(1));
             const auto stop = constant_values(node.input_value(2));

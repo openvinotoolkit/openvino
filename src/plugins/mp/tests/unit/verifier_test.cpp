@@ -361,4 +361,23 @@ TEST(TPShardingVerifierTest, RejectsASliceWhoseAxesAreUnknown) {
     OV_EXPECT_THROW(verify({row(slice)}, {x, bound}), ov::Exception, HasSubstr("the Slice start has no static length"));
 }
 
+// Slice-8 takes empty start, stop and step and then copies its input, here a rank-dependent size vector.
+TEST(TPShardingVerifierTest, ProvesASliceOverNoAxes) {
+    auto x = input();
+    auto projected = column(x);
+    auto none = ov::op::v0::Constant::create(ov::element::i64, {0}, std::vector<int64_t>{});
+    auto copy = std::make_shared<ov::op::v8::Slice>(std::make_shared<ov::op::v3::ShapeOf>(projected), none, none, none);
+    copy->set_friendly_name("copy");
+    auto index = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {0});
+    auto length = std::make_shared<ov::op::v8::Gather>(copy, index, axis);
+    auto zero = ov::op::v0::Constant::create(ov::element::i64, {}, {0});
+    auto one = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
+    auto positions = std::make_shared<ov::op::v4::Range>(zero, length, one, ov::element::i64);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{row(projected), positions}, ov::ParameterVector{x});
+    std::ostringstream dump;
+    OV_ASSERT_NO_THROW(TPShardingVerifier(2, &dump).run_on_model(model));
+    EXPECT_THAT(dump.str(), HasSubstr("Slice \"copy\" [3]: rank-dependent sizes at element 2 (r0:[0,16) r1:[16,32))"));
+}
+
 }  // namespace ov::mp::tp::tests

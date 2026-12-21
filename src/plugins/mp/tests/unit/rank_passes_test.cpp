@@ -458,9 +458,11 @@ TEST_F(TPRankPassesReferenceTest, CutsADenseMlpForItsRank) {
     manager.register_pass<TPInsertCollectives>(1, 2);
 
     const std::vector<float> up_rows(up_values.begin() + 4 * 4, up_values.end());
-    std::vector<float> down_columns;
-    for (size_t row = 0; row < 4; ++row)
-        down_columns.insert(down_columns.end(), down_values.begin() + row * 8 + 4, down_values.begin() + row * 8 + 8);
+    std::vector<float> down_columns(4 * 4);
+    for (size_t row = 0; row < 4; ++row) {
+        for (size_t column = 0; column < 4; ++column)
+            down_columns[row * 4 + column] = down_values[row * 8 + 4 + column];
+    }
     model_ref = mlp(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4, 4}, up_rows),
                     ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4, 4}, down_columns),
                     true);

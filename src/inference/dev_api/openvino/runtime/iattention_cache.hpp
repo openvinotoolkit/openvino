@@ -43,7 +43,7 @@ public:
     /// @brief Copies blocks within a group, one {source, destination} pair per copy.
     virtual void copy_blocks(size_t group, const std::vector<std::pair<size_t, size_t>>& block_copies) = 0;
 
-    /// @brief Zeroes the listed blocks of a group.
+    /// @brief Zeroes the listed blocks of a group; the indices may come in any order and repeat.
     virtual void zero_blocks(size_t group, const std::vector<size_t>& block_indices) = 0;
 };
 
