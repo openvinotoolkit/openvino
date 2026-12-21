@@ -63,12 +63,12 @@ bool is_single_element(const ov::Output<ov::Node>& output) {
     return pshape.is_static() && ov::shape_size(pshape.to_shape()) == 1;
 }
 
-// A single-element scale of rank <= 1 never changes the rank of the scaled tensor; a higher rank
-// one only keeps it when the data rank is static and not lower.
+// A rank-0 scale never changes the rank of the scaled tensor. A higher-rank single-element scale
+// (even [1], which lifts a scalar to rank 1) keeps it only when the data rank is static and not lower.
 bool keeps_rank(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& scale) {
     const auto scale_rank = scale.get_partial_shape().size();
     const auto& data_rank = data.get_partial_shape().rank();
-    return scale_rank <= 1 || (data_rank.is_static() && static_cast<int64_t>(scale_rank) <= data_rank.get_length());
+    return scale_rank == 0 || (data_rank.is_static() && static_cast<int64_t>(scale_rank) <= data_rank.get_length());
 }
 
 // Rebuilds the matched data-movement chain on top of `data`, skipping the scalar Multiply.

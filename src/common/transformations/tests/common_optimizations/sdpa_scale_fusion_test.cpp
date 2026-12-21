@@ -18,6 +18,7 @@
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "ov_ops/type_relaxed.hpp"
 
 using namespace testing;
@@ -515,5 +516,22 @@ TEST_F(TransformationTestsF, SDPAScaleFusionRuntimeScaleBehindTransposeKeptQ) {
 
 TEST_F(TransformationTestsF, SDPAScaleFusionRuntimeScaleBehindTransposeKeptK) {
     model = make_runtime_scale_behind_transpose(false);
+    manager.register_pass<ov::pass::SDPAScaleFusion>();
+}
+
+// A [1]-shaped scale lifts a scalar Q to rank 1, which the following Unsqueeze relies on: removing the
+// Multiply would leave Unsqueeze({1, 2, 3}) with an invalid axis. The graph must stay unchanged.
+TEST_F(TransformationTestsF, SDPAScaleFusionRankRaisingScaleKept) {
+    const auto query = std::make_shared<v0::Parameter>(element::f32, PartialShape{});
+    const auto key = std::make_shared<v0::Parameter>(element::f32, PartialShape{1, 1, 8, 1});
+    const auto value = std::make_shared<v0::Parameter>(element::f32, PartialShape{1, 1, 8, 1});
+    const auto q_scaled =
+        std::make_shared<v1::Multiply>(query, v0::Constant::create(element::f32, ov::Shape{1}, {0.5f}));
+    const auto q = std::make_shared<v0::Unsqueeze>(
+        q_scaled,
+        v0::Constant::create(element::i64, ov::Shape{3}, std::vector<int64_t>{1, 2, 3}));
+    const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, key, value, false);
+
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{query, key, value});
     manager.register_pass<ov::pass::SDPAScaleFusion>();
 }
