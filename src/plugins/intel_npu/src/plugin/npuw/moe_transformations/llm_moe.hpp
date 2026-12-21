@@ -17,8 +17,6 @@
 
 namespace ov::npuw::moe {
 
-// With fused set, only the expert blocks the FUSED hint can fuse count.
-bool is_moe_model(const std::shared_ptr<ov::Model>& model, bool fused = false);
 bool is_moe_model(const std::shared_ptr<ov::Model>& model, const ::intel_npu::Config& cfg);
 
 void apply_moe_config(ov::AnyMap& stage_config,

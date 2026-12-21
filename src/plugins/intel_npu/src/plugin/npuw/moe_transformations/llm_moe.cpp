@@ -291,13 +291,8 @@ void apply_moe_config(ov::AnyMap& stage_config,
 
 bool is_moe_model(const std::shared_ptr<ov::Model>& model, const ::intel_npu::Config& cfg) {
     using MoEHint = ::intel_npu::npuw::llm::MoEHint;
-    return is_moe_model(model,
-                        cfg.get<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>() == MoEHint::FUSED ||
-                            cfg.get<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>() == MoEHint::FUSED);
-}
-
-bool is_moe_model(const std::shared_ptr<ov::Model>& model, bool fused) {
-    const bool allow_legacy_names = !fused;
+    const bool allow_legacy_names = cfg.get<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>() != MoEHint::FUSED &&
+                                    cfg.get<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>() != MoEHint::FUSED;
     const BatchedMoEPattern pattern;
     for (const auto& op : model->get_ops()) {
         const bool expert_graph = allow_legacy_names ? pattern.match(op).has_value() : pattern.has_expert_candidate(op);

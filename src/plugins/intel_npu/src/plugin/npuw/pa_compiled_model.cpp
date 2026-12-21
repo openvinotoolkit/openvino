@@ -271,7 +271,9 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     // The experts of a MoE model are routed on the host, as on the NPUW LLM
     // path. Dense, every variant would compute every expert for every token.
     auto variant_config = config;
-    const bool host_routed_experts = ov::npuw::moe::is_moe_model(parts.body);
+    auto moe_options = std::make_shared<::intel_npu::OptionsDesc>();
+    ::intel_npu::registerNPUWLLMOptions(*moe_options);
+    const bool host_routed_experts = ov::npuw::moe::is_moe_model(parts.body, ::intel_npu::Config(moe_options));
     if (host_routed_experts) {
         ov::npuw::moe::apply_moe_config(variant_config, ::intel_npu::npuw::llm::MoEHint::HOST_ROUTED, "PA");
     }
