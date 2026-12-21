@@ -70,10 +70,13 @@ protected:
         const auto& test_param = GetParam();
         const ov::element::Type expected_weights_prec = std::get<2>(test_param);
         // Without immad, GroupedMatMul is decomposed and the FullyConnected zero point follows the inference precision,
-        // or the decompression precision when the inference precision is dynamic.
+        // or the decompression precision when the inference precision is dynamic. Without bf16 support, bf16 runs in f32.
         ov::element::Type expected_zp_prec = expected_weights_prec;
         if (!immad_supported()) {
-            const auto inference_prec = compiledModel.get_property(ov::hint::inference_precision);
+            auto inference_prec = compiledModel.get_property(ov::hint::inference_precision);
+            if (inference_prec == ov::element::bf16 && !bf16_supported()) {
+                inference_prec = ov::element::f32;
+            }
             expected_zp_prec = inference_prec == ov::element::dynamic ? std::get<3>(test_param) : inference_prec;
         }
         const auto subtract_type = std::get<6>(test_param);
@@ -121,10 +124,8 @@ class GroupedMatMulCompressedBf16LayerTest_GPU : public GroupedMatMulCompressedL
 protected:
     void SetUp() override {
         GroupedMatMulCompressedLayerTest_GPU::SetUp();
-        // Without bf16 support the plugin computes bf16 in f32; the reference would otherwise accumulate in bf16.
-        if (!bf16_supported()) {
-            convert_precisions = {{ov::element::bf16, ov::element::f32}};
-        }
+        // The plugin accumulates bf16 in f32, with or without bf16 support; the reference would otherwise accumulate in bf16.
+        convert_precisions = {{ov::element::bf16, ov::element::f32}};
     }
 
     void check_runtime_precision() {
