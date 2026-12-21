@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-21-20-11-51-000-50870666971",
+  "timestamp": "2026-12-21T20:11:51Z",
+  "run_id": "50870666971",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50870666971",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "73161db03c0f2e7edd6b1006dbb7a576292d3240",
+  "pr_number": null,
+  "pr_url": null,
+  "author": null,
+  "category": "Flaky Test",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails average latency < 1.0 ms threshold on shared runner",
+  "signature": "test_benchmark_app_sub_ms_console_output_only asserts average latency < 1.0 ms; measured average at or above threshold on shared runner|Flaky Test",
+  "signature_hash": "2d113551d2accd3b",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "1 failed, 205 passed, 13 skipped: test_benchmark_app_sub_ms_console_output_only[False-C++] asserts avg latency 1.25196 < 1.0"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw3] [ 78%] FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-C++]",
+    "E       AssertionError: assert 1.25196 < 1.0",
+    "tests\\smoke_tests\\test_benchmark_app.py:536: AssertionError",
+    "============ 1 failed, 205 passed, 13 skipped in 162.13s (0:02:42) ============"
+  ],
+  "root_cause": "The test runs a trivial relu model on CPU with benchmark_app in sync mode (-nireq 1, -niter 20) and asserts the average latency is below 1.0 ms. On a shared Windows runner (aks-win-4-cores-8gb) one variant measured 1.25196 ms while the other three variants of the same test passed in the same run. The threshold is a wall-clock timing assertion with no tolerance, so scheduler and runner noise flips it. This is the same signature as pattern 2d113551d2accd3b, which already has 3 recorded occurrences.",
+  "reproduction_steps": "N/A. The timing assertion depends on shared CI runner load. Locally, run: pytest tests/samples_tests/smoke_tests/test_benchmark_app.py -k sub_ms_console_output_only on a CPU-only machine and repeat several times to observe intermittent values above 1.0 ms.",
+  "recommended_actions": [
+    "Mark test_benchmark_app_sub_ms_console_output_only as flaky or add a retry in tests/samples_tests/smoke_tests/test_benchmark_app.py, since the threshold is not reliable on shared runners.",
+    "Or replace the hard 1.0 ms wall-clock threshold with a relative or looser bound, or validate only the sub-millisecond formatting (' us' unit) rather than the absolute latency.",
+    "Track this as a known flake alongside pattern 2d113551d2accd3b; it has now recurred 4 times since 2026-12-07."
+  ],
+  "prevention_strategies": "Avoid absolute wall-clock latency thresholds in smoke tests that run on shared CI runners. Assert on output format or relative behaviour instead, or allow for retries.",
+  "historical_context": "Pattern 2d113551d2accd3b (first seen 2026-12-07T15:30:38Z) has 4 occurrences including this run. Sibling pattern b878ff5ddae8734f covers the us-vs-ms unit assertion of the same test. Earlier occurrence runs include 49739198829 and 49338845844."
+}

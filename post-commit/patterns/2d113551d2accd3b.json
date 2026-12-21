@@ -2,22 +2,24 @@
   "schema_version": "1.0",
   "signature": "test_benchmark_app_sub_ms_console_output_only asserts average latency < 1.0 ms; measured average at or above threshold on shared runner|Flaky Test",
   "signature_hash": "2d113551d2accd3b",
-  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails average latency below 1.0 ms threshold on CPU",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails average latency < 1.0 ms threshold on shared runner",
   "category": "Flaky Test",
-  "count": 3,
+  "count": 4,
   "first_seen": "2026-12-07T15:30:38Z",
-  "last_seen": "2026-12-16T08:30:53Z",
+  "last_seen": "2026-12-21T20:11:51Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50870666971",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49739198829",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49338845844",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47836853314"
   ],
   "affected_commits": [
+    "73161db03c0f2e7edd6b1006dbb7a576292d3240",
     "edecb0ef1f9d7f9dac3169de570015e9c5f99070",
     "85387fa68fcdb02783783ed1c460648633f4d60b",
     "68beeef5156b455e7996af00e2bc8d373c4b54fe"
   ],
   "recent_timestamps": [
-    "2026-12-16T08:30:53Z"
+    "2026-12-21T20:11:51Z"
   ]
 }
