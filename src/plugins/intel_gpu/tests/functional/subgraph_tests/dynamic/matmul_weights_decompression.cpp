@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cstdlib>
 #include <optional>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -261,6 +262,26 @@ protected:
             const auto implementation = nodes.front()->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
             EXPECT_NE(implementation.find("fully_connected_gpu_bfyx_ref"), std::string::npos) << implementation;
         }
+        // u2 weights get int8 activations with per-channel or grouped scales, no or grouped zero points (groups of a multiple of 32)
+        // and per-token groups, on Xe2 and Xe3
+        // (IP versions 20 and 30) with oneDNN only
+        if (weights_precision == ov::element::u2 && !param_weights) {
+            const auto arch = core->get_property(targetDevice, ov::device::architecture);
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            const auto pos = arch.find("arch=v");
+            // 0 for an unknown format: no DynamicQuantize is then expected, so the eligible cases fail on Xe2 and Xe3
+            const auto ip_major = pos == std::string::npos ? 0 : std::strtol(arch.c_str() + pos + 6, nullptr, 10);
+            const bool grouped = shape_params.weights_group_size > 0 && shape_params.weights_group_size % 32 == 0;
+            const auto zp_type = std::get<5>(test_param);
+            const bool supported_zp = zp_type == ov::test::utils::DecompressionType::empty || (zp_type == ov::test::utils::DecompressionType::full && grouped);
+            const bool supported_scale = grouped || shape_params.weights_group_size == -1;
+            const bool per_token = std::get<10>(test_param) == std::numeric_limits<uint64_t>::max();
+            const bool expect_dq = supported_scale && supported_zp && per_token && (ip_major == 20 || ip_major == 30);
+#else
+            const bool expect_dq = false;
+#endif
+            EXPECT_EQ(!ov::test::GetNodesWithTypes(runtime_model, {"DynamicQuantize"}).empty(), expect_dq) << arch;
+        }
     }
 };
 
@@ -513,6 +534,33 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(false),
                        ::testing::ValuesIn(group_size),
                        ::testing::Values(2.0f)),  // Note: this is because of potential cldnn accuracy issue
+    MatmulWeightsDecompression::get_test_case_name);
+
+// u2: int8 activations with per-token groups only, and at run time only above 192 tokens. Groups of 8 (which oneDNN rejects)
+// or 16 (no s8 kernel), a per-channel or a scalar zero point keep f16
+const std::vector<ShapeParams> input_shapes_dyn_quan_u2 = {
+    {{{-1, -1, 1024}, {{1024, 1, 1024}, {192, 1, 1024}, {1, 1, 1024}, {1024, 1, 1024}}}, {1024, 1024}, 128},
+    {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}}}, {1024, 1024}, 8},
+    {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}}}, {1024, 1024}, 16},
+    {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}}}, {1024, 1024}},
+};
+INSTANTIATE_TEST_SUITE_P(
+    smoke_MatMulCompressedWeights_dyn_quan_u2,
+    MatmulWeightsDecompression,
+    ::testing::Combine(::testing::ValuesIn(input_shapes_dyn_quan_u2),
+                       ::testing::Values(ov::element::u2),
+                       ::testing::Values(ov::element::f16),
+                       ::testing::Values(ov::element::f16),
+                       ::testing::Values(false, true),
+                       ::testing::Values(ov::test::utils::DecompressionType::full,
+                                         ov::test::utils::DecompressionType::scalar,
+                                         ov::test::utils::DecompressionType::empty),
+                       ::testing::Values(ov::test::utils::DecompressionType::full),
+                       ::testing::Values(true),
+                       ::testing::Values(false),
+                       ::testing::Values(false),
+                       ::testing::Values(128, std::numeric_limits<uint64_t>::max()),
+                       ::testing::Values(2.0f)),
     MatmulWeightsDecompression::get_test_case_name);
 
 // Precomputed reduction is applied only to 8-bit weights, sub-byte weights check that it is skipped

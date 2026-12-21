@@ -110,6 +110,11 @@
         "category": "Network"
     },
     {
+        "error_text": "Hash Sum mismatch",
+        "ticket": 200747,
+        "category": "Network"
+    },
+    {
         "error_text": "lost communication with the server",
         "ticket": 160816,
         "category": "Infrastructure"
