@@ -418,6 +418,92 @@ TEST_P(HSMReadWriteTest, OptionalSectionParsingFailure) {
     ASSERT_EQ(std::dynamic_pointer_cast<CompilerVersionSection>(section), nullptr);
 }
 
+/**
+ * @brief Common sections (i.e. sections owned by the "any" device) should also be parsed by the NPU reader, alongside
+ * the NPU specific ones.
+ */
+TEST_P(HSMReadWriteTest, CommonSectionsParsed) {
+    auto deferred_writer = ov::runtime::hsm::DeferredWriter::open(stream);
+    ASSERT_TRUE(deferred_writer.has_value());
+
+    // NPU specific sections
+    const auto runtime_requirements_section = sections_registry.build_runtime_requirements_section();
+    ASSERT_TRUE(deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
+                                             build_section_tag(runtime_requirements_section),
+                                             runtime_requirements_section,
+                                             runtime_requirements_section->get_alignment()));
+    for (const auto& section : sections_registry.get_write_queue()) {
+        if (section->is_inline()) {
+            ASSERT_TRUE(deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
+                                                     build_section_tag(section),
+                                                     section->encode(),
+                                                     section->get_alignment()));
+        } else {
+            ASSERT_TRUE(deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
+                                                     build_section_tag(section),
+                                                     section,
+                                                     section->get_alignment()));
+        }
+    }
+
+    // Common sections. One of them shares its type with NPU specific sections (inline), the other one uses a type not
+    // found among the NPU specific sections (non-inline). The IDs are unique across the whole container.
+    const auto common_batch_size_section = std::make_shared<BatchSizeSection>(5);
+    ASSERT_TRUE(deferred_writer->add_section(
+        ov::runtime::hsm::any_device_id,
+        build_section_tag(common_batch_size_section->get_type(), 3, common_batch_size_section->is_inline()),
+        common_batch_size_section->encode(),
+        common_batch_size_section->get_alignment()));
+    const std::vector<ov::Layout> input_layouts{ov::Layout("NC")};
+    const std::vector<ov::Layout> output_layouts{ov::Layout("NCHW")};
+    const auto common_io_layouts_section = std::make_shared<IOLayoutsSection>(input_layouts, output_layouts);
+    ASSERT_TRUE(deferred_writer->add_section(
+        ov::runtime::hsm::any_device_id,
+        build_section_tag(common_io_layouts_section->get_type(), 4, common_io_layouts_section->is_inline()),
+        common_io_layouts_section,
+        common_io_layouts_section->get_alignment()));
+
+    ASSERT_FALSE(deferred_writer->finalize());
+
+    section_readers[SectionTypeCode::IO_LAYOUTS] = IOLayoutsSection::decode;
+    ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
+    HSMSectionsRegistry registry;
+    std::optional<RuntimeRequirements> runtime_requirements;
+    OV_ASSERT_NO_THROW(std::tie(registry, runtime_requirements) =
+                           hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
+    ASSERT_TRUE(runtime_requirements.has_value());
+
+    ASSERT_EQ(registry.count_sections_of_type(SectionTypeCode::BATCH_SIZE), 3);
+    ASSERT_EQ(registry.count_sections_of_type(SectionTypeCode::COMPILER_VERSION), 1);
+    ASSERT_EQ(registry.count_sections_of_type(SectionTypeCode::IO_LAYOUTS), 1);
+
+    // NPU specific sections
+    const auto npu_batch_size_section_1 = std::dynamic_pointer_cast<BatchSizeSection>(registry.retrieve_section(0));
+    ASSERT_TRUE(npu_batch_size_section_1);
+    ASSERT_EQ(npu_batch_size_section_1->get_batch_size(), batch_size_section_1->get_batch_size());
+
+    const auto npu_compiler_version_section =
+        std::dynamic_pointer_cast<CompilerVersionSection>(registry.retrieve_section(1));
+    ASSERT_TRUE(npu_compiler_version_section);
+    ASSERT_EQ(npu_compiler_version_section->get_compiler_version(), compiler_version_section->get_compiler_version());
+
+    const auto npu_batch_size_section_2 = std::dynamic_pointer_cast<BatchSizeSection>(registry.retrieve_section(2));
+    ASSERT_TRUE(npu_batch_size_section_2);
+    ASSERT_EQ(npu_batch_size_section_2->get_batch_size(), batch_size_section_2->get_batch_size());
+
+    // Common sections
+    const auto parsed_common_batch_size_section =
+        std::dynamic_pointer_cast<BatchSizeSection>(registry.retrieve_section(3));
+    ASSERT_TRUE(parsed_common_batch_size_section);
+    ASSERT_EQ(parsed_common_batch_size_section->get_batch_size(), common_batch_size_section->get_batch_size());
+
+    const auto parsed_common_io_layouts_section =
+        std::dynamic_pointer_cast<IOLayoutsSection>(registry.retrieve_section(4));
+    ASSERT_TRUE(parsed_common_io_layouts_section);
+    ASSERT_EQ(parsed_common_io_layouts_section->get_input_layouts(), input_layouts);
+    ASSERT_EQ(parsed_common_io_layouts_section->get_output_layouts(), output_layouts);
+}
+
 TEST_P(HSMReadWriteTest, MixedCases) {
     sections_registry.register_section(
         std::make_shared<MockSection>(std::vector<std::shared_ptr<CREToken>>{IO_LAYOUTS_PTR,
