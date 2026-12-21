@@ -458,3 +458,29 @@ TEST_F(TransformationTestsF, SDPAScaleFusionVScaleF16UnderflowKept) {
     model = make_f16_v_and_output_scaled(std::ldexp(1.0f, -13), std::ldexp(1.0f, -13));
     manager.register_pass<ov::pass::SDPAScaleFusion>();
 }
+
+// f64 scales are merged without narrowing to float: in float, 1e200 would become inf and 1e-100 zero.
+TEST_F(TransformationTestsF, SDPAScaleFusionVScaleF64MergedWithoutNarrowing) {
+    const PartialShape shape{1, 8, 16, 64};
+    const auto query = std::make_shared<v0::Parameter>(element::f64, shape);
+    const auto key = std::make_shared<v0::Parameter>(element::f64, shape);
+    const auto value = std::make_shared<v0::Parameter>(element::f64, shape);
+    const auto mask = std::make_shared<v0::Parameter>(element::f64, PartialShape{1, 8, 16, 16});
+    {
+        const auto v_scaled =
+            std::make_shared<v1::Multiply>(value, v0::Constant::create(element::f64, ov::Shape{}, {1e200}));
+        const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(query, key, v_scaled, mask, false);
+        const auto out =
+            std::make_shared<v1::Multiply>(sdpa, v0::Constant::create(element::f64, ov::Shape{}, {1e-100}));
+
+        model = std::make_shared<ov::Model>(OutputVector{out}, ParameterVector{query, key, value, mask});
+        manager.register_pass<ov::pass::SDPAScaleFusion>();
+    }
+    {
+        const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(query, key, value, mask, false);
+        const auto out =
+            std::make_shared<v1::Multiply>(sdpa, v0::Constant::create(element::f64, ov::Shape{}, {1e200 * 1e-100}));
+        model_ref = std::make_shared<ov::Model>(OutputVector{out}, ParameterVector{query, key, value, mask});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}

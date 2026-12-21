@@ -91,8 +91,8 @@ ov::Output<ov::Node> rebuild_chain(ov::Output<ov::Node> data,
     return data;
 }
 
-float scalar_value(const ov::Output<ov::Node>& output) {
-    return ov::as_type_ptr<v0::Constant>(output.get_node_shared_ptr())->cast_vector<float>()[0];
+double scalar_value(const ov::Output<ov::Node>& output) {
+    return ov::as_type_ptr<v0::Constant>(output.get_node_shared_ptr())->cast_vector<double>()[0];
 }
 
 // True if `value` is a finite, normal (or exactly zero) number of the floating-point type `et`,
@@ -214,14 +214,14 @@ SDPAScaleFusionPass::SDPAScaleFusionPass() {
         if (has_q_scale) {
             scale_q_node = pattern_map.at(scale_q).get_node_shared_ptr();
             if (ov::is_type<v0::Constant>(scale_q_node)) {
-                scale_q_value = scalar_value(pattern_map.at(scale_q));
+                scale_q_value = static_cast<float>(scalar_value(pattern_map.at(scale_q)));
                 q_input = rebuild_chain(pattern_map.at(q), pattern_map, {q_dm1, q_dm2});
             }
         }
         if (has_k_scale) {
             scale_k_node = pattern_map.at(scale_k).get_node_shared_ptr();
             if (ov::is_type<v0::Constant>(scale_k_node)) {
-                scale_k_value = scalar_value(pattern_map.at(scale_k));
+                scale_k_value = static_cast<float>(scalar_value(pattern_map.at(scale_k)));
                 k_input = rebuild_chain(pattern_map.at(k), pattern_map, {k_dm1, k_dm2});
             }
         }
@@ -307,8 +307,7 @@ SDPAValueScaleFusionPass::SDPAValueScaleFusionPass() {
         // The SDPA output is linear in V: SDPA(.., V * a) * b == SDPA(.., V) * (a * b). The product must be
         // representable in the output type, otherwise the merged constant would overflow or flush to zero
         // even though both original factors were fine.
-        const double merged = static_cast<double>(scalar_value(pattern_map.at(v_scale))) *
-                              static_cast<double>(scalar_value(pattern_map.at(out_scale)));
+        const double merged = scalar_value(pattern_map.at(v_scale)) * scalar_value(pattern_map.at(out_scale));
         if (!is_representable(merged, et)) {
             return false;
         }
