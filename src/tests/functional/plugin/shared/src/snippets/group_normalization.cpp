@@ -12,7 +12,7 @@ namespace test {
 namespace snippets {
 
 std::string GroupNormalization::getTestCaseName(const testing::TestParamInfo<ov::test::snippets::GroupNormalizationParams>& obj) {
-    const auto& [inputShapes, numGroup, eps, residual, num_nodes, num_subgraphs, targetDevice] = obj.param;
+    const auto& [inputShapes, numGroup, eps, num_nodes, num_subgraphs, targetDevice] = obj.param;
 
     std::ostringstream result;
     result << "IS=" << ov::test::utils::partialShape2str({inputShapes.first}) << "_";
@@ -22,7 +22,6 @@ std::string GroupNormalization::getTestCaseName(const testing::TestParamInfo<ov:
     }
     result << "numGroup=" << numGroup << "_";
     result << "epsilon=" << eps << "_";
-    result << "residual=" << residual << "_";
     result << "#N=" << num_nodes << "_";
     result << "#S=" << num_subgraphs << "_";
     result << "targetDevice=" << targetDevice;
@@ -30,7 +29,7 @@ std::string GroupNormalization::getTestCaseName(const testing::TestParamInfo<ov:
 }
 
 void GroupNormalization::SetUp() {
-    const auto& [inputShape, numGroup, eps, residual, _ref_num_nodes, _ref_num_subgraphs, _targetDevice] = this->GetParam();
+    const auto& [inputShape, numGroup, eps, _ref_num_nodes, _ref_num_subgraphs, _targetDevice] = this->GetParam();
     ref_num_nodes = _ref_num_nodes;
     ref_num_subgraphs = _ref_num_subgraphs;
     targetDevice = _targetDevice;
@@ -39,7 +38,7 @@ void GroupNormalization::SetUp() {
 
     init_input_shapes({inputShape, scaleShiftShape, scaleShiftShape});
 
-    auto f = ov::test::snippets::GroupNormalizationFunction(inputDynamicShapes, numGroup, eps, residual);
+    auto f = ov::test::snippets::GroupNormalizationFunction(inputDynamicShapes, numGroup, eps);
     function = f.getOriginal();
 
     setIgnoreCallbackMode();

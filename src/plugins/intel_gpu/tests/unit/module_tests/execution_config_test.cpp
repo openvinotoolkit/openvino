@@ -4,7 +4,6 @@
 
 #include "test_utils.h"
 
-#include "common_test_utils/common_utils.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
@@ -396,6 +395,49 @@ TEST(execution_config, profiling_not_auto_enabled_without_onednn_verbose) {
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
 #ifdef ENABLE_DEBUG_CAPS
+// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+        set(value);
+    }
+
+    ~ScopedEnvVar() {
+        if (m_had_prev)
+            set(m_prev);
+        else
+            unset();
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    void set(const std::string& value) {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), value.c_str());
+#    else
+        ::setenv(m_name.c_str(), value.c_str(), 1);
+#    endif
+    }
+
+    void unset() {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), "");
+#    else
+        ::unsetenv(m_name.c_str());
+#    endif
+    }
+
+    std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
+};
+
 // The profiling dump options turn on queue profiling. PluginConfig::finalize() applies environment variables after
 // finalize_impl(), so an option that comes from the environment has to be detected as well.
 TEST(execution_config, profiling_auto_enabled_by_profiling_dump_env_options) {
@@ -403,7 +445,7 @@ TEST(execution_config, profiling_auto_enabled_by_profiling_dump_env_options) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
 
     for (const char* env_name : {"OV_GPU_DUMP_PROFILING_DATA_PATH", "OV_GPU_AVERAGE_COUNTERS"}) {
-        ov::test::utils::ScopedEnvVar env(env_name, "profiling_dump");
+        ScopedEnvVar env(env_name, "profiling_dump");
 
         ExecutionConfig config;
         config.finalize(ctx.get(), nullptr);

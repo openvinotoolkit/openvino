@@ -600,10 +600,6 @@ extern template bool evaluate_node<ov::op::v17::Histc>(std::shared_ptr<ov::Node>
                                                        ov::TensorVector& outputs,
                                                        const ov::TensorVector& inputs);
 
-extern template bool evaluate_node<ov::op::v17::LinearAttention>(std::shared_ptr<ov::Node> node,
-                                                                 ov::TensorVector& outputs,
-                                                                 const ov::TensorVector& inputs);
-
 extern template bool evaluate_node<ov::op::v16::Identity>(std::shared_ptr<ov::Node> node,
                                                           ov::TensorVector& outputs,
                                                           const ov::TensorVector& inputs);

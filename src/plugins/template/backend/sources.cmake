@@ -75,7 +75,6 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/is_inf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/is_nan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/istft.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/ops/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/lrn.cpp

@@ -44,7 +44,6 @@
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/util/log.hpp"
 #include "os/cpu_map_info.hpp"
-#include "system_conf_internal.hpp"
 
 #ifdef __APPLE__
 #    include <sys/sysctl.h>
@@ -460,10 +459,6 @@ int get_org_numa_id(int numa_node_id) {
     return -1;
 }
 
-TbbCoreKindTopology get_tbb_core_kind_topology() {
-    return {};
-}
-
 #elif defined(__APPLE__)
 // for Linux and Windows the getNumberOfCPUCores (that accounts only for physical cores) implementation is OS-specific
 // (see cpp files in corresponding folders), for __APPLE__ it is default :
@@ -533,10 +528,6 @@ int get_org_numa_id(int numa_node_id) {
         return iter->second;
     }
     return -1;
-}
-
-TbbCoreKindTopology get_tbb_core_kind_topology() {
-    return {};
 }
 
 #else
@@ -717,11 +708,6 @@ int get_org_numa_id(int numa_node_id) {
         return iter->second;
     }
     return numa_node_id;
-}
-
-TbbCoreKindTopology get_tbb_core_kind_topology() {
-    const auto& cpu = cpu_info();
-    return {cpu._tbb_core_kind_presence, cpu._tbb_frequency_group_counts};
 }
 #endif
 

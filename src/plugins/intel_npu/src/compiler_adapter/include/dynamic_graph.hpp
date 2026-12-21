@@ -11,7 +11,7 @@
 
 #include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
-#include "intel_npu/utils/network_metadata.hpp"
+#include "intel_npu/common/network_metadata.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
@@ -67,9 +67,6 @@ private:
     void prepare_metadata();
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
-    // Kept next to the holder, they are what the command queues are created on
-    std::shared_ptr<IContext> _context;
-    std::shared_ptr<IDevice> _device;
 
     NetworkMetadata _metadata;
 

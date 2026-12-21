@@ -46,7 +46,7 @@ private:
     executorPtr execPtr = nullptr;
     dnnl::algorithm alg;
     size_t size = 1;
-    float k = 1.0F;
+    int k = 1;
     float alpha = 1.0F;
     float beta = 1.0F;
 };

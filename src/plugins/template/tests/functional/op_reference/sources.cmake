@@ -114,7 +114,6 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/less.cpp
     ${CMAKE_CURRENT_LIST_DIR}/less_eq.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/logical.cpp

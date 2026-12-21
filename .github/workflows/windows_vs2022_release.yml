@@ -699,16 +699,6 @@ jobs:
       cache-name: ${{ format('gpu-unit-ptl{0}', github.event_name == 'schedule' && '-cm' || '') }}
       results-artifact-name: 'test-results-unit-gpu'
 
-  GPU_Unit_Tests_Notification:
-    name: GPU unit tests Teams notification
-    needs: [ GPU_Unit_Tests ]
-    if: ${{ always() && github.event_name == 'schedule' && needs.GPU_Unit_Tests.result == 'failure' }}
-    uses: ./.github/workflows/send_teams_message.yml
-    with:
-      title: 'Windows nightly: GPU unit tests failed'
-    secrets:
-      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
-
   Overall_Status:
     name: ci/gha_overall_status_windows
     needs: [ Smart_CI, Build, Samples, CXX_Unit_Tests, Python_Unit_Tests, Python_API_Tests, CPU_Functional_Tests, Openvino_tokenizers, TensorFlow_Layer_Tests, Pytorch_Layer_Tests, JS_API, NPU_Models_Tests ]
@@ -722,13 +712,3 @@ jobs:
             contains(needs.*.result, 'cancelled')
           }}
         run: exit 1
-
-  Nightly_Notification:
-    name: Nightly Teams notification
-    needs: [ Overall_Status ]
-    if: ${{ always() && github.event_name == 'schedule' && needs.Overall_Status.result == 'failure' }}
-    uses: ./.github/workflows/send_teams_message.yml
-    with:
-      title: 'Windows nightly failed'
-    secrets:
-      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}

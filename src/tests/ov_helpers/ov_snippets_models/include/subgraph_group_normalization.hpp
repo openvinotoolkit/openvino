@@ -42,20 +42,11 @@ namespace snippets {
  *                              Reshape[1,4,2,2]
  *                                 |
  *                               Result[1,4,2,2]
- *
- * With residual = true the data goes through Relu first, and the Relu output feeds both GroupNormalization and an Add
- * after it: Relu -> GroupNormalization -> Add(GroupNormalization, Relu).
  */
 class GroupNormalizationFunction : public SnippetsFunctionBase {
 public:
-    explicit GroupNormalizationFunction(const std::vector<PartialShape>& inputShapes,
-                                        const size_t& numGroup,
-                                        const float& eps,
-                                        bool residual = false)
-        : SnippetsFunctionBase(inputShapes),
-          num_groups(numGroup),
-          epsilon(eps),
-          residual(residual) {
+    explicit GroupNormalizationFunction(const std::vector<PartialShape>& inputShapes, const size_t& numGroup, const float& eps)
+        : SnippetsFunctionBase(inputShapes), num_groups(numGroup), epsilon(eps)  {
         OPENVINO_ASSERT(input_shapes.size() == 3, "Got invalid number of input shapes");
     }
 
@@ -67,7 +58,6 @@ protected:
 private:
     size_t num_groups;
     float epsilon;
-    bool residual;
 };
 
 }  // namespace snippets
