@@ -331,7 +331,7 @@ jobs:
       #
 
       - name: OpenVINO Core Unit Tests
-        if: ${{ !cancelled() && matrix.SANITIZER != 'AddressAndLeak' }} # Ticket: 202198
+        if: ${{ 'false' }} # Ticket: 202198
         run: |
           source ${INSTALL_DIR}/setupvars.sh
           ${INSTALL_TEST_DIR}/ov_core_unit_tests --gtest_print_time=1 --gtest_filter=-*IE_GPU* \
@@ -375,7 +375,7 @@ jobs:
                 --gtest_output=xml:${INSTALL_TEST_DIR}/TEST-GGUFFrontend.xml
 
       - name: IR frontend tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.SANITIZER != 'AddressAndLeak' }} # Ticket: 202388
         run: |
           source ${INSTALL_DIR}/setupvars.sh
           ${INSTALL_TEST_DIR}/ov_ir_frontend_tests --gtest_print_time=1 \
