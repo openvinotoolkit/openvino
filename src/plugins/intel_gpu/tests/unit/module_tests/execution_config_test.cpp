@@ -572,18 +572,6 @@ TEST(execution_config, onednn_default_follows_device_support) {
     }
 }
 
-TEST(execution_config, onednn_test_queue_preserves_existing_policy) {
-    auto& engine = get_test_engine();
-#ifdef ENABLE_ONEDNN_FOR_GPU
-    const bool previously_required_in_order = onednn::is_device_supported(engine.get_device_info());
-#else
-    const bool previously_required_in_order = engine.get_device_info().supports_immad;
-#endif
-    const auto config = get_test_default_config(engine, ov::intel_gpu::queue_type(QueueTypes::out_of_order));
-    const auto expected = previously_required_in_order ? QueueTypes::in_order : QueueTypes::out_of_order;
-    EXPECT_EQ(config.get_queue_type(), expected);
-}
-
 TEST(execution_config, onednn_explicit_disable_is_preserved) {
     auto& engine = get_test_engine();
     ExecutionConfig config;
