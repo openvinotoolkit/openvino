@@ -18,11 +18,9 @@
 #include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/op.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
-#include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "ov_ops/moe_compressed.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
-#include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
 using namespace ov::pass::pattern;

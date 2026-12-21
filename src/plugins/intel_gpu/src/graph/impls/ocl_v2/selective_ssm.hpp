@@ -7,7 +7,6 @@
 #include <array>
 #include <cassert>
 #include <cstddef>
-#include <memory>
 #include <utility>
 #include <vector>
 
@@ -19,7 +18,6 @@
 #include "openvino/core/type/element_type.hpp"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
-#include "selective_ssm_inst.h"
 #include "selective_ssm_jit_utils.hpp"
 
 namespace ov::intel_gpu::ocl {

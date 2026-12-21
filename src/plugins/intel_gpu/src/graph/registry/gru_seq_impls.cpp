@@ -6,7 +6,6 @@
 #include <vector>
 
 #include "intel_gpu/primitives/rnn.hpp"
-#include "primitive_inst.h"
 #include "registry.hpp"
 #include "registry/implementation_manager.hpp"
 

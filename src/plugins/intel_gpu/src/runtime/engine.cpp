@@ -8,7 +8,6 @@
 #include "intel_gpu/runtime/device.hpp"
 #include "intel_gpu/runtime/device_query.hpp"
 #include "intel_gpu/runtime/engine_configuration.hpp"
-#include "intel_gpu/runtime/event.hpp"
 #include "intel_gpu/runtime/format.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "intel_gpu/runtime/memory.hpp"
@@ -21,20 +20,17 @@
 #include "sycl/sycl_engine_factory.hpp"
 #endif  // OV_GPU_WITH_SYCL_RT
 
-#include <algorithm>
 #include <memory>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 #if defined(_WIN32)
 # ifndef NOMINMAX
 #  define NOMINMAX
 # endif
-# include <windows.h>
+# include <sysinfoapi.h>
 
 static size_t get_cpu_ram_size() {
     MEMORYSTATUSEX s {};

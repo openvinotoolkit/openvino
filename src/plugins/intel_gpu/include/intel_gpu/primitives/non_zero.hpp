@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "primitive.hpp"
 
 namespace cldnn {

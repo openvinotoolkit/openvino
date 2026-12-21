@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <iterator>
 #include <list>
-#include <memory>
 #include <utility>
 #include <vector>
 
@@ -15,7 +13,6 @@
 #include "intel_gpu/runtime/engine.hpp"
 #include "loop_inst.h"
 #include "pass_manager.h"
-#include "program_helpers.h"
 #include "program_node.h"
 
 using namespace cldnn;

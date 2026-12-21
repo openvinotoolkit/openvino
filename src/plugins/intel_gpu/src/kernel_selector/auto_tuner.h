@@ -4,15 +4,12 @@
 
 #pragma once
 
-#include <atomic>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
 
-#include "kernel_selector_common.h"
 #include "kernel_selector_params.h"
 
 namespace kernel_selector {

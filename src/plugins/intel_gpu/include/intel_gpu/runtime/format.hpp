@@ -7,9 +7,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <list>
-#include <map>
-#include <numeric>
 #include <optional>
 #include <ostream>
 #include <stdexcept>

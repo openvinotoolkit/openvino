@@ -3,19 +3,21 @@
 //
 #pragma once
 
+#include <cstddef>
+#include <memory>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "graph/include/variable.hpp"
+#include "intel_gpu/plugin/common_utils.hpp"
+#include "intel_gpu/primitives/primitive.hpp"
+#include "intel_gpu/runtime/layout.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/shape_predictor.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/ivariable_state.hpp"
-#include "intel_gpu/plugin/common_utils.hpp"
-#include "intel_gpu/runtime/layout.hpp"
-#include "intel_gpu/runtime/shape_predictor.hpp"
-#include "intel_gpu/runtime/memory.hpp"
-#include "graph/include/variable.hpp"
-#include <functional>
-#include <unordered_map>
-
-namespace cldnn {
-class tensor_conversion;
-}
 
 namespace ov::intel_gpu {
 class RemoteContextImpl;

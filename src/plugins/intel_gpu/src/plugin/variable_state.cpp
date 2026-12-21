@@ -30,7 +30,6 @@
 #include "openvino/core/strides.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/itensor.hpp"
-#include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 #include "variable.hpp"
 

@@ -13,7 +13,6 @@
 #include "convolution/convolution_kernel_base.h"
 #include "convolution/convolution_params.h"
 #include "jitter.h"
-#include "kernel_selector_utils.h"
 
 //
 // Kernel specific constants

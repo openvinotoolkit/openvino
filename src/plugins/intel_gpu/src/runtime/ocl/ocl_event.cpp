@@ -5,7 +5,6 @@
 #include "ocl_event.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <chrono>
 #include <iostream>
 #include <list>

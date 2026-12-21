@@ -4,9 +4,7 @@
 
 #pragma once
 
-#include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/matcher_pass.hpp"
-#include "openvino/pass/pass.hpp"
 
 namespace ov::intel_gpu {
 

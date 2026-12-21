@@ -10,22 +10,17 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
-#include <utility>
 
 #include "device.hpp"
 #include "engine_configuration.hpp"
-#include "event.hpp"
 #include "execution_config.hpp"
 #include "intel_gpu/runtime/device_info.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 #include "intel_gpu/runtime/stream.hpp"
-#include "kernel.hpp"
 #include "kernel_builder.hpp"
 #include "layout.hpp"
 #include "memory_caps.hpp"
-#include "memory_pool.hpp"
 #include "openvino/runtime/intel_gpu/remote_properties.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -33,8 +28,6 @@
 #endif
 
 namespace cldnn {
-
-class stream;
 
 using memory_ptr = std::shared_ptr<memory>;
 using stream_ptr = std::shared_ptr<stream>;

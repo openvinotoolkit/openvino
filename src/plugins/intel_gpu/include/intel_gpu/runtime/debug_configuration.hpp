@@ -4,7 +4,6 @@
 
 #pragma once
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <iostream>
 

@@ -20,7 +20,6 @@
 #endif
 
 namespace cldnn {
-struct surfaces_lock;
 
 // Possible sync methods for kernels in stream
 enum class SyncMethods {
