@@ -6,9 +6,6 @@
 
 #pragma once
 
-#include "../sycl_base_kernel.hpp"
-#include "intel_gpu/runtime/kernel_args.hpp"
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +16,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "../sycl_base_kernel.hpp"
+#include "intel_gpu/runtime/kernel_args.hpp"
 
 // The CUDA driver handles are pointers to these structs (CUcontext, CUmodule, CUfunction); declaring them keeps
 // cuda.h out of this header.
@@ -70,14 +70,20 @@ public:
     ptx_program& operator=(const ptx_program&) = delete;
 
     // The PTX as clBuildProgram produced it, which is what the kernel cache stores.
-    const std::string& source() const { return _ptx; }
+    const std::string& source() const {
+        return _ptx;
+    }
 
     // The context the modules are loaded into: the device's primary context, which the SYCL CUDA backend runs the
     // device's queues in. The caller of module() and capped_module() makes it current.
-    CUctx_st* context() const { return _cu_context; }
+    CUctx_st* context() const {
+        return _cu_context;
+    }
 
     // The entry points of the PTX, in the order they appear: every kernel of the program.
-    const std::vector<std::string>& entry_points() const { return _entry_points; }
+    const std::vector<std::string>& entry_points() const {
+        return _entry_points;
+    }
 
     // Alignment, by parameter index, that each __local pointer parameter of entry point `kernel_name` needs: the
     // N of the '.align N' NVVM declares, which the PTX the kernel cache stores keeps. The vector has one entry per
@@ -106,9 +112,7 @@ public:
 
     // The same module compiled with CU_JIT_THREADS_PER_BLOCK = block_threads (with context() current). The caller
     // rounds block_threads up to a power of two, which bounds how many of these a program loads.
-    std::shared_ptr<cuda_module> capped_module(size_t layout_idx,
-                                               unsigned int block_threads,
-                                               const std::string& requested_by);
+    std::shared_ptr<cuda_module> capped_module(size_t layout_idx, unsigned int block_threads, const std::string& requested_by);
 
 private:
     // The text to load a module of the given grid layout from: _ptx with the start of the dynamic shared memory added
@@ -184,20 +188,22 @@ class sycl_ptx_kernel : public sycl_base_kernel {
 public:
     // A kernel for the entry point `kernel_name` of `program`.
     sycl_ptx_kernel(std::shared_ptr<ptx_program> program, const std::string& kernel_name, const std::string& kernel_id)
-        : _state(std::make_shared<ptx_kernel_state>(std::move(program), kernel_name))
-        , _kernel_id(kernel_id) {}
+        : _state(std::make_shared<ptx_kernel_state>(std::move(program), kernel_name)),
+          _kernel_id(kernel_id) {}
 
     // A kernel sharing an existing entry point and its looked-up functions (a clone that reuses the handle).
-    sycl_ptx_kernel(std::shared_ptr<ptx_kernel_state> state, const std::string& kernel_id)
-        : _state(std::move(state))
-        , _kernel_id(kernel_id) {}
+    sycl_ptx_kernel(std::shared_ptr<ptx_kernel_state> state, const std::string& kernel_id) : _state(std::move(state)), _kernel_id(kernel_id) {}
 
     // --- kernel interface ---
     std::shared_ptr<kernel> clone(bool reuse_kernel_handle = false) const override;
     bool is_same(const kernel& other) const override;
-    std::string get_id() const override { return _kernel_id; }
+    std::string get_id() const override {
+        return _kernel_id;
+    }
     std::vector<uint8_t> get_binary() const override;
-    std::string get_build_log() const override { return {}; }
+    std::string get_build_log() const override {
+        return {};
+    }
 
     // Loads the module of the plain grid layout (which JIT-compiles the batch's PTX, once per ptx_program) and looks up
     // this entry point in it. sycl_kernel_builder calls it when the batch is built, so that a PTX the JIT rejects
@@ -206,8 +212,7 @@ public:
     void prepare();
 
     // --- sycl_base_kernel interface ---
-    void launch(::sycl::handler& cgh,
-                const kernel_arguments_desc& args_desc) override;
+    void launch(::sycl::handler& cgh, const kernel_arguments_desc& args_desc) override;
 
 private:
     std::shared_ptr<ptx_kernel_state> _state;

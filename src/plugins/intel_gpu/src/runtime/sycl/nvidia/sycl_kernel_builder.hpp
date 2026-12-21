@@ -6,16 +6,18 @@
 
 #pragma once
 
-#include "intel_gpu/runtime/kernel_builder.hpp"
-#include "../sycl_device.hpp"
-
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "../sycl_device.hpp"
+#include "intel_gpu/runtime/kernel_builder.hpp"
+
 namespace cldnn {
-namespace ocl { class ocl_kernel_builder; }
+namespace ocl {
+class ocl_kernel_builder;
+}
 namespace sycl {
 namespace nvidia {
 
@@ -25,11 +27,7 @@ class sycl_kernel_builder : public kernel_builder {
 public:
     explicit sycl_kernel_builder(const sycl_device& device);
 
-    void build_kernels(const void* src,
-                       size_t src_bytes,
-                       KernelFormat src_format,
-                       const std::string& options,
-                       std::vector<kernel::ptr>& out) const override;
+    void build_kernels(const void* src, size_t src_bytes, KernelFormat src_format, const std::string& options, std::vector<kernel::ptr>& out) const override;
 
 private:
     void init_ocl_builder() const;

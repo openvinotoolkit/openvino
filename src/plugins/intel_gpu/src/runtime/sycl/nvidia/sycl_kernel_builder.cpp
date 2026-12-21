@@ -5,14 +5,15 @@
 //
 
 #include "sycl_kernel_builder.hpp"
-#include "sycl_ptx_kernel.hpp"
-#include "ocl/ocl_device.hpp"
-#include "ocl/ocl_kernel_builder.hpp"
-#include "openvino/core/except.hpp"
 
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "ocl/ocl_device.hpp"
+#include "ocl/ocl_kernel_builder.hpp"
+#include "openvino/core/except.hpp"
+#include "sycl_ptx_kernel.hpp"
 
 namespace cldnn {
 namespace sycl {
@@ -58,21 +59,24 @@ void create_ptx_kernels(std::string ptx, const ::sycl::device& device, std::vect
 
 }  // namespace
 
-sycl_kernel_builder::sycl_kernel_builder(const sycl_device& device)
-    : _device(device) {}
+sycl_kernel_builder::sycl_kernel_builder(const sycl_device& device) : _device(device) {}
 
 void sycl_kernel_builder::init_ocl_builder() const {
     // The matching OpenCL device is looked up once per SYCL device (see sycl_device::get_ocl_device()).
     auto ocl_dev = _device.get_ocl_device();
-    OPENVINO_ASSERT(ocl_dev != nullptr, "[GPU] Could not find a matching OCL device for the NVIDIA SYCL device ",
-                    _device.get_info().dev_name, ": ", _device.get_ocl_device_error());
+    OPENVINO_ASSERT(ocl_dev != nullptr,
+                    "[GPU] Could not find a matching OCL device for the NVIDIA SYCL device ",
+                    _device.get_info().dev_name,
+                    ": ",
+                    _device.get_ocl_device_error());
     _ocl_builder = std::make_shared<::cldnn::ocl::ocl_kernel_builder>(*ocl_dev);
 }
 
-void sycl_kernel_builder::build_kernels(
-        const void* src, size_t src_bytes, KernelFormat src_format,
-        const std::string& options,
-        std::vector<kernel::ptr>& out) const {
+void sycl_kernel_builder::build_kernels(const void* src,
+                                        size_t src_bytes,
+                                        KernelFormat src_format,
+                                        const std::string& options,
+                                        std::vector<kernel::ptr>& out) const {
     if (!src || src_bytes == 0) {
         OPENVINO_THROW("[GPU] sycl::nvidia::sycl_kernel_builder: empty kernel source");
     }
@@ -85,7 +89,9 @@ void sycl_kernel_builder::build_kernels(
 
     // Should the initialization throw (no matching OpenCL device), the next call tries again: call_once only records a
     // call that returns.
-    std::call_once(_ocl_builder_once, [this]() { init_ocl_builder(); });
+    std::call_once(_ocl_builder_once, [this]() {
+        init_ocl_builder();
+    });
     std::vector<kernel::ptr> tmp;
     // -w: the NVIDIA OpenCL compiler prints only a "N warnings generated." summary to stderr (the build log stays
     // empty), so the warnings cannot be acted on from here; suppress them. It leaves the PTX as it is.

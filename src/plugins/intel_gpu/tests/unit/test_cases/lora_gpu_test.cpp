@@ -4,11 +4,10 @@
 // Copyright (C) 2026 FUJITSU LIMITED
 //
 
+#include <cmath>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/lora.hpp>
-
-#include <cmath>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -32,10 +31,8 @@ void run_lora_test(size_t rank, const std::vector<size_t>& outs) {
     const size_t k = 16;
     const size_t out_total = std::accumulate(outs.begin(), outs.end(), size_t{0});
 
-    auto lora_input = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(k)}, data_types::f32,
-                                              format::bfyx});
-    auto main_input = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(out_total)}, data_types::f32,
-                                              format::bfyx});
+    auto lora_input = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(k)}, data_types::f32, format::bfyx});
+    auto main_input = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(out_total)}, data_types::f32, format::bfyx});
     std::vector<float> x(k), expected(out_total);
     for (size_t i = 0; i < k; ++i) {
         x[i] = test_value(i, 1);
@@ -46,8 +43,7 @@ void run_lora_test(size_t rank, const std::vector<size_t>& outs) {
     set_values(lora_input, x);
     set_values(main_input, expected);
 
-    topology topology(input_layout("main_input", main_input->get_layout()),
-                      input_layout("lora_input", lora_input->get_layout()));
+    topology topology(input_layout("main_input", main_input->get_layout()), input_layout("lora_input", lora_input->get_layout()));
     std::vector<input_info> inputs = {input_info("main_input"), input_info("lora_input")};
     size_t out_offset = 0;
     for (size_t i = 0; i < outs.size(); ++i) {
@@ -64,20 +60,15 @@ void run_lora_test(size_t rank, const std::vector<size_t>& outs) {
                 b[r * out + n] = test_value(n * rank + r, i + 6);
             }
         }
-        auto a_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(rank), static_cast<int64_t>(k)},
-                                             data_types::f32, format::bfyx});
-        auto alpha_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(rank)}, data_types::f32,
-                                                 format::bfyx});
-        auto b_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(out), static_cast<int64_t>(rank)},
-                                             data_types::f32, format::bfyx});
+        auto a_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(rank), static_cast<int64_t>(k)}, data_types::f32, format::bfyx});
+        auto alpha_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(rank)}, data_types::f32, format::bfyx});
+        auto b_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(out), static_cast<int64_t>(rank)}, data_types::f32, format::bfyx});
         set_values(a_mem, a);
         set_values(alpha_mem, alpha);
         set_values(b_mem, b);
         const std::string suffix = std::to_string(i);
-        topology.add(data("state_a_" + suffix, a_mem), data("state_alpha_" + suffix, alpha_mem),
-                     data("state_b_" + suffix, b_mem));
-        inputs.insert(inputs.end(), {input_info("state_a_" + suffix), input_info("state_alpha_" + suffix),
-                                     input_info("state_b_" + suffix)});
+        topology.add(data("state_a_" + suffix, a_mem), data("state_alpha_" + suffix, alpha_mem), data("state_b_" + suffix, b_mem));
+        inputs.insert(inputs.end(), {input_info("state_a_" + suffix), input_info("state_alpha_" + suffix), input_info("state_b_" + suffix)});
 
         for (size_t r = 0; r < rank; ++r) {
             float t = 0.0f;

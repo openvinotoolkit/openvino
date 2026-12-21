@@ -5,10 +5,6 @@
 //
 
 #include "sycl_ptx_kernel.hpp"
-#include "../sycl_common.hpp"
-#include "../sycl_memory.hpp"
-#include "openvino/core/except.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
 
 #include <cuda.h>
 
@@ -27,6 +23,11 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "../sycl_common.hpp"
+#include "../sycl_memory.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "openvino/core/except.hpp"
 
 namespace cldnn {
 namespace sycl {
@@ -62,8 +63,7 @@ enum class grid_layout : uint8_t {
     swap_x_z,  // work-group dimensions 0 and 2 exchanged
 };
 constexpr size_t grid_layout_count = 3;
-static_assert(grid_layout_count == ptx_program::layout_count,
-              "ptx_program::layout_count has to cover every grid layout");
+static_assert(grid_layout_count == ptx_program::layout_count, "ptx_program::layout_count has to cover every grid layout");
 
 const char* layout_name(grid_layout layout) {
     switch (layout) {
@@ -88,8 +88,7 @@ const char* cuda_error_string(CUresult result) {
 
 // Throws for a CUDA call that failed; `what` names the call and what it was for.
 [[noreturn]] void throw_cuda_error(CUresult result, const std::string& what) {
-    OPENVINO_THROW("[GPU] ", what, " failed with CUDA error ", static_cast<int>(result), ": ",
-                   cuda_error_string(result));
+    OPENVINO_THROW("[GPU] ", what, " failed with CUDA error ", static_cast<int>(result), ": ", cuda_error_string(result));
 }
 
 // Makes `ctx` current on this thread for its lifetime and restores the thread's previous context afterwards.
@@ -122,8 +121,12 @@ public:
     scoped_cuda_context(const scoped_cuda_context&) = delete;
     scoped_cuda_context& operator=(const scoped_cuda_context&) = delete;
 
-    CUresult result() const { return _result; }
-    const char* failed_call() const { return _failed_call; }
+    CUresult result() const {
+        return _result;
+    }
+    const char* failed_call() const {
+        return _failed_call;
+    }
 
 private:
     // Pushes `ctx` unless it is null or already current; on failure records the call that failed and returns its error.
@@ -163,8 +166,8 @@ cuda_module::~cuda_module() {
         if (guard.result() != CUDA_SUCCESS) {
             // cuModuleUnload unloads from the current context, so it is not called from another one; the module is
             // freed when its context is destroyed instead.
-            GPU_DEBUG_LOG << "[GPU] " << guard.failed_call() << " failed, so the CUDA module is not unloaded: "
-                          << cuda_error_string(guard.result()) << std::endl;
+            GPU_DEBUG_LOG << "[GPU] " << guard.failed_call() << " failed, so the CUDA module is not unloaded: " << cuda_error_string(guard.result())
+                          << std::endl;
         } else {
             const CUresult r = cuModuleUnload(cu_module);
             if (r != CUDA_SUCCESS) {
@@ -213,9 +216,7 @@ constexpr size_t jit_error_log_size = 64 * 1024;
 // `requested_by` names the kernel that asked for the module in error messages. A failure to load includes the JIT's
 // error log, as a failed clBuildProgram includes its build log: the CUDA error code alone (CUDA_ERROR_INVALID_PTX, say)
 // does not say which kernel or instruction ptxas rejected.
-std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx,
-                                              unsigned int min_threads,
-                                              const std::string& requested_by) {
+std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx, unsigned int min_threads, const std::string& requested_by) {
     // CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES takes the buffer size as its value and is overwritten with the bytes written.
     std::vector<char> error_log(jit_error_log_size, '\0');
     std::vector<CUjit_option> options = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
@@ -228,8 +229,7 @@ std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx,
     // any later failure leaves the module to the owner's destructor.
     auto module = std::make_shared<cuda_module>();
     CUmodule mod = nullptr;
-    const CUresult load_res = cuModuleLoadDataEx(&mod, ptx.c_str(), static_cast<unsigned int>(options.size()),
-                                                 options.data(), values.data());
+    const CUresult load_res = cuModuleLoadDataEx(&mod, ptx.c_str(), static_cast<unsigned int>(options.size()), options.data(), values.data());
     if (load_res != CUDA_SUCCESS) {
         error_log.back() = '\0';
         std::string what = "cuModuleLoadDataEx for kernel '" + requested_by + "'";
@@ -275,8 +275,7 @@ std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx,
 }
 
 // Looks up `kernel_name` in `module`.
-std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_module>& module,
-                                                 const std::string& kernel_name) {
+std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_module>& module, const std::string& kernel_name) {
     CUfunction func = nullptr;
     CUresult r = cuModuleGetFunction(&func, module->cu_module, kernel_name.c_str());
     if (r != CUDA_SUCCESS) {
@@ -459,10 +458,10 @@ struct ptx_entry {
     std::vector<std::string> params;  // one declaration per parameter, in order
     // The block its .reqntid directive requires (reqd_work_group_size), in OpenCL dimension order, or all 0 for none.
     std::array<size_t, 3> required_local_size = {0, 0, 0};
-    size_t params_open = 0;           // index of the '(' that opens the parameter list
-    size_t params_close = 0;          // index of the ')' that closes it
-    size_t body_open = 0;             // index of the '{' that opens the body
-    size_t body_close = 0;            // index of the '}' that closes it
+    size_t params_open = 0;   // index of the '(' that opens the parameter list
+    size_t params_close = 0;  // index of the ')' that closes it
+    size_t body_open = 0;     // index of the '{' that opens the body
+    size_t body_close = 0;    // index of the '}' that closes it
 };
 
 // \s and [\w.$] as std::regex has them, with the characters of the C locale, for parse_ptx_entries.
@@ -546,13 +545,14 @@ std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
                 }
                 const size_t digits_begin = i;
                 size_t value = 0;
-                while (i < entry.body_open && std::isdigit(static_cast<unsigned char>(ptx[i])) &&
-                       value <= CUDA_MAX_BLOCK_THREADS) {
+                while (i < entry.body_open && std::isdigit(static_cast<unsigned char>(ptx[i])) && value <= CUDA_MAX_BLOCK_THREADS) {
                     value = value * 10 + static_cast<size_t>(ptx[i] - '0');
                     ++i;
                 }
                 OPENVINO_ASSERT(i != digits_begin && value != 0 && value <= CUDA_MAX_BLOCK_THREADS,
-                                "[GPU] PTX entry point '", entry.name, "' has a malformed .reqntid directive");
+                                "[GPU] PTX entry point '",
+                                entry.name,
+                                "' has a malformed .reqntid directive");
                 entry.required_local_size[d] = value;
             }
         }
@@ -621,8 +621,7 @@ constexpr char dynamic_shared_reg32[] = "%ov_nv_dsm32";
 std::string remove_local_decorations(std::string params) {
     static constexpr size_t decoration_len = sizeof(local_decoration) - 1;
     static constexpr size_t align_len = sizeof(align_decoration) - 1;
-    for (size_t pos = params.find(local_decoration); pos != std::string::npos;
-         pos = params.find(local_decoration, pos)) {
+    for (size_t pos = params.find(local_decoration); pos != std::string::npos; pos = params.find(local_decoration, pos)) {
         size_t end = pos + decoration_len;
         if (params.compare(end, align_len, align_decoration) == 0) {
             end = skip_digits(params, end + align_len);
@@ -657,7 +656,10 @@ std::string add_dynamic_shared_base(const std::string& ptx, const std::vector<pt
             max_alignment = std::max(max_alignment, alignment);
             std::smatch m;
             OPENVINO_ASSERT(std::regex_search(param, m, param_name_re),
-                            "[GPU] PTX entry point '", entry.name, "' has a __local parameter without a name: ", param);
+                            "[GPU] PTX entry point '",
+                            entry.name,
+                            "' has a __local parameter without a name: ",
+                            param);
             local_names.push_back(m[1].str());
         }
         if (local_names.empty()) {
@@ -686,7 +688,10 @@ std::string add_dynamic_shared_base(const std::string& ptx, const std::vector<pt
             }
             rewritten.append(body, last, std::string::npos);
             OPENVINO_ASSERT(loads == uses,
-                            "[GPU] PTX entry point '", entry.name, "' uses its __local parameter ", name,
+                            "[GPU] PTX entry point '",
+                            entry.name,
+                            "' uses its __local parameter ",
+                            name,
                             " other than through ld.param, which the NVIDIA launch cannot relocate");
             body = std::move(rewritten);
         }
@@ -694,9 +699,8 @@ std::string add_dynamic_shared_base(const std::string& ptx, const std::vector<pt
         out.append(ptx, copied, entry.params_open - copied);
         out += remove_local_decorations(ptx.substr(entry.params_open, entry.params_close - entry.params_open));
         out.append(ptx, entry.params_close, entry.body_open + 1 - entry.params_close);
-        out += std::string("\n\t.reg .b64 \t") + dynamic_shared_reg64 + ";\n\t.reg .b32 \t" + dynamic_shared_reg32 +
-               ";\n\tmov.u64 \t" + dynamic_shared_reg64 + ", " + dynamic_shared_symbol + ";\n\tcvt.u32.u64 \t" +
-               dynamic_shared_reg32 + ", " + dynamic_shared_reg64 + ";";
+        out += std::string("\n\t.reg .b64 \t") + dynamic_shared_reg64 + ";\n\t.reg .b32 \t" + dynamic_shared_reg32 + ";\n\tmov.u64 \t" + dynamic_shared_reg64 +
+               ", " + dynamic_shared_symbol + ";\n\tcvt.u32.u64 \t" + dynamic_shared_reg32 + ", " + dynamic_shared_reg64 + ";";
         out += body;
         copied = entry.body_close;
     }
@@ -709,8 +713,8 @@ std::string add_dynamic_shared_base(const std::string& ptx, const std::vector<pt
     const size_t address_size = out.find(".address_size");
     const size_t line_end = address_size == std::string::npos ? std::string::npos : out.find('\n', address_size);
     OPENVINO_ASSERT(line_end != std::string::npos, "[GPU] PTX has no .address_size directive");
-    out.insert(line_end + 1, std::string("\n.extern .shared .align ") + std::to_string(std::max<uint32_t>(max_alignment, 16)) +
-                                 " .b8 " + dynamic_shared_symbol + "[];\n");
+    out.insert(line_end + 1,
+               std::string("\n.extern .shared .align ") + std::to_string(std::max<uint32_t>(max_alignment, 16)) + " .b8 " + dynamic_shared_symbol + "[];\n");
     return out;
 }
 
@@ -746,8 +750,11 @@ ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)),
         });
         const bool in_entry = entry != entries.end();
         OPENVINO_ASSERT(use.name == work_dim_register,
-                        "[GPU] PTX ", in_entry ? "entry point '" + entry->name + "'" : std::string("function"),
-                        " reads ", use.name, ", which a CUDA launch does not set: only %envreg0-9 are mapped",
+                        "[GPU] PTX ",
+                        in_entry ? "entry point '" + entry->name + "'" : std::string("function"),
+                        " reads ",
+                        use.name,
+                        ", which a CUDA launch does not set: only %envreg0-9 are mapped",
                         " (rewrite_special_registers)");
         if (in_entry) {
             _work_dim_entry_points.insert(entry->name);
@@ -775,8 +782,7 @@ ptx_program::~ptx_program() {
     // A destructor cannot throw, so a failure is logged.
     const CUresult r = cuDevicePrimaryCtxRelease(static_cast<CUdevice>(_cu_device));
     if (r != CUDA_SUCCESS) {
-        GPU_DEBUG_LOG << "[GPU] cuDevicePrimaryCtxRelease for CUDA device " << _cu_device
-                      << " failed: " << cuda_error_string(r) << std::endl;
+        GPU_DEBUG_LOG << "[GPU] cuDevicePrimaryCtxRelease for CUDA device " << _cu_device << " failed: " << cuda_error_string(r) << std::endl;
     }
 }
 
@@ -813,42 +819,37 @@ std::string ptx_program::load_text(size_t layout_idx) const {
 }
 
 std::shared_ptr<cuda_module> ptx_program::module(size_t layout_idx, const std::string& requested_by) {
-    OPENVINO_ASSERT(layout_idx < layout_count,
-                    "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", requested_by, "'");
+    OPENVINO_ASSERT(layout_idx < layout_count, "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", requested_by, "'");
     std::call_once(_module_once[layout_idx], [&]() {
         _modules[layout_idx] = load_cuda_module(load_text(layout_idx), 0, requested_by);
     });
     return _modules[layout_idx];
 }
 
-std::shared_ptr<cuda_module> ptx_program::capped_module(size_t layout_idx,
-                                                        unsigned int block_threads,
-                                                        const std::string& requested_by) {
+std::shared_ptr<cuda_module> ptx_program::capped_module(size_t layout_idx, unsigned int block_threads, const std::string& requested_by) {
     std::lock_guard<std::mutex> lock(_capped_mutex);
     auto& capped = _capped_modules[{layout_idx, block_threads}];
     if (!capped) {
         // Unlike the plain module, which kernel_builder loads when the batch is built, this one JIT-compiles the whole
         // batch again at launch time, so it is logged.
-        GPU_DEBUG_LOG << "[GPU] JIT-compiling the PTX module of kernel '" << requested_by << "' for "
-                      << block_threads << " work-items per work-group, grid layout "
-                      << layout_name(static_cast<grid_layout>(layout_idx)) << std::endl;
+        GPU_DEBUG_LOG << "[GPU] JIT-compiling the PTX module of kernel '" << requested_by << "' for " << block_threads
+                      << " work-items per work-group, grid layout " << layout_name(static_cast<grid_layout>(layout_idx)) << std::endl;
         capped = load_cuda_module(load_text(layout_idx), block_threads, requested_by);
     }
     return capped;
 }
 
 ptx_kernel_state::ptx_kernel_state(std::shared_ptr<ptx_program> program, std::string kernel_name)
-    : program(std::move(program))
-    , kernel_name(std::move(kernel_name))
-    , local_alignments(this->program->local_param_alignments(this->kernel_name))
-    , param_sizes(this->program->param_sizes(this->kernel_name))
-    , param_count(local_alignments.size())
-    , reads_work_dim(this->program->reads_work_dim(this->kernel_name))
-    , required_local_size(this->program->required_local_size(this->kernel_name)) {}
+    : program(std::move(program)),
+      kernel_name(std::move(kernel_name)),
+      local_alignments(this->program->local_param_alignments(this->kernel_name)),
+      param_sizes(this->program->param_sizes(this->kernel_name)),
+      param_count(local_alignments.size()),
+      reads_work_dim(this->program->reads_work_dim(this->kernel_name)),
+      required_local_size(this->program->required_local_size(this->kernel_name)) {}
 
 std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layout_idx, unsigned int block_threads) {
-    OPENVINO_ASSERT(layout_idx < ptx_program::layout_count,
-                    "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", kernel_name, "'");
+    OPENVINO_ASSERT(layout_idx < ptx_program::layout_count, "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", kernel_name, "'");
     // launch() calls this on the submitting thread, which need not have the device's context current, so the module
     // loads and the function lookups make it current. If it cannot be made current, the guard throws rather than load
     // into another context, and std::call_once leaves the lookup to the next launch. A launch that finds its function
@@ -876,10 +877,17 @@ std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layo
     }
 
     if (block_threads > static_cast<unsigned int>(capped->max_threads_per_block)) {
-        OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched with ", block_threads,
+        OPENVINO_THROW("[GPU] Kernel '",
+                       kernel_name,
+                       "' cannot be launched with ",
+                       block_threads,
                        " work-items per work-group: the CUDA function allows at most ",
-                       plain->max_threads_per_block, ", and ", capped->max_threads_per_block,
-                       " when compiled for ", capped_threads, " work-items per work-group");
+                       plain->max_threads_per_block,
+                       ", and ",
+                       capped->max_threads_per_block,
+                       " when compiled for ",
+                       capped_threads,
+                       " work-items per work-group");
     }
     return capped;
 }
@@ -900,16 +908,19 @@ struct cuda_dispatch {
     unsigned int block[3] = {1, 1, 1};
     unsigned int grid[3] = {1, 1, 1};
 
-    unsigned int block_threads() const { return block[0] * block[1] * block[2]; }
+    unsigned int block_threads() const {
+        return block[0] * block[1] * block[2];
+    }
     // An NDRange with a zero extent has no work-items. A block extent is never 0, so the grid tells.
-    bool empty() const { return grid[0] == 0 || grid[1] == 0 || grid[2] == 0; }
+    bool empty() const {
+        return grid[0] == 0 || grid[1] == 0 || grid[2] == 0;
+    }
 
     // For error messages: a kernel is launched with many shapes, and a failure is only reproducible with the one
     // that failed.
     std::string to_string() const {
-        return "grid (" + std::to_string(grid[0]) + ", " + std::to_string(grid[1]) + ", " + std::to_string(grid[2]) +
-               "), block (" + std::to_string(block[0]) + ", " + std::to_string(block[1]) + ", " +
-               std::to_string(block[2]) + "), grid layout " + layout_name(layout);
+        return "grid (" + std::to_string(grid[0]) + ", " + std::to_string(grid[1]) + ", " + std::to_string(grid[2]) + "), block (" + std::to_string(block[0]) +
+               ", " + std::to_string(block[1]) + ", " + std::to_string(block[2]) + "), grid layout " + layout_name(layout);
     }
 };
 
@@ -956,8 +967,12 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
         // then has no work-items and runs nothing (see launch()), whatever its local size.
         if (block_extent[d] == 0) {
             if (global_extent[d] != 0) {
-                OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its local size is 0 in dimension ",
-                               d, ", whose global size is ", global_extent[d]);
+                OPENVINO_THROW("[GPU] Kernel '",
+                               kernel_name,
+                               "' cannot be launched: its local size is 0 in dimension ",
+                               d,
+                               ", whose global size is ",
+                               global_extent[d]);
             }
             block_extent[d] = 1;
         }
@@ -966,8 +981,13 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
         // work-items or more; the total number of work-items is not limited. Which kernels call them cannot be told
         // from the patched PTX, so every such launch is refused rather than left to compute wrong results.
         if (global_extent[d] >= (uint64_t{1} << 31)) {
-            OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its global size ", global_extent[d],
-                           " in dimension ", d, " exceeds the NVIDIA OpenCL work-item built-ins' supported range");
+            OPENVINO_THROW("[GPU] Kernel '",
+                           kernel_name,
+                           "' cannot be launched: its global size ",
+                           global_extent[d],
+                           " in dimension ",
+                           d,
+                           " exceeds the NVIDIA OpenCL work-item built-ins' supported range");
         }
     }
     // A kernel that declares reqd_work_group_size runs with that local size: OpenCL takes it for a NULL local_work_size,
@@ -983,17 +1003,35 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
             default_local_size(global_extent, block_extent);
         }
     } else if (has_required_size && !std::equal(required_local_size.begin(), required_local_size.end(), block_extent)) {
-        OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched with the local size (", block_extent[0], ", ",
-                       block_extent[1], ", ", block_extent[2], "): it declares reqd_work_group_size(",
-                       required_local_size[0], ", ", required_local_size[1], ", ", required_local_size[2], ")");
+        OPENVINO_THROW("[GPU] Kernel '",
+                       kernel_name,
+                       "' cannot be launched with the local size (",
+                       block_extent[0],
+                       ", ",
+                       block_extent[1],
+                       ", ",
+                       block_extent[2],
+                       "): it declares reqd_work_group_size(",
+                       required_local_size[0],
+                       ", ",
+                       required_local_size[1],
+                       ", ",
+                       required_local_size[2],
+                       ")");
     }
     // A grid has no partial blocks, so a local size that does not divide the global size would launch work-items past
     // it that the kernel cannot tell apart. OpenCL 2.0 allows such a last work-group to be smaller; that is not
     // implemented here, so the launch is refused instead.
     for (size_t d = 0; d < 3; ++d) {
         if (global_extent[d] % block_extent[d] != 0) {
-            OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its local size ", block_extent[d],
-                           " does not divide its global size ", global_extent[d], " in dimension ", d,
+            OPENVINO_THROW("[GPU] Kernel '",
+                           kernel_name,
+                           "' cannot be launched: its local size ",
+                           block_extent[d],
+                           " does not divide its global size ",
+                           global_extent[d],
+                           " in dimension ",
+                           d,
                            ", and partial work-groups are not supported");
         }
         grid_extent[d] = global_extent[d] / block_extent[d];
@@ -1004,16 +1042,31 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
     // and at most 64 along z. A local size beyond them is refused, as a local size that does not divide the global size
     // is; splitting a work-group across blocks would break barriers and __local sharing. The extents are checked one by
     // one first, so that the product cannot overflow.
-    if (block_extent[0] > CUDA_MAX_BLOCK_THREADS || block_extent[1] > CUDA_MAX_BLOCK_THREADS ||
-        block_extent[2] > CUDA_MAX_BLOCK_THREADS ||
+    if (block_extent[0] > CUDA_MAX_BLOCK_THREADS || block_extent[1] > CUDA_MAX_BLOCK_THREADS || block_extent[2] > CUDA_MAX_BLOCK_THREADS ||
         block_extent[0] * block_extent[1] * block_extent[2] > CUDA_MAX_BLOCK_THREADS) {
-        OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its work-group (",
-                       block_extent[0], ", ", block_extent[1], ", ", block_extent[2], ") has more than ",
-                       CUDA_MAX_BLOCK_THREADS, " work-items, the most a CUDA block can hold");
+        OPENVINO_THROW("[GPU] Kernel '",
+                       kernel_name,
+                       "' cannot be launched: its work-group (",
+                       block_extent[0],
+                       ", ",
+                       block_extent[1],
+                       ", ",
+                       block_extent[2],
+                       ") has more than ",
+                       CUDA_MAX_BLOCK_THREADS,
+                       " work-items, the most a CUDA block can hold");
     }
     if (block_extent[2] > CUDA_MAX_BLOCK_Z) {
-        OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its work-group (", block_extent[0], ", ",
-                       block_extent[1], ", ", block_extent[2], ") has more than ", CUDA_MAX_BLOCK_Z,
+        OPENVINO_THROW("[GPU] Kernel '",
+                       kernel_name,
+                       "' cannot be launched: its work-group (",
+                       block_extent[0],
+                       ", ",
+                       block_extent[1],
+                       ", ",
+                       block_extent[2],
+                       ") has more than ",
+                       CUDA_MAX_BLOCK_Z,
                        " work-items in dimension 2, the most a CUDA block holds along z");
     }
 
@@ -1036,10 +1089,20 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
     }
 
     if (grid_axes[0] > CUDA_MAX_GRID_X || grid_axes[1] > CUDA_MAX_GRID_YZ || grid_axes[2] > CUDA_MAX_GRID_YZ) {
-        OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its work-group count (",
-                       grid_extent[0], ", ", grid_extent[1], ", ", grid_extent[2], ") does not fit a CUDA grid, ",
-                       "which takes more than ", CUDA_MAX_GRID_YZ, " work-groups along one dimension only, and at most ",
-                       CUDA_MAX_GRID_X, " along that one");
+        OPENVINO_THROW("[GPU] Kernel '",
+                       kernel_name,
+                       "' cannot be launched: its work-group count (",
+                       grid_extent[0],
+                       ", ",
+                       grid_extent[1],
+                       ", ",
+                       grid_extent[2],
+                       ") does not fit a CUDA grid, ",
+                       "which takes more than ",
+                       CUDA_MAX_GRID_YZ,
+                       " work-groups along one dimension only, and at most ",
+                       CUDA_MAX_GRID_X,
+                       " along that one");
     }
 
     // Every extent is within unsigned int here.
@@ -1144,7 +1207,10 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
     // only, rather than see a rank that is not its own.
     const size_t work_dim = args_desc.workGroups.global.size();
     if (_state->reads_work_dim && work_dim != 3) {
-        OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched with a ", work_dim,
+        OPENVINO_THROW("[GPU] Kernel '",
+                       _state->kernel_name,
+                       "' cannot be launched with a ",
+                       work_dim,
                        "-dimensional NDRange: it calls get_work_dim(), which reports 3 on NVIDIA");
     }
     auto args = stored_args();
@@ -1152,8 +1218,13 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
     // past the array build_kernel_params() fills. As clEnqueueNDRangeKernel does for unset arguments and clSetKernelArg
     // for an index past the last parameter, refuse any other number of arguments.
     OPENVINO_ASSERT(args.size() == _state->param_count,
-                    "[GPU] Kernel '", _state->kernel_name, "' has ", _state->param_count,
-                    " parameters in its PTX, but ", args.size(), " arguments were set");
+                    "[GPU] Kernel '",
+                    _state->kernel_name,
+                    "' has ",
+                    _state->param_count,
+                    " parameters in its PTX, but ",
+                    args.size(),
+                    " arguments were set");
     // cuLaunchKernel copies as many bytes for each argument as the PTX declares its parameter to take, from the 8-byte
     // slot build_kernel_params() fills for it. A by-value vector or struct parameter would make it read past the slots,
     // and a narrower parameter would take only part of an address or value. As clSetKernelArg does with
@@ -1170,19 +1241,31 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
         }
         const uint32_t declared_size = _state->param_sizes[i];
         if (declared_size == 0) {
-            OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched: the size of its parameter ", i,
-                           " cannot be read from its PTX, so a ", arg_size, "-byte ", arg_kind,
+            OPENVINO_THROW("[GPU] Kernel '",
+                           _state->kernel_name,
+                           "' cannot be launched: the size of its parameter ",
+                           i,
+                           " cannot be read from its PTX, so a ",
+                           arg_size,
+                           "-byte ",
+                           arg_kind,
                            " argument cannot be checked against it");
         }
         if (declared_size != arg_size) {
-            OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched: its PTX declares parameter ", i,
-                           " as ", declared_size, " bytes, but its argument is a ", arg_size, "-byte ", arg_kind);
+            OPENVINO_THROW("[GPU] Kernel '",
+                           _state->kernel_name,
+                           "' cannot be launched: its PTX declares parameter ",
+                           i,
+                           " as ",
+                           declared_size,
+                           " bytes, but its argument is a ",
+                           arg_size,
+                           "-byte ",
+                           arg_kind);
         }
     }
-    const cuda_dispatch dispatch = choose_cuda_dispatch(args_desc.workGroups.global,
-                                                        args_desc.workGroups.local,
-                                                        _state->required_local_size,
-                                                        _state->kernel_name);
+    const cuda_dispatch dispatch =
+        choose_cuda_dispatch(args_desc.workGroups.global, args_desc.workGroups.local, _state->required_local_size, _state->kernel_name);
 
     // The owning stream has already wired the dependency events onto this command group (handler) and will submit it
     // and create the resulting event. Here the buffer arguments get their accessors, the __local arguments their place
@@ -1199,7 +1282,10 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
             // The entry point relocates only the parameters the PTX marks as __local (add_dynamic_shared_base), so a
             // __local argument passed to any other parameter would be read as an address it is not.
             OPENVINO_ASSERT(i < _state->local_alignments.size() && _state->local_alignments[i] > 0,
-                            "[GPU] Kernel '", _state->kernel_name, "' gets a __local buffer as argument ", i,
+                            "[GPU] Kernel '",
+                            _state->kernel_name,
+                            "' gets a __local buffer as argument ",
+                            i,
                             ", but its PTX does not declare that parameter as one");
             // Both sums are checked before they are formed: a size near 2^64, as a negative size converted to size_t
             // gives, would wrap them, place this argument on top of an earlier one and leave a total small enough to
@@ -1208,15 +1294,28 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
             const uint64_t size = static_cast<uint64_t>(args[i].local_size);
             constexpr uint64_t max_bytes = std::numeric_limits<uint64_t>::max();
             if (shared_mem_bytes > max_bytes - (align - 1)) {
-                OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched: its __local arguments need "
-                               "more than 2^64 bytes of shared memory to align argument ", i, " to ", align,
-                               " bytes after ", shared_mem_bytes, " bytes");
+                OPENVINO_THROW("[GPU] Kernel '",
+                               _state->kernel_name,
+                               "' cannot be launched: its __local arguments need "
+                               "more than 2^64 bytes of shared memory to align argument ",
+                               i,
+                               " to ",
+                               align,
+                               " bytes after ",
+                               shared_mem_bytes,
+                               " bytes");
             }
             local_offsets[i] = (shared_mem_bytes + align - 1) / align * align;
             if (size > max_bytes - local_offsets[i]) {
-                OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched: its __local arguments need "
-                               "more than 2^64 bytes of shared memory, with argument ", i, " of ", size,
-                               " bytes at offset ", local_offsets[i]);
+                OPENVINO_THROW("[GPU] Kernel '",
+                               _state->kernel_name,
+                               "' cannot be launched: its __local arguments need "
+                               "more than 2^64 bytes of shared memory, with argument ",
+                               i,
+                               " of ",
+                               size,
+                               " bytes at offset ",
+                               local_offsets[i]);
             }
             shared_mem_bytes = local_offsets[i] + size;
         }
@@ -1243,55 +1342,67 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
     if (!dispatch.empty()) {
         function = _state->function_for_launch(static_cast<size_t>(dispatch.layout), dispatch.block_threads());
         if (shared_mem_bytes > static_cast<uint64_t>(function->max_dynamic_shared_bytes)) {
-            OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched with ", dispatch.to_string(),
-                           ": its __local arguments need ", shared_mem_bytes, " bytes of shared memory, more than the ",
-                           function->max_dynamic_shared_bytes, " bytes the device allows next to its ",
-                           function->static_shared_bytes, " bytes of static shared memory");
+            OPENVINO_THROW("[GPU] Kernel '",
+                           _state->kernel_name,
+                           "' cannot be launched with ",
+                           dispatch.to_string(),
+                           ": its __local arguments need ",
+                           shared_mem_bytes,
+                           " bytes of shared memory, more than the ",
+                           function->max_dynamic_shared_bytes,
+                           " bytes the device allows next to its ",
+                           function->static_shared_bytes,
+                           " bytes of static shared memory");
         }
     }
 
     // The command can run after the caller has released this kernel, so it holds the entry point state and the
     // function (which holds its module), not the kernel.
-    cldnn::sycl::host_task(cgh, [accessors = std::move(accessors),
-                                 buffers = std::move(buffers),
-                                 args = std::move(args),
-                                 local_offsets = std::move(local_offsets),
-                                 shared_mem_bytes = static_cast<unsigned int>(shared_mem_bytes),
-                                 state = _state,
-                                 function = std::move(function),
-                                 dispatch](::sycl::interop_handle ih) {
-        // As clEnqueueNDRangeKernel does since OpenCL 2.1, a command without work-items succeeds without launching
-        // anything: cuLaunchKernel would reject the zero grid. The task still runs, so the ordering it was given holds.
-        if (dispatch.empty()) {
-            return;
-        }
-        kernel_params params = build_kernel_params(args, buffers, accessors, ih, local_offsets);
-        auto cu_stream = ih.get_native_queue<::sycl::backend::ext_oneapi_cuda>();
-        const auto launch_shape = [&]() {
-            return dispatch.to_string() + ", " + std::to_string(shared_mem_bytes) + " bytes of shared memory";
-        };
+    cldnn::sycl::host_task(cgh,
+                           [accessors = std::move(accessors),
+                            buffers = std::move(buffers),
+                            args = std::move(args),
+                            local_offsets = std::move(local_offsets),
+                            shared_mem_bytes = static_cast<unsigned int>(shared_mem_bytes),
+                            state = _state,
+                            function = std::move(function),
+                            dispatch](::sycl::interop_handle ih) {
+                               // As clEnqueueNDRangeKernel does since OpenCL 2.1, a command without work-items succeeds without launching
+                               // anything: cuLaunchKernel would reject the zero grid. The task still runs, so the ordering it was given holds.
+                               if (dispatch.empty()) {
+                                   return;
+                               }
+                               kernel_params params = build_kernel_params(args, buffers, accessors, ih, local_offsets);
+                               auto cu_stream = ih.get_native_queue<::sycl::backend::ext_oneapi_cuda>();
+                               const auto launch_shape = [&]() {
+                                   return dispatch.to_string() + ", " + std::to_string(shared_mem_bytes) + " bytes of shared memory";
+                               };
 
-        CUresult res = cuLaunchKernel(function->cu_function,
-                                      dispatch.grid[0], dispatch.grid[1], dispatch.grid[2],
-                                      dispatch.block[0], dispatch.block[1], dispatch.block[2],
-                                      shared_mem_bytes,
-                                      cu_stream,
-                                      params.pointers.empty() ? nullptr : params.pointers.data(),
-                                      nullptr);
-        if (res != CUDA_SUCCESS) {
-            throw_cuda_error(res, "cuLaunchKernel for '" + state->kernel_name + "' with " + launch_shape());
-        }
+                               CUresult res = cuLaunchKernel(function->cu_function,
+                                                             dispatch.grid[0],
+                                                             dispatch.grid[1],
+                                                             dispatch.grid[2],
+                                                             dispatch.block[0],
+                                                             dispatch.block[1],
+                                                             dispatch.block[2],
+                                                             shared_mem_bytes,
+                                                             cu_stream,
+                                                             params.pointers.empty() ? nullptr : params.pointers.data(),
+                                                             nullptr);
+                               if (res != CUDA_SUCCESS) {
+                                   throw_cuda_error(res, "cuLaunchKernel for '" + state->kernel_name + "' with " + launch_shape());
+                               }
 
 #ifndef SYCL_EXT_ONEAPI_ENQUEUE_NATIVE_COMMAND
-        // An ordinary host_task's event completes when this callback returns, so without the native-command
-        // extension the stream is synchronised to keep the event from completing while the kernel still accesses
-        // its buffers. A native command's event covers the work it enqueues, so that path needs no wait.
-        res = cuStreamSynchronize(cu_stream);
-        if (res != CUDA_SUCCESS) {
-            throw_cuda_error(res, "cuStreamSynchronize for '" + state->kernel_name + "' with " + launch_shape());
-        }
+                               // An ordinary host_task's event completes when this callback returns, so without the native-command
+                               // extension the stream is synchronised to keep the event from completing while the kernel still accesses
+                               // its buffers. A native command's event covers the work it enqueues, so that path needs no wait.
+                               res = cuStreamSynchronize(cu_stream);
+                               if (res != CUDA_SUCCESS) {
+                                   throw_cuda_error(res, "cuStreamSynchronize for '" + state->kernel_name + "' with " + launch_shape());
+                               }
 #endif
-    });
+                           });
 }
 
 }  // namespace sycl
