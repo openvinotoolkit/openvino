@@ -862,30 +862,36 @@ TEST(PrepareGGUFWeights, NativeQ4KDecodeDispatchesExplicitShuffledWeights) {
     auto prefill = cldnn::fully_connected("fc", cldnn::input_info("input"), "weights");
     prefill.gguf_weights_shuffled = true;
     cldnn::topology unsupported(
-        cldnn::input_layout("input", {PartialShape{2, width}, element::f32, cldnn::format::bfyx}),
+        cldnn::input_layout("input", {PartialShape{Dimension(2, 64), width}, element::f32, cldnn::format::bfyx}),
         cldnn::data("weights", shuffled), prefill);
     auto config = ::tests::get_test_default_config(engine);
     config.set_property(allow_new_shape_infer(true));
     EXPECT_THROW(static_cast<void>(cldnn::network(engine, unsupported, config)), ov::Exception);
 }
 
-TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
+void check_q4k_static_prefill(element::Type output_type, element::Type input_type = element::f16, bool sg_fallback = false) {
     auto& engine = ::tests::get_test_engine();
-    const auto& device = engine.get_device_info();
-    if (device.gfx_ver.major != 30 || !device.supports_immad || !device.supports_fp16 ||
-        !device.supports_intel_required_subgroup_size || !device.supports_intel_subgroups ||
-        !device.supports_intel_subgroups_short || !device.supports_intel_subgroups_char ||
-        device.max_work_group_size < 256) {
-        GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
+    constexpr size_t width = 512;
+    if (!ocl::can_execute_gguf_prefill(engine, 1024, 128, width)) {
+        GTEST_SKIP() << "Requires FP16 Q4_K prefill support";
+    }
+    const bool fp32_output = output_type == element::f32;
+    const bool fp32_input = input_type == element::f32;
+    if ((fp32_input || fp32_output) && engine.get_device_info().gfx_ver.major != 30) {
+        GTEST_SKIP() << "Requires Xe3 Q4_K mixed prefill support";
     }
 
-    constexpr size_t width = 512;
     struct PrefillCase {
         size_t rows;
         size_t channels;
         const char* implementation;
     };
-    for (const auto& test : {PrefillCase{2, 128, "fc_gguf_gemm_q4k_small_m__"},
+        const auto cases = sg_fallback
+                                                     ? std::vector<PrefillCase>{{1, 48, "fc_gguf_q4k_sg__"},
+                                                                                                            {2, 48, "fc_gguf_q4k_sg__"},
+                                                                                                            {8, 48, "fc_gguf_q4k_sg__"}}
+                                                     : std::vector<PrefillCase>{
+                                                         {2, 128, "fc_gguf_gemm_q4k_small_m__"},
                              PrefillCase{33, 128, "fc_gguf_gemm_q4k_small_m__"},
                              PrefillCase{64, 128, "fc_gguf_gemm_q4k_small_m__"},
                              PrefillCase{65, 128, "fc_gguf_gemm_q4k__"},
@@ -894,21 +900,30 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
                              PrefillCase{289, 128, "fc_gguf_gemm_q4k__"},
                              PrefillCase{512, 256, "fc_gguf_gemm_q4k__"},
                              PrefillCase{792, 128, "fc_gguf_gemm_q4k_tail__"},
-                             PrefillCase{1025, 128, "fc_gguf_gemm_q4k__"}}) {
+                             PrefillCase{1025, 128, "fc_gguf_gemm_q4k__"}};
+    for (const auto& test : cases) {
         const auto [rows, channels, expected_impl] = test;
         SCOPED_TRACE(rows);
+        if (sg_fallback)
+            ASSERT_FALSE(ocl::can_execute_gguf_prefill(engine, 8, channels, width));
         const Shape weight_shape{channels, width};
         const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, weight_shape);
         const auto bytes = as_type_ptr<Constant>(weights.packed->get_input_node_shared_ptr(0));
         ASSERT_TRUE(bytes);
         const cldnn::layout weight_layout{PartialShape(weight_shape), element::ggufq4k, cldnn::format::bfyx};
-        const cldnn::layout input_layout{PartialShape{rows, width}, element::f16, cldnn::format::bfyx};
+        const cldnn::layout input_layout{PartialShape{rows, width}, input_type, cldnn::format::bfyx};
         const auto input = engine.allocate_memory(input_layout);
         std::vector<ov::float16> activation(rows * width);
+        std::vector<float> source(rows * width);
         for (size_t index = 0; index < activation.size(); ++index) {
-            activation[index] = ov::float16(0.25f * (static_cast<int>((5 * index + 3 * (index / width)) % 23) - 11));
+            const auto base = 0.25f * (static_cast<int>((5 * index + 3 * (index / width)) % 23) - 11);
+            source[index] = fp32_input && base != 0.f ? base + 0x1p-13f : base;
+            activation[index] = ov::float16(source[index]);
         }
-        ::tests::set_values(input, activation);
+        if (fp32_input)
+            ::tests::set_values(input, source);
+        else
+            ::tests::set_values(input, activation);
         cldnn::kernel::ptr shuffle_kernel;
         auto shuffled = ocl::upload_shuffled_gguf_weights(engine, weight_layout, element::ggufq4k, weight_shape,
                                                           bytes->get_data_ptr(), shuffle_kernel);
@@ -916,6 +931,7 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
 
         auto fc = cldnn::fully_connected("fc", cldnn::input_info("input"), "weights");
         fc.gguf_weights_shuffled = true;
+        fc.output_data_types = {output_type};
         auto config = ::tests::get_test_default_config(engine);
         config.set_property(allow_new_shape_infer(true));
         cldnn::topology topology(cldnn::input_layout("input", input_layout), cldnn::data("weights", shuffled), fc);
@@ -924,32 +940,63 @@ TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
         const auto output = network.execute().at("fc").get_memory();
         const auto implementation = network.get_implementation_info("fc");
         ASSERT_TRUE(implementation.starts_with(expected_impl)) << implementation;
-        ASSERT_EQ(output->get_layout().data_type, element::f16);
+        ASSERT_EQ(output->get_layout().data_type, output_type);
         ASSERT_EQ(output->get_layout().get_shape(), (Shape{rows, channels}));
-        const cldnn::mem_lock<ov::float16> values(output, network.get_stream());
-        for (size_t row = 0; row < rows; ++row) {
-            for (size_t channel = 0; channel < channels; ++channel) {
-                float dot = 0.f;
-                for (size_t index = 0; index < width; ++index) {
-                    dot += static_cast<float>(activation[row * width + index]) * weights.dense[channel * width + index];
+        const auto check = [&](const auto* values) {
+            bool distinguishes_fp32 = false;
+            for (size_t row = 0; row < rows; ++row) {
+                for (size_t channel = 0; channel < channels; ++channel) {
+                    float dot = 0.f;
+                    for (size_t index = 0; index < width; ++index) {
+                           const auto weight = weights.dense[channel * width + index];
+                           dot += static_cast<float>(activation[row * width + index]) *
+                               (sg_fallback ? weight : static_cast<float>(ov::float16(weight)));
+                    }
+                    const auto rounded = static_cast<float>(ov::float16(dot));
+                    distinguishes_fp32 |= rounded != dot;
+                    ASSERT_EQ(static_cast<float>(values[row * channels + channel]), fp32_output ? dot : rounded)
+                        << "row=" << row << ", channel=" << channel;
                 }
-                ASSERT_EQ(static_cast<float>(values.data()[row * channels + channel]), static_cast<float>(ov::float16(dot)))
-                    << "row=" << row << ", channel=" << channel;
             }
+            if (fp32_output)
+                EXPECT_TRUE(distinguishes_fp32);
+        };
+        if (fp32_output) {
+            const cldnn::mem_lock<float> values(output, network.get_stream());
+            ASSERT_NO_FATAL_FAILURE(check(values.data()));
+        } else {
+            const cldnn::mem_lock<ov::float16> values(output, network.get_stream());
+            ASSERT_NO_FATAL_FAILURE(check(values.data()));
         }
     }
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KPrefillDispatchesExplicitShuffledWeights) {
+    check_q4k_static_prefill(element::f16);
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KPrefillWritesFp32WithoutFp16Rounding) {
+    check_q4k_static_prefill(element::f32);
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KPrefillRoundsFp32InputToFp16) {
+    check_q4k_static_prefill(element::f16, element::f32);
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KStaticShuffledUsesSgWhenPrefillIsUnavailable) {
+    check_q4k_static_prefill(element::f16, element::f16, true);
 }
 
 void check_dynamic_shuffled_stages(element::Type weight_type,
                                    gguf::GgufTensorType gguf_type,
                                    size_t block_bytes,
-                                   const std::string& format) {
+                                   const std::string& format,
+                                   size_t channels = 128) {
     auto& engine = ::tests::get_test_engine();
     constexpr size_t width = 512;
-    constexpr size_t channels = 128;
     constexpr size_t max_rows = 289;
-    if (!ocl::can_execute_q4k_prefill(engine, max_rows, channels, width)) {
-        GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
+    if (!ocl::can_execute_gguf_prefill(engine, max_rows, channels, width, weight_type)) {
+        GTEST_SKIP() << "Requires FP16 GGUF prefill support for the selected format";
     }
 
     const Shape weight_shape{channels, width};
@@ -1006,19 +1053,42 @@ void check_dynamic_shuffled_stages(element::Type weight_type,
 }
 
 TEST(PrepareGGUFWeights, NativeQ4KDynamicPrefillSwitchesShuffledStages) {
-    check_dynamic_shuffled_stages(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, "q4k");
+    for (const size_t channels : {64, 128, 192}) {
+        SCOPED_TRACE(channels);
+        ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, "q4k", channels));
+        if (::testing::Test::IsSkipped())
+            return;
+    }
 }
 
 TEST(PrepareGGUFWeights, NativeQ5KDynamicPrefillSwitchesShuffledStages) {
-    check_dynamic_shuffled_stages(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k");
+    for (const size_t channels : {64, 128, 192}) {
+        SCOPED_TRACE(channels);
+        ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k", channels));
+        if (::testing::Test::IsSkipped())
+            return;
+    }
 }
 
 TEST(PrepareGGUFWeights, NativeQ6KDynamicPrefillSwitchesShuffledStages) {
-    check_dynamic_shuffled_stages(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k");
+    for (const size_t channels : {64, 128, 192}) {
+        SCOPED_TRACE(channels);
+        ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k", channels));
+        if (::testing::Test::IsSkipped())
+            return;
+    }
 }
 
 TEST(PrepareGGUFWeights, NativeQ80DynamicPrefillSwitchesShuffledStages) {
-    check_dynamic_shuffled_stages(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0");
+    const auto& device = ::tests::get_test_engine().get_device_info();
+    for (const size_t channels : {64, 96, 128, 192}) {
+        if (channels == 96 && device.gfx_ver.major != 20)
+            continue;
+        SCOPED_TRACE(channels);
+        ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0", channels));
+        if (::testing::Test::IsSkipped())
+            return;
+    }
 }
 
 void check_native_q4k_shuffled_graph(bool with_gemm) {
@@ -1032,7 +1102,7 @@ void check_native_q4k_shuffled_graph(bool with_gemm) {
     constexpr size_t width = 512;
     const size_t channels = with_gemm ? 128 : 32;
     const auto precision = with_gemm ? element::f16 : element::f32;
-    if (with_gemm && !ocl::can_execute_q4k_prefill(engine, 256, channels, width)) {
+    if (with_gemm && !ocl::can_execute_gguf_prefill(engine, 256, channels, width)) {
         GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
     }
     const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {channels, width});
@@ -1174,8 +1244,10 @@ void check_dynamic_prefill_graph_after_import(const std::vector<DynamicPrefillFo
     auto& engine = ::tests::get_test_engine();
     constexpr size_t width = 512;
     constexpr size_t max_rows = 289;
-    if (!ocl::can_execute_q4k_prefill(engine, max_rows, channels, width)) {
-        GTEST_SKIP() << "Requires Xe3 FP16 subgroup matrix multiply";
+    for (const auto& format : formats) {
+        if (!ocl::can_execute_gguf_prefill(engine, max_rows, channels, width, format.weight_type)) {
+            GTEST_SKIP() << "Requires FP16 GGUF prefill support for " << format.name;
+        }
     }
 
     std::vector<KQuantWeights> weights;
@@ -1265,6 +1337,56 @@ TEST(PrepareGGUFWeights, NativeQ4KDynamicPrefillGraphAfterImport) {
     check_dynamic_prefill_graph_after_import({{element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, "q4k"}});
 }
 
+void check_dynamic_prefill_keeps_raw_weights_without_tile_alignment(element::Type weight_type,
+                                                                    gguf::GgufTensorType gguf_type,
+                                                                    size_t block_bytes,
+                                                                    size_t width = 512,
+                                                                    size_t channels = 48) {
+    auto& engine = ::tests::get_test_engine();
+    constexpr size_t rows = 65;
+    const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, {channels, width});
+    auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{Dimension(1, rows), width});
+    auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights.packed, false, true);
+    auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{input});
+    EXPECT_FALSE(ocl::can_execute_gguf_prefill(engine, rows, channels, width, weight_type));
+    ASSERT_TRUE(lower_native_gguf_weights(model, true, &engine));
+    const auto fc = as_type_ptr<op::FullyConnectedCompressed>(model->get_results()[0]->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(fc);
+    EXPECT_EQ(fc->get_input_node_shared_ptr(1), weights.packed->get_input_node_shared_ptr(0));
+    EXPECT_EQ(fc->get_input_node_shared_ptr(1)->get_rt_info().count(gguf_shuffle_pending), 0u);
+
+    Core core;
+    const AnyMap config{enable_profiling(true), ov::hint::inference_precision(element::f32)};
+    auto request = core.compile_model(model, "GPU", config).create_infer_request();
+    Tensor activation(element::f32, {rows, width});
+    std::fill_n(activation.data<float>(), activation.get_size(), 1.f);
+    request.set_input_tensor(activation);
+    request.infer();
+    const auto profile = request.get_profiling_info();
+    EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
+        return entry.status == ProfilingInfo::Status::EXECUTED &&
+               entry.exec_type.find("fc_gguf") != std::string::npos &&
+               entry.exec_type.find("_dynamic__") == std::string::npos;
+    }));
+    const auto output = request.get_output_tensor();
+    ASSERT_EQ(output.get_shape(), (Shape{rows, channels}));
+    for (size_t channel = 0; channel < channels; ++channel) {
+        float expected = 0.f;
+        for (size_t column = 0; column < width; ++column)
+            expected += weights.dense[channel * width + column];
+        for (size_t row = 0; row < rows; ++row)
+            ASSERT_FLOAT_EQ(output.data<const float>()[row * channels + channel], expected);
+    }
+}
+
+TEST(PrepareGGUFWeights, NativeQ4KDynamicPrefillKeepsRawWeightsWithoutTileAlignment) {
+    check_dynamic_prefill_keeps_raw_weights_without_tile_alignment(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144);
+}
+
+TEST(PrepareGGUFWeights, NativeQ5KDynamicPrefillKeepsRawWeightsWithoutTileAlignment) {
+    check_dynamic_prefill_keeps_raw_weights_without_tile_alignment(element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176);
+}
+
 TEST(PrepareGGUFWeights, NativeQ5KDynamicPrefillGraphAfterImport) {
     check_dynamic_prefill_graph_after_import({{element::ggufq5k, gguf::GGUF_TYPE_Q5_K, 176, "q5k"}});
 }
@@ -1273,8 +1395,19 @@ TEST(PrepareGGUFWeights, NativeQ6KDynamicPrefillGraphAfterImport) {
     check_dynamic_prefill_graph_after_import({{element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210, "q6k"}});
 }
 
+TEST(PrepareGGUFWeights, NativeQ6KDynamicPrefillKeepsRawWeightsWithoutTileAlignment) {
+    check_dynamic_prefill_keeps_raw_weights_without_tile_alignment(element::ggufq6k, gguf::GGUF_TYPE_Q6_K, 210);
+}
+
 TEST(PrepareGGUFWeights, NativeQ80DynamicPrefillGraphAfterImport) {
     check_dynamic_prefill_graph_after_import({{element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0"}}, 64);
+}
+
+TEST(PrepareGGUFWeights, NativeQ80DynamicPrefillKeepsRawWeightsWithoutTileAlignment) {
+    ASSERT_NO_FATAL_FAILURE(check_dynamic_prefill_keeps_raw_weights_without_tile_alignment(element::ggufq80,
+                                                                                            gguf::GGUF_TYPE_Q8_0,
+                                                                                            34));
+    check_dynamic_prefill_keeps_raw_weights_without_tile_alignment(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, 288, 128);
 }
 
 TEST(PrepareGGUFWeights, NativeMixedFormatsDynamicPrefillGraphAfterImport) {

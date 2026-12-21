@@ -374,10 +374,11 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
                                             shape[0] > 0 && shape[0] % 16 == 0 && shape[1] > 0 &&
                                             shape[0] <= std::numeric_limits<int>::max() / shape[1];
                 const bool shuffle_prefill = shuffle_candidate && max_rows > 1 && fp16_prefill_engine &&
-                                             ocl::can_execute_q4k_prefill(*fp16_prefill_engine,
+                                             ocl::can_execute_gguf_prefill(*fp16_prefill_engine,
                                                                           max_rows,
                                                                           shape[0],
-                                                                          shape[1]);
+                                                                          shape[1],
+                                                                          weight_type);
                 if (shuffle_decode || shuffle_prefill) {
                     if (!shuffled) {
                         shuffled = std::make_shared<Constant>(*as_type_ptr<Constant>(packed.get_node_shared_ptr()));

@@ -31,16 +31,29 @@ struct PrefillTile {
 
 constexpr PrefillTile prefill_tile{4, 4, 16, 2, true};
 constexpr PrefillTile narrow_prefill_tile{4, 4, 8, 1, true};
+constexpr PrefillTile xe2_prefill_tile{2, 4, 8, 1, false};
 constexpr PrefillTile small_m_tile{2, 1, 4, 1, false};
 constexpr size_t small_m_threshold = 64;
+
+const PrefillTile* get_regular_prefill_tile(const cldnn::device_info& info, element::Type weight_type, size_t channels) {
+    if (info.gfx_ver.major == 20 &&
+        (weight_type == element::ggufq4k || weight_type == element::ggufq5k || weight_type == element::ggufq6k ||
+         weight_type == element::ggufq80))
+        return &xe2_prefill_tile;
+    if (info.gfx_ver.major != 30)
+        return nullptr;
+    return weight_type == element::ggufq4k && channels % prefill_tile.channels() == 0
+               ? &prefill_tile
+               : &narrow_prefill_tile;
+}
 
 const PrefillTile& get_prefill_tile(const RuntimeParams& params, bool small_m) {
     if (small_m)
         return small_m_tile;
     const auto& weights = params.get_input_layout(1);
-    return weights.data_type == element::ggufq4k && weights.get_shape()[0] % prefill_tile.channels() == 0
-               ? prefill_tile
-               : narrow_prefill_tile;
+    const auto* tile = get_regular_prefill_tile(params.get_device_info(), weights.data_type, weights.get_shape()[0]);
+    OPENVINO_ASSERT(tile, "[GPU] No GGUF prefill tile for the selected device and weight type");
+    return *tile;
 }
 
 bool use_prefill_tail(size_t rows) {
@@ -161,7 +174,9 @@ protected:
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
             const auto weights = params.get_input_layout(1).get_shape();
             const auto split = static_cast<size_t>(gguf_shuffle_choose_ksplit(weights[0], weights[1]));
-            kd.params.workGroups.global = {weights[0], 1, split};
+            const auto& input = params.get_input_layout(0);
+            const auto rows = input.is_dynamic() ? size_t{1} : input.get_shape()[0];
+            kd.params.workGroups.global = {weights[0], rows, split};
             kd.params.workGroups.local = {subgroup_size, 1, split};
         }};
     }
@@ -198,8 +213,8 @@ protected:
         jit.make("PF_A", 1);
         jit.make("GG_N_BAND", 0);
         jit.make("GG_SKIP_INACTIVE", m_stage == Q4kStage::tail ? 1 : 0);
-        jit.make("GG_A_F32", 0);
-        jit.make("GG_OUT_F32", 0);
+        jit.make("GG_A_F32", params.get_input_layout(0).data_type == element::f32 ? 1 : 0);
+        jit.make("GG_OUT_F32", params.get_output_layout(0).data_type == element::f32 ? 1 : 0);
         jit.make(shuffled_format_define(params.get_input_layout(1).data_type), 1);
         jit.make("HAS_FUSED_OPS", 0);
         jit.make("HAS_FUSED_OPS_DECLS", 0);
@@ -267,7 +282,7 @@ public:
     Stage::Ptr q8_0_decode = make_stage<FCGGUFDecodeGenerator>("fc_gguf_q8_0_sg", element::ggufq80);
 
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
-    explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
+    FCGGUFOptImpl(const cldnn::engine& engine, const RuntimeParams& params) : FCGGUFOptImpl() {
         if (params.typed_desc<cldnn::fully_connected>()->gguf_weights_shuffled) {
             const auto weight_type = params.get_input_layout(1).data_type;
             const bool q5k = weight_type == element::ggufq5k;
@@ -283,7 +298,13 @@ public:
                 OPENVINO_ASSERT(_order.size() == 4, "[GPU] fc_gguf_opt: missing dynamic Q4_K stage");
                 _kernel_name = "fc_gguf_" + format + "_dynamic";
             } else {
-                switch (pick_q4k_stage(params.get_input_layout(0).get_shape()[0])) {
+                const auto rows = params.get_input_layout(0).get_shape()[0];
+                const auto weights = params.get_input_layout(1).get_shape();
+                const auto stage = rows > 1 && weight_type == element::ggufq4k &&
+                                           !can_execute_gguf_prefill(engine, rows, weights[0], weights[1], weight_type)
+                                       ? Q4kStage::decode
+                                       : pick_q4k_stage(rows);
+                switch (stage) {
                 case Q4kStage::decode:
                     add_stage(decode, params);
                     _kernel_name = "fc_gguf_" + format + "_sg";
@@ -330,19 +351,24 @@ public:
 
 }  // namespace
 
-bool can_execute_q4k_prefill(const cldnn::engine& engine, size_t rows, size_t channels, size_t width) {
+bool can_execute_gguf_prefill(const cldnn::engine& engine,
+                              size_t rows,
+                              size_t channels,
+                              size_t width,
+                              element::Type weight_type) {
     constexpr auto max_index = static_cast<size_t>(std::numeric_limits<int>::max());
-    if (rows <= 1 || channels == 0 || channels % narrow_prefill_tile.channels() != 0 ||
+    const auto& info = engine.get_device_info();
+    const auto* tile = get_regular_prefill_tile(info, weight_type, channels);
+    if (!tile || rows <= 1 || channels == 0 || channels % tile->channels() != 0 ||
         width == 0 || width % ov::element::gguf_block_elem_count(element::ggufq4k) != 0 ||
         channels > max_index / width || rows > max_index / std::max(width, channels)) {
         return false;
     }
 
-    const auto& info = engine.get_device_info();
-    if (info.gfx_ver.major != 30 || !info.supports_fp16 || !info.supports_immad ||
+    if (!info.supports_fp16 || !info.supports_immad ||
         !info.supports_intel_required_subgroup_size || !info.supports_intel_subgroups ||
         !info.supports_intel_subgroups_short || !info.supports_intel_subgroups_char ||
-        info.max_work_group_size < subgroup_size * prefill_tile.token_local) {
+        info.max_work_group_size < subgroup_size * (info.gfx_ver.major == 30 ? prefill_tile : *tile).token_local) {
         return false;
     }
     const auto device = std::dynamic_pointer_cast<cldnn::ocl::ocl_device>(engine.get_device());
@@ -380,9 +406,15 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
         }
         const auto& rows = activation_shape[0];
         const auto max_rows = rows.get_max_length() == -1 ? 2 : rows.get_max_length();
+        const auto& engine = node.get_program().get_engine();
+        const bool fp16_io = input.data_type == element::f16 && output.data_type == element::f16;
+        const bool mixed_prefill = rows.is_static() && weight_type == element::ggufq4k &&
+                                   engine.get_device_info().gfx_ver.major == 30 &&
+                                   (input.data_type == element::f16 || output.data_type == element::f16);
+        const bool sg_fallback = rows.is_static() && weight_type == element::ggufq4k && fp16_io;
         if (rows != ov::Dimension(1) &&
-            (max_rows <= 1 || input.data_type != element::f16 || output.data_type != element::f16 ||
-             !can_execute_q4k_prefill(node.get_program().get_engine(), max_rows, weight_shape[0], weight_shape[1]))) {
+            (max_rows <= 1 || (!fp16_io && !mixed_prefill) ||
+             (!sg_fallback && !can_execute_gguf_prefill(engine, max_rows, weight_shape[0], weight_shape[1], weight_type)))) {
             return false;
         }
     }
@@ -398,8 +430,8 @@ bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
             (!output.is_static() || output.count() <= std::numeric_limits<int>::max());
 }
 
-std::unique_ptr<cldnn::primitive_impl> FCGGUFOpt::create_impl(const cldnn::program_node&, const RuntimeParams& params) const {
-    return std::make_unique<FCGGUFOptImpl>(params);
+std::unique_ptr<cldnn::primitive_impl> FCGGUFOpt::create_impl(const cldnn::program_node& node, const RuntimeParams& params) const {
+    return std::make_unique<FCGGUFOptImpl>(node.get_program().get_engine(), params);
 }
 
 }  // namespace ov::intel_gpu::ocl

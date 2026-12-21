@@ -12,7 +12,11 @@ class engine;
 
 namespace ov::intel_gpu::ocl {
 
-bool can_execute_q4k_prefill(const cldnn::engine& engine, size_t rows, size_t channels, size_t width);
+bool can_execute_gguf_prefill(const cldnn::engine& engine,
+                              size_t rows,
+                              size_t channels,
+                              size_t width,
+                              element::Type weight_type = element::ggufq4k);
 
 class FCGGUFOpt : public cldnn::ImplementationManager {
 public:
