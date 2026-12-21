@@ -35,10 +35,9 @@ struct select_impl : typed_primitive_impl_ocl<select> {
     static kernel_params_t get_kernel_params(const kernel_impl_params& impl_param, bool is_shape_agnostic = false) {
         auto params = get_default_params<kernel_selector::select_params>(impl_param, is_shape_agnostic);
 
-        std::vector<layout> input_layouts = impl_param.input_layouts;
-
-        for (size_t i = 1; i < input_layouts.size(); ++i) {
-            params.inputs.push_back(convert_data_tensor(input_layouts[i]));
+        // The inputs of fused primitives follow the select inputs and are passed through params.fused_ops.
+        for (size_t i = 1; i < impl_param.desc->input_size(); ++i) {
+            params.inputs.push_back(convert_data_tensor(impl_param.get_input_layout(i)));
         }
         return params;
     }

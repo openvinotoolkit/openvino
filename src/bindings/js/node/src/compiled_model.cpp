@@ -120,7 +120,7 @@ Napi::Value CompiledModelWrap::get_node(
         auto tensor_name = info[0].ToString();
         return Output<const ov::Node>::wrap(info.Env(), (_compiled_model.*func_tname)(tensor_name));
     } else if (info[0].IsNumber()) {
-        auto idx = info[0].As<Napi::Number>().Int32Value();
+        const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
         return Output<const ov::Node>::wrap(info.Env(), (_compiled_model.*func_idx)(idx));
     } else {
         OPENVINO_THROW(std::string("Error while getting compiled model "));
@@ -128,10 +128,15 @@ Napi::Value CompiledModelWrap::get_node(
 }
 
 Napi::Value CompiledModelWrap::export_model(const Napi::CallbackInfo& info) {
-    std::stringstream _stream;
-    _compiled_model.export_model(_stream);
-    const auto& exported = _stream.str();
-    return Napi::Buffer<const char>::Copy(info.Env(), exported.c_str(), exported.size());
+    try {
+        std::stringstream _stream;
+        _compiled_model.export_model(_stream);
+        const auto& exported = _stream.str();
+        return Napi::Buffer<const char>::Copy(info.Env(), exported.c_str(), exported.size());
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+        return info.Env().Undefined();
+    }
 }
 
 Napi::Value CompiledModelWrap::set_property(const Napi::CallbackInfo& info) {
