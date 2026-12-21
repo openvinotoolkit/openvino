@@ -18,9 +18,11 @@ defined separately in `.github/CODEOWNERS`.
 
 ## Repository practices
 
-- Before starting a feature or fix, run the duplicate-work checks from
-  "Before You Start" in [CONTRIBUTING_PR.md](../CONTRIBUTING_PR.md#before-you-start).
-  If they find overlapping work, stop and report it with the links.
+- When planning or implementing a change intended for a pull request, follow
+  [CONTRIBUTING_PR.md](../CONTRIBUTING_PR.md): before writing code, run the
+  duplicate-work checks in "Before You Start" and stop to report any overlapping
+  work; before requesting review, complete "Ensure Change Quality", including
+  the past-review check.
 - Inspect the relevant implementation, tests, build files, and documentation
   before editing.
 - Before editing anything beyond a trivial change, identify the existing
