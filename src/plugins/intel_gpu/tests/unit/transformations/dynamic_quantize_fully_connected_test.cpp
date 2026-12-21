@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "common_test_utils/ov_test_utils.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
@@ -314,6 +316,103 @@ INSTANTIATE_TEST_SUITE_P(smoke_TransformationTests_WeightLayouts,
                          DynamicQuantizeFullyConnectedLayoutTests,
                          ::testing::ValuesIn(dynamic_quantize_fc_layout_params),
                          DynamicQuantizeFullyConnectedLayoutTests::get_test_case_name);
+
+// Host-only truth table of the u2 int8-activation predicate: it runs on any machine, without Xe2 or Xe3 hardware.
+namespace {
+constexpr uint64_t per_token = std::numeric_limits<uint64_t>::max();
+
+std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> make_u2_fc(const ov::PartialShape& input_shape = {-1, -1, 1024},
+                                                                        size_t wei_group_size = 64,
+                                                                        size_t zp_group_size = 64,  // 0: no zero point
+                                                                        bool transpose_b_scale = true,
+                                                                        bool transpose_b = true) {
+    const auto K = static_cast<size_t>(input_shape[input_shape.size() - 1].get_length());
+    constexpr size_t N = 256;
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, input_shape);
+    auto weights = std::make_shared<ov::op::v0::Constant>(ov::element::u2, transpose_b ? ov::Shape{N, K} : ov::Shape{K, N});
+    auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+    const auto param_shape = [&](size_t group_size) {
+        return transpose_b_scale ? ov::Shape{N, K / group_size} : ov::Shape{K / group_size, N};
+    };
+    auto scale = std::make_shared<ov::op::v0::Constant>(ov::element::f16, param_shape(wei_group_size));
+    if (zp_group_size == 0) {
+        return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weights, bias, scale, ov::element::dynamic, transpose_b, transpose_b_scale);
+    }
+    auto zp = std::make_shared<ov::op::v0::Constant>(ov::element::u8, param_shape(zp_group_size));
+    return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input,
+                                                                         weights,
+                                                                         bias,
+                                                                         scale,
+                                                                         zp,
+                                                                         ov::element::dynamic,
+                                                                         transpose_b,
+                                                                         transpose_b_scale,
+                                                                         transpose_b_scale);
+}
+
+bool takes_int8(const std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed>& fc,
+                cldnn::gpu_arch arch = cldnn::gpu_arch::xe2,
+                uint64_t group_size = per_token,
+                bool asymmetric = false,
+                uint64_t threshold = 0) {
+    return DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(*fc, arch, group_size, asymmetric, threshold);
+}
+
+// The FC with input idx replaced by a u8 Constant of the given shape
+std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> with_input(const std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed>& fc,
+                                                                        size_t idx,
+                                                                        const ov::Shape& shape) {
+    auto inputs = fc->input_values();
+    inputs[idx] = std::make_shared<ov::op::v0::Constant>(ov::element::u8, shape);
+    return ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(fc->clone_with_new_inputs(inputs));
+}
+}  // namespace
+
+TEST(DynamicQuantizeFullyConnectedU2, Int8ActivationsOnXe2AndXe3Only) {
+    using cldnn::gpu_arch;
+    const auto fc = make_u2_fc();
+    for (const auto arch : {gpu_arch::unknown,
+                            gpu_arch::gen9,
+                            gpu_arch::gen11,
+                            gpu_arch::xe_lp,
+                            gpu_arch::xe_hp,
+                            gpu_arch::xe_hpg,
+                            gpu_arch::xe_hpc,
+                            gpu_arch::xe2,
+                            gpu_arch::xe3,
+                            gpu_arch::xe3p}) {
+        EXPECT_EQ(takes_int8(fc, arch), arch == gpu_arch::xe2 || arch == gpu_arch::xe3) << static_cast<int>(arch);
+    }
+}
+
+TEST(DynamicQuantizeFullyConnectedU2, Int8ActivationsRules) {
+    // Quantization: symmetric per-token only
+    EXPECT_TRUE(takes_int8(make_u2_fc()));
+    EXPECT_FALSE(takes_int8(make_u2_fc(), cldnn::gpu_arch::xe2, 128));
+    EXPECT_FALSE(takes_int8(make_u2_fc(), cldnn::gpu_arch::xe2, per_token, true));
+    // Weights: NK, scales per channel or grouped, zero points absent or grouped, groups along K of a multiple of 32
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 32, 32)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 16, 16)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 16, 64)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 16)));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 0)));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 1024, 0)));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 1024, 64)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 1024)));
+    EXPECT_FALSE(takes_int8(with_input(make_u2_fc(), 4, {1, 1})));
+    EXPECT_FALSE(takes_int8(with_input(make_u2_fc({-1, -1, 1024}, 64, 0), 3, {1, 1})));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 64, false)));
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1024}, 1024, 64, false)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1024}, 64, 64, true, false)));
+    // Weight rows of K = 1088 are 16-byte aligned, of K = 1056 only 8-byte aligned
+    EXPECT_TRUE(takes_int8(make_u2_fc({-1, -1, 1088}, 64, 0)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1056}, 32, 0)));
+    EXPECT_FALSE(takes_int8(make_u2_fc({-1, -1, 1056}, 1056, 0)));
+    // Static small batches keep f16: at most max(threshold, 192) rows
+    EXPECT_FALSE(takes_int8(make_u2_fc({1, 192, 1024})));
+    EXPECT_TRUE(takes_int8(make_u2_fc({1, 193, 1024})));
+    EXPECT_FALSE(takes_int8(make_u2_fc({1, 193, 1024}), cldnn::gpu_arch::xe2, per_token, false, 256));
+}
 
 }  // namespace intel_gpu
 }  // namespace test
