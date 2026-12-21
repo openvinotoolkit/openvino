@@ -43,7 +43,7 @@ struct MoeTile16Params {
 
 class moe_3gemm_tile16 : public ::testing::TestWithParam<MoeTile16Params> {
 protected:
-    // Keep the full expert bank: reducing any of these dimensions misses the optimized selector.
+    // The Qwen3.5/3.6-35B-A3B MoE shape, with its full expert bank
     static constexpr size_t hidden = 2048;
     static constexpr size_t intermediate = 512;
     static constexpr size_t experts = 256;
@@ -1386,7 +1386,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_sub128_group_size,
                                                               Moe3GemmTestParams{1, false, 128, 192, 4, 2, 32},
                                                               Moe3GemmTestParams{1, true, 128, 256, 4, 2, 32},
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 32},
-                                                              Moe3GemmTestParams{48, true, 128, 256, 4, 2, 32})));
+                                                              Moe3GemmTestParams{48, true, 128, 256, 4, 2, 32},
+                                                              // u4 groups of 64 and sizes of whole 8-group loads: U4_GROUP_LOAD8 on 32-wide
+                                                              // subgroups, with other experts and top_k than Qwen3.6-35B-A3B
+                                                              Moe3GemmTestParams{1, true, 512, 512, 4, 2, 64},
+                                                              Moe3GemmTestParams{2, true, 512, 1024, 4, 2, 64})));
 
 // Batched GEMV: MTP/speculative decoding scenarios where token_num is 2-8.
 // Explicit threshold=32 on seq_len=8 keeps exercising exec_batched_gemv above the Xe2+ default threshold (5).

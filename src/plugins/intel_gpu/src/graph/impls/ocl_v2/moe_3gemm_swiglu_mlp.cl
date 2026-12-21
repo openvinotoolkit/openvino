@@ -118,10 +118,14 @@ inline float FUNC(moe_zp8)(uchar v, bool zp_signed) {
 }
 
 // The GEMV dispatch LWS is {1, SUBGROUP_SIZE, SUBGROUP_NUM}, so get_global_id(2) is uniform across a subgroup.
-// Stating that through a broadcast lets the compiler keep row addresses scalar
-// (SIMD1 loads) instead of building per-lane 64-bit addresses for every scale/zp gather. The 8-bit GEMV rows keep
-// get_global_id(): there the broadcast measured neutral to slower.
+// Under U4_GROUP_LOAD8, stating that through a broadcast lets the compiler keep row addresses scalar
+// (SIMD1 loads) instead of building per-lane 64-bit addresses for every scale/zp gather. Other GEMVs keep
+// get_global_id(): there the broadcast was not a consistent win.
+#if U4_GROUP_LOAD8
 #define MOE_SG_UNIFORM_GID(dim) sub_group_broadcast((int)get_global_id(dim), 0)
+#else
+#define MOE_SG_UNIFORM_GID(dim) get_global_id(dim)
+#endif
 
 // U4_GROUP_LOAD8 path (unsigned u4 only): unpack a uint of 4 u4 pairs into exact half nibble values.
 // (0x6400 | n) is 1024 + n in fp16, so subtracting 1024 is exact and equals convert_half(n).
@@ -843,7 +847,7 @@ inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight, __global hal
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
-    int n_start = MOE_SG_UNIFORM_GID(2) * N_BLOCK;
+    int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
     unroll_for(int n = n_start; n < n_end; n += 2) {
         const __global half* B = weight + n * K;
@@ -1531,7 +1535,7 @@ inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
 
 inline void FUNC(down_gemv_n2x_f16)(const __global half* weight, MOE_DTYPE routing_weight_val, __global half* y, int N, int K, half* x2) {
     int id_local = get_sub_group_local_id();
-    int n_start = MOE_SG_UNIFORM_GID(2) * N_BLOCK;
+    int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
 
     unroll_for(int n = n_start; n < n_end; n += 2) {
