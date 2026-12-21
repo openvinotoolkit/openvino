@@ -34,11 +34,4 @@ and its tables are hidden behind that later message.
 3. After the report, end the turn immediately: no further reasoning, planning,
    re-summarizing, or tool calls. To revise, re-emit the full report as the
    final message.
-4. For PR reviews, do not publish review comments unless the user explicitly
-   approves posting them. A request to review a PR or available write access is
-   not approval. Before posting, show the proposed review summary and inline
-   comments and ask the user for approval. If approved and write access is
-   available, publish the report as a single PR review comment and each
-   confirmed defect as an inline comment at its exact file and line. If approval
-   is not given, keep the review in chat only.
-5. Do not include secrets or sensitive data in the report or comments.
+4. Do not include secrets or sensitive data in the report or comments.
