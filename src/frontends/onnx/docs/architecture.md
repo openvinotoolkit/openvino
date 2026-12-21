@@ -35,6 +35,7 @@ flowchart TB
     proto([onnx/protobuf libs])
     ov_model[ov::Model]
     ov_model_partial[ov::Model with ONNXFrameworkNodes for operations without a translator]
+    ov_model_decoded[ov::Model before the normalization passes of the frontend]
     onnx_name[onnx]
     true_false[true/false]
 
@@ -48,7 +49,7 @@ flowchart TB
     input_model-->convert_partially
     input_model-->decode
     convert-->ov_model
-    decode-->ov_model
+    decode-->ov_model_decoded
     convert_partially-->ov_model_partial
     extension-->add_extension
     fe_name-->onnx_name
