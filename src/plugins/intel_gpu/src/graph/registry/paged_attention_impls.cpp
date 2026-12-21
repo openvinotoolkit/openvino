@@ -7,11 +7,11 @@
 #include "primitive_inst.h"
 
 #if OV_GPU_WITH_OCL
-    #include "impls/ocl_v2/sdpa/paged_attention_opt.hpp"
+#    include "impls/ocl_v2/sdpa/paged_attention_opt.hpp"
 #endif
 
 #if OV_GPU_WITH_CM
-    #include "impls/cm/paged_attention.hpp"
+#    include "impls/cm/paged_attention.hpp"
 #endif
 
 namespace ov {

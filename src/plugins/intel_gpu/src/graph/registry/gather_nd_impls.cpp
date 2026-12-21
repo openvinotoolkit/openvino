@@ -7,7 +7,7 @@
 #include "primitive_inst.h"
 
 #if OV_GPU_WITH_OCL
-    #include "impls/ocl/gather_nd.hpp"
+#    include "impls/ocl/gather_nd.hpp"
 #endif
 
 
