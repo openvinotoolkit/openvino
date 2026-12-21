@@ -26,9 +26,14 @@ std::vector<std::shared_ptr<CREToken>> EncryptedSchedulesFlagSection::get_cre_to
     const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
     /*all_registered_sections*/) const {
     // Blob decryption should be supported by the importer when the blob is encrypted
-    m_logger.debug("Returned the ENCRYPTED_SCHEDULES_FLAG section type for CRE registration");
-    return m_flag ? std::vector<std::shared_ptr<CREToken>>{std::make_shared<SectionType>(get_type())}
-                  : std::vector<std::shared_ptr<CREToken>>{};
+    if (!m_flag) {
+        m_logger.debug("No tokens returned for CRE registration");
+        return {};
+    }
+
+    OPENVINO_ASSERT(get_id().has_value());
+    m_logger.debug("Returned ENCRYPTED_SCHEDULES_FLAG_%u for CRE registration", get_id().value().get_value());
+    return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
 }
 
 ov::util::MemoryView EncryptedSchedulesFlagSection::encode() const {

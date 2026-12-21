@@ -178,8 +178,9 @@ ELFInitSchedulesSection::ELFInitSchedulesSection(
 std::vector<std::shared_ptr<CREToken>> ELFInitSchedulesSection::get_cre_tokens(
     const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
     /*all_registered_sections*/) const {
-    m_logger.debug("Returned the ELF_INIT_SCHEDULES section type for CRE registration");
-    return {std::make_shared<SectionType>(get_type())};
+    OPENVINO_ASSERT(get_id().has_value());
+    m_logger.debug("Returned ELF_INIT_SCHEDULES_%u for CRE registration", get_id().value().get_value());
+    return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
 }
 
 void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) const {

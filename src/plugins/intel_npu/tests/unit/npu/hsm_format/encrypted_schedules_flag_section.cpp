@@ -7,17 +7,25 @@
 #include <gtest/gtest.h>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "hsm_format/hsm_sections_registry.hpp"
 #include "hsm_format/section_type.hpp"
 #include "openvino/runtime/hsm_deferred_writer.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
 #include "utils.hpp"
 
 using namespace intel_npu;
+using testing::_;
+
+namespace {
+
+constexpr size_t FIRST_REGISTERED_SECTION_ID = 0;
 
 static_assert(std::is_convertible_v<decltype(&EncryptedSchedulesFlagSection::decode),
                                     ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<ISection>>>>,
               "EncryptedSchedulesFlagSection::decode must be convertible to "
               "SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
+}  // namespace
 
 class EncryptedSchedulesFlagSectionTest : public testing::TestWithParam<bool> {
 public:
@@ -48,17 +56,27 @@ TEST_P(EncryptedSchedulesFlagSectionTest, SetFlag) {
 }
 
 /**
- * @brief The section type should be returned as CRE token only if the flag is true (meaning that encryption has been
- * applied).
+ * @brief The section type and ID should be returned as CRE tokens only if the flag is true (meaning that encryption has
+ * been applied) and the section has been registered.
  */
 TEST_P(EncryptedSchedulesFlagSectionTest, CompatibilityReqsSubexpression) {
-    const std::vector<std::shared_ptr<CREToken>> requirements = section->get_cre_tokens({});
+    if (encrypted_flag) {
+        OV_EXPECT_THROW(section->get_cre_tokens({}), ov::Exception, _);
+    } else {
+        ASSERT_TRUE(section->get_cre_tokens({}).empty());
+    }
+
+    HSMSectionsRegistry registry;
+    registry.register_section(section);
+    std::vector<std::shared_ptr<CREToken>> requirements = section->get_cre_tokens({});
 
     if (encrypted_flag) {
-        ASSERT_EQ(requirements.size(), 1);
+        ASSERT_EQ(requirements.size(), 2);
         ASSERT_TRUE(is_section_type(requirements.at(0)));
+        ASSERT_TRUE(is_section_id(requirements.at(1)));
         ASSERT_EQ(*std::dynamic_pointer_cast<SectionType>(requirements.at(0)).get(),
                   SectionType(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG));
+        ASSERT_EQ(*std::dynamic_pointer_cast<SectionID>(requirements.at(1)).get(), FIRST_REGISTERED_SECTION_ID);
     } else {
         ASSERT_TRUE(requirements.empty());
     }

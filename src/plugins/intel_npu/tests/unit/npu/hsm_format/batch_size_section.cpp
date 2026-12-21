@@ -7,17 +7,25 @@
 #include <gtest/gtest.h>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "hsm_format/hsm_sections_registry.hpp"
 #include "hsm_format/section_type.hpp"
 #include "openvino/runtime/hsm_deferred_writer.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
 #include "utils.hpp"
 
 using namespace intel_npu;
+using testing::_;
+
+namespace {
+
+constexpr size_t FIRST_REGISTERED_SECTION_ID = 0;
 
 static_assert(
     std::is_convertible_v<decltype(&BatchSizeSection::decode),
                           ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<ISection>>>>,
     "BatchSizeSection::decode must be convertible to SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
+}  // namespace
 
 class BatchSizeSectionTest : public ::testing::Test {
 protected:
@@ -36,14 +44,21 @@ TEST_F(BatchSizeSectionTest, CtorSetsTheRightValue) {
 }
 
 /**
- * @brief The section should return its section type as CRE token.
+ * @brief Both section type and ID should be returned as CRE tokens. But only after section registration, otherwise the
+ * ID doesn't exist.
  */
 TEST_F(BatchSizeSectionTest, CompatibilityReqsSubexpression) {
-    const std::vector<std::shared_ptr<CREToken>> requirements = section->get_cre_tokens({});
-    ASSERT_EQ(requirements.size(), 1);
+    OV_EXPECT_THROW(section->get_cre_tokens({}), ov::Exception, _);
+
+    HSMSectionsRegistry registry;
+    registry.register_section(section);
+    std::vector<std::shared_ptr<CREToken>> requirements = section->get_cre_tokens({});
+    ASSERT_EQ(requirements.size(), 2);
     ASSERT_TRUE(is_section_type(requirements.at(0)));
+    ASSERT_TRUE(is_section_id(requirements.at(1)));
     ASSERT_EQ(*std::dynamic_pointer_cast<SectionType>(requirements.at(0)).get(),
               SectionType(SectionTypeCode::BATCH_SIZE));
+    ASSERT_EQ(*std::dynamic_pointer_cast<SectionID>(requirements.at(1)).get(), FIRST_REGISTERED_SECTION_ID);
 }
 
 /**

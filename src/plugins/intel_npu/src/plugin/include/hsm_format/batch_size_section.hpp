@@ -20,8 +20,9 @@ public:
     explicit BatchSizeSection(const int64_t batch_size);
 
     /**
-     * @brief Returns its own section type as CRE token. A plugin importer has to known how to handle plugin batching if
-     * this section exists within the blob.
+     * @brief Returns its own section type and ID as CRE tokens.
+     * @details A plugin importer has to know how to handle plugin batching if this section exists within the blob. The
+     * ID was appended to assure the section is mandatory. The import should fail if the batch size cannot be parsed.
      */
     std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;

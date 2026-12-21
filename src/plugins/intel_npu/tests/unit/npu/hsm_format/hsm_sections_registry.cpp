@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "hsm_format/hsm_sections_registry.hpp"
+
 #include <gtest/gtest.h>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "hsm_format/batch_size_section.hpp"
 #include "hsm_format/compiler_version_section.hpp"
-#include "hsm_format/hsm_sections_registry.hpp"
 #include "hsm_format/runtime_requirements.hpp"
 #include "utils.hpp"
 
@@ -17,8 +18,9 @@ using testing::_;
 namespace {
 
 const auto BATCH_SIZE_PTR = std::make_shared<SectionType>(SectionTypeCode::BATCH_SIZE);
+const auto ID_0_TOKEN = std::make_shared<SectionID>(0);
 
-}
+}  // namespace
 
 using HSMSectionsRegistryTest = testing::Test;
 
@@ -235,10 +237,7 @@ TEST_F(HSMSectionsRegistryTest, NormalRegistryRuntimeRequirements) {
     ASSERT_EQ(id_to_type.at(2), SectionType(SectionTypeCode::IO_LAYOUTS));
 
     const CRE result_cre = runtime_requirements.get_cre();
-    CRE reference_cre_1{{BATCH_SIZE_PTR}};
-    reference_cre_1.append_to_expression(mock_tokens);
-    CRE reference_cre_2{mock_tokens};
-    reference_cre_2.append_to_expression(std::vector<std::shared_ptr<CREToken>>{BATCH_SIZE_PTR});
-    // The order may differ since the result depends on an unordered map
-    ASSERT_TRUE(result_cre == reference_cre_1 || result_cre == reference_cre_2);
+    CRE reference_cre{{BATCH_SIZE_PTR, ID_0_TOKEN}};
+    reference_cre.append_to_expression(mock_tokens);
+    ASSERT_TRUE(result_cre == reference_cre);
 }

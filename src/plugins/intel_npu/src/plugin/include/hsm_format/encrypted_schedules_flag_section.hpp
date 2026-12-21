@@ -21,9 +21,10 @@ public:
     explicit EncryptedSchedulesFlagSection(const bool applied_encryption);
 
     /**
-     * @brief Returns its own section type as CRE token only when the value of the flag is "true".
+     * @brief Returns its own section type and ID as CRE tokens only when the value of the flag is "true".
      * @details A flag value of "true" means the schedules (or schedule if there's just one) have been encrypted.
-     * Therefore, only in this case the section type is returned, to add as requirement the need to support decryption.
+     * Therefore, only in this case the tokens are returned, to add as requirement the need to support decryption. The
+     * ID was appended to assure the section is mandatory. The import should fail if the flag cannot be parsed.
      */
     std::vector<std::shared_ptr<CREToken>> get_cre_tokens(
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
