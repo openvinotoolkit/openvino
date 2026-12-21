@@ -157,6 +157,33 @@ TEST_P(ZeroMemPoolTests, AllocationExceedingMaxMemAllocSizeThrows) {
         "exceeds the driver's maximum single allocation size");
 }
 
+// TEMPORARY local-only test: exercises the zeMemAllocHost driver-level failure path directly. Requires the
+// OPENVINO_ASSERT guards in ZeroMem::ZeroMem (zero_mem.cpp) to be commented out locally, since otherwise the
+// oversized request is rejected earlier by those guards and zeMemAllocHost is never reached. Must not be
+// committed alongside those disabled guards.
+TEST_P(ZeroMemPoolTests, AllocationSlightlyExceedingMaxMemAllocSizeFailsInDriver) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const uint64_t maxAllocSize = init_struct->getMaxMemAllocSize();
+    constexpr uint64_t alignment = 4096;
+    constexpr uint64_t padding = alignment;
+
+    if (maxAllocSize == 0) {
+        GTEST_SKIP() << "Driver reports no usable maxMemAllocSize (0), cannot exercise the oversized-allocation guard";
+    }
+
+    if (maxAllocSize > std::numeric_limits<uint64_t>::max() - padding - alignment) {
+        GTEST_SKIP() << "Driver reports an unbounded maxMemAllocSize (" << maxAllocSize
+                     << "), cannot construct an oversized request without integer overflow";
+    }
+
+    const size_t oversizedBytes = static_cast<size_t>(maxAllocSize) + padding;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(::intel_npu::zero_mem::allocate_memory(init_struct, oversizedBytes, alignment),
+                                  ov::Exception,
+                                  "zeMemAllocHost");
+}
+
 TEST_P(ZeroMemPoolTests, MultiThreadingReUseAlreadyAllocatedImportedMemory) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
