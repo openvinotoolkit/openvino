@@ -57,9 +57,7 @@ size_t layout::get_spatial_rank() const {
 namespace {
 // get_dims()[idx] without building the dims: the shape dims, then 1 up to the format dimension.
 tensor::value_type dim_of(const ov::PartialShape& size, size_t idx) {
-    if (size.is_dynamic()) {
-        throw std::runtime_error("[GPU] get_dims() is called for dynamic shape");
-    }
+    OPENVINO_ASSERT(size.is_static(), "[GPU] layout dimension ", idx, " is queried for dynamic shape ", size);
     return idx < size.size() ? static_cast<tensor::value_type>(size[idx].get_length()) : 1;
 }
 }  // namespace

@@ -133,41 +133,25 @@ private:
     /// The value set_arguments() binds for argument `d`; false if `data` does not provide it.
     static bool read(const cldnn::argument_desc& d, const cldnn::kernel_arguments_data& data, Value& v) {
         using Types = cldnn::argument_desc::Types;
-        const auto from = [&](const std::vector<cldnn::memory::cptr>& vec) {
-            v.memory = d.index < vec.size() && vec[d.index] != nullptr ? &vec[d.index] : nullptr;
-            return v.memory != nullptr;
-        };
-        const auto single = [&](const cldnn::memory::cptr& m) {
-            v.memory = m != nullptr ? &m : nullptr;
-            return v.memory != nullptr;
-        };
         switch (d.t) {
         case Types::INPUT:
-            return from(data.inputs);
         case Types::INPUT_OF_FUSED_PRIMITIVE:
-            return from(data.fused_op_inputs);
         case Types::INTERNAL_BUFFER:
-            return from(data.intermediates);
         case Types::OUTPUT:
-            return from(data.outputs);
         case Types::WEIGHTS:
-            return single(data.weights);
         case Types::BIAS:
-            return single(data.bias);
         case Types::WEIGHTS_ZERO_POINTS:
-            return single(data.weights_zero_points);
         case Types::ACTIVATIONS_ZERO_POINTS:
-            return single(data.activations_zero_points);
         case Types::COMPENSATION:
-            return single(data.compensation);
         case Types::SCALE_TABLE:
-            return single(data.scale_table);
         case Types::SLOPE:
-            return single(data.slope);
         case Types::CELL:
-            return single(data.cell);
-        case Types::SHAPE_INFO:
-            return single(data.shape_info);
+        case Types::SHAPE_INFO: {
+            // The slot the runtime binds the buffer from
+            const auto* slot = cldnn::get_arg_memory(d, data);
+            v.memory = slot != nullptr && *slot != nullptr ? slot : nullptr;
+            return v.memory != nullptr;
+        }
         case Types::SCALAR: {
             if (data.scalars == nullptr || d.index >= data.scalars->size()) {
                 return false;
