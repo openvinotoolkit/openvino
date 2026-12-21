@@ -546,13 +546,20 @@ jobs:
         SHARD: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
 
     steps:
+      # shard N runs on weekday N % 7 (Mon=0), i.e. 2 of 14 shards per day in scheduled runs
+      - name: Check weekday
+        id: weekday
+        run: echo "run=$(( SHARD % 7 == $(date -u +%u) - 1 ))" >> "$GITHUB_OUTPUT"
+        env:
+          SHARD: ${{ matrix.SHARD }}
+
       - name: Check matrix
         id: check_matrix
         # by default in scheduled launch we run only AddressAndLeak with *smoke* pattern
         # to prevent false-positive alerts,
         # in workflow_dispatch case all smoke tests will be launched with all types of sanitizers
         # if gtestFilter and sanMode inputs are not specified
-        if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.sanitizerMode == 'All' || inputs.sanitizerMode == matrix.SANITIZER) || matrix.SANITIZER == 'AddressAndLeak')}}
+        if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.sanitizerMode == 'All' || inputs.sanitizerMode == matrix.SANITIZER) || matrix.SANITIZER == 'AddressAndLeak') && (github.event_name != 'schedule' || steps.weekday.outputs.run == '1') }}
         run: |
           echo Sanitizer mode: "${SANITIZER_MODE}"
         env:
