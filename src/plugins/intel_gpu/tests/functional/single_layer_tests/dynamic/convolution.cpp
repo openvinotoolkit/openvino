@@ -12,6 +12,9 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/runtime/properties.hpp"
+
+#include <algorithm>
 
 namespace {
 using ov::test::InputShape;
@@ -90,8 +93,32 @@ protected:
         if (model_type == ov::element::f16) {
             abs_threshold = 0.05;
             rel_threshold = 0.05;
+        } else if (model_type == ov::element::bf16) {
+            const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
+            if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::BF16) == capabilities.end()) {
+                GTEST_SKIP() << "Device does not support BF16";
+            }
+            // Without the hint, GPU core_configuration defaults inference_precision to f32 for non-f16 models.
+            configuration.insert(ov::hint::inference_precision(ov::element::bf16));
+            // Run the reference in f32 for higher numerical precision.
+            convert_precisions[ov::element::bf16] = ov::element::f32;
+            abs_threshold = 0.1;
+            rel_threshold = 0.1;
         }
 }
+
+    void validate() override {
+        ov::test::SubgraphBaseTest::validate();
+        if (function->get_parameters().front()->get_element_type() != ov::element::bf16)
+            return;
+        const auto runtime_model = compiledModel.get_runtime_model();
+        const auto& ops = runtime_model->get_ordered_ops();
+        const auto conv = std::find_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& op) {
+            return op->get_rt_info().at("layerType").as<std::string>() == "Convolution";
+        });
+        ASSERT_NE(conv, ops.end());
+        EXPECT_EQ((*conv)->get_rt_info().at("runtimePrecision").as<std::string>(), "bf16");
+    }
 };
 
 TEST_P(ConvolutionLayerGPUTestDynamic, Inference) {
@@ -116,7 +143,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_dynamic1DSymPad, Convolut
                         ::testing::Values(std::vector<size_t>{1}),
                         ::testing::Values(10),
                         ::testing::ValuesIn({ov::op::PadType::EXPLICIT, ov::op::PadType::VALID})),
-                ::testing::Values(ov::element::f16),
+                ::testing::Values(ov::element::f16, ov::element::bf16),
                 ::testing::ValuesIn(dynInputShapes1D),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(false)),
@@ -137,7 +164,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_SamePad_dynamic1D,
                                                                ::testing::Values(std::vector<size_t>{1}),
                                                                ::testing::Values(1),
                                                                ::testing::ValuesIn({ov::op::PadType::SAME_UPPER, ov::op::PadType::SAME_LOWER})),
-                                            ::testing::Values(ov::element::f32, ov::element::f16),
+                                            ::testing::Values(ov::element::f32, ov::element::f16, ov::element::bf16),
                                             ::testing::ValuesIn(dynInputShapes1DSamePad),
                                             ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                                             ::testing::Values(false)),
@@ -180,7 +207,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_ExplicitPad1D, Convolutio
                         ::testing::ValuesIn(dilations1D),
                         ::testing::ValuesIn(numOutChannels),
                         ::testing::Values(ov::op::PadType::EXPLICIT)),
-                ::testing::Values(ov::element::f16),
+                ::testing::Values(ov::element::f16, ov::element::bf16),
                 ::testing::ValuesIn(inputShapes1D),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(false)),
@@ -216,7 +243,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_dynamic2DSymPad, Convolut
                         ::testing::Values(std::vector<size_t>{1, 1}),
                         ::testing::Values(10),
                         ::testing::ValuesIn({ov::op::PadType::EXPLICIT, ov::op::PadType::VALID})),
-                ::testing::Values(ov::element::f16),
+                ::testing::Values(ov::element::f16, ov::element::bf16),
                 ::testing::ValuesIn(dynInputShapes2D),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(false)),
@@ -233,7 +260,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_dynamic2DSymAutoPad, Conv
                         ::testing::Values(std::vector<size_t>{1, 1}),
                         ::testing::Values(10),
                         ::testing::ValuesIn({ov::op::PadType::SAME_LOWER, ov::op::PadType::SAME_UPPER})),
-                ::testing::ValuesIn({ov::element::f16, ov::element::f32}),
+                ::testing::ValuesIn({ov::element::f16, ov::element::f32, ov::element::bf16}),
                 ::testing::ValuesIn(dynInputShapes2D),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(false)),
@@ -250,7 +277,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_dynamic2D_AsymPad, Convol
                         ::testing::Values(std::vector<size_t>{1, 1}),
                         ::testing::Values(10),
                         ::testing::ValuesIn({ov::op::PadType::EXPLICIT, ov::op::PadType::VALID})),
-                ::testing::Values(ov::element::f16),
+                ::testing::Values(ov::element::f16, ov::element::bf16),
                 ::testing::ValuesIn(dynInputShapes2D),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(false)),
@@ -289,7 +316,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_onednn_dynamic2DSymAutoPa
                         ::testing::Values(std::vector<size_t>{1, 1}),
                         ::testing::Values(64),
                         ::testing::ValuesIn({ov::op::PadType::SAME_LOWER, ov::op::PadType::SAME_UPPER})),
-                ::testing::ValuesIn({ov::element::f16}),
+                ::testing::ValuesIn({ov::element::f16, ov::element::bf16}),
                 ::testing::ValuesIn(dynInputShapes2D_onednn),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(true)),
@@ -313,7 +340,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_dynamic3DSymPad, Convolut
                         ::testing::Values(std::vector<size_t>{1, 1, 1}),
                         ::testing::Values(3),
                         ::testing::ValuesIn({ov::op::PadType::EXPLICIT, ov::op::PadType::VALID})),
-                ::testing::Values(ov::element::f16),
+                ::testing::Values(ov::element::f16, ov::element::bf16),
                 ::testing::ValuesIn(dynInputShapes3D),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(false)),
@@ -330,7 +357,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_dynamic3DSymAutoPad, Conv
                         ::testing::Values(std::vector<size_t>{1, 1, 1}),
                         ::testing::Values(3),
                         ::testing::ValuesIn({ov::op::PadType::SAME_LOWER, ov::op::PadType::SAME_UPPER})),
-                ::testing::Values(ov::element::f16),
+                ::testing::Values(ov::element::f16, ov::element::bf16),
                 ::testing::ValuesIn(dynInputShapes3D),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(false)),
@@ -347,7 +374,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvolutionLayerGPUTest_dynamic3DAsymPad, Convolu
                         ::testing::Values(std::vector<size_t>{1, 1, 1}),
                         ::testing::Values(3),
                         ::testing::ValuesIn({ov::op::PadType::EXPLICIT, ov::op::PadType::VALID})),
-                ::testing::Values(ov::element::f16),
+                ::testing::Values(ov::element::f16, ov::element::bf16),
                 ::testing::ValuesIn(dynInputShapes3D),
                 ::testing::Values<std::string>(ov::test::utils::DEVICE_GPU),
                 ::testing::Values(false)),
