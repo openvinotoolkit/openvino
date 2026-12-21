@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 707,
+  "total": 708,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7652,6 +7652,17 @@
       "category": "Network",
       "signature_hash": "688d70acdbdfc8ce",
       "pr_number": "41007"
+    },
+    {
+      "investigation_id": "2026-12-21-06-55-26-779-50738009252",
+      "run_id": "50738009252",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50738009252",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-21T06:55:26Z",
+      "title": "PyTorch Models tests fail: pip hash mismatch on downloaded torch wheel (TorchFX GPTQ Pattern Test)",
+      "category": "Network",
+      "signature_hash": "7dbc5073b882c6d3",
+      "pr_number": "41229"
     }
   ]
 }

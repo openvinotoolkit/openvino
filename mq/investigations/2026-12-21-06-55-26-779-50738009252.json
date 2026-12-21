@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-21-06-55-26-779-50738009252",
+  "timestamp": "2026-12-21T06:55:26Z",
+  "run_id": "50738009252",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50738009252",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41229",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41229",
+  "author": "apietrzak-intel",
+  "category": "Network",
+  "title": "PyTorch Models tests fail: pip hash mismatch on downloaded torch wheel (TorchFX GPTQ Pattern Test)",
+  "signature": "these packages do not match the hashes from the requirements file|Network",
+  "signature_hash": "7dbc5073b882c6d3",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "Step TorchFX GPTQ Pattern Test fails: pip rejects torch==2.3.1+cpu (cp311 linux_x86_64) downloaded from download-r2.pytorch.org because its sha256 does not match the expected hash"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because a required job (PyTorch Models tests) failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-21T06:51:45.0027496Z   Downloading https://download-r2.pytorch.org/whl/cpu/torch-2.3.1%2Bcpu-cp311-cp311-linux_x86_64.whl (190.4 MB)",
+    "2026-12-21T06:51:46.3321508Z      123.3/190.4 MB 119.4 MB/s eta 0:00:01",
+    "2026-12-21T06:51:46.4511517Z ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE. If you have updated the package versions, please update the hashes. Otherwise, examine the package contents carefully; someone may have tampered with them.",
+    "2026-12-21T06:51:46.4514646Z         Expected sha256 a272defe305dbd944aa28a91cc3db0f0149495b3ebec2e39723a7224fa05dc57",
+    "2026-12-21T06:51:46.4515407Z              Got        26342ca85d9b1fad2efd09efeeec0d72157f4d385b3c0b4315b9192840da4e38",
+    "2026-12-21T06:51:46.5612571Z ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The TorchFX GPTQ Pattern Test step installs tests/model_hub_tests/pytorch/envs/compile_gptq.txt, which pins torch==2.3.1. pip downloaded the CPU cp311 wheel from download-r2.pytorch.org, but the bytes it received hashed to 26342ca8... while the expected hash (from the index link fragment) was a272defe.... The last progress line shows 123.3/190.4 MB before the check, which points to a truncated or corrupted transfer from the external CDN (transient Network fault); a rerun fetches the wheel again. The PR's only changed file (src/plugins/intel_gpu/src/runtime/ze/ze_device.cpp) is unrelated to the PyTorch model tests. The 'Encountered exception while importing tiktoken' lines are benign warnings and not the failure cause. The same signature was recorded on 2026-12-17 (run 50154074463), so this is the second occurrence.",
+  "reproduction_steps": "N/A - depends on the state of the external download-r2.pytorch.org CDN. Re-run the failed job to reproduce; to inspect locally, compare sha256 of torch-2.3.1+cpu-cp311-cp311-linux_x86_64.whl from that host with a272defe305dbd944aa28a91cc3db0f0149495b3ebec2e39723a7224fa05dc57.",
+  "recommended_actions": [
+    "Let the already-queued rerun attempt finish; no change to PR #41229 is needed because its only changed file is unrelated to PyTorch model tests.",
+    "If the mismatch recurs, compare the sha256 of the torch 2.3.1 CPU cp311 wheel served by download-r2.pytorch.org with the hash in the pip index; if they differ consistently, escalate to infra to mirror the wheel with a verified hash.",
+    "Add a retry around the pip install of compile_gptq.txt in the GPTQ test step, since pip does not retry hash mismatches on its own.",
+    "Keep the existing rerun string in errors_to_look_for.json (ticket 163749, Network); it already covers this signature."
+  ],
+  "prevention_strategies": "Mirror the pinned torch CPU wheels through the internal pip proxy with verified hashes instead of fetching from download-r2.pytorch.org at test time. Wrap the GPTQ pip install in a retry loop so a single corrupted download does not fail the PyTorch Models job.",
+  "historical_context": "Pattern 7dbc5073b882c6d3 was first seen 2026-12-17 (run 50154074463, PR 41257, RoPE Test step, torch 2.14.0+cpu aarch64) with the same 'THESE PACKAGES DO NOT MATCH THE HASHES' error from the same CDN. The error string is already allowlisted in errors_to_look_for.json (ticket 163749, Network). This run is occurrence 2 of this signature."
+}
