@@ -43,17 +43,15 @@ OPENVINO_TEST(onnx_editor, topological_sort_completely_unsorted_2_wstring) {
 #endif
 
 OPENVINO_TEST(onnx_editor, topological_sort_constant_node_in_the_graph) {
-    const std::string rel_path_to_model = "model_editor/topological_sort/add_abc_const_node_unsorted.onnx";
     FrontEnd::Ptr front_end;
-    auto input_model = load_model("model_editor/topological_sort/completely_unsorted_2.onnx", &front_end);
+    auto input_model = load_model("model_editor/topological_sort/add_abc_const_node_unsorted.onnx", &front_end);
 
     OV_ASSERT_NO_THROW(front_end->convert(input_model));
 }
 
 OPENVINO_TEST(onnx_editor, topological_sort_multioutput_node) {
-    const std::string rel_path_to_model = "model_editor/topological_sort/multioutput_split_unsorted.onnx";
     FrontEnd::Ptr front_end;
-    auto input_model = load_model("model_editor/topological_sort/completely_unsorted_2.onnx", &front_end);
+    auto input_model = load_model("model_editor/topological_sort/multioutput_split_unsorted.onnx", &front_end);
 
     OV_ASSERT_NO_THROW(front_end->convert(input_model));
 }

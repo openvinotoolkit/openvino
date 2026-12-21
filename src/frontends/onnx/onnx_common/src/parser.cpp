@@ -14,16 +14,6 @@
 using namespace ::ONNX_NAMESPACE;
 
 namespace ov::frontend::onnx::common {
-ModelProto parse_from_file(const std::filesystem::path& file_path) {
-    std::ifstream file_stream{file_path, std::ios::binary};
-
-    OPENVINO_ASSERT(file_stream.is_open(), "Could not open the file: ", file_path);
-
-    auto model_proto = parse_from_istream(file_stream);
-    file_stream.close();
-    return model_proto;
-}
-
 ModelProto parse_from_istream(std::istream& model_stream) {
     if (!model_stream.good()) {
         model_stream.clear();

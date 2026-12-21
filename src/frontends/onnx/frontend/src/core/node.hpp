@@ -12,11 +12,6 @@
 #include "openvino/core/node.hpp"
 #include "openvino/op/constant.hpp"
 
-namespace ONNX_NAMESPACE {
-// forward declaration
-class NodeProto;
-}  // namespace ONNX_NAMESPACE
-
 namespace ov::frontend::onnx {
 namespace error::node {
 struct UnknownAttribute : ov::Exception {
@@ -33,8 +28,6 @@ class Tensor;
 class SparseTensor;
 class DecoderBaseOperation;
 class TranslateSession;
-
-using ::ONNX_NAMESPACE::NodeProto;
 
 class Node {
 public:
