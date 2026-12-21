@@ -24,20 +24,14 @@ defined separately in `.github/CODEOWNERS`.
   the past-review check.
 - Inspect the relevant implementation, tests, build files, and documentation
   before editing.
-- Before editing anything beyond a trivial change, identify the existing
-  abstraction or extension point the change fits, such as a transformation
-  pass, a frontend operation translator, a plugin-specific pass, or a property,
-  and keep the change in the owning component. If `src/core/`, `src/inference/`,
-  shared code in `src/common/`, or a public API must change, first look for a
-  design where it does not, and explain in the PR description why the change is
-  necessary.
 - Optimize for the simplest codebase after the change, not the smallest diff:
   a small refactor that removes a special case beats a shorter patch that adds
   one.
 - Keep changes focused on the requested behavior. Preserve unrelated local
   work and do not rewrite or revert changes outside the task.
-- Follow existing APIs, naming, ownership, error-handling, localization, and
-  test patterns. Prefer existing helpers over duplicated logic.
+- Follow existing APIs, extension points, naming, ownership, error-handling,
+  localization, and test patterns. Prefer existing helpers over duplicated
+  logic, and put shared logic where all its users can reach it.
 - Preserve type safety and public API compatibility. Treat model data, files,
   and other external input as untrusted.
 - Report errors explicitly using the repository's established mechanisms.
