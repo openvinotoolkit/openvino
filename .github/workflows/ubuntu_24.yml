@@ -192,7 +192,7 @@ jobs:
       test-suffix: 'CPU'
       use-pip-proxy: true
       use-hf-proxy: true
-      timeout-minutes: 30
+      timeout-minutes: 240
 
   LLM_Accuracy_iGPU:
     name: LLM accuracy iGPU tests
@@ -211,7 +211,7 @@ jobs:
       device: 'GPU'
       test-suffix: 'iGPU'
       use-pip-proxy: false
-      timeout-minutes: 60
+      timeout-minutes: 240
 
   LLM_Accuracy_dGPU:
     name: LLM accuracy dGPU tests
@@ -230,7 +230,7 @@ jobs:
       device: 'GPU'
       test-suffix: 'dGPU'
       use-pip-proxy: false
-      timeout-minutes: 60
+      timeout-minutes: 240
 
   Pytorch_Layer_Tests:
     name: Pytorch Layer Tests

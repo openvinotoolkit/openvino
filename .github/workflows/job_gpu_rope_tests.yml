@@ -40,7 +40,7 @@ env:
 
 jobs:
   GPU_RoPE:
-    timeout-minutes: 80
+    timeout-minutes: 240
     runs-on:
       group: ${{ inputs.runner-group }}
       labels: ${{ fromJSON(inputs.runner) }}

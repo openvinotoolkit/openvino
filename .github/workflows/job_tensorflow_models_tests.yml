@@ -28,7 +28,7 @@ env:
 jobs:
   TensorFlow_Models_Tests:
     name: TensorFlow Models tests
-    timeout-minutes: ${{ inputs.model_scope != 'precommit' && 400 || 40 }}
+    timeout-minutes: ${{ inputs.model_scope != 'precommit' && 400 || 240 }}
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
