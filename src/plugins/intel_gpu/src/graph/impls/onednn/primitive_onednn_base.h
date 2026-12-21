@@ -213,6 +213,10 @@ public:
                 ob << make_data(&_acc_mode, sizeof(dnnl::accumulation_mode));
             }
             {
+                bool _deterministic = _attrs->get_deterministic();
+                ob << _deterministic;
+            }
+            {
                 const dnnl::post_ops _post_ops = _attrs->get_post_ops();
 
                 ob << _post_ops.len();
@@ -320,6 +324,11 @@ public:
                 dnnl::accumulation_mode _acc_mode = dnnl::accumulation_mode::strict;
                 ib >> make_data(&_acc_mode, sizeof(dnnl::accumulation_mode));
                 _attrs->set_accumulation_mode(_acc_mode);
+            }
+            {
+                bool _deterministic = false;
+                ib >> _deterministic;
+                _attrs->set_deterministic(_deterministic);
             }
             {
                 const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
