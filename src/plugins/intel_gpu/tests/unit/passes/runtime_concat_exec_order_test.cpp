@@ -746,10 +746,11 @@ TEST(runtime_concat_exec_order, static_network_is_untouched) {
 TEST(runtime_concat_exec_order, body_program_with_dynamic_concat_passes_exec_order_checks) {
     auto& eng = get_test_engine();
     auto cfg = make_cfg(eng, QueueTypes::in_order);
-    auto prog = program::build_program(eng, branch_topology(), cfg, /*is_internal=*/true, /*no_optimizations=*/false, /*is_body_program=*/true);
+    // Same flags as the production body program build (ProgramBuilder): not internal, with optimizations, body program.
+    auto prog = program::build_program(eng, branch_topology(), cfg, /*is_internal=*/false, /*no_optimizations=*/false, /*is_body_program=*/true);
     ASSERT_NE(prog, nullptr);
     ASSERT_TRUE(prog->get_node("C").can_be_optimized());
-    network net(prog, /*is_internal=*/true, /*is_primary_stream=*/true);  // the Debug exec order checks run inside the constructor
+    network net(prog, /*is_internal=*/false, /*is_primary_stream=*/true);  // the Debug exec order checks run inside the constructor
     const auto res = check_exec_order(prog->get_processing_order(), net.get_executed_primitive_ids());
     EXPECT_TRUE(res.normalized);
     EXPECT_TRUE(res.ok()) << res.message;
@@ -779,13 +780,25 @@ TEST(runtime_concat_exec_order, first_poolable_node_with_user_between_predecesso
     auto& eng = get_test_engine();
     auto cfg = make_cfg(eng, QueueTypes::in_order, {"output", "U"});
     auto prog = build_staged(eng, first_node_topology(), cfg, [](program& p) {
-        // original order: B, P0, U, in2-side, C -> U sits between P0's slot and C
+        // Before the ordering pass U sits between P0's original slot and C: B, P0, U, P1, C.
         force_order(p, {"in1", "B", "P0", "U", "P1", "C"});
     });
-    // The hook ran before post_optimize (BFS and the ordering pass); restore the shape of the scenario if the pipeline reordered it.
+    ASSERT_TRUE(prog->get_node("C").can_be_optimized());
+    // After the pass the predecessors are directly in front of C, so P0 is moved behind its sibling reader U of B.
+    const auto po = po_ids(*prog, true);
+    const auto pos = [&](const primitive_id& id) {
+        return std::find(po.begin(), po.end(), id) - po.begin();
+    };
+    ASSERT_NE(pos("U"), static_cast<std::ptrdiff_t>(po.size()));
+    EXPECT_LT(pos("U"), pos("P0")) << "po: " << join(po);
+    EXPECT_EQ(pos("P0") + 1, pos("P1")) << "po: " << join(po);
+    EXPECT_EQ(pos("P1") + 1, pos("C")) << "po: " << join(po);
     network net(prog, 0);
     const auto ids = net.get_executed_primitive_ids();
-    EXPECT_TRUE(check_exec_order(prog->get_processing_order(), ids).ok());
+    EXPECT_EQ(ids, po) << "exec: " << join(ids) << " po: " << join(po);
+    const auto res = check_exec_order(prog->get_processing_order(), ids);
+    EXPECT_TRUE(res.normalized);
+    EXPECT_TRUE(res.ok()) << res.message;
     const std::vector<ov::Shape> shapes = {{1, 8, 4, 4}, {1, 3, 2, 2}, {1, 8, 4, 4}};
     int seed = 1;
     for (const auto& s : shapes) {

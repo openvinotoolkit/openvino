@@ -63,7 +63,8 @@ inline bool must_cancel_runtime_concat(const program_node& c) {
 //   Duplicates: no primitive id appears twice in exec_ids.
 //   Equality: when the processing order is normalized (every runtime-optimized concat is directly preceded, in dependency order, by its
 //       non-data dependencies, filtered to executable nodes), exec_ids must equal the filtered processing order.
-// Returns std::nullopt when everything holds (or the equality check is not applicable). Otherwise returns a description of the first violation.
+// Returns a check_result: `normalized` tells whether the equality check was applicable, `message` is empty when everything holds and otherwise
+// describes the first violation.
 struct check_result {
     bool normalized = false;  // the equality check was applicable
     std::string message;      // empty when ok
