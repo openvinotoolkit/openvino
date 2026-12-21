@@ -72,7 +72,7 @@ bool is_runtime_requirements_compatible(const std::string& requirements);
 
 /**
  * @brief Checks that an OpenVINO version (<major>.<minor>.<patch>, or a build number
- * <major>.<minor>.<patch>[.<tweak>]-<build info>) has the same major and minor version as the runtime.
+ * <major>.<minor>.<patch>[.<tweak>]-<build>-<build info>) has the same major and minor version as the runtime.
  */
 bool is_openvino_version_compatible(std::string_view version);
 
