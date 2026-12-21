@@ -62,7 +62,8 @@ namespace ov::intel_gpu {
  *
  * MoEExpertSort is stable, while the argsort TopK is not, so the pass requires every user of the permutation to be replaced.
  * The token index and the inverse permutation are optional. max_num_experts is the number of experts the kernel supports.
- * Requires SymbolicPropagation to run before, to check that the token source has the number of tokens of topk_ids.
+ * Requires propagated symbols (register it in the manager of SymbolicOptimizations) to check that the token source has the number of tokens
+ * of topk_ids.
  */
 class FuseMoEExpertSort : public ov::pass::MatcherPass {
 public:

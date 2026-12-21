@@ -159,10 +159,8 @@ protected:
         if (fused) {
             model_ref = build_model_ref(GetParam());
         }
-        // As in the plugin pipeline: Validate after SymbolicPropagation would re-infer the shapes from the Parameters and drop the symbols
-        manager.set_per_pass_validation(false);
-        manager.register_pass<ov::pass::SymbolicPropagation>();
-        manager.register_pass<FuseMoEExpertSort>(std::get<8>(GetParam()));
+        const auto symbolic = manager.register_pass<ov::pass::SymbolicOptimizations>(false);
+        symbolic->get_manager()->register_pass<FuseMoEExpertSort>(std::get<8>(GetParam()));
         comparator.enable(FunctionsComparator::ATTRIBUTES);
     }
 };

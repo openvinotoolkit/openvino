@@ -1190,9 +1190,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
-            // FuseMoEExpertSort compares the dynamic numbers of tokens of the token source and of the router ids by symbol
-            manager.register_pass<ov::pass::SymbolicPropagation>();
-            manager.register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
+            // MoE fusions that compare dynamic dimensions by symbol go into this manager: it propagates the symbols once
+            // and removes the skip-invalidation tags after the last of them
+            const auto moe_symbolic = manager.register_pass<ov::pass::SymbolicOptimizations>(false, manager.get_pass_config());
+            moe_symbolic->get_manager()->register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
             manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
