@@ -1566,8 +1566,7 @@ public:
             if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
                 // The u3 GEMV loses to the grouped GEMM much earlier than the other GEMVs
                 batched_gemv_threshold = MoE3GemmInt3Gemv::get_default_threshold(params);
-            } else if (prefill_impl == MoeGemmImpl::grouped_gemm && gpu_mask_gen_max_tokens == kGroupedGpuMaskGenMaxTokens &&
-                       routed_weights_are_4bit(params)) {
+            } else if (prefill_impl == MoeGemmImpl::grouped_gemm && gpu_mask_gen_max_tokens == kGroupedGpuMaskGenMaxTokens && routed_weights_are_4bit(params)) {
                 // For 4-bit routed weights from 6 tokens onward, XMX grouped GEMM with GPU mask gen outperforms per-(token, expert)
                 // SIMT batched GEMV across discrete and integrated Xe2/Xe3 GPUs while keeping 1..5-token steps on GEMV.
                 // 8-bit weights stay on the 32-token default because OneDNN grouped GEMM falls back to heuristic strategies there.
