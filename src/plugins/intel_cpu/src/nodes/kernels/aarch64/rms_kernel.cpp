@@ -49,41 +49,37 @@ static inline void store_f32x8(ov::float16* dst, float32x4_t lo, float32x4_t hi)
     vst1q_f16(reinterpret_cast<::float16_t*>(dst), vcvt_high_f16_f32(vcvt_f16_f32(lo), hi));
 }
 
-// dst = src * factor, times scale[i] when per_channel_scale
+// dst = (src * rsqrt) * gain, gain = scale[i] when per_channel_scale, else scale[0]; applying the gain after the
+// normalization keeps a large scalar gain from overflowing rsqrt * gain
 template <bool per_channel_scale, typename T>
-static void scale_row(const T* src, T* dst, const float* scale, size_t data_size, float factor) {
-    const float32x4_t vfactor = vdupq_n_f32(factor);
+static void scale_row(const T* src, T* dst, const float* scale, size_t data_size, float rsqrt) {
+    const float32x4_t vrsqrt = vdupq_n_f32(rsqrt);
+    const float32x4_t vgain = vdupq_n_f32(scale[0]);
+    auto gain = [&](size_t j) {
+        if constexpr (per_channel_scale) {
+            return vld1q_f32(scale + j);
+        } else {
+            return vgain;
+        }
+    };
     size_t i = 0;
     for (; i + 16 <= data_size; i += 16) {
         float32x4_t v0, v1, v2, v3;
         load_f32x8(src + i, v0, v1);
         load_f32x8(src + i + 8, v2, v3);
-        v0 = vmulq_f32(v0, vfactor);
-        v1 = vmulq_f32(v1, vfactor);
-        v2 = vmulq_f32(v2, vfactor);
-        v3 = vmulq_f32(v3, vfactor);
-        if constexpr (per_channel_scale) {
-            v0 = vmulq_f32(v0, vld1q_f32(scale + i));
-            v1 = vmulq_f32(v1, vld1q_f32(scale + i + 4));
-            v2 = vmulq_f32(v2, vld1q_f32(scale + i + 8));
-            v3 = vmulq_f32(v3, vld1q_f32(scale + i + 12));
-        }
+        v0 = vmulq_f32(vmulq_f32(v0, vrsqrt), gain(i));
+        v1 = vmulq_f32(vmulq_f32(v1, vrsqrt), gain(i + 4));
+        v2 = vmulq_f32(vmulq_f32(v2, vrsqrt), gain(i + 8));
+        v3 = vmulq_f32(vmulq_f32(v3, vrsqrt), gain(i + 12));
         store_f32x8(dst + i, v0, v1);
         store_f32x8(dst + i + 8, v2, v3);
     }
     for (; i + 4 <= data_size; i += 4) {
-        float32x4_t v = vmulq_f32(load_f32x4(src + i), vfactor);
-        if constexpr (per_channel_scale) {
-            v = vmulq_f32(v, vld1q_f32(scale + i));
-        }
-        store_f32x4(dst + i, v);
+        store_f32x4(dst + i, vmulq_f32(vmulq_f32(load_f32x4(src + i), vrsqrt), gain(i)));
     }
     for (; i < data_size; i++) {
-        float v = static_cast<float>(src[i]) * factor;
-        if constexpr (per_channel_scale) {
-            v *= scale[i];
-        }
-        dst[i] = static_cast<T>(v);
+        const float g = per_channel_scale ? scale[i] : scale[0];
+        dst[i] = static_cast<T>((static_cast<float>(src[i]) * rsqrt) * g);
     }
 }
 
@@ -116,7 +112,7 @@ void rms_norm_row(const T* src, T* dst, const float* scale, size_t data_size, si
     // keep the exact sqrt + div like the x64 kernel: vrsqrte is an approximation and has accuracy issues
     const float rsqrt = 1.0F / std::sqrt(sum * (1.0F / data_size) + eps);
     if (scale_size == 1) {
-        scale_row<false>(src, dst, scale, data_size, rsqrt * scale[0]);
+        scale_row<false>(src, dst, scale, data_size, rsqrt);
     } else {
         scale_row<true>(src, dst, scale, data_size, rsqrt);
     }

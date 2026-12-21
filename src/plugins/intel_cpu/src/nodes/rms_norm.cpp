@@ -314,6 +314,10 @@ bool RMSNorm::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, st
                 errorMessage = "RMSNorm last dimension of data is not static.";
                 return false;
             }
+            if (data_pshape[data_rank - 1].get_length() == 0) {
+                errorMessage = "RMSNorm last dimension of data is zero.";
+                return false;
+            }
 
             // check scale
             if (op->get_input_size() > 1) {
@@ -329,6 +333,13 @@ bool RMSNorm::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, st
                             return false;
                         }
                     }
+                }
+                // the RMS output has the data shape, so a scale that broadcasts the data cannot be fused
+                const auto scale_rank = scale_pshape.rank().get_length();
+                if (scale_rank > data_rank || (scale_rank > 0 && scale_pshape[scale_rank - 1] != 1 &&
+                                               scale_pshape[scale_rank - 1] != data_pshape[data_rank - 1])) {
+                    errorMessage = "RMSNorm scale must not broadcast the data shape.";
+                    return false;
                 }
             }
         } else {
