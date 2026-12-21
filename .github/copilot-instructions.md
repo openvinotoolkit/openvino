@@ -17,11 +17,8 @@ defined separately in `.github/CODEOWNERS`.
 
 ## Repository practices
 
-- When planning or implementing a change intended for a pull request, follow
-  [CONTRIBUTING_PR.md](../CONTRIBUTING_PR.md): before writing code, run the
-  duplicate-work checks in "Before You Start" and stop to report any overlapping
-  work; before requesting review, complete "Ensure Change Quality", including
-  the past-review check.
+- When planning or implementing a change intended for a pull request, read and
+  follow [CONTRIBUTING_PR.md](../CONTRIBUTING_PR.md).
 - Inspect the relevant implementation, tests, build files, and documentation
   before editing.
 - Optimize for the simplest codebase after the change, not the smallest diff:
