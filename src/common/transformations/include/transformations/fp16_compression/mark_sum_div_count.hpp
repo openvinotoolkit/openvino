@@ -22,6 +22,7 @@ namespace pass {
  *   ReduceSum*       │                            ReduceSum*    Constant* c [-> Convert*]
  *        └─ Divide* ─┘                                 └─── Multiply* ───┘
  *
+ *   *:        marked by the pass: its conversion to f16 is disabled, so an f32 node stays in f32
  *   divisor:  count | Maximum*(count, B) | Clamp*(count) | Minimum*(Maximum*(count, B), B) | any other (unmarked)
  *   count:    ReduceSum* | Convert*
  *   B:        Constant* [-> Convert*]
