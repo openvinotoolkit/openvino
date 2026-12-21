@@ -766,9 +766,9 @@ void add_shared_mixed_consts(const RuntimeParams& params, JitConstants& jit, boo
     }
 }
 
-bool uses_moe_pair_mask(const RuntimeParams& params) {
+bool uses_moe_pair_mask(const RuntimeParams& params, bool shared_in_routed) {
     const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
-    return desc->_otd.lru_expert_num > 0 && !has_shared_expert(params);
+    return desc->_otd.lru_expert_num > 0 && (!has_shared_expert(params) || shared_in_routed);
 }
 
 class MoE3GemmSwigluMLPGateUp : public KernelGenerator {
@@ -1596,7 +1596,7 @@ public:
                 check_gemv_shape(routed_params);
                 add_stage(mlp_gate_up, routed_params);
                 add_stage(mlp_down, routed_params);
-                if (uses_moe_pair_mask(params)) {
+                if (uses_moe_pair_mask(params, shared_in_routed_slot())) {
                     add_stage(mlp_gate_up_masked, routed_params);
                     add_stage(mlp_down_masked, routed_params);
                 }
@@ -2410,8 +2410,9 @@ public:
             return !value || std::string_view(value) == "1";
         }();
         if (split_pass && _weight_provider->is_offloaded() && mlp_gate_up_masked->kernel && mlp_down_masked->kernel) {
-            const size_t pair_count = token_num * static_cast<size_t>(max_topk);
-            const size_t bytes = pair_count * sizeof(int32_t);
+            const size_t routed_slots = static_cast<size_t>(max_topk);
+            const size_t pair_count = token_num * routed_slots;
+            const bool has_shared_slot = _has_shared_expert && shared_in_routed_slot();
             auto& engine = cur_net.get_engine();
             const bool host_metadata =
                 engine.get_device_info().dev_type == cldnn::device_type::integrated_gpu && engine.supports_allocation(allocation_type::usm_host);
@@ -2419,11 +2420,12 @@ public:
             set_otd_weight_pointers(instance, scratch);
             stream.finish();
             std::vector<uint32_t> experts(pair_count);
-            scratch.topk_id->copy_to(stream, experts.data(), 0, 0, bytes, true);
+            scratch.topk_id->copy_to(stream, experts.data(), 0, 0, pair_count * sizeof(uint32_t), true);
             const auto upload = [&](size_t bank, const std::vector<int32_t>& values) {
+                const size_t bytes = values.size() * sizeof(int32_t);
                 auto& buffer = _split_metadata[bank];
                 if (!buffer || buffer->size() < bytes) {
-                    const auto layout = cldnn::layout({1, 1, 1, static_cast<int64_t>(pair_count)}, ov::element::i32, cldnn::format::bfyx);
+                    const auto layout = cldnn::layout({1, 1, 1, static_cast<int64_t>(values.size())}, ov::element::i32, cldnn::format::bfyx);
                     buffer = engine.allocate_memory(layout, metadata_allocation, false);
                 }
                 buffer->copy_from(stream, values.data(), 0, 0, bytes, true);
@@ -2433,18 +2435,28 @@ public:
             const auto lease =
                 provider.try_acquire_split(experts, get_routed_inputs(instance), get_slot_views(instance), stream, [&](const auto& slots, const auto& ready) {
                     const std::vector<int32_t> indices(slots.begin(), slots.end());
-                    std::vector<int32_t> pending(pair_count);
-                    std::transform(ready.begin(), ready.end(), pending.begin(), [](int32_t active) {
-                        return 1 - active;
-                    });
-                    const bool has_ready = std::find(ready.begin(), ready.end(), 1) != ready.end();
-                    has_pending = std::find(pending.begin(), pending.end(), 1) != pending.end();
+                    const bool has_ready = has_shared_slot || std::find(ready.begin(), ready.end(), 1) != ready.end();
+                    has_pending = std::find(ready.begin(), ready.end(), 0) != ready.end();
+                    const auto make_mask = [&](bool first_pass) {
+                        std::vector<int32_t> mask;
+                        mask.reserve(pair_count + (has_shared_slot ? token_num : 0));
+                        for (size_t token = 0; token < token_num; ++token) {
+                            for (size_t slot = 0; slot < routed_slots; ++slot) {
+                                const auto active = ready[(token * routed_slots) + slot];
+                                mask.push_back(first_pass ? active : 1 - active);
+                            }
+                            if (has_shared_slot) {
+                                mask.push_back(first_pass ? 1 : 0);
+                            }
+                        }
+                        return mask;
+                    };
                     upload(0, indices);
                     if (has_pending) {
-                        upload(2, pending);
+                        upload(2, make_mask(false));
                     }
                     if (has_ready) {
-                        upload(1, ready);
+                        upload(1, make_mask(true));
                         ret = enqueue_pass(events, _split_metadata[0], _split_metadata[1]);
                         if (has_pending) {
                             stream.flush();
