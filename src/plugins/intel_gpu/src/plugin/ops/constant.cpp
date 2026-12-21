@@ -149,7 +149,7 @@ static bool can_wrap_host_constant(ProgramBuilder& p,
         reinterpret_cast<uintptr_t>(data) % static_cast<uintptr_t>(ov::util::get_system_page_size()) != 0) {
         return false;
     }
-    if (!op.get_rt_info().count("owned_host_memory") || weight_sharing::Extension::get_constant_source_buffer(op)) {
+    if (op.get_rt_info().count("owned_host_memory") == 0 || weight_sharing::Extension::get_constant_source_buffer(op)) {
         return false;
     }
     const auto targets = op.output(0).get_target_inputs();
