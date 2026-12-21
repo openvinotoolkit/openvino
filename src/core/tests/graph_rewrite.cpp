@@ -17,6 +17,7 @@
 #include "openvino/op/tanh.hpp"
 #include "openvino/pass/backward_graph_rewrite.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/pattern/op/any_output.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -311,6 +312,22 @@ TEST(GraphRewriteTest, NestedOrRootVisitsSharedTypeOnce) {
     EXPECT_TRUE(ov::is_type<op::v1::Divide>(visited.front()));
 }
 
+TEST(GraphRewriteTest, DeeplySharedOrRootIsCollectedOnce) {
+    auto model = get_model();
+    // 65 pattern nodes reachable through 2^64 paths: collecting root types must not follow every path.
+    std::shared_ptr<Node> root = pattern::wrap_type<op::v1::Divide>();
+    for (size_t depth = 0; depth < 64; ++depth) {
+        root = root | root;
+    }
+    NodeVector visited;
+    GraphRewrite pass;
+    pass.add_matcher(make_recording_pass(root, visited));
+    pass.run_on_model(model);
+
+    ASSERT_EQ(visited.size(), 1);
+    EXPECT_TRUE(ov::is_type<op::v1::Divide>(visited.front()));
+}
+
 TEST(GraphRewriteTest, OrRootVisitsOverlappingBaseAndDerivedTypesOnce) {
     auto model = get_derived_model();
     auto root = pattern::wrap_type<op::v1::Divide>() | pattern::wrap_type<PrivateDivide>();
@@ -443,7 +460,7 @@ TEST(GraphRewriteTest, OrRootWithMultiOutputAlternative) {
     auto split = std::make_shared<op::v1::Split>(input, axis, 2);
     auto model = std::make_shared<Model>(split->outputs(), ParameterVector{input});
     auto split_pattern = std::make_shared<op::v1::Split>(pattern::any_input(), axis, 2);
-    auto root = split_pattern | pattern::wrap_type<op::v0::Relu>();
+    auto root = std::make_shared<pattern::op::AnyOutput>(split_pattern) | pattern::wrap_type<op::v0::Relu>();
     NodeVector visited;
     GraphRewrite pass;
     pass.add_matcher(make_recording_pass(root, visited));

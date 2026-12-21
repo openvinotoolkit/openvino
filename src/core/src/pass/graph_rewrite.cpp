@@ -108,6 +108,7 @@ bool ov::pass::GraphRewrite::apply_matcher_passes(std::shared_ptr<Model> f,
     bool all_roots_has_type = true;
     std::unordered_map<NodeTypeInfo, std::vector<size_t>> type_to_matcher;
     std::vector<std::shared_ptr<Node>> roots;
+    std::unordered_set<const Node*> visited_roots;
     for (size_t matcher_index = 0; matcher_index < m_matchers.size(); ++matcher_index) {
         // Skip passes that are disabled
         if (pass_config->is_disabled(m_matchers[matcher_index]->get_type_info()))
@@ -119,10 +120,15 @@ bool ov::pass::GraphRewrite::apply_matcher_passes(std::shared_ptr<Model> f,
             break;
         }
 
+        visited_roots.clear();
         roots.push_back(matcher->get_pattern_value().get_node_shared_ptr());
         while (!roots.empty()) {
             auto root = std::move(roots.back());
             roots.pop_back();
+            // Alternatives can share pattern nodes; expand each of them once per matcher.
+            if (!visited_roots.insert(root.get()).second) {
+                continue;
+            }
             if (auto any_output = ov::as_type_ptr<pattern::op::AnyOutput>(root)) {
                 roots.push_back(any_output->input_value(0).get_node_shared_ptr());
             } else if (auto or_pattern = ov::as_type_ptr<pattern::op::Or>(root)) {
