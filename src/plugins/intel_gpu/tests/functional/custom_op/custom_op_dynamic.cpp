@@ -986,6 +986,185 @@ INSTANTIATE_TEST_SUITE_P(smoke_GPU_Accuracy,
                          ::testing::Combine(::testing::Values(input_static_shapes), ::testing::Values(input_static_datas)),
                          CustomOpStatic::getTestCaseName);
 
+class CustomTwoOutputsOp : public ov::op::Op {
+public:
+    OPENVINO_OP("CustomTwoOutputsOp","gpu_opset"); 
+    CustomTwoOutputsOp() = default;
+    explicit CustomTwoOutputsOp(const ov::OutputVector& inputs) : Op(inputs) {
+        constructor_validate_and_infer_types();
+    }
+    void validate_and_infer_types() override {
+        set_output_size(2);
+        set_output_type(0, get_input_element_type(0), get_input_partial_shape(0));
+        set_output_type(1, get_input_element_type(0), get_input_partial_shape(0));
+    }
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override {
+        return std::make_shared<CustomTwoOutputsOp>(new_args);
+    }
+};
+
+class CustomTakeSecondOp : public ov::op::Op {
+public:
+    OPENVINO_OP("CustomTakeSecondOp", "gpu_opset");
+
+    CustomTakeSecondOp() = default;
+
+    CustomTakeSecondOp(const ov::Output<ov::Node>& first, const ov::Output<ov::Node>& second) : Op({first, second}) {
+        constructor_validate_and_infer_types();
+    }
+
+    void validate_and_infer_types() override {
+        set_output_size(1);
+        set_output_type(0, get_input_element_type(1), get_input_partial_shape(1));
+    }
+
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override {
+        OPENVINO_ASSERT(new_args.size() == 2, "Incorrect number of new arguments");
+        return std::make_shared<CustomTakeSecondOp>(new_args[0], new_args[1]);
+    }
+};
+
+class CustomOpOutputPort : public ov::test::TestsCommon {
+protected:
+    void SetUp() override {
+        const auto prefix = ov::test::utils::generateTestFilePrefix() + "_custom_op_output_port";
+        producer_cl = prefix + "_producer.cl";
+        consumer_cl = prefix + "_consumer.cl";
+        config_xml = prefix + ".xml";
+    }
+
+    void TearDown() override {
+        ov::test::utils::removeFile(producer_cl);
+        ov::test::utils::removeFile(consumer_cl);
+        ov::test::utils::removeFile(config_xml);
+    }
+
+    ov::InferRequest create_infer_request(const std::shared_ptr<ov::Model>& model) {
+        ov::AnyMap config = {ov::hint::inference_precision(ov::element::f32), {"CONFIG_FILE", config_xml}};
+        return core.compile_model(model, ov::test::utils::DEVICE_GPU, config).create_infer_request();
+    }
+
+    static ov::Tensor make_input(const ov::Shape& shape, float start) {
+        ov::Tensor tensor(ov::element::f32, shape);
+        for (size_t i = 0; i < tensor.get_size(); i++) {
+            tensor.data<float>()[i] = start + static_cast<float>(i);
+        }
+        return tensor;
+    }
+
+    const ov::PartialShape dynamic_shape{-1, 1, -1};
+    const std::vector<ov::Shape> infer_shapes{{1, 1, 2}, {2, 1, 3}};
+
+    ov::Core core;
+    std::string producer_cl;
+    std::string consumer_cl;
+    std::string config_xml;
+};
+
+// The producer has more outputs than inputs, so output port 1 is not a valid input port index.
+TEST_F(CustomOpOutputPort, smoke_MoreOutputsThanInputs) {
+    ov::test::utils::createFile(producer_cl, R"(
+        __kernel void two_outputs(__global const INPUT0_TYPE* input, __global OUTPUT0_TYPE* output0, __global OUTPUT1_TYPE* output1) {
+            const uint id = get_global_id(0);
+            output0[id] = input[id] + 1;
+            output1[id] = input[id] * 2;
+        })");
+    ov::test::utils::createFile(config_xml, R"(
+        <CustomLayer name="CustomTwoOutputsOp" type="SimpleGPU" version="1">
+            <Kernel entry="two_outputs">
+                <Source filename=")" + producer_cl + R"("/>
+            </Kernel>
+            <Buffers>
+                <Tensor arg-index="0" type="input" port-index="0" format="BFYX"/>
+                <Tensor arg-index="1" type="output" port-index="0" format="BFYX"/>
+                <Tensor arg-index="2" type="output" port-index="1" format="BFYX"/>
+            </Buffers>
+            <WorkSizes global="B*F*Y*X,1,1"/>
+        </CustomLayer>)");
+
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, dynamic_shape);
+    auto producer = std::make_shared<CustomTwoOutputsOp>(ov::OutputVector{param});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{producer->output(0), producer->output(1)}, ov::ParameterVector{param});
+
+    auto infer_request = create_infer_request(model);
+    for (const auto& shape : infer_shapes) {
+        const auto input = make_input(shape, 3.f);
+        infer_request.set_input_tensor(input);
+        infer_request.infer();
+
+        const auto output0 = infer_request.get_output_tensor(0);
+        const auto output1 = infer_request.get_output_tensor(1);
+        ASSERT_EQ(output0.get_shape(), shape);
+        ASSERT_EQ(output1.get_shape(), shape);
+        for (size_t i = 0; i < input.get_size(); i++) {
+            const auto value = input.data<const float>()[i];
+            EXPECT_FLOAT_EQ(output0.data<const float>()[i], value + 1) << "shape " << shape << " index " << i;
+            EXPECT_FLOAT_EQ(output1.data<const float>()[i], value * 2) << "shape " << shape << " index " << i;
+        }
+    }
+}
+// format="ANY" adds no reorder between the custom layers, so the consumer is bound directly to the producer's output port 1.
+TEST_F(CustomOpOutputPort, smoke_ConsumerReadsConnectedOutputPort) {
+    ov::test::utils::createFile(producer_cl, R"(
+        __kernel void two_outputs(__global const INPUT0_TYPE* input0, __global const INPUT1_TYPE* input1,
+                                  __global OUTPUT0_TYPE* output0, __global OUTPUT1_TYPE* output1) {
+            const uint id = get_global_id(0);
+            output0[id] = input0[id] + input1[id];
+            output1[id] = input0[id] * input1[id];
+        })");
+    ov::test::utils::createFile(consumer_cl, R"(
+        __kernel void take_second(__global const INPUT0_TYPE* first, __global const INPUT1_TYPE* second, __global OUTPUT0_TYPE* output) {
+            const uint id = get_global_id(0);
+            output[id] = second[id];
+        })");
+    ov::test::utils::createFile(config_xml, R"(
+        <CustomLayer name="CustomTwoOutputsOp" type="SimpleGPU" version="1">
+            <Kernel entry="two_outputs">
+                <Source filename=")" + producer_cl + R"("/>
+            </Kernel>
+            <Buffers>
+                <Tensor arg-index="0" type="input" port-index="0" format="BFYX"/>
+                <Tensor arg-index="1" type="input" port-index="1" format="BFYX"/>
+                <Tensor arg-index="2" type="output" port-index="0" format="BFYX"/>
+                <Tensor arg-index="3" type="output" port-index="1" format="BFYX"/>
+            </Buffers>
+            <WorkSizes global="B*F*Y*X,1,1"/>
+        </CustomLayer>
+        <CustomLayer name="CustomTakeSecondOp" type="SimpleGPU" version="1">
+            <Kernel entry="take_second">
+                <Source filename=")" + consumer_cl + R"("/>
+            </Kernel>
+            <Buffers>
+                <Tensor arg-index="0" type="input" port-index="0" format="ANY"/>
+                <Tensor arg-index="1" type="input" port-index="1" format="ANY"/>
+                <Tensor arg-index="2" type="output" port-index="0" format="BFYX"/>
+            </Buffers>
+            <WorkSizes global="B*F*Y*X,1,1"/>
+        </CustomLayer>)");
+
+    auto param0 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, dynamic_shape);
+    auto param1 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, dynamic_shape);
+    auto producer = std::make_shared<CustomTwoOutputsOp>(ov::OutputVector{param0, param1});
+    auto consumer = std::make_shared<CustomTakeSecondOp>(producer->output(0), producer->output(1));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{consumer}, ov::ParameterVector{param0, param1});
+
+    auto infer_request = create_infer_request(model);
+    for (const auto& shape : infer_shapes) {
+        const auto input0 = make_input(shape, 10.f);
+        const auto input1 = make_input(shape, 1.f);
+        infer_request.set_input_tensor(0, input0);
+        infer_request.set_input_tensor(1, input1);
+        infer_request.infer();
+
+        const auto output = infer_request.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), shape);
+        for (size_t i = 0; i < output.get_size(); i++) {
+            const auto expected = input0.data<const float>()[i] * input1.data<const float>()[i];
+            EXPECT_FLOAT_EQ(output.data<const float>()[i], expected) << "shape " << shape << " index " << i;
+        }
+    }
+}
+
 }  // namespace intel_gpu
 }  // namespace test
 }  // namespace ov
