@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <intel_gpu/graph/network.hpp>
 #include <intel_gpu/graph/program.hpp>
 #include <intel_gpu/graph/topology.hpp>
@@ -1053,71 +1054,155 @@ TEST(scatter_elements_update_gpu_bf16, reduction_none_dynamic) {
     test_bf16_reduction_none(true);
 }
 
+class scatter_elements_update_gpu_bf16_none : public testing::TestWithParam<bool> {};
+
+// Both the copied data and the scattered updates must keep -0, infinities, NaN payloads and subnormals bit-exact.
+TEST_P(scatter_elements_update_gpu_bf16_none, special_values_bits) {
+    const bool is_dynamic = GetParam();
+    auto& engine = get_test_engine();
+    const layout data_layout{ov::PartialShape{2, 8}, data_types::bf16, format::bfyx};
+    const layout indices_layout{ov::PartialShape{2, 3}, data_types::i32, format::bfyx};
+    auto data = engine.allocate_memory(data_layout);
+    auto indices = engine.allocate_memory(indices_layout);
+    auto updates = engine.allocate_memory({ov::PartialShape{2, 3}, data_types::bf16, format::bfyx});
+    const std::vector<uint16_t>
+        data_bits{0x8000, 0x0000, 0x7f80, 0xff80, 0x7fc1, 0xffc0, 0x0001, 0x807f, 0x007f, 0x0080, 0x8001, 0x7f7f, 0xff7f, 0x3f80, 0xbf80, 0x4049};
+    const std::vector<int32_t> index_values{0, 5, -1, 2, 6, 3};
+    const std::vector<uint16_t> update_bits{0x0001, 0xffc5, 0x8000, 0x807f, 0x7f80, 0x7fc0};
+    set_values(data, data_bits);
+    set_values(indices, index_values);
+    set_values(updates, update_bits);
+
+    std::vector<uint16_t> expected = data_bits;
+    for (size_t r = 0; r < 2; ++r) {
+        for (size_t u = 0; u < 3; ++u) {
+            const int32_t idx = index_values[r * 3 + u];
+            expected[r * 8 + (idx < 0 ? idx + 8 : idx)] = update_bits[r * 3 + u];
+        }
+    }
+
+    auto dyn = [is_dynamic](const layout& l) {
+        return is_dynamic ? layout{ov::PartialShape::dynamic(2), l.data_type, l.format} : l;
+    };
+    topology topology(input_layout("data", dyn(data_layout)),
+                      input_layout("indices", dyn(indices_layout)),
+                      input_layout("updates", dyn(updates->get_layout())),
+                      scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 1));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(is_dynamic));
+    network net(engine, topology, config);
+    net.set_input_data("data", data);
+    net.set_input_data("indices", indices);
+    net.set_input_data("updates", updates);
+    auto output = net.execute().at("scatter").get_memory();
+    ASSERT_EQ(output->get_layout().data_type, data_types::bf16);
+    mem_lock<uint16_t, mem_lock_type::read> result(output, get_test_stream());
+    ASSERT_EQ(std::vector<uint16_t>(result.begin(), result.end()), expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, scatter_elements_update_gpu_bf16_none, testing::Bool());
+
 using ScatterReduction = ScatterElementsUpdateOp::Reduction;
 
-class scatter_elements_update_gpu_bf16_reduction : public testing::TestWithParam<std::tuple<ScatterReduction, bool, bool>> {};
+struct bf16_reduction_inputs {
+    ov::Shape data_shape;
+    ov::Shape update_shape;
+    std::vector<ov::bfloat16> data;
+    std::vector<int32_t> indices;
+    std::vector<ov::bfloat16> updates;
+};
 
-TEST_P(scatter_elements_update_gpu_bf16_reduction, duplicate_indices) {
-    const auto& [reduction, use_init_val, is_dynamic_param] = GetParam();
-    const bool is_dynamic = is_dynamic_param;
+// Several work-groups target index 0, including via its negative alias, and the tail holds values that only survive
+// when the reduction accumulates in float and rounds once.
+static bf16_reduction_inputs make_bf16_reduction_inputs(int64_t width, int64_t update_count, float data_value) {
+    const int64_t mid = update_count / 2;
+    bf16_reduction_inputs in;
+    in.data_shape = ov::Shape{1, 1, 1, static_cast<size_t>(width)};
+    in.update_shape = ov::Shape{1, 1, 1, static_cast<size_t>(update_count)};
+    in.data.assign(width, ov::bfloat16(data_value));
+    in.data.front() = ov::bfloat16(16.0f);
+    in.indices.assign(update_count, 0);
+    in.updates.assign(update_count, ov::bfloat16(1.0f));
+    in.indices[mid] = static_cast<int32_t>(-width);
+    in.updates[0] = ov::bfloat16(2.0f);
+    in.updates[mid] = ov::bfloat16(4.0f);
+    in.indices[update_count - 2] = static_cast<int32_t>(width - 2);
+    in.indices.back() = -1;
+    in.updates[update_count - 2] = ov::bfloat16(1e-20f);
+    in.updates.back() = ov::bfloat16(1e20f);
+    return in;
+}
+
+static void run_and_check_bf16_reduction(network& net, const bf16_reduction_inputs& in, ScatterReduction reduction, bool use_init_val) {
     auto& engine = get_test_engine();
-    constexpr int64_t width = 2056;
-    constexpr int64_t update_count = 2052;
-    const ov::Shape data_shape{1, 1, 1, width};
-    const ov::Shape update_shape{1, 1, 1, update_count};
-    auto data = engine.allocate_memory({ov::PartialShape(data_shape), data_types::bf16, format::bfyx});
-    auto indices = engine.allocate_memory({ov::PartialShape(update_shape), data_types::i32, format::bfyx});
-    auto updates = engine.allocate_memory({ov::PartialShape(update_shape), data_types::bf16, format::bfyx});
+    auto data = engine.allocate_memory({ov::PartialShape(in.data_shape), data_types::bf16, format::bfyx});
+    auto indices = engine.allocate_memory({ov::PartialShape(in.update_shape), data_types::i32, format::bfyx});
+    auto updates = engine.allocate_memory({ov::PartialShape(in.update_shape), data_types::bf16, format::bfyx});
+    set_values(data, in.data);
+    set_values(indices, in.indices);
+    set_values(updates, in.updates);
 
-    std::vector<ov::bfloat16> data_values(width, ov::bfloat16(-17.0f));
-    data_values.front() = ov::bfloat16(16.0f);
-    std::vector<int32_t> index_values(update_count, 0);
-    std::vector<ov::bfloat16> update_values(update_count, ov::bfloat16(1.0f));
-    // More than one work-group targets index 0, including via its negative alias.
-    index_values[1024] = -width;
-    update_values[0] = ov::bfloat16(2.0f);
-    update_values[1024] = ov::bfloat16(4.0f);
-    index_values[update_count - 2] = width - 2;
-    index_values.back() = -1;
-    update_values[update_count - 2] = ov::bfloat16(1e-20f);
-    update_values.back() = ov::bfloat16(1e20f);
-    set_values(data, data_values);
-    set_values(indices, index_values);
-    set_values(updates, update_values);
-
-    const std::vector<float> fp32_data(data_values.begin(), data_values.end());
-    const std::vector<float> fp32_updates(update_values.begin(), update_values.end());
-    std::vector<float> expected(width);
+    const std::vector<float> fp32_data(in.data.begin(), in.data.end());
+    const std::vector<float> fp32_updates(in.updates.begin(), in.updates.end());
+    std::vector<float> expected(in.data.size());
     ov::reference::scatter_elem_update(fp32_data.data(),
-                                       index_values.data(),
+                                       in.indices.data(),
                                        fp32_updates.data(),
                                        3,
                                        expected.data(),
-                                       data_shape,
-                                       update_shape,
+                                       in.data_shape,
+                                       in.update_shape,
                                        reduction,
                                        use_init_val);
 
-    auto input_layout_for = [is_dynamic](const layout& l) {
-        return is_dynamic ? layout{ov::PartialShape{1, 1, 1, -1}, l.data_type, l.format} : l;
-    };
-    topology topology(input_layout("data", input_layout_for(data->get_layout())),
-                      input_layout("indices", input_layout_for(indices->get_layout())),
-                      input_layout("updates", input_layout_for(updates->get_layout())),
-                      scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 3, reduction, use_init_val));
-    auto config = get_test_default_config(engine);
-    config.set_property(ov::intel_gpu::allow_new_shape_infer(is_dynamic));
-    network network(engine, topology, config);
-    network.set_input_data("data", data);
-    network.set_input_data("indices", indices);
-    network.set_input_data("updates", updates);
-    auto output = network.execute().at("scatter").get_memory();
+    net.set_input_data("data", data);
+    net.set_input_data("indices", indices);
+    net.set_input_data("updates", updates);
+    auto output = net.execute().at("scatter").get_memory();
     ASSERT_EQ(output->get_layout().data_type, data_types::bf16);
     mem_lock<ov::bfloat16, mem_lock_type::read> result(output, get_test_stream());
     ASSERT_EQ(result.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
-        ASSERT_EQ(result[i].to_bits(), ov::bfloat16(expected[i]).to_bits()) << "i=" << i;
+        // Devices with cl_intel_bfloat16_conversions round to nearest even in hardware, while the software fallback
+        // mirrors ov::bfloat16, which truncates when the kept LSB is even. Accept either single rounding.
+        uint32_t f32_bits = 0;
+        std::memcpy(&f32_bits, &expected[i], sizeof(f32_bits));
+        const auto rne_bits = static_cast<uint16_t>((f32_bits + 0x7FFFu + ((f32_bits >> 16) & 1u)) >> 16);
+        const auto host_bits = ov::bfloat16(expected[i]).to_bits();
+        const auto bits = result[i].to_bits();
+        ASSERT_TRUE(bits == rne_bits || bits == host_bits) << "i=" << i << " result=" << bits << " rne=" << rne_bits << " host=" << host_bits;
     }
+}
+
+static network::ptr build_bf16_reduction_network(ScatterReduction reduction, bool use_init_val, bool is_dynamic, bool is_caching_test, int64_t width) {
+    auto& engine = get_test_engine();
+    const ov::PartialShape shape = is_dynamic ? ov::PartialShape{1, 1, 1, -1} : ov::PartialShape{1, 1, 1, width};
+    const ov::PartialShape update_shape = is_dynamic ? ov::PartialShape{1, 1, 1, -1} : ov::PartialShape{1, 1, 1, width - 4};
+    topology topology(input_layout("data", layout{shape, data_types::bf16, format::bfyx}),
+                      input_layout("indices", layout{update_shape, data_types::i32, format::bfyx}),
+                      input_layout("updates", layout{update_shape, data_types::bf16, format::bfyx}),
+                      scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 3, reduction, use_init_val));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(is_dynamic));
+    return get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+}
+
+class scatter_elements_update_gpu_bf16_reduction : public testing::TestWithParam<std::tuple<ScatterReduction, bool, bool>> {
+public:
+    void test(bool is_caching_test) {
+        const auto& [reduction, use_init_val, is_dynamic] = GetParam();
+        constexpr int64_t width = 2056;
+        auto net = build_bf16_reduction_network(reduction, use_init_val, is_dynamic, is_caching_test, width);
+        ASSERT_NO_FATAL_FAILURE(run_and_check_bf16_reduction(*net, make_bf16_reduction_inputs(width, width - 4, -17.0f), reduction, use_init_val));
+    }
+};
+
+TEST_P(scatter_elements_update_gpu_bf16_reduction, duplicate_indices) {
+    ASSERT_NO_FATAL_FAILURE(test(false));
+}
+
+TEST_P(scatter_elements_update_gpu_bf16_reduction, duplicate_indices_cached) {
+    ASSERT_NO_FATAL_FAILURE(test(true));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1125,6 +1210,26 @@ INSTANTIATE_TEST_SUITE_P(
     scatter_elements_update_gpu_bf16_reduction,
     testing::Combine(testing::Values(ScatterReduction::SUM, ScatterReduction::PROD, ScatterReduction::MIN, ScatterReduction::MAX, ScatterReduction::MEAN),
                      testing::Bool(),
+                     testing::Bool()));
+
+class scatter_elements_update_gpu_bf16_reduction_dynamic : public testing::TestWithParam<std::tuple<ScatterReduction, bool>> {};
+
+// One dynamic network executed with growing and shrinking shapes must resize and re-initialize the float
+// accumulation buffers between executions and must not reuse stale partial results.
+TEST_P(scatter_elements_update_gpu_bf16_reduction_dynamic, shape_change_sequence) {
+    const auto& [reduction, use_init_val] = GetParam();
+    auto net = build_bf16_reduction_network(reduction, use_init_val, true, false, 0);
+    const std::vector<std::tuple<int64_t, int64_t, float>> runs{{8, 6, -17.0f}, {2056, 2052, -3.0f}, {8, 6, 5.0f}, {2056, 2052, -9.0f}, {37, 33, 7.0f}};
+    for (const auto& [width, update_count, data_value] : runs) {
+        SCOPED_TRACE("width=" + std::to_string(width));
+        ASSERT_NO_FATAL_FAILURE(run_and_check_bf16_reduction(*net, make_bf16_reduction_inputs(width, update_count, data_value), reduction, use_init_val));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    scatter_elements_update_gpu_bf16_reduction_dynamic,
+    testing::Combine(testing::Values(ScatterReduction::SUM, ScatterReduction::PROD, ScatterReduction::MIN, ScatterReduction::MAX, ScatterReduction::MEAN),
                      testing::Bool()));
 
 class scatter_elements_update_gpu_bf16_fused : public testing::TestWithParam<ScatterReduction> {};
