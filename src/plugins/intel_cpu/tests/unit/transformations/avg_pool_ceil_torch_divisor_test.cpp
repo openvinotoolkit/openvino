@@ -431,8 +431,9 @@ TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_StaticPadNotSmallerThanKern
     model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
 }
 
-class AvgPoolLargePaddingTest : public TransformationTestsF,
-                                public WithParamInterface<std::tuple<ov::Shape, ov::Shape, ov::Shape, ov::Shape>> {
+class AvgPoolLargePaddingTest
+    : public TransformationTestsF,
+      public WithParamInterface<std::tuple<ov::Shape, ov::Shape, ov::Shape, ov::Shape, ov::Shape>> {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
@@ -444,9 +445,8 @@ protected:
 };
 
 TEST_P(AvgPoolLargePaddingTest, ExplicitPaddingAndOutputShape) {
-    const auto& [shape, begin, end, expected] = GetParam();
-    const ov::Shape kernel(begin.size(), 3);
-    const ov::Strides stride(begin.size(), 3);
+    const auto& [shape, begin, end, expected, kernel] = GetParam();
+    const ov::Strides stride(kernel.begin(), kernel.end());
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
     auto pool =
         std::make_shared<ov::op::v14::AvgPool>(data, stride, begin, end, kernel, false, RoundingType::CEIL_TORCH);
@@ -479,9 +479,23 @@ TEST_P(AvgPoolLargePaddingTest, ExplicitPaddingAndOutputShape) {
 INSTANTIATE_TEST_SUITE_P(
     TransformationTests,
     AvgPoolLargePaddingTest,
-    Values(std::make_tuple(ov::Shape{1, 1, 4}, ov::Shape{3}, ov::Shape{1}, ov::Shape{1, 1, 3}),
-           std::make_tuple(ov::Shape{1, 1, 7}, ov::Shape{3}, ov::Shape{1}, ov::Shape{1, 1, 4}),
-           std::make_tuple(ov::Shape{1, 1, 4, 4}, ov::Shape{3, 1}, ov::Shape{1, 3}, ov::Shape{1, 1, 3, 2})));
+    Values(std::make_tuple(ov::Shape{1, 1, 4}, ov::Shape{3}, ov::Shape{1}, ov::Shape{1, 1, 3}, ov::Shape{3}),
+           std::make_tuple(ov::Shape{1, 1, 7}, ov::Shape{3}, ov::Shape{1}, ov::Shape{1, 1, 4}, ov::Shape{3}),
+           std::make_tuple(ov::Shape{1, 1, 4, 4},
+                           ov::Shape{3, 1},
+                           ov::Shape{1, 3},
+                           ov::Shape{1, 1, 3, 2},
+                           ov::Shape{3, 3}),
+           std::make_tuple(ov::Shape{1, 1, 0, 6},
+                           ov::Shape{0, 1},
+                           ov::Shape{1, 1},
+                           ov::Shape{1, 1, 1, 3},
+                           ov::Shape{1, 3}),
+           std::make_tuple(ov::Shape{1, 1, 6, 0},
+                           ov::Shape{1, 0},
+                           ov::Shape{1, 1},
+                           ov::Shape{1, 1, 3, 1},
+                           ov::Shape{3, 1})));
 
 TEST_F(TransformationTestsF, AvgPoolLargePadding_EndPaddingCoversOverhang) {
     manager.register_pass<ov::intel_cpu::AvgPoolCeilTorchLargePadding>();

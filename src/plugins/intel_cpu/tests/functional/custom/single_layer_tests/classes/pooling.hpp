@@ -52,7 +52,8 @@ using avgPoolDivisorParams = std::tuple<ov::Strides,             // strides
                                         ov::Shape,               // pads end
                                         std::vector<ov::Shape>,  // input shape sequence
                                         std::vector<ov::Shape>,  // expected output shapes
-                                        std::vector<float>>;     // expected last output values
+                                        std::vector<float>,      // expected last output values
+                                        ov::Shape>;              // kernel
 
 class AvgPoolingV14DivisorCPUTest : public testing::TestWithParam<avgPoolDivisorParams> {};
 

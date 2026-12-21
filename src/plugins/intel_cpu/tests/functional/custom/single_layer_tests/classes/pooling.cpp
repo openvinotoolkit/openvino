@@ -62,7 +62,7 @@ std::shared_ptr<ov::Model> addInt8FQAndMatMul(const ov::ParameterVector& params,
 
 #if defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_ARM)
 TEST_P(AvgPoolingV14DivisorCPUTest, CompareExplicitDivisors) {
-    const auto& [strides, padsBegin, padsEnd, shapes, expectedShapes, expectedValues] = GetParam();
+    const auto& [strides, padsBegin, padsEnd, shapes, expectedShapes, expectedValues, kernel] = GetParam();
     ASSERT_EQ(shapes.size(), expectedShapes.size());
     ASSERT_EQ(shapes.size(), expectedValues.size());
     auto shape = ov::PartialShape::dynamic(shapes.front().size());
@@ -73,7 +73,7 @@ TEST_P(AvgPoolingV14DivisorCPUTest, CompareExplicitDivisors) {
                                                        strides,
                                                        padsBegin,
                                                        padsEnd,
-                                                       ov::Shape(strides.size(), 3),
+                                                       kernel,
                                                        false,
                                                        ov::op::RoundingType::CEIL_TORCH,
                                                        ov::op::PadType::EXPLICIT);

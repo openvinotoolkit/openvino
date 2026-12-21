@@ -33,6 +33,7 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/greater_eq.hpp"
+#include "openvino/op/logical_and.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
 #include "openvino/op/select.hpp"
@@ -71,7 +72,8 @@ int64_t dilated_span(const Axis& axis) {
 int64_t ceil_torch_outputs(int64_t size, const Axis& axis) {
     const int64_t room = size + axis.pad_begin + axis.pad_end - dilated_span(axis);
     const int64_t outputs = (room + axis.stride - 1) / axis.stride + 1;
-    const bool last_starts_in_right_padding = (outputs - 1) * axis.stride >= size + axis.pad_begin;
+    const bool last_starts_in_right_padding =
+        size + axis.pad_begin > 0 && (outputs - 1) * axis.stride >= size + axis.pad_begin;
     return last_starts_in_right_padding ? outputs - 1 : outputs;
 }
 
@@ -436,7 +438,11 @@ ov::intel_cpu::AvgPoolCeilTorchLargePadding::AvgPoolCeilTorchLargePadding() {
         const auto last_start = std::make_shared<ov::op::v1::Multiply>(last_index, strides);
         const auto input_end =
             std::make_shared<ov::op::v1::Add>(spatial, Constant::create(i64, {axes.size()}, pool->get_pads_begin()));
-        const auto drop_last = std::make_shared<ov::op::v1::GreaterEqual>(last_start, input_end);
+        // Core shape inference retains the ceil dimension when input + pad_begin is zero.
+        const auto positive_input_end =
+            std::make_shared<ov::op::v1::Greater>(input_end, Constant::create(i64, {}, {0}));
+        const auto starts_in_padding = std::make_shared<ov::op::v1::GreaterEqual>(last_start, input_end);
+        const auto drop_last = std::make_shared<ov::op::v1::LogicalAnd>(positive_input_end, starts_in_padding);
         const auto drop_count = std::make_shared<ov::op::v0::Convert>(drop_last, i64);
         const auto outputs = std::make_shared<ov::op::v1::Subtract>(ceil_outputs, drop_count);
         const auto batch_channel = std::make_shared<ov::op::v8::Slice>(shape,
@@ -461,6 +467,8 @@ ov::intel_cpu::AvgPoolCeilTorchLargePadding::AvgPoolCeilTorchLargePadding() {
                                              last_index,
                                              last_start,
                                              input_end,
+                                             positive_input_end,
+                                             starts_in_padding,
                                              drop_last,
                                              drop_count,
                                              outputs,
