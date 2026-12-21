@@ -152,6 +152,7 @@ private:
     std::shared_ptr<TensorONNXPlace> find_tensor_place(const TensorMetaInfo& tensor_meta_info) const;
     std::shared_ptr<TensorONNXPlace> ensure_tensor_place(const TensorMetaInfo& tensor_meta_info);
     std::shared_ptr<TensorPlace> input_or_initializer_of(const ov::frontend::Place::Ptr& place) const;
+    void update_op_name_entry(const std::string& name);
     void connect_inputs(const std::shared_ptr<OpPlace>& op_place, const std::shared_ptr<DecoderBaseOperation>& decoder);
     void connect_outputs(const std::shared_ptr<OpPlace>& op_place,
                          const std::shared_ptr<DecoderBaseOperation>& decoder);
@@ -535,22 +536,35 @@ void InputModel::InputModelONNXImpl::add_name_for_tensor(const Place::Ptr& tenso
     }
 }
 
+// A name shared by several operations does not identify a place and is stored with nullptr.
+void InputModel::InputModelONNXImpl::update_op_name_entry(const std::string& name) {
+    if (name.empty()) {
+        return;
+    }
+    std::shared_ptr<OpPlace> found;
+    size_t count = 0;
+    for (const auto& op : m_op_places) {
+        const auto names = op->get_names();
+        if (!names.empty() && names.front() == name) {
+            found = op;
+            ++count;
+        }
+    }
+    if (count == 0) {
+        m_op_places_map.erase(name);
+    } else {
+        m_op_places_map[name] = count == 1 ? found : nullptr;
+    }
+}
+
 void InputModel::InputModelONNXImpl::set_name_for_operation(const Place::Ptr& operation, const std::string& new_name) {
     const auto op = castToOpPlace(operation);
     const auto names = op->get_names();
-    if (!names.empty()) {
-        const auto it = m_op_places_map.find(names.front());
-        if (it != m_op_places_map.end() && it->second == op) {
-            m_op_places_map.erase(it);
-        }
-    }
     op->set_names({new_name});
-    if (!new_name.empty()) {
-        const auto res = m_op_places_map.emplace(new_name, op);
-        if (!res.second && res.first->second != op) {
-            res.first->second = nullptr;
-        }
+    if (!names.empty()) {
+        update_op_name_entry(names.front());
     }
+    update_op_name_entry(new_name);
     m_names_edited = true;
 }
 

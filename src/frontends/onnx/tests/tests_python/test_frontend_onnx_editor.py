@@ -929,6 +929,33 @@ def test_set_name_for_operation_without_name():
     assert new_operation.is_equal(operation)  # previous Place object holds the handle
 
 
+def test_set_name_for_operation_shared_name():
+    skip_if_onnx_frontend_is_disabled()
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    model = fe.load("test_place_names.onnx")
+
+    split = get_operation_place(model, "split1")
+    add = get_tensor_place(model, "add_out").get_producing_operation()
+
+    # a name shared by two operations does not identify a place
+    model.set_name_for_operation(operation=add, new_name="split1")
+    assert model.get_place_by_operation_name("split1") is None
+
+    # after one of them is renamed the name identifies the other operation again
+    model.set_name_for_operation(operation=add, new_name="add1")
+    found = model.get_place_by_operation_name("split1")
+    assert found is not None
+    assert found.is_equal(split)
+    assert model.get_place_by_operation_name("add1").is_equal(add)
+
+    # the same when one of them loses the name
+    model.set_name_for_operation(operation=add, new_name="split1")
+    model.set_name_for_operation(operation=add, new_name="")
+    found = model.get_place_by_operation_name("split1")
+    assert found is not None
+    assert found.is_equal(split)
+
+
 def test_free_name_for_operation():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
