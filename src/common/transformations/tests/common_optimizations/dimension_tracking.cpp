@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 
@@ -320,9 +321,32 @@ TEST(TransformationTests, AutoBatch_FindBatch_NegativeTracking) {
     ASSERT_TRUE(!out_shape[0].get_symbol()) << out_shape;
 }
 
+class FindBatchTestsF : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::FindBatch>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        const auto& params = model->get_parameters();
+        ASSERT_EQ(params.size(), expected_batch_dims.size());
+        for (size_t i = 0; i < params.size(); ++i) {
+            const auto& shape = params[i]->get_partial_shape();
+            for (size_t d = 0; d < shape.size(); ++d)
+                EXPECT_EQ(shape[d].has_symbol(), expected_batch_dims[i] == d)
+                    << params[i]->get_friendly_name() << " dim " << d << " " << shape;
+        }
+    }
+
+    // Expected batch dimension of each Parameter (in model order); std::nullopt means no batch.
+    std::vector<std::optional<size_t>> expected_batch_dims;
+};
+
 // The outermost dim of `indices` is squeezed away on a layout-agnostic path,
 // so FindBatch must not fall back to an inner dim (sequence length) as the batch.
-TEST(TransformationTests, AutoBatch_FindBatch_SqueezedOutermostDimIsNotReplacedByInnerDim) {
+TEST_F(FindBatchTestsF, SqueezedOutermostDimIsNotReplacedByInnerDim) {
     const auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, 1024});
     const auto table = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4096, 512});
 
@@ -334,25 +358,8 @@ TEST(TransformationTests, AutoBatch_FindBatch_SqueezedOutermostDimIsNotReplacedB
     const auto unsqueeze =
         std::make_shared<ov::op::v0::Unsqueeze>(squeeze, ov::op::v0::Constant::create(ov::element::i64, {1}, {2}));
 
-    const auto model = std::make_shared<ov::Model>(ov::OutputVector{unsqueeze}, ov::ParameterVector{indices, table});
-
-    ov::pass::Manager m;
-    m.register_pass<ov::pass::InitNodeInfo>();
-    m.register_pass<ov::pass::FindBatch>();
-    m.run_passes(model);
-    OV_ASSERT_NO_THROW(check_rt_info(model));
-
-    const auto& indices_shape = indices->get_partial_shape();
-    ASSERT_TRUE(!indices_shape[0].get_symbol()) << indices_shape;
-    ASSERT_TRUE(!indices_shape[1].get_symbol()) << indices_shape;
-
-    const auto& table_shape = table->get_partial_shape();
-    ASSERT_TRUE(table_shape[0].get_symbol()) << table_shape;
-    ASSERT_TRUE(!table_shape[1].get_symbol()) << table_shape;
-    ASSERT_TRUE(!table_shape[2].get_symbol()) << table_shape;
-
-    const auto& out_shape = model->get_results()[0]->get_output_partial_shape(0);
-    ASSERT_TRUE(out_shape[0].get_symbol()) << out_shape;
+    model = std::make_shared<ov::Model>(ov::OutputVector{unsqueeze}, ov::ParameterVector{indices, table});
+    expected_batch_dims = {std::nullopt, 0};
 }
 
 TEST(TransformationTests, AutoBatch_FindBatch_AutoBatch_LabelPropagation_DO_detachment) {
