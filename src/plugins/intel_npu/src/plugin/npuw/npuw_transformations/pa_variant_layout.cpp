@@ -17,6 +17,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 
 namespace {
 
@@ -104,7 +105,8 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         }
         for (const auto& unsqueeze : param->output(0).get_target_inputs()) {
             const auto& unsqueezed = unsqueeze.get_node()->get_output_partial_shape(0);
-            OPENVINO_ASSERT(unsqueezed.size() == shape.size() && unsqueezed[1] == 1,
+            OPENVINO_ASSERT(ov::is_type<ov::op::v0::Unsqueeze>(unsqueeze.get_node()) &&
+                                unsqueezed.size() == shape.size() && unsqueezed[1] == 1,
                             "PA: the tokens are not unsqueezed to [tokens, 1, ...]");
             for (const auto& reader : unsqueeze.get_node()->output(0).get_target_inputs()) {
                 reader.replace_source_output(param->output(0));
