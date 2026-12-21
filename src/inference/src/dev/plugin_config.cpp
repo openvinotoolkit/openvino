@@ -63,7 +63,8 @@ ov::Any PluginConfig::get_property(const std::string& name, OptionVisibility all
     }
 
     auto option = get_option_ptr(name);
-    OPENVINO_ASSERT((allowed_visibility & option->get_visibility()) == option->get_visibility(),
+    const auto visibility = property_visibility(option->get_visibility());
+    OPENVINO_ASSERT((property_visibility(allowed_visibility) & visibility) == visibility,
                     "Couldn't get unknown property: ",
                     name);
 
@@ -83,7 +84,8 @@ void PluginConfig::set_user_property(const ov::AnyMap& config, OptionVisibility 
 
     for (auto& [name, val] : config) {
         auto option = get_option_ptr(name);
-        if ((allowed_visibility & option->get_visibility()) != option->get_visibility()) {
+        const auto visibility = property_visibility(option->get_visibility());
+        if ((property_visibility(allowed_visibility) & visibility) != visibility) {
             OPENVINO_THROW("Couldn't set unknown property: ", name);
         }
         if (!option->is_valid_value(val)) {
@@ -223,6 +225,9 @@ void PluginConfig::cleanup_unsupported(ov::AnyMap& config) const {
             return o.first == name;
         });
         if (opt_it == m_options_map.end() || opt_it->second->get_visibility() == OptionVisibility::DEBUG_GLOBAL) {
+            it = config.erase(it);
+        } else if (opt_it->second->get_visibility() == OptionVisibility::RELEASE_EXPLICIT) {
+            util::log_message("Ignoring external configuration for " + name + "; use an explicit property instead");
             it = config.erase(it);
         } else {
             ++it;

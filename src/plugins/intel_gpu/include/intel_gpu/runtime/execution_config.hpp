@@ -34,6 +34,10 @@ struct ExecutionConfig : public ov::PluginConfig {
     using ov::PluginConfig::finalize;
 
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
+    void remove_user_property(const std::string& name) {
+        OPENVINO_ASSERT(!m_is_finalized, "Removing property after config finalization is prohibited");
+        m_user_properties.erase(name);
+    }
     void apply_weightless_options();
 
     // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.
