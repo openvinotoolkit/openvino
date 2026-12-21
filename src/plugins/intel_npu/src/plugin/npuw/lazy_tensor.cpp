@@ -36,7 +36,6 @@ namespace op {
 Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
     m_cached_type = m_node->get_element_type();
     m_cached_shape = m_node->get_shape();
-    m_cached_ptr = m_node->get_data_ptr();
     m_byte_size = m_node->get_byte_size();
 
     auto rt_info = m_node->get_rt_info();
@@ -52,8 +51,10 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
 }
 
 std::size_t Const::hash() const {
-    std::size_t seed = std::hash<const void*>()(m_cached_ptr) + 0x9e3779b9;
+    // Use constant metadata instead of its process-dependent address for deterministic hashes.
+    std::size_t seed = std::hash<std::size_t>()(m_offset) + 0x9e3779b9;
     seed ^= m_cached_type.hash() + 0x9e3779b9;
+    seed ^= m_byte_size + 0x9e3779b9;
     for (const auto& dim : m_cached_shape) {
         seed ^= std::hash<std::size_t>()(dim) + 0x9e3779b9;
     }
@@ -61,8 +62,10 @@ std::size_t Const::hash() const {
 }
 
 bool Const::operator==(const Const& other) const {
-    return (m_cached_type == other.m_cached_type && m_cached_shape == other.m_cached_shape &&
-            m_cached_ptr == other.m_cached_ptr);
+    return m_cached_type == other.m_cached_type &&
+            m_cached_shape == other.m_cached_shape &&
+            m_offset == other.m_offset &&
+            m_byte_size == other.m_byte_size;
 }
 
 void Const::validate_weight_range(std::size_t weights_size) const {
