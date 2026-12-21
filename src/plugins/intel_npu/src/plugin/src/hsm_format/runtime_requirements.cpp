@@ -41,14 +41,10 @@ void write_requirements_entry(const ov::runtime::hsm::SectionSink& sink,
 }
 
 bool unknown_token_in_cre(const CRE& cre) {
-    for (const std::shared_ptr<CREToken>& token : cre.get_expression()) {
-        if (is_section_type(token) &&
-            std::dynamic_pointer_cast<SectionType>(token)->get_code() == SectionTypeCode::UNKNOWN) {
-            return true;
-        }
-    }
-
-    return false;
+    return std::ranges::any_of(cre.get_expression(), [](const std::shared_ptr<CREToken>& token) {
+        return is_section_type(token) &&
+               std::dynamic_pointer_cast<SectionType>(token)->get_code() == SectionTypeCode::UNKNOWN;
+    });
 }
 
 }  // namespace
