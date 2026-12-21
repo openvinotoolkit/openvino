@@ -21,6 +21,7 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
@@ -106,17 +107,6 @@ bool static_length_is_not_negative(const ov::Output<ov::Node>& output) {
         return true;
     }
     return data[2].is_dynamic() || weights[2].is_dynamic() || output.get_partial_shape()[2].is_static();
-}
-
-// The plugin narrows i64 to i32 before this pass runs, this returns the value from before that
-ov::Output<ov::Node> before_narrowing(ov::Output<ov::Node> value) {
-    while (const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(value.get_node_shared_ptr())) {
-        if (!convert->get_input_element_type(0).is_integral_number()) {
-            break;
-        }
-        value = convert->input_value(0);
-    }
-    return value;
 }
 
 }  // namespace
@@ -309,12 +299,10 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
                 // fails at inference time unless output_shape has exactly one element
                 auto output_shape_1d =
                     add_node(ov::op::util::make_try_fold<ov::op::v1::Reshape>(output_shape_i32, one_const, false));
-                // Compare as f32. The plugin lowers i64 ops to i32 before this pass, and an i64 compare added here
-                // still runs in i32, so an integer compare would see a narrowed value (2^32 + 9 as 9). f32 keeps the
-                // magnitude; the last 32 values below max_length round up to it and are rejected too.
-                // A negative Broadcast size fails the inference for anything outside [0, max_length).
-                const auto length = before_narrowing(deconv->input_value(2));
-                if (const auto constant = ov::util::get_constant_from_source(length)) {
+                // Check the value the deconvolution gets. The Convert the plugin adds to narrow i64 to i32 can't be
+                // reliably told apart from one in the model, so neither is looked through. A negative Broadcast size
+                // fails the inference for anything outside [0, max_length).
+                if (const auto constant = ov::util::get_constant_from_source(deconv->input_value(2))) {
                     // Fail here: the Deconvolution node would try to allocate such an output
                     const auto value = constant->cast_vector<int64_t>().at(0);
                     OPENVINO_ASSERT(value >= 0 && value < max_length,
@@ -326,14 +314,11 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
                                     value,
                                     " (the plugin saturates i64 constants to i32 before this pass)");
                 } else {
-                    // convert first: nothing may run on the i64 value itself
-                    auto as_float =
-                        add_node(ov::op::util::make_try_fold<ov::op::v0::Convert>(length, ov::element::f32));
-                    auto value = add_node(ov::op::util::make_try_fold<ov::op::v1::Reshape>(as_float, one_const, false));
-                    auto lower = ov::op::v0::Constant::create(ov::element::f32, {}, {0.f});
-                    auto upper = ov::op::v0::Constant::create(ov::element::f32, {}, {static_cast<float>(max_length)});
-                    auto too_small = add_node(ov::op::util::make_try_fold<ov::op::v1::Less>(value, lower));
-                    auto too_large = add_node(ov::op::util::make_try_fold<ov::op::v1::GreaterEqual>(value, upper));
+                    auto too_small =
+                        add_node(ov::op::util::make_try_fold<ov::op::v1::Less>(output_shape_1d, zero_scalar));
+                    auto too_large = add_node(ov::op::util::make_try_fold<ov::op::v1::GreaterEqual>(
+                        output_shape_1d,
+                        i32_scalar(static_cast<int32_t>(max_length))));
                     auto out_of_range =
                         add_node(ov::op::util::make_try_fold<ov::op::v1::LogicalOr>(too_small, too_large));
                     auto flag =

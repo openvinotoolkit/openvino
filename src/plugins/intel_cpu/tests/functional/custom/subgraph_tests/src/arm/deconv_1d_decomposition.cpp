@@ -10,9 +10,11 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "internal_properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -44,6 +46,8 @@ struct DeconvCase {
     size_t outputChannels = channels;
     // the length of the output_shape input is unknown until inference
     bool dynamicOutputShapeLength = false;
+    // if set, the model converts output_shape to this type first
+    ov::element::Type outputShapeCast = ov::element::dynamic;
 };
 
 enum class Bias {
@@ -135,6 +139,9 @@ protected:
                 params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::i64, shape));
                 outputShape = params.back();
             }
+            if (c.outputShapeCast.is_static()) {
+                outputShape = std::make_shared<ov::op::v0::Convert>(outputShape, c.outputShapeCast);
+            }
             output = std::make_shared<ov::op::v1::ConvolutionBackpropData>(params[0],
                                                                            weights,
                                                                            outputShape,
@@ -152,6 +159,8 @@ protected:
                                                                            dilations,
                                                                            c.autoPad);
         }
+
+        output.get_node()->set_friendly_name("deconv");
 
         if (bias != Bias::NONE) {
             ov::Shape biasShape{1, channels, 1};
@@ -187,7 +196,9 @@ protected:
             outputShape.data<int64_t>()[0] = outputSize;
             inputs.insert({params[1], outputShape});
             // the reference implementation needs to know output_shape to evaluate the model
-            if (outputSize >= 0 && outputSize < maxLength) {  // only those are compared with the reference
+            // only valid lengths are compared with the reference, core works out the ones from a cast
+            const bool isCast = std::get<0>(GetParam()).outputShapeCast.is_static();
+            if (isCast || (outputSize >= 0 && outputSize < maxLength)) {
                 functionRefs = makeModel(outputSize);
             }
         }
@@ -249,14 +260,32 @@ TEST_P(Deconv1DDecompositionOutputShapeLengthCPUTest, RejectsWrongLength) {
     }
 }
 
-// a negative or out of range output length is an error, not an empty or a different output
-class Deconv1DDecompositionInvalidLengthCPUTest : public Deconv1DDecompositionCPUTest {};
+// an output_shape that is negative or too large, as the deconvolution gets it, fails with a message that names both
+class Deconv1DDecompositionOutputShapeRangeCPUTest : public Deconv1DDecompositionCPUTest {};
 
-TEST_P(Deconv1DDecompositionInvalidLengthCPUTest, Fails) {
+TEST_P(Deconv1DDecompositionOutputShapeRangeCPUTest, FailsTheRangeCheck) {
+    if (std::get<0>(GetParam()).runtimeOutputSizes.empty()) {
+        OV_EXPECT_THROW_HAS_SUBSTRING(compile_model(),
+                                      ov::Exception,
+                                      "output_shape of deconv is outside [0, " + std::to_string(maxLength) + ")");
+        return;
+    }
+    compile_model();
+    for (const auto& shapes : targetStaticShapes) {
+        generate_inputs(shapes);
+        OV_EXPECT_THROW(infer(),
+                        ov::Exception,
+                        ::testing::AllOf(::testing::HasSubstr("'deconv/output_shape_range_check'"),
+                                         ::testing::HasSubstr("not in range")));
+    }
+}
+
+// pads that make the output length negative, or that don't fit in i32
+class Deconv1DDecompositionInvalidPadsCPUTest : public Deconv1DDecompositionCPUTest {};
+
+TEST_P(Deconv1DDecompositionInvalidPadsCPUTest, Fails) {
     const auto& [c, precision, inputShape, bias] = GetParam();
-    const bool fromRuntime = !c.runtimeOutputSizes.empty();
-    // constant output_shape, or pads with static shapes: known at compile time
-    if (!fromRuntime && (c.outputSize != noOutputShape || isStatic(inputShape))) {
+    if (isStatic(inputShape)) {
         EXPECT_THROW(compile_model(), ov::Exception);
         return;
     }
@@ -266,7 +295,7 @@ TEST_P(Deconv1DDecompositionInvalidLengthCPUTest, Fails) {
         EXPECT_THROW(infer(), ov::Exception) << shapes[0];
     }
     // with small pads the same compiled model still works for a long enough input
-    if (!fromRuntime && c.padBegin < 8) {
+    if (c.padBegin < 8) {
         generate_inputs({{1, channels, 8}});
         validate();
     }
@@ -321,26 +350,40 @@ const std::vector<DeconvCase> emptyOutputCases = {
     {"empty_output_from_pads_stride_1", 3, 1, 3, 3, 1, PadType::EXPLICIT, noOutputShape},
 };
 
+// all of these are 9 after the cast
+const std::vector<DeconvCase> castOutputShapeCases = {
+    {"cast_to_i32",
+     3,
+     2,
+     0,
+     0,
+     1,
+     PadType::EXPLICIT,
+     noOutputShape,
+     {two32 + 9, 9 - two32},
+     channels,
+     false,
+     element::i32},
+    {"cast_to_u8", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {-247, 265}, channels, false, element::u8},
+    {"constant_cast_to_i32", 3, 2, 0, 0, 1, PadType::EXPLICIT, two32 + 9, {}, channels, false, element::i32},
+};
+
 const DeconvCase dynamicOutputShapeLengthCase =
     {"dynamic_output_shape_length", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {10, 11}, channels, true};
 
-// input lengths 4 and 5 give output lengths -3 and -1 with these pads
-const DeconvCase negativeLengthFromPadsCase = {"negative_length", 3, 2, 6, 6, 1, PadType::EXPLICIT, noOutputShape};
-const InputShape tooShortLength = {{1, channels, -1}, {{1, channels, 4}, {1, channels, 5}}};
-const DeconvCase negativeOutputShapeCase =
-    {"negative_output_shape", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {-3, -3}};
-
-// values that would wrap into a valid length when narrowed to i32, and values too large to compute with
 const std::vector<DeconvCase> outOfRangeOutputShapeCases = {
-    {"output_shape_2_32_plus_9", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {two32 + 9, two32 + 9}},
-    {"output_shape_minus_2_32_plus_9", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {9 - two32, 9 - two32}},
-    {"output_shape_int32_max", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {INT32_MAX, INT32_MAX}},
+    {"negative_output_shape", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {-3, -3}},
     {"output_shape_max_length", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {maxLength, maxLength}},
-};
-
-const std::vector<DeconvCase> outOfRangeCompileTimeCases = {
+    {"output_shape_int32_max", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {INT32_MAX, INT32_MAX}},
+    {"output_shape_2_31", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {two32 / 2, two32 / 2}},
     {"constant_output_shape_2_32_plus_9", 3, 2, 0, 0, 1, PadType::EXPLICIT, two32 + 9},
     {"constant_output_shape_max_length", 3, 2, 0, 0, 1, PadType::EXPLICIT, maxLength},
+};
+
+const InputShape tooShortLength = {{1, channels, -1}, {{1, channels, 4}, {1, channels, 5}}};
+const std::vector<DeconvCase> invalidPadsCases = {
+    // input lengths 4 and 5 give output lengths -3 and -1 with these pads
+    {"negative_length", 3, 2, 6, 6, 1, PadType::EXPLICIT, noOutputShape},
 #ifndef OPENVINO_ARCH_ARM  // pads can't hold 2^32 on 32-bit ARM
     {"pad_begin_2_32", 3, 2, two32, 0, 1, PadType::EXPLICIT, noOutputShape},
 #endif
@@ -390,6 +433,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_NonConstOutputShapeDynamic,
                                             ::testing::Values(Bias::NONE)),
                          Deconv1DDecompositionCPUTest::getTestCaseName);
 
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_CastOutputShape,
+                         Deconv1DDecompositionCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(castOutputShapeCases),
+                                            precisions,
+                                            ::testing::Values(staticLength, dynamicLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
 // no fused bias here: the output is sliced, so there is nothing to fuse it into
 INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_EmptyOutput,
                          Deconv1DDecompositionCPUTest,
@@ -428,32 +479,16 @@ INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition,
                          Deconv1DDecompositionCPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_Pads,
-                         Deconv1DDecompositionInvalidLengthCPUTest,
-                         ::testing::Combine(::testing::Values(negativeLengthFromPadsCase),
+                         Deconv1DDecompositionInvalidPadsCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(invalidPadsCases),
                                             precisions,
                                             ::testing::Values(staticLength, tooShortLength),
                                             ::testing::Values(Bias::NONE)),
                          Deconv1DDecompositionCPUTest::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_OutputShape,
-                         Deconv1DDecompositionInvalidLengthCPUTest,
-                         ::testing::Combine(::testing::Values(negativeOutputShapeCase),
-                                            precisions,
-                                            ::testing::Values(staticLength, dynamicLength),
-                                            ::testing::Values(Bias::NONE)),
-                         Deconv1DDecompositionCPUTest::getTestCaseName);
-
 INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_OutOfRange,
-                         Deconv1DDecompositionInvalidLengthCPUTest,
+                         Deconv1DDecompositionOutputShapeRangeCPUTest,
                          ::testing::Combine(::testing::ValuesIn(outOfRangeOutputShapeCases),
-                                            precisions,
-                                            ::testing::Values(staticLength, dynamicLength),
-                                            ::testing::Values(Bias::NONE)),
-                         Deconv1DDecompositionCPUTest::getTestCaseName);
-
-INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_OutOfRangeAtCompileTime,
-                         Deconv1DDecompositionInvalidLengthCPUTest,
-                         ::testing::Combine(::testing::ValuesIn(outOfRangeCompileTimeCases),
                                             precisions,
                                             ::testing::Values(staticLength, dynamicLength),
                                             ::testing::Values(Bias::NONE)),

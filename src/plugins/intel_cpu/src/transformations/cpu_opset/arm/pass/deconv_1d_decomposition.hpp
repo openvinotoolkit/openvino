@@ -103,8 +103,9 @@ namespace ov::intel_cpu {
  *
  * The limits are 2^30 and not INT32_MAX because the decomposition computes in i32 and adds two such values
  * (unpadded length + padding, begin + L'). A dynamic L or K is not checked at inference, so sizes derived from it can
- * overflow once the unpadded length reaches 2^30. N * C is not checked either. An output_shape computed by another i64
- * op is checked after that op, which the plugin already runs in i32.
+ * overflow once the unpadded length reaches 2^30. N * C is not checked either. output_shape is checked as the
+ * deconvolution gets it: the plugin lowers i64 to i32 before this pass, so a non-constant value that doesn't fit in i32
+ * is checked after it wraps.
  */
 class Deconv1DDecomposition : public ov::pass::MatcherPass {
 public:

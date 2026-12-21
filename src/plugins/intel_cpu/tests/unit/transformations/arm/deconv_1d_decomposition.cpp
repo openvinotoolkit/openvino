@@ -88,8 +88,8 @@ struct DeconvTestParams {
     bool dynamic_output_shape_rank = false;
     // give the deconvolution an output of dynamic rank, which core doesn't infer by itself
     bool dynamic_output_rank = false;
-    // the plugin narrows an i64 output_shape to i32 before the pass runs
-    bool narrowed_output_shape = false;
+    // the model converts output_shape to i32 first
+    bool cast_output_shape = false;
 };
 
 class DeconvDecomposition1DTest : public TransformationTestsF, public ::testing::WithParamInterface<DeconvTestParams> {
@@ -101,7 +101,7 @@ public:
                << "_WithOS=" << p.with_output_shape << "_OS=" << p.output_size << "_Pad=" << p.pad
                << "_DynamicOSLength=" << p.dynamic_output_shape_length
                << "_DynamicOSRank=" << p.dynamic_output_shape_rank << "_DynamicOutputRank=" << p.dynamic_output_rank
-               << "_NarrowedOS=" << p.narrowed_output_shape << "_DynamicWeights=" << p.dynamic_weights
+               << "_CastOS=" << p.cast_output_shape << "_DynamicWeights=" << p.dynamic_weights
                << "_ExpectTransf=" << p.expect_transformation;
         return result.str();
     }
@@ -205,22 +205,17 @@ public:
             } else {
                 output_shape_e = ov::op::v0::Constant::create(ov::element::i64, {1}, {p.output_size});
             }
-            auto narrowed = output_shape_e;
-            if (p.narrowed_output_shape) {
-                narrowed = std::make_shared<ov::op::v0::Convert>(output_shape_e, ov::element::i32);
+            if (p.cast_output_shape) {
+                output_shape_e = std::make_shared<ov::op::v0::Convert>(output_shape_e, ov::element::i32);
             }
-            auto output_shape_i32 = ov::op::util::make_try_fold<ov::op::v0::Convert>(narrowed, ov::element::i32);
+            auto output_shape_i32 = ov::op::util::make_try_fold<ov::op::v0::Convert>(output_shape_e, ov::element::i32);
             ov::Output<ov::Node> one_element =
                 ov::op::util::make_try_fold<ov::op::v1::Reshape>(output_shape_i32, c1_1d(), false);
             if (p.output_size < 0) {
-                // range check on the value from before the narrowing
-                auto as_float = std::make_shared<ov::op::v0::Convert>(output_shape_e, ov::element::f32);
-                auto value = std::make_shared<ov::op::v1::Reshape>(as_float, c1_1d(), false);
-                auto lower = ov::op::v0::Constant::create(ov::element::f32, {}, {0.f});
-                auto upper = ov::op::v0::Constant::create(ov::element::f32, {}, {1073741824.f});
-                auto out_of_range =
-                    std::make_shared<ov::op::v1::LogicalOr>(std::make_shared<ov::op::v1::Less>(value, lower),
-                                                            std::make_shared<ov::op::v1::GreaterEqual>(value, upper));
+                auto upper = ov::op::v0::Constant::create(ov::element::i32, {}, {1 << 30});
+                auto out_of_range = std::make_shared<ov::op::v1::LogicalOr>(
+                    std::make_shared<ov::op::v1::Less>(one_element, c0_i32()),
+                    std::make_shared<ov::op::v1::GreaterEqual>(one_element, upper));
                 auto size = std::make_shared<ov::op::v1::Multiply>(
                     std::make_shared<ov::op::v0::Convert>(out_of_range, ov::element::i32),
                     minus_one);
@@ -354,7 +349,7 @@ protected:
             } else {
                 output_shape = ov::op::v0::Constant::create(ov::element::i64, {1}, {p.output_size});
             }
-            if (p.narrowed_output_shape) {
+            if (p.cast_output_shape) {
                 output_shape = std::make_shared<ov::op::v0::Convert>(output_shape, ov::element::i32);
             }
             deconv = std::make_shared<ov::op::v1::ConvolutionBackpropData>(input,
@@ -650,7 +645,7 @@ INSTANTIATE_TEST_SUITE_P(
                          false,
                          0,
                          53},
-        // output_shape narrowed by the plugin: the range check has to read the value from before that
+        // output_shape goes through a Convert: the range check has to read what comes out of it
         DeconvTestParams{ov::PartialShape{1, 128, -1},
                          ov::Shape{128, 64, 5},
                          1,
