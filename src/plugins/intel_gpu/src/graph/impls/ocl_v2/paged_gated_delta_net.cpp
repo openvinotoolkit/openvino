@@ -100,8 +100,9 @@ bool has_per_key_gate(const RuntimeParams& params) {
 
 bool uses_short_stage(const RuntimeParams& params) {
     // The short kernel has no per-key gate path.
-    if (has_per_key_gate(params))
+    if (has_per_key_gate(params)) {
         return false;
+    }
     return get_xe_core_count(params.get_device_info()) > 20 || is_short_call(params);
 }
 
