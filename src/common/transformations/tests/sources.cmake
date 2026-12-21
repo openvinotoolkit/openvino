@@ -168,6 +168,7 @@ set(DECOMPOSITIONS_TESTS_SRCS
 
 set(FP16_COMPRESSION_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/fp16_compression/disable_bf16_comp_ltx_rope_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/fp16_compression/mark_sum_div_count_test.cpp
 )
 
 set(OFFLINE_TRANSFORMATIONS_TESTS_SRCS
@@ -199,6 +200,7 @@ set(OP_CONVERSIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_grouped_matmul_to_matmul_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_interpolate11_downgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_interpolate1_to_interpolate4_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_linear_attention_to_gated_delta_net_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_matrix_nms_to_matrix_nms_ie_internal.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_maxpool_downgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_maxpool_upgrade_test.cpp
@@ -245,6 +247,7 @@ set(OP_CONVERSIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/multi_head_latent_attention_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/hsigmoid_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/hswish_decomposition_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/linear_attention_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/log_softmax_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/mvn6_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/ngraph_depth_to_space_transform_test.cpp
