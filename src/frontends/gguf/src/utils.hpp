@@ -4,8 +4,11 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "node_context.hpp"
 #include "openvino/core/node.hpp"
@@ -20,6 +23,7 @@ class Model;
 
 namespace ov::op {
 namespace v0 {
+class Constant;
 class Parameter;
 }  // namespace v0
 namespace v3 {
@@ -29,6 +33,10 @@ class ShapeOf;
 
 namespace ov::frontend::gguf {
 
+inline constexpr char genai_soft_cap_removal_key[] = "gguf.allow_attention_soft_cap_removal";
+// IR serialization preserves node user-data strings.
+inline constexpr char genai_soft_cap_removal_rt_key[] = "user_datagguf.allow_attention_soft_cap_removal";
+
 void num_inputs_check(const NodeContext& context, size_t min_inputs, size_t max_inputs);
 
 /// \brief Resolve one combined or two explicit GLU inputs and apply the decoder's swapped flag.
@@ -37,6 +45,10 @@ std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> get_glu_inputs(const NodeC
 /// \brief Find a Parameter whose friendly name or output tensor names include `name`.
 /// Returns nullptr if the model has no such Parameter.
 std::shared_ptr<ov::op::v0::Parameter> find_parameter(const std::shared_ptr<ov::Model>& model, const std::string& name);
+
+void namespace_model_variables(const std::shared_ptr<ov::Model>& model, const std::string& prefix, bool restore);
+
+void namespace_model_boundaries(const std::shared_ptr<ov::Model>& model, const std::string& prefix, bool restore);
 
 /// \brief Read an integer string attribute from the model's `gguf_mmproj` rt_info; must be >= `minimum`.
 int64_t mmproj_int_metadata(const std::shared_ptr<ov::Model>& model, const std::string& key, int64_t minimum = 1);
@@ -63,8 +75,17 @@ std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::op::v3::Shape
 // Takes the Output rather than the node so a producer with several outputs keeps the right port.
 std::shared_ptr<ov::Node> get_dimensions(const ov::Output<ov::Node>& output, const std::vector<int>& dims);
 
+std::shared_ptr<ov::op::v0::Constant> i64s(const std::vector<int64_t>& values);
+
+// The static length of `axis` (negative counts from the end); fails conversion naming `what` otherwise.
+int64_t static_dim(const ov::Output<ov::Node>& value, int64_t axis, const char* what);
+
+ov::Output<ov::Node> to_type(const ov::Output<ov::Node>& value, const ov::element::Type& type);
+
 // x / max(sqrt(sum(x^2, -1)), eps), matching ggml's l2_norm.
 ov::Output<ov::Node> make_l2_norm(const ov::Output<ov::Node>& x, float eps);
+// x / sqrt(sum(x^2) + eps) over the last axis.
+ov::Output<ov::Node> make_l2_norm_eps_under_sqrt(const ov::Output<ov::Node>& x, float eps);
 
 ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::Node> input, bool matrix_form = false);
 void decompose_hadamard(ov::Output<ov::Node> input);
@@ -85,13 +106,38 @@ ov::Output<ov::Node> make_topk_indices(const ov::Output<ov::Node>& input,
                                        ov::op::v11::TopK::Mode mode,
                                        bool stable = false);
 
+// How multi-axis RoPE assigns position axes to rotary pairs: interleaved (qwen3-vl) or contiguous
+// sections (qwen2-vl).
+enum class RopeSections { NONE, INTERLEAVED, CONTIGUOUS };
+
+// Tensor-map key prefix ("/cos", "/sin") of the shared RoPE table for this configuration. A ROPE op reuses the
+// shared table only when it was built from inp_pos with the same configuration and frequency factors.
+std::string shared_rope_table_name(const RopeConfig& rope_config, RopeSections sections, bool has_freq_factors);
+
+// sin/cos of the rotary angles for positions already selected per rotary pair ([..., n_pairs], f32),
+// with ggml rope_yarn semantics: frequency factors, freq_scale, YaRN ramp and attn_factor. With
+// mscale_out the magnitude scale is returned instead of applied.
+std::pair<ov::Output<Node>, ov::Output<Node>> rope_yarn_sin_cos(const RopeConfig& rope_config,
+                                                                const ov::Output<Node>& positions,
+                                                                const std::vector<float>& factors,
+                                                                std::shared_ptr<ov::Node> rope_freqs_weight,
+                                                                float* mscale_out = nullptr);
+
 std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rope_config,
                                                            std::shared_ptr<ov::Node> inp_pos,
                                                            std::shared_ptr<ov::Node> rope_freqs_weight = nullptr,
-                                                           bool imrope = false,
+                                                           RopeSections sections = RopeSections::NONE,
                                                            bool stateful = false);
 
 ov::Output<ov::Node> process_view_input(const NodeContext& context, int input_index, int slice_len = 0);
+
+// An in-place SCALE or FILL of the slot block [cache_rs_reset_idx, +cache_rs_reset_len) on axis 2 of a
+// recurrent-state cache (op_case 1). The decoder supplies the block bounds as graph inputs.
+bool is_recurrent_cache_reset(const NodeContext& context);
+ov::Output<ov::Node> update_recurrent_cache_slots(
+    const NodeContext& context,
+    const ov::Output<ov::Node>& cache,
+    const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update);
 
 namespace op {
 template <typename T>

@@ -10,7 +10,7 @@ import timm
 import torch
 from models_hub_common.utils import get_models_list, retry
 
-from torch_utils import TestTorchConvertModel
+from torch_utils import TorchFP32ConvertModel
 
 
 def filter_timm(timm_list: list) -> list:
@@ -155,7 +155,7 @@ def filter_timm(timm_list: list) -> list:
 torch.manual_seed(0)
 
 
-class TestTimmConvertModel(TestTorchConvertModel):
+class TestTimmConvertModel(TorchFP32ConvertModel):
     @retry(3, exceptions=(OSError,), delay=5)
     def load_model(self, model_name, model_link):
         m = timm.create_model(model_name, pretrained=True)

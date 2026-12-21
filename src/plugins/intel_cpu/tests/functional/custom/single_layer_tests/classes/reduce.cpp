@@ -4,11 +4,17 @@
 
 #include "reduce.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <limits>
+#include <string>
+
 #include "common_test_utils/node_builders/reduce.hpp"
+#include "common_test_utils/test_enums.hpp"
 #include "gtest/gtest.h"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
-#include "common_test_utils/test_enums.hpp"
 
 using namespace CPUTestUtils;
 
@@ -158,6 +164,54 @@ TEST_P(ReduceCPULayerTest, CompareWithRefs) {
 }
 
 namespace Reduce {
+
+void ReduceNaNLayerTest::runAndCheck() {
+    ASSERT_NO_FATAL_FAILURE(run());
+    const auto nodes = compiledModel.get_runtime_model()->get_ops();
+    ASSERT_TRUE(std::any_of(nodes.begin(), nodes.end(), [](const auto& node) {
+        const auto& info = node->get_rt_info();
+        const auto layerType = info.find(ov::exec_model_info::LAYER_TYPE);
+        return layerType != info.end() && layerType->second.template as<std::string>() == "Reduce";
+    })) << "Reduce node is missing from the runtime model";
+    CheckPluginRelatedResults(compiledModel, "Reduce");
+}
+
+void ReduceNaNLayerTest::generate_inputs(const std::vector<ov::Shape>& shapes) {
+    auto input = ov::Tensor(ov::element::f32, shapes.at(0));
+    auto* data = input.data<float>();
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    if (shapes[0].size() == 6) {
+        // Along axes {0, 2}, the first group is {8, NaN, NaN, 5} and the second is all NaN.
+        const float values[] = {8.0F, nan, nan, nan, nan, 5.0F, nan, nan};
+        ASSERT_EQ(input.get_size(), 8U);
+        std::copy_n(values, input.get_size(), data);
+    } else {
+        const float values[] = {2.0F, 8.0F, nan, 5.0F, 6.0F};
+        for (size_t i = 0; i < input.get_size(); ++i) {
+            data[i] = values[i % 5];
+        }
+    }
+    inputs = {{function->get_parameters().front(), input}};
+}
+
+void ReduceNaNLayerTest::compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) {
+    ASSERT_EQ(expected.size(), 1U);
+    ASSERT_EQ(actual.size(), 1U);
+    ASSERT_EQ(actual[0].get_shape(), expected[0].get_shape());
+    for (size_t i = 0; i < actual[0].get_size(); ++i) {
+        EXPECT_EQ(actual[0].data<const float>()[i], expected[0].data<const float>()[i]) << "Output index: " << i;
+    }
+}
+
+void ReduceNonFiniteLayerTest::generate_inputs(const std::vector<ov::Shape>& shapes) {
+    auto input = ov::Tensor(ov::element::f32, shapes.at(0));
+    auto* data = input.data<float>();
+    std::fill_n(data, input.get_size(), std::numeric_limits<float>::quiet_NaN());
+    // Only the second reduction group contains an infinity.
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    data[input.get_size() - 1] = reductionType == utils::ReductionType::Min ? inf : -inf;
+    inputs = {{function->get_parameters().front(), input}};
+}
 
 const std::vector<bool>& keepDims() {
     static const std::vector<bool> keepDims = {

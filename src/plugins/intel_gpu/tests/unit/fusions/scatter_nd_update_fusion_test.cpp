@@ -226,11 +226,11 @@ TEST_P(scatter_nd_update_prelu_nan, basic) {
     if (p.data_type == data_types::f16) {
         set_values<ov::float16>(input, {nan, -4, 8, -8, 1, 2, 3, 4});
         set_values<ov::float16>(updates, {-6, nan, -12, 16});
-        set_values<ov::float16>(slopes, {0.5f, 0.25f});
+        set_values<ov::float16>(slopes, {0.5f, nan});
     } else {
         set_values<float>(input, {nan, -4, 8, -8, 1, 2, 3, 4});
         set_values<float>(updates, {-6, nan, -12, 16});
-        set_values<float>(slopes, {0.5f, 0.25f});
+        set_values<float>(slopes, {0.5f, nan});
     }
 
     create_topologies(
@@ -280,9 +280,9 @@ TEST_P(scatter_nd_update_prelu_nan, basic) {
     ASSERT_EQ(executed.count("prelu"), 0);
     ASSERT_EQ(outputs.size(), 1);
     const auto actual = get_output_values_to_float(network_fused, outputs.begin()->second);
-    // Both the untouched batch and the updated batch contain NaN, so the copy
-    // and update kernels must each preserve it through the fused PReLU.
-    const std::vector<float> expected = {nan, -2, 8, -2, -3, nan, -3, 16};
+    // The untouched and updated batches cover NaN inputs and a NaN slope.
+    // Positive inputs must ignore that slope while negative inputs become NaN.
+    const std::vector<float> expected = {nan, -2, 8, nan, -3, nan, nan, 16};
     ASSERT_EQ(actual.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
         if (std::isnan(expected[i])) {
