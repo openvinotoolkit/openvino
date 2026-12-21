@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-21-04-14-27-855-50721637052",
+  "timestamp": "2026-12-21T04:14:27Z",
+  "run_id": "50721637052",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50721637052",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "commit_sha": "28dfd7113d520f569415d983685066168a4396e1",
+  "pr_number": "39813",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39813",
+  "author": "yangwang201911",
+  "category": "Infrastructure",
+  "title": "Python API tests fail installing test requirements: pip hash mismatch on pip-proxy wheel",
+  "signature": "pip: ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE|Infrastructure",
+  "signature_hash": "27e8357e70e391bc",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Python API tests / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Docs Python snippets step exits 1 in the pip install of test requirements (constraints.txt, torchvision and onnx requirements) because a downloaded wheel's sha256 does not match the expected digest; the snippets never run."
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check fails only because Python API tests failed."
+    }
+  ],
+  "key_errors": [
+    "~~~text\n2026-12-21T04:04:27.0440855Z python3 -m pip install -c ${INSTALL_TEST_DIR}/constraints.txt -r ${INSTALL_TEST_DIR}/python/preprocess/torchvision/requirements.txt -r ${INSTALL_TEST_DIR}/requirements_onnx\n~~~",
+    "~~~text\n2026-12-21T04:04:31.0105581Z ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE. If you have updated the package versions, please update the hashes. Otherwise, examine the package contents carefully; someone may have tampered with them.\n2026-12-21T04:04:31.0106688Z     unknown package:\n2026-12-21T04:04:31.0107437Z         Expected sha256 84453b69508ec79902f899c5ed9495acb9e2bbe9fda5f1d5d6f19e3c3842e1a7\n2026-12-21T04:04:31.0108068Z              Got        360b826447b874c4c034cd67de5c280b5054bc5e96e91f66322ca8c69a494028\n2026-12-21T04:04:31.2643194Z ##[error]Process completed with exit code 1.\n~~~"
+  ],
+  "root_cause": "The Docs Python snippets step runs a pip install of constraints.txt plus torchvision and onnx requirements. pip reported a hash mismatch: the sha256 it expected (84453b69...) differs from the digest of the bytes it received (360b8264...). None of the referenced files (tests/requirements_onnx, tests/constraints.txt, src/bindings/python/src/openvino/preprocess/torchvision/requirements.txt) contain --hash pins, so the expected digest most likely came from index metadata (a #sha256= fragment) served through the internal pip-proxy. The log has no PIP_REQUIRE_HASHES setting, so the hash-checking mode source is not confirmed. The likely cause is a stale or corrupted proxy cache entry or a truncated transfer, not a repository change. The log does not name the package ('unknown package'). Wheels fetched from pip-proxy in that step were onnx 1.23.2, ml_dtypes 0.5.4, protobuf 6.33.6, onnxscript 0.7.2 and onnx_ir 1.2.0 (aarch64); torch and torchvision came from download-r2.pytorch.org. Head commit 28dfd71 (PR #39813, AUTO plugin refactor) does not change any pip inputs, so it is not the cause. Confidence is Medium because the affected wheel could not be identified from the logs and PyPI was not reachable from the investigation sandbox to compare digests.",
+  "reproduction_steps": "N/A (CI-only: depends on the internal pip-proxy). Approximate local check: with INSTALL_TEST_DIR pointing at the test install tree, run `python3 -m pip install -c $INSTALL_TEST_DIR/constraints.txt -r $INSTALL_TEST_DIR/python/preprocess/torchvision/requirements.txt -r $INSTALL_TEST_DIR/requirements_onnx` against a clean pip cache. A clean run that passes suggests the proxy was at fault.",
+  "recommended_actions": [
+    "Re-run the failed 'Python API tests' job (a maintainer action; this doctor does not re-run pipelines). If it passes, record the failure as a transient pip-proxy integrity issue.",
+    "Purge or refresh the pip-proxy cache entries for onnx==1.23.2, ml_dtypes==0.5.4, protobuf==6.33.6, onnxscript==0.7.2 and onnx_ir==1.2.0 (aarch64 wheels), then compare the served bytes against the PyPI sha256 digests.",
+    "Make the pip install verbose (or add --report) in the Docs Python snippets step of job_python_api_tests.yml so the failing package name and URL are logged next time.",
+    "Consider a bounded retry for this pip install step if the pip-proxy is known to serve inconsistent artifacts."
+  ],
+  "prevention_strategies": "Pin exact versions in tests/constraints.txt for every package installed in this step (they are already pinned for most). Add retries around pip installs that go through the internal proxy. Ask the proxy owners to validate cached artifacts against upstream digests and to evict entries on mismatch.",
+  "historical_context": "Pattern 9cd22413ebd3589c covers a related Infrastructure failure: a malformed JSON simple-index page from the same pip-proxy (Windows post-commit jobs). Pattern 114fc1f4eeeb0820 covers Docs Python snippet ov_extensions.py failing on torch 2.16 dynamo defaults, which is a different failure in the same step. No earlier investigation has this 'DO NOT MATCH THE HASHES' signature, so 27e8357e70e391bc is new."
+}

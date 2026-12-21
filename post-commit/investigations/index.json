@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 257,
+  "total": 258,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2642,6 +2642,17 @@
       "category": "Configuration",
       "signature_hash": "0f46479703bc9762",
       "commit_sha": "e4000d27e43bb9aefc3c586b710f3a46ed436696"
+    },
+    {
+      "investigation_id": "2026-12-21-04-14-27-855-50721637052",
+      "run_id": "50721637052",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50721637052",
+      "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+      "timestamp": "2026-12-21T04:14:27Z",
+      "title": "Python API tests fail installing test requirements: pip hash mismatch on pip-proxy wheel",
+      "category": "Infrastructure",
+      "signature_hash": "27e8357e70e391bc",
+      "commit_sha": "28dfd7113d520f569415d983685066168a4396e1"
     }
   ]
 }

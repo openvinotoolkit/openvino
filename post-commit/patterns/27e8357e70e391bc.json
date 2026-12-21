@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "pip: ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE|Infrastructure",
+  "signature_hash": "27e8357e70e391bc",
+  "title": "Python API tests fail installing test requirements: pip hash mismatch on pip-proxy wheel",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-21T04:14:27Z",
+  "last_seen": "2026-12-21T04:14:27Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50721637052"
+  ],
+  "affected_commits": [
+    "28dfd7113d520f569415d983685066168a4396e1"
+  ],
+  "recent_timestamps": [
+    "2026-12-21T04:14:27Z"
+  ]
+}
