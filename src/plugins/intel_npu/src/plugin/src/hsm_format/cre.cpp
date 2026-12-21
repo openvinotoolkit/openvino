@@ -381,35 +381,34 @@ void CRE::append_to_expression(const std::shared_ptr<CREToken> requirement_token
 }
 
 void CRE::append_to_expression(const std::vector<std::shared_ptr<CREToken>>& subexpression) {
-    const size_t subexpression_size = subexpression.size();
-    if (!subexpression_size) {
+    if (subexpression.empty()) {
         return;
     }
-    CRE_ASSERT(is_expression_valid(subexpression), "Received an invalid subexpression to append to the CRE");
-    if (subexpression_already_registered(subexpression)) {
+
+    // Brackets are not required if the subexpression is the first one or if the subexpression has no binary
+    // operator. Otherwise, add brackets to ensure the correct order of evaluation.
+    const bool requires_brackets = !m_subexpressions.empty() && has_binary_operator(subexpression);
+    std::vector<std::shared_ptr<CREToken>> subexpression_to_store;
+    if (requires_brackets) {
+        subexpression_to_store.reserve(subexpression.size() + 2);
+        subexpression_to_store.push_back(CRE::OPEN_PTR);
+        subexpression_to_store.insert(subexpression_to_store.end(), subexpression.begin(), subexpression.end());
+        subexpression_to_store.push_back(CRE::CLOSE_PTR);
+    } else {
+        subexpression_to_store = subexpression;
+    }
+
+    // Validate the exact form that gets stored (brackets increase the depth). All stored subexpressions being valid
+    // guarantees the whole expression is valid, so it need not be validated again (e.g. in "to_string").
+    CRE_ASSERT(is_expression_valid(subexpression_to_store), "Received an invalid subexpression to append to the CRE");
+
+    if (subexpression_already_registered(subexpression_to_store) ||
+        (requires_brackets && subexpression_already_registered(subexpression))) {
         m_logger.trace("Subexpression already registered");
         return;
     }
 
-    if (m_subexpressions.empty() || !has_binary_operator(subexpression)) {
-        // Brackets are not required if the subexpression is the first one or if the subexpression has no binary
-        // operator
-        m_subexpressions.push_back(subexpression);
-        m_logger.trace("Appended a subexpression");
-        return;
-    }
-
-    // Add brackets to ensure the correct order of evaluation
-    std::vector<std::shared_ptr<CREToken>> enclosed_subexpression{CRE::OPEN_PTR};
-    enclosed_subexpression.insert(enclosed_subexpression.end(), subexpression.begin(), subexpression.end());
-    enclosed_subexpression.push_back(CRE::CLOSE_PTR);
-
-    if (subexpression_already_registered(enclosed_subexpression)) {
-        m_logger.trace("Subexpression already registered");
-        return;
-    }
-
-    m_subexpressions.push_back(enclosed_subexpression);
+    m_subexpressions.push_back(std::move(subexpression_to_store));
     m_logger.trace("Appended a subexpression");
 }
 
@@ -698,8 +697,9 @@ RuntimeRequirementsEvaluationResult CRE::check_compatibility(
 }
 
 std::string CRE::to_string() const {
+    // No validation required here: each subexpression is validated when it is added to the CRE, and stitching valid
+    // subexpressions together using "AND"s yields a valid expression.
     const std::vector<std::shared_ptr<CREToken>> expression = get_expression();
-    OPENVINO_ASSERT(is_expression_valid(expression), "Invalid CRE");
     std::string result("");
 
     bool is_first_token = true;
