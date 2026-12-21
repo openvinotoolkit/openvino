@@ -107,6 +107,7 @@ npu_vm_runtime_execution_context_handle_t VMExecutionContext::ensure(
     ze_context_handle_t ctx,
     ze_device_handle_t device,
     const std::shared_ptr<CommandQueue>& commandQueue,
+    const CommandQueueDesc& commandQueueDesc,
     ze_graph_dditable_ext_t* graphDdiTableExt,
     ze_command_queue_npu_dditable_ext_t* queueDdiTableExt) {
     if (_handle == nullptr) {
@@ -123,6 +124,10 @@ npu_vm_runtime_execution_context_handle_t VMExecutionContext::ensure(
         if (commandQueue) {
             _referencedCommandQueues.push_back(commandQueue);
         }
+        // Record the descriptor baked into this context (and, for the non-shared mode, the VM runtime's own
+        // internal queue) at creation time, so a later caller can diff against it instead of the graph's current
+        // descriptor.
+        _appliedCommandQueueDesc = commandQueueDesc;
     }
     return _handle;
 }
@@ -183,9 +188,16 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroInitStructsHolder>& i
                               init_structs->getContext(),
                               init_structs->getDevice(),
                               commandQueueDesc.sharedCommonQueue() ? _command_queue : nullptr,
+                              commandQueueDesc,
                               _init_structs->getGraphDdiTable().getImpl(),
                               _init_structs->getCommandQueueDdiTable().getImpl());
-    _runtime_config_command_queue_desc = commandQueueDesc;
+    // Diff the first push() against the descriptor actually applied when the execution context (and, in non-shared
+    // mode, the VM runtime's internal queue) was created, not against the current descriptor: the context may have
+    // been created earlier (e.g. for shape prediction on a since-rejected inference) under an older priority or
+    // workload type. Seeding the baseline with the current descriptor would make update_runtime_config() see no
+    // diff and silently skip re-applying a priority/workload change that was never actually delivered to an
+    // already-created internal queue.
+    _runtime_config_command_queue_desc = _executionContext->appliedCommandQueueDesc().value();
     _runtime_config_command_queue_desc_valid = true;
 
     _logger.debug("Event pool and command queue setup completed");

@@ -1046,13 +1046,17 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
 // predicted output does not fit). A subsequent retry with a correctly sized output tensor must then succeed and
 // construct the pipeline for the first time. Exercises a Priority change via set_property() at two points, in
 // both shared and non-shared queue modes:
-//   1. Between the rejected attempt and the retry, while the pipeline still does not exist. In non-shared mode
-//      the new priority is applied directly to the graph's own long-lived command queue
-//      (DynamicGraph::set_model_priority()) rather than picked up later by DynamicPipeline::push(), so it must
-//      already be in effect once the not-yet-created pipeline is finally constructed on the retry. get_property()
-//      is used to confirm this, since it is the only observable effect common to both queue modes at this point.
-//   2. After the retry, once the pipeline (and its command queue) exist. For the shared common queue, the change
-//      is instead picked up by DynamicPipeline::push()'s descriptor diff and logged explicitly via
+//   1. Between the rejected attempt and the retry, while the pipeline still does not exist. The rejected attempt's
+//      shape prediction already created the VM execution context (and, in non-shared mode, the VM runtime's own
+//      internal command queue) at the old (LOW) priority, before set_property(HIGH) runs. get_property() confirms
+//      the OpenVINO-side descriptor change immediately, regardless of queue mode, but that alone does not prove the
+//      already-created context/internal queue picked it up. DynamicPipeline's constructor must diff its first
+//      push() against the descriptor that was actually applied when that context was created, not the current one,
+//      so this retry's first push() still delivers the priority change via its runtime-config diff
+//      (update_runtime_config()) even though the pipeline itself is being constructed for the first time now, for
+//      both queue modes; this test asserts on that log directly.
+//   2. After the retry, once the pipeline (and its command queue) exist. For the shared common queue, a further
+//      change is picked up by DynamicPipeline::push()'s descriptor diff and logged explicitly via
 //      update_runtime_config(), which this test asserts on directly; for the non-shared, graph-owned queue it is
 //      still applied synchronously via zeCommandQueueSetPriorityExt with no push()-side log, so get_property() plus
 //      a successful inference remain the only available confirmation there.
@@ -1142,6 +1146,12 @@ TEST_P(InferWithHostCompileTests, UndersizedOutputRejectedBeforePipelineCreation
         const std::string retryLog = logCapture.str();
         EXPECT_NE(retryLog.find("create_pipeline_impl - constructing pipeline"), std::string::npos)
             << tag << ": Expected the retry to construct the pipeline for the first time:\n"
+            << retryLog;
+        EXPECT_NE(retryLog.find("update_runtime_config - priority changed"), std::string::npos)
+            << tag
+            << ": Expected the newly constructed pipeline's first push() to detect and redeliver the priority "
+               "change that happened while the VM execution context already existed (created by the rejected "
+               "attempt's shape prediction), instead of silently treating it as already applied:\n"
             << retryLog;
 
         // The pipeline (and its command queue) now exist. A further Priority change must be picked up by the next

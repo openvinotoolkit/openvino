@@ -53,6 +53,7 @@ npu_vm_runtime_execution_context_handle_t ZeroDynamicInferRequest::ensure_execut
                                   _initStructs->getContext(),
                                   _initStructs->getDevice(),
                                   commandQueue,
+                                  commandQueueDesc,
                                   _initStructs->getGraphDdiTable().getImpl(),
                                   _initStructs->getCommandQueueDdiTable().getImpl());
     }

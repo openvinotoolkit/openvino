@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "intel_npu/utils/network_metadata.hpp"
 #include "intel_npu/utils/vm/mem_ref_type.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_utils.hpp"
@@ -17,6 +19,12 @@ struct VMExecutionContext {
     npu_vm_runtime_execution_context_handle_t _handle = nullptr;
     // Shared queues the VM runtime may still hold a fence on. Released only after the handle is destroyed.
     std::vector<std::shared_ptr<CommandQueue>> _referencedCommandQueues;
+    // The command queue descriptor that was actually in effect when the handle was created (and, in non-shared
+    // queue mode, baked into the VM runtime's own internal command queue). A later DynamicPipeline must diff its
+    // first push() against this value rather than the graph's current descriptor, since a priority/workload change
+    // made after this context already existed (e.g. between a rejected first inference and the pipeline's
+    // construction) would otherwise go undetected and never reach the already-created internal queue.
+    std::optional<CommandQueueDesc> _appliedCommandQueueDesc;
 
     VMExecutionContext() = default;
     VMExecutionContext(const VMExecutionContext&) = delete;
@@ -26,14 +34,21 @@ struct VMExecutionContext {
     ~VMExecutionContext();
 
     // commandQueue is nullptr when the VM runtime owns its internal queue (shared common queue disabled).
+    // commandQueueDesc is the descriptor that is actually applied when this call creates the handle; it is recorded
+    // and has no effect on calls that find the handle already created (see appliedCommandQueueDesc()).
     npu_vm_runtime_execution_context_handle_t ensure(npu_vm_runtime_handle_t vmRuntime,
                                                      ze_context_handle_t ctx,
                                                      ze_device_handle_t device,
                                                      const std::shared_ptr<CommandQueue>& commandQueue,
+                                                     const CommandQueueDesc& commandQueueDesc,
                                                      ze_graph_dditable_ext_t* graphDdiTableExt,
                                                      ze_command_queue_npu_dditable_ext_t* queueDdiTableExt);
     npu_vm_runtime_execution_context_handle_t handle() const {
         return _handle;
+    }
+    // Valid once the handle has been created (i.e. after the first ensure() call).
+    const std::optional<CommandQueueDesc>& appliedCommandQueueDesc() const {
+        return _appliedCommandQueueDesc;
     }
 };
 
