@@ -337,7 +337,7 @@ void parseKernels(Context& ctx) {
 
 namespace {
 
-constexpr std::size_t kMaxBindWords = 4096;
+constexpr std::size_t kMaxArgsWords = 4096;
 
 std::uint64_t layoutWord(const value& v, const std::string& field) {
     const auto hex = text(v, field);
@@ -347,14 +347,14 @@ std::uint64_t layoutWord(const value& v, const std::string& field) {
     return std::stoull(hex, nullptr, 16);
 }
 
-// A version-3 kernel: its Bind entries, checked against the arenas and the resources (manifest.hpp BindEntry).
+// A version-3 kernel: its Args entries, checked against the arenas and the resources (manifest.hpp ArgEntry).
 KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) {
     const auto& a = *m.arenas;
     KernelDesc k;
     k.name = text(key(v, "name", field), field + ".name");
     for (const char* old : {"config", "config_bytes", "params"}) {
         if (v.contains(old)) {
-            bad(field + "." + old, "belongs to version 2 (version 3 gives the bind)");
+            bad(field + "." + old, "belongs to version 2 (version 3 gives the args)");
         }
     }
     k.layout = layoutWord(key(v, "layout", field), field + ".layout");
@@ -377,15 +377,15 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
     for (const auto& s : a.pointers) {
         slotOf[s.slot] = "pointer:" + s.global;
     }
-    const auto& bind = array(key(v, "bind", field), field + ".bind");
-    if (bind.size() + 1 > kMaxBindWords) {
-        bad(field + ".bind", "has more than 4095 entries");
+    const auto& args = array(key(v, "args", field), field + ".args");
+    if (args.size() + 1 > kMaxArgsWords) {
+        bad(field + ".args", "has more than 4095 entries");
     }
-    for (std::size_t i = 0; i < bind.size(); ++i) {
-        const std::string bf = field + ".bind[" + std::to_string(i) + "]";
-        const auto& e = object(bind[i], bf);
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string bf = field + ".args[" + std::to_string(i) + "]";
+        const auto& e = object(args[i], bf);
         const auto tag = text(key(e, "tag", bf), bf + ".tag");
-        BindEntry b;
+        ArgEntry b;
         const auto offset = [&]() {
             const auto o = u64(key(e, "offset", bf), bf + ".offset");
             if (o % 8 != 0) {
@@ -420,39 +420,39 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
                 }
             }
         } else if (tag == "scratch") {
-            b.tag = BindTag::Scratch;
+            b.tag = ArgTag::Scratch;
             b.offset = offset();
             if (b.offset >= std::max<std::uint64_t>(k.scratchBytes, 1)) {
                 bad(bf, "is past the kernel's scratch_bytes");
             }
         } else if (tag == "state") {
-            b.tag = BindTag::State;
+            b.tag = ArgTag::State;
             b.offset = offset();
             if (b.offset >= a.stateBytes) {
                 bad(bf, "is past arenas.state.bytes");
             }
         } else if (tag == "io") {
-            b.tag = BindTag::Io;
+            b.tag = ArgTag::Io;
             b.offset = offset();
             const auto r = regionAt.find(b.offset);
             if (r == regionAt.end() || r->second == "inputs" || r->second == "pointers" || r->second == "step") {
                 bad(bf, "is the start of no logits, token_out or status region");
             }
         } else if (tag == "io_u32") {
-            b.tag = BindTag::IoU32;
+            b.tag = ArgTag::IoU32;
             b.offset = u64(key(e, "offset", bf), bf + ".offset");
             if (stepAt.count(b.offset) == 0) {
                 bad(bf, "is no field of the region step");
             }
         } else if (tag == "io_ptr" || tag == "input_u32") {
-            b.tag = tag == "io_ptr" ? BindTag::IoPtr : BindTag::InputU32;
+            b.tag = tag == "io_ptr" ? ArgTag::IoPtr : ArgTag::InputU32;
             b.offset = offset();
             const auto s = slotOf.find(b.offset);
-            if (s == slotOf.end() || (b.tag == BindTag::InputU32 && s->second != kIdsPort)) {
+            if (s == slotOf.end() || (b.tag == ArgTag::InputU32 && s->second != kIdsPort)) {
                 bad(bf, tag == "io_ptr" ? "is no slot of the regions inputs or pointers" : "is not the slot of input_ids");
             }
         } else if (tag == "const") {
-            b.tag = BindTag::Const;
+            b.tag = ArgTag::Const;
             b.value = u32(key(e, "value", bf), bf + ".value");
             if (b.value >= (1u << 29)) {
                 bad(bf + ".value", "a const field is at most 2^29 - 1 (the word's 3 tag bits)");
@@ -460,25 +460,25 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
         } else {
             bad(bf + ".tag", "unknown tag \"" + tag + "\"");
         }
-        k.bind.push_back(std::move(b));
+        k.args.push_back(std::move(b));
     }
-    const auto count = [&](BindTag tag, std::uint64_t offset) {
-        return std::count_if(k.bind.begin(), k.bind.end(), [&](const BindEntry& b) {
+    const auto count = [&](ArgTag tag, std::uint64_t offset) {
+        return std::count_if(k.args.begin(), k.args.end(), [&](const ArgEntry& b) {
             return b.tag == tag && b.offset == offset;
         });
     };
     const auto position = a.step.find("position");
-    if (position == a.step.end() || count(BindTag::IoU32, position->second) != 1) {
-        bad(field + ".bind", "needs the step's position once");
+    if (position == a.step.end() || count(ArgTag::IoU32, position->second) != 1) {
+        bad(field + ".args", "needs the step's position once");
     }
-    if (count(BindTag::Io, a.io.at("logits").offset) == 0) {
-        bad(field + ".bind", "needs the logits io");
+    if (count(ArgTag::Io, a.io.at("logits").offset) == 0) {
+        bad(field + ".args", "needs the logits io");
     }
-    if (count(BindTag::Io, a.io.at("status").offset) != 1) {
-        bad(field + ".bind", "needs the status io once");
+    if (count(ArgTag::Io, a.io.at("status").offset) != 1) {
+        bad(field + ".args", "needs the status io once");
     }
-    if (k.bind.empty()) {
-        bad(field + ".bind", "is empty");
+    if (k.args.empty()) {
+        bad(field + ".args", "is empty");
     }
     return k;
 }
@@ -508,8 +508,8 @@ void parseKernelsV3(Context& ctx) {
     if (m.decode.name == m.prefill.name) {
         bad("kernels", "decode and prefill must be distinct kernels");
     }
-    const auto takes = [](const KernelDesc& k, BindTag tag, std::uint64_t slot) {
-        return std::any_of(k.bind.begin(), k.bind.end(), [&](const BindEntry& b) {
+    const auto takes = [](const KernelDesc& k, ArgTag tag, std::uint64_t slot) {
+        return std::any_of(k.args.begin(), k.args.end(), [&](const ArgEntry& b) {
             return b.tag == tag && b.offset == slot;
         });
     };
@@ -523,17 +523,17 @@ void parseKernelsV3(Context& ctx) {
     for (const auto& in : a.inputs) {
         const bool ids = in.port == kIdsPort;
         for (const auto* k : decodes) {
-            if (!takes(*k, ids ? BindTag::InputU32 : BindTag::IoPtr, in.slot)) {
+            if (!takes(*k, ids ? ArgTag::InputU32 : ArgTag::IoPtr, in.slot)) {
                 bad("kernels." + k->name, "does not take the model input " + in.port);
             }
         }
-        if (!takes(m.prefill, BindTag::IoPtr, in.slot)) {
+        if (!takes(m.prefill, ArgTag::IoPtr, in.slot)) {
             bad("kernels.prefill", "does not take the model input " + in.port);
         }
     }
     const auto nTokens = a.step.find("n_tokens");
-    if (nTokens == a.step.end() || !takes(m.prefill, BindTag::IoU32, nTokens->second)) {
-        bad("kernels.prefill.bind", "needs the step's n_tokens");
+    if (nTokens == a.step.end() || !takes(m.prefill, ArgTag::IoU32, nTokens->second)) {
+        bad("kernels.prefill.args", "needs the step's n_tokens");
     }
     if (!m.inputs.empty() && m.longRope) {
         bad("pipeline.long_rope", "is not supported with model inputs beside input_ids (the session replays the token ids)");
@@ -549,14 +549,14 @@ void parseKernelsV3(Context& ctx) {
             bad("pipeline.long_rope.table", "has no slot in arenas.io.pointers");
         }
         for (const auto* k : m.kernels()) {
-            if (!takes(*k, BindTag::IoPtr, slot->slot)) {
+            if (!takes(*k, ArgTag::IoPtr, slot->slot)) {
                 bad("pipeline.long_rope.table", "kernel " + k->name + " does not take it");
             }
         }
     }
     std::set<std::string> tablesTaken;
     for (const auto* k : m.kernels()) {
-        for (const auto& b : k->bind) {
+        for (const auto& b : k->args) {
             if (!b.table.empty()) {
                 tablesTaken.insert(b.table);
             }

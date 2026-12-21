@@ -333,14 +333,14 @@ struct LaunchRecord {
     std::vector<std::uint32_t> table;   // the first layer table
     std::vector<std::uint32_t> tokens;  // the token buffer (the prefill kernel)
     std::vector<void*> params;          // the parameters, as the device got them (host memory of the mock)
-    // launch layout 3: the kernel's Bind (word 0 the layout signature) and the step fields (position, n_tokens, want_logits)
-    std::vector<std::uint64_t> bind;
+    // launch layout 3: the kernel's Args (word 0 the layout signature) and the step fields (position, n_tokens, want_logits)
+    std::vector<std::uint64_t> args;
     std::vector<std::uint32_t> step;
 };
 
-// What the version-3 fixture states (v3FixtureJson): the Io regions, the Bind of each kernel (word i + 1 is bind[i]).
+// What the version-3 fixture states (v3FixtureJson): the Io regions, the Args of each kernel (word i + 1 is args[i]).
 constexpr std::uint64_t kV3LogitsOffset = 64, kV3StatusOffset = 128, kV3InputsOffset = 0, kV3StepOffset = 16;
-constexpr std::size_t kV3DecodeBindWords = 11, kV3PrefillBindWords = 10;
+constexpr std::size_t kV3DecodeArgsWords = 11, kV3PrefillArgsWords = 10;
 constexpr std::uint64_t kV3DecodeLayout = 0xa1, kV3PrefillLayout = 0xb2;
 
 // A device whose memory is host memory at fake device addresses above 4 GiB, and whose kernels are not run: a launch
@@ -459,16 +459,16 @@ private:
             std::memcpy(logits, written.data(), written.size() * sizeof(float));
         }
 
-        // The version-3 fixture's kernels ({&Bind, &Scratch, &State, &Io}): the table is Bind word 1, the step, the status and the
+        // The version-3 fixture's kernels ({&Args, &Scratch, &State, &Io}): the table is Args word 1, the step, the status and the
         // logits are at their Io offsets, the ids are read through the slot of the region inputs.
         void runLayout3(const std::vector<void*>& params) {
             const bool prefill = m_kernel == "prefill";
             LaunchRecord record;
             record.kernel = m_kernel;
             record.params = params;
-            const auto* bind = static_cast<const std::uint64_t*>(params.at(0));
-            record.bind.assign(bind, bind + (prefill ? kV3PrefillBindWords : kV3DecodeBindWords));
-            const auto* table = reinterpret_cast<const std::uint32_t*>(m_device.hostPointer(record.bind.at(1)));
+            const auto* args = static_cast<const std::uint64_t*>(params.at(0));
+            record.args.assign(args, args + (prefill ? kV3PrefillArgsWords : kV3DecodeArgsWords));
+            const auto* table = reinterpret_cast<const std::uint32_t*>(m_device.hostPointer(record.args.at(1)));
             record.table.assign(table, table + kTableWords);
             auto* io = static_cast<std::uint8_t*>(params.at(3));
             const auto* step = reinterpret_cast<const std::uint32_t*>(io + kV3StepOffset);

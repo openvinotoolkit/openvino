@@ -29,8 +29,8 @@ Manifest parseManifest(const std::string& source) {
 
     Manifest m;
     m.version = version;
-    if (version == 3 && text(key(root, "abi", "abi"), "abi") != "compiler_list_v2") {
-        bad("abi", "a version-3 package is launched with compiler_list_v2");
+    if (version == 3 && text(key(root, "abi", "abi"), "abi") != "compiler_list_v1") {
+        bad("abi", "this plugin launches a version-3 package with compiler_list_v1");
     }
     m.name = text(key(root, "name", "name"), "name");
 

@@ -54,13 +54,13 @@ struct ModelInput {
 constexpr const char* kIdsPort = "input_ids";
 constexpr const char* kIdsBind = "input:input_ids";
 
-// A Bind word of a version-3 kernel: where an address comes from (abs, scratch, state, io, io_ptr) or where a config field's value
+// A Args word of a version-3 kernel: where an address comes from (abs, scratch, state, io, io_ptr) or where a config field's value
 // comes from (const, io_u32: a field of the Io region step, input_u32). The low 3 bits of the word are the tag
 // (runtime/contract/launch_layout.hpp of the npu_dsl repository).
-enum class BindTag { Abs, Scratch, State, Io, IoPtr, Const, IoU32, InputU32 };
+enum class ArgTag { Abs, Scratch, State, Io, IoPtr, Const, IoU32, InputU32 };
 
-struct BindEntry {
-    BindTag tag = BindTag::Abs;
+struct ArgEntry {
+    ArgTag tag = ArgTag::Abs;
     std::string table;   // abs: a table of Manifest::tables
     std::string global;  // abs: a global weight
     std::size_t resource = static_cast<std::size_t>(-1);  // abs: a const resource
@@ -73,17 +73,17 @@ struct KernelDesc {
     std::uint32_t configBytes = 0;
     std::vector<ConfigField> config;
     std::vector<ParamDesc> params;
-    // version 3 (launch layout 3, docs/design/model_json_v3.md of the npu_dsl repository): the kernel's Bind, word i + 1 is bind[i]
-    std::uint64_t layout = 0;  // Bind word 0: the layout signature the ELF also carries
+    // version 3 (launch layout 3, docs/design/model_json_v3.md of the npu_dsl repository): the kernel's Args, word i + 1 is args[i]
+    std::uint64_t layout = 0;  // Args word 0: the layout signature the ELF also carries
     std::uint64_t scratchBytes = 0;
-    std::vector<BindEntry> bind;
+    std::vector<ArgEntry> args;
 
     const ConfigField* configBind(const std::string& bind) const;
     const ParamDesc* ioBind(const std::string& bind) const;
-    // What a launch passes: version 2 the config block, the params, the status area; version 3 four addresses (the Bind, the
+    // What a launch passes: version 2 the config block, the params, the status area; version 3 four addresses (the Args, the
     // Scratch, the session's State and Io).
     std::size_t launchParameters() const {
-        return bind.empty() ? params.size() + 2 : 4;
+        return args.empty() ? params.size() + 2 : 4;
     }
 };
 
@@ -185,7 +185,7 @@ static_assert(kDecodeKernel == 0 && kPrefillKernel == 1 && kDecodeAltKernel == 2
 // what a language model with a prefill and a decode kernel needs; anything else is refused by name. The tables the
 // kernels find the weights and the state through are given word for word: the plugin knows no layer or kind.
 struct Manifest {
-    std::uint32_t version = 2;  // 3: launch layout 3 (arenas, Bind; the kernels take six launch words)
+    std::uint32_t version = 2;  // 3: launch layout 3 (arenas, Args; the kernels take four launch addresses)
     std::optional<Arenas> arenas;  // version 3
     std::string name;
     std::string deviceKey;

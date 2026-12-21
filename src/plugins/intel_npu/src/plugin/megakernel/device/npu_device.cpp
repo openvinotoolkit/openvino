@@ -55,20 +55,17 @@ void checkLaunchAbi(const std::string& name, const std::uint8_t* elf, std::size_
                     "Megakernel: kernel ",
                     name,
                     " is not an ELF file");
-    // The linker merges the string into .text, so the whole file is searched. compiler_list_v2 is the same list read by a
-    // kernel of launch layout 3; the Package pairs it with the manifest's version.
+    // The linker merges the string into .text, so the whole file is searched.
     const auto has = [&](const char* tag) {
         const std::string t(tag);
         return std::search(elf, elf + size, t.begin(), t.end()) != elf + size;
     };
-    OPENVINO_ASSERT(has(launch_abi::kTag) || has(launch_abi::kTagV2),
+    OPENVINO_ASSERT(has(launch_abi::kTag),
                     "Megakernel: kernel ",
                     name,
                     " is not built for the launch ABI ",
                     launch_abi::kTag,
-                    " or ",
-                    launch_abi::kTagV2,
-                    " (build it with NPU_DSL_LAUNCH_ABI=compiler_list_v1 or compiler_list_v2)");
+                    " (build it with NPU_DSL_LAUNCH_ABI=compiler_list_v1)");
 }
 
 void moduleAnchor() {}

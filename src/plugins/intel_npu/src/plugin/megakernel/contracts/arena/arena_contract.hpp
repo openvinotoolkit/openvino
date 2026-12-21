@@ -16,7 +16,7 @@
 
 namespace intel_npu::megakernel {
 
-// The contract of a version-3 manifest (launch layout 3): a launch is four addresses, the kernel's Bind and the Scratch arena (both
+// The contract of a version-3 manifest (launch layout 3): a launch is four addresses, the kernel's Args and the Scratch arena (both
 // the package's), the session's State and Io; the step (position, token count, want_logits) is written to the Io region step.
 // The session's memory is these two arenas, plus a buffer per model input that the region `inputs` of Io points at:
 // sized by the request, it grows when a request brings more tokens than it holds, so that a request of any length is

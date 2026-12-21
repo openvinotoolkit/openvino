@@ -170,7 +170,7 @@ void ArenaContract::prepare(std::size_t kernel, const StepInput& input, std::siz
     writeStep("position", static_cast<std::uint32_t>(pos));
     writeStep("n_tokens", static_cast<std::uint32_t>(n));
     writeStep("want_logits", wantLogits ? 1u : 0u);
-    m_params = {m_package.bind(kernel), m_package.scratchArena(), m_state, m_io};
+    m_params = {m_package.args(kernel), m_package.scratchArena(), m_state, m_io};
 }
 
 void ArenaContract::launch(std::size_t, GraphLaunch& launch) {

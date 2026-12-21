@@ -226,7 +226,7 @@ void parseResources(Context& ctx) {
         m.tables.emplace(t.key(), parseTable(t.value(), "tables." + t.key(), used, m));
     }
     for (std::size_t i = 0; i < used.size(); ++i) {
-        if (!used[i] && m.resources[i].type != ResourceType::Const) {  // a const is bound by a kernel's Bind
+        if (!used[i] && m.resources[i].type != ResourceType::Const) {  // a const is bound by a kernel's Args
             bad("resources[" + std::to_string(i) + "]", "no table word points at it");
         }
     }

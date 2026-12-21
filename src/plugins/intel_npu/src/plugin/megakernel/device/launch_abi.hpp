@@ -15,10 +15,7 @@ namespace intel_npu::megakernel::launch_abi {
 // A graph tensor of an ExternalKernel is reached by DMA only (a SHAVE that loads from or stores to the address the
 // compiler gives for one faults), so the config block, the layer table, the io buffers and the status area stay
 // allocations of the device that the kernel reads and writes directly, and their addresses go in the list.
-inline constexpr char kTag[] = "npudsl-launch-abi:compiler_list_v1";  // inside every ELF of this ABI
-// "compiler_list_v2": the same list, read by a kernel of launch layout 3 (model.json version 3): four addresses, the kernel's Bind,
-// the Scratch arena, the session's State and Io.
-inline constexpr char kTagV2[] = "npudsl-launch-abi:compiler_list_v2";
+inline constexpr char kTag[] = "npudsl-launch-abi:compiler_list_v1";  // inside every ELF of this ABI, whatever its launch layout
 inline constexpr std::size_t kMaxParams = 128;
 
 }  // namespace intel_npu::megakernel::launch_abi

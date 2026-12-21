@@ -52,9 +52,9 @@ public:
         return m_longRope;
     }
     void* scratch(const std::string& name) const;
-    // Version 3: the Bind of kernel `index` (u64 words) and the Scratch arena the kernels share.
-    void* bind(std::size_t index) const {
-        return m_binds.at(index);
+    // Version 3: the Args of kernel `index` (u64 words) and the Scratch arena the kernels share.
+    void* args(std::size_t index) const {
+        return m_args.at(index);
     }
     void* scratchArena() const {
         return m_scratchArena;
@@ -73,7 +73,7 @@ public:
     }
 
 private:
-    void bindArenas();  // version 3: the Scratch arena, the consts, the tables, the Bind of each kernel
+    void writeArenas();  // version 3: the Scratch arena, the consts, the tables, the Args of each kernel
 
     Manifest m_manifest;
     std::unique_ptr<GraphDevice> m_device;  // before the kernels: they are compiled on it
@@ -83,7 +83,7 @@ private:
     std::map<std::string, void*> m_scratch;
     void* m_scratchArena = nullptr;
     std::map<std::string, void*> m_tables;  // version 3
-    std::vector<void*> m_binds;             // version 3, per kernel
+    std::vector<void*> m_args;             // version 3, per kernel
     void* m_longRope = nullptr;
     std::mutex m_launchMutex;
     std::atomic<bool> m_unsafe{false};

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// model.json version 3 (launch layout 3): the manifest, the package's Bind and tables, and a session's arenas, on the mock
+// model.json version 3 (launch layout 3): the manifest, the package's Args and tables, and a session's arenas, on the mock
 // device.
 
 #include <gtest/gtest.h>
@@ -24,7 +24,7 @@ namespace {
 // const resource (4); State holds the two page directories; Io holds the ids slot, the step, the logits and the status; the
 // decode kernel takes its token as the first u32 of the ids, the prefill kernel the ids buffer.
 std::string v3FixtureJson() {
-    return R"({"format":"npudsl-model","version":3,"abi":"compiler_list_v2","name":"tiny","arch":"tiny",)"
+    return R"({"format":"npudsl-model","version":3,"abi":"compiler_list_v1","name":"tiny","arch":"tiny",)"
            R"("target":{"device_key":"5010","tiles":1,"shaves_per_tile":2,"workers":2,"cmx_budget_bytes":65536,)"
            R"("first_kernel_barrier":12},"status":{"slot_bytes":16,"ok":1,"profile_bytes":0,"trace_bytes":0},)"
            R"("limits":{"vocab":8,"max_seq":16},"resources":[{"type":"weight","file":"layer_00.bin","tensor":"wq",)"
@@ -40,11 +40,11 @@ std::string v3FixtureJson() {
            R"("status":{"offset":128,"bytes":32}}},"scratch":{"bytes":256}},)"
            R"("inputs":[{"port":"input_ids","dtype":"u32","row_bytes":4}],)"
            R"("kernels":{"decode":{"name":"decode","layout":"00000000000000a1","scratch_bytes":128,)"
-           R"("bind":[{"tag":"abs","table":"table"},{"tag":"abs","global":"embed","bytes":64},)"
+           R"("args":[{"tag":"abs","table":"table"},{"tag":"abs","global":"embed","bytes":64},)"
            R"({"tag":"scratch","offset":0},{"tag":"io","offset":64},{"tag":"abs","resource":4},)"
            R"({"tag":"io","offset":128},{"tag":"const","value":2},{"tag":"io_u32","offset":16},{"tag":"input_u32","offset":0},)"
            R"({"tag":"io_u32","offset":24}]},"prefill":{"name":"prefill","layout":"00000000000000b2","scratch_bytes":256,)"
-           R"("bind":[{"tag":"abs","table":"table"},{"tag":"abs","global":"embed","bytes":64},)"
+           R"("args":[{"tag":"abs","table":"table"},{"tag":"abs","global":"embed","bytes":64},)"
            R"({"tag":"scratch","offset":128},{"tag":"io_ptr","offset":0},{"tag":"io","offset":64},)"
            R"({"tag":"io","offset":128},{"tag":"const","value":2},{"tag":"io_u32","offset":20},{"tag":"io_u32","offset":16}]}},)"
            R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,)"
@@ -54,7 +54,7 @@ std::string v3FixtureJson() {
 std::string elf(const std::string& kernel, std::uint64_t layout) {
     char hex[17];
     std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(layout));
-    return std::string("\x7f") + "ELF npudsl-launch-abi:compiler_list_v2 npudsl-layout:" + kernel + ":" + hex;
+    return std::string("\x7f") + "ELF npudsl-launch-abi:compiler_list_v1 npudsl-layout:" + kernel + ":" + hex;
 }
 
 // A version-3 package directory: the fixture's model.json and files, the kernels tagged for their layout.
@@ -71,7 +71,7 @@ std::uint64_t u64At(const std::uint8_t* p) {
     return v;
 }
 
-TEST(MegakernelV3Manifest, ReadsTheArenasAndTheBind) {
+TEST(MegakernelV3Manifest, ReadsTheArenasAndTheArgs) {
     const auto m = parseManifest(v3FixtureJson());
     EXPECT_EQ(m.version, 3u);
     ASSERT_TRUE(m.arenas.has_value());
@@ -84,8 +84,8 @@ TEST(MegakernelV3Manifest, ReadsTheArenasAndTheBind) {
     EXPECT_TRUE(m.inputs.empty());  // input_ids is not a row input
     EXPECT_EQ(m.maxTokens, m.maxSeq);
     EXPECT_EQ(m.decode.layout, kV3DecodeLayout);
-    EXPECT_EQ(m.decode.bind.size() + 1, kV3DecodeBindWords);
-    EXPECT_EQ(m.prefill.bind.size() + 1, kV3PrefillBindWords);
+    EXPECT_EQ(m.decode.args.size() + 1, kV3DecodeArgsWords);
+    EXPECT_EQ(m.prefill.args.size() + 1, kV3PrefillArgsWords);
     EXPECT_EQ(m.decode.launchParameters(), 4u);
     EXPECT_EQ(m.arenas->step.at("n_tokens"), kV3StepOffset + 4);
     EXPECT_EQ(m.tables.at("table").addresses.size(), 2u);
@@ -115,7 +115,7 @@ INSTANTIATE_TEST_SUITE_P(
     Rows,
     MegakernelV3Refusal,
     ::testing::Values(
-        Refusal{"abi", R"("abi":"compiler_list_v2")", R"("abi":"compiler_list_v1")", "compiler_list_v2"},
+        Refusal{"abi", R"("abi":"compiler_list_v1")", R"("abi":"gc_wrapper_v1")", "compiler_list_v1"},
         Refusal{"max_tokens", R"("max_seq":16})", R"("max_seq":16,"max_tokens":16})", "limits.max_tokens"},
         Refusal{"state_reloc_on_weight", R"([1,"abs",0])", R"([1,"state",0])", "tables.table.relocs"},
         Refusal{"abs_reloc_on_state", R"([3,"state",1])", R"([3,"abs",1])", "tables.table.relocs"},
@@ -149,19 +149,19 @@ INSTANTIATE_TEST_SUITE_P(
         return std::string(info.param.name);
     });
 
-TEST(MegakernelV3Package, WritesTheBindAndTheTablesOnce) {
+TEST(MegakernelV3Package, WritesTheArgsAndTheTablesOnce) {
     const auto dir = v3Package();
     const auto loaded = load(*dir);
     const auto& package = *loaded.package;
     auto& device = *loaded.device;
     const auto* table = static_cast<const std::uint32_t*>(
-        static_cast<void*>(device.hostPointer(static_cast<const std::uint64_t*>(package.bind(0))[1])));
+        static_cast<void*>(device.hostPointer(static_cast<const std::uint64_t*>(package.args(0))[1])));
     // weight words: device addresses; state words: offsets in State
     EXPECT_EQ(table[0], kKindId);
     EXPECT_EQ(table[1] | (std::uint64_t(table[2]) << 32), device.deviceAddress(weightOf(package, 0, "wq")));
     EXPECT_EQ(table[3] | (std::uint64_t(table[4]) << 32), 0u);
     EXPECT_EQ(table[8] | (std::uint64_t(table[9]) << 32), 4096u);
-    const auto* bind = static_cast<const std::uint64_t*>(package.bind(0));
+    const auto* bind = static_cast<const std::uint64_t*>(package.args(0));
     EXPECT_EQ(bind[0], kV3DecodeLayout);
     EXPECT_EQ(bind[2], device.deviceAddress(package.global("embed")));
     EXPECT_EQ(bind[3], 0u | 1u);  // scratch 0
@@ -174,7 +174,7 @@ TEST(MegakernelV3Package, WritesTheBindAndTheTablesOnce) {
     EXPECT_EQ(bind[8], (kV3StepOffset << 3) | 1u);         // io_u32: the step's position
     EXPECT_EQ(bind[9], (kV3InputsOffset << 3) | 2u);       // input_u32: the first id
     EXPECT_EQ(bind[10], ((kV3StepOffset + 8) << 3) | 1u);  // io_u32: want_logits
-    const auto* prefill = static_cast<const std::uint64_t*>(package.bind(1));
+    const auto* prefill = static_cast<const std::uint64_t*>(package.args(1));
     EXPECT_EQ(prefill[0], kV3PrefillLayout);
     EXPECT_EQ(prefill[4], kV3InputsOffset | 4u);                 // io_ptr
     EXPECT_EQ(prefill[8], ((kV3StepOffset + 4) << 3) | 1u);      // io_u32: n_tokens
@@ -183,19 +183,11 @@ TEST(MegakernelV3Package, WritesTheBindAndTheTablesOnce) {
 TEST(MegakernelV3Package, RefusesAKernelOfAnotherLayout) {
     {
         const auto dir = v3Package();
-        dir->write("npu5010_decode.elf", elf("decode", 0xa2));  // the Bind of another build
+        dir->write("npu5010_decode.elf", elf("decode", 0xa2));  // the Args of another build
         EXPECT_THAT(refusal([&] {
                         load(*dir);
                     }),
                     ::testing::HasSubstr("npudsl-layout:decode:00000000000000a1"));
-    }
-    {
-        const auto dir = v3Package();
-        dir->write("npu5010_prefill.elf", "\x7f" "ELF npudsl-launch-abi:compiler_list_v1 npudsl-layout:prefill:00000000000000b2");
-        EXPECT_THAT(refusal([&] {
-                        load(*dir);
-                    }),
-                    ::testing::HasSubstr("compiler_list_v2"));
     }
     {
         const TempPackage dir;  // version 2 with a layout-3 kernel
@@ -222,11 +214,11 @@ TEST(MegakernelV3Session, LaunchesWithFourAddressesAndTheStepInIo) {
     const auto& p = device.launches[0];
     EXPECT_EQ(p.kernel, "prefill");
     ASSERT_EQ(p.params.size(), 4u);
-    EXPECT_EQ(p.params[0], loaded.package->bind(1));
+    EXPECT_EQ(p.params[0], loaded.package->args(1));
     EXPECT_EQ(p.params[1], loaded.package->scratchArena());
     EXPECT_EQ(p.step, (std::vector<std::uint32_t>{0, 5, 1}));  // position, n_tokens, want_logits
     EXPECT_EQ(p.tokens, prompt);
-    EXPECT_EQ(p.bind[0], kV3PrefillLayout);
+    EXPECT_EQ(p.args[0], kV3PrefillLayout);
     const auto& d = device.launches[1];
     EXPECT_EQ(d.kernel, "decode");
     EXPECT_EQ(d.step, (std::vector<std::uint32_t>{5, 1, 1}));
@@ -321,7 +313,7 @@ TEST(MegakernelV3Session, ResetZeroesTheStateButKeepsThePages) {
     EXPECT_EQ(std::vector<std::uint8_t>(state + 6144, state + 6160), std::vector<std::uint8_t>(16, 0));
     EXPECT_EQ(u64At(state), page);
     // tab2 holds the State offset of h
-    const auto* bind = static_cast<const std::uint64_t*>(loaded.package->bind(1));
+    const auto* bind = static_cast<const std::uint64_t*>(loaded.package->args(1));
     const auto* tab2 = reinterpret_cast<const std::uint32_t*>(device.hostPointer(bind[11]));
     EXPECT_EQ(tab2[0], 6144u);
 }

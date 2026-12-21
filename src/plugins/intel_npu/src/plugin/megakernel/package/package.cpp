@@ -59,11 +59,11 @@ bool contains(const std::vector<std::uint8_t>& bytes, const std::string& text) {
     return std::search(bytes.begin(), bytes.end(), text.begin(), text.end()) != bytes.end();
 }
 
-// The kernel is built for the manifest's launch: a version-3 kernel carries the launch ABI compiler_list_v2 and the layout
-// signature of its Bind (npudsl-layout:<kernel>:<16 hex digits>), a version-2 kernel does not take six launch words.
+// The kernel is built for the manifest's launch: a version-3 kernel carries the layout signature of its Args
+// (npudsl-layout:<kernel>:<16 hex digits>), a version-2 kernel carries none.
 void checkLayout(const Manifest& m, const KernelDesc& kernel, const std::vector<std::uint8_t>& bytes) {
     if (m.version != 3) {
-        OPENVINO_ASSERT(!contains(bytes, launch_abi::kTagV2),
+        OPENVINO_ASSERT(!contains(bytes, "npudsl-layout:"),
                         "Megakernel: kernel ",
                         kernel.name,
                         " is built for launch layout 3, the package's model.json is version ",
@@ -73,16 +73,12 @@ void checkLayout(const Manifest& m, const KernelDesc& kernel, const std::vector<
     char hex[17];
     std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(kernel.layout));
     const std::string tag = "npudsl-layout:" + kernel.name + ":" + hex;
-    OPENVINO_ASSERT(contains(bytes, launch_abi::kTagV2),
-                    "Megakernel: kernel ",
-                    kernel.name,
-                    " is not built for the launch ABI compiler_list_v2 (model.json version 3)");
     OPENVINO_ASSERT(contains(bytes, tag),
                     "Megakernel: kernel ",
                     kernel.name,
                     " does not carry ",
                     tag,
-                    ": its Bind differs from the package's model.json");
+                    ": its Args differs from the package's model.json");
 }
 
 }  // namespace
@@ -153,7 +149,7 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
     }
 
     if (m.version == 3) {
-        bindArenas();
+        writeArenas();
         return;
     }
     std::map<std::string, std::uint64_t> scratchBytes;
@@ -192,12 +188,12 @@ void* Package::allocateZeroed(std::uint64_t bytes) {
     return p;
 }
 
-void Package::bindArenas() {
+void Package::writeArenas() {
     const auto& m = m_manifest;
     const auto& a = *m.arenas;
     const auto address = [this](const void* p) {
         const auto at = m_device->deviceAddress(p);
-        OPENVINO_ASSERT(at % 8 == 0, "Megakernel: a Bind address must be 8-byte aligned");
+        OPENVINO_ASSERT(at % 8 == 0, "Megakernel: an Args address must be 8-byte aligned");
         return at;
     };
     m_scratchArena = allocateZeroed(std::max<std::uint64_t>(a.scratchBytes, 64));
@@ -229,19 +225,19 @@ void Package::bindArenas() {
         m_tables[t.first] = words;
     }
     for (const auto* kernel : m.kernels()) {
-        auto* words = static_cast<std::uint64_t*>(allocateZeroed((kernel->bind.size() + 1) * 8));
+        auto* words = static_cast<std::uint64_t*>(allocateZeroed((kernel->args.size() + 1) * 8));
         words[0] = kernel->layout;
-        for (std::size_t i = 0; i < kernel->bind.size(); ++i) {
-            const auto& b = kernel->bind[i];
+        for (std::size_t i = 0; i < kernel->args.size(); ++i) {
+            const auto& b = kernel->args[i];
             std::uint64_t at = 0;
-            if (b.tag == BindTag::Abs) {
+            if (b.tag == ArgTag::Abs) {
                 at = !b.table.empty()    ? address(m_tables.at(b.table))
                      : !b.global.empty() ? address(global(b.global))
                                          : address(consts.at(b.resource));
             }
-            words[i + 1] = launch_words::bindWord(b, at);
+            words[i + 1] = launch_words::argWord(b, at);
         }
-        m_binds.push_back(words);
+        m_args.push_back(words);
     }
 }
 
