@@ -261,14 +261,14 @@ void intel_npu::vm::detail::resetLoggingCache() {
 #endif  // defined(NPU_PLUGIN_DEVELOPER_BUILD)
 
 // For developer builds, the effective log level can be set by the user through the NPU_VM_LOG_LEVEL or OV_NPU_LOG_LEVEL
-// environment variables. For non-developer builds, the log level is Info by default
+// environment variables. For non-developer builds, the log level is Error by default
 LogLevel intel_npu::vm::detail::getEffectiveLogLevel() {
 #if !defined(NPU_PLUGIN_DEVELOPER_BUILD)
-    return LogLevel::Info;
+    return LogLevel::Error;
 #else
     // std::call_once ensures thread-safe one-time initialization with minimal overhead on reads.
     std::call_once(logLevelFlag, []() {
-        LogLevel value = LogLevel::Info;
+        LogLevel value = LogLevel::Warn;
         if (auto logLevelStr = isEnvVarSet("NPU_VM_LOG_LEVEL"); logLevelStr.has_value()) {
             value = parseLogLevelString(logLevelStr.value());
         } else if (auto logLevelStr = isEnvVarSet("OV_NPU_LOG_LEVEL"); logLevelStr.has_value()) {
