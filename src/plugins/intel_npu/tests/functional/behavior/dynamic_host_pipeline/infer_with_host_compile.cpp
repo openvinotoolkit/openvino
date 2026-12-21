@@ -1308,6 +1308,7 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
     for (bool sharedQueue : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "shared_common_queue=" << sharedQueue);
         ov::AnyMap cfg = configuration;
         cfg[ov::intel_npu::shared_common_queue.name()] = sharedQueue;
 
@@ -1360,12 +1361,15 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
         expectChanged(previousDynamic, ctx.reqDynamic.get_output_tensor(0));
 
         ov::Tensor t1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 200, 0);
+        ASSERT_NE(t1.data(), inputPtr);
+        ASSERT_EQ(t1.get_shape(), shape);
 
         OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t1, tag + "_v2_new_ptr"));
 
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_new_ptr_reuse"));
 
         const ov::Shape shape2 = makeInputShape(model, 1, false);
+        ASSERT_NE(shape2, shape);
         ov::Tensor t2 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 50, 0);
         OV_ASSERT_NO_THROW(
             setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t2, tag + "_v2_shape_change"));
