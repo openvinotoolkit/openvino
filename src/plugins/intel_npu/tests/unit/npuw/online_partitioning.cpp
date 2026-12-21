@@ -955,6 +955,19 @@ TEST(OnlinePartitioningTest, SplitIrregularOutputs_DropsSmallBlock) {
     EXPECT_FALSE(ens.irregular_io);
 }
 
+// Both kinds of tap blocks expose the same number of outputs, but from different layers
+// (Relu_a vs Relu_b, same metadesc). Copies exposing different layers must not be folded into
+// one function, otherwise matchResults() can't map their Results onto the prototype.
+TEST(OnlinePartitioningTest, SplitIrregularOutputs_SameCountDifferentLayers) {
+    ModelBuilder mb;
+    auto model =
+        mb.get_model_with_two_kinds_result_tap_repeated_blocks(20, {1, 3, 9, 15, 16, 18}, {2, 5, 8, 11, 12, 17});
+
+    auto cfg = createConfigWithKeepBlockSize(4);
+    cfg.update({{"NPUW_FOLD", "YES"}});
+    EXPECT_NO_THROW(ov::npuw::getPartitioning(model, cfg));
+}
+
 TEST(OnlinePartitioningTest, SplitIrregularOutputs_RegularBlocksAreNotSplit) {
     ModelBuilder mb;
 

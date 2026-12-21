@@ -622,6 +622,78 @@ std::shared_ptr<ov::Model> ModelBuilder::get_model_with_result_tap_repeated_bloc
     return std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
 }
 
+std::shared_ptr<ov::Model> ModelBuilder::get_model_with_two_kinds_result_tap_repeated_blocks(
+    std::size_t repetitions,
+    const std::vector<std::size_t>& tap_a_block_indices,
+    const std::vector<std::size_t>& tap_b_block_indices) {
+    clear();
+    if (repetitions == 0)
+        repetitions = 1;
+
+    const std::unordered_set<std::size_t> tap_a_set(tap_a_block_indices.begin(), tap_a_block_indices.end());
+    const std::unordered_set<std::size_t> tap_b_set(tap_b_block_indices.begin(), tap_b_block_indices.end());
+
+    auto input = std::make_shared<ov::opset11::Parameter>(ov::element::f32, ov::Shape{1, 1, 8});
+    m_nodes.push_back(input);
+    set_name(input);
+
+    auto bias_const = ov::opset11::Constant::create(ov::element::f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 0.1f));
+    auto scale_const = ov::opset11::Constant::create(ov::element::f32, ov::Shape{1}, std::vector<float>{0.5f});
+    m_nodes.push_back(bias_const);
+    m_nodes.push_back(scale_const);
+    set_name(bias_const);
+    set_name(scale_const);
+
+    // Non-repeated prefix - distinct structure prevents it from joining the repetitions.
+    auto head_const = ov::opset11::Constant::create(ov::element::f32, ov::Shape{1, 1, 8}, std::vector<float>(8, 1.f));
+    auto head_add = std::make_shared<ov::opset11::Add>(input, head_const);
+    auto head_relu = std::make_shared<ov::opset11::Relu>(head_add);
+    m_nodes.push_back(head_const);
+    m_nodes.push_back(head_add);
+    m_nodes.push_back(head_relu);
+    set_name(head_const);
+    set_name(head_add);
+    set_name(head_relu);
+
+    ov::Output<ov::Node> current = head_relu;
+    ov::OutputVector tap_outputs;
+
+    for (std::size_t i = 0; i < repetitions; ++i) {
+        auto add_i = std::make_shared<ov::opset11::Add>(current, bias_const);
+        auto relu_a_i = std::make_shared<ov::opset11::Relu>(add_i);
+        auto mul_i = std::make_shared<ov::opset11::Multiply>(relu_a_i, scale_const);
+        auto relu_b_i = std::make_shared<ov::opset11::Relu>(mul_i);
+        for (const auto& node : ov::NodeVector{add_i, relu_a_i, mul_i, relu_b_i}) {
+            m_nodes.push_back(node);
+            set_name(node);
+        }
+
+        if (tap_a_set.count(i)) {
+            tap_outputs.push_back(relu_a_i->output(0));
+        }
+
+        if (tap_b_set.count(i)) {
+            tap_outputs.push_back(relu_b_i->output(0));
+        }
+
+        current = relu_b_i;
+    }
+
+    auto main_result = std::make_shared<ov::opset11::Result>(current);
+    m_nodes.push_back(main_result);
+    set_name(main_result);
+    ov::OutputVector outputs{main_result->output(0)};
+
+    for (auto&& tap_out : tap_outputs) {
+        auto tap_result = std::make_shared<ov::opset11::Result>(tap_out);
+        m_nodes.push_back(tap_result);
+        set_name(tap_result);
+        outputs.push_back(tap_result->output(0));
+    }
+
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+}
+
 std::shared_ptr<ov::Model> ModelBuilder::get_model_with_multi_output_repeating_blocks(
     std::size_t repetitions,
     bool last_block_has_direct_result) {
