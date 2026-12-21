@@ -448,24 +448,24 @@ size_t get_gemv_iteration_size(const RuntimeParams& params) {
 }
 
 // U4_GROUP_LOAD8 of moe_3gemm_swiglu_mlp.cl: load eight adjacent group-64 chunks together without changing weight storage
-// or the order of the per-group arithmetic, for the Xe2+ group-64, small-intermediate decode shape with resident u4
-// weights and f16 activations. The kernel reads one byte per lane per iteration (ELEMS_PER_LANE 2) and steps 8 iterations
-// at a time, so it needs 64-element iterations that are whole groups and K a multiple of 8 iterations. It runs with
-// N_BLOCK 16, and the dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} is uniform only for N a multiple of
-// 16 * SUBGROUP_NUM.
-bool use_u4_group_load8(const RuntimeParams& params) {
-    const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
-    const auto& config = desc->_config;
+// or the order of the per-group arithmetic, for u4 weights on f16 activations. The kernel reads one byte per lane per
+// iteration (ELEMS_PER_LANE 2, an iteration of 64 elements on 32-wide subgroups), decodes unsigned nibbles only, takes one
+// scale and zero point per iteration, and steps 8 iterations at a time.
+bool can_use_u4_group_load8(const RuntimeParams& params) {
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const auto is_u4 = [&](MOE3GemmInputIndex weight) {
         return params.get_input_layout(static_cast<size_t>(weight)).data_type == ov::element::u4;
     };
-    const size_t fake_group_size = get_gemv_iteration_size(params);
-    return params.get_device_info().arch >= gpu_arch::xe2 && config.hidden_size == 2048 && config.inter_size == 512 && config.group_size == 64 &&
-           config.top_k == 8 && config.num_expert == 256 && desc->_otd.lru_expert_num == 0 && params.get_input_layout(0).data_type == ov::element::f16 &&
-           is_u4(MOE3GemmInputIndex::WEIGHT_0) && is_u4(MOE3GemmInputIndex::WEIGHT_1) && is_u4(MOE3GemmInputIndex::WEIGHT_2) && fake_group_size == 64 &&
-           get_group_size(config, config.hidden_size) == 64 && get_group_size(config, config.inter_size) == 64 &&
-           config.hidden_size % (8 * fake_group_size) == 0 && config.inter_size % (8 * fake_group_size) == 0 && config.hidden_size % (16 * SUBGROUP_NUM) == 0 &&
-           config.inter_size % (16 * SUBGROUP_NUM) == 0;
+    const bool sg32 = get_gemv_subgroup_size(params) == 32;
+    const bool f16_activations = params.get_input_layout(0).data_type == ov::element::f16;
+    const bool u4_weights = is_u4(MOE3GemmInputIndex::WEIGHT_0) && is_u4(MOE3GemmInputIndex::WEIGHT_1) && is_u4(MOE3GemmInputIndex::WEIGHT_2);
+    // With 32-wide subgroups, groups of 64 make the 64-element iterations (get_gemv_iteration_size()) whole groups
+    const bool groups_of_64 = get_group_size(config, config.hidden_size) == 64 && get_group_size(config, config.inter_size) == 64;
+    // K a whole number of 8-group loads. N, the K of the other GEMV, is then a multiple of 16 * SUBGROUP_NUM, which keeps
+    // the N_BLOCK 16 dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} uniform.
+    const bool whole_loads = config.hidden_size % (8 * 64) == 0 && config.inter_size % (8 * 64) == 0;
+    static_assert((8 * 64) % (16 * SUBGROUP_NUM) == 0, "U4_GROUP_LOAD8 needs N a multiple of 16 * SUBGROUP_NUM");
+    return sg32 && f16_activations && u4_weights && groups_of_64 && whole_loads;
 }
 
 // The shape constraints of the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). They come from the kernels, and they also
@@ -522,20 +522,40 @@ bool routed_weights_are_4bit(const RuntimeParams& params) {
 }
 
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
-// in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree. The
-// U4_GROUP_LOAD8 configuration keeps the SLM-staged GEMV, which ran faster there.
-bool use_moe_wide(const RuntimeParams& params) {
+// in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree.
+bool can_use_moe_wide(const RuntimeParams& params) {
     if (!routed_weights_are_4bit(params)) {
         return false;
     }
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const size_t sg = get_gemv_subgroup_size(params);
-    if (use_u4_group_load8(params)) {
-        return false;
-    }
     const size_t ks = 8 * sg;
     return sg == 32 && config.hidden_size % ks == 0 && config.inter_size % ks == 0 && get_group_size(config, config.hidden_size) % 8 == 0 &&
            get_group_size(config, config.inter_size) % 8 == 0;
+}
+
+// The batched GEMV variant of moe_3gemm_swiglu_mlp.cl: the JIT constants (MOE_WIDE, U4_GROUP_LOAD8 and N_BLOCK) and the
+// dispatches of a stage all follow it
+enum class GemvScheme {
+    slm_staged,      // activations staged in SLM, N_BLOCK rows per subgroup
+    wide,            // MOE_WIDE
+    u4_group_load8,  // U4_GROUP_LOAD8
+};
+
+// U4_GROUP_LOAD8 takes precedence where MOE_WIDE applies too: on Qwen3.6-35B-A3B u4 g64 (Xe3), the MoE GEMVs of a decoded
+// token took 22% less time than with MOE_WIDE.
+GemvScheme get_gemv_scheme(const RuntimeParams& params) {
+    if (can_use_u4_group_load8(params)) {
+        return GemvScheme::u4_group_load8;
+    }
+    if (can_use_moe_wide(params)) {
+        return GemvScheme::wide;
+    }
+    return GemvScheme::slm_staged;
+}
+
+bool use_moe_wide(const RuntimeParams& params) {
+    return get_gemv_scheme(params) == GemvScheme::wide;
 }
 
 // Output rows per subgroup of the batched GEMVs. The wide gate_up streams 2 rows of both matrices, which fills the GPU with
@@ -544,13 +564,15 @@ bool use_moe_wide(const RuntimeParams& params) {
 // 16 rows; without them that tile slows down the single-token gate/up GEMV. The tile only splits the output rows, so a
 // shared expert in the routed dispatches (one more expert slot of the same shape) takes it too.
 size_t get_gemv_n_block(const RuntimeParams& params, bool down, bool shared_slot) {
-    if (use_u4_group_load8(params)) {
+    switch (get_gemv_scheme(params)) {
+    case GemvScheme::u4_group_load8:
         return 16;
-    }
-    if (!use_moe_wide(params) || down || shared_slot) {
+    case GemvScheme::wide:
+        return down || shared_slot ? N_BLOCK : 2;
+    case GemvScheme::slm_staged:
         return N_BLOCK;
     }
-    return 2;
+    OPENVINO_THROW("Unknown MoE GEMV scheme");
 }
 
 // MOE_W_VEC 2 of moe_3gemm_swiglu_mlp.cl (MOE_WIDE): a lane reads 2 dwords of a 4-bit row per K step, which takes K steps of
@@ -573,9 +595,10 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("EXPERT_NUM", desc->_config.num_expert);
     jit.make("HIDDEN_SIZE", desc->_config.hidden_size);
     jit.make("INTERMEDIATE_SIZE", desc->_config.inter_size);
+    const auto gemv_scheme = get_gemv_scheme(params);
     jit.make("N_BLOCK", get_gemv_n_block(params, down, has_shared_expert(params)));
-    jit.make("MOE_WIDE", use_moe_wide(params) ? 1 : 0);
-    if (use_moe_wide(params)) {
+    jit.make("MOE_WIDE", gemv_scheme == GemvScheme::wide ? 1 : 0);
+    if (gemv_scheme == GemvScheme::wide) {
         // MOE_W_VEC / MOE_W_UNR: 2 dwords of a 4-bit row per lane and K step where the K size and the groups allow it; gate_up
         // then runs its K loop not unrolled (unrolled 4 times it spilled and ran slower)
         const bool vec2 = use_moe_w_vec2(params, down);
@@ -627,7 +650,7 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     const auto gate_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
     const auto up_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1)).data_type;
     const auto down_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2)).data_type;
-    jit.make("U4_GROUP_LOAD8", use_u4_group_load8(params) ? 1 : 0);
+    jit.make("U4_GROUP_LOAD8", gemv_scheme == GemvScheme::u4_group_load8 ? 1 : 0);
     jit.make("GATE_WEIGHT_DT", moe_weight_code(gate_wdt));
     jit.make("UP_WEIGHT_DT", moe_weight_code(up_wdt));
     jit.make("DOWN_WEIGHT_DT", moe_weight_code(down_wdt));
