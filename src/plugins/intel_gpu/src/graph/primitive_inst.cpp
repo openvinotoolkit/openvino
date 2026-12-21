@@ -1524,7 +1524,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                 if (_outputs[0]) {
                     reset_user_output_memory(this, _outputs[0]);
                 }
-                clear_output_memory();
+                release_and_clear_output_memory();
             }
         }
     }
