@@ -73,9 +73,12 @@ if(ENABLE_ONEDNN_FOR_GPU)
         # configure falls back to the bare "ml64" name whenever the Visual Studio bin
         # directory is not on PATH at build time, and the generated rules then fail
         # to launch the assembler. A user-provided CMAKE_ASM_MASM_COMPILER is kept.
+        # VCToolsInstallDir is the versioned toolchain root (<VS>/VC/Tools/MSVC/<ver>/),
+        # which is where ml64.exe actually lives; VCINSTALLDIR points one level up
+        # (<VS>/VC/) and does not contain the assembler.
         if(WIN32)
             find_program(CMAKE_ASM_MASM_COMPILER NAMES ml64 ml64.exe
-                         HINTS "$ENV{VCINSTALLDIR}/bin/Hostx64/x64")
+                         HINTS "$ENV{VCToolsInstallDir}/bin/Hostx64/x64")
         endif()
 
         # pass common variables
