@@ -192,10 +192,23 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
     const size_t sg_i0_kq = sg_i_kq * kq_sg_tile_keys;
     const size_t sg_j0_kq = sg_j_kq * kq_sg_tile_queries;
 
+#if PLAIN_V_U4_PERMUTED
+#  define SV_HAS_OOB_SUBGROUPS ((((sv_sg_per_wg_values - 1) * sv_sg_tile_values) & ~31) >= V_HEAD_SIZE)
+#else
+#  define SV_HAS_OOB_SUBGROUPS (((sv_sg_per_wg_values - 1) * sv_sg_tile_values) >= V_HEAD_SIZE)
+#endif
+
     const size_t sg_i_sv = sg_ij / sv_sg_per_wg_values;
     const size_t sg_j_sv = sg_ij % sv_sg_per_wg_values;
     const size_t sg_i0_sv = sg_i_sv * sv_sg_tile_scores;
     const size_t sg_j0_sv = sg_j_sv * sv_sg_tile_values;
+#if SV_HAS_OOB_SUBGROUPS
+#  if PLAIN_V_U4_PERMUTED
+    const bool sv_active = ((int)(sg_j0_sv & ~31u) < V_HEAD_SIZE);
+#  else
+    const bool sv_active = ((int)sg_j0_sv < V_HEAD_SIZE);
+#  endif
+#endif
 
     const float LOG2E = 1.4426950408889634f;
 
@@ -322,6 +335,20 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #endif
 #if WITH_ATTN_MASK
     msk += MSK_OFF(b1 % MSK_D0, b0 % MSK_D1, 0, 0);
+#  if !SG8
+    // 2D block transpose read surface for full 2D masks: 32b (half2) elements, 64B-aligned base fixup. The spec bounds
+    // the surface width to 64..2^24 B and the height to (0, 2^24]; wider or taller masks keep the per-lane reads.
+    const uint msk_prem = (uint)(as_long(msk) & 63);
+    const global void *msk_b2d = (const global void *)((const global char *)msk - msk_prem);
+    const int msk_w = (int)MSK_D3 * (int)sizeof(half) + (int)msk_prem;
+    const int msk_h = (int)MSK_D2;
+    const int msk_p = (int)MSK_S2 * (int)sizeof(half);
+    const int msk_x0 = (int)(msk_prem / sizeof(uint));
+    const bool msk_2d = (MSK_S3 == 1) && (msk_h > 1) && (MSK_D3 > 1) &&
+                        (msk_p >= 64) && ((msk_p & 15) == 0) &&
+                        ((msk_prem & 3) == 0) && (msk_w >= 64) && ((msk_w & 3) == 0) &&
+                        (msk_w <= msk_p) && (msk_w <= (1 << 24)) && (msk_h <= (1 << 24));
+#  endif
 #endif
 #if KV_COMP_PER_CHANNEL
     // Per-channel scale / zp. The comp tensors are [B or 1, KV heads or 1, 1, head size] and are read at their own batch
@@ -847,13 +874,23 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #elif USE_2D_BLOCK_IO_KV
     #if WIDE_K_READS
             // Depth tiles db and db + 1 in one read, block-major: db's key rows, then db + 1's.
+            // An odd final depth tile (e.g. db = 4 at head 72) takes a single-tile read instead of fetching a dead pair.
             if ((db & 1) == 0) {
         #if kq_sg_tile_keys == 32
-                intel_sub_group_2d_block_read_16b_32r16x2c((global void *)K_b2d, KD_w_b2d, KD_h, KD_p,
-                                                          (int2)(KD_x0 + db * DPAS_K, key_base), (private ushort *)&k_wide[0]);
+                if (db + 1 < DKS_ACTIVE) {
+                    intel_sub_group_2d_block_read_16b_32r16x2c((global void *)K_b2d, KD_w_b2d, KD_h, KD_p,
+                                                              (int2)(KD_x0 + db * DPAS_K, key_base), (private ushort *)&k_wide[0]);
+                } else {
+                    FUNC_CALL(k_tile_b2d16)(&k_wide[0], K_b2d, KD_w_b2d, KD_h, KD_p, KD_x0, db, key_base, 0);
+                }
         #else
-                intel_sub_group_2d_block_read_16b_16r16x2c((global void *)K_b2d, KD_w_b2d, KD_h, KD_p,
-                                                          (int2)(KD_x0 + db * DPAS_K, key_base), (private ushort *)&k_wide[0]);
+                if (db + 1 < DKS_ACTIVE) {
+                    intel_sub_group_2d_block_read_16b_16r16x2c((global void *)K_b2d, KD_w_b2d, KD_h, KD_p,
+                                                              (int2)(KD_x0 + db * DPAS_K, key_base), (private ushort *)&k_wide[0]);
+                } else {
+                    intel_sub_group_2d_block_read_16b_16r16x1c((global void *)K_b2d, KD_w_b2d, KD_h, KD_p,
+                                                              (int2)(KD_x0 + db * DPAS_K, key_base), (private ushort *)&k_wide[0]);
+                }
         #endif
             }
             #pragma unroll
@@ -938,13 +975,6 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             mask_tile_float[ii] = mask_tile_float[ii] * iscale;
 #endif
 
-        #if WITH_ATTN_MASK
-            float16 mask_full[kq_query_blocks][kq_sg_tile_keys / MASK_VEC_KEYS];
-            if (MASK_IS_FULL_2D)
-                FUNC_CALL(mask_tile_2d)(OPTIONAL_SHAPE_INFO_TENSOR mask_full, msk, iscale, mask_sat, wg_j0, sg_j0_kq, lane,
-                                        key_base);
-        #endif
-
         float alpha[kq_query_blocks];
 #if CAUSAL_MASK_LAST_ONLY
         // The workgroup's queries all lie in its last key tile (kq_wg_tile_keys >= kq_wg_tile_queries, both
@@ -972,6 +1002,15 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #endif
         #pragma unroll
         for (int qb = 0; qb < kq_query_blocks; ++qb) {
+#if WITH_ATTN_MASK
+            float16 mask_qb[kq_sg_tile_keys / MASK_VEC_KEYS];
+            if (MASK_IS_FULL_2D)
+                FUNC_CALL(mask_tile_2d_qb)(OPTIONAL_SHAPE_INFO_TENSOR mask_qb, msk,
+    #if !SG8
+                                           msk_b2d, msk_w, msk_h, msk_p, msk_x0, msk_2d,
+    #endif
+                                           iscale, mask_sat, wg_j0 + sg_j0_kq + qb * SUBGROUP_SIZE, lane, key_base);
+#endif
             float lmax = -INFINITY;
             // Block-level causal skip: if the block's last key is <= its first query, every element is
             // inside the causal region and the per-element predicate is a no-op. Uniform across the subgroup.
@@ -1017,12 +1056,12 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
                             s += sub_group_broadcast(mask_tile_float[mask_idx], SDPA_MASK_LANE);
                         } else if (MASK_IS_FULL_2D) {
 #if MASK_VEC_KEYS == SUBGROUP_SIZE
-                            s += mask_full[qb][mask_idx][mask_lane];
+                            s += mask_qb[mask_idx][mask_lane];
 #elif SG8 && defined(NEG_SG8) && NEG_SG8 == 5
                             // Negative control: the SG16 formula's lane width (key_rel % SUBGROUP_SIZE) on a 16-key vector.
-                            s += mask_full[qb][key_rel / MASK_VEC_KEYS][key_rel % SUBGROUP_SIZE];
+                            s += mask_qb[key_rel / MASK_VEC_KEYS][key_rel % SUBGROUP_SIZE];
 #else
-                            s += mask_full[qb][key_rel / MASK_VEC_KEYS][key_rel % MASK_VEC_KEYS];
+                            s += mask_qb[key_rel / MASK_VEC_KEYS][key_rel % MASK_VEC_KEYS];
 #endif
                         } else if (query < q && key < k) {
                             const int mask_query = (MSK_D2 == 1) ? 0 : query;
@@ -1185,7 +1224,11 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 
         intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
 
+#if SV_HAS_OOB_SUBGROUPS
+        if (!first && sv_active) {
+#else
         if (!first) {
+#endif
             #pragma unroll
             for (int r = 0; r < sv_score_blocks; ++r) {
                 float8 av;
@@ -1209,6 +1252,10 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 
         intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
 
+#if SV_HAS_OOB_SUBGROUPS
+        // Subgroups whose value columns all lie past V_HEAD_SIZE own no output: skip V loads, SLM reads and DPAS.
+        if (sv_active) {
+#endif
 #if MICRO_MATH
         // Each key tile's S*V starts at zero and is added after the DPAS loop, which rounds
         // differently from accumulating into A_tile.
@@ -1400,10 +1447,18 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             for (int cd = 0; cd < sv_value_blocks; ++cd)
                 A_tile[r][cd] += A_tile1[r][cd];
 #endif
+#if SV_HAS_OOB_SUBGROUPS
+        }
+#endif
 #if PA_CUR_KV_F16
         k0 += k_chunk;
 #endif
     }
+
+#if SV_HAS_OOB_SUBGROUPS
+    if (!sv_active)
+        return;
+#endif
 
     #pragma unroll
     for (int r = 0; r < sv_score_blocks; ++r) {

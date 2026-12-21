@@ -300,6 +300,44 @@ TEST(SdpaOclTiling, DecodeTuningByArch) {
     }
 }
 
+TEST(SdpaOclTiling, Xe2PlainPrefillD64AndD128Tilings) {
+    constexpr uint32_t large_grf_bit = 1U << 0;
+    for (const bool mask : {false, true}) {
+        SDPAOclTilingRequest r64;
+        r64.k_head_size = 64;
+        r64.v_head_size = 64;
+        r64.stage = SDPAOclTilingStage::plain_prefill;
+        r64.shape_agnostic = true;
+        r64.f16_qkv = true;
+        r64.mask_input = mask;
+        SDPAOclTilingInfo t64;
+        ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe2, r64, t64));
+        expect_valid_tiling(t64, 64, 128u * 1024);
+        EXPECT_EQ(t64.kq_wg_tile_keys, 128);
+        EXPECT_EQ(t64.kq_wg_tile_queries, 64);
+        EXPECT_EQ(t64.sg_per_wg, 8);
+        EXPECT_NE(t64.flags & large_grf_bit, 0U);
+
+        for (const size_t h : {72, 128}) {
+            SDPAOclTilingRequest r128;
+            r128.k_head_size = h;
+            r128.v_head_size = h;
+            r128.stage = SDPAOclTilingStage::plain_prefill;
+            r128.shape_agnostic = true;
+            r128.f16_qkv = true;
+            r128.mask_input = mask;
+            SDPAOclTilingInfo t128;
+            ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe2, r128, t128));
+            expect_valid_tiling(t128, 128, 128u * 1024);
+            EXPECT_EQ(t128.kq_wg_tile_keys, 128);
+            EXPECT_EQ(t128.kq_wg_tile_queries, 64);
+            EXPECT_EQ(t128.sv_sg_per_wg_values, 8);
+            EXPECT_EQ(t128.sg_per_wg, 16);
+            EXPECT_NE(t128.flags & large_grf_bit, 0U);
+        }
+    }
+}
+
 TEST(SdpaOclTiling, HeadSizeBounds) {
     SDPAOclTilingInfo t;
     for (const auto arch : {gpu_arch::xe_hpg, gpu_arch::xe2}) {

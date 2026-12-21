@@ -436,32 +436,56 @@ bool solve_xe2_plain_mirror_tiling(gpu_arch arch, size_t d_max, size_t vd_max, c
     return true;
 }
 
-// Xe2 plain (non-PA) SDPA PREFILL at d_max 64 with f16 Q / K / V. Without an attention mask input:
-// 32-key x 32-query subgroup tiles, 4 x 2 subgroups, 256 GRF, with the PA PREFILL loop changes and, on a non-causal
-// stage, the KQ branch (add_prefill_pipeline_jit()); with one: the table tile with those loop changes. The choice reads
-// the op's mask input, never a query or key count, so the compiled stage and its dispatch (shape-agnostic or not) agree
-// ("Plain-SDPA PREFILL tiling (d_max 64)" in the docs). False (also with SDPA_OCL_PLAIN_D64=0): keep the bare table.
+// Xe2 plain (non-PA) SDPA PREFILL at d_max 64 with f16 Q / K / V: 32-key x 32-query subgroup tiles, 4 x 2 subgroups
+// (128 keys x 64 queries), 256 GRF, with the PA PREFILL loop changes and, without an attention mask input, the
+// non-causal KQ branch (add_prefill_pipeline_jit()). Reads no query or key count, so the compiled stage and its
+// dispatch (shape-agnostic or not) agree ("Plain-SDPA PREFILL tiling (d_max 64)" in the docs). False (also with
+// SDPA_OCL_PLAIN_D64=0): keep the bare table.
 bool solve_xe2_plain_prefill_d64_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
     if (d_max != 64 || vd_max != 64 || !shape.f16_qkv || env_int("SDPA_OCL_PLAIN_D64", 1) == 0) {
         return false;
     }
     sdpa_ocl_config_t t;
-    if (shape.mask_input) {
-        t = choose_config_kq_only(arch, d_max);
-    } else {
-        t.subgroup_size = static_cast<int>(get_subgroup_size(arch));
-        t.kq_sg_tile_keys = 32;
-        t.kq_sg_tile_queries = 32;
-        t.kq_sg_per_wg_keys = 4;
-        t.kq_sg_per_wg_queries = 2;
-        t.large_grf = true;
-        t.noncausal_kq_branch = true;
-    }
+    t.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    t.kq_sg_tile_keys = 32;
+    t.kq_sg_tile_queries = 32;
+    t.kq_sg_per_wg_keys = 4;
+    t.kq_sg_per_wg_queries = 2;
+    t.large_grf = true;
+    t.noncausal_kq_branch = !shape.mask_input;
     t.prefill_pipeline = true;
     t.v_prefetch = true;
     t.v_prefetch_l3 = false;
     t.micro_math = false;  // plain SDPA never emits MICRO_MATH
     t.wide_reads = 1;      // the K pair
+    if (!solve_sv_split(t, vd_max) || !tiling_fits_device(arch, d_max, t)) {
+        return false;
+    }
+    config = t;
+    return true;
+}
+
+// Xe2 plain (non-PA) SDPA PREFILL at d_max 128 with f16 Q / K / V below the static mirror threshold:
+// 16-key x 32-query subgroup tiles, 8 x 2 subgroups (128 keys x 64 queries), 256 GRF, with the PA PREFILL
+// loop changes. Doubles K/V query reuse over the 128 x 32 table tile while keeping 8 value subgroups so
+// non-power-of-two heads (e.g. 72/80/96) still skip OOB value subgroups.
+bool solve_xe2_plain_prefill_d128_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
+    if (d_max != 128 || vd_max != 128 || !shape.f16_qkv || env_int("SDPA_OCL_PLAIN_D128", 1) == 0) {
+        return false;
+    }
+    sdpa_ocl_config_t t;
+    t.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    t.kq_sg_tile_keys = 16;
+    t.kq_sg_tile_queries = 32;
+    t.kq_sg_per_wg_keys = 8;
+    t.kq_sg_per_wg_queries = 2;
+    t.large_grf = true;
+    t.prefill_pipeline = true;
+    t.v_prefetch = true;
+    t.v_prefetch_l3 = false;
+    t.micro_math = false;  // plain SDPA never emits MICRO_MATH
+    t.wide_reads = 1;
+    t.noncausal_kq_branch = true;
     if (!solve_sv_split(t, vd_max) || !tiling_fits_device(arch, d_max, t)) {
         return false;
     }
@@ -665,6 +689,7 @@ bool solve_xe2_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t&
         return solve_xe2_pa_mixed_tiling(arch, r.d_max, r.vd_max, r.few_heads, config);
     case tiling_stage::plain_prefill:
         return solve_xe2_plain_mirror_tiling(arch, r.d_max, r.vd_max, shape, config) ||
+               solve_xe2_plain_prefill_d128_tiling(arch, r.d_max, r.vd_max, shape, config) ||
                solve_xe2_plain_prefill_d64_tiling(arch, r.d_max, r.vd_max, shape, config) ||
                solve_xe2_plain_prefill_d512_tiling(arch, r.d_max, r.vd_max, shape, config) ||
                solve_xe2_plain_prefill_i8_tiling(arch, r.d_max, r.vd_max, shape, config) ||
