@@ -56,7 +56,14 @@ public:
     }
 
     layout get_indices_layout(gather_nd_test_params& p) {
-        return layout{ p.data_type, p.indices_format, p.indices_shape };
+        return layout{ data_types::i32, p.indices_format, p.indices_shape };
+    }
+
+    memory::ptr get_indices_mem(gather_nd_test_params& p) {
+        auto l = get_indices_layout(p);
+        auto mem = engine.allocate_memory(l);
+        set_values(mem, rg.generate_random_1d<int32_t>(l.count(), 0, p.max_number_in_indices - 1));
+        return mem;
     }
 
     layout get_output_layout(gather_nd_test_params& p) {
@@ -129,7 +136,7 @@ TEST_P(gather_nd_quantize, basic) {
 
     create_topologies(
         input_layout("input", get_input_layout(p)),
-        data("gather_nd_indices", get_mem(get_indices_layout(p), 0, p.max_number_in_indices - 1)),
+        data("gather_nd_indices", get_indices_mem(p)),
         data("in_lo", get_mem(get_per_channel_layout(p), min_random, 0)),
         data("in_hi", get_mem(get_per_channel_layout(p), 1, max_random)),
         data("out_lo", get_mem(get_single_element_layout(p), -127)),
@@ -193,7 +200,7 @@ TEST_P(gather_nd_activation_scale_eltwise, basic) {
 
     create_topologies(
         input_layout("input", get_input_layout(p)),
-        data("gather_nd_indices", get_mem(get_indices_layout(p), 0, p.max_number_in_indices - 1)),
+        data("gather_nd_indices", get_indices_mem(p)),
         data("scale_data", get_mem(get_per_channel_layout(p), 1.0f / 255)),
         data("eltwise_data", get_mem(get_output_layout(p))),
         gather_nd("gather_nd_prim", input_info("input"), input_info("gather_nd_indices"), input_rank, p.indices_rank, p.batch_dims),
