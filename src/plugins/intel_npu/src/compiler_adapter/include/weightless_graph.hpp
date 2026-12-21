@@ -30,7 +30,7 @@ namespace intel_npu {
  */
 class WeightlessGraph final : public Graph {
 public:
-    WeightlessGraph(const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+    WeightlessGraph(const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
                     const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
                     const GraphDescriptor& mainGraphDesc,
                     NetworkMetadata mainMetadata,

@@ -96,8 +96,10 @@
 #include "plugin/transformations/convert_fc_to_compressed.hpp"
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
+#include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/convert_power_half_to_sqrt.hpp"
+#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -461,6 +463,7 @@ bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
     }
     return false;
 }
+
 }  // namespace
 
 static bool should_decompose_sdpa_for_memory_size(size_t max_size,
@@ -768,6 +771,15 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
         return !needs_decomposition(node);
     });
     manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>();
+}
+
+// Marks the precision sensitive subgraphs when f32 is converted to f16, right before ConvertPrecision.
+void register_mixed_precision_marking(ov::pass::Manager& manager, const precisions_map& fp_convert_precision_map) {
+    const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
+    if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
+        manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
+    }
 }
 }  // namespace
 
@@ -1173,8 +1185,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
             manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
                                                                                  supported_activation_types);
+            // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights.
+            // Keep other scalar zero points on the decompressed GatherMatmul path.
+            // oneDNN has no u3 zero points, so the pass converts them to u8.
+            auto supports_gather_compression = [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
+                const auto zp = op->input_value(5);
+                return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
+            };
             manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
-                                                                                         supported_compressed_weights_types);
+                                                                                         supported_compressed_weights_types,
+                                                                                         supports_gather_compression,
+                                                                                         ov::element::TypeVector{ov::element::u3});
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
             if (!config.get_moe_disable_fusion()) {
@@ -1187,6 +1208,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
+            manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
         else if (config.get_enable_mlir() && f16_activations_possible) {
@@ -1329,17 +1351,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
-        const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
-        if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
-            manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
-            manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
-        }
+        register_mixed_precision_marking(manager, fp_convert_precision_map);
 
         manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                           empty_fuse_map,
                                                           keep_precision_sensitive_in_fp32_1,
                                                           convert_input_output_precision,
                                                           store_original_precision_as_rt_attribute);
+
+        // After ConvertPrecision, so the mapper sees the final inference type (its f16 scale guard) and not the
+        // f32 model type; before CommonOptimizations, which decomposes the LinearAttention left unmapped.
+        manager.register_pass<ov::pass::ConvertLinearAttentionToGatedDeltaNet>();
 
         // The one_hot primitive takes on/off as compile time values,
         // so OneHot ops fed by a runtime scalar are turned into a boolean mask + Select.
@@ -2162,7 +2184,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             [[maybe_unused]] const int64_t dyn_quan_bisect = GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_bisect(), 0);    // 0 will be ignored from GPU_DEBUG_IF
             [[maybe_unused]] const int64_t dyn_quan_single = GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_single(), 0);    // 0 will be ignored from GPU_DEBUG_IF
 
-            pass_config->set_callback<ov::intel_gpu::DynamicQuantizeFullyConnected>([=](const_node_ptr& root) -> bool {
+            // Init-captures keep apply() within clang-tidy's statement limit
+            pass_config->set_callback<ov::intel_gpu::DynamicQuantizeFullyConnected>([=,
+                                                                                     arch = m_context->get_engine().get_device_info().arch,
+                                                                                     dynamic_quantization_threshold =
+                                                                                         config.get_dynamic_quantization_threshold()](
+                                                                                        const_node_ptr& root) -> bool {
                 GPU_DEBUG_IF(dyn_quan_bisect != std::numeric_limits<int64_t>::max() ||
                                 dyn_quan_single >= 0) {
                     static int64_t fc_count = 0;
@@ -2185,12 +2212,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         return true;
                     }
                 }
-                // u2 oneDNN kernel expects fp16 activations; disabled until i8 activation support is added
-                if (root->get_input_element_type(1) == ov::element::u2) {
-                    GPU_DEBUG_TRACE << root->get_friendly_name() << "  dyn_quan is turned off: u2 weights require fp16 activations" << std::endl;
-                    return true;
-                }
-
                 uint64_t adj_group_size = dynamic_quantization_group_size;
                 const bool is_wei_i8u8 = cldnn::one_of(root->get_input_element_type(1), {ov::element::i8, ov::element::u8});
                 if (ov::intel_gpu::DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8u8, use_gs128_for_int8_per_token, adj_group_size, use_gs128_for_linear_attention)) {
@@ -2212,6 +2233,15 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 if (innermost_size < 32 || (innermost_size % (simd * 2) != 0)) {
                     GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name() << " turned off: K " << innermost_size
                                                        << " is smaller than 32 or not aligned to simd*2 (" << simd * 2 << ")" << std::endl;
+                    return true;
+                }
+                if (root->get_input_element_type(1) == ov::element::u2 &&
+                    !ov::intel_gpu::DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(*fc,
+                                                                                                arch,
+                                                                                                adj_group_size,
+                                                                                                asymmetric_dyn_quant,
+                                                                                                dynamic_quantization_threshold)) {
+                    GPU_DEBUG_TRACE << root->get_friendly_name() << "  dyn_quan is turned off: no oneDNN int8-activation kernel for this u2 FC" << std::endl;
                     return true;
                 }
 

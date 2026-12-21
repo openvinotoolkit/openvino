@@ -14,8 +14,8 @@
 #include "intel_npu/utils/vm/npu_vm_runtime_utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
 
