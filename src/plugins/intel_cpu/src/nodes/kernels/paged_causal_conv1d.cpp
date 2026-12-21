@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 #include "cpu_parallel.hpp"
 #include "openvino/core/except.hpp"
@@ -26,6 +27,8 @@ namespace ov::Extensions::Cpu::XARCH {
 namespace {
 
 constexpr size_t kChannelBlock = 64;
+// From this many tokens per sequence the optimized kernel uses its ring layout (setup amortized over the tokens).
+constexpr int32_t kRingMinTokens = 16;
 
 // Flush state to conv_state_table when interval or last-token condition is met.
 // Called from the inner token loop of both ref and optimized kernels.
@@ -334,89 +337,175 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
                  /*src_stride=*/h_count * window,
                  /*dst_stride=*/h_count * window);
 
+        if (seq_tokens < kRingMinTokens) {
+            // Few tokens (decode): convert per channel in place, no ring setup to amortize.
+            for (int32_t t = 0; t < seq_tokens; t++) {
+                const size_t token_idx = static_cast<size_t>(token_begin) + static_cast<size_t>(t);
+                const auto* token_ptr = input_embeds + token_idx * hidden_size;
+                auto* out_ptr = output_embeds + token_idx * hidden_size;
+
+                // SIMD-accelerated paths for num_taps 3 and 4.
+                // Each path: shift state, gather into aligned buffers, vectorized MAC, scalar tail.
+                size_t h = h_begin;
+
+#    if defined(HAVE_AVX512F)
+                constexpr size_t simd_step = vec_len_f32_avx512;
+                const auto simd_loadu = [](const float* p) {
+                    return mm512_uni_loadu_ps(p);
+                };
+                const auto simd_fmadd = [](__m512 a, __m512 b, __m512 c) {
+                    return _mm512_fmadd_ps(a, b, c);
+                };
+#    else
+                constexpr size_t simd_step = vec_len_f32_avx2;
+                const auto simd_loadu = [](const float* p) {
+                    return mm256_uni_loadu_ps(p);
+                };
+                const auto simd_fmadd = [](__m256 a, __m256 b, __m256 c) {
+                    return _mm256_fmadd_ps(a, b, c);
+                };
+#    endif
+                for (; h + simd_step <= h_end; h += simd_step) {
+                    float st[4][simd_step];
+                    float wt[4][simd_step];
+                    float bias_buf[simd_step];
+                    for (size_t i = 0; i < simd_step; i++) {
+                        const size_t ch = h + i;
+                        float* state_h = thread_local_state + ch * window;
+                        for (size_t k = 0; k + 1 < window; k++) {
+                            state_h[k] = state_h[k + 1];
+                        }
+                        state_h[window - 1] = static_cast<float>(token_ptr[ch]);
+                        for (size_t k = 0; k < num_taps; k++) {
+                            st[k][i] = state_h[k * dilation];
+                        }
+                        const DataT* weight_h = conv_weight + ch * num_taps;
+                        for (size_t k = 0; k < num_taps; k++) {
+                            wt[k][i] = static_cast<float>(weight_h[k]);
+                        }
+                        bias_buf[i] = has_bias ? static_cast<float>(conv_bias[ch]) : 0.0F;
+                    }
+                    auto acc = simd_loadu(bias_buf);
+                    for (size_t k = 0; k < num_taps; k++) {
+                        acc = simd_fmadd(simd_loadu(st[k]), simd_loadu(wt[k]), acc);
+                    }
+#    if defined(HAVE_AVX512F)
+                    mm512_uni_storeu_ps(out_ptr + h, acc);
+#    else
+                    mm256_uni_storeu_ps(out_ptr + h, acc);
+#    endif
+                }
+
+                // Scalar tail for remaining channels
+                conv1d_scalar(thread_local_state,
+                              token_ptr,
+                              conv_weight,
+                              conv_bias,
+                              has_bias,
+                              out_ptr,
+                              h,
+                              h_end,
+                              num_taps,
+                              dilation,
+                              window);
+
+                maybe_flush_state(conv_state_table,
+                                  thread_local_state,
+                                  block_indices,
+                                  blk_begin,
+                                  block_span,
+                                  prev_nums,
+                                  seq_interval,
+                                  t,
+                                  seq_tokens,
+                                  state_stride,
+                                  state_off,
+                                  h_count,
+                                  window);
+            }
+            return;
+        }
+        // The block's window as a ring of channel-contiguous rows, ring[slot][channel], with weights and bias
+        // converted to f32 once: each token is then one row write and num_taps vector FMAs over the channels.
+        thread_local std::vector<float> ring_buf;
+        thread_local std::vector<float> weight_buf;
+        ring_buf.resize(window * h_count);
+        weight_buf.resize((num_taps + 1) * h_count);
+        float* ring = ring_buf.data();
+        float* weight_f = weight_buf.data();
+        float* bias_f = weight_f + num_taps * h_count;
+        for (size_t i = 0; i < h_count; i++) {
+            for (size_t p = 0; p < window; p++) {
+                ring[p * h_count + i] = thread_local_state[state_off + i * window + p];
+            }
+            for (size_t k = 0; k < num_taps; k++) {
+                weight_f[k * h_count + i] = static_cast<float>(conv_weight[(h_begin + i) * num_taps + k]);
+            }
+            bias_f[i] = has_bias ? static_cast<float>(conv_bias[h_begin + i]) : 0.0F;
+        }
+        size_t oldest = 0;  // ring slot of window position 0
+
         for (int32_t t = 0; t < seq_tokens; t++) {
             const size_t token_idx = static_cast<size_t>(token_begin) + static_cast<size_t>(t);
-            const auto* token_ptr = input_embeds + token_idx * hidden_size;
-            auto* out_ptr = output_embeds + token_idx * hidden_size;
-
-            // SIMD-accelerated paths for num_taps 3 and 4.
-            // Each path: shift state, gather into aligned buffers, vectorized MAC, scalar tail.
-            size_t h = h_begin;
-
+            // The new token replaces the oldest slot and the window advances by one.
+            cvt_copy(ring + oldest * h_count, input_embeds + token_idx * hidden_size + h_begin, 1, h_count, 0, 0);
+            oldest = (oldest + 1) % window;
+            DataT* out_ptr = output_embeds + token_idx * hidden_size + h_begin;
+            const float* tap_rows[4];
+            for (size_t k = 0; k < num_taps; k++) {
+                tap_rows[k] = ring + ((oldest + k * dilation) % window) * h_count;
+            }
+            size_t i = 0;
 #    if defined(HAVE_AVX512F)
-            constexpr size_t simd_step = vec_len_f32_avx512;
-            const auto simd_loadu = [](const float* p) {
-                return mm512_uni_loadu_ps(p);
-            };
-            const auto simd_fmadd = [](__m512 a, __m512 b, __m512 c) {
-                return _mm512_fmadd_ps(a, b, c);
-            };
-#    else
-            constexpr size_t simd_step = vec_len_f32_avx2;
-            const auto simd_loadu = [](const float* p) {
-                return mm256_uni_loadu_ps(p);
-            };
-            const auto simd_fmadd = [](__m256 a, __m256 b, __m256 c) {
-                return _mm256_fmadd_ps(a, b, c);
-            };
-#    endif
-            for (; h + simd_step <= h_end; h += simd_step) {
-                float st[4][simd_step];
-                float wt[4][simd_step];
-                float bias_buf[simd_step];
-                for (size_t i = 0; i < simd_step; i++) {
-                    const size_t ch = h + i;
-                    float* state_h = thread_local_state + ch * window;
-                    for (size_t k = 0; k + 1 < window; k++) {
-                        state_h[k] = state_h[k + 1];
-                    }
-                    state_h[window - 1] = static_cast<float>(token_ptr[ch]);
-                    for (size_t k = 0; k < num_taps; k++) {
-                        st[k][i] = state_h[k * dilation];
-                    }
-                    const DataT* weight_h = conv_weight + ch * num_taps;
-                    for (size_t k = 0; k < num_taps; k++) {
-                        wt[k][i] = static_cast<float>(weight_h[k]);
-                    }
-                    bias_buf[i] = has_bias ? static_cast<float>(conv_bias[ch]) : 0.0F;
-                }
-                auto acc = simd_loadu(bias_buf);
+            for (; i + vec_len_f32_avx512 <= h_count; i += vec_len_f32_avx512) {
+                __m512 acc = _mm512_loadu_ps(bias_f + i);
                 for (size_t k = 0; k < num_taps; k++) {
-                    acc = simd_fmadd(simd_loadu(st[k]), simd_loadu(wt[k]), acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(tap_rows[k] + i),
+                                          _mm512_loadu_ps(weight_f + k * h_count + i),
+                                          acc);
                 }
-#    if defined(HAVE_AVX512F)
-                mm512_uni_storeu_ps(out_ptr + h, acc);
+                mm512_uni_storeu_ps(out_ptr + i, acc);
+            }
 #    else
-                mm256_uni_storeu_ps(out_ptr + h, acc);
+            for (; i + vec_len_f32_avx2 <= h_count; i += vec_len_f32_avx2) {
+                __m256 acc = _mm256_loadu_ps(bias_f + i);
+                for (size_t k = 0; k < num_taps; k++) {
+                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(tap_rows[k] + i), _mm256_loadu_ps(weight_f + k * h_count + i),
+                                          acc);
+                }
+                mm256_uni_storeu_ps(out_ptr + i, acc);
+            }
 #    endif
+            for (; i < h_count; i++) {
+                float acc = bias_f[i];
+                for (size_t k = 0; k < num_taps; k++) {
+                    acc += tap_rows[k][i] * weight_f[k * h_count + i];
+                }
+                out_ptr[i] = static_cast<DataT>(acc);
             }
 
-            // Scalar tail for remaining channels
-            conv1d_scalar(thread_local_state,
-                          token_ptr,
-                          conv_weight,
-                          conv_bias,
-                          has_bias,
-                          out_ptr,
-                          h,
-                          h_end,
-                          num_taps,
-                          dilation,
-                          window);
-
-            maybe_flush_state(conv_state_table,
-                              thread_local_state,
-                              block_indices,
-                              blk_begin,
-                              block_span,
-                              prev_nums,
-                              seq_interval,
-                              t,
-                              seq_tokens,
-                              state_stride,
-                              state_off,
-                              h_count,
-                              window);
+            const int32_t cached_tokens = prev_nums + (t + 1);
+            if (((seq_interval > 0) && ((cached_tokens % seq_interval) == 0)) || t == seq_tokens - 1) {
+                // Back to the table's [channel][window] layout, oldest first, for maybe_flush_state.
+                for (size_t c = 0; c < h_count; c++) {
+                    for (size_t p = 0; p < window; p++) {
+                        thread_local_state[state_off + c * window + p] = ring[((oldest + p) % window) * h_count + c];
+                    }
+                }
+                maybe_flush_state(conv_state_table,
+                                  thread_local_state,
+                                  block_indices,
+                                  blk_begin,
+                                  block_span,
+                                  prev_nums,
+                                  seq_interval,
+                                  t,
+                                  seq_tokens,
+                                  state_stride,
+                                  state_off,
+                                  h_count,
+                                  window);
+            }
         }
     });
 #endif
