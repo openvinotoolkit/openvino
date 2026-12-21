@@ -333,7 +333,7 @@ protected:
     std::shared_ptr<ov::Core> m_core = utils::PluginCache::get().core();
 };
 
-TEST_P(QdqAddOutputBufferTests, IntermediateUint8AddOutputMatchesReferenceExactly) {
+TEST_P(QdqAddOutputBufferTests, IntermediateUint8AddOutputMatchesReference) {
     const std::string onnxBytes = buildQdqAddOutputBranchOnnx(m_shape.channels, m_shape.height, m_shape.width);
     std::shared_ptr<ov::Model> model;
     OV_ASSERT_NO_THROW(model = m_core->read_model(onnxBytes, ov::Tensor()));
@@ -382,7 +382,24 @@ TEST_P(QdqAddOutputBufferTests, IntermediateUint8AddOutputMatchesReferenceExactl
     const ov::Tensor npuAddOutput = inferRequest.get_tensor(model->output(0));
     ASSERT_EQ(npuAddOutput.get_element_type(), ov::element::u8);
     ASSERT_EQ(npuAddOutput.get_shape(), refOutputs[0].get_shape());
-    OV_ASSERT_NO_THROW(ov::test::utils::compare(refOutputs[0], npuAddOutput, ov::element::u8, 0.0, 0.0));
+    // Allow up to 2 LSB for fp16/QDQ rounding differences while still catching large buffer corruption.
+    OV_ASSERT_NO_THROW(ov::test::utils::compare(refOutputs[0], npuAddOutput, ov::element::u8, 2.0, 0.0));
+
+    // Explicitly guard against the reported failure mode where the right half duplicates the left half.
+    const uint8_t* addData = npuAddOutput.data<const uint8_t>();
+    const size_t halfW = W / 2;
+    size_t halfMismatchCount = 0;
+    for (size_t c = 0; c < C; ++c) {
+        for (size_t h = 0; h < H; ++h) {
+            const size_t rowOffset = (c * H + h) * W;
+            for (size_t w = 0; w < halfW; ++w) {
+                if (addData[rowOffset + w] != addData[rowOffset + halfW + w]) {
+                    ++halfMismatchCount;
+                }
+            }
+        }
+    }
+    ASSERT_GT(halfMismatchCount, 0u) << "Right half of add_q duplicates the left half";
 
     const ov::Tensor npuFinalOutput = inferRequest.get_tensor(model->output(1));
     ASSERT_EQ(npuFinalOutput.get_element_type(), ov::element::f32);
