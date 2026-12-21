@@ -182,6 +182,17 @@ def create_onnx_model_extension_with_custom_domain():
     return make_model(graph, producer_name="OpenVINO ONNX Frontend")
 
 
+def create_onnx_model_with_unsupported_op(op_type, domain, opset_version):
+    node = onnx.helper.make_node(op_type, inputs=["x"], outputs=["y"], domain=domain)
+    input_tensors = [make_tensor_value_info("x", onnx.TensorProto.STRING, (1, 2))]
+    output_tensors = [make_tensor_value_info("y", onnx.TensorProto.STRING, (1, 2))]
+    graph = make_graph([node], "graph", input_tensors, output_tensors)
+    opset_imports = [onnx.helper.make_opsetid("", 13)]
+    if domain:
+        opset_imports.append(onnx.helper.make_opsetid(domain, opset_version))
+    return make_model(graph, producer_name="OpenVINO ONNX Frontend", opset_imports=opset_imports)
+
+
 def run_model(model, *inputs, expected):
     runtime = get_runtime()
     computation = runtime.computation(model)
@@ -317,6 +328,44 @@ def test_convert_of_decoded_model_not_supported():
         fe.convert(decoded_model)
 
     assert e.match("Conversion of a decoded model is not supported by the ONNX frontend")
+
+
+def convert_model_with_unsupported_op(op_type, domain, opset_version):
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    assert fe
+
+    stream = io.BytesIO()
+    onnx.save_model(create_onnx_model_with_unsupported_op(op_type, domain, opset_version), stream)
+    model = fe.load(stream)
+    assert model
+
+    with pytest.raises(Exception) as e:
+        fe.convert(model)
+    return str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("op_type", "domain", "reported_name"),
+    [
+        ("StringNormalizer", "", "StringNormalizer-13"),
+        ("Tokenizer", "com.microsoft", "com.microsoft.Tokenizer"),
+    ],
+)
+def test_convert_reports_op_supported_by_tokenizers(op_type, domain, reported_name):
+    skip_if_onnx_frontend_is_disabled()
+
+    message = convert_model_with_unsupported_op(op_type, domain, 1)
+
+    assert "openvino-tokenizers package provides conversion extension(s): " + reported_name in message
+
+
+def test_convert_reports_unsupported_op_without_tokenizers_hint():
+    skip_if_onnx_frontend_is_disabled()
+
+    message = convert_model_with_unsupported_op("UnknownOp", "custom_domain", 1)
+
+    assert "custom_domain.UnknownOp" in message
+    assert "openvino-tokenizers" not in message
 
 
 def test_load_by_model():

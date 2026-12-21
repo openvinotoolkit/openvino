@@ -358,7 +358,12 @@ std::shared_ptr<ov::Model> FrontEnd::convert_unify(const InputModel::Ptr& input_
     normalize(ov_model);
 
     const auto report = ov::frontend::collect_unconverted_ops(ov_model, make_onnx_extractor());
-    ov::frontend::check_unconverted_ops(report, m_extensions.telemetry, "onnx", "[ONNX Frontend] ");
+    ov::frontend::check_unconverted_ops(report,
+                                        m_extensions.telemetry,
+                                        "onnx",
+                                        "[ONNX Frontend] ",
+                                        "",
+                                        make_onnx_tokenizer_callback());
 
     return ov_model;
 }
