@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
-"""Keep vLLM's busy host threads off OV's cores (OV_RESERVED_HOST_CORES, default 0: off; 2 reserves two cores).
+"""Keep vLLM's busy host threads off OV's cores.
+
+engine_core_plan (OV_ENGINE_CORE_PLACEMENT, default on): the EngineCore gets a core of its own, see its docstring.
+install (OV_RESERVED_HOST_CORES, default 0: off; 2 reserves two cores): the older, worker-side reservation.
 
 Two vLLM threads stay busy while OV infers: the worker's main thread, which calls infer(), and the EngineCore's
 scheduler. On an OV core either one makes that core's OV thread a straggler in every parallel op. The main thread is
@@ -68,6 +71,54 @@ def plan(bind: "list[int]", reserve: int) -> "tuple[int, list[int], list[int], l
         ov_cpus = rest - engine
         ov_threads = len(_physical_cores(ov_cpus))
     return ov_threads, sorted(ov_cpus), sorted(main_core), sorted(engine or main_core)
+
+
+# Fewer physical cores than this in the worker's bind list: taking one for the EngineCore costs more than it saves.
+_ENGINE_CORE_MIN_CORES = 16
+
+
+def engine_core_plan(bind: "list[int]", allowed: "set[int]", reserved: "list[int] | None" = None,
+                     min_cores: int = _ENGINE_CORE_MIN_CORES) -> "tuple[list[int], list[int]] | None":
+    """(worker bind list, EngineCore CPUs) that keep the busy-polling EngineCore off the worker's cores, or None.
+
+    The EngineCore spins on its message queue for the whole step; on any CPU of a worker core, including its SMT
+    sibling, it slows that core's thread in every parallel op. In order of preference it gets: a physical core in
+    `allowed` (its launch mask) that the bind list doesn't touch; vLLM's own reserved CPUs (auto binding); or the last
+    physical core of the bind list, which the worker then gives up (only if it has at least `min_cores` cores).
+    """
+    if not bind:
+        return None
+    bind_cores = _physical_cores(set(bind))
+    used = set().union(*bind_cores)
+    free_cores = [core for core in _physical_cores(allowed - used) if core <= allowed]
+    if free_cores:
+        # The free core closest to the bind list, i.e. on its NUMA node or the next one, not CPU 0 by default.
+        nearest = min(free_cores, key=lambda core: min(abs(cpu - c) for cpu in core for c in (bind[0], bind[-1])))
+        return list(bind), sorted(nearest)
+    if reserved:
+        host = {cpu for core in _physical_cores(set(reserved)) for cpu in core} & allowed
+        if host and not host & set(bind):
+            return list(bind), sorted(host)
+    if len(bind_cores) < min_cores:
+        return None
+    last = bind_cores[-1]
+    return [cpu for cpu in bind if cpu not in last], sorted(last & allowed or last & set(bind))
+
+
+def pin_process(cpus: "list[int]", pid: int = 0) -> int:
+    """Pin every existing thread of `pid` (0: this process) to `cpus`; returns how many were pinned.
+
+    Threads created later inherit the pin.
+    """
+    pid = pid or os.getpid()
+    pinned = 0
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            os.sched_setaffinity(int(tid), cpus)
+            pinned += 1
+        except OSError:
+            pass
+    return pinned
 
 
 def _bind_list() -> "list[int]":

@@ -192,6 +192,41 @@ def test_host_cores_skip_when_it_would_not_pay(monkeypatch, cores, reserve):
 
 
 @pytest.mark.precommit
+def test_engine_core_plan_takes_a_free_core_nearest_the_bind_list(monkeypatch):
+    _fake_topology(monkeypatch, 96, 2)  # CPU n's sibling is n + 96
+    bind = list(range(32, 64))
+    allowed = set(range(96)) | set(range(96, 192))
+    new_bind, engine = host_cores.engine_core_plan(bind, allowed)
+    assert new_bind == bind, "a free core outside the bind list costs the worker nothing"
+    assert set(engine) in ({31, 127}, {64, 160}), "a whole core next to the bind list"
+
+
+@pytest.mark.precommit
+@pytest.mark.parametrize("smt", [1, 2])
+def test_engine_core_plan_reserves_the_last_core(monkeypatch, smt):
+    _fake_topology(monkeypatch, 32, smt)
+    bind = list(range(32))
+    allowed = set(range(32 * smt))  # the bind list's cores and their siblings only
+    new_bind, engine = host_cores.engine_core_plan(bind, allowed)
+    assert new_bind == list(range(31))
+    assert set(engine) == ({31, 63} if smt == 2 else {31}), "the EngineCore gets the whole last core"
+
+
+@pytest.mark.precommit
+def test_engine_core_plan_uses_vllm_reserved_cpus(monkeypatch):
+    _fake_topology(monkeypatch, 32)
+    new_bind, engine = host_cores.engine_core_plan(list(range(31)), set(range(32)), reserved=[31])
+    assert new_bind == list(range(31))
+    assert engine == [31]
+
+
+@pytest.mark.precommit
+def test_engine_core_plan_skips_small_bind_lists(monkeypatch):
+    _fake_topology(monkeypatch, 8)
+    assert host_cores.engine_core_plan(list(range(8)), set(range(8))) is None
+
+
+@pytest.mark.precommit
 def test_host_cores_off_by_default(monkeypatch):
     monkeypatch.delenv("OV_RESERVED_HOST_CORES", raising=False)
     monkeypatch.delenv("OV_INFERENCE_NUM_THREADS", raising=False)

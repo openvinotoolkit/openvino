@@ -761,6 +761,57 @@ def _patch_omp_wait_policy() -> None:
     OMPProcessManager._ov_plugin_omp_patched = True
 
 
+def _patch_engine_core_placement() -> None:
+    """Give the EngineCore a core of its own in OV runs (OV_ENGINE_CORE_PLACEMENT=0 disables).
+
+    The EngineCore busy-polls the workers' replies for the whole step. Left to the scheduler it lands on a worker
+    core's SMT sibling and slows that core's OV thread in every parallel op (measured: Qwen3.5-0.8B decode bs8 -14%,
+    Qwen3-8B -1..-2% with its own core). The bind list is narrowed before the worker spawns; the EngineCore is pinned
+    once the worker is up, so the worker doesn't inherit the pin. Single-worker (TP=1, PP=1, DP=1) runs only.
+    """
+    try:
+        from vllm.utils.ompmultiprocessing import OMPProcessManager
+        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    except Exception as _e:
+        logger.debug("[OV plugin] EngineCore placement patch skipped: %s", _e)
+        return
+    if getattr(OMPProcessManager, "_ov_engine_core_patched", False):
+        return
+    _orig_init = OMPProcessManager.__init__
+    _orig_executor_init = MultiprocExecutor._init_executor
+    _plan: dict[str, Any] = {}
+
+    def _patched_init(self: Any, config: Any) -> None:
+        _orig_init(self, config)
+        if (not _ov_requested(config) or os.environ.get("OV_ENGINE_CORE_PLACEMENT", "1") == "0"
+                or int(os.environ.get("OV_RESERVED_HOST_CORES", "0") or 0) > 0
+                or getattr(self, "skip_setup", True) or len(getattr(self, "cpu_lists", [])) != 1):
+            return
+        from openvino.frontend.pytorch.torchdynamo.vllm import host_cores
+        try:
+            plan = host_cores.engine_core_plan(self.cpu_lists[0], os.sched_getaffinity(0),
+                                               getattr(self, "reserved_cpu_list", None))
+        except Exception as _e:
+            logger.debug("[OV plugin] EngineCore placement skipped: %s", _e)
+            return
+        if plan is None:
+            return
+        self.cpu_lists[0], _plan["engine"] = plan
+
+    def _patched_executor_init(self: Any) -> None:
+        _orig_executor_init(self)
+        engine = _plan.pop("engine", None)
+        if engine:
+            from openvino.frontend.pytorch.torchdynamo.vllm import host_cores
+            pinned = host_cores.pin_process(engine)
+            logger.info("[OV plugin] EngineCore (%d threads) pinned to CPUs %s, off the worker's cores; "
+                        "OV_ENGINE_CORE_PLACEMENT=0 disables", pinned, engine)
+
+    OMPProcessManager.__init__ = _patched_init
+    MultiprocExecutor._init_executor = _patched_executor_init
+    OMPProcessManager._ov_engine_core_patched = True
+
+
 def _warn_if_spinning_single_process() -> None:
     """Warn when an in-process engine runs without OMP_WAIT_POLICY.
 
@@ -821,6 +872,7 @@ def register() -> None:
     _register_quantization()
     _patch_kv_cache_default()
     _patch_omp_wait_policy()
+    _patch_engine_core_placement()
     _patch_cpu_model_runner()
     _patch_gc_freeze()
     _patch_gdn_warmup_reset()
