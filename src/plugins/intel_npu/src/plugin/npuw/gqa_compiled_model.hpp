@@ -48,6 +48,7 @@ private:
     mutable std::mutex m_mutex;
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_inner_request;
     // A dynamic-axis input: where it lives on the inner request, and its tensors.
+    struct PresentOutput;
     struct DynamicInput {
         ov::Output<const ov::Node> inner_port;
         size_t axis = 0;
@@ -57,6 +58,8 @@ private:
         // The zero-initialized static buffer behind a shorter or absent caller tensor.
         // Created when first needed, released once the caller's tensor is bound directly.
         ov::SoPtr<ov::ITensor> padded_tensor;
+        // The present output that may share its static buffer with this input (in-place KV).
+        PresentOutput* inplace_present = nullptr;
     };
     // A dynamic-axis present output: where it lives on the inner request, the past input
     // it continues (if known), and its tensor.
@@ -75,6 +78,9 @@ private:
         // Empty means the inner buffer is the result. Neither direct state needs
         // another handle: the inner request already holds the tensor.
         std::variant<std::monostate, DenseResult, BoundDirectly, CopyToCaller> storage;
+        // In-place KV: the inner present buffer adopted to also back the past input.
+        // Kept for the request's lifetime once adopted; never a caller's tensor.
+        ov::SoPtr<ov::ITensor> shared_buffer;
     };
     // Filled once, when the inner request is created.
     mutable std::map<ov::Output<const ov::Node>, DynamicInput> m_dynamic_inputs;
@@ -111,7 +117,7 @@ public:
 
     static constexpr ov::npuw::orc::TypeId kOrcType =
         static_cast<ov::npuw::orc::TypeId>(ov::npuw::orc::schema_npuw::GQAModel::ID);
-    static constexpr ov::npuw::orc::Version kOrcVersion = 0u;
+    static constexpr ov::npuw::orc::Version kOrcVersion = 1u;
 
     static std::shared_ptr<ov::npuw::ICompiledModel> make_compiled_model(
         const std::shared_ptr<ov::Model>& model,
@@ -138,6 +144,11 @@ public:
     // rewriting, which breaks for dot-style naming). Exposed for testing.
     static std::unordered_map<std::string, std::string> find_present_to_past_param_names(
         const std::shared_ptr<const ov::Model>& model);
+
+    // Names the present Results of `model` (reshaped to static) whose past/present pair can
+    // share one buffer: a non-sliding fixed-capacity cache, single-consumer edges, any
+    // layout Transpose undone on the way out, same static shape and type. Exposed for testing.
+    static std::unordered_set<std::string> find_inplace_kv_cache_outputs(const std::shared_ptr<const ov::Model>& model);
 
     // Writes/reads outer-facing port metadata for export_model()/import_model(), keyed by
     // friendly name (GQAInferRequest's dynamic-axis lookups key off it too).
@@ -176,6 +187,8 @@ private:
         uint32_t effective_sliding_window_length = 0;
         // NPUW_LLM_SWA_HEADROOM as configured, 0 if unset. Also stripped from the inner properties.
         uint32_t effective_sliding_window_headroom = 0;
+        // See find_inplace_kv_cache_outputs(); empty unless the KV cache was reshaped to static.
+        std::unordered_set<std::string> inplace_kv_cache_outputs;
     };
 
     static PreparedState prepare(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties);
@@ -197,7 +210,12 @@ private:
                      uint32_t effective_sliding_window_length,
                      uint32_t effective_sliding_window_headroom,
                      std::optional<std::string> total_seq_len_param_name,
-                     std::unordered_map<std::string, std::string> present_to_past_param_names);
+                     std::unordered_map<std::string, std::string> present_to_past_param_names,
+                     std::unordered_set<std::string> inplace_kv_cache_outputs,
+                     bool inplace_kv_cache_enabled);
+
+    // `enabled` is NPUW_GQA_INPLACE_KV.
+    void init_inplace_kv_cache(bool enabled);
 
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
 
@@ -231,6 +249,11 @@ private:
     uint32_t m_effective_sliding_window_length = 0;
     // Returned from get_property(NPUW_LLM_SWA_HEADROOM); serialized like the two above.
     uint32_t m_effective_sliding_window_headroom = 0;
+    // See find_inplace_kv_cache_outputs(). Derived from the real model and serialized
+    // (ORC v1+; empty for v0 blobs).
+    std::unordered_set<std::string> m_inplace_kv_cache_outputs;
+    // NPUW_GQA_INPLACE_KV at compile or import time. Not serialized.
+    bool m_inplace_kv_cache_enabled = false;
 };
 
 }  // namespace ov::npuw
