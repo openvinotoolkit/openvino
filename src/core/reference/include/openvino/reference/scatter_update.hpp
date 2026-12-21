@@ -54,24 +54,25 @@ static void scatter_update_exact(const char* input_data,
                                  const Shape& data_shape,
                                  const Shape& indices_shape) {
     const size_t data_count = shape_size(data_shape);
+    const size_t axis_size = data_shape[axis_pos];
+    const size_t indices_count = shape_size(indices_shape);
+
+    // Validate every index once, before any write.
+    for (size_t k = 0; k < indices_count; ++k) {
+        check_scatter_update_index(indices[k], axis_pos, axis_size);
+    }
+
     if (data_count == 0) {
-        for (size_t k = 0; k < shape_size(indices_shape); ++k) {
-            check_scatter_update_index(indices[k], axis_pos, data_shape[axis_pos]);
-        }
         return;
     }
     std::memcpy(out_buf, input_data, elem_size * data_count);
 
-    const size_t axis_size = data_shape[axis_pos];
     const size_t inner = shape_size(Shape(data_shape.begin() + axis_pos + 1, data_shape.end()));
     const size_t outer = data_count / (axis_size * inner);
-    const size_t indices_count = shape_size(indices_shape);
     const size_t run_bytes = inner * elem_size;
     for (size_t o = 0; o < outer; ++o) {
         for (size_t k = 0; k < indices_count; ++k) {
-            const int64_t slice_index = indices[k];
-            check_scatter_update_index(slice_index, axis_pos, axis_size);
-            std::memcpy(out_buf + (o * axis_size + static_cast<size_t>(slice_index)) * run_bytes,
+            std::memcpy(out_buf + (o * axis_size + static_cast<size_t>(indices[k])) * run_bytes,
                         updates + (o * indices_count + k) * run_bytes,
                         run_bytes);
         }
