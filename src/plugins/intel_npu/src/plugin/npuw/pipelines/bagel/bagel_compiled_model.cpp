@@ -86,6 +86,7 @@ std::vector<std::size_t> parse_buckets(const std::string& csv, const char* optio
     }
     OPENVINO_ASSERT(allow_empty || !buckets.empty(), option, " must list at least one size, got '", csv, "'");
     std::sort(buckets.begin(), buckets.end());
+    buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
     return buckets;
 }
 
@@ -164,6 +165,10 @@ constexpr double kMaxFoldedTerm = 32752.0;
 // input divides by sqrt(E+1), which turns the Q scale into the original 1 / sqrt(E) and the mask column into the
 // original additive mask. Exact for masks accepted by mask_can_be_folded(), which the request checks per call
 std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
+    if (!ov::npuw::util::has_input(model, "attention_mask")) {
+        return 0;
+    }
+    const auto attn_mask = model->input("attention_mask");
     std::size_t count = 0;
     for (const auto& node : model->get_ordered_ops()) {
         const auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node);
@@ -174,7 +179,7 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
         const auto k = sdpa->input_value(1);
         const auto mask = sdpa->input_value(3);
         // Runtime checks apply only to the external attention mask.
-        if (mask != model->input("attention_mask")) {
+        if (mask != attn_mask) {
             continue;
         }
         const auto& qps = q.get_partial_shape();
@@ -187,7 +192,7 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
         const auto qs = qps.to_shape();
         const auto ks = kps.to_shape();
         const auto ms = mps.to_shape();
-        if (ms[0] != 1 || ms[1] != 1 || ms[3] != ks[2]) {
+        if (ms[0] != 1 || ms[1] != 1 || ms[3] != ks[2] || qs[3] == 0) {
             continue;
         }
 
@@ -274,12 +279,20 @@ std::size_t output_new_kv_only(const std::shared_ptr<ov::Model>& model) {
         }
         std::unordered_set<std::string> moved_names;
         std::unordered_set<std::string> kept_names;
+        bool suffix_matches = true;
         for (const auto& name : out.get_names()) {
             if (name.rfind("present.", 0) == 0) {
+                if (!ov::npuw::bagel::port_has_name(past, "past_key_values." + name.substr(8))) {
+                    suffix_matches = false;
+                    break;
+                }
                 moved_names.insert(name);
             } else {
                 kept_names.insert(name);
             }
+        }
+        if (!suffix_matches || moved_names.empty()) {
+            continue;
         }
         out.get_tensor().set_names(kept_names);
         new_kv.get_tensor().add_names(moved_names);

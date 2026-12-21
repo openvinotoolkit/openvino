@@ -458,7 +458,7 @@ TEST_F(BagelCompiledModelTest, KvBucketsCanBeUpdatedAtRuntime) {
     EXPECT_TRUE(it->is_mutable());
     EXPECT_EQ(compiled->get_property(kKvBuckets).as<std::string>(), "4,8");
 
-    ASSERT_NO_THROW(compiled->set_property({{kKvBuckets, "16,32"}}));
+    ASSERT_NO_THROW(compiled->set_property({{kKvBuckets, "32,16,32,16"}}));
     EXPECT_EQ(compiled->get_property(kKvBuckets).as<std::string>(), "16,32");
     EXPECT_EQ(compiled->kv_bucket(12), 16u);
     EXPECT_EQ(compiled->kv_bucket(20), 32u);

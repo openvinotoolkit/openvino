@@ -576,6 +576,26 @@ TEST_F(BagelInferRequestTest, MalformedInputsAreRejectedBeforeAnyVariantRuns) {
     EXPECT_TRUE(m_record->calls.empty());
 }
 
+TEST_F(BagelInferRequestTest, BindingNewOutputTensorDoesNotOverwriteItWithStaleResults) {
+    // First call leaves logits pending (unread)
+    run(make_lm_inputs(2, 3, 0));
+
+    // Binding a fresh buffer for the next call must leave it untouched until the next infer()
+    auto fresh = make_tensor_of<float>({1, 3}, std::vector<float>{-7.f, -8.f, -9.f});
+    m_request->set_tensor(find_port(m_compiled->outputs(), "logits"), fresh);
+    EXPECT_EQ(fresh->get_shape(), (ov::Shape{1, 3}));
+    EXPECT_EQ(read<float>(fresh), (std::vector<float>{-7.f, -8.f, -9.f}));
+
+    run(make_lm_inputs(1, 3, 0));
+    EXPECT_EQ(fresh->get_shape(), (ov::Shape{1, 3}));
+    EXPECT_EQ(read<float>(fresh), ramp<float>(3, 1000.f));
+}
+
+TEST_F(BagelInferRequestTest, MismatchedPresentOutputElementTypeIsRejectedWithoutOverflow) {
+    auto narrow = ov::make_tensor(ov::element::f16, ov::Shape{1, kHeads, 5, kHeadDim});
+    EXPECT_THROW(m_request->set_tensor(find_port(m_compiled->outputs(), "present.0.key"), narrow), ov::Exception);
+}
+
 // --- Per-shape inference mode -----------------------------------------------
 
 TEST(BagelPerShapeInferRequestTest, ReusesSwitchesVariantsAndPopulatesPreboundOutputs) {
@@ -602,9 +622,11 @@ TEST(BagelPerShapeInferRequestTest, ReusesSwitchesVariantsAndPopulatesPreboundOu
     const auto in_port = compiled->inputs().front();
     const auto out_port = compiled->outputs().front();
 
-    // Incompatible rank/channel count is rejected before compiling any variant
+    // Incompatible rank/channel count and element type are rejected before compiling any variant
     request->set_tensor(in_port, make_tensor_of<float>({1, 4, 2, 2}, std::vector<float>(16, 1.f)));
     EXPECT_THROW(request->infer(), ov::Exception);
+    EXPECT_THROW(request->set_tensor(in_port, make_tensor_of<int32_t>({1, 3, 2, 2}, std::vector<int32_t>(12, 1))),
+                 ov::Exception);
     EXPECT_TRUE(record->compiled.empty());
 
     // Prebound output is populated in place and resized when switching to another input shape

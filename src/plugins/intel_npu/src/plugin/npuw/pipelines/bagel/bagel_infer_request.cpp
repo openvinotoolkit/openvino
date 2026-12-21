@@ -34,6 +34,9 @@ void copy_rows(const ov::SoPtr<ov::ITensor>& src, const ov::SoPtr<ov::ITensor>& 
     OPENVINO_ASSERT(src->get_element_type() == dst->get_element_type(), "NPUW_BAGEL: element type mismatch");
     const auto row_bytes =
         src->get_shape().empty() || src->get_shape()[0] == 0 ? 0 : src->get_byte_size() / src->get_shape()[0];
+    if (rows == 0 || row_bytes == 0) {
+        return;
+    }
     std::memcpy(bytes(dst), bytes(src), rows * row_bytes);
 }
 
@@ -43,8 +46,17 @@ void copy_seq_block(const ov::SoPtr<ov::ITensor>& src,
                     const ov::SoPtr<ov::ITensor>& dst,
                     std::size_t dst_off,
                     std::size_t len) {
+    OPENVINO_ASSERT(src->get_element_type() == dst->get_element_type(), "NPUW_BAGEL: element type mismatch");
     const auto& ss = src->get_shape();
     const auto& ds = dst->get_shape();
+    OPENVINO_ASSERT(ss.size() == 4 && ds.size() == 4 && ss[1] == ds[1] && ss[3] == ds[3],
+                    "NPUW_BAGEL: incompatible KV block shapes ",
+                    ss,
+                    " and ",
+                    ds);
+    if (len == 0) {
+        return;
+    }
     const auto heads = ss[1];
     const auto row_bytes = ss[3] * src->get_element_type().size();
     for (std::size_t h = 0; h < heads; ++h) {
@@ -56,6 +68,9 @@ void copy_seq_block(const ov::SoPtr<ov::ITensor>& src,
 
 // Zeroes rows [off, off + len) on axis 2 of every head of a [1, K, len, D] tensor
 void zero_seq_block(const ov::SoPtr<ov::ITensor>& dst, std::size_t off, std::size_t len) {
+    if (len == 0) {
+        return;
+    }
     const auto& ds = dst->get_shape();
     const auto row_bytes = ds[3] * dst->get_element_type().size();
     for (std::size_t h = 0; h < ds[1]; ++h) {
@@ -184,6 +199,13 @@ void ov::npuw::BagelInferRequest::infer_per_shape() {
     BagelCompiledModel::ShapeKey key;
     for (const auto& port : m_compiled_model->inputs()) {
         const auto tensor = ov::ISyncInferRequest::get_tensor(port);
+        OPENVINO_ASSERT(tensor->get_element_type() == port.get_element_type(),
+                        "NPUW_BAGEL: input ",
+                        port.get_any_name(),
+                        " must be ",
+                        port.get_element_type(),
+                        ", got ",
+                        tensor->get_element_type());
         OPENVINO_ASSERT(port.get_partial_shape().compatible(ov::PartialShape(tensor->get_shape())),
                         "NPUW_BAGEL: input ",
                         port.get_any_name(),
@@ -451,7 +473,7 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
     // A kept output that is plain host memory is resized and cropped into directly, which saves a temporary
     // of the whole output and a second copy; strided or remote storage gets a temporary that copy_to() transfers
     const auto outer = ov::ISyncInferRequest::get_tensor(port);
-    bool in_place = keep && is_plain_host_tensor(outer);
+    bool in_place = keep && outer->get_element_type() == src->get_element_type() && is_plain_host_tensor(outer);
     ov::SoPtr<ov::ITensor> dst = outer;
     if (in_place) {
         dst->set_shape(shape);
@@ -495,10 +517,8 @@ void ov::npuw::BagelInferRequest::set_tensor(const ov::Output<const ov::Node>& p
     auto found = find_port(port);
     if (found.found() && found.is_output()) {
         m_bound[found.idx] = true;
-        // A result already computed goes into the new buffer right away
-        if (m_pending[found.idx]) {
-            crop_output(found.idx);
-        }
+        // Binding a fresh output buffer prepares for the next infer(); do not overwrite it with stale results
+        m_pending[found.idx] = false;
     }
 }
 
