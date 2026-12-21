@@ -484,3 +484,36 @@ TEST_F(TransformationTestsF, SDPAScaleFusionVScaleF64MergedWithoutNarrowing) {
     }
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
 }
+
+namespace {
+// SDPA with scale 1 where Q (or K) is multiplied by a runtime scalar and then transposed by a single
+// Transpose. A runtime scale can only become the SDPA scale input when it feeds SDPA directly; moving
+// it out from behind the Transpose would drop the Transpose.
+std::shared_ptr<ov::Model> make_runtime_scale_behind_transpose(bool scale_on_q) {
+    const auto bshd = PartialShape{2, 16, 4, 32};
+    const auto bhsd = PartialShape{2, 4, 16, 32};
+    const auto query = std::make_shared<v0::Parameter>(element::f32, scale_on_q ? bshd : bhsd);
+    const auto key = std::make_shared<v0::Parameter>(element::f32, scale_on_q ? bhsd : bshd);
+    const auto value = std::make_shared<v0::Parameter>(element::f32, bhsd);
+    const auto mask = std::make_shared<v0::Parameter>(element::f32, PartialShape{2, 4, 16, 16});
+    const auto scale = std::make_shared<v0::Parameter>(element::f32, PartialShape{});
+    const auto order = v0::Constant::create(element::i64, ov::Shape{4}, std::vector<int64_t>{0, 2, 1, 3});
+    Output<Node> q = query;
+    Output<Node> k = key;
+    auto& scaled = scale_on_q ? q : k;
+    scaled = std::make_shared<v1::Transpose>(std::make_shared<v1::Multiply>(scaled, scale), order);
+    const auto sdpa_scale = v0::Constant::create(element::f32, ov::Shape{}, {1.0f});
+    const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, value, mask, sdpa_scale, false);
+    return std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{query, key, value, mask, scale});
+}
+}  // namespace
+
+TEST_F(TransformationTestsF, SDPAScaleFusionRuntimeScaleBehindTransposeKeptQ) {
+    model = make_runtime_scale_behind_transpose(true);
+    manager.register_pass<ov::pass::SDPAScaleFusion>();
+}
+
+TEST_F(TransformationTestsF, SDPAScaleFusionRuntimeScaleBehindTransposeKeptK) {
+    model = make_runtime_scale_behind_transpose(false);
+    manager.register_pass<ov::pass::SDPAScaleFusion>();
+}

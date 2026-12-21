@@ -166,22 +166,24 @@ SDPAScaleFusionPass::SDPAScaleFusionPass() {
 
         // A scale is usable when the Multiply keeps the data type and rank. A non-constant scale can
         // only be moved into the SDPA scale input, which is done for a Multiply feeding SDPA directly.
+        // A single data-movement op may be matched by either optional label, so both are checked.
         const auto usable_scale = [&](const std::shared_ptr<ov::Node>& scaled,
                                       const std::shared_ptr<ov::Node>& data,
                                       const std::shared_ptr<ov::Node>& scale,
-                                      const std::shared_ptr<ov::Node>& dm1) {
+                                      const std::shared_ptr<ov::Node>& dm1,
+                                      const std::shared_ptr<ov::Node>& dm2) {
             if (!pattern_map.count(scaled)) {
                 return false;
             }
             const auto mul = pattern_map.at(scaled).get_node_shared_ptr();
-            const bool has_chain = pattern_map.count(dm1) > 0;
+            const bool has_chain = pattern_map.count(dm1) > 0 || pattern_map.count(dm2) > 0;
             return mul->get_input_element_type(0) == mul->get_output_element_type(0) &&
                    pattern_map.at(data).get_element_type() == mul->get_output_element_type(0) &&
                    keeps_rank(pattern_map.at(data), pattern_map.at(scale)) &&
                    (!has_chain || ov::is_type<v0::Constant>(pattern_map.at(scale).get_node()));
         };
-        bool has_q_scale = usable_scale(scaled_q, q, scale_q, q_dm1);
-        bool has_k_scale = usable_scale(scaled_k, k, scale_k, k_dm1);
+        bool has_q_scale = usable_scale(scaled_q, q, scale_q, q_dm1, q_dm2);
+        bool has_k_scale = usable_scale(scaled_k, k, scale_k, k_dm1, k_dm2);
 
         // Nothing to do
         if (!has_q_scale && !has_k_scale)
