@@ -218,6 +218,7 @@ set(OP_CONVERSIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_scatter_elements_to_scatter_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_scatter_elements_update12_downgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_scatter_nd_update15_downgrade_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_scatter_nd_update15_to_scatter_elements_update12_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_sequences_to_ti_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_shapeof3.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_shuffle_channels3_test.cpp

@@ -243,6 +243,7 @@ set(OP_CONVERSIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_scatter_elements_to_scatter.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_scatter_elements_update12_downgrade.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_scatter_nd_update15_downgrade.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_scatter_nd_update15_to_scatter_elements_update12.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_sequences_to_tensor_iterator.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_shapeof3.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/convert_shuffle_channels3.hpp

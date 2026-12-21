@@ -21,6 +21,8 @@
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/hash.hpp"
 #include "transformations/op_conversions/convert_interpolate11_downgrade.hpp"
+#include "transformations/op_conversions/convert_scatter_nd_update15_downgrade.hpp"
+#include "transformations/op_conversions/convert_scatter_nd_update15_to_scatter_elements_update12.hpp"
 #include "xml_serializer.hpp"
 
 namespace {
@@ -322,6 +324,16 @@ protected:
         if ((_compilerVersion.major < 7) || (_compilerVersion.major == 7 && _compilerVersion.minor <= 26)) {
             manager.register_pass<ov::pass::EliminateIdentity>();
         }
+        // The compiler rejects ScatterNDUpdate-15 reductions (older compilers reject the operation even without
+        // a reduction): lower it to ScatterNDUpdate-3 (no reduction) or to ScatterElementsUpdate-12 (reductions).
+        // Integer reductions are left as they are until ScatterElementsUpdate-12 gives correct integer results on
+        // the NPU, so that they fail to compile instead of producing wrong values.
+        manager.register_pass<ov::pass::ConvertScatterNDUpdate15ToScatterNDUpdate3>();
+        manager.register_pass<ov::pass::ConvertScatterNDUpdate15ToScatterElementsUpdate12>();
+        manager.get_pass_config()->set_callback<ov::pass::ConvertScatterNDUpdate15ToScatterElementsUpdate12>(
+            [](const std::shared_ptr<const ov::Node>& node) {
+                return !node->get_output_element_type(0).is_real();
+            });
 
         manager.run_passes(model);
 

@@ -7,6 +7,7 @@
 
 namespace {
 using ov::test::ScatterNDUpdateLayerTest;
+using ov::test::ScatterNDUpdate15LayerTest;
 
 // map<inputShape map<indicesShape, indicesValue>>
 // updateShape is gotten from inputShape and indicesShape
@@ -71,4 +72,65 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::ValuesIn(idxPrecisions),
                        ::testing::Values(ov::test::utils::DEVICE_GPU)),
     ScatterNDUpdateLayerTest::getTestCaseName);
+
+// ScatterNDUpdate-15: NONE is lowered to ScatterNDUpdate-3, reductions to ScatterElementsUpdate-12 by the common
+// ConvertScatterNDUpdate15ToScatterElementsUpdate12 decomposition.
+// f16 reductions are not instantiated: the GPU ScatterElementsUpdate-12 reduction kernel saturates data values
+// beyond +-32768, which the f16 input range of this test reaches.
+const std::vector<ov::element::Type> reductionPrecisions = {
+        ov::element::f32,
+        ov::element::i32,
+};
+
+const std::vector<ov::op::v15::ScatterNDUpdate::Reduction> reduceModes{
+    ov::op::v15::ScatterNDUpdate::Reduction::SUM,
+    ov::op::v15::ScatterNDUpdate::Reduction::SUB,
+    ov::op::v15::ScatterNDUpdate::Reduction::PROD,
+    ov::op::v15::ScatterNDUpdate::Reduction::MIN,
+    ov::op::v15::ScatterNDUpdate::Reduction::MAX,
+};
+
+std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> sliceSelectInShape15{
+    {{16}, {{{4, 1}, {0, 8, 3, -1}}}},
+    {{10, 9, 9, 11}, {{{4, 1}, {1, 3, 5, 7}}, {{1, 2}, {4, 6}}, {{2, 3}, {0, 1, 1, 2, 2, 2}}, {{1, 4}, {5, 5, 4, 9}}}},
+    {{10, 9, 12, 10, 11}, {{{2, 2, 1}, {5, 6, 2, 8}}, {{2, 3}, {0, 4, 6, 5, 7, -1}}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ScatterNDUpdate15_no_reduction,
+    ScatterNDUpdate15LayerTest,
+    ::testing::Combine(::testing::ValuesIn(combineShapes(sliceSelectInShape15)),
+                       ::testing::Values(ov::op::v15::ScatterNDUpdate::Reduction::NONE),
+                       ::testing::ValuesIn(inputPrecisions),
+                       ::testing::ValuesIn(idxPrecisions),
+                       ::testing::Values(ov::test::utils::DEVICE_GPU)),
+    ScatterNDUpdate15LayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ScatterNDUpdate15,
+    ScatterNDUpdate15LayerTest,
+    ::testing::Combine(::testing::ValuesIn(combineShapes(sliceSelectInShape15)),
+                       ::testing::ValuesIn(reduceModes),
+                       ::testing::ValuesIn(reductionPrecisions),
+                       ::testing::ValuesIn(idxPrecisions),
+                       ::testing::Values(ov::test::utils::DEVICE_GPU)),
+    ScatterNDUpdate15LayerTest::getTestCaseName);
+
+// Duplicated indices accumulate with a reduction (the order of duplicate assignments is undefined for NONE).
+std::map<std::vector<size_t>, std::map<std::vector<size_t>, std::vector<int>>> duplicatedIndicesInShape15{
+    {{10, 9, 9, 11}, {{{4, 1}, {1, 3, 1, -7}}, {{3, 2}, {4, 6, 4, 6, 0, 0}}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ScatterNDUpdate15_duplicated_indices,
+    ScatterNDUpdate15LayerTest,
+    ::testing::Combine(::testing::ValuesIn(combineShapes(duplicatedIndicesInShape15)),
+                       ::testing::Values(ov::op::v15::ScatterNDUpdate::Reduction::SUM,
+                                         ov::op::v15::ScatterNDUpdate::Reduction::PROD,
+                                         ov::op::v15::ScatterNDUpdate::Reduction::MIN,
+                                         ov::op::v15::ScatterNDUpdate::Reduction::MAX),
+                       ::testing::ValuesIn(reductionPrecisions),
+                       ::testing::Values(ov::element::i32),
+                       ::testing::Values(ov::test::utils::DEVICE_GPU)),
+    ScatterNDUpdate15LayerTest::getTestCaseName);
 }  // namespace
