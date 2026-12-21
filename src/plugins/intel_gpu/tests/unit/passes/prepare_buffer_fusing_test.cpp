@@ -13,6 +13,7 @@
 #include "intel_gpu/primitives/scaled_dot_product_attention.hpp"
 #include "intel_gpu/primitives/scatter_elements_update.hpp"
 #include "graph_optimizer/prepare_buffer_fusing.h"
+#include "openvino/reference/matmul.hpp"
 #include "openvino/reference/scaled_dot_product_attention.hpp"
 
 #include "intel_gpu/runtime/engine.hpp"
@@ -48,8 +49,8 @@
 #include "mutable_data_inst.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <tuple>
@@ -3635,10 +3636,15 @@ ExecutionConfig make_in_place_crop_config(engine& engine) {
 }
 
 std::string qkv_param_name(const ::testing::TestParamInfo<qkv_params>& info) {
-    static constexpr std::array<const char*, 6> chains{"reshape", "reshape_unsqueeze", "direct", "reshape_activation", "reshape_gather", "reshape_exported"};
-    static constexpr std::array<const char*, 2> consumers{"sdpa", "gemm"};
+    static const std::map<qkv_chain, std::string> chains{{qkv_chain::reshape, "reshape"},
+                                                         {qkv_chain::reshape_unsqueeze, "reshape_unsqueeze"},
+                                                         {qkv_chain::direct, "direct"},
+                                                         {qkv_chain::reshape_activation, "reshape_activation"},
+                                                         {qkv_chain::reshape_gather, "reshape_gather"},
+                                                         {qkv_chain::reshape_exported, "reshape_exported"}};
+    static const std::map<qkv_consumer, std::string> consumers{{qkv_consumer::sdpa, "sdpa"}, {qkv_consumer::gemm, "gemm"}};
     const auto& [chain, consumer] = info.param;
-    return std::string(chains[static_cast<size_t>(chain)]) + "_" + consumers[static_cast<size_t>(consumer)];
+    return chains.at(chain) + "_" + consumers.at(consumer);
 }
 }  // namespace
 
@@ -3688,7 +3694,7 @@ TEST(prepare_buffer_fusing, in_place_crop_rejected_at_runtime_through_gather_mar
 
     network net(engine, make_packed_qkv_topology(engine, qkv_chain::reshape_gather, qkv_consumer::sdpa), make_in_place_crop_config(engine));
     for (const auto* crop_id : {"crop0", "crop1", "crop2"}) {
-        ASSERT_TRUE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " starts in place: the build cannot see the skippable gather";
+        ASSERT_TRUE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " should start in place: the build cannot see the skippable gather";
     }
 
     // Two token counts in one network, each with skipped (identity) and executed (reversed) gathers.
@@ -3725,10 +3731,10 @@ TEST(prepare_buffer_fusing, in_place_crop_rejected_at_runtime_through_gather_mar
 }
 
 // Skippable nodes can reconverge. Each layer reads its producer through the data and the updates input, so the number of
-// paths from the crop doubles per layer while the number of nodes grows by one: the walk behind the crop has to expand
-// every node once.
-TEST(prepare_buffer_fusing, in_place_crop_walk_expands_each_reconvergent_node_once) {
-    constexpr int reconvergent_layers = 12;
+// paths from the crop doubles per layer while the number of nodes grows by one. The walk behind the crop has to visit every
+// node once: a walk that follows every path takes 2^layers steps here and does not return.
+TEST(prepare_buffer_fusing, in_place_crop_walk_returns_on_reconvergent_skippable_nodes) {
+    constexpr int reconvergent_layers = 40;
     auto& engine = get_test_engine();
 
     auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
@@ -3760,14 +3766,15 @@ TEST(prepare_buffer_fusing, in_place_crop_walk_expands_each_reconvergent_node_on
     }
     topo.add(reorder("output", input_info(producer), format::bfyx, data_types::f16));
 
-    auto prog = program::build_program(engine, topo, make_in_place_crop_config(engine));
+    // No pass runs on this program, so the scatters are marked as skippable here, as mark_runtime_skippable_nodes does.
+    auto prog = program::build_program(engine, topo, make_in_place_crop_config(engine), false, true);
     ASSERT_NE(prog, nullptr);
-    ASSERT_TRUE(prog->get_node("scatter0").can_be_optimized()) << "the scatters are marked as skippable once the program is built";
+    for (int layer = 0; layer < reconvergent_layers; layer++) {
+        prog->get_node("scatter" + std::to_string(layer)).can_be_optimized(true);
+    }
 
     // The marked scatters forward the view and no sdpa or gemm is reachable behind them.
-    size_t expanded_nodes = 0;
-    ASSERT_FALSE(crop_in_place_optimization::feeds_contiguous_input_consumer(prog->get_node("crop0"), &expanded_nodes));
-    ASSERT_LE(expanded_nodes, prog->get_processing_order().size());
+    ASSERT_FALSE(crop_in_place_optimization::feeds_contiguous_input_consumer(prog->get_node("crop0")));
 }
 
 // The exported reshape is executed and writes an unpadded buffer whether or not the crop is in place, so it ends the
@@ -3792,10 +3799,10 @@ TEST(prepare_buffer_fusing, in_place_crop_kept_before_exported_materializing_res
         const auto crop_id = "crop" + std::to_string(slot);
         const auto exported_id = "exported" + std::to_string(slot);
         ASSERT_TRUE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " should stay in place at runtime";
-        ASSERT_FALSE(net.get_primitive(exported_id)->can_be_optimized()) << exported_id << " is an output, so it is executed";
+        ASSERT_FALSE(net.get_primitive(exported_id)->can_be_optimized()) << exported_id << " should be executed because it is an output";
         const auto& exported_padding = net.get_primitive(exported_id)->get_impl_params()->get_output_layout().data_padding;
-        ASSERT_FALSE(exported_padding) << exported_id << " writes an unpadded buffer";
-        ASSERT_FALSE(exported_padding.is_dynamic()) << exported_id << " has no dynamic output padding";
+        ASSERT_FALSE(exported_padding) << exported_id << " should write an unpadded buffer";
+        ASSERT_FALSE(exported_padding.is_dynamic()) << exported_id << " should have no dynamic output padding";
 
         const auto exported = read_memory<float>(outputs.at(exported_id).get_memory());
         ASSERT_EQ(exported.size(), static_cast<size_t>(qkv_tokens) * qkv_slice_size);

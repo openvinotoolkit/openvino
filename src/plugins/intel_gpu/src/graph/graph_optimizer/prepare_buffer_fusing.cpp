@@ -510,29 +510,22 @@ static bool may_forward_crop_padding(const program_node& node) {
 // The padded view of an in-place crop is passed on unchanged by the consumers that are optimized out, so the first
 // consumer that is executed is the one that has to read it. Each node is expanded once: the walk runs for every crop at
 // every inference and nodes that skip at runtime can reconverge.
-bool crop_in_place_optimization::feeds_contiguous_input_consumer(const program_node& node, size_t* expanded_nodes) {
+bool crop_in_place_optimization::feeds_contiguous_input_consumer(const program_node& node) {
     std::vector<const program_node*> pending{&node};
     std::unordered_set<const program_node*> visited{&node};
-    size_t expanded = 0;
-    bool reached = false;
-    while (!pending.empty() && !reached) {
+    while (!pending.empty()) {
         const auto* producer = pending.back();
         pending.pop_back();
-        expanded++;
         for (const auto* user : producer->get_users()) {
             if (requires_contiguous_input(*user)) {
-                reached = true;
-                break;
+                return true;
             }
             if (may_forward_crop_padding(*user) && visited.insert(user).second) {
                 pending.push_back(user);
             }
         }
     }
-    if (expanded_nodes != nullptr) {
-        *expanded_nodes = expanded;
-    }
-    return reached;
+    return false;
 }
 
 bool crop_in_place_optimization::can_crop_be_optimized_along_feature(const layout& crop_layout,
