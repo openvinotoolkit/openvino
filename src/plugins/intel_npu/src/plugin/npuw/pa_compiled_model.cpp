@@ -60,7 +60,9 @@ ov::SoPtr<ov::IRemoteContext> pa_device_context(const std::shared_ptr<const ov::
     return is_gpu(device) ? plugin->get_core()->get_default_context(device) : ov::SoPtr<ov::IRemoteContext>{};
 }
 
+// The token counts of the variants. The one-token variant takes what the others leave.
 constexpr std::array<std::size_t, 5> kChunkSizes = {1024u, 128u, 8u, 4u, 1u};
+static_assert(kChunkSizes.back() == 1u);
 
 // The PA op takes its controls as i32; the lm_head gather index is i64.
 template <typename T>
@@ -241,10 +243,6 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
 
     const auto parts =
         ov::npuw::PACompiledModel::split_lm_head(ov::npuw::PACompiledModel::prepare_variant_model(base_model));
-    std::map<std::size_t, std::shared_ptr<ov::Model>> derived;
-    for (const auto chunk_size : kChunkSizes) {
-        derived.emplace(chunk_size, derive_pa_semi_static_model(parts.body, chunk_size));
-    }
 
     // One bank for all the variants, unless the caller names one.
     const auto bank_it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK::key()));
@@ -269,9 +267,10 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
         config[key] = dynamic_model->get_property(key);
     }
     SemiStaticModels compiled;
-    for (const auto& [chunk_size, model] : derived) {
+    for (const auto chunk_size : kChunkSizes) {
+        const auto variant = derive_pa_semi_static_model(parts.body, chunk_size);
         compiled.variants.emplace(chunk_size,
-                                  std::make_shared<ov::npuw::CompiledModel>(model, plugin, config, &pa_blocks));
+                                  std::make_shared<ov::npuw::CompiledModel>(variant, plugin, config, &pa_blocks));
         LOG_INFO("PA: compiled semi-static variant chunk_size=" << chunk_size << " through NPUW");
     }
     auto lm_head_config = config;
@@ -500,7 +499,6 @@ ov::npuw::PAInferRequest::PAInferRequest(const std::shared_ptr<const ov::ICompil
         }
         chunk.hidden = compiled->outputs().front();
         m_chunk_requests.emplace(chunk_size, std::move(chunk));
-        m_chunk_sizes.push_back(chunk_size);
     }
     if (!m_chunk_requests.empty()) {
         m_lm_head_request = lm_head->create_infer_request();
@@ -562,23 +560,15 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
         return ov::npuw::util::view(inner(name), 0, static_cast<std::size_t>(start), static_cast<std::size_t>(n));
     };
 
-    // A variant takes its tokens as [1, tokens, ...], the caller's rows as they
-    // are, or packed if they have gaps between them.
+    // A variant takes its tokens as [1, tokens, ...], the caller's rows as they are.
     for (const char* name : kTokenInputs) {
         const auto port = chunk.inputs.find(name);
         if (port == chunk.inputs.end()) {
             continue;
         }
         const auto rows = slice(name, global_start, n_chunk_tokens);
-        const auto& type = rows->get_element_type();
-        const auto& shape = port->second.get_shape();
-        if (rows->is_continuous()) {
-            set(name, ov::get_tensor_impl(ov::Tensor(type, shape, rows->data())));
-        } else {
-            const auto packed = ov::get_tensor_impl(ov::Tensor(type, shape));
-            rows->copy_to(ov::get_tensor_impl(ov::Tensor(type, rows->get_shape(), packed->data()))._ptr);
-            set(name, packed);
-        }
+        NPUW_ASSERT(rows->is_continuous());
+        set(name, ov::get_tensor_impl(ov::Tensor(rows->get_element_type(), port->second.get_shape(), rows->data())));
     }
 
     // The chunk is a dispatch of its own. Its tokens may be a part of one
@@ -652,11 +642,32 @@ void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
     const bool verbose = ov::npuw::get_log_level() >= ov::npuw::LogLevel::Verbose;
     std::ostringstream plan;
 
-    for (const auto& run : pa::plan_chunks(d, m_chunk_sizes)) {
-        if (verbose) {
-            plan << " " << run.first << ":" << run.size;
+    // A subsequence goes through the largest variants that fit what is left of
+    // it. A sequence that is generating is a subsequence of one token, however
+    // many sequences generate. The one-token subsequences in a row are taken
+    // together: four sequences generating are one run of the four-token
+    // variant, not four runs of the one-token variant.
+    const auto& sub = d.subsequence_begins;
+    const auto has_one_token = [&](int64_t s) {
+        return sub[s + 1] - sub[s] == 1;
+    };
+    for (int64_t s = 0, end = 0; s < d.sequences(); s = end) {
+        end = s + 1;
+        while (has_one_token(s) && end < d.sequences() && has_one_token(end)) {
+            ++end;
         }
-        run_chunk(m_chunk_requests.at(run.size), d, run.first, static_cast<int64_t>(run.size));
+        for (int64_t first = sub[s]; first < sub[end];) {
+            // Largest first, and the last variant takes one token.
+            const auto chunk = std::find_if(m_chunk_requests.begin(), m_chunk_requests.end(), [&](const auto& c) {
+                return static_cast<int64_t>(c.first) <= sub[end] - first;
+            });
+            const auto size = static_cast<int64_t>(chunk->first);
+            if (verbose) {
+                plan << " " << first << ":" << size;
+            }
+            run_chunk(chunk->second, d, first, size);
+            first += size;
+        }
     }
     if (verbose) {
         LOG_VERB("PA dispatch #" << m_dispatch_idx << ": chunked, first token:size" << plan.str());

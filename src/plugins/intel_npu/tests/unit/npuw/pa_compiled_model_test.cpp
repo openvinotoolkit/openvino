@@ -362,7 +362,6 @@ TEST(PAVariantModel, ConvertsBF16WeightsOnce) {
 
 // How a request is fed beyond what the CB pipeline does.
 struct Feed {
-    bool strided_ids = false;   // input_ids with a gap after every id
     bool bound_logits = false;  // the logits go into a tensor the caller set
     int32_t blocks_short = 0;   // the block tables are that many blocks short
 };
@@ -399,7 +398,6 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
         return t;
     };
     std::vector<std::vector<float>> logits;
-    std::vector<int64_t> spaced_ids(2 * prompt * sequences);
     std::size_t past = 0;
     for (const std::size_t tokens : {prompt, std::size_t{1}}) {
         const auto blocks = static_cast<int32_t>((past + tokens + kBlockSize - 1) / kBlockSize) - feed.blocks_short;
@@ -426,12 +424,6 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
                 }
             }
             request.set_tensor("inputs_embeds", embeds);
-        } else if (feed.strided_ids) {
-            for (std::size_t i = 0; i < ids.size(); ++i) {
-                spaced_ids[2 * i] = ids[i];
-            }
-            request.set_tensor("input_ids",
-                               ov::Tensor(ov::element::i64, {ids.size()}, spaced_ids.data(), {2 * sizeof(int64_t)}));
         } else {
             request.set_tensor("input_ids", i64(ids));
         }
@@ -571,18 +563,6 @@ void expect_close(const std::vector<std::vector<float>>& expected, const std::ve
             EXPECT_NEAR(expected[step][i], actual[step][i], 1e-3f * scale) << "step " << step << " at " << i;
         }
     }
-}
-
-// The caller's ids may have gaps between them. The variants read the ids.
-TEST(PACompiledModelEndToEnd, VariantsReadStridedIds) {
-    const auto model = make_pipeline_pa_model();
-    ov::Core core;
-    auto reference =
-        core.compile_model(model->clone(), "CPU", {{ov::hint::inference_precision.name(), ov::element::f32}});
-    auto front_end = compile_front_end(core, model);
-    Feed feed;
-    feed.strided_ids = true;
-    expect_close(prefill_and_decode(reference, 130, 13), prefill_and_decode(front_end, 130, 13, 0, feed));
 }
 
 // The logits go into the caller's tensor when it set one, as the dynamic model's would.

@@ -115,9 +115,8 @@ private:
 
     std::unordered_map<std::string, ov::Output<const ov::Node>> m_inputs_by_name;
 
-    // The caller's tensors stay in m_inner_request.
-    std::map<std::size_t, ChunkRequest> m_chunk_requests;
-    std::vector<std::size_t> m_chunk_sizes;
+    // Largest first. The caller's tensors stay in m_inner_request.
+    std::map<std::size_t, ChunkRequest, std::greater<std::size_t>> m_chunk_requests;
     std::size_t m_block_size = 0u;
     ov::SoPtr<ov::IAsyncInferRequest> m_lm_head_request;
 
