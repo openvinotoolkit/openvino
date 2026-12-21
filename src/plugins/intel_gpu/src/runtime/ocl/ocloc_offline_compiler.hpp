@@ -82,7 +82,8 @@ inline const ocloc_api& load_ocloc() {
 inline std::vector<uint8_t> ocloc_compile_ocl_c(const std::string& source,
                                                 const std::string& options,
                                                 const std::string& device_arg,
-                                                std::string* log_out = nullptr) {
+                                                std::string* log_out = nullptr,
+                                                bool serialize = false) {
     const ocloc_api& api = load_ocloc();
     if (!api.ok()) {
         if (log_out)
@@ -90,12 +91,9 @@ inline std::vector<uint8_t> ocloc_compile_ocl_c(const std::string& source,
         return {};
     }
 
-    // oclocInvoke is not reentrant.
     static std::mutex ocloc_call_mutex;
-    // TEMP: OV_GPU_OCLOC_NO_LOCK=1 skips the lock.
-    static const bool no_lock = getenv_or_null("OV_GPU_OCLOC_NO_LOCK") != nullptr;
     std::unique_lock<std::mutex> call_lock(ocloc_call_mutex, std::defer_lock);
-    if (!no_lock)
+    if (serialize)
         call_lock.lock();
 
     std::vector<const char*> argv;

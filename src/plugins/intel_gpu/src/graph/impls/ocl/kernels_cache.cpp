@@ -370,7 +370,8 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
 
         std::string ocloc_log;
         std::vector<uint8_t> ocloc_bin =
-            cldnn::ocloc::ocloc_compile_ocl_c(combined_source, batch.options, device_arg, &ocloc_log);
+            cldnn::ocloc::ocloc_compile_ocl_c(combined_source, batch.options, device_arg, &ocloc_log,
+                                              GPU_DEBUG_VALUE_OR(_config.get_serial_ocloc_compile(), false));
 
         OPENVINO_ASSERT(!ocloc_bin.empty(),
                         "[GPU offline] ocloc compile produced no binary for batch ", batch.hash_value,
