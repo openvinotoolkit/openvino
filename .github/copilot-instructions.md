@@ -18,8 +18,21 @@ defined separately in `.github/CODEOWNERS`.
 
 ## Repository practices
 
+- Before starting a feature or fix, run the duplicate-work checks from
+  "Before You Start" in [CONTRIBUTING_PR.md](../CONTRIBUTING_PR.md#before-you-start).
+  If they find overlapping work, stop and report it with the links.
 - Inspect the relevant implementation, tests, build files, and documentation
   before editing.
+- Before editing anything beyond a trivial change, identify the existing
+  abstraction or extension point the change fits, such as a transformation
+  pass, a frontend operation translator, a plugin-specific pass, or a property,
+  and keep the change in the owning component. If `src/core/`, `src/inference/`,
+  shared code in `src/common/`, or a public API must change, first look for a
+  design where it does not, and explain in the PR description why the change is
+  necessary.
+- Optimize for the simplest codebase after the change, not the smallest diff:
+  a small refactor that removes a special case beats a shorter patch that adds
+  one.
 - Keep changes focused on the requested behavior. Preserve unrelated local
   work and do not rewrite or revert changes outside the task.
 - Follow existing APIs, naming, ownership, error-handling, localization, and
