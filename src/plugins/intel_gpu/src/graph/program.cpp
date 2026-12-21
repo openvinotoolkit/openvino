@@ -2038,7 +2038,10 @@ void check_imported_onednn_inplace_post_ops(program& p) {
             continue;
         }
         auto fail = [&](const char* what) {
-            GPU_DEBUG_LOG << "[sum re-freeze] cache import rejected for " << node.id() << ": " << what << std::endl;
+            // The core swallows the exception text of a failed cache import and only recompiles, and the plugin's logging macros are
+            // compiled out of release builds, so a rejected blob would otherwise leave no trace of the reason.
+            std::cerr << "[GPU] Cached model rejected, it will be recompiled: imported oneDNN post-op state of " << node.id()
+                      << " is inconsistent (" << what << ")" << std::endl;
             OPENVINO_THROW("[GPU] Imported oneDNN post-op state of ", node.id(), " is inconsistent (", what, ")");
         };
         size_t num_inplace = 0;

@@ -26,8 +26,10 @@
 #include "intel_gpu/primitives/concatenation.hpp"
 #include "intel_gpu/primitives/convolution.hpp"
 #include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/deconvolution.hpp"
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/primitives/gemm.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
@@ -1226,7 +1228,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, compiled_sum_with_binary_add_li
     }
     // only the list label changes, the compiled impl keeps the sum
     ASSERT_TRUE(W.relabel_frozen_sum_as_binary_add(static_cast<size_t>(dep)));
-    ASSERT_TRUE(impl_has_sum_at(W, dep));
+    // the frozen list no longer says sum, the compiled attributes still do
+    const auto kinds = attr_kinds(W);
+    ASSERT_TRUE(std::find(kinds.begin(), kinds.end(), dnnl::primitive::kind::sum) != kinds.end());
     EXPECT_ANY_THROW(network(prog, 0));
 }
 
@@ -1350,6 +1354,149 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, conv_downgrade_keeps_weights_md
 TEST(inplace_alias_conflict_onednn_sum_refreeze, conv_downgrade_cache_roundtrip_fsv16_blocked_md) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     run_conv_downgrade_case(format::b_fs_yx_fsv16, true);
+}
+
+// =============================================================================================================================
+// Downgrade of a sum fused into other weights primitives: int8 convolution with weights/activation zero points, FC with compressed weights,
+// deconvolution and gemm. The weights md the rebuilt impl expects must stay the one the weights dependency was reordered to, the impl must be
+// rebuilt around a binary_add and the result must match the reference.
+// =============================================================================================================================
+namespace {
+refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
+    refreeze_graph g;
+    auto& t = g.t;
+    const ov::PartialShape in_shape{1, 16, 8, 8};
+    const layout in_l{in_shape, data_types::f16, format::bfyx};
+    t.add(input_layout("in1", in_l));
+    t.add(input_layout("in3", in_l));
+    g.inputs = {{"in1", in_l}, {"in3", in_l}};
+    g.new_shape_infer = false;
+    g.outs = {"out"};
+    // X is not a convolution: a convolution peer is treated as the LoRA pattern by prepare_primitive_fusing.
+    t.add(activation("X", input_info("in3"), activation_func::abs));
+    auto add_i8 = [&](const std::string& id, const ov::PartialShape& shape, int variant) {
+        layout l{shape, data_types::i8, format::bfyx};
+        auto mem = eng.allocate_memory(l);
+        std::vector<int8_t> v(l.count());
+        for (size_t i = 0; i < v.size(); i++) {
+            v[i] = static_cast<int8_t>(static_cast<int>((i * (3 + variant)) % 7) - 3);
+        }
+        set_values(mem, v);
+        t.add(data(id, mem));
+    };
+    if (kind == "conv_int8_zero_points") {
+        t.add(reorder("in1_q", input_info("in1"), layout{in_shape, data_types::i8, format::bfyx}));
+        add_i8("wW", ov::PartialShape{16, 16, 1, 1}, 0);
+        add_i8("wzp", ov::PartialShape{1, 1, 1, 1}, 1);
+        add_i8("azp", ov::PartialShape{1, 16, 1, 1}, 2);
+        t.add(convolution("W", input_info("in1_q"), "wW", "", "wzp", "azp", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false, data_types::f16));
+        g.forced.emplace("W", impl_desc(impl_types::onednn, format::b_fs_yx_fsv16));
+        g.forced.emplace("X", impl_desc(impl_types::ocl, format::b_fs_yx_fsv16));
+    } else if (kind == "deconv") {
+        t.add(data("wW", make_weights(eng, ov::PartialShape{16, 16, 1, 1}, 0)));
+        t.add(deconvolution("W", input_info("in1"), "wW", ""));
+        g.forced.emplace("W", impl_desc(impl_types::onednn, format::b_fs_yx_fsv16));
+        g.forced.emplace("X", impl_desc(impl_types::ocl, format::b_fs_yx_fsv16));
+    } else if (kind == "fc_compressed") {
+        const ov::PartialShape fc_shape{32, 16};
+        const layout fc_l{fc_shape, data_types::f16, format::bfyx};
+        g.t = topology();
+        auto& t2 = g.t;
+        t2.add(input_layout("in1", fc_l));
+        t2.add(input_layout("in3", fc_l));
+        g.inputs = {{"in1", fc_l}, {"in3", fc_l}};
+        g.new_shape_infer = true;
+        t2.add(data("wX", make_fc_weights(eng, 16, 16, 1)));
+        t2.add(fully_connected("X", input_info("in3"), "wX"));
+        layout wl{ov::PartialShape{16, 16}, data_types::i8, format::bfyx};
+        auto wmem = eng.allocate_memory(wl);
+        std::vector<int8_t> wv(wl.count());
+        for (size_t i = 0; i < wv.size(); i++) {
+            wv[i] = static_cast<int8_t>(static_cast<int>((i * 5) % 9) - 4);
+        }
+        set_values(wmem, wv);
+        t2.add(data("wW", wmem));
+        t2.add(data("scale", make_f16(eng, ov::PartialShape{16, 1}, 0)));
+        t2.add(fully_connected("W", input_info("in1"), "wW", "", "scale", "", data_types::f16, 2, 2));
+        g.forced.emplace("X", impl_desc(impl_types::ocl));
+        g.forced.emplace("W", impl_desc(impl_types::onednn));
+    } else if (kind == "gemm") {
+        const layout a{ov::PartialShape{1, 1, 32, 16}, data_types::f16, format::bfyx};
+        const layout b{ov::PartialShape{1, 1, 16, 16}, data_types::f16, format::bfyx};
+        g.t = topology();
+        auto& t2 = g.t;
+        t2.add(input_layout("in1", a));
+        t2.add(input_layout("in2", b));
+        t2.add(input_layout("in3", a));
+        g.inputs = {{"in1", a}, {"in2", b}, {"in3", a}};
+        g.new_shape_infer = true;
+        t2.add(activation("X", input_info("in3"), activation_func::abs));
+        t2.add(gemm("W", {input_info("in1"), input_info("in2")}, data_types::f16, false, false));
+        g.forced.emplace("W", impl_desc(impl_types::onednn));
+        g.forced.emplace("X", impl_desc(impl_types::ocl));
+    }
+    g.t.add(eltwise("S", {input_info("W"), input_info("X")}, eltwise_mode::sum));
+    g.t.add(reorder("out", input_info("S"), format::bfyx, data_types::f32));
+    return g;
+}
+
+void run_weights_primitive_downgrade_case(const std::string& kind) {
+    auto& eng = get_test_engine();
+    auto g = weights_primitive_graph(eng, kind);
+    int32_t dep = -1;
+    std::shared_ptr<dnnl::memory::desc> md_before;
+    bool had_wrp = false;
+    auto hook = [&](program& p) {
+        auto& W = p.get_node("W");
+        ASSERT_NE(fused_sum_op(W), nullptr) << kind << ": the sum did not fuse into W\n" << dump_flags(p);
+        dep = fused_sum_op(W)->outer_dep_start_idx;
+        ASSERT_TRUE(fusing::is_frozen_inplace_post_op(W, dep, eltwise_mode::sum)) << kind << ": the freeze did not choose sum\n" << dump_flags(p);
+        ASSERT_TRUE(impl_has_sum_at(W, dep)) << kind << ": the impl was not compiled with the sum";
+        auto wrp = std::dynamic_pointer_cast<onednn::WeightsReorderParamsOneDNN>(W.get_selected_impl()->get_weights_reorder_params());
+        if (wrp) {
+            had_wrp = true;
+            md_before = std::make_shared<dnnl::memory::desc>(*wrp->_out_desc);
+        }
+        p.get_node("X").set_output(true);
+    };
+    ASSERT_EQ(g.t.get_primitives().count("W"), 1u) << kind << ": W is not in the topology";
+    program::ptr prog;
+    ASSERT_NO_THROW(prog = build_staged(eng, g, hook)) << kind;
+    if (::testing::Test::HasFatalFailure()) {
+        return;
+    }
+    auto& W = prog->get_node("W");
+    EXPECT_EQ(count_inplace_entries(W), 0u) << kind;
+    EXPECT_TRUE(W.get_selected_impl()->is_onednn()) << kind;
+    auto wrp = std::dynamic_pointer_cast<onednn::WeightsReorderParamsOneDNN>(W.get_selected_impl()->get_weights_reorder_params());
+    EXPECT_EQ(wrp != nullptr, had_wrp) << kind;
+    if (md_before && wrp) {
+        EXPECT_TRUE(*wrp->_out_desc == *md_before) << kind << ": the rebuilt impl expects another weights md";
+    }
+    network net(prog);
+    expect_inplace_consistent(*prog, &net, "W", dep, false, /*check_can_share=*/false);
+    expect_match(run_net(net, eng, g), run_reference(eng, g), kind + " downgrade");
+}
+}  // namespace
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8_zero_points) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("conv_int8_zero_points");
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_fc_compressed_weights) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("fc_compressed");
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_deconvolution) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("deconv");
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_gemm) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("gemm");
 }
 
 // =============================================================================================================================
