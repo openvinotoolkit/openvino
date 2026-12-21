@@ -539,8 +539,8 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
         OPENVINO_ASSERT(rms, "FuseQSAIndexerQueryNorm: expected RMS");
         // The indexer normalizes each head separately; an RMS spanning several heads is not equivalent.
         const auto head_dim = Dimension(static_cast<int64_t>(config.indexer_head_dim));
-        if (rms->get_epsilon() != static_cast<double>(config.epsilon) ||
-            rms->get_output_partial_shape(0)[-1] != head_dim || transformation_callback(indexer)) {
+        if (rms->get_epsilon() != config.epsilon || rms->get_output_partial_shape(0)[-1] != head_dim ||
+            transformation_callback(indexer)) {
             return false;
         }
         config.query_norm = true;

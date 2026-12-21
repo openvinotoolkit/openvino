@@ -111,8 +111,7 @@ public:
  *
  *   x ─► RMS ─► QSAIndexer   ──►   x ─► QSAIndexer(query_norm)
  *
- * The RMS is the last-axis RMS that keeps the precision, and its epsilon must equal the QSAIndexer epsilon.
- * Equality after rounding to the tensor precision is not sufficient: epsilon is applied in FP32. Both
+ * The RMS is the last-axis RMS that keeps the precision, and its epsilon equals the QSAIndexer epsilon. Both
  * non-affine RMS and affine RMS with matching gamma precision and shape [D] or [1,...,1,D] are supported;
  * affine gamma is flattened to [D] as q_norm_weight.
  * It is fused while query_norm is disabled, regardless of query_rope.
