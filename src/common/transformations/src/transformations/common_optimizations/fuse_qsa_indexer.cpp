@@ -12,7 +12,6 @@
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
-#include "openvino/core/type/float16.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -493,20 +492,6 @@ public:
     }
 };
 
-namespace {
-
-// ConvertPrecision lowers the eps constant of a decomposed RMSNorm to f16 before RMSFusion, while the indexer keeps
-// its f32 epsilon attribute. The epsilons are the same when they are equal in the RMS precision.
-bool same_epsilon(double rms_epsilon, float indexer_epsilon, const ov::element::Type& rms_type) {
-    if (rms_epsilon == static_cast<double>(indexer_epsilon)) {
-        return true;
-    }
-    return rms_type == ov::element::f16 &&
-           rms_epsilon == static_cast<double>(static_cast<float>(ov::float16(indexer_epsilon)));
-}
-
-}  // namespace
-
 template <class Indexer>
 FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     MATCHER_SCOPE(FuseQSAIndexerQueryNorm);
@@ -554,7 +539,7 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
         OPENVINO_ASSERT(rms, "FuseQSAIndexerQueryNorm: expected RMS");
         // The indexer normalizes each head separately; an RMS spanning several heads is not equivalent.
         const auto head_dim = Dimension(static_cast<int64_t>(config.indexer_head_dim));
-        if (!same_epsilon(rms->get_epsilon(), config.epsilon, rms->get_output_element_type(0)) ||
+        if (rms->get_epsilon() != static_cast<double>(config.epsilon) ||
             rms->get_output_partial_shape(0)[-1] != head_dim || transformation_callback(indexer)) {
             return false;
         }

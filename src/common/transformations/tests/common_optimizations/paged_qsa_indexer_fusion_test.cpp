@@ -620,6 +620,7 @@ enum class SplitRoPEType { VariadicSplit, Slice, StridedSlice };
 struct QueryOptions {
     std::string name;
     float norm_epsilon = epsilon;
+    float indexer_epsilon = epsilon;
     element::Type data_type = element::f32;
     int64_t norm_axis = -1;
     bool affine = false;
@@ -856,6 +857,7 @@ std::shared_ptr<Model> getQueryModel(const QueryOptions& o) {
     using In = typename Indexer::InputIdx;
     auto graph = make_query_graph<Indexer>(o);
     auto config = graph.indexer->get_config();
+    config.epsilon = o.indexer_epsilon;
     config.query_norm = o.indexer_query_norm;
     config.query_rope = o.indexer_query_rope;
     if (o.non_unit_unused_weight) {
@@ -870,6 +872,7 @@ std::shared_ptr<Model> getQueryModelRef(const QueryOptions& o) {
     using In = typename Indexer::InputIdx;
     auto graph = make_query_graph<Indexer>(o);
     auto config = graph.indexer->get_config();
+    config.epsilon = o.indexer_epsilon;
     config.query_norm = o.indexer_query_norm || (o.with_norm && o.absorb_norm);
     config.query_rope = o.indexer_query_rope || (o.with_rope && o.absorb_rope);
     if (o.affine && o.with_norm && o.absorb_norm) {
@@ -957,15 +960,18 @@ const std::vector<QueryOptions> query_cases = [] {
             o.changes_precision = true;
         cases.push_back(o);
     }
-    // Under f16 inference ConvertPrecision rounds the eps of a decomposed norm before RMSFusion (CVS-201609).
-    o = QueryOptions{"f16_rounded_epsilon"};
+    o = QueryOptions{"f16_equal_epsilon"};
     o.data_type = element::f16;
     o.affine = true;
-    o.norm_epsilon = static_cast<float>(ov::float16(epsilon));
     cases.push_back(o);
-    o.name = "f16_wrong_epsilon";
-    o.norm_epsilon = static_cast<float>(ov::float16(2 * epsilon));
+    // ConvertPrecision can round the decomposed RMS epsilon before RMSFusion, but not the indexer's attribute.
+    o.name = "f16_rounded_epsilon";
+    o.norm_epsilon = static_cast<float>(ov::float16(epsilon));
     o.absorb_norm = false;
+    cases.push_back(o);
+    o.name = "f16_underflowed_epsilon";
+    o.indexer_epsilon = 1e-8f;
+    o.norm_epsilon = static_cast<float>(ov::float16(o.indexer_epsilon));
     cases.push_back(o);
     // The RMS stage runs after the RoPE stage, so a RoPE after the RMS stays outside.
     o = QueryOptions{"rope_before_norm"};
