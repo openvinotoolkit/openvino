@@ -67,7 +67,6 @@ ov::OutputVector Node::get_ov_inputs() const {
 }
 
 const std::string& Node::domain() const {
-    static const std::string empty_domain;
     if (m_decoder != nullptr) {
         return m_decoder->get_domain();
     }
@@ -75,7 +74,6 @@ const std::string& Node::domain() const {
 }
 
 const std::string& Node::op_type() const {
-    static const std::string empty_op_type;
     if (m_decoder != nullptr) {
         return m_decoder->get_op_type();
     }
@@ -83,7 +81,6 @@ const std::string& Node::op_type() const {
 }
 
 const std::string& Node::get_description() const {
-    static const std::string empty_description;
     if (m_decoder != nullptr) {
         // Workaround
         return m_decoder->get_output_tensor_name(0);
@@ -92,7 +89,6 @@ const std::string& Node::get_description() const {
 }
 
 const std::string& Node::get_name() const {
-    static const std::string empty_name;
     if (m_decoder != nullptr) {
         return m_decoder->get_name();
     }
@@ -120,7 +116,6 @@ const std::vector<std::reference_wrapper<const std::string>> Node::get_output_na
 }
 
 const std::string& Node::input(int index) const {
-    static const std::string empty_input;
     if (m_decoder != nullptr) {
         return m_decoder->get_input_tensor_name(index);
     }
@@ -135,7 +130,6 @@ std::size_t Node::get_inputs_size() const {
 }
 
 const std::string& Node::output(int index) const {
-    static const std::string empty_output;
     if (m_decoder != nullptr) {
         return m_decoder->get_output_tensor_name(index);
     }

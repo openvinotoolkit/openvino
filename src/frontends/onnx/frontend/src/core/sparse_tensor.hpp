@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <onnx/onnx_pb.h>
-
 #include <vector>
 
 #include "openvino/core/shape.hpp"
@@ -13,24 +11,10 @@
 #include "tensor.hpp"
 
 namespace ov::frontend::onnx {
-using ::ONNX_NAMESPACE::SparseTensorProto;
 
 class SparseTensor {
 public:
     SparseTensor() = delete;
-    SparseTensor(const SparseTensorProto& sparse_tensor,
-                 const std::filesystem::path& model_dir,
-                 detail::MappedMemoryHandles mmap_cache)
-        : m_values{sparse_tensor.values(), model_dir, mmap_cache},
-          m_indices{sparse_tensor.indices(), model_dir, mmap_cache},
-          m_shape{std::begin(sparse_tensor.dims()), std::end(sparse_tensor.dims())} {
-        if (m_shape == ov::Shape{0}) {
-            // It's possible to construct a sparse tensor in ONNX with "dims: 0" property
-            // Such tensor contains a scalar. This results in a ov::Shape{0} stored in m_shape.
-            // In OpenVINO a scalar is represented with ov::Shape{} and thus this replacement.
-            m_shape = ov::Shape{};
-        }
-    }
     SparseTensor(const std::shared_ptr<TensorONNXPlace>& values,
                  const std::shared_ptr<TensorONNXPlace>& indices,
                  const ov::PartialShape& shape)
