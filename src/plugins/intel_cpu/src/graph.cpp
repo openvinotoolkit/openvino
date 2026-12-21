@@ -732,11 +732,7 @@ void Graph::ResolveComplexInplaceConflicts() {
                     pEdgePeer->collectConsumers(vecConsumers);
 
                     for (const auto& node : vecConsumers) {
-                        // Constant nodes run once in compile_model, before every non-constant node,
-                        // so a constant in-place writer always runs before a non-constant reader,
-                        // whatever their exec indices say.
-                        const bool writerRunsFirst = modifyingNode->isConstant() && !node->isConstant();
-                        if (writerRunsFirst || node->getExecIndex() >= execIndex ||
+                        if (node->getExecIndex() >= execIndex ||
                             any_of(node->getType(), Type::MemoryOutput, Type::Output)) {
                             return true;
                         }

@@ -160,7 +160,7 @@ TEST_F(InPlaceReshapeShareInputCheck, smoke_CPU_InPlaceReshapeShareInputCheck) {
  *              /      \
  *    param    /      Reshape
  *        \   /          |
- *       Gather       <writer>    (FloorMod / Add / NormalizeL2, runs in place)
+ *       Gather       <writer>    (FloorMod / Add / NormalizeL2, constant writer)
  *          |            |
  *       Convert      Reshape
  *          |            |     param
@@ -172,28 +172,37 @@ TEST_F(InPlaceReshapeShareInputCheck, smoke_CPU_InPlaceReshapeShareInputCheck) {
  *               |
  *             result
  *
- *  Everything except the two Gathers is constant, so the in-place writer runs once in
+ *  Everything except the two Gathers is constant, so the writer runs once in
  *  compile_model, before any non-constant node. The first Gather has a lower exec index
- *  than the writer, but it actually runs later and reads the same buffer, so the in-place
- *  conflict resolver must still give the writer its own copy.
+ *  than the writer, but it actually runs later and reads the same buffer, so the writer
+ *  must not run in place on its constant input.
+ *  With 2 streams, each stream sets up its own graph on the same cached constant
+ *  buffer, so an in-place writer would apply its op twice (Add: 0.5 -> 1.5 -> 2.5).
  *  See https://github.com/openvinotoolkit/openvino/issues/40894
+ *  and https://github.com/openvinotoolkit/openvino/issues/41269
  */
 
 enum class ConstInPlaceWriter { FloorModI32, AddF32, NormalizeL2F32 };
+using ConstInPlaceWriterParams = std::tuple<ConstInPlaceWriter, int32_t>;  // writer, number of streams
 
-class ConstantInPlaceWriterBeforeReaderCheck : public testing::WithParamInterface<ConstInPlaceWriter>,
+class ConstantInPlaceWriterBeforeReaderCheck : public testing::WithParamInterface<ConstInPlaceWriterParams>,
                                                public SubgraphBaseTest {
 public:
-    static std::string getTestCaseName(const testing::TestParamInfo<ConstInPlaceWriter>& obj) {
-        switch (obj.param) {
+    static std::string getTestCaseName(const testing::TestParamInfo<ConstInPlaceWriterParams>& obj) {
+        const auto& [writerType, numStreams] = obj.param;
+        std::string name;
+        switch (writerType) {
         case ConstInPlaceWriter::FloorModI32:
-            return "FloorMod_i32";
+            name = "FloorMod_i32";
+            break;
         case ConstInPlaceWriter::AddF32:
-            return "Add_f32";
+            name = "Add_f32";
+            break;
         case ConstInPlaceWriter::NormalizeL2F32:
-            return "NormalizeL2_f32";
+            name = "NormalizeL2_f32";
+            break;
         }
-        return "unknown";
+        return name + "_streams_" + std::to_string(numStreams);
     }
 
 protected:
@@ -203,7 +212,8 @@ protected:
         const ov::Shape idxShape = {1};
         targetStaticShapes = {{idxShape}};
 
-        const auto writerType = GetParam();
+        const auto& [writerType, numStreams] = GetParam();
+        configuration.insert(ov::num_streams(numStreams));
         const bool isInt = writerType == ConstInPlaceWriter::FloorModI32;
         const auto prc = isInt ? ov::element::i64 : ov::element::f32;
 
@@ -275,9 +285,10 @@ TEST_P(ConstantInPlaceWriterBeforeReaderCheck, CompareWithRefs) {
 
 INSTANTIATE_TEST_SUITE_P(smoke_CPU_ConstantInPlaceWriterBeforeReader,
                          ConstantInPlaceWriterBeforeReaderCheck,
-                         ::testing::Values(ConstInPlaceWriter::FloorModI32,
-                                           ConstInPlaceWriter::AddF32,
-                                           ConstInPlaceWriter::NormalizeL2F32),
+                         ::testing::Combine(::testing::Values(ConstInPlaceWriter::FloorModI32,
+                                                              ConstInPlaceWriter::AddF32,
+                                                              ConstInPlaceWriter::NormalizeL2F32),
+                                            ::testing::Values(1, 2)),
                          ConstantInPlaceWriterBeforeReaderCheck::getTestCaseName);
 
 }  // namespace test

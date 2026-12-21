@@ -1000,7 +1000,10 @@ IShapeInfer::Result Subgraph::shapeInfer() const {
 
 bool Subgraph::canBeInPlace() const {
     // Preserve cached constant results across inference calls.
-    if (getParentEdgeAt(0)->getParent()->isConstant() && !isConstant()) {
+    // Never run in place on a constant input, even for a constant node: a constant
+    // node's in-place output is not a cache-owned edge, so with several streams it would
+    // run once per stream on the shared cached buffer (#41269).
+    if (getParentEdgeAt(0)->getParent()->isConstant()) {
         return false;
     }
 
