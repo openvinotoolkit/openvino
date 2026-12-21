@@ -1,12 +1,14 @@
-# OpenVINO Copilot Instructions
+# OpenVINO Agent Instructions
 
 ## Scope
 
 These instructions apply to changes in this repository. Follow more specific
 instructions and skills when they are available for the files being changed.
-Skills are available through `.agents/skills/` (a symlink to `.claude/skills/`)
-and should be loaded when their description matches the task. Component-specific
-documentation and local README files take precedence over general assumptions.
+Skills are available through `.agents/skills/`, a symlink to `.claude/skills/`;
+if the checkout has it as a plain file (Git `core.symlinks=false`), use
+`.claude/skills/` directly. Load a skill when its description matches the task:
+a matching skill comes first, and component-specific documentation and local
+README files add context to it and take precedence over general assumptions.
 For code reviews, start with `.agents/skills/code-review/SKILL.md` and then
 load the component references selected by its path-routing table. Always load
 and follow `.agents/skills/code-review/references/delivery.md` exactly: the review report
@@ -57,22 +59,24 @@ defined separately in `.github/CODEOWNERS`.
 
 ## Useful documentation
 
-- [Contributor and developer documentation](../docs/dev/index.md)
-- [Build guide](../docs/dev/build.md)
-- [Coding style](../docs/dev/coding_style.md)
-- [Testing and coverage](../docs/dev/test_coverage.md)
-- [Debug capabilities](../docs/dev/debug_capabilities.md)
-- [CI overview](../docs/dev/ci/github_actions/overview.md)
-- [Smart CI](../docs/dev/ci/github_actions/smart_ci.md)
-- [CI security](../docs/dev/ci/github_actions/security.md)
-- [Core documentation](../src/core/README.md)
-- [Frontend documentation](../src/frontends/README.md)
-- [Plugin documentation](../src/plugins/README.md)
-- [Python bindings](../src/bindings/python/README.md)
-- [C bindings](../src/bindings/c/README.md)
-- [JavaScript bindings](../src/bindings/js/README.md)
+- Contributor and developer documentation: [docs/dev/index.md](../docs/dev/index.md)
+- Build guide: [docs/dev/build.md](../docs/dev/build.md)
+- Coding style: [docs/dev/coding_style.md](../docs/dev/coding_style.md)
+- Testing and coverage: [docs/dev/test_coverage.md](../docs/dev/test_coverage.md)
+- Debug capabilities: [docs/dev/debug_capabilities.md](../docs/dev/debug_capabilities.md)
+- CI overview: [docs/dev/ci/github_actions/overview.md](../docs/dev/ci/github_actions/overview.md)
+- Smart CI: [docs/dev/ci/github_actions/smart_ci.md](../docs/dev/ci/github_actions/smart_ci.md)
+- CI security: [docs/dev/ci/github_actions/security.md](../docs/dev/ci/github_actions/security.md)
+- Core documentation: [src/core/README.md](../src/core/README.md)
+- Frontend documentation: [src/frontends/README.md](../src/frontends/README.md)
+- Plugin documentation: [src/plugins/README.md](../src/plugins/README.md)
+- Python bindings: [src/bindings/python/README.md](../src/bindings/python/README.md)
+- C bindings: [src/bindings/c/README.md](../src/bindings/c/README.md)
+- JavaScript bindings: [src/bindings/js/README.md](../src/bindings/js/README.md)
 
-When working in a component, first look for its nearest `README.md`,
-developer documentation, tests, and build instructions. For frontend work,
-use the [frontend index](../src/frontends/README.md) to find the relevant
+When working in a component, first check `.agents/skills/` for a skill whose
+description matches the task, and follow it when it exists. Use the component's
+nearest `README.md`, developer documentation, tests, and build instructions as
+additional context. For frontend work, use the frontend index
+[src/frontends/README.md](../src/frontends/README.md) to find the relevant
 documentation and source directory.
