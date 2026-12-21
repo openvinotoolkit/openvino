@@ -118,6 +118,20 @@ bool is_output_buffer(const primitive_inst* prim, bool runtime_alloc) {
     return false;
 }
 
+bool may_alias_output(const program_node& node) {
+    if (node.is_output()) {
+        return true;
+    }
+    for (const auto* user : node.get_users()) {
+        if (user->can_be_optimized() || user->is_runtime_skippable() || user->is_type<crop>()) {
+            if (may_alias_output(*user)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool is_user_cpu(const program_node* user) {
     if (user->can_be_optimized()) {
         auto users = user->get_users();
@@ -3018,8 +3032,15 @@ void primitive_inst::prepare_primitive() {
     }
 
     // After all dependencies are configured, check if the current primitive instance requires its output memory to be reset (e.g., when its user
-    // is a convolution that requires zeroed-out data paddings)
-    if (is_dynamic() && need_reset_output_memory() && !can_be_optimized() && !get_node().is_type<input_layout>()) {
+    // is a convolution that requires zeroed-out data paddings). For static networks in a shared memory pool, another network may have overwritten
+    // shared padding/unwritten regions since the previous run, so re-zero on network switch.
+    const bool need_shared_pool_reset =
+        !is_dynamic() && get_network().is_shared_pool_switched() && get_node().can_share_buffer() && !is_output() && !is_constant();
+    const bool has_padded_output = need_shared_pool_reset && std::any_of(_outputs.begin(), _outputs.end(), [](const memory::ptr& output) {
+                                       return output != nullptr && static_cast<bool>(output->get_layout().data_padding);
+                                   });
+    if (((is_dynamic() && need_reset_output_memory()) || (need_shared_pool_reset && (need_reset_output_memory() || has_padded_output))) &&
+        !can_be_optimized() && !get_node().is_type<input_layout>()) {
         const auto& users = get_user_insts();
         const auto skip_concat = users.size() == 1 && users.front()->get_node().is_type<concatenation>() && users.front()->get_node().is_runtime_skippable() &&
                                  users.front()->_allocation_done_by_other;
@@ -3614,6 +3635,13 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     }
 
     if (reusable_across_network && node.get_program().is_body_program() && is_output_buffer && runtime_alloc) {
+        reusable_across_network = false;
+    }
+
+    // Buffers exposed as network outputs (including via optimized-out or runtime-skippable output chains)
+    // or backing persistent variable/KV-cache state survive across executions, so another network in a
+    // shared memory pool must not reuse and overwrite them.
+    if (pool.is_shared() && (is_output_buffer || may_alias_output(node) || node.is_type<kv_cache>() || node.is_type<read_value>() || node.is_type<assign>())) {
         reusable_across_network = false;
     }
 

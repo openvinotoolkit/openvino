@@ -276,6 +276,25 @@ bool engine::get_enable_large_allocations() const {
     return enable_large_allocations;
 }
 
+std::shared_ptr<memory_pool> engine::get_or_create_shared_memory_pool(const std::string& group_id, const ExecutionConfig& config) {
+    OPENVINO_ASSERT(!group_id.empty(), "[GPU] Shared memory pool group identifier must be non-empty");
+    std::lock_guard<std::mutex> lock(_shared_memory_pools_mutex);
+    for (auto it = _shared_memory_pools.begin(); it != _shared_memory_pools.end();) {
+        if (it->second.expired()) {
+            it = _shared_memory_pools.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    auto& entry = _shared_memory_pools[group_id];
+    auto pool = entry.lock();
+    if (!pool) {
+        pool = std::make_shared<memory_pool>(*this, config, /*shared=*/true);
+        entry = pool;
+    }
+    return pool;
+}
+
 std::shared_ptr<cldnn::engine> engine::create(engine_types engine_type, runtime_types runtime_type, const device::ptr device) {
     std::shared_ptr<cldnn::engine> ret;
     switch (engine_type) {

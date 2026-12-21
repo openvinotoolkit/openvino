@@ -6,7 +6,7 @@ import typing
 """
 openvino.properties.intel_gpu submodule that simulates ov::intel_gpu
 """
-__all__: list[str] = ['CapabilityGPU', 'MemoryType', 'device_max_alloc_mem_size', 'device_total_mem_size', 'disable_winograd_convolution', 'enable_loop_unrolling', 'execution_units_count', 'hint', 'memory_statistics', 'uarch_version']
+__all__: list[str] = ['CapabilityGPU', 'MemoryType', 'device_max_alloc_mem_size', 'device_total_mem_size', 'disable_winograd_convolution', 'enable_loop_unrolling', 'execution_units_count', 'hint', 'memory_pool_group', 'memory_statistics', 'uarch_version']
 class CapabilityGPU:
     """
     openvino.properties.intel_gpu.CapabilityGPU submodule that simulates ov::intel_gpu::capability
@@ -36,6 +36,12 @@ def enable_loop_unrolling() -> str:
 def enable_loop_unrolling(arg0: bool) -> tuple[str, openvino._pyopenvino.OVAny]:
     ...
 def execution_units_count() -> str:
+    ...
+@typing.overload
+def memory_pool_group() -> str:
+    ...
+@typing.overload
+def memory_pool_group(arg0: str) -> tuple[str, openvino._pyopenvino.OVAny]:
     ...
 def memory_statistics() -> str:
     ...

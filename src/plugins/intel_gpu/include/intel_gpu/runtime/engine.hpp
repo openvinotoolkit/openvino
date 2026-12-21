@@ -4,22 +4,24 @@
 
 #pragma once
 
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
 #include "device.hpp"
+#include "engine_configuration.hpp"
 #include "event.hpp"
+#include "execution_config.hpp"
 #include "kernel.hpp"
+#include "kernel_builder.hpp"
+#include "layout.hpp"
 #include "memory_caps.hpp"
 #include "memory_pool.hpp"
-#include "layout.hpp"
-#include "execution_config.hpp"
-#include "engine_configuration.hpp"
-#include "kernel_builder.hpp"
 #include "openvino/runtime/intel_gpu/remote_properties.hpp"
-
-#include <memory>
-#include <set>
-#include <utility>
-#include <string>
-#include <atomic>
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <oneapi/dnnl/dnnl.hpp>
@@ -178,6 +180,9 @@ public:
 
     bool get_enable_large_allocations() const;
 
+    /// Returns a shared memory pool scoped to this engine and @p group_id, creating one if none is alive.
+    std::shared_ptr<memory_pool> get_or_create_shared_memory_pool(const std::string& group_id, const ExecutionConfig& config);
+
 #ifdef ENABLE_ONEDNN_FOR_GPU
     /// Creates onednn engine object which shares device and context with current engine
     virtual void create_onednn_engine(const ExecutionConfig& config) = 0;
@@ -212,6 +217,9 @@ protected:
 
     std::array<std::atomic<uint64_t>, static_cast<size_t>(allocation_type::max_value)> _memory_usage_data{};
     std::array<std::atomic<uint64_t>, static_cast<size_t>(allocation_type::max_value)> _peak_memory_usage_data{};
+
+    std::mutex _shared_memory_pools_mutex;
+    std::unordered_map<std::string, std::weak_ptr<memory_pool>> _shared_memory_pools;
 };
 
 }  // namespace cldnn
