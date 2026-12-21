@@ -6,9 +6,8 @@ These instructions apply to changes in this repository. Follow more specific
 instructions and skills when they are available for the files being changed.
 Skills are available through `.agents/skills/`, a symlink to `.claude/skills/`;
 if the checkout has it as a plain file (Git `core.symlinks=false`), use
-`.claude/skills/` directly. Load a skill when its description matches the task:
-a matching skill comes first, and component-specific documentation and local
-README files add context to it and take precedence over general assumptions.
+`.claude/skills/` directly. Load a skill when its description matches the task;
+a matching skill comes first.
 For code reviews, start with `.agents/skills/code-review/SKILL.md` and then
 load the component references selected by its path-routing table. Always load
 and follow `.agents/skills/code-review/references/delivery.md` exactly: the review report
@@ -46,12 +45,6 @@ defined separately in `.github/CODEOWNERS`.
   behavior that changes semantics.
 - Update directly related documentation and tests for user-visible or
   behavioral changes.
-- Problems that appear only in LTO builds, such as the GCC 15
-  `-Wstringop-overflow` false positive from inserting a temporary
-  `std::string` into an `std::unordered_set`/`std::unordered_map`, are covered
-  by `.agents/skills/ov-lto-issues/SKILL.md` and
-  `.github/instructions/lto-issues.instructions.md`: fix production code in
-  code, suppress only false positives per test target.
 
 ## Validation
 
@@ -69,8 +62,6 @@ defined separately in `.github/CODEOWNERS`.
   this permits authorized GitHub pull requests and review comments.
 - Do not commit secrets or create destructive changes without explicit
   authorization.
-- Use the repository's dedicated skills for specialized tasks such as code
-  review, frontend review, CI workflows, or frontend conversion work.
 
 ## Useful documentation
 
@@ -78,20 +69,9 @@ defined separately in `.github/CODEOWNERS`.
 - Build guide: [docs/dev/build.md](../docs/dev/build.md)
 - Coding style: [docs/dev/coding_style.md](../docs/dev/coding_style.md)
 - Testing and coverage: [docs/dev/test_coverage.md](../docs/dev/test_coverage.md)
-- Debug capabilities: [docs/dev/debug_capabilities.md](../docs/dev/debug_capabilities.md)
-- CI overview: [docs/dev/ci/github_actions/overview.md](../docs/dev/ci/github_actions/overview.md)
-- Smart CI: [docs/dev/ci/github_actions/smart_ci.md](../docs/dev/ci/github_actions/smart_ci.md)
-- CI security: [docs/dev/ci/github_actions/security.md](../docs/dev/ci/github_actions/security.md)
-- Core documentation: [src/core/README.md](../src/core/README.md)
-- Frontend documentation: [src/frontends/README.md](../src/frontends/README.md)
-- Plugin documentation: [src/plugins/README.md](../src/plugins/README.md)
-- Python bindings: [src/bindings/python/README.md](../src/bindings/python/README.md)
-- C bindings: [src/bindings/c/README.md](../src/bindings/c/README.md)
-- JavaScript bindings: [src/bindings/js/README.md](../src/bindings/js/README.md)
 
-When working in a component, first check `.agents/skills/` for a skill whose
-description matches the task, and follow it when it exists. Use the component's
-nearest `README.md`, developer documentation, tests, and build instructions as
-additional context. For frontend work, use the frontend index
-[src/frontends/README.md](../src/frontends/README.md) to find the relevant
-documentation and source directory.
+Use the component's nearest `README.md`, developer documentation, tests, and
+build instructions in addition to a matching skill, or instead of it when no
+skill matches; they take precedence over general assumptions. For frontend
+work, use the frontend index [src/frontends/README.md](../src/frontends/README.md)
+to find the relevant documentation and source directory.
