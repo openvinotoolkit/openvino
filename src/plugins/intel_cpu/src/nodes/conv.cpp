@@ -628,13 +628,17 @@ bool Convolution::canFuse(const NodePtr& node) const {
 #if defined(OV_CPU_WITH_ACL)
     // ACL int8 convolution (u8/i8 activations) applies a fused FakeQuantize only through the destination scale and
     // zero point, so only a FakeQuantize whose input and output stages fold into them can be fused
-    // (see ACLConvolutionExecutor). Floating-point convolutions keep the generic FakeQuantize post-op.
+    // (see ACLConvolutionExecutor). Floating-point convolutions keep the generic FakeQuantize post-op, but only a
+    // per-tensor one: oneDNN gemm convolution on ARM crashes on a per-channel FakeQuantize post-op.
     if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
-        if (any_of(getOriginalInputPrecisionAtPort(0), ov::element::u8, ov::element::i8) &&
-            !canFoldFakeQuantize(fq->getInputScale(),
-                                 fq->getInputShift(),
-                                 fq->getOutputScale(),
-                                 fq->getOutputShift())) {
+        if (any_of(getOriginalInputPrecisionAtPort(0), ov::element::u8, ov::element::i8)) {
+            if (!canFoldFakeQuantize(fq->getInputScale(),
+                                     fq->getInputShift(),
+                                     fq->getOutputScale(),
+                                     fq->getOutputShift())) {
+                return false;
+            }
+        } else if (fq->getBroadcastingPolicy() != FakeQuantize::BroadcastingPolicy::PerTensor) {
             return false;
         }
     }

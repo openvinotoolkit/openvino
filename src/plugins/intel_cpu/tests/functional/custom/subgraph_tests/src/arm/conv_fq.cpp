@@ -995,7 +995,8 @@ using ConvZeroPointAndNonFoldableFQParams = std::tuple<InputShape,    // input s
  * - OutputScale: [0, 255] -> [0, 127.5], the output scale is 0.5;
  * - PerChannelInputShift: per-channel input ranges -> [0, 255], the input shift differs across channels.
  * Such a FakeQuantize is not fused into a u8 convolution, so the convolution does not run on ACL int8 and the
- * Subtract must stay in the graph instead of becoming an ACL input zero point.
+ * Subtract must stay in the graph instead of becoming an ACL input zero point. The convolution then runs in f32: the
+ * per-tensor FakeQuantize is fused into it, the per-channel one stays a separate node (see Convolution::canFuse).
  * With snippets disabled FakeQuantizeDecomposition does not run, so the FakeQuantize reaches graph fusion as is.
  */
 class ConvZeroPointAndNonFoldableFQ : public testing::WithParamInterface<ConvZeroPointAndNonFoldableFQParams>,
@@ -1102,13 +1103,10 @@ protected:
 
 TEST_P(ConvZeroPointAndNonFoldableFQ, CompareWithRefs) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    // The Subtract stays, so the convolution runs in f32 with the per-channel FakeQuantize fused into it.
-    // oneDNN gemm convolution segfaults on such a post-op: it prepares the post-op rhs arguments on x64 only.
-    if (std::get<1>(GetParam()) == NonFoldableFQ::PerChannelInputShift) {
-        GTEST_SKIP() << "f32 convolution with a per-channel FakeQuantize post-op crashes in oneDNN on ARM";
-    }
     run();
     CheckNumberOfNodesWithType(compiledModel, "Convolution", 1);
+    const bool perChannel = std::get<1>(GetParam()) == NonFoldableFQ::PerChannelInputShift;
+    CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", perChannel ? 1 : 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(
