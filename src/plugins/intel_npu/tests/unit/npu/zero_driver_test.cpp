@@ -14,6 +14,7 @@
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_context.hpp"
 #include "intel_npu/utils/zero/zero_ext_tables.hpp"
+#include "npu/utils/zero_stubs.hpp"
 
 // ZeroDriver talks to level zero through the ZeroApi instance. The tests put their own functions in the instance (and
 // put the original ones back), so the driver the plugin looks for, its extensions and the extension tables are all
@@ -125,42 +126,24 @@ ze_result_t ZE_APICALL stub_zeDriverGetExtensionFunctionAddress(ze_driver_handle
     return ZE_RESULT_SUCCESS;
 }
 
-#define STUBBED_SYMBOLS(X)                 \
-    X(zeInit)                              \
-    X(zelGetLoaderVersion)                 \
-    X(zelLoaderGetVersions)                \
-    X(zeDriverGet)                         \
-    X(zeDriverGetProperties)               \
-    X(zeDriverGetApiVersion)               \
-    X(zeDriverGetExtensionProperties)      \
-    X(zeDriverGetExtensionFunctionAddress) \
-    X(zeContextCreate)                     \
-    X(zeContextDestroy)
-
-struct SavedApi {
-#define X(symbol) decltype(&::symbol) symbol{};
-    STUBBED_SYMBOLS(X)
-#undef X
-};
-
 class ZeroDriverStubbedTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        try {
-            _api = intel_npu::ZeroApi::get_instance();
-        } catch (...) {
-            _api = nullptr;
-        }
-        if (_api == nullptr) {
+        if (!_api.available()) {
             GTEST_SKIP() << "The level zero loader is not available";
         }
 
-#define X(symbol) _saved.symbol = _api->symbol;
-        STUBBED_SYMBOLS(X)
-#undef X
-#define X(symbol) _api->symbol = &stub_##symbol;
-        STUBBED_SYMBOLS(X)
-#undef X
+        _api.replace(&intel_npu::ZeroApi::zeInit, &stub_zeInit);
+        _api.replace(&intel_npu::ZeroApi::zelGetLoaderVersion, &stub_zelGetLoaderVersion);
+        _api.replace(&intel_npu::ZeroApi::zelLoaderGetVersions, &stub_zelLoaderGetVersions);
+        _api.replace(&intel_npu::ZeroApi::zeDriverGet, &stub_zeDriverGet);
+        _api.replace(&intel_npu::ZeroApi::zeDriverGetProperties, &stub_zeDriverGetProperties);
+        _api.replace(&intel_npu::ZeroApi::zeDriverGetApiVersion, &stub_zeDriverGetApiVersion);
+        _api.replace(&intel_npu::ZeroApi::zeDriverGetExtensionProperties, &stub_zeDriverGetExtensionProperties);
+        _api.replace(&intel_npu::ZeroApi::zeDriverGetExtensionFunctionAddress,
+                     &stub_zeDriverGetExtensionFunctionAddress);
+        _api.replace(&intel_npu::ZeroApi::zeContextCreate, &stub_zeContextCreate);
+        _api.replace(&intel_npu::ZeroApi::zeContextDestroy, &stub_zeContextDestroy);
         g = ApiState{};
         g.graphImpl.pfnQueryContextMemory = stubQueryContextMemory;
         g.contextImpl.pfnSetProperties = stubSetContextProperties;
@@ -170,17 +153,7 @@ protected:
                         makeExtension(ZE_PROFILING_DATA_EXT_NAME, ZE_MAKE_VERSION(1, 0))};
     }
 
-    void TearDown() override {
-        if (_api == nullptr) {
-            return;
-        }
-#define X(symbol) _api->symbol = _saved.symbol;
-        STUBBED_SYMBOLS(X)
-#undef X
-    }
-
-    std::shared_ptr<intel_npu::ZeroApi> _api;
-    SavedApi _saved;
+    zero_stubs::ZeroApiOverride _api;
 };
 
 }  // namespace
@@ -250,7 +223,7 @@ TEST_F(ZeroDriverStubbedTest, TablesStayValidAfterTheDriverIsGone) {
 }
 
 TEST_F(ZeroDriverStubbedTest, EachTableKeepsTheLoaderLoaded) {
-    const auto loaderUsers = _api.use_count();
+    const auto loaderUsers = _api.useCount();
     std::shared_ptr<ze_graph_dditable_ext_curr_t> graph;
     {
         const ZeroDriver driver;
@@ -258,9 +231,9 @@ TEST_F(ZeroDriverStubbedTest, EachTableKeepsTheLoaderLoaded) {
     }
 
     // only the graph table is left, and it still holds the loader
-    EXPECT_GT(_api.use_count(), loaderUsers);
+    EXPECT_GT(_api.useCount(), loaderUsers);
     graph.reset();
-    EXPECT_EQ(_api.use_count(), loaderUsers);
+    EXPECT_EQ(_api.useCount(), loaderUsers);
 }
 
 TEST_F(ZeroDriverStubbedTest, EveryAskGivesTheSameTables) {
