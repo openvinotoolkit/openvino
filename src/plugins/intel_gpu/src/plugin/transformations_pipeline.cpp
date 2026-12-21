@@ -1090,8 +1090,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     const auto has_u2_tensor = [&func]() {
         for (const auto& op : func->get_ops()) {
             for (const auto& output : op->outputs()) {
-                if (output.get_element_type() == ov::element::u2)
+                if (output.get_element_type() == ov::element::u2) {
                     return true;
+                }
             }
         }
         return false;
