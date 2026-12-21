@@ -344,9 +344,10 @@ protected:
     std::vector<std::optional<size_t>> expected_batch_dims;
 };
 
-// The outermost dim of `indices` is squeezed away on a layout-agnostic path,
-// so FindBatch must not fall back to an inner dim (sequence length) as the batch.
-TEST_F(FindBatchTestsF, SqueezedOutermostDimIsNotReplacedByInnerDim) {
+// The outermost dim of `indices` is squeezed away on a layout-agnostic path while its sequence dim still reaches
+// the Result. The sequence dim must not be promoted to batch, and since `indices` carries per-request data that
+// cannot be batched, `table` must not be batched either.
+TEST_F(FindBatchTestsF, DroppedBatchDimMakesModelUnbatchable) {
     const auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, 1024});
     const auto table = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4096, 512});
 
@@ -359,7 +360,7 @@ TEST_F(FindBatchTestsF, SqueezedOutermostDimIsNotReplacedByInnerDim) {
         std::make_shared<ov::op::v0::Unsqueeze>(squeeze, ov::op::v0::Constant::create(ov::element::i64, {1}, {2}));
 
     model = std::make_shared<ov::Model>(ov::OutputVector{unsqueeze}, ov::ParameterVector{indices, table});
-    expected_batch_dims = {std::nullopt, 0};
+    expected_batch_dims = {std::nullopt, std::nullopt};
 }
 
 TEST(TransformationTests, AutoBatch_FindBatch_AutoBatch_LabelPropagation_DO_detachment) {

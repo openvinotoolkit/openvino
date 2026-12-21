@@ -66,7 +66,7 @@ void ov::batch_util::mark_batch(const std::shared_ptr<v0::Parameter>& parameter,
     parameter->validate_and_infer_types();
 }
 
-void ov::batch_util::mark_layout_independent_batch(const std::shared_ptr<v0::Parameter>& parameter,
+bool ov::batch_util::mark_layout_independent_batch(const std::shared_ptr<v0::Parameter>& parameter,
                                                    const std::shared_ptr<ov::Node>& result,
                                                    P2Btype& map) {
     TensorSymbol r_symbols;
@@ -74,22 +74,24 @@ void ov::batch_util::mark_layout_independent_batch(const std::shared_ptr<v0::Par
     for (const auto& dim : result->get_output_partial_shape(0))
         if (const auto& symbol = dim.get_symbol())
             r_symbols.push_back(symbol);
+    const auto reaches_result = [&r_symbols](const Dimension& dim) {
+        const auto& symbol = dim.get_symbol();
+        return symbol && std::find(r_symbols.begin(), r_symbols.end(), symbol) != r_symbols.end();
+    };
 
-    // Only the outermost still-tracked dimension is a batch candidate. If it does not reach the result
-    // (e.g. it is squeezed or reduced away), the parameter has no batch: an inner dimension that happens
-    // to survive (e.g. sequence length) must not be promoted to batch instead.
+    // Only the outermost still-tracked dimension is a batch candidate. An inner dimension that happens
+    // to reach the result (e.g. sequence length) must not be promoted to batch instead.
     const auto& p_shape = parameter->get_partial_shape();
     const auto outermost = std::find_if(p_shape.begin(), p_shape.end(), [](const Dimension& dim) {
         return dim.get_symbol() != nullptr;
     });
-    if (outermost != p_shape.end()) {
-        const auto& symbol = outermost->get_symbol();
-        if (std::find(r_symbols.begin(), r_symbols.end(), symbol) != r_symbols.end()) {
-            mark_batch(parameter, map, {symbol});
-            return;
-        }
+    if (outermost != p_shape.end() && reaches_result(*outermost)) {
+        mark_batch(parameter, map, {outermost->get_symbol()});
+        return false;
     }
+    const bool batch_dropped = std::any_of(p_shape.begin(), p_shape.end(), reaches_result);
     mark_no_batch(parameter, map);
+    return batch_dropped;
 }
 
 void ov::batch_util::mark_no_batch(const std::shared_ptr<v0::Parameter>& parameter, P2Btype& map) {
@@ -113,6 +115,7 @@ P2Btype ov::batch_util::find_batch(const std::shared_ptr<ov::Model>& f) {
     };
 
     P2Btype parameter_to_batch_symbols;
+    bool batch_dropped = false;
 
     for (const auto& parameter : f->get_parameters()) {
         auto raw_parameter = parameter.get();
@@ -172,7 +175,14 @@ P2Btype ov::batch_util::find_batch(const std::shared_ptr<ov::Model>& f) {
         for (auto& result : layout_independent_results)
             // there are no layout obvious operations on the Parameter-Result path
             // considering the outermost dimension is batch if it reaches the Result
-            mark_layout_independent_batch(parameter, result->shared_from_this(), parameter_to_batch_symbols);
+            batch_dropped |=
+                mark_layout_independent_batch(parameter, result->shared_from_this(), parameter_to_batch_symbols);
+    }
+    if (batch_dropped) {
+        // A Parameter feeds per-request data to a Result without its batch dimension, so batching the other
+        // Parameters while sharing this one between requests would be incorrect: the model has no batch.
+        for (const auto& parameter : f->get_parameters())
+            mark_no_batch(parameter, parameter_to_batch_symbols);
     }
     return parameter_to_batch_symbols;
 }
