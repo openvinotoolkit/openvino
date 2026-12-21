@@ -797,8 +797,15 @@ void PluginPropertyManager::registerProperties() {
     register_property(ov::internal::caching_with_mmap.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
         return true;
     }, readOnlySetter);
-    register_property(ov::internal::emit_hsm_format.name(), false, ov::PropertyMutability::RO, alwaysSupported, [this](const ov::AnyMap&) {
-        return !_config.get<EXPORT_RAW_BLOB>();
+    register_property(ov::internal::emit_hsm_format.name(), false, ov::PropertyMutability::RO, alwaysSupported, [this](const ov::AnyMap& arguments) {
+        // OV Core queries this with the per-compilation configuration, a requested export flag overrides the plugin one.
+        const auto exportRawBlobIt = arguments.find(ov::intel_npu::export_raw_blob.name());
+        if (exportRawBlobIt == arguments.end()) {
+            return !_config.get<EXPORT_RAW_BLOB>();
+        }
+        const auto& exportRawBlob = exportRawBlobIt->second;
+        return !(exportRawBlob.is<bool>() ? exportRawBlob.as<bool>()
+                                          : EXPORT_RAW_BLOB::parse(exportRawBlob.as<std::string>()));
     }, readOnlySetter);
     register_property(ov::internal::supported_properties.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
         return std::vector<ov::PropertyName>{ov::internal::caching_properties.name(),
