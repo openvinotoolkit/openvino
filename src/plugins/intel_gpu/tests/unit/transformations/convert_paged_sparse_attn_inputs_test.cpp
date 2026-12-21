@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
+
 #include "intel_gpu/op/sparse_kv_quant.hpp"
 #include "intel_gpu/op/sparse_pa_config.hpp"
 #include "openvino/core/model.hpp"
@@ -88,7 +89,7 @@ void register_passes(ov::pass::Manager& manager, const Graph& graph, ov::element
     pa_config.inferencePrecision = ov::element::f16;
     pa_config.keyCacheBlockSize = pa_config.valueCacheBlockSize = page_size;
     pa_config.keyCacheDimOrder = {0, 1, 3, 2};
-    manager.register_pass<ov::pass::ConvertPagedAttnInputs>(pa_config, [](ov::element::Type, ov::element::Type, bool, size_t, int64_t&, int64_t&) {});
+    manager.register_pass<ov::pass::ConvertPagedAttnInputs>(pa_config, [](const ov::element::Type, const bool, const size_t, int64_t&, int64_t&) {});
 
     Pass::CacheConfig cache_config;
     cache_config.precision = precision;

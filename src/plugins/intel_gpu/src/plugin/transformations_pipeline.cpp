@@ -1515,7 +1515,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         head_size = align_to(head_size / 2, 16) + scale_zp_size;
                     }
                 },
-                [&] (ov::element::Type& precision) {
+                [&](ov::element::Type& precision) {
                     // Use u8/i8 for cache even if the inference precision is i4/u4,
                     // to avoid issue that u4-type cache is called by ov::RemoteTensor in genai.
                     if (precision == ov::element::i4 || precision == ov::element::u4) {
