@@ -988,16 +988,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_GPU_Accuracy,
 
 class CustomTwoOutputsOp : public ov::op::Op {
 public:
-    OPENVINO_OP("CustomTwoOutputsOp","gpu_opset"); 
+    OPENVINO_OP("CustomTwoOutputsOp", "gpu_opset");
+
     CustomTwoOutputsOp() = default;
+
     explicit CustomTwoOutputsOp(const ov::OutputVector& inputs) : Op(inputs) {
         constructor_validate_and_infer_types();
     }
+
     void validate_and_infer_types() override {
         set_output_size(2);
         set_output_type(0, get_input_element_type(0), get_input_partial_shape(0));
         set_output_type(1, get_input_element_type(0), get_input_partial_shape(0));
     }
+
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override {
         return std::make_shared<CustomTwoOutputsOp>(new_args);
     }
@@ -1103,6 +1107,7 @@ TEST_F(CustomOpOutputPort, smoke_MoreOutputsThanInputs) {
         }
     }
 }
+
 // format="ANY" adds no reorder between the custom layers, so the consumer is bound directly to the producer's output port 1.
 TEST_F(CustomOpOutputPort, smoke_ConsumerReadsConnectedOutputPort) {
     ov::test::utils::createFile(producer_cl, R"(
