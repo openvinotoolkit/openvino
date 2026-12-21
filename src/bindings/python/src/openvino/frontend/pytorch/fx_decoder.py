@@ -422,9 +422,29 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             from torch.utils._pytree import MappingKey, tree_flatten_with_path, tree_unflatten
         except ImportError:
             return None
-        paths, _ = tree_flatten_with_path(tree_unflatten(list(range(out_spec.num_leaves)), out_spec))
+        try:
+            paths, _ = tree_flatten_with_path(tree_unflatten(list(range(out_spec.num_leaves)), out_spec))
+        except ValueError:
+            # A pytree node registered without flatten_with_keys_fn, e.g. ModelOutput in transformers < 5.
+            return TorchFXPythonDecoder._output_names_from_context(out_spec)
         return [str(path[-1].key) if path and isinstance(path[-1], MappingKey) else ""
                 for path, _ in paths]
+
+    @staticmethod
+    def _output_names_from_context(spec, name=""):
+        """Name leaves by the keys a node keeps in its context, for nodes without key paths."""
+        if spec.is_leaf():
+            return [name]
+        children = spec.children_specs
+        keys = spec.context
+        if not (isinstance(keys, (list, tuple)) and len(keys) == len(children)
+                and (isinstance(spec.type, type) and issubclass(spec.type, dict)
+                     or all(isinstance(key, str) for key in keys))):
+            keys = [""] * len(children)
+        names = []
+        for key, child in zip(keys, children):
+            names.extend(TorchFXPythonDecoder._output_names_from_context(child, str(key)))
+        return names
 
     def _named_outputs(self):
         """Map output node index to its name, skipping ambiguous names and names of other nodes."""
