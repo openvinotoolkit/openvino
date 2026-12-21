@@ -535,3 +535,20 @@ TEST_F(TransformationTestsF, SDPAScaleFusionRankRaisingScaleKept) {
     model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{query, key, value});
     manager.register_pass<ov::pass::SDPAScaleFusion>();
 }
+
+// A runtime scale can only become the SDPA scale input, which accepts rank 0 or 1. A [1, 1, 1, 1]
+// runtime scale must stay a Multiply.
+TEST_F(TransformationTestsF, SDPAScaleFusionHighRankRuntimeScaleKept) {
+    const PartialShape shape{2, 4, 16, 32};
+    const auto query = std::make_shared<v0::Parameter>(element::f32, shape);
+    const auto key = std::make_shared<v0::Parameter>(element::f32, shape);
+    const auto value = std::make_shared<v0::Parameter>(element::f32, shape);
+    const auto mask = std::make_shared<v0::Parameter>(element::f32, PartialShape{2, 4, 16, 16});
+    const auto scale = std::make_shared<v0::Parameter>(element::f32, PartialShape{1, 1, 1, 1});
+    const auto q = std::make_shared<v1::Multiply>(query, scale);
+    const auto sdpa_scale = v0::Constant::create(element::f32, ov::Shape{}, {1.0f});
+    const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, key, value, mask, sdpa_scale, false);
+
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{query, key, value, mask, scale});
+    manager.register_pass<ov::pass::SDPAScaleFusion>();
+}
