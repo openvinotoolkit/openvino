@@ -252,7 +252,7 @@ void merge_two_maps(std::unordered_map<std::string, std::shared_ptr<ov::ITensor>
 }  // namespace
 
 WeightlessGraph::WeightlessGraph(
-    const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+    const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
     const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
     const GraphDescriptor& mainGraphDesc,
     NetworkMetadata mainMetadata,

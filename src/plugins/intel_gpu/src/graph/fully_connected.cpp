@@ -39,7 +39,7 @@ bool is_batch_after_spatial(const std::string order) {
     return false;
 }
 
-format::type get_preferred_format(fully_connected_node const& node, const kernel_impl_params& impl_param) {
+format::type get_preferred_format(fully_connected_node const& node, const kernel_impl_params& impl_param, data_types output_type) {
     if (node.get_preferred_impl_type() == impl_types::onednn && node.get_preferred_output_fmt() != format::any) {
         return node.get_preferred_output_fmt();
     }
@@ -67,10 +67,24 @@ format::type get_preferred_format(fully_connected_node const& node, const kernel
         no_spatial_padding &= (input_layout.data_padding._upper_size[2 + i] == 0);
     }
 
+    // A batch of 8 (f32) falls through to yxfb, for which fully_connected_gpu_bfyx_ref is the only FC kernel with weight
+    // decompression. An f32 FC with compressed weights that fc_f32_compressed_fits_ocl() accepts, the check the oneDNN routing
+    // applies before it hands an FC to OCL, keeps the plain format and runs on the optimized kernels. Every other FC stays on
+    // the reference kernel, f16 ones too: the optimized kernels accumulate f16 activations in half and convert f32 scales,
+    // zero points and biases to half, while the reference kernel accumulates in f32.
+    const auto desc = impl_param.typed_desc<fully_connected>();
+    const auto input_layout_of = [&](size_t i) -> const layout& {
+        return impl_param.get_input_layout(i);
+    };
+    const auto is_constant_of = [&](size_t i) {
+        return node.get_dependency(i).is_constant();
+    };
+    const bool keep_plain = fc_f32_compressed_fits_ocl(*desc, output_type, input_layout_of, is_constant_of);
+
     if (input_layout.data_type == data_types::f32 &&
         one_of<cldnn::format>(input_layout.format, {format::bfyx, format::bfzyx, format::bfwzyx}) &&
         no_spatial_padding &&
-        input_layout.batch() != 8) {
+        (input_layout.batch() != 8 || keep_plain)) {
         return input_layout.format;
     }
 
@@ -154,7 +168,7 @@ layout fully_connected_inst::calc_output_layout(fully_connected_node const& node
         weights_layout.set_partial_shape(reshape_to_2d(weights_pshape, feature));
     }
 
-    format output_format = get_preferred_format(node, impl_param);
+    format output_format = get_preferred_format(node, impl_param, output_type);
 
     const auto& fused_prims = node.get_fused_primitives();
     for (const auto& f : fused_prims) {
@@ -250,7 +264,7 @@ std::vector<layout> fully_connected_inst::calc_output_layouts(fully_connected_no
 
     bool is_static = input_layout.is_static() && weights_layout.is_static();
     bool allow_new_shape_infer = impl_param.get_program().is_new_shape_infer();
-    format::type output_format = is_static && !allow_new_shape_infer ? get_preferred_format(node, impl_param) :
+    format::type output_format = is_static && !allow_new_shape_infer ? get_preferred_format(node, impl_param, output_type) :
                                               input_layout.format.value;
 
     if (node.get_preferred_output_fmt() != format::any) {

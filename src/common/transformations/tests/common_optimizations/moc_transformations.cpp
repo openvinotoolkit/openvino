@@ -12,10 +12,12 @@
 #include "openvino/core/model.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/avg_pool.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
@@ -57,6 +59,19 @@ std::shared_ptr<ov::Node> make_dq_weights(const ov::element::Type& quant_type,
         disable_constant_folding(zp_f);
     }
     return mul;
+}
+
+// Synthetic IR: a 9x9 CEIL_TORCH pool over a 7x7 input, already padded at the end to fit the kernel.
+std::shared_ptr<Model> make_oversized_avg_pool_model() {
+    auto input = std::make_shared<v0::Parameter>(element::f32, Shape{1, 3, 7, 7});
+    auto pool = std::make_shared<ov::op::v14::AvgPool>(input,
+                                                       Strides{9, 9},
+                                                       Shape{0, 0},
+                                                       Shape{8, 8},
+                                                       Shape{9, 9},
+                                                       true,
+                                                       ov::op::RoundingType::CEIL_TORCH);
+    return std::make_shared<Model>(OutputVector{pool}, ParameterVector{input});
 }
 
 }  // namespace
@@ -171,6 +186,40 @@ TEST_F(TransformationTestsF, MOCTest) {
         model_ref = std::make_shared<ov::Model>(ov::ResultVector{res}, ov::ParameterVector{data, data1});
 
         EXPECT_EQ(weights->get_friendly_name(), weights_ref->get_friendly_name());
+    }
+}
+
+class MOCOversizedAvgPoolTest : public TransformationTestsF {
+public:
+    MOCOversizedAvgPoolTest() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
+};
+
+class MOCOversizedAvgPoolReshapeTest : public MOCOversizedAvgPoolTest {
+protected:
+    void TearDown() override {
+        MOCOversizedAvgPoolTest::TearDown();
+        // The windowed average must survive a reshape after offline conversion.
+        model->reshape(PartialShape{1, 3, 15, 15});
+        EXPECT_EQ(model->get_output_partial_shape(0), PartialShape({1, 3, 2, 2}));
+    }
+};
+
+TEST_F(MOCOversizedAvgPoolReshapeTest, UseShapesFalseKeepsAvgPool) {
+    model = make_oversized_avg_pool_model();
+    manager.register_pass<ov::pass::MOCTransformations>(false);
+}
+
+TEST_F(MOCOversizedAvgPoolTest, UseShapesTrueReplacesAvgPoolWithReduceMean) {
+    model = make_oversized_avg_pool_model();
+    manager.register_pass<ov::pass::MOCTransformations>(true);
+    {
+        auto input = std::make_shared<v0::Parameter>(element::f32, Shape{1, 3, 7, 7});
+        auto axes = v0::Constant::create(element::i64, Shape{2}, {2, 3});
+        auto reduce = std::make_shared<v1::ReduceMean>(input, axes, true);
+        model_ref = std::make_shared<Model>(OutputVector{reduce}, ParameterVector{input});
     }
 }
 
