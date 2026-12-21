@@ -15,20 +15,34 @@ must be the final message, must end with the review summary table, and nothing
 may be emitted after it. Ownership and automatic maintainer review requests are
 defined separately in `.github/CODEOWNERS`.
 
+## Design principles
+
+- The code must stay maintainable after every change. Before choosing an
+  approach, ask what the codebase would look like if the same kind of change
+  were repeated hundreds of times, and prefer the one that keeps the design
+  clean and complexity low.
+- Integrate new functionality into the existing structure instead of attaching
+  it to the side. Extend or generalize an existing similar mechanism, such as a
+  pass, translator, or helper, rather than adding a model- or case-specific
+  copy, and place shared logic where all its users can reach it. Introduce a new
+  abstraction only when it clearly pays off. If this requires a refactor beyond
+  the task, propose it to the user first.
+- Keep every feature, fix, and optimization as small and simple as it can be,
+  in design and in code. Judge size by the resulting codebase, not by the diff:
+  a short refactor that removes a special case is better than a shorter patch
+  that adds one.
+
 ## Repository practices
 
 - When planning or implementing a change intended for a pull request, read and
   follow [CONTRIBUTING_PR.md](../CONTRIBUTING_PR.md).
 - Inspect the relevant implementation, tests, build files, and documentation
   before editing.
-- Optimize for the simplest codebase after the change, not the smallest diff:
-  a small refactor that removes a special case beats a shorter patch that adds
-  one.
 - Keep changes focused on the requested behavior. Preserve unrelated local
   work and do not rewrite or revert changes outside the task.
 - Follow existing APIs, extension points, naming, ownership, error-handling,
   localization, and test patterns. Prefer existing helpers over duplicated
-  logic, and put shared logic where all its users can reach it.
+  logic.
 - Preserve type safety and public API compatibility. Treat model data, files,
   and other external input as untrusted.
 - Report errors explicitly using the repository's established mechanisms.
