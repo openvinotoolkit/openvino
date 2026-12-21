@@ -2070,6 +2070,29 @@ std::vector<float> topk_radix_score_like_values(size_t rows, size_t row_size, ui
 }
 }  // namespace
 
+TYPED_TEST(arg_max_gpu_topk_radix, large_k_nan_and_signed_zero_order) {
+    using T = TypeParam;
+    constexpr int32_t top_k = 300;
+    for (const auto mode : {ov::op::TopKMode::MAX, ov::op::TopKMode::MIN}) {
+        SCOPED_TRACE(mode == ov::op::TopKMode::MAX ? "MAX" : "MIN");
+        const auto generate = [mode](size_t rows, size_t row_size) {
+            auto values = topk_radix_special_values(rows, row_size, mode);
+            for (size_t row = 0; row < rows; ++row) {
+                for (size_t i = 16; i < row_size / 2; ++i) {
+                    values[row * row_size + i] = std::copysign(0.f, i % 2 ? 1.f : -1.f);
+                }
+            }
+            return values;
+        };
+        // K=N selects NaNs in MIN mode; longer rows put zero ties at the selection threshold.
+        for (const int32_t row_size : {top_k, 8400}) {
+            SCOPED_TRACE("row_size=" + std::to_string(row_size));
+            ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<T>(
+                ov::PartialShape{2, row_size, 1, 1}, {{2, row_size, 1, 1}}, 1, mode, top_k, generate));
+        }
+    }
+}
+
 // Large K, single stage: K reaches into the tiny levels, so the K-th value has far more ties than
 // free slots, and the 1024-entry sort runs over all of them.
 TYPED_TEST(arg_max_gpu_topk_radix, large_k_score_like_single_stage) {
