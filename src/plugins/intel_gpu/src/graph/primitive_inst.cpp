@@ -3325,22 +3325,31 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
     OPENVINO_ASSERT(_outputs.size() == get_node().get_output_layouts().size());
     OPENVINO_ASSERT(_max_output_layout_count.size() == get_node().get_output_layouts().size());
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    // Checked in Release on purpose: a loud failure at network construction beats silently summing onto uninitialized memory. A static
-    // node whose impl was compiled with an in-place sum must have its dst bound to the addend: oneDNN does not bind src1 for a sum.
-    // Covers nodes that skipped allocation (a slot of an in-place concat) as well: no frozen sum may survive there, the re-freeze
-    // downgrades it.
-    if (!node.is_dynamic() && _impl && _impl->is_onednn()) {
-        for (const auto& e : _impl_params->fused_desc_onednn) {
-            if (e.op_type != onednn_post_op_type::sum && e.op_type != onednn_post_op_type::optimized_sum) {
-                continue;
-            }
-            const auto slots =
-                get_compiled_post_op_slots(_impl_params->fused_desc_onednn, e.mem_dep, {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum});
-            OPENVINO_ASSERT(!slots.slot || !_impl->is_sum_post_op(slots.kinds, *slots.slot) || _output_aliases_reused_eltw,
+    // Checked in Release on purpose: a loud failure at network construction beats silently summing onto uninitialized memory. The check
+    // is driven by the compiled chain, not by the list: oneDNN does not bind src1 for a sum, so every compiled in-place sum slot must be
+    // a sum in the node's frozen list and its dst must be bound to the addend, and the compiled chain must be the structure the list
+    // describes. Covers nodes that skipped allocation (a slot of an in-place concat) as well: no compiled sum may survive there.
+    if (!node.is_dynamic() && _impl && _impl->is_onednn() && !_impl_params->fused_desc_onednn.empty()) {
+        const auto& list = _impl_params->fused_desc_onednn;
+        const auto kinds = get_compiled_post_op_slots(list, 0, {}).kinds;
+        OPENVINO_ASSERT(_impl->post_op_structure_matches(kinds),
+                        "[GPU] the compiled oneDNN post-op chain of ",
+                        id(),
+                        " does not match its frozen post-op list");
+        const auto slot_to_entry = compiled_slot_list_indices(list);
+        for (const auto slot : _impl->compiled_sum_post_op_slots()) {
+            OPENVINO_ASSERT(slot < slot_to_entry.size() && (list[slot_to_entry[slot]].op_type == onednn_post_op_type::sum ||
+                                                            list[slot_to_entry[slot]].op_type == onednn_post_op_type::optimized_sum),
                             "[GPU] the oneDNN impl of ",
                             id(),
-                            " was compiled with an in-place sum on dependency ",
-                            e.mem_dep,
+                            " was compiled with an in-place sum at post-op slot ",
+                            slot,
+                            " but the frozen list does not hold a sum there");
+            OPENVINO_ASSERT(_output_aliases_reused_eltw,
+                            "[GPU] the oneDNN impl of ",
+                            id(),
+                            " was compiled with an in-place sum at post-op slot ",
+                            slot,
                             " but the output buffer is not bound to the addend (allocate_memory=",
                             allocate_memory,
                             ")");

@@ -110,6 +110,20 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
                post_ops.kind(static_cast<int>(onednn_idx)) == dnnl::primitive::kind::sum;
     }
 
+    std::vector<size_t> compiled_sum_post_op_slots() const override {
+        std::vector<size_t> res;
+        if (!_attrs) {
+            return res;
+        }
+        const dnnl::post_ops post_ops = _attrs->get_post_ops();
+        for (int i = 0; i < post_ops.len(); i++) {
+            if (post_ops.kind(i) == dnnl::primitive::kind::sum) {
+                res.push_back(static_cast<size_t>(i));
+            }
+        }
+        return res;
+    }
+
 private:
     // The compiled chain must have exactly the structure the node-side list describes; otherwise an index into that list
     // would address a different compiled slot (the impl cache key does not cover the oneDNN post-op structure).

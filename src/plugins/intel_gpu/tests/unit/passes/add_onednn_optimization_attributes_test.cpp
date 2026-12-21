@@ -34,7 +34,13 @@ namespace {
 // after the single re-freeze point every remaining frozen in-place sum has no downgrade reason, is a sum in the compiled impl and is
 // the index get_reused_eltwmem_idx returns; and a node without frozen in-place sum is not aliased. Applying the pass is a no-op on a
 // consistent program (these tests re-run the freeze on an already built program, whose impls may not be the oneDNN ones).
-void expect_refrozen_sum_consistent(program& prog) {
+// Without a oneDNN device the impls are not oneDNN ones and nothing is frozen, so the check would pass vacuously: it is skipped.
+// `require_surviving_sum` additionally asserts that at least one frozen sum survived the re-freeze.
+void expect_refrozen_sum_consistent(program& prog, bool require_surviving_sum) {
+    if (!prog.get_engine().get_device_info().supports_immad) {
+        GTEST_SKIP() << "the in-place sum consistency check needs a oneDNN device (supports_immad)";
+    }
+    size_t surviving_sums = 0;
     program_wrapper::apply_opt_pass<refreeze_onednn_inplace_post_ops>(prog);
     for (auto* n : prog.get_processing_order()) {
         if (n->is_dynamic() || n->get_fused_primitives_onednn().empty()) {
@@ -46,6 +52,7 @@ void expect_refrozen_sum_consistent(program& prog) {
                 continue;
             }
             frozen_sums++;
+            surviving_sums++;
             const auto dep = static_cast<int32_t>(e.mem_dep);
             EXPECT_TRUE(onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(*n, dep) ==
                         onednn_eltwise_fusing_helpers::sum_downgrade_reason::none)
@@ -64,6 +71,9 @@ void expect_refrozen_sum_consistent(program& prog) {
                 }
             }
         }
+    }
+    if (require_surviving_sum) {
+        EXPECT_GT(surviving_sums, 0u) << "vacuity: no frozen in-place sum survived the re-freeze";
     }
 }
 }  // namespace
@@ -142,7 +152,7 @@ TEST(add_onednn_optimization_attributes, sum_post_op_for_residual_connection) {
     // Check whether fusing_type is properly selected as sum for residual connection pattern
     ASSERT_EQ(fusing_type, add_fusing_type::sum);
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    expect_refrozen_sum_consistent(*prog);
+    expect_refrozen_sum_consistent(*prog, true);
 #endif
 
 }
@@ -427,7 +437,7 @@ static add_fusing_type residual_chain_fusing_type(cldnn::engine& engine, size_t 
     program_wrapper::apply_opt_pass<add_onednn_optimization_attributes>(*prog);
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    expect_refrozen_sum_consistent(*prog);
+    expect_refrozen_sum_consistent(*prog, false);
 #endif
     auto& last_node = prog->get_node(last);
     auto& cldnn_post_ops = last_node.get_fused_primitives();

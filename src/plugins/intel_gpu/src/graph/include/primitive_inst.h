@@ -135,6 +135,11 @@ struct primitive_impl {
         return false;
     }
 
+    // The compiled post-op slots that hold an in-place sum (dst already holds the addend). Meaningful for oneDNN impls only; others have none.
+    virtual std::vector<size_t> compiled_sum_post_op_slots() const {
+        return {};
+    }
+
     // Recording captures GPU API calls made during execute()
     // Implementation supports replay only when captured calls remain valid and host side logic can be skipped.
     // This function should return false when:

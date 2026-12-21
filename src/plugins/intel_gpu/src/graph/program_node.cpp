@@ -1668,18 +1668,20 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
 }
 
 // Binary post-op descriptors must have the same rank as the dst descriptor (see get_conv_memory_descs()).
-bool program_node::onednn_binary_keeps_dst_rank(const layout& out) const {
+bool program_node::onednn_binary_keeps_dst_rank(const layout& out, const std::function<layout(size_t)>& input_layout) const {
     bool keep_rank = is_type<reduce>() || cldnn::format::is_blocked(out.format);
     if (is_type<convolution>()) {
-        keep_rank |= cldnn::format::is_blocked(get_input_layout(0).format) || cldnn::format::is_grouped(get_input_layout(1).format) ||
+        keep_rank |= cldnn::format::is_blocked(input_layout(0).format) || cldnn::format::is_grouped(input_layout(1).format) ||
                      this->as<convolution>().get_primitive()->grouped_weights_shape;
     } else if (is_type<deconvolution>()) {
-        keep_rank |= cldnn::format::is_blocked(get_input_layout(0).format) || cldnn::format::is_grouped(get_input_layout(1).format);
+        keep_rank |= cldnn::format::is_blocked(input_layout(0).format) || cldnn::format::is_grouped(input_layout(1).format);
     }
     return keep_rank;
 }
 
-program_node::onednn_binary_post_op program_node::make_onednn_binary_post_op(layout in, const layout& out) const {
+program_node::onednn_binary_post_op program_node::make_onednn_binary_post_op(layout in,
+                                                                             const layout& out,
+                                                                             const std::function<layout(size_t)>& input_layout) const {
     onednn_binary_post_op res;
     if (is_type<gemm>()) {
         size_t rank = cldnn::format::dimension(in.format);
@@ -1713,7 +1715,7 @@ program_node::onednn_binary_post_op program_node::make_onednn_binary_post_op(lay
         res.dims = res.md.get_dims();
         res.dt = res.md.get_data_type();
     } else {
-        const bool keep_rank = onednn_binary_keeps_dst_rank(out);
+        const bool keep_rank = onednn_binary_keeps_dst_rank(out, input_layout);
         res.md = keep_rank ? onednn::layout_to_memory_desc_blocked(in, dnnl::memory::format_tag::undef)
                            : onednn::layout_to_memory_desc(in, dnnl::memory::format_tag::undef);
         res.tag = onednn::convert_data_format(in.format);
@@ -1723,8 +1725,8 @@ program_node::onednn_binary_post_op program_node::make_onednn_binary_post_op(lay
     return res;
 }
 
-// Only the list label changes: onednn_attrs still hold the sum while the list says binary_add. This is harmless because static runtime
-// rebuilds of the attributes are limited to the frozen list (the runtime gate in create_onednn_primitive_attributes).
+// Only the list label changes, for impls that are not oneDNN: they never read onednn_attrs. Nodes with a oneDNN impl go through
+// downgrade_onednn_sum_to_binary_add, which patches the attributes together with the list.
 bool program_node::relabel_frozen_sum_as_binary_add(size_t mem_dep) {
     for (auto& e : fused_prims_onednn) {
         if ((e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) && e.mem_dep == mem_dep) {
@@ -1766,7 +1768,9 @@ bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
                     old_ops.len(),
                     ")");
 
-    const auto bin = make_onednn_binary_post_op(get_input_layout(mem_dep), get_output_layout());
+    const auto bin = make_onednn_binary_post_op(get_input_layout(mem_dep), get_output_layout(), [this](size_t idx) {
+        return get_input_layout(idx);
+    });
 
     dnnl::post_ops new_ops;
     for (int i = 0; i < old_ops.len(); i++) {
@@ -1957,7 +1961,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                 // lazy: the output layout may not be valid yet (this function also runs from calc_output_layouts()); only gemm and the generic
                 // branch of make_onednn_binary_post_op read it.
                 const layout& dst_for_bin = (is_type<fully_connected>() || is_type<reduce>()) ? in : get_output_layout();
-                auto bin = make_onednn_binary_post_op(in, dst_for_bin);
+                auto bin = make_onednn_binary_post_op(in, dst_for_bin, get_input_layout);
                 post_ops.append_binary(alg, bin.md);
                 update_onednn_post_op_list(op_type, dep_idx, bin.tag, bin.flatten, bin.dims, bin.dt);
             };
@@ -2000,8 +2004,9 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
             const auto& q_param = desc.get_typed_fuse_params<QuantizeFuseParams>();
             if (q_param->_per_tensor_output_range && q_param->_out_lo < q_param->_out_hi) {
                 bool is_fc_or_gemm = this->is_type<gemm>() || this->is_type<fully_connected>();
-                // Lazy: this function also runs from calc_output_layouts(), before the output layout of the node is valid.
-                bool keep_rank = onednn_binary_keeps_dst_rank(get_output_layout());
+                // Lazy: the output layout of the node may not be valid yet (callers: the attribute construction at post-optimization,
+                // the lazy initialization from get_kernel_impl_params() and update_impl() at runtime), so it is read only here.
+                bool keep_rank = onednn_binary_keeps_dst_rank(get_output_layout(), get_input_layout);
                 // 1. pre-scale & pre-shift
                 {
                     if (q_param->_per_tensor_input_scale && q_param->_per_tensor_input_shift) {

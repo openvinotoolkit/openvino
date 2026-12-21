@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -535,8 +536,8 @@ public:
         dnnl::memory::data_type dt = dnnl::memory::data_type::undef;
     };
     // Whether a binary post-op descriptor of this node keeps the rank of the dst descriptor (blocked dst, convolution/deconvolution rules).
-    bool onednn_binary_keeps_dst_rank(const layout& out) const;
-    onednn_binary_post_op make_onednn_binary_post_op(layout in, const layout& out) const;
+    bool onednn_binary_keeps_dst_rank(const layout& out, const std::function<layout(size_t)>& input_layout) const;
+    onednn_binary_post_op make_onednn_binary_post_op(layout in, const layout& out, const std::function<layout(size_t)>& input_layout) const;
 
     // patches, in place and without re-running the attribute construction (that would fold the constant bin+eltw coefficients a
     // second time), the frozen in-place sum whose outer dependency is `mem_dep` into a binary_add: the list entry (all fields, so that a

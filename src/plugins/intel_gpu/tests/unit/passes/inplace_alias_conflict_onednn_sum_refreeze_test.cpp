@@ -452,7 +452,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_to_binary_add_rewrite
     EXPECT_FALSE(list[slot].dims.empty());
     EXPECT_NE(list[slot].tag, dnnl::memory::format_tag::undef);
     EXPECT_NE(list[slot].dt, dnnl::memory::data_type::undef);
-    const auto expected = W.make_onednn_binary_post_op(W.get_input_layout(dep), W.get_output_layout());
+    const auto expected = W.make_onednn_binary_post_op(W.get_input_layout(dep), W.get_output_layout(), [&W](size_t idx) {
+        return W.get_input_layout(idx);
+    });
     EXPECT_EQ(list[slot].dims, expected.dims);
     EXPECT_EQ(list[slot].tag, expected.tag);
     EXPECT_EQ(list[slot].dt, expected.dt);
@@ -1205,18 +1207,42 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, out_of_order_request_runs_in_or
 }
 
 // =============================================================================================================================
-// Characterization (DISABLED): compile_graph lazily initializes the attributes of a dynamic oneDNN node as empty; if
-//      propagate_constants later makes the node static and the impl is re-selected, the static oneDNN impl would miss every post-op.
-//      Not reproduced yet: the body states the property that should hold once the attributes of a dynamic node that turns static are rebuilt.
+// The construction-time safety net is driven by the compiled chain: an impl compiled with an in-place sum whose node-side list says
+// binary_add, or whose compiled chain has another structure than the list, must fail loudly (also in Release builds).
 // =============================================================================================================================
-TEST(inplace_alias_conflict_onednn_sum_refreeze, DISABLED_dynamic_node_turned_static_keeps_post_ops) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, compiled_sum_with_binary_add_list_entry_fails_construction) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
     auto prog = build_staged(eng, g, nullptr);
     auto& W = prog->get_node("W");
-    const auto kinds = attr_kinds(W);
-    EXPECT_EQ(kinds.size(), get_compiled_post_op_slots(W.get_fused_primitives_onednn(), 0, {}).kinds.size());
+    const auto* op = fused_sum_op(W);
+    ASSERT_NE(op, nullptr);
+    const int32_t dep = op->outer_dep_start_idx;
+    ASSERT_TRUE(impl_has_sum_at(W, dep)) << "vacuity: the impl must be compiled with the in-place sum";
+    {
+        // control: the consistent program constructs
+        network net(prog, 0);
+    }
+    // only the list label changes, the compiled impl keeps the sum
+    ASSERT_TRUE(W.relabel_frozen_sum_as_binary_add(static_cast<size_t>(dep)));
+    ASSERT_TRUE(impl_has_sum_at(W, dep));
+    EXPECT_ANY_THROW(network(prog, 0));
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, compiled_chain_structure_mismatch_fails_construction) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    auto& eng = get_test_engine();
+    auto g = build_base(eng);
+    auto prog = build_staged(eng, g, nullptr);
+    auto& W = prog->get_node("W");
+    ASSERT_TRUE(fused_sum_op(W) != nullptr);
+    ASSERT_FALSE(W.get_fused_primitives_onednn().empty());
+    // the list describes one more compiled slot than the impl was built with
+    fused_primitive_desc_onednn extra;
+    extra.op_type = onednn_post_op_type::eltwise_act;
+    W.get_fused_primitives_onednn().push_back(extra);
+    EXPECT_ANY_THROW(network(prog, 0));
 }
 
 // =============================================================================================================================
@@ -1293,7 +1319,9 @@ void run_conv_downgrade_case(format fmt, bool roundtrip_cache) {
         ASSERT_NE(wrp, nullptr);
         EXPECT_TRUE(*wrp->_out_desc == *md_before) << "the rebuilt impl expects another weights md";
     }
-    const auto expected = W.make_onednn_binary_post_op(W.get_input_layout(dep), W.get_output_layout());
+    const auto expected = W.make_onednn_binary_post_op(W.get_input_layout(dep), W.get_output_layout(), [&W](size_t idx) {
+        return W.get_input_layout(idx);
+    });
     for (const auto& e : W.get_fused_primitives_onednn()) {
         if (e.op_type == onednn_post_op_type::binary_add && e.mem_dep == static_cast<size_t>(dep)) {
             EXPECT_EQ(e.dims, expected.dims);
