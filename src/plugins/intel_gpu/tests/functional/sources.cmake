@@ -266,6 +266,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/shared_matmul_gather_weights_decompression.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/shared_matmul_weights_decompression.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/split_conv_concat.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/stacked_weighted_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/stateful_model.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/stridedslice_eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/transpose_matmul_fusion.cpp
@@ -361,6 +362,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/kv_cache_sdpa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/matmul_weights_decompression.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe_scatter_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/qdq_stripping.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/read_value_assign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/rms_norm_decomposition.cpp

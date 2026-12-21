@@ -44,6 +44,8 @@ IPipeline::IPipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                      const Config& config,
                      const char* logName)
     : _init_structs(init_structs),
+      _context(init_structs->getZeroContext()),
+      _device(init_structs->getZeroDevice()),
       _graph(graph),
       _config(config),
       _batch_size(batch_size),
@@ -52,7 +54,8 @@ IPipeline::IPipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                    _config.get<RUN_INFERENCES_SEQUENTIALLY>()),
       _pipeline_unique_id_per_graph(get_graph_unique_id_or_throw(graph)),
       _logger(logName, _config.get<LOG_LEVEL>()) {
-    _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_init_structs, _graph->get_command_queue_desc());
+    _command_queue =
+        ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _graph->get_command_queue_desc());
 }
 
 void Pipeline::configure_profiling() {
@@ -149,7 +152,8 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                     "In-order execution doesn't work in case synchronization of the inferences is done using events");
 
     if (!_sync_output_with_fences || _run_inferences_sequentially) {
-        _event_pool = std::make_shared<EventPool>(_init_structs, _batch_size ? static_cast<uint32_t>(_batch_size) : 1);
+        _event_pool =
+            std::make_shared<EventPool>(_context, _device, _batch_size ? static_cast<uint32_t>(_batch_size) : 1);
 
         _events.reserve(_batch_size);
         for (size_t i = 0; i < _batch_size; i++) {
@@ -166,7 +170,7 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
 
     _command_lists.reserve(_batch_size);
     for (size_t i = 0; i < _batch_size; i++) {
-        _command_lists.emplace_back(std::make_unique<CommandList>(_init_structs));
+        _command_lists.emplace_back(std::make_unique<CommandList>(_context, _device));
     }
 
     for (size_t i = 0; i < _batch_size; i++) {
@@ -284,7 +288,7 @@ void Pipeline::push() {
     const auto command_queue_desc = _graph->get_command_queue_desc();
     const bool command_queue_version_changed = (command_queue_desc.key() != _command_queue->desc().key());
     if (command_queue_version_changed) {
-        _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_init_structs, command_queue_desc);
+        _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, command_queue_desc);
 
         if (_sync_output_with_fences) {
             for (size_t i = 0; i < _fences.size(); i++) {
