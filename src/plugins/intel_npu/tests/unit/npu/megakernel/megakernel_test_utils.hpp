@@ -333,13 +333,13 @@ struct LaunchRecord {
     std::vector<std::uint32_t> table;   // the first layer table
     std::vector<std::uint32_t> tokens;  // the token buffer (the prefill kernel)
     std::vector<void*> params;          // the parameters, as the device got them (host memory of the mock)
-    // launch layout 3: the six launch words and the kernel's Bind (word 0 the layout signature)
-    std::vector<std::uint64_t> words;
+    // launch layout 3: the kernel's Bind (word 0 the layout signature) and the step fields (position, n_tokens, want_logits)
     std::vector<std::uint64_t> bind;
+    std::vector<std::uint32_t> step;
 };
 
 // What the version-3 fixture states (v3FixtureJson): the Io regions, the Bind of each kernel (word i + 1 is bind[i]).
-constexpr std::uint64_t kV3LogitsOffset = 64, kV3StatusOffset = 128, kV3InputsOffset = 0;
+constexpr std::uint64_t kV3LogitsOffset = 64, kV3StatusOffset = 128, kV3InputsOffset = 0, kV3StepOffset = 16;
 constexpr std::size_t kV3DecodeBindWords = 11, kV3PrefillBindWords = 10;
 constexpr std::uint64_t kV3DecodeLayout = 0xa1, kV3PrefillLayout = 0xb2;
 
@@ -429,6 +429,10 @@ private:
     public:
         Launch(MockDevice& device, std::string kernel) : m_device(device), m_kernel(std::move(kernel)) {}
         void run(const std::vector<void*>& params) override {
+            if (params.size() == 4) {
+                runLayout3(params);
+                return;
+            }
             const bool prefill = m_kernel == "prefill";
             LaunchRecord record;
             record.kernel = m_kernel;
@@ -455,22 +459,24 @@ private:
             std::memcpy(logits, written.data(), written.size() * sizeof(float));
         }
 
-        // The version-3 fixture's kernels: the table is Bind word 1, the status and the logits are at their Io offsets,
-        // the prefill kernel reads its ids through the slot of the region inputs.
-        void runWords(const std::vector<std::uint64_t>& words) override {
+        // The version-3 fixture's kernels ({&Bind, &Scratch, &State, &Io}): the table is Bind word 1, the step, the status and the
+        // logits are at their Io offsets, the ids are read through the slot of the region inputs.
+        void runLayout3(const std::vector<void*>& params) {
             const bool prefill = m_kernel == "prefill";
             LaunchRecord record;
             record.kernel = m_kernel;
-            record.words = words;
-            const auto* bind = reinterpret_cast<const std::uint64_t*>(m_device.hostPointer(words.at(2)));
+            record.params = params;
+            const auto* bind = static_cast<const std::uint64_t*>(params.at(0));
             record.bind.assign(bind, bind + (prefill ? kV3PrefillBindWords : kV3DecodeBindWords));
             const auto* table = reinterpret_cast<const std::uint32_t*>(m_device.hostPointer(record.bind.at(1)));
             record.table.assign(table, table + kTableWords);
-            std::uint8_t* io = m_device.hostPointer(words.at(5));
+            auto* io = static_cast<std::uint8_t*>(params.at(3));
+            const auto* step = reinterpret_cast<const std::uint32_t*>(io + kV3StepOffset);
+            record.step.assign(step, step + 3);
             std::uint64_t ids = 0;
             std::memcpy(&ids, io + kV3InputsOffset, sizeof(ids));
             const auto* tokens = reinterpret_cast<const std::uint32_t*>(m_device.hostPointer(ids));
-            record.tokens.assign(tokens, tokens + (prefill ? (words.at(0) >> 32) : 1));
+            record.tokens.assign(tokens, tokens + (prefill ? step[1] : 1));
             m_device.launches.push_back(std::move(record));
             if (m_device.launchThrows) {
                 throw std::runtime_error("mock device: the launch failed");

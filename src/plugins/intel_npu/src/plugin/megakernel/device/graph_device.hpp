@@ -28,8 +28,6 @@ public:
     virtual ~GraphLaunch() = default;
     // Runs the kernel with these parameters (allocations of the device) and waits for it.
     virtual void run(const std::vector<void*>& params) = 0;
-    // Runs a kernel of launch layout 3 with these launch words (device addresses and values, as they are) and waits for it.
-    virtual void runWords(const std::vector<std::uint64_t>& words) = 0;
 };
 
 // A compiled kernel; immutable. Launches of it are made with createLaunch().

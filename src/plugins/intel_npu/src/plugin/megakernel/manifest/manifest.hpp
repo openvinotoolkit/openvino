@@ -54,18 +54,18 @@ struct ModelInput {
 constexpr const char* kIdsPort = "input_ids";
 constexpr const char* kIdsBind = "input:input_ids";
 
-// A Bind word of a version-3 kernel: where an address comes from (abs, scratch, state, io, io_ptr) or the value of a config
-// field (const, position, n_tokens, flag, input_u32). The low 3 bits of the word are the tag (runtime/contract/launch_layout.hpp).
-enum class BindTag { Abs, Scratch, State, Io, IoPtr, Const, Position, NTokens, Flag, InputU32 };
+// A Bind word of a version-3 kernel: where an address comes from (abs, scratch, state, io, io_ptr) or where a config field's value
+// comes from (const, io_u32: a field of the Io region step, input_u32). The low 3 bits of the word are the tag
+// (runtime/contract/launch_layout.hpp of the npu_dsl repository).
+enum class BindTag { Abs, Scratch, State, Io, IoPtr, Const, IoU32, InputU32 };
 
 struct BindEntry {
     BindTag tag = BindTag::Abs;
     std::string table;   // abs: a table of Manifest::tables
     std::string global;  // abs: a global weight
     std::size_t resource = static_cast<std::size_t>(-1);  // abs: a const resource
-    std::uint64_t offset = 0;  // scratch, io, io_ptr, input_u32
+    std::uint64_t offset = 0;  // scratch, io, io_ptr, io_u32, input_u32
     std::uint32_t value = 0;   // const
-    std::uint32_t bit = 0;     // flag
 };
 
 struct KernelDesc {
@@ -76,14 +76,14 @@ struct KernelDesc {
     // version 3 (launch layout 3, docs/design/model_json_v3.md of the npu_dsl repository): the kernel's Bind, word i + 1 is bind[i]
     std::uint64_t layout = 0;  // Bind word 0: the layout signature the ELF also carries
     std::uint64_t scratchBytes = 0;
-    std::vector<std::string> flags;  // the bits of step word 1 the kernel reads
     std::vector<BindEntry> bind;
 
     const ConfigField* configBind(const std::string& bind) const;
     const ParamDesc* ioBind(const std::string& bind) const;
-    // What a launch passes: version 2 the config block, the params, the status area; version 3 the six launch words.
+    // What a launch passes: version 2 the config block, the params, the status area; version 3 four addresses (the Bind, the
+    // Scratch, the session's State and Io).
     std::size_t launchParameters() const {
-        return bind.empty() ? params.size() + 2 : 6;
+        return bind.empty() ? params.size() + 2 : 4;
     }
 };
 
@@ -98,7 +98,9 @@ struct Arenas {
     std::uint64_t stateBytes = 0;
     std::vector<std::uint64_t> statePlace;  // per resource: its offset in State, kNoPlace for a weight or a const
     std::uint64_t ioBytes = 0;
-    std::map<std::string, IoRegion> io;  // inputs, logits, token_out, status, pointers
+    std::map<std::string, IoRegion> io;  // step, inputs, logits, token_out, status, pointers
+    // The u32 fields of the region step that the session writes before each launch (position, n_tokens, want_logits): offset in Io.
+    std::map<std::string, std::uint64_t> step;
     std::uint64_t scratchBytes = 0;
     // The u64 slots of the region `inputs`: the device address of the buffer of a model input (input_ids included), which
     // the session sizes to the request.

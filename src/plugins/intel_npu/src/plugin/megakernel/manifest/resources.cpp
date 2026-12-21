@@ -272,11 +272,11 @@ void parseArenas(Context& ctx) {
     spans.clear();
     for (const auto& r : object(key(io, "regions", "arenas.io"), "arenas.io.regions").items()) {
         const std::string rf = "arenas.io.regions." + r.key();
-        static const std::set<std::string> known{"inputs", "logits", "token_out", "status", "pointers"};
+        static const std::set<std::string> known{"step", "inputs", "logits", "token_out", "status", "pointers"};
         if (known.count(r.key()) == 0) {
-            bad(rf, "is not supported (inputs, logits, token_out, status, pointers are)");
+            bad(rf, "is not supported (step, inputs, logits, token_out, status, pointers are)");
         }
-        onlyKeys(r.value(), rf, {"offset", "bytes", "dtype"});
+        onlyKeys(r.value(), rf, {"offset", "bytes", "dtype", "fields"});
         IoRegion region;
         region.offset = u64(key(r.value(), "offset", rf), rf + ".offset");
         region.bytes = u64(key(r.value(), "bytes", rf), rf + ".bytes");
@@ -290,11 +290,23 @@ void parseArenas(Context& ctx) {
         if (r.key() == "token_out" && dtype != "u32") {
             bad(rf, "token_out must be u32");
         }
+        if (r.key() == "step") {
+            for (const auto& f : object(key(r.value(), "fields", rf), rf + ".fields").items()) {
+                static const std::set<std::string> fields{"position", "n_tokens", "want_logits"};
+                const auto at = u64(f.value(), rf + ".fields." + f.key());
+                if (fields.count(f.key()) == 0 || at % 4 != 0 || at + 4 > region.bytes) {
+                    bad(rf + ".fields." + f.key(), "is no u32 field of the step (position, n_tokens, want_logits) inside the region");
+                }
+                a.step[f.key()] = region.offset + at;
+            }
+        } else if (r.value().contains("fields")) {
+            bad(rf + ".fields", "only the region step has fields");
+        }
         a.io[r.key()] = region;
         spans.emplace_back(region.offset, region.bytes);
     }
     disjoint(spans, a.ioBytes, "arenas.io.regions");
-    for (const char* required : {"logits", "status"}) {
+    for (const char* required : {"logits", "status", "step"}) {
         if (a.io.count(required) == 0) {
             bad("arenas.io.regions", std::string("needs the region ") + required);
         }

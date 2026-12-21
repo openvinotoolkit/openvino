@@ -346,14 +346,6 @@ public:
         m_request->infer();
     }
 
-    void runWords(const std::vector<std::uint64_t>& words) override {
-        OPENVINO_ASSERT(words.size() <= launch_abi::kMaxParams, "Megakernel: too many launch words");
-        auto* list = static_cast<std::uint64_t*>(m_in->data());
-        list[0] = words.size();
-        std::copy(words.begin(), words.end(), list + 1);
-        m_request->infer();
-    }
-
 private:
     std::shared_ptr<NpuKernel> m_kernel;
     NpuDevice& m_device;

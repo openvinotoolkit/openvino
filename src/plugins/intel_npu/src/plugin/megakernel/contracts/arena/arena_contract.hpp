@@ -16,8 +16,8 @@
 
 namespace intel_npu::megakernel {
 
-// The contract of a version-3 manifest (launch layout 3): a launch is six words, the step (position, token count, flags)
-// and the addresses of the kernel's Bind, of the Scratch arena (both the package's) and of the session's State and Io.
+// The contract of a version-3 manifest (launch layout 3): a launch is four addresses, the kernel's Bind and the Scratch arena (both
+// the package's), the session's State and Io; the step (position, token count, want_logits) is written to the Io region step.
 // The session's memory is these two arenas, plus a buffer per model input that the region `inputs` of Io points at:
 // sized by the request, it grows when a request brings more tokens than it holds, so that a request of any length is
 // one launch. The tables live in the package: their weight words are device addresses, their state words offsets in State.
@@ -44,7 +44,7 @@ public:
     void verifyStatus(std::size_t kernel) const override;
     void readLogits(std::size_t kernel, float* logits, std::size_t count) const override;
 
-    // The session's arenas, the capacity (bytes) of the buffer of input `i` of Arenas::inputs, the last launch words.
+    // The session's arenas, the capacity (bytes) of the buffer of input `i` of Arenas::inputs, the parameters of the prepared launch.
     std::uint8_t* state() const {
         return m_state;
     }
@@ -54,12 +54,13 @@ public:
     std::uint64_t inputCapacity(std::size_t i) const {
         return m_inputs.at(i).second;
     }
-    const std::vector<std::uint64_t>& words() const {
-        return m_words;
+    const std::vector<void*>& params() const {
+        return m_params;
     }
 
 private:
     void writeSlot(std::uint64_t offset, const void* target);
+    void writeStep(const char* field, std::uint32_t value);
     void growInput(std::size_t i, std::uint64_t bytes);
 
     Package& m_package;
@@ -72,7 +73,7 @@ private:
     bool m_flatStateWithoutRing = false;
     std::vector<KvRing> m_rings;
     std::vector<std::pair<void*, std::uint64_t>> m_inputs;  // per Arenas::inputs: buffer and capacity
-    std::vector<std::uint64_t> m_words;                     // the launch words of the prepared step
+    std::vector<void*> m_params;                            // the four addresses of the prepared launch
 };
 
 }  // namespace intel_npu::megakernel

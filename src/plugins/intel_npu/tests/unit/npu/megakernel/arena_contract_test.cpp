@@ -21,8 +21,8 @@ namespace intel_npu::megakernel::test {
 namespace {
 
 // The one-table fixture as version 3: the same layers, weights and KV pages; the table's KV words are State offsets; a
-// const resource (4); State holds the two page directories; Io holds the ids slot, the logits and the status; the decode
-// kernel takes its token as the first u32 of the ids, the prefill kernel the ids buffer.
+// const resource (4); State holds the two page directories; Io holds the ids slot, the step, the logits and the status; the
+// decode kernel takes its token as the first u32 of the ids, the prefill kernel the ids buffer.
 std::string v3FixtureJson() {
     return R"({"format":"npudsl-model","version":3,"abi":"compiler_list_v2","name":"tiny","arch":"tiny",)"
            R"("target":{"device_key":"5010","tiles":1,"shaves_per_tile":2,"workers":2,"cmx_budget_bytes":65536,)"
@@ -34,17 +34,19 @@ std::string v3FixtureJson() {
            R"("pools":{"kv":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16}},)"
            R"("tables":{"table":{"words":10,"init":[[0,7],[5,7]],"relocs":[[1,"abs",0],[3,"state",1],[6,"abs",2],)"
            R"([8,"state",3]]}},"arenas":{"state":{"bytes":8192,"place":[[1,0],[3,4096]]},"io":{"bytes":192,)"
-           R"("regions":{"inputs":{"offset":0,"bytes":8},"logits":{"offset":64,"bytes":32,"dtype":"f32"},)"
+           R"("regions":{"inputs":{"offset":0,"bytes":8},)"
+           R"("step":{"offset":16,"bytes":16,"fields":{"position":0,"n_tokens":4,"want_logits":8}},)"
+           R"("logits":{"offset":64,"bytes":32,"dtype":"f32"},)"
            R"("status":{"offset":128,"bytes":32}}},"scratch":{"bytes":256}},)"
            R"("inputs":[{"port":"input_ids","dtype":"u32","row_bytes":4}],)"
            R"("kernels":{"decode":{"name":"decode","layout":"00000000000000a1","scratch_bytes":128,)"
-           R"("flags":["want_logits"],"bind":[{"tag":"abs","table":"table"},{"tag":"abs","global":"embed","bytes":64},)"
+           R"("bind":[{"tag":"abs","table":"table"},{"tag":"abs","global":"embed","bytes":64},)"
            R"({"tag":"scratch","offset":0},{"tag":"io","offset":64},{"tag":"abs","resource":4},)"
-           R"({"tag":"io","offset":128},{"tag":"const","value":2},{"tag":"position"},{"tag":"input_u32","offset":0},)"
-           R"({"tag":"flag","bit":0}]},"prefill":{"name":"prefill","layout":"00000000000000b2","scratch_bytes":256,)"
-           R"("flags":[],"bind":[{"tag":"abs","table":"table"},{"tag":"abs","global":"embed","bytes":64},)"
+           R"({"tag":"io","offset":128},{"tag":"const","value":2},{"tag":"io_u32","offset":16},{"tag":"input_u32","offset":0},)"
+           R"({"tag":"io_u32","offset":24}]},"prefill":{"name":"prefill","layout":"00000000000000b2","scratch_bytes":256,)"
+           R"("bind":[{"tag":"abs","table":"table"},{"tag":"abs","global":"embed","bytes":64},)"
            R"({"tag":"scratch","offset":128},{"tag":"io_ptr","offset":0},{"tag":"io","offset":64},)"
-           R"({"tag":"io","offset":128},{"tag":"const","value":2},{"tag":"n_tokens"},{"tag":"position"}]}},)"
+           R"({"tag":"io","offset":128},{"tag":"const","value":2},{"tag":"io_u32","offset":20},{"tag":"io_u32","offset":16}]}},)"
            R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,)"
            R"("layers":["layer_00.bin","layer_01.bin"]}})";
 }
@@ -84,7 +86,8 @@ TEST(MegakernelV3Manifest, ReadsTheArenasAndTheBind) {
     EXPECT_EQ(m.decode.layout, kV3DecodeLayout);
     EXPECT_EQ(m.decode.bind.size() + 1, kV3DecodeBindWords);
     EXPECT_EQ(m.prefill.bind.size() + 1, kV3PrefillBindWords);
-    EXPECT_EQ(m.decode.launchParameters(), 6u);
+    EXPECT_EQ(m.decode.launchParameters(), 4u);
+    EXPECT_EQ(m.arenas->step.at("n_tokens"), kV3StepOffset + 4);
     EXPECT_EQ(m.tables.at("table").addresses.size(), 2u);
     EXPECT_EQ(m.tables.at("table").stateRelocs.size(), 2u);
     EXPECT_EQ(m.globals.at("embed"), 64u);
@@ -126,8 +129,13 @@ INSTANTIATE_TEST_SUITE_P(
                 R"({"tag":"io","offset":72},{"tag":"abs","resource":4})", "is the start of no"},
         Refusal{"input_u32_not_ids", R"({"tag":"input_u32","offset":0})", R"({"tag":"input_u32","offset":8})",
                 "input_ids"},
-        Refusal{"unknown_tag", R"({"tag":"position"},{"tag":"input_u32")", R"({"tag":"step"},{"tag":"input_u32")",
+        Refusal{"unknown_tag", R"({"tag":"io_u32","offset":16},{"tag":"input_u32")", R"({"tag":"position"},{"tag":"input_u32")",
                 "unknown tag"},
+        Refusal{"io_u32_not_a_step_field", R"({"tag":"io_u32","offset":24}])", R"({"tag":"io_u32","offset":28}])",
+                "is no field of the region step"},
+        Refusal{"step_field_outside", R"("want_logits":8)", R"("want_logits":16)", "inside the region"},
+        Refusal{"no_step", R"("step":{"offset":16,"bytes":16,"fields":{"position":0,"n_tokens":4,"want_logits":8}},)", "",
+                "needs the region step"},
         Refusal{"bad_layout", R"("layout":"00000000000000a1")", R"("layout":"a1")", "16 lowercase hex"},
         Refusal{"resource_not_const", R"({"tag":"abs","resource":4})", R"({"tag":"abs","resource":0})",
                 "no const resource"},
@@ -136,7 +144,7 @@ INSTANTIATE_TEST_SUITE_P(
         Refusal{"scratch_past_kernel", R"({"tag":"scratch","offset":0})", R"({"tag":"scratch","offset":128})",
                 "scratch_bytes"},
         Refusal{"prefill_without_ids", R"({"tag":"io_ptr","offset":0},)", "", "does not take the model input"},
-        Refusal{"version2_keys", R"("flags":[],)", R"("flags":[],"params":[],)", "belongs to version 2"}),
+        Refusal{"version2_keys", R"("scratch_bytes":256,)", R"("scratch_bytes":256,"params":[],)", "belongs to version 2"}),
     [](const ::testing::TestParamInfo<Refusal>& info) {
         return std::string(info.param.name);
     });
@@ -162,14 +170,14 @@ TEST(MegakernelV3Package, WritesTheBindAndTheTablesOnce) {
     EXPECT_EQ(ones[0], 15360u);
     EXPECT_EQ(ones[3], 15360u);
     EXPECT_EQ(bind[6], kV3StatusOffset | 3u);
-    EXPECT_EQ(bind[7], 2u << 3);  // const 2
-    EXPECT_EQ(bind[8], 1u);       // position
-    EXPECT_EQ(bind[9], kV3InputsOffset | 4u);
-    EXPECT_EQ(bind[10], 3u);  // flag bit 0
+    EXPECT_EQ(bind[7], 2u << 3);                           // const 2
+    EXPECT_EQ(bind[8], (kV3StepOffset << 3) | 1u);         // io_u32: the step's position
+    EXPECT_EQ(bind[9], (kV3InputsOffset << 3) | 2u);       // input_u32: the first id
+    EXPECT_EQ(bind[10], ((kV3StepOffset + 8) << 3) | 1u);  // io_u32: want_logits
     const auto* prefill = static_cast<const std::uint64_t*>(package.bind(1));
     EXPECT_EQ(prefill[0], kV3PrefillLayout);
-    EXPECT_EQ(prefill[4], kV3InputsOffset | 4u);  // io_ptr
-    EXPECT_EQ(prefill[8], 2u);                    // n_tokens
+    EXPECT_EQ(prefill[4], kV3InputsOffset | 4u);                 // io_ptr
+    EXPECT_EQ(prefill[8], ((kV3StepOffset + 4) << 3) | 1u);      // io_u32: n_tokens
 }
 
 TEST(MegakernelV3Package, RefusesAKernelOfAnotherLayout) {
@@ -199,7 +207,7 @@ TEST(MegakernelV3Package, RefusesAKernelOfAnotherLayout) {
     }
 }
 
-TEST(MegakernelV3Session, LaunchesWithSixWords) {
+TEST(MegakernelV3Session, LaunchesWithFourAddressesAndTheStepInIo) {
     const auto dir = v3Package();
     const auto loaded = load(*dir);
     auto& device = *loaded.device;
@@ -213,23 +221,22 @@ TEST(MegakernelV3Session, LaunchesWithSixWords) {
     ASSERT_EQ(device.launches.size(), 2u);
     const auto& p = device.launches[0];
     EXPECT_EQ(p.kernel, "prefill");
-    ASSERT_EQ(p.words.size(), launch_words::kLaunchWords);
-    EXPECT_EQ(p.words[0], 5ull << 32);  // position 0, 5 tokens
-    EXPECT_EQ(p.words[1], 1u);  // want_logits
-    EXPECT_EQ(p.words[2], device.deviceAddress(loaded.package->bind(1)));
-    EXPECT_EQ(p.words[3], device.deviceAddress(loaded.package->scratchArena()));
+    ASSERT_EQ(p.params.size(), 4u);
+    EXPECT_EQ(p.params[0], loaded.package->bind(1));
+    EXPECT_EQ(p.params[1], loaded.package->scratchArena());
+    EXPECT_EQ(p.step, (std::vector<std::uint32_t>{0, 5, 1}));  // position, n_tokens, want_logits
     EXPECT_EQ(p.tokens, prompt);
     EXPECT_EQ(p.bind[0], kV3PrefillLayout);
     const auto& d = device.launches[1];
     EXPECT_EQ(d.kernel, "decode");
-    EXPECT_EQ(d.words[0], 5u | (1ull << 32));  // position 5, 1 token
-    EXPECT_EQ(d.words[4], p.words[4]);  // the same State and Io
-    EXPECT_EQ(d.words[5], p.words[5]);
+    EXPECT_EQ(d.step, (std::vector<std::uint32_t>{5, 1, 1}));
+    EXPECT_EQ(d.params[2], p.params[2]);  // the same State and Io
+    EXPECT_EQ(d.params[3], p.params[3]);
     EXPECT_EQ(d.tokens, std::vector<std::uint32_t>{next});
     EXPECT_EQ(logits, device.logits);
 
     // The page directories in State point at the pages of positions 0..5: two pages of each layer.
-    const std::uint8_t* state = device.hostPointer(d.words[4]);
+    const auto* state = static_cast<const std::uint8_t*>(d.params[2]);
     for (const std::uint64_t place : {0u, 4096u}) {
         const auto* dir0 = reinterpret_cast<const std::uint32_t*>(state + place);
         EXPECT_NE(dir0[0] | (std::uint64_t(dir0[1]) << 32), 0u);
@@ -266,9 +273,9 @@ std::string v3InputFixtureJson() {
                         R"("inputs":[{"port":"input_ids","dtype":"u32","row_bytes":4}])",
                         R"("inputs":[{"port":"input_ids","dtype":"u32","row_bytes":4},)"
                         R"({"port":"per_layer_inputs","dtype":"f16","row_bytes":6}])");
-    json = replaceFirst(json, R"({"tag":"flag","bit":0}])", R"({"tag":"flag","bit":0},{"tag":"io_ptr","offset":8}])");
-    json = replaceFirst(json, R"({"tag":"position"}]})", R"({"tag":"position"},{"tag":"io_ptr","offset":8},)"
-                                                         R"({"tag":"abs","table":"tab2"}]})");
+    json = replaceFirst(json, R"({"tag":"io_u32","offset":24}])", R"({"tag":"io_u32","offset":24},{"tag":"io_ptr","offset":8}])");
+    json = replaceFirst(json, R"({"tag":"io_u32","offset":16}]})", R"({"tag":"io_u32","offset":16},{"tag":"io_ptr","offset":8},)"
+                                                                  R"({"tag":"abs","table":"tab2"}]})");
     return json;
 }
 
@@ -290,7 +297,7 @@ TEST(MegakernelV3Session, GrowsAnInputBufferToTheRequest) {
     session.eval(input, 12, 0, logits.data());  // 72 bytes of rows: more than the first buffer (64)
     EXPECT_EQ(device.liveAllocations(), before + 2);  // a run of 3 pages per layer; the input buffer replaced, not added
 
-    const std::uint8_t* io = device.hostPointer(device.launches.back().words[5]);
+    const auto* io = static_cast<const std::uint8_t*>(device.launches.back().params[3]);
     const std::uint8_t* buffer = device.hostPointer(u64At(io + 8));
     EXPECT_EQ(std::vector<std::uint8_t>(buffer, buffer + rows.size()), rows);
 }
@@ -306,7 +313,7 @@ TEST(MegakernelV3Session, ResetZeroesTheStateButKeepsThePages) {
     input.rows.push_back(rows.data());
     std::vector<float> logits(kVocab);
     session.eval(input, 2, 0, logits.data());
-    std::uint8_t* state = device.hostPointer(device.launches.back().words[4]);
+    auto* state = static_cast<std::uint8_t*>(device.launches.back().params[2]);
     std::memset(state + 6144, 0x5A, 16);  // what a kernel left in h
     const auto page = u64At(state);
     EXPECT_FALSE(session.canRewindTo(1));  // h is not paged and no ring

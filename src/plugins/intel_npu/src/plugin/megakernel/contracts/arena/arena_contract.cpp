@@ -71,7 +71,7 @@ ArenaContract::ArenaContract(Package& package, const Allocate& allocate) : m_pac
         }
         throw;
     }
-    m_words.assign(launch_words::kLaunchWords, 0);
+    m_params.assign(launch_words::kLaunchParameters, nullptr);
 }
 
 ArenaContract::~ArenaContract() {
@@ -88,6 +88,14 @@ ArenaContract::~ArenaContract() {
 void ArenaContract::writeSlot(std::uint64_t offset, const void* target) {
     const std::uint64_t address = m_package.device().deviceAddress(target);
     std::memcpy(m_io + offset, &address, sizeof(address));
+}
+
+void ArenaContract::writeStep(const char* field, std::uint32_t value) {
+    const auto& step = m_package.manifest().arenas->step;
+    const auto it = step.find(field);
+    if (it != step.end()) {
+        std::memcpy(m_io + it->second, &value, sizeof(value));
+    }
 }
 
 // The buffer of input `i` holds at least `bytes`: a larger one replaces it (no launch is running: the session launches one
@@ -159,17 +167,14 @@ void ArenaContract::prepare(std::size_t kernel, const StepInput& input, std::siz
         growInput(i, bytes);
         std::memcpy(m_inputs[i].first, source, static_cast<std::size_t>(bytes));
     }
-    auto& device = m_package.device();
-    m_words[launch_words::kStep] = launch_words::stepWord(pos, n);
-    m_words[launch_words::kFlags] = wantLogits ? launch_words::kWantLogits : 0;
-    m_words[launch_words::kBind] = device.deviceAddress(m_package.bind(kernel));
-    m_words[launch_words::kScratch] = device.deviceAddress(m_package.scratchArena());
-    m_words[launch_words::kState] = device.deviceAddress(m_state);
-    m_words[launch_words::kIo] = device.deviceAddress(m_io);
+    writeStep("position", static_cast<std::uint32_t>(pos));
+    writeStep("n_tokens", static_cast<std::uint32_t>(n));
+    writeStep("want_logits", wantLogits ? 1u : 0u);
+    m_params = {m_package.bind(kernel), m_package.scratchArena(), m_state, m_io};
 }
 
 void ArenaContract::launch(std::size_t, GraphLaunch& launch) {
-    launch.runWords(m_words);
+    launch.run(m_params);
 }
 
 void ArenaContract::armStatus(std::size_t) {

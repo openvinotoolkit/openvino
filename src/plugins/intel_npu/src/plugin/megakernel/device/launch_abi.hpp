@@ -16,8 +16,8 @@ namespace intel_npu::megakernel::launch_abi {
 // compiler gives for one faults), so the config block, the layer table, the io buffers and the status area stay
 // allocations of the device that the kernel reads and writes directly, and their addresses go in the list.
 inline constexpr char kTag[] = "npudsl-launch-abi:compiler_list_v1";  // inside every ELF of this ABI
-// "compiler_list_v2": the same list, read by a kernel of launch layout 3 (model.json version 3): six launch words, the
-// list holds them as they are (step words, then the addresses of the Bind and of the Scratch, State and Io arenas).
+// "compiler_list_v2": the same list, read by a kernel of launch layout 3 (model.json version 3): four addresses, the kernel's Bind,
+// the Scratch arena, the session's State and Io.
 inline constexpr char kTagV2[] = "npudsl-launch-abi:compiler_list_v2";
 inline constexpr std::size_t kMaxParams = 128;
 

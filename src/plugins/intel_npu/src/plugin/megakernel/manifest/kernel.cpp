@@ -362,12 +362,9 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
     if (k.scratchBytes > a.scratchBytes) {
         bad(field + ".scratch_bytes", "passes arenas.scratch.bytes");
     }
-    for (const auto& f : array(key(v, "flags", field), field + ".flags")) {
-        const auto flag = text(f, field + ".flags");
-        if (flag != "want_logits") {
-            bad(field + ".flags", "unknown flag \"" + flag + "\"");
-        }
-        k.flags.push_back(flag);
+    std::map<std::uint64_t, std::string> stepAt;
+    for (const auto& f : a.step) {
+        stepAt[f.second] = f.first;
     }
     std::map<std::uint64_t, std::string> regionAt;
     for (const auto& r : a.io) {
@@ -438,8 +435,14 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
             b.tag = BindTag::Io;
             b.offset = offset();
             const auto r = regionAt.find(b.offset);
-            if (r == regionAt.end() || r->second == "inputs" || r->second == "pointers") {
+            if (r == regionAt.end() || r->second == "inputs" || r->second == "pointers" || r->second == "step") {
                 bad(bf, "is the start of no logits, token_out or status region");
+            }
+        } else if (tag == "io_u32") {
+            b.tag = BindTag::IoU32;
+            b.offset = u64(key(e, "offset", bf), bf + ".offset");
+            if (stepAt.count(b.offset) == 0) {
+                bad(bf, "is no field of the region step");
             }
         } else if (tag == "io_ptr" || tag == "input_u32") {
             b.tag = tag == "io_ptr" ? BindTag::IoPtr : BindTag::InputU32;
@@ -454,16 +457,6 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
             if (b.value >= (1u << 29)) {
                 bad(bf + ".value", "a const field is at most 2^29 - 1 (the word's 3 tag bits)");
             }
-        } else if (tag == "position") {
-            b.tag = BindTag::Position;
-        } else if (tag == "n_tokens") {
-            b.tag = BindTag::NTokens;
-        } else if (tag == "flag") {
-            b.tag = BindTag::Flag;
-            b.bit = u32(key(e, "bit", bf), bf + ".bit");
-            if (b.bit != 0) {
-                bad(bf + ".bit", "only bit 0 (want_logits) is defined");
-            }
         } else {
             bad(bf + ".tag", "unknown tag \"" + tag + "\"");
         }
@@ -474,8 +467,9 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
             return b.tag == tag && b.offset == offset;
         });
     };
-    if (count(BindTag::Position, 0) != 1) {
-        bad(field + ".bind", "needs one position entry");
+    const auto position = a.step.find("position");
+    if (position == a.step.end() || count(BindTag::IoU32, position->second) != 1) {
+        bad(field + ".bind", "needs the step's position once");
     }
     if (count(BindTag::Io, a.io.at("logits").offset) == 0) {
         bad(field + ".bind", "needs the logits io");
@@ -537,10 +531,9 @@ void parseKernelsV3(Context& ctx) {
             bad("kernels.prefill", "does not take the model input " + in.port);
         }
     }
-    if (std::none_of(m.prefill.bind.begin(), m.prefill.bind.end(), [](const BindEntry& b) {
-            return b.tag == BindTag::NTokens;
-        })) {
-        bad("kernels.prefill.bind", "needs an n_tokens entry");
+    const auto nTokens = a.step.find("n_tokens");
+    if (nTokens == a.step.end() || !takes(m.prefill, BindTag::IoU32, nTokens->second)) {
+        bad("kernels.prefill.bind", "needs the step's n_tokens");
     }
     if (!m.inputs.empty() && m.longRope) {
         bad("pipeline.long_rope", "is not supported with model inputs beside input_ids (the session replays the token ids)");
