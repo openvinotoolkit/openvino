@@ -1648,6 +1648,10 @@ KERNEL(sdpa_opt)(
     __local SOFTMAX_ACCUMULATOR_TYPE slm_max_val_cur[TARGET_SEQ_LEN_BLOCK_SIZE];
 #endif
 
+#if !defined(V_HEAD_SIZE_LEFTOVER)
+    __local SOFTMAX_ACCUMULATOR_TYPE slm_output_acc[TARGET_SEQ_LEN_BLOCK_SIZE * V_HEAD_SIZE * SG_SCALE_FACTOR];
+#endif
+
 #ifdef HAS_TOKEN_TYPE_IDS
     // NOTE: if allocation of reduce_buffer causes SLM spill, 
     // we can reuse any other big enough allocated buffer.
@@ -1875,7 +1879,9 @@ KERNEL(sdpa_opt)(
     }
 
     // Q*K calculation loop
+#if defined(V_HEAD_SIZE_LEFTOVER)
     MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) output_acc = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+#endif
 
 #if defined(V_HEAD_STRIDED) && (IS_INT4_COMPRESSED || defined(BEAM_TABLE_TYPE))
     const uint value_lane_offset = FUNC_CALL(get_value_lane_offset)(OPTIONAL_SHAPE_INFO_TENSOR sglid);
@@ -2945,6 +2951,7 @@ KERNEL(sdpa_opt)(
             // and sub_group_broadcast(scale_*_lane, seq_idx) never use dynamic vector/lane indices
             // (preventing Xe-LP / IGC 24.05 miscompilation and reducing register spills).
             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
+#if defined(V_HEAD_SIZE_LEFTOVER)
 #if IS_FLASHATTEN_V2
                 if (start_partition_idx > 0) {
                     output_acc[seq_idx] = output_acc[seq_idx] * slm_update_factor[seq_idx] + acc_output_res[seq_idx];
@@ -2955,12 +2962,38 @@ KERNEL(sdpa_opt)(
                 output_acc[seq_idx] = output_acc[seq_idx] * sub_group_broadcast(scale_prev_lane, seq_idx) +
                                       acc_output_res[seq_idx] * sub_group_broadcast(scale_cur_lane, seq_idx);
 #endif
+#else
+                const uint output_acc_idx = seq_idx * V_HEAD_SIZE * SG_SCALE_FACTOR + get_local_id(2);
+                SOFTMAX_ACCUMULATOR_TYPE merged_output;
+#if IS_FLASHATTEN_V2
+                if (start_partition_idx > 0) {
+                    merged_output = slm_output_acc[output_acc_idx] * slm_update_factor[seq_idx] + acc_output_res[seq_idx];
+                } else {
+                    merged_output = acc_output_res[seq_idx];
+                }
+#else
+                if (start_partition_idx > 0) {
+                    merged_output = slm_output_acc[output_acc_idx] * sub_group_broadcast(scale_prev_lane, seq_idx) +
+                                    acc_output_res[seq_idx] * sub_group_broadcast(scale_cur_lane, seq_idx);
+                } else {
+                    merged_output = acc_output_res[seq_idx] * sub_group_broadcast(scale_cur_lane, seq_idx);
+                }
+#endif
+                slm_output_acc[output_acc_idx] = merged_output;
+#endif
             }
 
             // protect slm_qk_vals as it is read in w*v stage and written in next round q*k stage (or final SG reduction).
             barrier(CLK_LOCAL_MEM_FENCE);
         } /* end of QK*V calculation */
     } /* end of iter over source sequence length */
+
+#if !defined(V_HEAD_SIZE_LEFTOVER)
+    MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) output_acc;
+    unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
+        output_acc[seq_idx] = slm_output_acc[seq_idx * V_HEAD_SIZE * SG_SCALE_FACTOR + get_local_id(2)];
+    }
+#endif
 
 #if HAS_SINK_INPUT
     // Apply attention sink after all KV partitions are processed.
