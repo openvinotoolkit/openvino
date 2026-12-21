@@ -24,7 +24,7 @@ namespace intel_npu {
 
 CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                              const std::shared_ptr<const ov::IPlugin>& plugin,
-                             const std::shared_ptr<IDevice>& device,
+                             const std::shared_ptr<IEngineDevice>& device,
                              const std::shared_ptr<IGraph>& graph,
                              const Config& config,
                              const ov::AnyMap& properties,
