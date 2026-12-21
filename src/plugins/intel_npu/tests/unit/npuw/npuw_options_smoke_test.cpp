@@ -236,4 +236,15 @@ TEST(NPUWConfigOptionsSmokeTest, ScoringTagsSurviveConfigStringRoundTrip) {
     EXPECT_TRUE(restored.get<::intel_npu::NPUW_TEXT_EMBED>());
 }
 
+TEST(NPUWConfigOptionsSmokeTest, BagelEnableOptionIsCached) {
+    bool found = false;
+    ::intel_npu::for_each_cached_npuw_option([&](auto tag) {
+        using Opt = typename decltype(tag)::type;
+        if (std::string(Opt::key()) == "NPUW_BAGEL") {
+            found = true;
+        }
+    });
+    EXPECT_TRUE(found);
+}
+
 }  // namespace

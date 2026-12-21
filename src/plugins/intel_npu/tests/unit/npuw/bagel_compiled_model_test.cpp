@@ -392,12 +392,30 @@ TEST_F(BagelCompiledModelTest, PropertiesThatCannotChangeAfterCompilationAreReje
 }
 
 TEST_F(BagelCompiledModelTest, ModelPriorityCanChangeAndReachesVariantsCompiledLater) {
+    struct PriorityPlugin final : NullPlugin {
+        ov::Any get_property(const std::string& name, const ov::AnyMap&) const override {
+            if (name == ov::hint::model_priority.name()) {
+                return ov::hint::Priority::MEDIUM;
+            }
+            return {};
+        }
+    };
     RecordingFactory recorder;
-    const auto compiled = create_compiled_model(make_lm_model(), {}, recorder);
+    const auto compiled = std::make_unique<ov::npuw::BagelCompiledModel>(make_lm_model(),
+                                                                         std::make_shared<PriorityPlugin>(),
+                                                                         base_props(),
+                                                                         recorder.make_factory());
     const auto priority = ov::hint::model_priority.name();
+
+    const auto supported = compiled->get_property(ov::supported_properties.name()).as<std::vector<ov::PropertyName>>();
+    const auto it = std::find(supported.begin(), supported.end(), priority);
+    ASSERT_NE(it, supported.end());
+    EXPECT_TRUE(it->is_mutable());
+    EXPECT_EQ(compiled->get_property(priority).as<ov::hint::Priority>(), ov::hint::Priority::MEDIUM);
 
     compiled->lm_variant({4, 1, 4});
     ASSERT_NO_THROW(compiled->set_property({{priority, ov::hint::Priority::LOW}}));
+    EXPECT_EQ(compiled->get_property(priority).as<ov::hint::Priority>(), ov::hint::Priority::LOW);
     compiled->lm_variant({8, 1, 4});
 
     ASSERT_EQ(recorder.calls().size(), 2u);

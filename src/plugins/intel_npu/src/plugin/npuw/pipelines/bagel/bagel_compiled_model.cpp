@@ -477,6 +477,8 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::lm_variant(const LMK
             shape[0] = S;
         } else if (is("attention_mask")) {
             shape[2] = S;
+            OPENVINO_ASSERT(S >= 0 && P >= 0 && P <= std::numeric_limits<int64_t>::max() - S,
+                            "NPUW_BAGEL: combined KV and sequence buckets exceed the int64 shape range");
             shape[3] = P + S;
         } else if (bagel::port_has_prefix(in, "past_key_values.")) {
             shape[2] = P;
@@ -576,7 +578,17 @@ ov::Any ov::npuw::BagelCompiledModel::get_property(const std::string& name) cons
             ov::model_name,
             ov::optimal_number_of_infer_requests,
             ov::supported_properties,
+            ov::PropertyName(ov::hint::model_priority.name(), ov::PropertyMutability::RW),
             ov::PropertyName(ov::intel_npu::npuw::bagel::kv_buckets.name(), ov::PropertyMutability::RW)};
+    }
+    if (name == ov::hint::model_priority.name()) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (auto it = m_inner_props.find(name); it != m_inner_props.end()) {
+                return it->second.as<ov::hint::Priority>();
+            }
+        }
+        return get_plugin()->get_property(name, ov::AnyMap{});
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     if (name == ov::intel_npu::npuw::bagel::kv_buckets.name()) {
