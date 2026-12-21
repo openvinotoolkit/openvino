@@ -114,11 +114,29 @@
 // into an f16 zp would round the writer's non-integer zp). u4 is the same idea one size down:
 //     as_half(0x6400 | n) == 1024.0 + n   exactly, for every nibble n
 // and K's adjacent nibble order (channels 2b, 2b+1 in byte b) is the (2i, 2i+1) pairing a VNNI dword wants.
-#if IS_KV_U4
+#if IS_KV_FP8
+// e4m3 cache (docs/sdpa_ocl.md, "FP8 KV cache"): native e4m3 -> f16 converts, no bias, no zero point. K has a per-token
+// f32 dequant scale; V has the static scale 1 and is read through the block-read paths only (the host refuses the rest).
+half4 __attribute__((overloadable)) __builtin_spirv_ConvertE4M3ToFP16EXT(char4);
+half16 __attribute__((overloadable)) __builtin_spirv_ConvertE4M3ToFP16EXT(char16);
+#    if V_COMP_IN_SLM || V_PAGE_1D || V_TWIN_PAIR || !USE_2D_BLOCK_IO_V || IS_KEY_BY_CHANNEL
+#        error "sdpa_ocl_decode.cl: an e4m3 cache is BY_TOKEN and read by the block-read V path only"
+#    endif
+#    define K_WIDEN_BIAS 0.0f
+#    define K_WIDEN_DWORDS(dst, src, tiles)                                                          \
+    unroll_for(uint u = 0; u < (tiles); ++u) {                                                       \
+        unroll_for(uint j = 0; j < DPAS_K / 4; ++j) {                                                \
+            const half4 h_ = __builtin_spirv_ConvertE4M3ToFP16EXT(as_char4((uint)(src)));             \
+            (dst)[j * 2 + 0] = as_int(h_.lo);                                                        \
+            (dst)[j * 2 + 1] = as_int(h_.hi);                                                        \
+        }                                                                                            \
+    }
+#elif IS_KV_U4
 #    define K_WIDEN_BIAS 1024.0f
 #else
 #    define K_WIDEN_BIAS 1152.0f
 #endif
+#if !IS_KV_FP8
 #define K_WIDEN_DWORDS(dst, src, tiles)                                                              \
     unroll_for(uint u = 0; u < (tiles); ++u) {                                                       \
         unroll_for(uint j = 0; j < DPAS_K / 4; ++j) {                                                \
@@ -127,6 +145,7 @@
             (dst)[j * 2 + 1] = as_int((((w_ >> 16) & 0x000000FFu) | ((w_ >> 8) & 0x00FF0000u)) ^ 0x64806480u); \
         }                                                                                            \
     }
+#endif  // !IS_KV_FP8
 // DPAS_K / 8 source dwords per tile (8 head dims each), 4 output dwords per source dword.
 #define K_WIDEN_U4_DWORDS(dst, src, tiles)                                                           \
     unroll_for(uint u = 0; u < (tiles); ++u) {                                                       \
@@ -223,7 +242,12 @@
 // 2D block prefetch of V, PREFETCH_DIST chunks ahead (V only); 0 disables it.
 #define USE_PREFETCH_V (PREFETCH_DIST > 0)
 
-#if IS_KV_COMPRESSED
+#if IS_KV_FP8
+// The 256 bytes of the VNNI-blocked column block the read below takes: a 4-row x 64-byte surface.
+#    define PREFETCH_V_TILE(page_off, value_tile)                                                                 \
+        intel_sub_group_2d_block_prefetch_32b_4r16x1c(                                                            \
+            (__global void*)(value_cache + (page_off) + (V_TILE_COL(value_tile) / SUBGROUP_SIZE) * 256), 64, 4, 64, (int2)(0, 0))
+#elif IS_KV_COMPRESSED
 // Matches the 8-bit VNNI-transform read below. x is in elements (bytes here), and a multiple of SUBGROUP_SIZE satisfies
 // the "multiple of four for 8-bit data" rule on coord.x. For u4, tiles cd and cd + V_READS prefetch the same line.
 #    define PREFETCH_V_TILE(page_off, value_tile)                                                  \
@@ -376,9 +400,13 @@ KERNEL(sdpa_ocl_decode)(
     const __global INPUT0_TYPE* query,
     const __global INPUT1_TYPE* key_cache,
     const __global INPUT2_TYPE* value_cache,
+#if PA_DEVICE_META
+    const __global int* meta,
+#else
     const __global INPUT3_TYPE* past_lens,
     const __global INPUT4_TYPE* block_indices,
     const __global INPUT5_TYPE* block_indices_begins,
+#endif
 #if HAS_SCALE_INPUT
     const __global SCALE_INPUT_TYPE* scale,
 #endif
@@ -389,6 +417,13 @@ KERNEL(sdpa_ocl_decode)(
     __global SOFTMAX_ACCUMULATOR_TYPE* exp_sums,
     __global SOFTMAX_ACCUMULATOR_TYPE* max_logits,
     __global OUTPUT_TYPE* tmp_out) {
+#if PA_DEVICE_META
+    // Device copy of the subsequence metadata (paged_attention_opt.cpp, fp8_meta_ints()): the inputs it comes from may sit in
+    // host memory.
+    const __global int* past_lens = meta + meta[1];
+    const __global int* block_indices_begins = meta + meta[2];
+    const __global int* block_indices = meta + meta[3];
+#endif
     // Inputs / outputs (same shapes pa_sdpa_opt documents):
     //   query:       [sequences_num, HEADS_NUM * K_HEAD_SIZE]  (+ optional feature padding)
     //   key_cache:   [num_blocks, KV_HEADS_NUM, PAGED_ATTENTION_BLOCK_SIZE, K_HEAD_SIZE]
@@ -492,7 +527,7 @@ KERNEL(sdpa_ocl_decode)(
     barrier(CLK_LOCAL_MEM_FENCE);
 #endif
 
-#if IS_KV_COMPRESSED && !IS_KEY_BY_CHANNEL
+#if IS_KV_COMPRESSED && !IS_KEY_BY_CHANNEL && !IS_KV_FP8
     // sum_d Q[d], in float: the BY_TOKEN K zero point's whole contribution to a score is zp[key] * sum_d Q[d] (identity
     // at the top). BY_CHANNEL's correction (k_corr below) subsumes it.
     SOFTMAX_ACCUMULATOR_TYPE q_sum[Q_PER_WG];
@@ -601,6 +636,12 @@ KERNEL(sdpa_ocl_decode)(
             }
             k_corr[g][m] = sub_group_reduce_add(acc);
         }
+    }
+#    elif IS_KV_FP8
+    // Per-key f32 dequant scale (lane == the key's token within its page); no zero point.
+    float k_scf[KEY_GROUPS];
+    unroll_for(uint g = 0; g < KEY_GROUPS; ++g) {
+        k_scf[g] = ((const __global float*)(key_cache + k_page_off[g] + K_COMP_OFF))[lane];
     }
 #    else
     // Per-key scale and zero point, one 16-lane f16 load each per page; lane == the key's token within its page (a key
@@ -757,6 +798,13 @@ KERNEL(sdpa_ocl_decode)(
 #    else
             QV(s[g], m) -= k_corr[g][m];
 #    endif
+        }
+    }
+#elif IS_KV_FP8
+    // The per-key scale factors out of the dot product (lane == key).
+    unroll_for(uint g = 0; g < KEY_GROUPS; ++g) {
+        unroll_for(uint m = 0; m < Q_PER_WG; ++m) {
+            QV(s[g], m) = k_scf[g] * QV(s[g], m);
         }
     }
 #elif IS_KV_COMPRESSED
@@ -1057,6 +1105,11 @@ KERNEL(sdpa_ocl_decode)(
 #if V_COMP_IN_SLM
             // Already scaled when slm_p was written; the zp comes from the same staging.
             const MAKE_VECTOR_TYPE(INPUT0_TYPE, DPAS_K) vzp = vload16(0, slm_vzp + chunk * SUBGROUP_SIZE);
+#elif IS_KV_FP8
+            // Static V scale 1, no zp. A key at/past seq_len was never written and its byte may be an e4m3 NaN (0 * NaN is NaN
+            // in the DPAS), so those keys' bytes are zeroed after the read: v_keys is how many of the chunk's keys are real.
+            const int v_keys = clamp((int)seq_len - (int)(swa_start_token + partition_idx * SEQ_LEN_PARTITION_SIZE + chunk * SUBGROUP_SIZE),
+                                     0, SUBGROUP_SIZE);
 #elif IS_KV_COMPRESSED
             // Per-key scale and zp of this chunk's page (lane == the key's token). The scale is folded into the
             // PROBABILITIES (lane == key), not into the softmax denominator: inv_l divides by sum(P). A key at/past
@@ -1080,7 +1133,16 @@ KERNEL(sdpa_ocl_decode)(
 #endif
 
             int8 vb;
-#if USE_2D_BLOCK_IO_V
+#if IS_KV_FP8
+            // VNNI-blocked e4m3 page (pa_kv_cache_update_ref.cl): column block V_TILE_COL(cd) / 16 is 256 contiguous bytes,
+            // dword u of lane c = keys 4u .. 4u + 3 of that column; keep the bytes of real keys only.
+            uint4 vq = intel_sub_group_block_read4((const __global uint*)(value_cache + v_page_off) + (V_TILE_COL(cd) / SUBGROUP_SIZE) * 64);
+            unroll_for(uint u = 0; u < 4; ++u) {
+                const int real = v_keys - 4 * (int)u;
+                vq[u] &= real >= 4 ? 0xFFFFFFFFu : (real <= 0 ? 0u : (0xFFFFFFFFu >> (8 * (4 - real))));
+            }
+            vb = as_int8(__builtin_spirv_ConvertE4M3ToFP16EXT(as_char16(vq)));
+#elif USE_2D_BLOCK_IO_V
     #if IS_KV_COMPRESSED
             // 8-bit VNNI transform: lane == head dim, each uint packing 4 consecutive keys as bytes. The builtin exists
             // only in 32-row form; the height stops it at the page and rows past it read as 0, leaving uints 0..3 as the

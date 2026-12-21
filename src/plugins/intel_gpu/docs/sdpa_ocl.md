@@ -512,6 +512,157 @@ The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch 
   16 rows.
 - `sdpa_ocl_decode` checks its pages with the strict `% 64` rule (`block2d_surface_ok()`).
 
+## FP8 KV cache
+
+`KV_CACHE_PRECISION` `f8e4m3` with the PA backend, on devices where `paged_attention::fp8_kv_cache_supported()` holds
+(native e4m3 DPAS and conversions). The execution config forces BY_TOKEN for both caches and rejects `f8e5m2`.
+
+Every stage is fp8-specific:
+
+- `kv_cache_update` (`pa_kv_cache_update_ref.cl`, `IS_KV_FP8`) writes the pages.
+- `sdpa_ocl_fp8.cl` runs PREFILL and MIXED. It reads every key, old or new, from the pages the writer has just filled.
+- `sdpa_ocl_decode.cl` (`IS_KV_FP8`) runs GENERATE, followed by the usual single-token finalization.
+
+Not supported: scores outputs, score aggregation, sinks, alibi, rotation, XAttention, adaptive RKV and qq_bias. Head sizes
+are 64, 128, 256 and 512 with k == v. `add_fp8_kv_stages()` asserts all of this. Sliding windows, image groups
+(`token_type_ids`) and layers that read another layer's cache (`write_kv_cache` false, gemma-4's KV-shared layers) are
+supported:
+
+- A KV-shared layer has the source layer's cache inputs, and `execute()` skips its `kv_cache_update`. Its PREFILL and
+  MIXED read the pages the source layer has just written, as for any other key.
+
+### Page format
+
+| Cache | Data | Comp region |
+|---|---|---|
+| K | token-major e4m3 rows, `[16][h]` | f32 dequant scale per token at `[t]` (4 bytes per token) |
+| V | VNNI-blocked e4m3 | unused; the 4 bytes per token keep the K page geometry |
+
+- The page is the i8 BY_TOKEN page: `16 * (h + 4)` bytes.
+- K is quantized per token:
+  - multiplier `m = f16(min(448 / amax, 65504))`;
+  - codes `e4m3(f16(x * m))`;
+  - dequant `1 / m`, or 0 for an all-zero row.
+- V has the static scale 1 and uses the saturating convert.
+- VNNI-blocked V: head dim `j` of token `t` sits at `(j / 16) * 256 + (t / 4) * 64 + (j % 16) * 4 + t % 4`.
+  - One 1D block read of a 16-column block then gives `lane = column`, dword `u` = tokens `4u .. 4u + 3`, which is the
+    e4m3 DPAS B operand.
+  - Why not the token-major V page: the only 8-bit VNNI transform read is 32 rows high, so on a 16-token page half of
+    every message falls outside the surface. Out-of-bounds rows are not free; they cost more than in-bounds rows.
+
+### Device metadata (`PA_DEVICE_META`)
+
+- Why: the PA metadata inputs (block indices, past lens, subsequence begins, block index begins) can live in USM host
+  memory. That is the case when the application fills them through the plugin's own input tensors. Every kernel load
+  of them then crosses the bus.
+- What: the fp8 impl copies them, once per execute, into one device buffer, and every fp8 kernel reads only that buffer.
+  - The buffer also carries the `sdpa_ocl_fp8` query-block pairs, the `kv_cache_update` block distribution and the
+    `token_type_ids` of the query tokens.
+  - Layout: 9 offsets and the `token_type_ids` count (0 when there are none or the tensor is empty), then the arrays
+    (`fp8_meta_ints()` in `paged_attention_opt.cpp`).
+- Where: the fp8 impl has the same internal buffers in every stage, so every stage finds the metadata at the same index
+  (`sdpa_ocl_utils::pa_fp8_meta_buffer`):
+
+  | Buffers | Use |
+  |---|---|
+  | 0-2 | `kv_cache_update` block distribution |
+  | 3-5 | decode `exp_sums` / `max_logits` / `tmp_out` (one element outside GENERATE) |
+  | 6 | metadata, host staging |
+  | 7 | metadata, device copy |
+
+- How: `prepare_internal_buffers()` fills the host staging buffer (`fill_fp8_meta()`), and `copy_fp8_meta()` copies it
+  ahead of the first kernel.
+
+### sdpa_ocl_fp8
+
+Workgroup and tiling (`fp8_tiling_for()` in `sdpa_gen_ocl.cpp`), compiled at 512 GRF:
+
+| Head | Queries per workgroup | Score tile per subgroup | S*V split |
+|---|---|---|---|
+| 64-256 | 128 | 32 keys x 32 queries, 4 x 4 subgroups | 4 value-column x 4 query subgroups |
+| 512 | 64 | 32 keys x 16 queries, 4 x 4 subgroups | 16 value-column subgroups, all 64 queries |
+
+- The key step is 128 for every head size.
+- Head 512 takes 64 queries, as the f16 kernel does: with 128 queries the output accumulator alone would take 256 GRF per
+  subgroup.
+  - The S*V step gives each subgroup 32 value columns of all 64 queries, so that no two subgroups read the same V.
+  - Splitting 8 x 2 instead (64 columns of 32 queries, every V block read twice) was faster on one model and slower on
+    another; 4 x 4 score tiles were faster than 8 x 2 (16 keys x 32 queries) on both.
+- Head >= 256 (`LONGEST_FIRST`): in dispatch order, workgroups take the query blocks from the last one (most keys) to the
+  first, all heads of a block together. The longest workgroups start first and the one-tile ones fill the end, instead of
+  the last head's longest workgroup starting near the end. Head <= 128 keeps the plain order: there the reordered
+  dispatch was not faster, and slower on 32-head models at head 64. At head 512 the order made no measurable difference;
+  a head-256 model with more than 16 heads has not been measured on a real model.
+
+Q:
+
+- Q is quantized per query, with the writer's K formula.
+- All subgroups stage it: query block `sg % WG_QB`, head-dim part `sg / WG_QB` (halves up to head 256, quarters at head
+  512, `Q_PARTS`). The parts' amax meet in local memory.
+- Q is read with 2D transposed block reads when `Q_BLOCK2D` holds (`block2d_layout_ok()`), and per lane otherwise.
+- The B operands stay in registers for head <= 128 (`Q_IN_REGS`). For head 256 and 512 they do not fit next to the O
+  accumulator and the V reads, so each tile reads them from local memory, `Q_AHEAD` (2) windows ahead of their DPAS.
+
+Read-ahead of the local-memory operands (Q for head 256, P for all heads, `P_AHEAD` = 2 key blocks):
+
+- Without it, IGC issued each read just before the DPAS that needs it, and the DPAS waited for the local-memory latency
+  in every window.
+- With the reads written ahead, IGC issues most of them before the first DPAS and runs the DPAS in long bursts.
+- The depth 2 is what was fastest. Deeper read-ahead raises the register pressure, and IGC then picks a slower order.
+- The order is a scheduling effect, so check the `.asm` dump after a change (the loads before the DPAS bursts).
+
+K:
+
+- Two 32-dim windows per 2D message (`8b_16r32x2c`). Up to head 256 all reads of a tile are issued up front; at head 512
+  (16 windows, 256 GRF) the first `K_AHEAD` (8) are, and the rest `K_AHEAD` windows ahead of their DPAS. Other depths
+  measured the same.
+- The per-key scales are loaded uniformly, one `vload8` per 8 keys.
+
+Softmax:
+
+- `P = exp2(s - max + 8)` lies in `[0, 256]`. It is converted to e4m3 and stored to local memory as the S*V A operand.
+  The row sum carries the same `2^8`, which `O / l` cancels.
+- The P conversion (`p_e4m3_pack()`) is inline vISA: f32 -> f16 to a stride-2 destination, then f16 -> e4m3 at byte
+  stride 4, so each conversion writes its key straight into the lane's dword of the store payload.
+  - From OpenCL C (`as_uint2(convert e4m3(convert_half8(p)))`), IGC converts element-major, with each key's 16 lanes in
+    contiguous bytes. It then needs two byte moves per conversion to interleave the keys per lane.
+  - The rounding is the same as the OpenCL C form: f16 round-to-nearest-even, then the plain e4m3 convert.
+  - The loop is limited by ALU issue rather than by the DPAS, which runs alongside, so moves removed here count.
+- The running max is kept per tile parity (`S_max_slm[2]`): a subgroup may still read tile t's max while another one
+  already updates tile t + 1's. So a tile needs only the two barriers around the P store.
+- With a positive constant scale (`SCALE_POSITIVE`), the query's scale is applied after the max and inside the exp's FMA.
+  An all-zero query takes `FLT_MIN`, so that a masked `-inf` stays `-inf`.
+
+Masking and output:
+
+- The causal mask splits the key loop in two unrolled passes. The first carries no mask code.
+- Sliding window (`SLIDING_WINDOW_SIZE`): the loop starts at the tile holding the first key of the first query's window.
+  Masked tiles then lie on both sides of the clear ones, and the tiles must still run in key order, because the running
+  max and the e4m3 rounding of P depend on it (the test emulation relies on it too).
+  - A rolled loop over three segments (masked, clear, masked) wraps the two unrolled copies, and each segment runs only
+    its copy. Clear tiles also keep every key for the workgroup's last query.
+  - Why not three unrolled passes: the three copies exceed the unroller's size limit, so IGC kept the pass loop rolled,
+    with the mask code in every tile (check the loop sizes in the `.asm` dump: two loops, not one of their combined size).
+- Image groups (`BIDIR_MASK`, see "Bidirectional image groups"): the key range ends at the end of the group holding the
+  workgroup's last query, and the window starts at the start of the group its first key falls into. Each query keeps
+  its group's keys in the masked pass. `token_type_ids` comes from the device metadata: read from the input, which can
+  sit in host memory, it cost every workgroup the bus latency.
+- A key at/past `k` was never written, so its V bytes are cleared before the S*V DPAS (an e4m3 NaN times a zero P is
+  NaN).
+  - The mask is applied to every tile of the masked pass, with no branch: it keeps all bytes of a real key.
+  - `fp8_key_mask()` is branch-free (clamp, shift, select).
+  - Why: uniform branches there (one per page and dword with the ternary form) made IGC fall back from its hybrid
+    register allocation to the graph-coloring mode for the whole kernel. That mode also rescheduled the unmasked loop,
+    which runs nearly all tiles, into a slower order.
+  - Check after a change: the `//.RA type` line of the IGC `.asm` dump should read `HYBRID_BC_RA` for head 128. Head 256
+    and the runtime-scale variant are still in the graph-coloring mode.
+- The output uses 2D block writes when `A_BLOCK2D` holds; rows past the workgroup's queries fall outside the surface.
+
+Tests: `smoke_paged_attention_fp8_kv` checks the written rows against the writer formula. It compares PREFILL / MIXED with
+an exact emulation (128-key tiles in key order, the e4m3 P, windows and image groups), and GENERATE with an f32 reference
+on the dequantized cache. The `shared_kv_cache` cases hand the kernel a cache that already holds the new tokens, with
+zero K / V inputs, so a cache write would show in the row check.
+
 ## Dequantisation
 
 - Paged-attention caches use `(q - zp) * scale` in half. The writer stores `1 / scale`. The block-read and scalar paths
@@ -566,6 +717,7 @@ Its members attend to each other in both directions, on top of the causal and sl
 - The mask loop needs only per-query group bounds `[begin, end)`, computed once per workgroup.
 - An empty `token_type_ids` at run time is legal, so every read is gated on the runtime count. A non-empty buffer
   shorter than the token count is refused.
+- `sdpa_ocl_fp8` does the same on an e4m3 cache ("FP8 KV cache"), with `token_type_ids` from the fp8 device metadata.
 - GENERATE never needs any of this: one new token per subsequence makes every group the query itself.
 
 ### Attention sink

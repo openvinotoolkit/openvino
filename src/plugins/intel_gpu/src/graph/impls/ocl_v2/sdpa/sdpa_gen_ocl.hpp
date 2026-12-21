@@ -57,5 +57,24 @@ private:
 
     bool m_is_prefill;
 };
+
+// PagedAttention PREFILL and MIXED on an f8e4m3 KV cache (sdpa_ocl_fp8.cl, docs/sdpa_ocl.md "FP8 KV cache"): all keys come
+// from the cache pages and both matmuls run on e4m3 DPAS. One kernel serves both stages (PREFILL is past_len 0).
+class SDPAOclFp8Generator : public KernelGenerator {
+public:
+    SDPAOclFp8Generator() : KernelGenerator("sdpa_ocl_fp8") {}
+
+    // Queries per workgroup: the blocked_indexes_start_and_gws_mapping stride of both stages.
+    static size_t query_block_size(const kernel_impl_params& params);
+
+    // An added stage is compiled even when never dispatched, so everything the kernel does not implement is rejected here.
+    static bool supported(const kernel_impl_params& params);
+
+protected:
+    [[nodiscard]] std::string get_build_options(const kernel_impl_params& params) const override;
+    [[nodiscard]] JitConstants get_jit_constants(const kernel_impl_params& params) const override;
+    [[nodiscard]] Arguments get_arguments_desc(const kernel_impl_params& params) const override;
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override;
+};
 #endif
 }  // namespace ov::intel_gpu::ocl

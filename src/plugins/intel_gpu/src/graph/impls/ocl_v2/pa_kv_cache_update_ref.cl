@@ -6,6 +6,12 @@
 #include "include/batch_headers/sub_group_block_read.cl"
 #include "include/batch_headers/int4_utils.cl"
 
+#if IS_KV_FP8
+// Native e4m3 conversions (SPV_EXT_float8 / SPV_INTEL_float8); only compiled for devices with fp8_kv_cache_supported().
+char __attribute__((overloadable)) __builtin_spirv_ConvertFP16ToE4M3EXT(half);
+char __attribute__((overloadable)) __builtin_spirv_ClampConvertFP16ToE4M3INTEL(half);
+#endif
+
 #define UINT4_RANGE 15
 
 // The K page is token-major (paged_attention.hpp): [PAGED_ATTENTION_BLOCK_SIZE tokens][k_head_size] data rows. The
@@ -50,7 +56,40 @@ inline void FUNC(quantize_and_save_per_token)(__global const INPUT0_TYPE* in_dat
                                     const uint token_pos_in_block,
                                     const uint sglid,
                                     const uint num_groups,
-                                    INPUT0_TYPE* input_data) {
+                                    INPUT0_TYPE* input_data,
+                                    const int is_value) {
+#if IS_KV_FP8
+    // e4m3 page (docs/sdpa_ocl.md, "FP8 KV cache"). K: per-token m = f16(min(448 / amax, 65504)), codes e4m3(f16(x * m)),
+    // f32 dequant scale 1 / m (0 for an all-zero row) in the comp array. V: static scale 1, saturating convert.
+    INPUT0_TYPE amax = 0;
+    unroll_for (uint i = 0; i < num_groups; i++) {
+        input_data[i] = BLOCK_READN(INPUT0_TYPE, 1, in_data, in_data_offset + i * SUBGROUP_SIZE);
+        amax = fmax(amax, fabs(input_data[i]));
+    }
+    half m = 1.0h;
+    float dq = 1.0f;
+    if (!is_value) {
+        const float amaxf = (float)sub_group_reduce_max(amax);
+        m = amaxf > 0.0f ? (half)fmin(448.0f / amaxf, 65504.0f) : 1.0h;
+        dq = amaxf > 0.0f ? 1.0f / (float)m : 0.0f;
+    }
+    // A V page is VNNI-blocked: head dim j of token t at (j / 16) * 256 + (t / 4) * 64 + (j % 16) * 4 + t % 4, so that a
+    // reader's 1D block read gives lane = head dim and dword u = tokens 4u .. 4u + 3 (an e4m3 DPAS B operand).
+    const uint v_page_base = out_data_offset - token_pos_in_block * V_HEAD_SIZE;
+    unroll_for (uint i = 0; i < num_groups; i++) {
+        const half xm = (half)input_data[i] * m;
+        const char code = is_value ? __builtin_spirv_ClampConvertFP16ToE4M3INTEL(xm) : __builtin_spirv_ConvertFP16ToE4M3EXT(xm);
+        const uint j = i * SUBGROUP_SIZE + sglid;
+        const uint dst = is_value ? v_page_base + (j / 16) * (16 * PAGED_ATTENTION_BLOCK_SIZE) + (token_pos_in_block / 4) * 64 + (j % 16) * 4 +
+                                        token_pos_in_block % 4
+                                  : out_data_offset + j * out_data_pitch;
+        out_data[dst] = as_uchar(code);
+    }
+    float* comp_ptr = (float*)(out_data + comp_offset);
+    if (sglid == 0) {
+        comp_ptr[token_pos_in_block] = dq;
+    }
+#else  // !IS_KV_FP8
     INPUT0_TYPE grp_max = 0.004;
     INPUT0_TYPE max_value = INPUT0_VAL_MIN;
     INPUT0_TYPE min_value = INPUT0_VAL_MAX;
@@ -117,6 +156,7 @@ inline void FUNC(quantize_and_save_per_token)(__global const INPUT0_TYPE* in_dat
             comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + token_pos_in_block] = zp;
         }
     #endif  // !IS_INT4_COMPRESSED
+#endif  // !IS_KV_FP8
 }
 
 #ifdef IS_KEY_BY_CHANNEL
@@ -538,17 +578,34 @@ KERNEL(pa_kv_cache_update)(
     OPTIONAL_SHAPE_INFO_ARG
     __global const INPUT0_TYPE* key_data,
     __global const INPUT1_TYPE* value_data,
+#if PA_DEVICE_META
+    const __global int* meta,
+#else
     __global const INPUT2_TYPE* past_lens,
     __global const INPUT3_TYPE* block_indices,
     __global const INPUT4_TYPE* block_indices_begins,
     __global const INPUT5_TYPE* subsequence_begins,
+#endif
     __global OUTPUT_TYPE* key_cache_data,
     __global OUTPUT1_TYPE* value_cache_data,
+#if !PA_DEVICE_META
     const __global int* blocked_indexes_start,
     const __global int* blocked_indexes_end,
     const __global int* gws_seq_indexes_correspondence,
+#endif
     const int is_prefill_stage
 ) {
+#if PA_DEVICE_META
+    // Device copy of the subsequence metadata (paged_attention_opt.cpp, fp8_meta_ints()): the inputs it comes from may sit in
+    // host memory.
+    const __global int* subsequence_begins = meta + meta[0];
+    const __global int* past_lens = meta + meta[1];
+    const __global int* block_indices_begins = meta + meta[2];
+    const __global int* block_indices = meta + meta[3];
+    const __global int* blocked_indexes_start = meta + meta[5];
+    const __global int* blocked_indexes_end = meta + meta[6];
+    const __global int* gws_seq_indexes_correspondence = meta + meta[7];
+#endif
     // If the the number of new tokens equals to the number of past_lens elements,
     // then it's the 2nd+ iteration
     const uint KEY_IN_STRIDE = KV_HEADS_NUM * K_HEAD_SIZE + INPUT0_PAD_AFTER_FEATURE_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM;
@@ -659,7 +716,7 @@ KERNEL(pa_kv_cache_update)(
             const uint comp_v_offset = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
             INPUT0_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
             FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1, comp_v_offset,
-                current_token_pos_in_block, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
+                current_token_pos_in_block, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0], 1);
         }
         #else
         // IS_KEY_BY_CHANNEL false
@@ -668,12 +725,12 @@ KERNEL(pa_kv_cache_update)(
             // key processing
             INPUT0_TYPE input_k_data[K_HEAD_SIZE / SUBGROUP_SIZE];
             FUNC_CALL(quantize_and_save_per_token)(key_data, key_in_offset, key_cache_data, key_out_offset, KEY_HIDDEN_STRIDE, comp_k_offset,
-                current_token_pos_in_block, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0]);
+                current_token_pos_in_block, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0], 0);
 
             const uint comp_v_offset = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
             INPUT0_TYPE input_v_data[V_HEAD_SIZE / SUBGROUP_SIZE];
             FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1, comp_v_offset,
-                current_token_pos_in_block, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0]);
+                current_token_pos_in_block, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0], 1);
         }
         #endif
 #endif // IS_KV_COMPRESSED
@@ -759,7 +816,7 @@ KERNEL(pa_kv_cache_update)(
                 INPUT0_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
                 const uint comp_v = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
                 FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
+                    comp_v, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0], 1);
                 value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
                 value_out_offset += V_ROW_STRIDE;
             }
@@ -794,7 +851,7 @@ KERNEL(pa_kv_cache_update)(
             unroll_for (uint token_num = 0; token_num < tokens_num; token_num++) {
                 INPUT0_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
                 FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v_offset, token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
+                    comp_v_offset, token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0], 1);
                 value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
                 value_out_offset += phys_v_head_size;
             }
@@ -920,12 +977,12 @@ KERNEL(pa_kv_cache_update)(
                 // Key per token
                 INPUT0_TYPE input_k_data[K_HEAD_SIZE / SUBGROUP_SIZE];
                 FUNC_CALL(quantize_and_save_per_token)(key_data, key_in_offset, key_cache_data, key_out_offset, KEY_HIDDEN_STRIDE,
-                    comp_k_offset, token_num, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0]);
+                    comp_k_offset, token_num, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0], 0);
 
                 // Value per token
                 INPUT0_TYPE input_v_data[V_HEAD_SIZE / SUBGROUP_SIZE];
                 FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v_offset, token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0]);
+                    comp_v_offset, token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0], 1);
             }
             #endif // IS_KV_COMPRESSED
                 key_in_offset += (KV_HEADS_NUM * K_HEAD_SIZE + INPUT0_PAD_AFTER_FEATURE_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM);
@@ -969,7 +1026,7 @@ KERNEL(pa_kv_cache_update)(
                 INPUT0_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
                 const uint comp_v = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
                 FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
+                    comp_v, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0], 1);
                 value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
                 value_out_offset += V_ROW_STRIDE;
             }
@@ -1005,7 +1062,7 @@ KERNEL(pa_kv_cache_update)(
             for (uint token_num = 0; token_num < tokens_num; token_num++) {
                 INPUT0_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
                 FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v_offset, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
+                    comp_v_offset, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0], 1);
                 value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
                 value_out_offset += phys_v_head_size;
             }
@@ -1042,12 +1099,12 @@ KERNEL(pa_kv_cache_update)(
                     // key processing
                     INPUT0_TYPE input_k_data[K_HEAD_SIZE / SUBGROUP_SIZE];
                     FUNC_CALL(quantize_and_save_per_token)(key_data, key_in_offset, key_cache_data, key_out_offset, KEY_HIDDEN_STRIDE,
-                        comp_k_offset, token_start_pos_key + token_num, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0]);
+                        comp_k_offset, token_start_pos_key + token_num, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0], 0);
 
                     // value processing
                     INPUT0_TYPE input_v_data[V_HEAD_SIZE / SUBGROUP_SIZE];
                     FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                        comp_v_offset, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0]);
+                        comp_v_offset, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0], 1);
                 }
             #endif // IS_KV_COMPRESSED
                 key_in_offset += (KV_HEADS_NUM * K_HEAD_SIZE + INPUT0_PAD_AFTER_FEATURE_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM);

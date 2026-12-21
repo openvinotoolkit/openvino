@@ -2361,8 +2361,12 @@ bool SDPAOclGenerator::supported(const kernel_impl_params& params_in) {
         if (!is_f16(params.input_layouts[PagedAttentionInputIdx::KEY].data_type) || !is_f16(params.input_layouts[PagedAttentionInputIdx::VALUE].data_type)) {
             return false;
         }
-        return is_compilable_kv(params.input_layouts[PagedAttentionInputIdx::KEY_CACHE].data_type) &&
-               is_compilable_kv(params.input_layouts[PagedAttentionInputIdx::VALUE_CACHE].data_type);
+        // An e4m3 cache (docs/sdpa_ocl.md, "FP8 KV cache") only where fp8 runs natively; PREFILL never reads it.
+        const auto is_cache_type = [&](data_types dt) {
+            return is_compilable_kv(dt) || (dt == ov::element::f8e4m3 && paged_attention::fp8_kv_cache_supported(params.get_device_info()));
+        };
+        return is_cache_type(params.input_layouts[PagedAttentionInputIdx::KEY_CACHE].data_type) &&
+               is_cache_type(params.input_layouts[PagedAttentionInputIdx::VALUE_CACHE].data_type);
     }
 
     const auto desc = params.typed_desc<scaled_dot_product_attention>();
@@ -2604,6 +2608,137 @@ size_t SDPAOclGenerator::decode_partitions(const kernel_impl_params& params_in) 
         return 1;
     }
     return decode_split(params, make_problem(params, false, false).tiling).parts;
+}
+
+// ---- SDPAOclFp8Generator (sdpa_ocl_fp8.cl), 512 GRF. TK x TQ score tiles on PWK x PWQ subgroups; the S*V step splits the
+// value columns over PSV subgroups and the queries over the rest, SVS each.
+namespace {
+struct fp8_tiling {
+    size_t tk, tq, pwk, pwq, psv, svs;
+};
+constexpr size_t fp8_sg = 16;
+// Up to head 256 the Xe3p PA PREFILL d128 tiling: 4 x 4 subgroups of 32 x 32 tiles (128 keys x 128 queries), S*V 4 value x 4
+// query subgroups. Head 512 halves the queries as the f16 kernel does (4 x 4 subgroups of 32 x 16 tiles: 128 keys x 64
+// queries), so that the output tile still fits next to the K and V reads, and its S*V subgroups each take 32 value columns of
+// all 64 queries (docs/sdpa_ocl.md, "FP8 KV cache").
+fp8_tiling fp8_tiling_for(size_t head_size) {
+    if (head_size <= 256) {
+        return {32, 32, 4, 4, 4, 32};
+    }
+    return {32, 16, 4, 4, 16, 64};
+}
+}  // namespace
+
+size_t SDPAOclFp8Generator::query_block_size(const kernel_impl_params& params) {
+    const auto t = fp8_tiling_for(params.typed_desc<paged_attention>()->k_head_size);
+    return t.tq * t.pwq;
+}
+
+bool SDPAOclFp8Generator::supported(const kernel_impl_params& params) {
+    if (!params.is_type<paged_attention>() || !paged_attention::fp8_kv_cache_supported(params.get_device_info())) {
+        return false;
+    }
+    const auto desc = params.typed_desc<paged_attention>();
+    const auto& in = params.input_layouts;
+    // A layer that shares another layer's cache (write_kv_cache false) reads the pages that layer has written.
+    if (in[PagedAttentionInputIdx::KEY_CACHE].data_type != ov::element::f8e4m3 ||
+        in[PagedAttentionInputIdx::VALUE_CACHE].data_type != ov::element::f8e4m3 || desc->is_key_by_channel) {
+        return false;
+    }
+    if (in[PagedAttentionInputIdx::QUERY].data_type != ov::element::f16 || params.output_layouts[0].data_type != ov::element::f16) {
+        return false;
+    }
+    // Head sizes with a 2D-block-readable page row and a whole number of S*V column blocks.
+    if (desc->k_head_size != desc->v_head_size ||
+        (desc->k_head_size != 64 && desc->k_head_size != 128 && desc->k_head_size != 256 && desc->k_head_size != 512)) {
+        return false;
+    }
+    if (desc->kv_heads_num == 0 || desc->heads_num % desc->kv_heads_num != 0 || paged_attention::block_size != 16) {
+        return false;
+    }
+    // Not implemented: causal attention (with a sliding window and image groups or not) only.
+    return !desc->has_scores_output() && !desc->has_score_aggregation && !desc->has_alibi && !desc->has_xattention &&
+           !desc->has_sink_input && !desc->has_qq_bias && !desc->has_rotated_blocks && !desc->has_adaptive_rkv;
+}
+
+std::string SDPAOclFp8Generator::get_build_options(const kernel_impl_params& params) const {
+    // Correctly rounded division: the Q multiplier 448 / amax (once per workgroup) is then the writer formula exactly.
+    return KernelGenerator::get_build_options(params) + " -cl-intel-512-GRF-per-thread -cl-fp32-correctly-rounded-divide-sqrt";
+}
+
+JitConstants SDPAOclFp8Generator::get_jit_constants(const kernel_impl_params& params) const {
+    auto jit = make_base_jit_constants(params);
+    const auto desc = params.typed_desc<paged_attention>();
+    const auto& in_offsets_map = params.in_port_to_shape_info_offset;
+    jit.add(make_layout_jit_constants("INPUT0", params.input_layouts[PagedAttentionInputIdx::QUERY], in_offsets_map.at(PagedAttentionInputIdx::QUERY)));
+    jit.make("K_HEAD_SIZE", desc->k_head_size);
+    jit.make("V_HEAD_SIZE", desc->v_head_size);
+    jit.make("HEADS_NUM", desc->heads_num);
+    jit.make("KV_HEADS_NUM", desc->kv_heads_num);
+    jit.make("KV_GROUP_SIZE", desc->heads_num / desc->kv_heads_num);
+    jit.make("PAGED_ATTENTION_BLOCK_SIZE", paged_attention::block_size);
+    // The e4m3 page: 16 rows of head_size bytes, then one f32 scale per token (the 4 comp bytes of the i8 BY_TOKEN geometry).
+    jit.make("ADJUSTED_K_HEAD_SIZE", desc->k_head_size + 4);
+    jit.make("ADJUSTED_V_HEAD_SIZE", desc->v_head_size + 4);
+    const auto t = fp8_tiling_for(desc->k_head_size);
+    jit.make("TK", t.tk);
+    jit.make("TQ", t.tq);
+    jit.make("PWK", t.pwk);
+    jit.make("PWQ", t.pwq);
+    jit.make("PSV", t.psv);
+    jit.make("SVS", t.svs);
+    jit.make("SVV", desc->v_head_size / t.psv);
+    jit.make("SLIDING_WINDOW_SIZE", desc->sliding_window);
+    // Image groups (token_type_ids, gemma-style vision tokens) attend bidirectionally inside the group.
+    jit.make("BIDIR_MASK", sdpa_ocl_has_token_type_ids(params) ? 1 : 0);
+    // 2D block reads of Q and writes of the output where their layouts allow ("Block2d rules" in the docs).
+    const auto& q_l = params.input_layouts[PagedAttentionInputIdx::QUERY];
+    jit.make("Q_BLOCK2D", block2d_layout_ok(q_l, desc->heads_num * desc->k_head_size * ov::element::Type(q_l.data_type).size()) ? 1 : 0);
+    const auto& a_l = params.output_layouts[0];
+    jit.make("A_BLOCK2D", block2d_layout_ok(a_l, desc->heads_num * desc->v_head_size * ov::element::Type(a_l.data_type).size()) ? 1 : 0);
+    // A positive constant scale lets the kernel apply the query scale after the max and inside the exp.
+    jit.make("SCALE_POSITIVE", desc->scale_val.has_value() && desc->scale_val.value() > 0.0f ? 1 : 0);
+    if (desc->scale_val.has_value()) {
+        jit.make("HAS_CONST_SCALE", 1);
+        jit.make("SCALE_VAL", desc->scale_val.value());
+    } else {
+        jit.make("HAS_CONST_SCALE", 0);
+        jit.make("SCALE_DATA_T", to_ocl_type(params.input_layouts[PagedAttentionInputIdx::SCALE].data_type));
+    }
+    return jit;
+}
+
+Arguments SDPAOclFp8Generator::get_arguments_desc(const kernel_impl_params& params) const {
+    Arguments args;
+    if (params.is_dynamic()) {
+        args.push_back({ArgumentDescriptor::Types::SHAPE_INFO, 0});
+    }
+    const auto desc = params.typed_desc<paged_attention>();
+    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::QUERY});
+    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::KEY_CACHE});
+    args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::VALUE_CACHE});
+    args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
+    if (!desc->scale_val.has_value()) {
+        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SCALE});
+    }
+    args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, pa_fp8_meta_buffer});  // device metadata, token_type_ids too
+    return args;
+}
+
+DispatchDataFunc SDPAOclFp8Generator::get_dispatch_data_func() const {
+    return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+        auto& wgs = kd.params.workGroups;
+        if (params.is_dynamic()) {
+            return;
+        }
+        // One workgroup per (query block of a subsequence, head); the kernel finds its subsequence in the mapping buffer.
+        const auto desc = params.typed_desc<paged_attention>();
+        const auto t = fp8_tiling_for(desc->k_head_size);
+        const auto block = t.tq * t.pwq;
+        const auto n_queries = static_cast<size_t>(aligned_seq_length(params, 0, block).get_length());
+        wgs.local = {fp8_sg, t.pwk * t.pwq, 1};
+        wgs.global = {fp8_sg * (n_queries / block), t.pwk * t.pwq * desc->heads_num, 1};
+    }};
 }
 
 }  // namespace ov::intel_gpu::ocl

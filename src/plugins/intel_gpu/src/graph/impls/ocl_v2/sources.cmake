@@ -211,6 +211,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_config.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_decode.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_fp8.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_hpg_decode.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_hpg_pa_prefill.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_mask.cl

@@ -80,6 +80,12 @@ inline size_t align_up(size_t value, size_t alignment) {
     return ((value + alignment - 1) / alignment) * alignment;
 }
 
+// The fp8 PA impl's internal buffers (paged_attention_opt.cpp, get_internal_buffer_descs()): 0-2 the kv_cache_update block
+// distribution, 3-5 the decode exp_sums / max_logits / tmp_out, 6 the host staging and 7 the device copy of the subsequence
+// metadata, the latter read by every fp8 stage ("PA_DEVICE_META").
+constexpr uint32_t pa_fp8_meta_host_buffer = 6;
+constexpr uint32_t pa_fp8_meta_buffer = 7;
+
 // 2D block IO surface rules: width >= 64 B and a multiple of 4, pitch >= 64 B and a multiple of 16, and a
 // 64 B aligned base. Callers pass the per-head row, of which the pitch and the base offset are integer
 // multiples, so each rule reduces to a test on row_bytes ("Block2d rules" in the docs).

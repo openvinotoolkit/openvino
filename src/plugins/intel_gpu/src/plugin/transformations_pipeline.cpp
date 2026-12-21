@@ -1509,7 +1509,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                             block_size = block_size / 2 + infer_precision.size() * 2;
                         }
                     } else {
-                        if (precision == ov::element::i8 || precision == ov::element::u8) {
+                        if (precision == ov::element::f8e4m3) {
+                            // e4m3 page: the i8 BY_TOKEN geometry; its 4 comp bytes per token hold one f32 dequant scale (docs/sdpa_ocl.md, "FP8 KV cache")
+                            head_size += 4 * group_num;
+                        } else if (precision == ov::element::i8 || precision == ov::element::u8) {
                             head_size += infer_precision.size() * 2 * group_num;
                         } else if (precision == ov::element::i4 || precision == ov::element::u4) {
                             head_size = align_to(head_size / 2, 16);
