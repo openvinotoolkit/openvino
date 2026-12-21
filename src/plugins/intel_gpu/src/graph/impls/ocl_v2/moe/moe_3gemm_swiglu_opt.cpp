@@ -2407,7 +2407,7 @@ public:
 
         static const bool split_pass = [] {
             const auto* value = std::getenv("MOE_SPLIT_PASS");
-            return value && std::string_view(value) == "1";
+            return !value || std::string_view(value) == "1";
         }();
         if (split_pass && _weight_provider->is_offloaded() && mlp_gate_up_masked->kernel && mlp_down_masked->kernel) {
             const size_t pair_count = token_num * static_cast<size_t>(max_topk);
