@@ -56,13 +56,10 @@ defined separately in `.github/CODEOWNERS`.
 
 ## Useful documentation
 
-- Contributor and developer documentation: [docs/dev/index.md](../docs/dev/index.md)
-- Build guide: [docs/dev/build.md](../docs/dev/build.md)
-- Coding style: [docs/dev/coding_style.md](../docs/dev/coding_style.md)
-- Testing and coverage: [docs/dev/test_coverage.md](../docs/dev/test_coverage.md)
-
-Use the component's nearest `README.md`, developer documentation, tests, and
-build instructions in addition to a matching skill, or instead of it when no
-skill matches; they take precedence over general assumptions. For frontend
-work, use the frontend index [src/frontends/README.md](../src/frontends/README.md)
-to find the relevant documentation and source directory.
+Start from [docs/dev/index.md](../docs/dev/index.md) for developer
+documentation. Use the component's nearest `README.md`, developer
+documentation, tests, and build instructions in addition to a matching skill,
+or instead of it when no skill matches; they take precedence over general
+assumptions. For frontend work, use the frontend index
+[src/frontends/README.md](../src/frontends/README.md) to find the relevant
+documentation and source directory.
