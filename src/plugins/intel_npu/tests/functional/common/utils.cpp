@@ -9,6 +9,7 @@
 #include "common_test_utils/data_utils.hpp"
 #include "hsm_format/batch_size_section.hpp"
 #include "hsm_format/compiler_schedules_sections.hpp"
+#include "hsm_format/encrypted_schedules_flag_section.hpp"
 #include "hsm_format/read_write.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/utils/utils.hpp"
@@ -121,7 +122,9 @@ std::tuple<ov::Tensor, ov::Tensor, ov::Tensor, ov::Tensor, ov::Tensor, ov::Tenso
     std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>> sectionReaders{
         {SectionTypeCode::RUNTIME_REQUIREMENTS, RuntimeRequirementsSection::decode},
         {SectionTypeCode::BATCH_SIZE, BatchSizeSection::decode},
+        {SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG, EncryptedSchedulesFlagSection::decode},
         {SectionTypeCode::ELF_MAIN_SCHEDULE, ELFMainScheduleSection::decode},
+        {SectionTypeCode::ELF_INIT_SCHEDULES, ELFInitSchedulesSection::decode},
         {SectionTypeCode::DYNAMIC_SCHEDULE, DynamicScheduleSection::decode}};
     const auto [registry, runtimeRequirements] = hsm::read_from(reader.value(), sectionReaders, {}, {});
     OPENVINO_ASSERT(registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) ||

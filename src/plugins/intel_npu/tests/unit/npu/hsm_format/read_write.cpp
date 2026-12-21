@@ -323,7 +323,8 @@ TEST_P(HSMReadWriteTest, RuntimeRequirementsNotPartOfRegistry) {
     ASSERT_FALSE(registry.has_section_of_type(SectionTypeCode::RUNTIME_REQUIREMENTS));
 
     ASSERT_TRUE(runtime_requirements.has_value());
-    ASSERT_TRUE(runtime_requirements->get_cre() == CRE({BATCH_SIZE_PTR}));
+    ASSERT_TRUE(runtime_requirements->get_cre() ==
+                CRE({BATCH_SIZE_PTR, ID_0_PTR, CRE::AND_PTR, BATCH_SIZE_PTR, ID_2_PTR}));
     ASSERT_TRUE(runtime_requirements->get_sections_requirements().empty());
     ASSERT_TRUE(runtime_requirements->get_section_id_to_type_mapping().empty());
 }
@@ -557,6 +558,10 @@ TEST_P(HSMReadWriteTest, MixedCases) {
     ASSERT_TRUE(casted_section_4);
 
     const CRE cre_reference({BATCH_SIZE_PTR,
+                             ID_0_PTR,
+                             CRE::AND_PTR,
+                             BATCH_SIZE_PTR,
+                             ID_2_PTR,
                              CRE::AND_PTR,
                              CRE::OPEN_PTR,
                              IO_LAYOUTS_PTR,
