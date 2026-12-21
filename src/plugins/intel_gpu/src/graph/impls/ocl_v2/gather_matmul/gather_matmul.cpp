@@ -396,12 +396,8 @@ private:
         const dnnl::memory::dim N = static_cast<dnnl::memory::dim>(wshape[1]);
         const dnnl::memory::dim K = wshape.size() == 4 ? static_cast<dnnl::memory::dim>(wshape[2] * wshape[3]) : static_cast<dnnl::memory::dim>(wshape[2]);
 
-        static const std::vector<cldnn::data_types> quantized_types = {cldnn::data_types::u3,
-                                                                       cldnn::data_types::u4,
-                                                                       cldnn::data_types::i4,
-                                                                       cldnn::data_types::u8,
-                                                                       cldnn::data_types::i8,
-                                                                       cldnn::data_types::u2};
+        static const std::vector<cldnn::data_types> quantized_types =
+            {cldnn::data_types::u3, cldnn::data_types::u4, cldnn::data_types::i4, cldnn::data_types::u8, cldnn::data_types::i8, cldnn::data_types::u2};
         bool is_quantized = std::any_of(quantized_types.begin(), quantized_types.end(), [&](cldnn::data_types t) {
             return t == weights_layout.data_type;
         });
