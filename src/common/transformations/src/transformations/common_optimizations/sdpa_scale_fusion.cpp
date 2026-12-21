@@ -299,7 +299,9 @@ SDPAValueScaleFusionPass::SDPAValueScaleFusionPass() {
         const auto sdpa_node = pattern_map.at(sdpa).get_node_shared_ptr();
         const auto v_mul = pattern_map.at(scaled_v).get_node_shared_ptr();
         const auto et = out_node->get_output_element_type(0);
-        if (v_mul->get_input_element_type(0) != v_mul->get_output_element_type(0) ||
+        // The matched V operand (either Multiply input) must already have the type SDPA consumes.
+        if (pattern_map.at(v).get_element_type() != v_mul->get_output_element_type(0) ||
+            v_mul->get_input_element_type(0) != v_mul->get_output_element_type(0) ||
             sdpa_node->get_output_element_type(0) != et || out_node->get_input_element_type(0) != et) {
             return false;
         }

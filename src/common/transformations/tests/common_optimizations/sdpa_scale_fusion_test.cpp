@@ -552,3 +552,22 @@ TEST_F(TransformationTestsF, SDPAScaleFusionHighRankRuntimeScaleKept) {
     model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{query, key, value, mask, scale});
     manager.register_pass<ov::pass::SDPAScaleFusion>();
 }
+
+// A swapped TypeRelaxed Multiply(f16 scale, i8 V) producing f16: bypassing it would feed i8 V into an
+// f16 SDPA. The graph must stay unchanged.
+TEST_F(TransformationTestsF, SDPAScaleFusionVScaleSwappedTypeRelaxedKept) {
+    const auto query = std::make_shared<v0::Parameter>(element::f16, PartialShape{1, 2, 4, 16});
+    const auto key = std::make_shared<v0::Parameter>(element::f16, PartialShape{1, 2, 8, 16});
+    const auto value = std::make_shared<v0::Parameter>(element::i8, PartialShape{1, 2, 8, 16});
+    const auto v_scale = v0::Constant::create(element::f16, ov::Shape{}, {0.5f});
+    const auto v_scaled = std::make_shared<ov::op::TypeRelaxed<v1::Multiply>>(
+        std::vector<element::Type>{element::f16, element::f16},
+        std::vector<element::Type>{element::f16},
+        ov::op::TemporaryReplaceOutputType(v_scale, element::f16).get(),
+        ov::op::TemporaryReplaceOutputType(value, element::f16).get());
+    const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(query, key, v_scaled, false);
+    const auto out = std::make_shared<v1::Multiply>(sdpa, v0::Constant::create(element::f16, ov::Shape{}, {4.0f}));
+
+    model = std::make_shared<ov::Model>(OutputVector{out}, ParameterVector{query, key, value});
+    manager.register_pass<ov::pass::SDPAScaleFusion>();
+}
