@@ -90,7 +90,7 @@ A package directory contains:
 
 | File | |
 |---|---|
-| `model.json` | The manifest: format `npudsl-model`, version 2 or 3. A version-1 package is upgraded in place, kernels and weights untouched, by `python -m eng.models_e2e.common.bindings upgrade <package>` of the npu_dsl repository; version 3 is written by `bindings_v3` there (`plugin_package --layout 3`) and needs kernels exported with `--set launch_layout=3` (the ELF's `npudsl-layout` tag). |
+| `model.json` | The manifest: format `npudsl-model`, version 2 or 3. A version-1 package is upgraded in place, kernels and weights untouched, by `python -m eng.models_e2e.common.bindings upgrade <package>` of the npu_dsl repository; version 3 is written by `arena_manifest` there (`plugin_package --layout arenas`) and needs kernels exported with `--set launch_layout=arenas` (the ELF's `npudsl-layout` tag). |
 | `npu<device id>_<kernel>.elf` | The decode and the prefill kernel. |
 | the index file and the weight files | One file of the weights no layer owns, and the files of `package.layers`; the index lists every tensor with its file, offset and size. Offsets are aligned as the manifest says; the files must end where the index ends. |
 
@@ -243,7 +243,7 @@ Not measured yet: a comparison with NPUW, other platforms.
   launch parameter per buffer) and `ArenaContract` (version 3, the arena launch: four launch addresses, the package's Args and
   Scratch, the session's State and Io, input buffers sized by the request; `docs/design/model_json_v3.md` of the npu_dsl
   repository). Version 2 stays until every model validated on it is validated on version 3; version 3 is validated on the
-  device for Qwen3-4B so far.
+  device for Qwen3-4B, Phi-4-mini, Gemma4-E2B, Qwen3.5-4B and Nano v5 (greedy ids equal to version 2).
 - The weights, the KV pages and the shared scratch are still reached by device addresses (the launch list and the layer
   table), not as graph tensors: the compiler does not know them, and a tensor above 2 GB is not tried yet.
 - The format string `npudsl-model` is that of the package exporter, which lives in another repository.

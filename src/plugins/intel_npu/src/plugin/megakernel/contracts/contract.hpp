@@ -37,8 +37,8 @@ struct StepInput {
 // How a session's kernels find their memory and how a step is asked for and read back. The session owns when it
 // launches and what it does when a launch fails; the contract owns the state beside the package's weights (the KV
 // cache, its page directories, any other state) and the buffers the host reads or writes. One implementation per launch
-// layout of the manifest: PerBufferContract (version 2, one parameter per buffer), ArenaContract (version 3, six launch
-// words).
+// layout of the manifest: PerBufferContract (version 2, one parameter per buffer), ArenaContract (version 3, four launch
+// addresses).
 class Contract {
 public:
     virtual ~Contract() = default;

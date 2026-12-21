@@ -32,7 +32,7 @@ flowchart LR
 | # | Agreement | Declared in `model.json` | Host code |
 |---|---|---|---|
 | A | **Launch ABI**: how the list of parameters reaches the kernel | the ELF carries `npudsl-launch-abi:compiler_list_v1` | `device/launch_abi.hpp`, `device/npu_device.cpp` |
-| B | **Parameter list**: the order and role of every parameter of a launch | `kernels.<k>.params`, `kernels.<k>.config` | `manifest/kernel.cpp`, `bindKernel()` in `table_contract.cpp` |
+| B | **Parameter list**: the order and role of every parameter of a launch | `kernels.<k>.params`, `kernels.<k>.config` | `manifest/kernel.cpp`, `bindKernel()` in `contracts/per_buffer/per_buffer_contract.cpp` |
 | C | **Tables**: the words the kernel reads to find weights and state | `resources`, `tables` | `manifest/resources.cpp`, `PerBufferContract` constructor |
 | D | **KV cache**: pages and the directory that finds them | `pools.kv`, `page_directory` resources | `kv_pool.hpp`, `kv_directory.hpp` |
 | E | **Step protocol**: config words in, status and logits out | `status`, `limits`, config binds | `PerBufferContract::prepare/armStatus/verifyStatus/readLogits` |
