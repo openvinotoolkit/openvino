@@ -752,11 +752,11 @@ static bool expects_moe_gpu_mask_gen(const cldnn::engine& engine,
                                      size_t seq_len,
                                      size_t num_experts,
                                      size_t lru_expert_num,
-                                     size_t eff_threshold,
+                                     bool expect_gemv,
                                      bool uses_int3_gemm = false,
                                      bool force_gpu_mask_gen_prefill = false) {
     const auto& info = engine.get_device_info();
-    if (lru_expert_num > 0 || num_experts > info.max_work_group_size || seq_len <= eff_threshold) {
+    if (lru_expert_num > 0 || num_experts > info.max_work_group_size || expect_gemv) {
         return false;
     }
     const size_t max_gpu_mask_tokens = (!uses_int3_gemm && info.arch >= gpu_arch::xe2) ? 16 : 1;
@@ -1043,7 +1043,7 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     }
     if (param.lru_expert_num == 0) {
         const bool expect_gemv = config.seq_len <= eff_threshold;
-        const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, config.seq_len, config.num_experts, param.lru_expert_num, eff_threshold);
+        const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, config.seq_len, config.num_experts, param.lru_expert_num, expect_gemv);
         ASSERT_EQ(executed_kernels.find("moe_3gemm_swiglu_mlp_gate_up") != std::string::npos, expect_gemv) << "executed kernels: " << executed_kernels;
         ASSERT_EQ(executed_kernels.find("moe_mask_gen_grouped_mask_gen") != std::string::npos, expect_gpu_mask) << "executed kernels: " << executed_kernels;
     }
@@ -1328,7 +1328,7 @@ TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_r
     const auto moe_inst = network->get_primitive("moe_3gemm_fused_compressed");
     const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
     const bool expect_gemv = config.seq_len <= eff_threshold;
-    const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, config.seq_len, config.num_experts, param.lru_expert_num, eff_threshold);
+    const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, config.seq_len, config.num_experts, param.lru_expert_num, expect_gemv);
     ASSERT_EQ(executed_kernels.find("moe_3gemm_swiglu_mlp_gate_up") != std::string::npos, expect_gemv) << "executed kernels: " << executed_kernels;
     ASSERT_EQ(executed_kernels.find("moe_mask_gen_grouped_mask_gen") != std::string::npos, expect_gpu_mask) << "executed kernels: " << executed_kernels;
 
@@ -2754,7 +2754,7 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
                                                        param.seq_len,
                                                        param.num_experts,
                                                        0,
-                                                       expect_gemv ? param.seq_len : 0,
+                                                       expect_gemv,
                                                        uses_int3_gemm,
                                                        param.gpu_mask_gen_prefill);
     ASSERT_EQ(executed_kernels.find("moe_mask_gen_grouped_mask_gen") != std::string::npos, gpu_mask_gen) << "executed kernels: " << executed_kernels;
@@ -3021,7 +3021,7 @@ TEST(moe_3gemm_compressed_gpu_dynamic_shared, multi_step_dispatch_and_cache) {
         const auto moe_inst = net.get_primitive("moe_3gemm_fused_compressed");
         const auto executed = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
         const bool expect_gemv = seq_len <= eff_threshold;
-        const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, seq_len, g.config.num_experts, 0, eff_threshold);
+        const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, seq_len, g.config.num_experts, 0, expect_gemv);
         ASSERT_EQ(executed.find("moe_3gemm_swiglu_mlp_gate_up") != std::string::npos, expect_gemv) << "seq_len=" << seq_len << ": " << executed;
         ASSERT_EQ(executed.find("moe_mask_gen_grouped_mask_gen") != std::string::npos, expect_gpu_mask) << "seq_len=" << seq_len << ": " << executed;
 
@@ -3052,7 +3052,7 @@ TEST(moe_3gemm_compressed_gpu_dynamic_shared, completion_event_without_stream_sy
     constexpr size_t seq_len = 8;
     const auto cfg = SharedExpertTestGraph::default_config(static_cast<int64_t>(seq_len));
     const size_t eff_threshold = effective_moe_batched_gemv_threshold(engine, cfg.num_experts, 0, 0);
-    if (!expects_moe_gpu_mask_gen(engine, seq_len, cfg.num_experts, 0, eff_threshold)) {
+    if (!expects_moe_gpu_mask_gen(engine, seq_len, cfg.num_experts, 0, seq_len <= eff_threshold)) {
         GTEST_SKIP() << "Multi-token GPU mask gen is not active by default on this device";
     }
 

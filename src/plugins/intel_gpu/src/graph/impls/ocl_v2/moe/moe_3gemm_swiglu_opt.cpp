@@ -499,16 +499,23 @@ bool is_8bit(ov::element::Type dt) {
     return dt == ov::element::u8 || dt == ov::element::i8;
 }
 
-// MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
-// in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree.
-bool use_moe_wide(const RuntimeParams& params) {
-    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    const size_t sg = get_gemv_subgroup_size(params);
+bool routed_weights_are_4bit(const RuntimeParams& params) {
     for (const auto idx : {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2}) {
         if (!is_4bit(params.get_input_layout(static_cast<size_t>(idx)).data_type)) {
             return false;
         }
     }
+    return true;
+}
+
+// MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
+// in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree.
+bool use_moe_wide(const RuntimeParams& params) {
+    if (!routed_weights_are_4bit(params)) {
+        return false;
+    }
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    const size_t sg = get_gemv_subgroup_size(params);
     const size_t ks = 8 * sg;
     return sg == 32 && config.hidden_size % ks == 0 && config.inter_size % ks == 0 && get_group_size(config, config.hidden_size) % 8 == 0 &&
            get_group_size(config, config.inter_size) % 8 == 0;
@@ -1556,14 +1563,11 @@ public:
 
         batched_gemv_threshold = config.get_moe_batched_gemv_threshold();
         if (batched_gemv_threshold == 0) {
-            constexpr std::array routed_weights = {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2};
-            const bool all_routed_4bit = std::all_of(routed_weights.begin(), routed_weights.end(), [&](MOE3GemmInputIndex idx) {
-                return one_of(params.get_input_layout(static_cast<size_t>(idx)).data_type, {data_types::u4, data_types::i4});
-            });
             if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
                 // The u3 GEMV loses to the grouped GEMM much earlier than the other GEMVs
                 batched_gemv_threshold = MoE3GemmInt3Gemv::get_default_threshold(params);
-            } else if (prefill_impl == MoeGemmImpl::grouped_gemm && gpu_mask_gen_max_tokens == kGroupedGpuMaskGenMaxTokens && all_routed_4bit) {
+            } else if (prefill_impl == MoeGemmImpl::grouped_gemm && gpu_mask_gen_max_tokens == kGroupedGpuMaskGenMaxTokens &&
+                       routed_weights_are_4bit(params)) {
                 // For 4-bit routed weights from 6 tokens onward, XMX grouped GEMM with GPU mask gen outperforms per-(token, expert)
                 // SIMT batched GEMV across discrete and integrated Xe2/Xe3 GPUs while keeping 1..5-token steps on GEMV.
                 // 8-bit weights stay on the 32-token default because OneDNN grouped GEMM falls back to heuristic strategies there.
