@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-21-09-11-33-415-50751359939",
+  "timestamp": "2026-12-21T09:11:33Z",
+  "run_id": "50751359939",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50751359939",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "0525be96cf8c3fae5bb71f3923c1e2582a96065d",
+  "pr_number": "41229",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41229",
+  "author": "apietrzak-intel",
+  "category": "Flaky Test",
+  "title": "CachingTest.LoadMultiWithConfig_race fails with mock import_model call count mismatch on Windows",
+  "signature": "caching_test.cpp mock import_model call count mismatch EXPECT_CALL unsatisfied LoadMultiWithConfig_race|Flaky Test",
+  "signature_hash": "9f9ea52f699d8da3",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests failed: CachingTest.LoadMultiWithConfig_race/ByModelName_testCache mock import_model called 5 times, expected 6 (exit code 1)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status check failed because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\inference\\tests\\functional\\caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))...\n         Expected: to be called 6 times\n           Actual: called 5 times - unsatisfied and active",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\inference\\tests\\functional\\caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get())\n  Actual: false\nExpected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, where GetParam() = ((4-byte object <02-00 00-00>, \"ByModelName\", false), \"testCache\") (2045 ms)\n[  FAILED  ] 1 test, listed below:\n 1 FAILED TEST\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "CachingTest.LoadMultiWithConfig_race (caching_test.cpp, TEST_P around lines 2644-2685) is a wall-clock-bounded race test: it loops for TEST_DURATION_MS (2000 ms) loading a MULTI-device model through ov::Core and asserts mockPlugin->import_model(istream&, ...) is called devCount-1 times per iteration. The stop condition is time-based, so a slow or loaded Windows runner can leave the last iteration's concurrent imports unfinished when TearDown() calls Mock::VerifyAndClearExpectations. The failing run shows 5 of 6 expected calls, which matches the same known timing-sensitive pattern. The commit under test (0525be96, PR #41229) changes only src/plugins/intel_gpu/src/runtime/ze/ze_device.cpp (Level Zero EU count). The mock-plugin caching test does not exercise that code path, so the commit is not the cause.",
+  "reproduction_steps": "Not reliably reproducible locally. Build the functional tests and run `ov_inference_functional_tests --gtest_filter=*CachingTest.LoadMultiWithConfig_race*` in a loop (for example `--gtest_repeat=200`) on a loaded Windows machine to hit the race window.",
+  "recommended_actions": [
+    "Make the race test's iteration count deterministic, or join all import threads before the mock call-count expectations are verified, in src/inference/tests/functional/caching_test.cpp (LoadMultiWithConfig_race, around line 2673).",
+    "Until fixed, mark CachingTest.LoadMultiWithConfig_race as known-flaky on Windows through the test skip list so it does not block unrelated PRs.",
+    "No action needed on PR #41229: the intel_gpu Level Zero change is unrelated to this test."
+  ],
+  "prevention_strategies": "Replace wall-clock loop bounds with iteration counts, and add explicit join points before asserting mock call counts in multi-threaded caching tests. Auto-quarantine tests whose pattern count exceeds a recurrence threshold.",
+  "historical_context": "Same signature (9f9ea52f699d8da3) recorded on Windows runs 42699508369, 42814866016, 44741038774, 44879126796 and 45272584487 (2026-11-09 to 2026-11-24), each on unrelated commits. This run is occurrence 6, and the pattern record count is now 6. The failure is a long-standing flake, not a regression from commit 0525be96."
+}
