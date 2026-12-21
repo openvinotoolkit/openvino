@@ -488,6 +488,109 @@ TEST_P(OVCompiledGraphImportExportTestNPU, BatchHandledByPluginIsKeptAfterImport
     }
 }
 
+// The I/O layouts are not part of the compiled schedule: they are stored by the plugin in the blob (IO_LAYOUTS HSM
+// section / legacy metadata) and set back on the nodes of the dummy model built at import. A malformed layouts entry
+// does not make the import fail, it only loses the layouts, so the values themselves have to be checked.
+TEST_P(OVCompiledGraphImportExportTestNPU, IOLayoutsAreKeptAfterExportImport) {
+    ov::Core core;
+
+    // Distinct layouts on every I/O, so a mismatch between the indices of the layouts and those of the nodes is caught.
+    // The last output intentionally has no layout set, the empty value must also be restored as such.
+    const std::vector<ov::Layout> expectedInputLayouts = {ov::Layout("NCHW"), ov::Layout("NHWC")};
+    const std::vector<ov::Layout> expectedOutputLayouts = {ov::Layout("N..."), ov::Layout("?C??"), ov::Layout()};
+
+    // Build the model
+    auto input0 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 3, 8, 8});
+    input0->set_friendly_name("input0");
+    input0->get_output_tensor(0).set_names({"tensor_input0"});
+    input0->set_layout(expectedInputLayouts.at(0));
+    auto input1 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 3, 8, 8});
+    input1->set_friendly_name("input1");
+    input1->get_output_tensor(0).set_names({"tensor_input1"});
+    input1->set_layout(expectedInputLayouts.at(1));
+
+    auto add = std::make_shared<ov::op::v1::Add>(input0, input1);
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(input0, input1);
+    auto relu = std::make_shared<ov::op::v0::Relu>(input1);
+
+    ov::ResultVector results;
+    size_t outputIndex = 0;
+    for (const std::shared_ptr<ov::Node>& node : std::vector<std::shared_ptr<ov::Node>>{add, multiply, relu}) {
+        auto result = std::make_shared<ov::op::v0::Result>(node);
+        result->set_friendly_name("output" + std::to_string(outputIndex));
+        result->get_output_tensor(0).set_names({"tensor_output" + std::to_string(outputIndex)});
+        if (!expectedOutputLayouts.at(outputIndex).empty()) {
+            result->set_layout(expectedOutputLayouts.at(outputIndex));
+        }
+        results.push_back(std::move(result));
+        ++outputIndex;
+    }
+    auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{input0, input1}, "IOLayoutsModel");
+
+    const auto checkLayouts = [&](const ov::CompiledModel& compiledModel) {
+        const auto inputs = compiledModel.inputs();
+        const auto outputs = compiledModel.outputs();
+        ASSERT_EQ(inputs.size(), expectedInputLayouts.size());
+        ASSERT_EQ(outputs.size(), expectedOutputLayouts.size());
+
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            SCOPED_TRACE("input index: " + std::to_string(i));
+            const auto parameter =
+                std::dynamic_pointer_cast<const ov::op::v0::Parameter>(inputs.at(i).get_node_shared_ptr());
+            ASSERT_NE(parameter, nullptr);
+            EXPECT_EQ(parameter->get_layout(), expectedInputLayouts.at(i))
+                << "Actual: " << parameter->get_layout().to_string()
+                << ", expected: " << expectedInputLayouts.at(i).to_string();
+        }
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            SCOPED_TRACE("output index: " + std::to_string(i));
+            const auto result =
+                std::dynamic_pointer_cast<const ov::op::v0::Result>(outputs.at(i).get_node_shared_ptr());
+            ASSERT_NE(result, nullptr);
+            EXPECT_EQ(result->get_layout(), expectedOutputLayouts.at(i))
+                << "Actual: " << result->get_layout().to_string()
+                << ", expected: " << expectedOutputLayouts.at(i).to_string();
+        }
+    };
+
+    // Check the layouts of the compiled before export and after re-import (both stream and tensor paths)
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, configuration));
+    {
+        SCOPED_TRACE("compiled model");
+        checkLayouts(compiledModel);
+    }
+
+    std::stringstream blobStream;
+    OV_ASSERT_NO_THROW(compiledModel.export_model(blobStream));
+    const std::string blobStr = blobStream.str();
+
+    ov::CompiledModel importedModel;
+    OV_ASSERT_NO_THROW(importedModel = core.import_model(blobStream, target_device, configuration));
+    {
+        SCOPED_TRACE("model imported from stream");
+        checkLayouts(importedModel);
+    }
+
+    ov::Tensor blobTensor(ov::element::u8, ov::Shape{blobStr.size()}, blobStr.c_str());
+    ov::CompiledModel importedFromTensorModel;
+    OV_ASSERT_NO_THROW(importedFromTensorModel = core.import_model(blobTensor, target_device, configuration));
+    {
+        SCOPED_TRACE("model imported from tensor");
+        checkLayouts(importedFromTensorModel);
+    }
+
+    // The layouts read at import must also be written back when the imported model is exported again
+    std::stringstream reexportedBlobStream;
+    OV_ASSERT_NO_THROW(importedModel.export_model(reexportedBlobStream));
+    ov::CompiledModel reimportedModel;
+    OV_ASSERT_NO_THROW(reimportedModel = core.import_model(reexportedBlobStream, target_device, configuration));
+    {
+        SCOPED_TRACE("model re-imported after re-export");
+        checkLayouts(reimportedModel);
+    }
+}
+
 TEST_P(OVCompiledGraphImportExportTestNPU, ImportingEncryptedBlobThrows) {
     // Encryption callbacks require L0 graph ext version >= 1.17
     NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 17);
