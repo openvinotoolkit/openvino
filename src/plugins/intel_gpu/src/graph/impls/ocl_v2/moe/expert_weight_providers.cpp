@@ -153,6 +153,57 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     return slots;
 }
 
+std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_split(const std::vector<uint32_t>& experts,
+                                                                              const RoutedWeightViews& inputs,
+                                                                              const RoutedWeightViews& slot_buffers,
+                                                                              cldnn::stream& stream,
+                                                                              const BeforeLoad& before_load) {
+    reset_cache_if_slots_changed(slot_buffers);
+    std::unordered_map<uint32_t, std::pair<size_t, bool>> assigned;
+    for (const auto expert : experts) {
+        assigned.try_emplace(expert);
+    }
+    if (assigned.size() > _capacity) {
+        return std::nullopt;
+    }
+    for (const auto expert : experts) {
+        _cache->touch_if_filled(expert);
+    }
+    std::vector<std::pair<size_t, size_t>> misses;
+    auto* perf = moe_otd::get_perf_counters();
+    for (auto& [expert, slot_and_hit] : assigned) {
+        slot_and_hit = _cache->get_lru_item(expert);
+        const auto [slot, hit] = slot_and_hit;
+        if (hit) {
+            if (perf) {
+                perf->gpu_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            misses.emplace_back(expert, slot);
+            if (perf) {
+                perf->gpu_misses.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    ExpertSlotLease slots;
+    std::vector<int32_t> ready;
+    slots.reserve(experts.size());
+    ready.reserve(experts.size());
+    for (const auto expert : experts) {
+        const auto [slot, hit] = assigned.at(expert);
+        slots.push_back(slot);
+        ready.push_back(hit ? 1 : 0);
+    }
+    before_load(slots, ready);
+    if (!misses.empty()) {
+        moe_otd::fill_weights_memory_batch(stream, _weight_reader, get_sliced_tensors(inputs, slot_buffers), misses);
+        for (const auto& miss : misses) {
+            _cache->set_filled(miss.second);
+        }
+    }
+    return slots;
+}
+
 size_t OffloadExpertWeightProvider::acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) {
     reset_cache_if_slots_changed(slots);
     auto* perf = moe_otd::get_perf_counters();

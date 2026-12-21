@@ -37,6 +37,14 @@ void LRUCache::evict_one() {
     evict_one_unlocked();
 }
 
+void LRUCache::touch_if_filled(size_t expert) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto it = m_map.find(Key{expert});
+    if (it != m_map.end() && m_filled_list[it->second->lru_expert_no]) {
+        move_to_end(it->second);
+    }
+}
+
 std::pair<size_t, bool> LRUCache::get_lru_item(size_t expert) {
     std::lock_guard<std::mutex> lock(m_mutex);
 

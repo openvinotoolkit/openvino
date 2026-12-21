@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -54,6 +55,8 @@ public:
 // at construction from graph-build time information.
 class OffloadExpertWeightProvider : public IExpertWeightProvider {
 public:
+    using BeforeLoad = std::function<void(const ExpertSlotLease&, const std::vector<int32_t>&)>;
+
     OffloadExpertWeightProvider(size_t capacity,
                                 const cldnn::MOECompressed::Config& config,
                                 std::vector<size_t> weight_bin_offsets,
@@ -75,6 +78,11 @@ public:
                                                             const RoutedWeightViews& inputs,
                                                             const RoutedWeightViews& slot_buffers,
                                                             cldnn::stream& stream) override;
+    std::optional<ExpertSlotLease> try_acquire_split(const std::vector<uint32_t>& experts,
+                                                     const RoutedWeightViews& inputs,
+                                                     const RoutedWeightViews& slot_buffers,
+                                                     cldnn::stream& stream,
+                                                     const BeforeLoad& before_load);
     size_t acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) override;
 
     LRUCache& cache() {
