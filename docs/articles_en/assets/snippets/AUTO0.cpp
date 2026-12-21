@@ -26,5 +26,16 @@ ov::CompiledModel model4 = core.compile_model(model, "AUTO", ov::device::priorit
 core.set_property("AUTO", ov::device::priorities("GPU,CPU"));
 //! [part0]
 }
+{
+//! [part_cumulative_cpu_reservation]
+ov::Core core;
+std::shared_ptr<ov::Model> model = core.read_model("sample.xml");
+
+// Reserve CPU cores for GPU only; a top-level setting would also apply to CPU.
+ov::CompiledModel compiled_model = core.compile_model(model, "AUTO:GPU,CPU",
+    ov::device::properties("GPU", ov::hint::enable_cpu_reservation(true)),
+    ov::hint::performance_mode(ov::hint::PerformanceMode::CUMULATIVE_THROUGHPUT));
+//! [part_cumulative_cpu_reservation]
+}
     return 0;
 }

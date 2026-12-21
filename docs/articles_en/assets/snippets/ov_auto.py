@@ -78,6 +78,20 @@ def part3():
     #! [part3]
 
 
+def cumulative_cpu_reservation():
+    #! [py_ov_auto_cumulative_cpu_reservation]
+    core = ov.Core()
+    compiled_model = core.compile_model(
+        model,
+        "AUTO:GPU,CPU",
+        {
+            device.properties: {"GPU": {hints.enable_cpu_reservation: True}},
+            hints.performance_mode: hints.PerformanceMode.CUMULATIVE_THROUGHPUT,
+        },
+    )
+    #! [py_ov_auto_cumulative_cpu_reservation]
+
+
 def part4():
     #! [part4]
     core = ov.Core()
@@ -192,3 +206,4 @@ def main():
         return 0
     part0()
     part1()
+    cumulative_cpu_reservation()
