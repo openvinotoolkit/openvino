@@ -134,7 +134,7 @@ class AsyncInferQueue:
         """
 class AttentionCache:
     """
-    openvino.AttentionCache is the paged storage for attention state that the plugin of a compiled model manages. Everything is model-level, as if the model were not split.
+    openvino.AttentionCache is the paged storage for attention state that the plugin of a compiled model manages, e.g. because it splits the state across devices. When from_compiled_model() returns None, the application allocates and binds the cache inputs itself. The object keeps the plugin loaded and may outlive the compiled model; blocks allocated after the compiled model is gone are bound to no infer request. Everything is model-level: layouts, sizes and block indices refer to the model as if it were not split. A block index addresses the same tokens (KEY_VALUE) or the same sequence slot (LINEAR_ATTENTION_STATE) in every layer of the group, and an operation applies to all tensors of the group. An operation's effect is visible to the next inference when it returns; operations must not overlap an inference.
     """
     class TensorInfo:
         """

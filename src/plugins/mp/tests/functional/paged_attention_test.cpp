@@ -81,7 +81,7 @@ protected:
     }
 
     static ov::AttentionCache cache_of(const ov::CompiledModel& compiled) {
-        return ov::AttentionCache::from(compiled);
+        return ov::AttentionCache::from_compiled_model(compiled);
     }
 
     static size_t block_size_of(const ov::AttentionCache& cache) {

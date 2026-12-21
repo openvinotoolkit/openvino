@@ -259,13 +259,13 @@ Things to know:
 
 The KV cache of a paged-attention model is split across the GPUs, so the
 application does not allocate it. The plugin manages it instead, and
-`ov::AttentionCache::from(compiled)` hands it out (an empty object for a model
+`ov::AttentionCache::from_compiled_model(compiled)` hands it out (an empty object for a model
 whose plugin manages no cache); OpenVINO GenAI's continuous-batching
 pipeline uses it on its own. Everything it reports is about the model as if it
 were not split:
 
 ```cpp
-auto cache = ov::AttentionCache::from(compiled);      // false: the application allocates the cache itself
+auto cache = ov::AttentionCache::from_compiled_model(compiled);  // false: the application allocates the cache itself
 auto group = cache.get_groups()[0];                   // GroupInfo::Kind::KEY_VALUE: key_cache.N / value_cache.N
 size_t blocks = cache.get_available_memory() / group.block_size_in_bytes;
 cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer request

@@ -178,7 +178,7 @@ void CacheController::check_allocated() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     OPENVINO_ASSERT(m_num_blocks > 0,
                     "[MP] The paged-attention cache has not been allocated. Allocate it through "
-                    "ov::AttentionCache::from(compiled_model) before inferring.");
+                    "ov::AttentionCache::from_compiled_model(compiled_model) before inferring.");
 }
 
 void CacheController::zero(const ov::SoPtr<ov::ITensor>& tensor, size_t first_block, size_t num_blocks) const {

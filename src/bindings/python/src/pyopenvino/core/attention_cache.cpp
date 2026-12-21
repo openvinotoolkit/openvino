@@ -17,7 +17,14 @@ namespace py = pybind11;
 void regclass_AttentionCache(py::module m) {
     py::class_<ov::AttentionCache> cls(m, "AttentionCache");
     cls.doc() = "openvino.AttentionCache is the paged storage for attention state that the plugin of a compiled "
-                "model manages. Everything is model-level, as if the model were not split.";
+                "model manages, e.g. because it splits the state across devices. When from_compiled_model() returns "
+                "None, the application allocates and binds the cache inputs itself. The object keeps the plugin "
+                "loaded and may outlive the compiled model; blocks allocated after the compiled model is gone are "
+                "bound to no infer request. Everything is model-level: layouts, sizes and block indices refer to the "
+                "model as if it were not split. A block index addresses the same tokens (KEY_VALUE) or the same "
+                "sequence slot (LINEAR_ATTENTION_STATE) in every layer of the group, and an operation applies to all "
+                "tensors of the group. An operation's effect is visible to the next inference when it returns; "
+                "operations must not overlap an inference.";
 
     cls.def("__repr__", [](const ov::AttentionCache& self) {
         return Common::get_simple_repr(self);
@@ -44,7 +51,7 @@ void regclass_AttentionCache(py::module m) {
     cls.def_static(
         "from_compiled_model",
         [](const ov::CompiledModel& compiled_model) -> std::optional<ov::AttentionCache> {
-            auto cache = ov::AttentionCache::from(compiled_model);
+            auto cache = ov::AttentionCache::from_compiled_model(compiled_model);
             if (!cache) {
                 return std::nullopt;
             }

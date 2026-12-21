@@ -26,8 +26,8 @@ namespace ov {
 
 IAttentionCache::~IAttentionCache() = default;
 
-AttentionCache AttentionCache::from(const CompiledModel& compiled_model) {
-    OPENVINO_ASSERT(compiled_model, "AttentionCache::from() needs an initialized CompiledModel.");
+AttentionCache AttentionCache::from_compiled_model(const CompiledModel& compiled_model) {
+    OPENVINO_ASSERT(compiled_model, "AttentionCache::from_compiled_model() needs an initialized CompiledModel.");
     std::vector<PropertyName> internal_properties;
     try {
         internal_properties = compiled_model.get_property(ov::internal::supported_properties);

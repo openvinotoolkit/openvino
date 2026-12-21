@@ -84,9 +84,9 @@ std::function<ov::Any(const std::string&)> listing(std::shared_ptr<ov::IAttentio
     };
 }
 
-/// What AttentionCache::from() makes of a compiled model whose plugin manages `impl`.
+/// What AttentionCache::from_compiled_model() makes of a compiled model whose plugin manages `impl`.
 ov::AttentionCache cache_of(std::shared_ptr<ov::IAttentionCache> impl, std::shared_ptr<void> library = {}) {
-    return ov::AttentionCache::from(compiled_model(listing(std::move(impl)), std::move(library)));
+    return ov::AttentionCache::from_compiled_model(compiled_model(listing(std::move(impl)), std::move(library)));
 }
 
 TEST(AttentionCacheTest, ForwardsEveryCallToTheImplementation) {
@@ -151,7 +151,7 @@ TEST(AttentionCacheTest, FromTakesTheCacheThePluginLists) {
 }
 
 TEST(AttentionCacheTest, FromIsEmptyWhenThePluginListsNoCache) {
-    EXPECT_FALSE(ov::AttentionCache::from(compiled_model([](const std::string& name) -> ov::Any {
+    EXPECT_FALSE(ov::AttentionCache::from_compiled_model(compiled_model([](const std::string& name) -> ov::Any {
         OPENVINO_ASSERT(name == ov::internal::supported_properties.name(), "unexpected property ", name);
         return std::vector<ov::PropertyName>{ov::internal::caching_properties.name()};
     })));
@@ -159,7 +159,7 @@ TEST(AttentionCacheTest, FromIsEmptyWhenThePluginListsNoCache) {
 
 // A compiled model that reports no internal properties at all has no cache either.
 TEST(AttentionCacheTest, FromIsEmptyWhenSupportedPropertiesThrows) {
-    EXPECT_FALSE(ov::AttentionCache::from(compiled_model([](const std::string& name) -> ov::Any {
+    EXPECT_FALSE(ov::AttentionCache::from_compiled_model(compiled_model([](const std::string& name) -> ov::Any {
         OPENVINO_THROW("unsupported property ", name);
     })));
 }
@@ -184,7 +184,7 @@ TEST(AttentionCacheTest, WorksAfterItsCompiledModelIsGone) {
             library_released = true;
         });
         const auto compiled = compiled_model(listing(impl), library);
-        cache = ov::AttentionCache::from(compiled);
+        cache = ov::AttentionCache::from_compiled_model(compiled);
     }
     EXPECT_FALSE(library_released);
     ASSERT_FALSE(weak_impl.expired());
@@ -237,7 +237,7 @@ TEST(AttentionCacheTest, ReleasesTheImplementationBeforeItsLibrary) {
 }
 
 TEST(AttentionCacheTest, NeedsAnInitializedCompiledModel) {
-    OV_EXPECT_THROW(ov::AttentionCache::from(ov::CompiledModel{}),
+    OV_EXPECT_THROW(ov::AttentionCache::from_compiled_model(ov::CompiledModel{}),
                     ov::Exception,
                     HasSubstr("needs an initialized CompiledModel"));
 }

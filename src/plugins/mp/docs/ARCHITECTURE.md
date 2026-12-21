@@ -317,7 +317,7 @@ The paged-attention cache of an MP model is split by KV head across the rank
 devices, so the application cannot allocate it through one remote context.
 The compiled model offers the internal property `ov::internal::attention_cache`
 instead (absent when the rank models report no cache groups): the
-`CacheController`, an `ov::IAttentionCache`, which `ov::AttentionCache::from()`
+`CacheController`, an `ov::IAttentionCache`, which `ov::AttentionCache::from_compiled_model()`
 wraps for the application:
 
 - **One KEY_VALUE group, model-level.** The tensors, layers, precisions and
@@ -345,7 +345,7 @@ wraps for the application:
   plugin's library and the core. The facade may outlive the compiled model;
   what it allocates then binds to no request.
 
-GenAI's continuous batching asks for the cache with `ov::AttentionCache::from()`
+GenAI's continuous batching asks for the cache with `ov::AttentionCache::from_compiled_model()`
 before looking for cache inputs and takes its memory budget from
 `get_available_memory()`.
 

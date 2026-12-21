@@ -266,7 +266,8 @@ inline constexpr Property<WeightSharingCtxPtr, PropertyMutability::RW> model_sha
 
 /**
  * @brief Read-only compiled-model property: the attention cache the plugin manages (ov::IAttentionCache).
- * A plugin that manages one lists it in ov::internal::supported_properties; ov::AttentionCache::from() wraps it.
+ * A plugin that manages one lists it in ov::internal::supported_properties; ov::AttentionCache::from_compiled_model()
+ * wraps it.
  * @ingroup ov_dev_api_plugin_api
  */
 static constexpr Property<std::shared_ptr<IAttentionCache>, PropertyMutability::RO> attention_cache{"ATTENTION_CACHE"};

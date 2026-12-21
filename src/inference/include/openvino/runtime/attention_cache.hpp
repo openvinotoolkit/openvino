@@ -31,9 +31,9 @@ class IAttentionCache;
  * @brief Paged storage for attention state that the plugin of a compiled model manages, e.g. because it splits
  * the state across devices.
  *
- * Obtained with from(); when the plugin does not manage the storage, the application allocates and binds the cache
- * inputs itself. The object keeps the plugin loaded and may outlive the compiled model; what it allocates then is
- * bound to no infer request.
+ * Obtained with from_compiled_model(); when the plugin does not manage the storage, the application allocates and
+ * binds the cache inputs itself. The object keeps the plugin loaded and may outlive the compiled model; what it
+ * allocates then is bound to no infer request.
  *
  * Everything is model-level: layouts, sizes and block indices refer to the model as if it were not split. A
  * block index addresses the same tokens (KEY_VALUE) or the same sequence slot (LINEAR_ATTENTION_STATE) in every
@@ -70,7 +70,7 @@ public:
     };
 
     /// @brief The storage the plugin of @p compiled_model manages; an empty object if the plugin manages none.
-    static AttentionCache from(const CompiledModel& compiled_model);
+    static AttentionCache from_compiled_model(const CompiledModel& compiled_model);
 
     /// @brief An empty object.
     AttentionCache() = default;
