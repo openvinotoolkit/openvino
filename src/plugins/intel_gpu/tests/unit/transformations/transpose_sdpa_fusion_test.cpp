@@ -480,6 +480,35 @@ TEST_F(TransformationTestsF, SinkTransposeThroughSplitForSDPA_DynamicHeadsSqueez
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
 }
 
+// A zero-sized head count must not be merged: the merged Reshape uses special_zero, where 0 copies
+// an input dim, so the slices are squeezed instead and stay empty.
+TEST_F(TransformationTestsF, SinkTransposeThroughSplitForSDPA_EmptyHeadsSqueezeFallback) {
+    {
+        auto qkv = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 16, 3, 0, 32});
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(qkv, i64_const({0, 3, 2, 1, 4}));
+        auto split = std::make_shared<ov::op::v1::Split>(transpose, i64_const({2}, true), 3);
+        auto q = std::make_shared<ov::op::v0::Squeeze>(split->output(0), i64_const({2}));
+        auto k = std::make_shared<ov::op::v0::Squeeze>(split->output(1), i64_const({2}));
+        auto v = std::make_shared<ov::op::v0::Squeeze>(split->output(2), i64_const({2}));
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, false);
+
+        model = std::make_shared<ov::Model>(ov::OutputVector{sdpa}, ov::ParameterVector{qkv});
+        manager.register_pass<SinkTransposeThroughSplitForSDPA>();
+    }
+    {
+        auto qkv = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 16, 3, 0, 32});
+        auto split = std::make_shared<ov::op::v1::Split>(qkv, i64_const({2}, true), 3);
+        ov::OutputVector qkv_inputs;
+        for (size_t i = 0; i < 3; ++i) {
+            auto squeeze = std::make_shared<ov::op::v0::Squeeze>(split->output(i), i64_const({2}, true));
+            qkv_inputs.push_back(std::make_shared<ov::op::v1::Transpose>(squeeze, i64_const({0, 2, 1, 3})));
+        }
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(qkv_inputs[0], qkv_inputs[1], qkv_inputs[2], false);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{sdpa}, ov::ParameterVector{qkv});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
 // A split output that is also consumed outside SDPA keeps the original Transpose.
 TEST_F(TransformationTestsF, SinkTransposeThroughSplitForSDPA_NonSDPAConsumer) {
     auto qkv = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{64, 256, 576});

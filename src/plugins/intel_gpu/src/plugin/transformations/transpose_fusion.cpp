@@ -845,11 +845,12 @@ bool sink_transpose_through_split(const std::shared_ptr<ov::op::v1::Transpose>& 
 
         // Prefer merging the split axis with the next one ([.., n, H, ..] -> [.., n*H, ..]) so that
         // each slice keeps the rank of the SDPA input and no Squeeze is needed: the split outputs
-        // can then be consumed in place. This needs static dims from the split axis on; dims
-        // before it are kept via special_zero.
+        // can then be consumed in place. This needs static, non-zero dims from the split axis on
+        // (the merged Reshape uses special_zero, where 0 means "copy the input dim"); dims before
+        // it are kept via special_zero.
         bool can_merge = new_axis + 1 < rank;
         for (int64_t i = new_axis; can_merge && i < rank; ++i) {
-            can_merge = in_pshape[i].is_static();
+            can_merge = in_pshape[i].is_static() && in_pshape[i].get_length() > 0;
         }
         std::shared_ptr<ov::Node> new_split;
         if (can_merge) {
