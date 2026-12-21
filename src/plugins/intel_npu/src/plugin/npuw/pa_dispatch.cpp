@@ -64,14 +64,20 @@ std::vector<ov::npuw::pa::ChunkRun> ov::npuw::pa::plan_chunks(const Dispatch& d,
     std::sort(sizes.begin(), sizes.end(), std::greater<std::size_t>());
     OPENVINO_ASSERT(!sizes.empty() && sizes.back() == 1u, "PA: no variant takes one token");
 
+    // The dispatch is cut into ranges of tokens, and each range goes through
+    // the largest variants that fit what is left of it. A subsequence is one
+    // range. A sequence that is being generated comes with one token, and on
+    // its own it would take a run of the one-token variant, so the one-token
+    // subsequences in a row make one range: eight of them take one run of the
+    // eight-token variant.
     const auto& sub = d.subsequence_begins;
-    const auto is_decode = [&](int64_t s) {
+    const auto has_one_token = [&](int64_t s) {
         return sub[s + 1] - sub[s] == 1;
     };
     std::vector<ChunkRun> runs;
     for (int64_t s = 0, end = 0; s < d.sequences(); s = end) {
         end = s + 1;
-        while (is_decode(s) && end < d.sequences() && is_decode(end)) {
+        while (has_one_token(s) && end < d.sequences() && has_one_token(end)) {
             ++end;
         }
         for (int64_t first = sub[s]; first < sub[end];) {
