@@ -201,6 +201,29 @@ void validate_moe_fused(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
+bool can_device_route_model(const std::shared_ptr<ov::Model>& variant) {
+    bool found = false;
+    const ov::npuw::moe::BatchedMoEPattern pattern;
+    for (const auto& node : variant->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v1::ReduceSum>(node)) {
+            continue;
+        }
+        ov::pass::pattern::Matcher matcher(pattern.root(), "LLMMoEDeviceEligibility");
+        if (matcher.match(node)) {
+            const auto topology = pattern.extract(matcher);
+            if (!topology || !ov::npuw::moe::can_device_route(*topology)) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    return found;
+}
+
+}  // namespace
+
+namespace ov::npuw::moe {
+
 void apply_moe_config(ov::AnyMap& stage_config,
                       ::intel_npu::npuw::llm::MoEHint moe_hint,
                       const std::string& stage_name) {
@@ -266,33 +289,15 @@ void apply_moe_config(ov::AnyMap& stage_config,
     }
 }
 
-bool can_device_route_model(const std::shared_ptr<ov::Model>& variant) {
-    bool found = false;
-    const ov::npuw::moe::BatchedMoEPattern pattern;
-    for (const auto& node : variant->get_ordered_ops()) {
-        if (!ov::is_type<ov::op::v1::ReduceSum>(node)) {
-            continue;
-        }
-        ov::pass::pattern::Matcher matcher(pattern.root(), "LLMMoEDeviceEligibility");
-        if (matcher.match(node)) {
-            const auto topology = pattern.extract(matcher);
-            if (!topology || !ov::npuw::moe::can_device_route(*topology)) {
-                return false;
-            }
-            found = true;
-        }
-    }
-    return found;
-}
-
-}  // namespace
-
-namespace ov::npuw::moe {
-
 bool is_moe_model(const std::shared_ptr<ov::Model>& model, const ::intel_npu::Config& cfg) {
     using MoEHint = ::intel_npu::npuw::llm::MoEHint;
-    const bool allow_legacy_names = cfg.get<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>() != MoEHint::FUSED &&
-                                    cfg.get<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>() != MoEHint::FUSED;
+    return is_moe_model(model,
+                        cfg.get<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>() == MoEHint::FUSED ||
+                            cfg.get<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>() == MoEHint::FUSED);
+}
+
+bool is_moe_model(const std::shared_ptr<ov::Model>& model, bool fused) {
+    const bool allow_legacy_names = !fused;
     const BatchedMoEPattern pattern;
     for (const auto& op : model->get_ops()) {
         const bool expert_graph = allow_legacy_names ? pattern.match(op).has_value() : pattern.has_expert_candidate(op);
@@ -341,18 +346,6 @@ void apply_moe_fusion(const std::shared_ptr<ov::Model>& model) {
     fusion_manager.run_passes(model);
     validate_moe_fused(model);
     restore_weightless_attrs(model, original_attrs);
-}
-
-bool has_expert_graph(const std::shared_ptr<ov::Model>& model) {
-    const BatchedMoEPattern pattern;
-    const auto ops = model->get_ops();
-    return std::any_of(ops.begin(), ops.end(), [&](const std::shared_ptr<ov::Node>& op) {
-        return pattern.match(op).has_value();
-    });
-}
-
-void configure_host_routed(ov::AnyMap& stage_config) {
-    apply_moe_config(stage_config, ::intel_npu::npuw::llm::MoEHint::HOST_ROUTED, "PA");
 }
 
 void fuse_requested_stages(const ::intel_npu::Config& cfg,
