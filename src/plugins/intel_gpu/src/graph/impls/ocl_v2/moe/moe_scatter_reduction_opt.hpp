@@ -16,7 +16,9 @@ namespace ov::intel_gpu::ocl {
 struct MoeScatterReductionOpt : public MoeScatterReductionBase {
     OV_GPU_PRIMITIVE_IMPL("ocl::moe_scatter_reduction::opt")
     // Its kernels use no sub-group built-ins, so it also runs on a device without sub-groups.
-    bool requires_sub_groups() const override { return false; }
+    bool requires_sub_groups() const override {
+        return false;
+    }
     explicit MoeScatterReductionOpt(shape_types shape_type, ValidateFunc vf = nullptr) : MoeScatterReductionBase(shape_type, std::move(vf)) {}
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
