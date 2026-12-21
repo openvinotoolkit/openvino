@@ -754,8 +754,8 @@ bool is_grouped_gemm_activation_type(ov::element::Type type) {
 
 // 2Dx3D GroupedMatMul runs on oneDNN grouped_gemm, which supports only f16 and f32 activations, so it is decomposed into MatMuls
 // for other activation types. With dynamic inference precision the activation type is kept as is, so it is checked per node.
-// 3Dx3D GroupedMatMul is lowered to a batched FullyConnected on immad devices and decomposed on the others. Without oneDNN
-// grouped_gemm, every GroupedMatMul is decomposed.
+// 3Dx3D GroupedMatMul is lowered to a batched FullyConnected on immad devices and decomposed on the others, because the OCL
+// FullyConnected has no batched (3D) weights support. Without oneDNN grouped_gemm, every GroupedMatMul is decomposed.
 void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
                                            const cldnn::device_info& device_info,
                                            const ExecutionConfig& config,
@@ -767,19 +767,28 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
         manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>();
         return;
     }
-    if (!device_info.supports_immad) {
+    const bool decompose_3dx3d = !device_info.supports_immad;
+    const bool check_activation_type = !is_grouped_gemm_activation_type(infer_precision);
+    if (decompose_3dx3d) {
         manager.register_pass<ov::pass::ConvertGroupedMatMul3Dx3DToMatMul>();
     }
-    if (is_grouped_gemm_activation_type(infer_precision)) {
+    if (!decompose_3dx3d && !check_activation_type) {
         return;
     }
-    auto needs_decomposition = [infer_precision](const std::shared_ptr<const ov::Node>& node) {
-        return node->get_input_partial_shape(0).rank() == 2 &&
+    auto needs_decomposition = [=](const std::shared_ptr<const ov::Node>& node) {
+        const auto rank = node->get_input_partial_shape(0).rank();
+        if (rank == 3) {
+            return decompose_3dx3d;
+        }
+        return check_activation_type && rank == 2 &&
                (infer_precision != ov::element::dynamic || !is_grouped_gemm_activation_type(node->get_input_element_type(0)));
     };
     auto pass_config = manager.get_pass_config();
     // ConvertGroupedMatMulToGroupedMatMulCompressed is registered before: keep the GroupedMatMul to be decomposed uncompressed.
     pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(needs_decomposition);
+    if (!check_activation_type) {
+        return;
+    }
     pass_config->set_callback<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>([needs_decomposition](const std::shared_ptr<const ov::Node>& node) {
         return !needs_decomposition(node);
     });

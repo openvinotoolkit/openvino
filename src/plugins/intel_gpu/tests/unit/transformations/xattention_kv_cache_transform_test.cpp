@@ -288,6 +288,49 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicQuantization,
                                          DynamicQuantizeParams{true, true, 16, true},
                                          DynamicQuantizeParams{true, false, 16, true}));
 
+namespace {
+// 3Dx3D GroupedMatMul with u8 [G, N, K] weights: Convert -> Multiply(scale [G, N, 1]).
+std::shared_ptr<ov::Model> create_compressed_3d3d_grouped_matmul_model() {
+    auto data = std::make_shared<v0::Parameter>(element::f16, PartialShape{4, -1, 128});
+    auto weights = v0::Constant::create(element::u8, Shape{4, 256, 128}, {1});
+    auto convert = std::make_shared<v0::Convert>(weights, element::f16);
+    auto scale = v0::Constant::create(element::f16, Shape{4, 256, 1}, {1});
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(convert, scale);
+    auto gmm = std::make_shared<ov::op::v17::GroupedMatMul>(data, multiply);
+    return std::make_shared<ov::Model>(OutputVector{gmm}, ParameterVector{data});
+}
+}  // namespace
+
+using GroupedMatMul3Dx3DParams = std::tuple<bool, ov::element::Type>;
+
+class GroupedMatMul3Dx3DPipelineTest : public testing::TestWithParam<GroupedMatMul3Dx3DParams> {};
+
+// With oneDNN on (e.g. enabled for a 2Dx3D GroupedMatMul in the same model), a compressed 3Dx3D GroupedMatMul is kept for
+// the batched FullyConnected only on immad devices: the OCL FullyConnected cannot run its 3D weights.
+TEST_P(GroupedMatMul3Dx3DPipelineTest, KeepsCompressedOnlyOnImmad) {
+    const auto& [supports_immad, infer_precision] = GetParam();
+    cldnn::device_info info{};
+    info.supports_immad = supports_immad;
+    info.arch = cldnn::gpu_arch::xe_hpg;
+    ov::intel_gpu::ExecutionConfig config;
+    config.set_property(ov::intel_gpu::use_onednn(true));
+
+    auto model = create_compressed_3d3d_grouped_matmul_model();
+    ov::pass::Manager manager;
+    // Registered as in TransformationsPipeline::apply()
+    manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+        std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::i8, ov::element::u8});
+    ov::intel_gpu::register_grouped_matmul_decomposition(manager, info, config, infer_precision);
+    manager.run_passes(model);
+
+    EXPECT_EQ(has_node_type(model, "GroupedMatMulCompressed"), supports_immad);
+    EXPECT_EQ(has_node_type(model, "MatMul"), !supports_immad);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul3Dx3D,
+                         GroupedMatMul3Dx3DPipelineTest,
+                         testing::Combine(testing::Bool(), testing::Values(element::f16, element::f32, element::dynamic)));
+
 TEST(XAttentionTransformPipelineTest, NormalizesByTokenFp16RtInfoToCompressedCacheLayout) {
     auto& engine = get_test_engine();
     auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
