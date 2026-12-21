@@ -157,30 +157,39 @@ TEST_P(ZeroMemPoolTests, AllocationExceedingMaxMemAllocSizeThrows) {
         "exceeds the driver's maximum single allocation size");
 }
 
-// TEMPORARY local-only test: exercises the zeMemAllocHost driver-level failure path directly. Requires the
+// TEMPORARY local-only test: exercises the zeMemAllocHost driver-level failure path directly, by requesting more
+// than the remaining aggregate memory budget tracked by the driver (totalMemSize - allocMemSize), which unlike
+// maxAllocSize is a live, real resource counter rather than a self-reported static constant. Requires both
 // OPENVINO_ASSERT guards in ZeroMem::ZeroMem (zero_mem.cpp) to be commented out locally, since otherwise the
 // oversized request is rejected earlier by those guards and zeMemAllocHost is never reached. Must not be
 // committed alongside those disabled guards.
-TEST_P(ZeroMemPoolTests, AllocationSlightlyExceedingMaxMemAllocSizeFailsInDriver) {
+TEST_P(ZeroMemPoolTests, AllocationExceedingRemainingMemSizeFailsInDriver) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    const uint64_t maxAllocSize = init_struct->getMaxMemAllocSize();
+    if (!init_struct->isTotalMemSizeAggregateBudget()) {
+        GTEST_SKIP() << "Driver does not report a real aggregate memory budget, cannot exercise the "
+                        "remaining-memory guard";
+    }
+
+    const uint64_t totalMemSize = init_struct->getTotalMemSize();
+    const uint64_t allocMemSize = init_struct->getAllocMemSize();
+    const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
     constexpr uint64_t alignment = 4096;
     constexpr uint64_t padding = alignment;
 
-    if (maxAllocSize == 0) {
-        GTEST_SKIP() << "Driver reports no usable maxMemAllocSize (0), cannot exercise the oversized-allocation guard";
+    if (remainingMemSize > std::numeric_limits<uint64_t>::max() - padding - alignment) {
+        GTEST_SKIP() << "Remaining memory size (" << remainingMemSize
+                     << ") is too close to UINT64_MAX, cannot construct an oversized request without integer "
+                        "overflow";
     }
 
-    if (maxAllocSize > std::numeric_limits<uint64_t>::max() - padding - alignment) {
-        GTEST_SKIP() << "Driver reports an unbounded maxMemAllocSize (" << maxAllocSize
-                     << "), cannot construct an oversized request without integer overflow";
-    }
+    const size_t oversizedBytes = static_cast<size_t>(remainingMemSize) + padding;
+    std::cerr << "totalMemSize: " << totalMemSize << ", allocMemSize: " << allocMemSize
+              << ", remainingMemSize: " << remainingMemSize << ", oversizedBytes: " << oversizedBytes << std::endl;
 
-    const size_t oversizedBytes = static_cast<size_t>(maxAllocSize) + padding;
-    std::cerr << "oversizedBytes: " << oversizedBytes << std::endl;
-
-    ::intel_npu::zero_mem::allocate_memory(init_struct, oversizedBytes, alignment);
+    OV_EXPECT_THROW_HAS_SUBSTRING(::intel_npu::zero_mem::allocate_memory(init_struct, oversizedBytes, alignment),
+                                  ov::Exception,
+                                  "zeMemAllocHost");
 }
 
 TEST_P(ZeroMemPoolTests, MultiThreadingReUseAlreadyAllocatedImportedMemory) {
