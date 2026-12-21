@@ -50,20 +50,45 @@ struct select_impl : typed_primitive_impl_ocl<select> {
         size_t target_rank = std::max<size_t>(4, out_pshape.size());
 
         for (auto& input_layout : updated_impl_params.input_layouts) {
-            auto input_pshape = input_layout.get_partial_shape();
-            input_pshape = extend_shape_to_rank_from_begin(input_pshape, target_rank);
-            input_layout.set_partial_shape(input_pshape);
-            input_layout.format = format::adjust_to_rank(input_layout.format, input_pshape.size());
+            extend_layout_to_rank_from_begin(input_layout, target_rank);
         }
-
-        output_layout.set_partial_shape(extend_shape_to_rank_from_begin(out_pshape, target_rank));
-        output_layout.format = format::adjust_to_rank(output_layout.format, target_rank);
+        extend_layout_to_rank_from_begin(output_layout, target_rank);
 
         return updated_impl_params;
     }
 
+    static void extend_layout_to_rank_from_begin(layout& l, size_t target_rank) {
+        const auto pshape = l.get_partial_shape();
+        const size_t rank = pshape.size();
+        l.set_partial_shape(extend_shape_to_rank_from_begin(pshape, target_rank));
+        l.format = format::adjust_to_rank(l.format, target_rank);
+        if (rank >= target_rank || (!l.data_padding && !l.data_padding.is_dynamic())) {
+            return;
+        }
+        const size_t count = target_rank - rank;
+        std::vector<ov::Dimension::value_type> pad_low(count, 0);
+        std::vector<ov::Dimension::value_type> pad_up(count, 0);
+        pad_low.insert(pad_low.end(), l.data_padding._lower_size.begin(), l.data_padding._lower_size.begin() + rank);
+        pad_up.insert(pad_up.end(), l.data_padding._upper_size.begin(), l.data_padding._upper_size.begin() + rank);
+        padding::DynamicDimsMask dynamic_dims;
+        for (size_t i = 0; i < rank; ++i) {
+            dynamic_dims[i + count] = l.data_padding._dynamic_dims_mask[i];
+        }
+        l.data_padding = padding(pad_low, pad_up, dynamic_dims);
+    }
+
     kernel_impl_params canonicalize_shapes(const kernel_impl_params& impl_params) const override {
         return static_canonicalize_shapes(impl_params);
+    }
+
+    void update(primitive_inst& inst, const kernel_impl_params& impl_params) override {
+        auto new_impl_params = canonicalize_shapes(impl_params);
+        update_dispatch_data(new_impl_params);
+        for (size_t i = 0; i < new_impl_params.input_layouts.size(); ++i) {
+            new_impl_params.input_layouts[i].data_padding = impl_params.input_layouts[i].data_padding;
+        }
+        new_impl_params.output_layouts[0].data_padding = impl_params.output_layouts[0].data_padding;
+        inst.update_shape_info_tensor(new_impl_params);
     }
 
     void update_dispatch_data(const kernel_impl_params& impl_param) override {
