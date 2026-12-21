@@ -15,12 +15,6 @@
 
 namespace intel_npu::megakernel {
 
-namespace {
-
-constexpr std::uint32_t kNotWritten = 0xFFFFFFFFu;
-
-}  // namespace
-
 void BoundKernel::set(const char* bind, std::uint32_t value) const {
     if (const auto* field = desc->configBind(bind)) {
         std::memcpy(config + field->offset, &value, sizeof(value));
@@ -99,6 +93,8 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
                 m_flatStateWithoutRing = true;
             }
             break;
+        case ResourceType::Const:
+            OPENVINO_THROW("Megakernel: a const resource belongs to a version-3 manifest");
         }
     }
     if (!directories.empty()) {
@@ -182,16 +178,7 @@ void TableContract::useLongRope(bool on) {
 }
 
 bool TableContract::stateHolds(std::size_t pos, std::size_t ringHigh) const {
-    if (m_flatStateWithoutRing) {
-        return false;
-    }
-    if (pos == 0) {
-        return true;  // nothing before position 0 is read
-    }
-    return std::all_of(m_rings.begin(), m_rings.end(), [&](const KvRing& ring) {
-        const std::uint64_t low = pos > ring.window ? pos - ring.window : 0;
-        return low + ring.length >= ringHigh;
-    });
+    return step_protocol::stateHolds(m_rings, m_flatStateWithoutRing, pos, ringHigh);
 }
 
 void TableContract::reset() {
@@ -250,57 +237,19 @@ void TableContract::prepare(std::size_t index,
 }
 
 void TableContract::armStatus(std::size_t kernel) {
-    const auto& m = m_package.manifest();
-    const std::uint32_t stride = m.statusSlotBytes / 4;
-    std::uint32_t* status = m_kernels[kernel].status;
-    for (std::uint32_t w = 0; w < m.workers; ++w) {
-        status[w * stride] = kNotWritten;
-        status[w * stride + 2] = kNotWritten;
-    }
+    step_protocol::armStatus(m_package.manifest(), m_kernels[kernel].status);
 }
 
 void TableContract::verifyStatus(std::size_t kernel) const {
-    const auto& m = m_package.manifest();
-    const std::uint32_t stride = m.statusSlotBytes / 4;
-    for (std::uint32_t w = 0; w < m.workers; ++w) {
-        const std::uint32_t* s = m_kernels[kernel].status + w * stride;
-        if (m.statusCmx != 0 && s[0] == m.statusCmx) {
-            OPENVINO_THROW("Megakernel: ",
-                           m_kernels[kernel].desc->name,
-                           ": SHAVE ",
-                           w,
-                           " is out of CMX: needs ",
-                           s[1],
-                           " B per tile, ",
-                           s[2],
-                           " B free at entry");
-        }
-        OPENVINO_ASSERT(s[0] == m.statusOk,
-                        "Megakernel: ",
-                        m_kernels[kernel].desc->name,
-                        ": SHAVE ",
-                        w,
-                        " status ",
-                        s[0],
-                        " detail ",
-                        s[1]);
-    }
+    step_protocol::verifyStatus(m_package.manifest(), m_kernels[kernel].status, m_kernels[kernel].desc->name);
 }
 
 void TableContract::readLogits(std::size_t kernel, float* logits, std::size_t count) const {
-    count = std::min<std::size_t>(count, m_package.manifest().logitsRows);
-    std::memcpy(logits, m_io.at("logits"), count * sizeof(float));
-    std::uint32_t nonFinite = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        nonFinite |= (std::bit_cast<std::uint32_t>(logits[i]) & 0x7F800000u) == 0x7F800000u ? 1u : 0u;
-    }
-    if (nonFinite != 0) {
-        std::size_t at = 0;
-        while (std::isfinite(logits[at])) {
-            ++at;
-        }
-        OPENVINO_THROW("Megakernel: ", m_kernels[kernel].desc->name, ": nonfinite logit at index ", at);
-    }
+    step_protocol::readLogits(m_package.manifest(),
+                              static_cast<const float*>(m_io.at("logits")),
+                              logits,
+                              count,
+                              m_kernels[kernel].desc->name);
 }
 
 }  // namespace intel_npu::megakernel

@@ -30,6 +30,8 @@ void parseLimits(Context& ctx);
 void parsePipeline(Context& ctx);
 void parseResources(Context& ctx);  // the resources, the KV pool and the tables
 void parseKernels(Context& ctx);
+void parseArenas(Context& ctx);     // version 3: arenas and inputs
+void parseKernelsV3(Context& ctx);  // version 3: the kernels' Bind
 void parsePackageSection(Context& ctx);  // the weights list and package.*
 
 }  // namespace intel_npu::megakernel::manifest_detail

@@ -54,18 +54,66 @@ struct ModelInput {
 constexpr const char* kIdsPort = "input_ids";
 constexpr const char* kIdsBind = "input:input_ids";
 
+// A Bind word of a version-3 kernel: where an address comes from (abs, scratch, state, io, io_ptr) or the value of a config
+// field (const, position, n_tokens, flag, input_u32). The low 3 bits of the word are the tag (runtime/contract/launch_layout.hpp).
+enum class BindTag { Abs, Scratch, State, Io, IoPtr, Const, Position, NTokens, Flag, InputU32 };
+
+struct BindEntry {
+    BindTag tag = BindTag::Abs;
+    std::string table;   // abs: a table of Manifest::tables
+    std::string global;  // abs: a global weight
+    std::size_t resource = static_cast<std::size_t>(-1);  // abs: a const resource
+    std::uint64_t offset = 0;  // scratch, io, io_ptr, input_u32
+    std::uint32_t value = 0;   // const
+    std::uint32_t bit = 0;     // flag
+};
+
 struct KernelDesc {
     std::string name;
     std::uint32_t configBytes = 0;
     std::vector<ConfigField> config;
     std::vector<ParamDesc> params;
+    // version 3 (launch layout 3, docs/design/model_json_v3.md of the npu_dsl repository): the kernel's Bind, word i + 1 is bind[i]
+    std::uint64_t layout = 0;  // Bind word 0: the layout signature the ELF also carries
+    std::uint64_t scratchBytes = 0;
+    std::vector<std::string> flags;  // the bits of step word 1 the kernel reads
+    std::vector<BindEntry> bind;
 
     const ConfigField* configBind(const std::string& bind) const;
     const ParamDesc* ioBind(const std::string& bind) const;
-    // What a launch passes: the config block, the params, the status area.
+    // What a launch passes: version 2 the config block, the params, the status area; version 3 the six launch words.
     std::size_t launchParameters() const {
-        return params.size() + 2;
+        return bind.empty() ? params.size() + 2 : 6;
     }
+};
+
+// The memory of a version-3 launch other than the weights: the session's State (every state and page directory at its offset),
+// its Io (named regions; `inputs` holds one u64 address per model input), the Scratch the sessions share.
+struct IoRegion {
+    std::uint64_t offset = 0;
+    std::uint64_t bytes = 0;
+};
+struct Arenas {
+    static constexpr std::uint64_t kNoPlace = static_cast<std::uint64_t>(-1);
+    std::uint64_t stateBytes = 0;
+    std::vector<std::uint64_t> statePlace;  // per resource: its offset in State, kNoPlace for a weight or a const
+    std::uint64_t ioBytes = 0;
+    std::map<std::string, IoRegion> io;  // inputs, logits, token_out, status, pointers
+    std::uint64_t scratchBytes = 0;
+    // The u64 slots of the region `inputs`: the device address of the buffer of a model input (input_ids included), which
+    // the session sizes to the request.
+    struct InputSlot {
+        std::string port;
+        std::uint32_t rowBytes = 0;
+        std::uint64_t slot = 0;  // offset in Io
+    };
+    std::vector<InputSlot> inputs;
+    // The u64 slots of the region `pointers`: the device address of a global the session chooses (pipeline.long_rope).
+    struct PointerSlot {
+        std::string global;
+        std::uint64_t slot = 0;
+    };
+    std::vector<PointerSlot> pointers;
 };
 
 // The pages of a paged KV cache: a page directory has 2 u32 per page; a page is kBytes of K then vBytes of V
@@ -87,7 +135,8 @@ struct KvRing {
 enum class ResourceType {
     Weight,        // a tensor of a weight file of the package
     State,         // memory of a session, zero at the start of a conversation
-    PageDirectory  // the page directory of a paged KV cache, written by the session as it adds pages
+    PageDirectory, // the page directory of a paged KV cache, written by the session as it adds pages
+    Const          // version 3: package memory of one 16-bit value in every element (fill)
 };
 
 struct ResourceDesc {
@@ -97,15 +146,17 @@ struct ResourceDesc {
     std::string tensor;
     std::size_t weight = 0;  // weight: its index in Manifest::weights
     std::uint64_t bytes = 0;
+    std::uint16_t fill = 0;      // const
     std::optional<KvRing> ring;  // state: a ring holds what a rewind needs while the window has not moved past it
 };
 
 // A table parameter's words: zero, then `init` (word, value), then at each `addresses` word the 64-bit device address
-// of a resource (low word first).
+// of a resource (low word first). Version 3: at each `stateRelocs` word the resource's offset in the session's State.
 struct TableImage {
     std::uint32_t words = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> init;
     std::vector<std::pair<std::uint32_t, std::size_t>> addresses;
+    std::vector<std::pair<std::uint32_t, std::size_t>> stateRelocs;
 };
 
 // A weight the package provides: a global (layer < 0) or a tensor of a layer file.
@@ -128,10 +179,12 @@ constexpr std::size_t kPrefillKernel = 1;
 constexpr std::size_t kDecodeAltKernel = 2;  // only when the manifest has pipeline.decode_alt
 static_assert(kDecodeKernel == 0 && kPrefillKernel == 1 && kDecodeAltKernel == 2, "kernels() fills the vector densely");
 
-// The model.json of a package (version 2, written by the package exporter of the npu_dsl repository), validated. Only
+// The model.json of a package (version 2 or 3, written by the package exporter of the npu_dsl repository), validated. Only
 // what a language model with a prefill and a decode kernel needs; anything else is refused by name. The tables the
 // kernels find the weights and the state through are given word for word: the plugin knows no layer or kind.
 struct Manifest {
+    std::uint32_t version = 2;  // 3: launch layout 3 (arenas, Bind; the kernels take six launch words)
+    std::optional<Arenas> arenas;  // version 3
     std::string name;
     std::string deviceKey;
     std::uint32_t tiles = 0;

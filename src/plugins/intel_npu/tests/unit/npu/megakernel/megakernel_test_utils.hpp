@@ -79,7 +79,7 @@ inline std::string fixtureJson() {
            R"("offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
            R"({"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"table","role":"table","bytes":40},)"
            R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},{"name":"ids",)"
-           R"("role":"io","bind":"tokens","dtype":"u32","bytes":64},{"name":"logits","role":"io","bind":"logits",)"
+           R"("role":"io","bind":"input:input_ids","dtype":"u32","bytes":64},{"name":"logits","role":"io","bind":"logits",)"
            R"("dtype":"f32","bytes":32}]}},"package":{"index":"index.txt","globals":"globals.bin","alignment":64,)"
            R"("layers":["layer_00.bin","layer_01.bin"]}})";
 }
@@ -116,7 +116,7 @@ inline std::string kindsFixtureJson() {
            R"("offset":8,"bytes":4,"bind":"n_tokens"},{"name":"want_logits","offset":12,"bytes":4,)"
            R"("bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"tabA",)"
            R"("role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},{"name":"embed","role":"global",)"
-           R"("bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":64},{"name":"scr",)"
+           R"("bytes":64},{"name":"ids","role":"io","bind":"input:input_ids","dtype":"u32","bytes":64},{"name":"scr",)"
            R"("role":"scratch","bytes":128},{"name":"ones","role":"const","bytes":8,"fill_u16":15360},)"
            R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
            R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin",)"
@@ -153,7 +153,7 @@ inline std::string headerKindFixtureJson() {
            R"("offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
            R"({"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"table","role":"table","bytes":40},)"
            R"({"name":"embed","role":"global","bytes":64},{"name":"scr","role":"scratch","bytes":128},{"name":"ids",)"
-           R"("role":"io","bind":"tokens","dtype":"u32","bytes":64},{"name":"logits","role":"io","bind":"logits",)"
+           R"("role":"io","bind":"input:input_ids","dtype":"u32","bytes":64},{"name":"logits","role":"io","bind":"logits",)"
            R"("dtype":"f32","bytes":32}]}},"package":{"index":"index.txt","globals":"globals.bin","alignment":64,)"
            R"("layers":["layer_00.bin","layer_01.bin"]}})";
 }
@@ -207,7 +207,7 @@ inline std::string pagedKindsFixtureJson() {
            R"("offset":8,"bytes":4,"bind":"n_tokens"},{"name":"want_logits","offset":12,"bytes":4,)"
            R"("bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":2}],"params":[{"name":"tabA",)"
            R"("role":"table","bytes":40},{"name":"tabB","role":"table","bytes":28},{"name":"embed","role":"global",)"
-           R"("bytes":64},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":64},{"name":"scr",)"
+           R"("bytes":64},{"name":"ids","role":"io","bind":"input:input_ids","dtype":"u32","bytes":64},{"name":"scr",)"
            R"("role":"scratch","bytes":128},{"name":"ones","role":"const","bytes":8,"fill_u16":15360},)"
            R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
            R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin",)"
@@ -243,17 +243,6 @@ inline std::string inputFixtureJson(const std::string& decodeBytes = "6", const 
                         logits + R"(},"package")",
                         R"({"name":"pli","role":"io","bind":"input:per_layer_inputs","dtype":"f16","bytes":)" +
                             prefillBytes + "}," + logits + R"(},"package")");
-}
-
-// The input fixture without ids: the prefill kernel has no input_ids buffer and the decode kernel no token config word, the
-// tokens come as the model input per_layer_inputs only (as a package that takes the embeddings of the tokens). The
-// parameters are then the config block, the table, embed, scr, the input and logits in both kernels.
-inline std::string noIdsFixtureJson() {
-    return replaceFirst(replaceFirst(inputFixtureJson(),
-                                     R"({"name":"ids","role":"io","bind":"input:input_ids","dtype":"u32","bytes":64},)",
-                                     ""),
-                        R"({"name":"token","offset":8,"bytes":4,"bind":"token"},)",
-                        "");
 }
 
 // The input fixture without ids: the prefill kernel has no input_ids buffer and the decode kernel no token config word, the
@@ -344,7 +333,15 @@ struct LaunchRecord {
     std::vector<std::uint32_t> table;   // the first layer table
     std::vector<std::uint32_t> tokens;  // the token buffer (the prefill kernel)
     std::vector<void*> params;          // the parameters, as the device got them (host memory of the mock)
+    // launch layout 3: the six launch words and the kernel's Bind (word 0 the layout signature)
+    std::vector<std::uint64_t> words;
+    std::vector<std::uint64_t> bind;
 };
+
+// What the version-3 fixture states (v3FixtureJson): the Io regions, the Bind of each kernel (word i + 1 is bind[i]).
+constexpr std::uint64_t kV3LogitsOffset = 64, kV3StatusOffset = 128, kV3InputsOffset = 0;
+constexpr std::size_t kV3DecodeBindWords = 11, kV3PrefillBindWords = 10;
+constexpr std::uint64_t kV3DecodeLayout = 0xa1, kV3PrefillLayout = 0xb2;
 
 // A device whose memory is host memory at fake device addresses above 4 GiB, and whose kernels are not run: a launch
 // is recorded and answers as the test says (status, logits, a failure).
@@ -456,6 +453,35 @@ private:
             void* logits = params.at(params.size() - 2);
             const auto& written = prefill && !m_device.prefillLogits.empty() ? m_device.prefillLogits : m_device.logits;
             std::memcpy(logits, written.data(), written.size() * sizeof(float));
+        }
+
+        // The version-3 fixture's kernels: the table is Bind word 1, the status and the logits are at their Io offsets,
+        // the prefill kernel reads its ids through the slot of the region inputs.
+        void runWords(const std::vector<std::uint64_t>& words) override {
+            const bool prefill = m_kernel == "prefill";
+            LaunchRecord record;
+            record.kernel = m_kernel;
+            record.words = words;
+            const auto* bind = reinterpret_cast<const std::uint64_t*>(m_device.hostPointer(words.at(2)));
+            record.bind.assign(bind, bind + (prefill ? kV3PrefillBindWords : kV3DecodeBindWords));
+            const auto* table = reinterpret_cast<const std::uint32_t*>(m_device.hostPointer(record.bind.at(1)));
+            record.table.assign(table, table + kTableWords);
+            std::uint8_t* io = m_device.hostPointer(words.at(5));
+            std::uint64_t ids = 0;
+            std::memcpy(&ids, io + kV3InputsOffset, sizeof(ids));
+            const auto* tokens = reinterpret_cast<const std::uint32_t*>(m_device.hostPointer(ids));
+            record.tokens.assign(tokens, tokens + (prefill ? (words.at(0) >> 32) : 1));
+            m_device.launches.push_back(std::move(record));
+            if (m_device.launchThrows) {
+                throw std::runtime_error("mock device: the launch failed");
+            }
+            auto* status = reinterpret_cast<std::uint32_t*>(io + kV3StatusOffset);
+            for (std::uint32_t w = 0; w < kWorkers; ++w) {
+                status[w * kSlotWords] =
+                    m_device.statusOk && static_cast<int>(w) != m_device.failingShave ? kStatusOk : 3;
+            }
+            const auto& written = prefill && !m_device.prefillLogits.empty() ? m_device.prefillLogits : m_device.logits;
+            std::memcpy(io + kV3LogitsOffset, written.data(), written.size() * sizeof(float));
         }
 
     private:

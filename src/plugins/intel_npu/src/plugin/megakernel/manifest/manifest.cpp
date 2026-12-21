@@ -20,13 +20,18 @@ Manifest parseManifest(const std::string& source) {
     if (text(key(root, "format", "format"), "format") != "npudsl-model") {
         bad("format", "is not npudsl-model");
     }
-    if (u32(key(root, "version", "version"), "version") != 2) {
+    const auto version = u32(key(root, "version", "version"), "version");
+    if (version != 2 && version != 3) {
         bad("version",
-            "unsupported (this plugin reads version 2; eng/models_e2e/common/bindings.py upgrade writes it from "
-            "version 1)");
+            "unsupported (this plugin reads version 2 and 3; eng/models_e2e/common/bindings.py upgrade writes version 2 "
+            "from version 1)");
     }
 
     Manifest m;
+    m.version = version;
+    if (version == 3 && text(key(root, "abi", "abi"), "abi") != "compiler_list_v2") {
+        bad("abi", "a version-3 package is launched with compiler_list_v2");
+    }
     m.name = text(key(root, "name", "name"), "name");
 
     Context ctx{root, m};
@@ -35,7 +40,12 @@ Manifest parseManifest(const std::string& source) {
     parseLimits(ctx);
     parsePipeline(ctx);
     parseResources(ctx);
-    parseKernels(ctx);
+    if (version == 3) {
+        parseArenas(ctx);
+        parseKernelsV3(ctx);
+    } else {
+        parseKernels(ctx);
+    }
     parsePackageSection(ctx);
     return m;
 }

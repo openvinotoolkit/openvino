@@ -11,14 +11,15 @@
 #include <memory>
 #include <vector>
 
-#include "megakernel/contracts/table/table_contract.hpp"
+#include "megakernel/contracts/contract.hpp"
 #include "megakernel/device/graph_device.hpp"
 #include "megakernel/package/package.hpp"
 #include "megakernel/step_planner.hpp"
 
 namespace intel_npu::megakernel {
 
-// One conversation on a package: its state (the TableContract's), its position. It launches the kernels
+// One conversation on a package: its state (the contract's: TableContract for a version-2 manifest, ArenaContract for
+// version 3), its position. It launches the kernels
 // the contract asks for, one at a time under the package's lock, and takes itself out of use when a launch fails.
 class Session final {
 public:
@@ -67,7 +68,7 @@ private:
 
     std::shared_ptr<Package> m_package;
     std::vector<void*> m_allocations;
-    std::unique_ptr<TableContract> m_contract;
+    std::unique_ptr<Contract> m_contract;
     std::vector<std::unique_ptr<GraphLaunch>> m_launches;  // one per kernel of the contract
     std::size_t m_position = 0;
     std::size_t m_ringHigh = 0;  // the furthest position written since the reset (a seek leaves it)

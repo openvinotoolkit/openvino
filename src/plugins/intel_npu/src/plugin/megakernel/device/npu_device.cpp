@@ -55,14 +55,20 @@ void checkLaunchAbi(const std::string& name, const std::uint8_t* elf, std::size_
                     "Megakernel: kernel ",
                     name,
                     " is not an ELF file");
-    // The linker merges the string into .text, so the whole file is searched.
-    const std::string tag(launch_abi::kTag);
-    OPENVINO_ASSERT(std::search(elf, elf + size, tag.begin(), tag.end()) != elf + size,
+    // The linker merges the string into .text, so the whole file is searched. compiler_list_v2 is the same list read by a
+    // kernel of launch layout 3; the Package pairs it with the manifest's version.
+    const auto has = [&](const char* tag) {
+        const std::string t(tag);
+        return std::search(elf, elf + size, t.begin(), t.end()) != elf + size;
+    };
+    OPENVINO_ASSERT(has(launch_abi::kTag) || has(launch_abi::kTagV2),
                     "Megakernel: kernel ",
                     name,
                     " is not built for the launch ABI ",
-                    tag,
-                    " (build it with NPU_DSL_LAUNCH_ABI=compiler_list_v1)");
+                    launch_abi::kTag,
+                    " or ",
+                    launch_abi::kTagV2,
+                    " (build it with NPU_DSL_LAUNCH_ABI=compiler_list_v1 or compiler_list_v2)");
 }
 
 void moduleAnchor() {}
@@ -337,6 +343,14 @@ public:
         for (std::size_t i = 0; i < params.size(); ++i) {
             list[1 + i] = m_device.deviceAddress(params[i]);
         }
+        m_request->infer();
+    }
+
+    void runWords(const std::vector<std::uint64_t>& words) override {
+        OPENVINO_ASSERT(words.size() <= launch_abi::kMaxParams, "Megakernel: too many launch words");
+        auto* list = static_cast<std::uint64_t*>(m_in->data());
+        list[0] = words.size();
+        std::copy(words.begin(), words.end(), list + 1);
         m_request->infer();
     }
 

@@ -36,6 +36,11 @@ set(SOURCES
 set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/arena/arena_contract.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/arena/arena_contract.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/arena/launch_words.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/contract.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/contract.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_directory.hpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_pool.hpp

@@ -52,6 +52,13 @@ public:
         return m_longRope;
     }
     void* scratch(const std::string& name) const;
+    // Version 3: the Bind of kernel `index` (u64 words) and the Scratch arena the kernels share.
+    void* bind(std::size_t index) const {
+        return m_binds.at(index);
+    }
+    void* scratchArena() const {
+        return m_scratchArena;
+    }
     // Device memory, zeroed.
     void* allocateZeroed(std::uint64_t bytes);
 
@@ -66,12 +73,17 @@ public:
     }
 
 private:
+    void bindArenas();  // version 3: the Scratch arena, the consts, the tables, the Bind of each kernel
+
     Manifest m_manifest;
     std::unique_ptr<GraphDevice> m_device;  // before the kernels: they are compiled on it
     std::vector<std::shared_ptr<GraphKernel>> m_kernels;
     std::vector<std::uint8_t*> m_weightPointers;  // per Manifest::weights entry
     std::map<std::string, std::uint8_t*> m_globals;
     std::map<std::string, void*> m_scratch;
+    void* m_scratchArena = nullptr;
+    std::map<std::string, void*> m_tables;  // version 3
+    std::vector<void*> m_binds;             // version 3, per kernel
     void* m_longRope = nullptr;
     std::mutex m_launchMutex;
     std::atomic<bool> m_unsafe{false};

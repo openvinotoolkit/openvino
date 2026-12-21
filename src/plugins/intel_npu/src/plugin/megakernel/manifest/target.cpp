@@ -64,7 +64,15 @@ void parseLimits(Context& ctx) {
     const auto& limits = key(root, "limits", "limits");
     m.vocab = u32(key(limits, "vocab", "limits"), "limits.vocab");
     m.maxSeq = u32(key(limits, "max_seq", "limits"), "limits.max_seq");
-    m.maxTokens = u32(key(limits, "max_tokens", "limits"), "limits.max_tokens");
+    // version 3: a launch takes the tokens of a request whatever their number (its kernel chunks them), so no max_tokens
+    if (m.version == 3) {
+        if (limits.contains("max_tokens")) {
+            bad("limits.max_tokens", "is not in version 3 (a launch takes the whole request)");
+        }
+        m.maxTokens = m.maxSeq;
+    } else {
+        m.maxTokens = u32(key(limits, "max_tokens", "limits"), "limits.max_tokens");
+    }
     if (m.vocab == 0 || m.maxSeq == 0 || m.maxTokens == 0 || m.vocab > INT32_MAX || m.maxSeq > INT32_MAX) {
         bad("limits", "vocab, max_seq and max_tokens must be 1..2^31-1");
     }

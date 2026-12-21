@@ -54,7 +54,8 @@ flowchart TB
 | `Package` | `package/package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per weight file), shared scratch. Shared by the requests of a compiled model. The package's files (text files, the weight index and the weight files) are read in `package/package_files.*`. |
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
 | `StepPlanner` | `step_planner.*` | What the model's pipeline asks of the launches, with no knowledge of a kernel's memory: which kernel a launch takes (`decode_alt`) and what the long-rope switch (`long_rope`) keeps. Host-tested. |
-| `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
+| `TableContract` | `contracts/table/` | The kernel contract of model.json version 2 (below). The only place that knows how such a kernel finds its memory and how a step is asked for and read back. |
+| `ArenaContract` | `contracts/arena/` | The kernel contract of model.json version 3 (launch layout 3): the step words, the session's State and Io, the input buffers. The package writes the tables and the Binds once (`Package::bindArenas`). |
 | `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
 | `GraphDevice`, `GraphKernel`, `GraphLaunch` | `device/graph_device.hpp` | The device as the path uses it. The NPU implementation is in `device/npu_device.*` (it launches kernels built for the launch ABI `compiler_list_v1`, `device/launch_abi.hpp`); everything above it runs on any implementation (the unit tests use one on the host). |
 | `Manifest` | `manifest/manifest.*` | A strict `model.json` reader (nlohmann/json): whatever the plugin cannot run is refused by the field's name. `parseManifest` runs one parser per section of the file: `target.cpp` (target, status, limits), `resources.cpp` (resources, pools, tables), `pipeline.cpp`, `kernel.cpp` (kernels) and `package_section.cpp` (weights, package files); they share `parse.hpp` and the JSON readers of `json_reader.hpp`. |
@@ -89,7 +90,7 @@ A package directory contains:
 
 | File | |
 |---|---|
-| `model.json` | The manifest: format `npudsl-model`, version 2. A version-1 package is upgraded in place, kernels and weights untouched, by `python -m eng.models_e2e.common.bindings upgrade <package>` of the npu_dsl repository. |
+| `model.json` | The manifest: format `npudsl-model`, version 2 or 3. A version-1 package is upgraded in place, kernels and weights untouched, by `python -m eng.models_e2e.common.bindings upgrade <package>` of the npu_dsl repository; version 3 is written by `bindings_v3` there (`plugin_package --layout 3`) and needs kernels built for `compiler_list_v2`. |
 | `npu<device id>_<kernel>.elf` | The decode and the prefill kernel. |
 | the index file and the weight files | One file of the weights no layer owns, and the files of `package.layers`; the index lists every tensor with its file, offset and size. Offsets are aligned as the manifest says; the files must end where the index ends. |
 
@@ -238,8 +239,11 @@ Not measured yet: a comparison with NPUW, other platforms.
 
 ## Limits and open points
 
-- Only the contract of tables and named buffers exists. Another kernel contract needs its own part of the manifest and
-  its own class beside `TableContract` (split `TableContract` behind an interface then, not before).
+- Two contracts exist behind the `Contract` interface (`contracts/contract.hpp`): `TableContract` (model.json version 2, one
+  launch parameter per buffer) and `ArenaContract` (version 3, launch layout 3: six launch words, the package's Bind and
+  Scratch, the session's State and Io, input buffers sized by the request; `docs/design/model_json_v3.md` of the npu_dsl
+  repository). Version 2 stays until every model validated on it is validated on version 3; version 3 is validated on the
+  device for Qwen3-4B so far.
 - The weights, the KV pages and the shared scratch are still reached by device addresses (the launch list and the layer
   table), not as graph tensors: the compiler does not know them, and a tensor above 2 GB is not tried yet.
 - The format string `npudsl-model` is that of the package exporter, which lives in another repository.

@@ -335,4 +335,245 @@ void parseKernels(Context& ctx) {
     }
 }
 
+namespace {
+
+constexpr std::size_t kMaxBindWords = 4096;
+
+std::uint64_t layoutWord(const value& v, const std::string& field) {
+    const auto hex = text(v, field);
+    if (hex.size() != 16 || hex.find_first_not_of("0123456789abcdef") != std::string::npos) {
+        bad(field, "must be 16 lowercase hex digits (the kernel's layout signature)");
+    }
+    return std::stoull(hex, nullptr, 16);
+}
+
+// A version-3 kernel: its Bind entries, checked against the arenas and the resources (manifest.hpp BindEntry).
+KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) {
+    const auto& a = *m.arenas;
+    KernelDesc k;
+    k.name = text(key(v, "name", field), field + ".name");
+    for (const char* old : {"config", "config_bytes", "params"}) {
+        if (v.contains(old)) {
+            bad(field + "." + old, "belongs to version 2 (version 3 gives the bind)");
+        }
+    }
+    k.layout = layoutWord(key(v, "layout", field), field + ".layout");
+    k.scratchBytes = u64(key(v, "scratch_bytes", field), field + ".scratch_bytes");
+    if (k.scratchBytes > a.scratchBytes) {
+        bad(field + ".scratch_bytes", "passes arenas.scratch.bytes");
+    }
+    for (const auto& f : array(key(v, "flags", field), field + ".flags")) {
+        const auto flag = text(f, field + ".flags");
+        if (flag != "want_logits") {
+            bad(field + ".flags", "unknown flag \"" + flag + "\"");
+        }
+        k.flags.push_back(flag);
+    }
+    std::map<std::uint64_t, std::string> regionAt;
+    for (const auto& r : a.io) {
+        regionAt[r.second.offset] = r.first;
+    }
+    std::map<std::uint64_t, std::string> slotOf;
+    for (const auto& s : a.inputs) {
+        slotOf[s.slot] = s.port;
+    }
+    for (const auto& s : a.pointers) {
+        slotOf[s.slot] = "pointer:" + s.global;
+    }
+    const auto& bind = array(key(v, "bind", field), field + ".bind");
+    if (bind.size() + 1 > kMaxBindWords) {
+        bad(field + ".bind", "has more than 4095 entries");
+    }
+    for (std::size_t i = 0; i < bind.size(); ++i) {
+        const std::string bf = field + ".bind[" + std::to_string(i) + "]";
+        const auto& e = object(bind[i], bf);
+        const auto tag = text(key(e, "tag", bf), bf + ".tag");
+        BindEntry b;
+        const auto offset = [&]() {
+            const auto o = u64(key(e, "offset", bf), bf + ".offset");
+            if (o % 8 != 0) {
+                bad(bf + ".offset", "must be 8-byte aligned");
+            }
+            return o;
+        };
+        if (tag == "abs") {
+            const int named = int(e.contains("table")) + int(e.contains("global")) + int(e.contains("resource"));
+            if (named != 1) {
+                bad(bf, "an abs entry names one table, global or resource");
+            }
+            if (e.contains("table")) {
+                b.table = text(e.at("table"), bf + ".table");
+                if (m.tables.count(b.table) == 0) {
+                    bad(bf, "is no table of the manifest");
+                }
+            } else if (e.contains("global")) {
+                b.global = text(e.at("global"), bf + ".global");
+                const auto bytes = u64(key(e, "bytes", bf), bf + ".bytes");
+                const auto g = m.globals.emplace(b.global, bytes);
+                if (bytes == 0 || (!g.second && g.first->second != bytes)) {
+                    bad(bf, "the global " + b.global + " has no size or two");
+                }
+                if (m.longRope && m.longRope->table == b.global) {
+                    bad(bf, "the global of pipeline.long_rope is bound through a slot of the region pointers");
+                }
+            } else {
+                b.resource = static_cast<std::size_t>(u64(e.at("resource"), bf + ".resource"));
+                if (b.resource >= m.resources.size() || m.resources[b.resource].type != ResourceType::Const) {
+                    bad(bf, "is no const resource");
+                }
+            }
+        } else if (tag == "scratch") {
+            b.tag = BindTag::Scratch;
+            b.offset = offset();
+            if (b.offset >= std::max<std::uint64_t>(k.scratchBytes, 1)) {
+                bad(bf, "is past the kernel's scratch_bytes");
+            }
+        } else if (tag == "state") {
+            b.tag = BindTag::State;
+            b.offset = offset();
+            if (b.offset >= a.stateBytes) {
+                bad(bf, "is past arenas.state.bytes");
+            }
+        } else if (tag == "io") {
+            b.tag = BindTag::Io;
+            b.offset = offset();
+            const auto r = regionAt.find(b.offset);
+            if (r == regionAt.end() || r->second == "inputs" || r->second == "pointers") {
+                bad(bf, "is the start of no logits, token_out or status region");
+            }
+        } else if (tag == "io_ptr" || tag == "input_u32") {
+            b.tag = tag == "io_ptr" ? BindTag::IoPtr : BindTag::InputU32;
+            b.offset = offset();
+            const auto s = slotOf.find(b.offset);
+            if (s == slotOf.end() || (b.tag == BindTag::InputU32 && s->second != kIdsPort)) {
+                bad(bf, tag == "io_ptr" ? "is no slot of the regions inputs or pointers" : "is not the slot of input_ids");
+            }
+        } else if (tag == "const") {
+            b.tag = BindTag::Const;
+            b.value = u32(key(e, "value", bf), bf + ".value");
+            if (b.value >= (1u << 29)) {
+                bad(bf + ".value", "a const field is at most 2^29 - 1 (the word's 3 tag bits)");
+            }
+        } else if (tag == "position") {
+            b.tag = BindTag::Position;
+        } else if (tag == "n_tokens") {
+            b.tag = BindTag::NTokens;
+        } else if (tag == "flag") {
+            b.tag = BindTag::Flag;
+            b.bit = u32(key(e, "bit", bf), bf + ".bit");
+            if (b.bit != 0) {
+                bad(bf + ".bit", "only bit 0 (want_logits) is defined");
+            }
+        } else {
+            bad(bf + ".tag", "unknown tag \"" + tag + "\"");
+        }
+        k.bind.push_back(std::move(b));
+    }
+    const auto count = [&](BindTag tag, std::uint64_t offset) {
+        return std::count_if(k.bind.begin(), k.bind.end(), [&](const BindEntry& b) {
+            return b.tag == tag && b.offset == offset;
+        });
+    };
+    if (count(BindTag::Position, 0) != 1) {
+        bad(field + ".bind", "needs one position entry");
+    }
+    if (count(BindTag::Io, a.io.at("logits").offset) == 0) {
+        bad(field + ".bind", "needs the logits io");
+    }
+    if (count(BindTag::Io, a.io.at("status").offset) != 1) {
+        bad(field + ".bind", "needs the status io once");
+    }
+    if (k.bind.empty()) {
+        bad(field + ".bind", "is empty");
+    }
+    return k;
+}
+
+}  // namespace
+
+void parseKernelsV3(Context& ctx) {
+    Manifest& m = ctx.m;
+    const auto& kernels = object(key(ctx.root, "kernels", "kernels"), "kernels");
+    for (const auto& item : kernels.items()) {
+        if (item.key() != "decode" && item.key() != "prefill" && item.key() != ctx.altStage &&
+            ctx.unusedStages.count(item.key()) == 0) {
+            bad("kernels." + item.key(), "only decode, prefill and the decode_alt kernels are supported");
+        }
+    }
+    m.decode = parseKernelV3(key(kernels, "decode", "kernels"), "kernels.decode", m);
+    m.prefill = parseKernelV3(key(kernels, "prefill", "kernels"), "kernels.prefill", m);
+    if (!ctx.altStage.empty()) {
+        Manifest::DecodeAlt alt;
+        alt.kernel = parseKernelV3(key(kernels, ctx.altStage.c_str(), "kernels"), "kernels." + ctx.altStage, m);
+        alt.from = ctx.altFrom;
+        if (alt.kernel.name == m.decode.name || alt.kernel.name == m.prefill.name) {
+            bad("kernels." + ctx.altStage, "decode_alt must be a kernel of its own");
+        }
+        m.decodeAlt = std::move(alt);
+    }
+    if (m.decode.name == m.prefill.name) {
+        bad("kernels", "decode and prefill must be distinct kernels");
+    }
+    const auto takes = [](const KernelDesc& k, BindTag tag, std::uint64_t slot) {
+        return std::any_of(k.bind.begin(), k.bind.end(), [&](const BindEntry& b) {
+            return b.tag == tag && b.offset == slot;
+        });
+    };
+    const auto& a = *m.arenas;
+    std::vector<const KernelDesc*> decodes{&m.decode};
+    if (m.decodeAlt) {
+        decodes.push_back(&m.decodeAlt->kernel);
+    }
+    // The ids reach a decode kernel as its token field (input_u32), the prefill kernel as a buffer (io_ptr); every other
+    // input is a buffer of every kernel.
+    for (const auto& in : a.inputs) {
+        const bool ids = in.port == kIdsPort;
+        for (const auto* k : decodes) {
+            if (!takes(*k, ids ? BindTag::InputU32 : BindTag::IoPtr, in.slot)) {
+                bad("kernels." + k->name, "does not take the model input " + in.port);
+            }
+        }
+        if (!takes(m.prefill, BindTag::IoPtr, in.slot)) {
+            bad("kernels.prefill", "does not take the model input " + in.port);
+        }
+    }
+    if (std::none_of(m.prefill.bind.begin(), m.prefill.bind.end(), [](const BindEntry& b) {
+            return b.tag == BindTag::NTokens;
+        })) {
+        bad("kernels.prefill.bind", "needs an n_tokens entry");
+    }
+    if (!m.inputs.empty() && m.longRope) {
+        bad("pipeline.long_rope", "is not supported with model inputs beside input_ids (the session replays the token ids)");
+    }
+    if (!m.hasIds && m.longRope) {
+        bad("pipeline.long_rope", "needs input_ids (the session replays the token ids)");
+    }
+    if (m.longRope) {
+        const auto slot = std::find_if(a.pointers.begin(), a.pointers.end(), [&](const Arenas::PointerSlot& p) {
+            return p.global == m.longRope->table;
+        });
+        if (slot == a.pointers.end()) {
+            bad("pipeline.long_rope.table", "has no slot in arenas.io.pointers");
+        }
+        for (const auto* k : m.kernels()) {
+            if (!takes(*k, BindTag::IoPtr, slot->slot)) {
+                bad("pipeline.long_rope.table", "kernel " + k->name + " does not take it");
+            }
+        }
+    }
+    std::set<std::string> tablesTaken;
+    for (const auto* k : m.kernels()) {
+        for (const auto& b : k->bind) {
+            if (!b.table.empty()) {
+                tablesTaken.insert(b.table);
+            }
+        }
+    }
+    for (const auto& t : m.tables) {
+        if (tablesTaken.count(t.first) == 0) {
+            bad("tables." + t.first, "no kernel takes it");
+        }
+    }
+}
+
 }  // namespace intel_npu::megakernel::manifest_detail

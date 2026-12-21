@@ -8,6 +8,8 @@
 #include <cstring>
 #include <mutex>
 
+#include "megakernel/contracts/arena/arena_contract.hpp"
+#include "megakernel/contracts/table/table_contract.hpp"
 #include "openvino/core/except.hpp"
 
 namespace intel_npu::megakernel {
@@ -16,9 +18,14 @@ Session::Session(std::shared_ptr<Package> package)
     : m_package(std::move(package)),
       m_longRope(m_package->manifest()) {
     try {
-        m_contract = std::make_unique<TableContract>(*m_package, [this](std::uint64_t bytes) {
+        const auto allocateZeroed = [this](std::uint64_t bytes) {
             return allocate(bytes);
-        });
+        };
+        if (m_package->manifest().version == 3) {
+            m_contract = std::make_unique<ArenaContract>(*m_package, allocateZeroed);
+        } else {
+            m_contract = std::make_unique<TableContract>(*m_package, allocateZeroed);
+        }
         for (std::size_t k = 0; k < m_contract->kernelCount(); ++k) {
             m_launches.push_back(m_contract->compiled(k)->createLaunch());
         }
@@ -171,7 +178,7 @@ void Session::run(std::size_t kernel) {
                     "Megakernel: a launch on this device ended with its completion unknown; create a new request");
     m_contract->armStatus(kernel);
     try {
-        m_launches[kernel]->run(m_contract->params(kernel));
+        m_contract->launch(kernel, *m_launches[kernel]);
     } catch (...) {
         m_package->unsafe().store(true);  // queued or not, the launch may still be running
         m_failed = true;

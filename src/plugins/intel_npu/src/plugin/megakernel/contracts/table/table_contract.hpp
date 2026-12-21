@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "megakernel/contracts/contract.hpp"
 #include "megakernel/contracts/table/kv_directory.hpp"
 #include "megakernel/contracts/table/kv_pool.hpp"
 #include "megakernel/device/graph_device.hpp"
@@ -19,24 +20,6 @@
 #include "megakernel/step_planner.hpp"
 
 namespace intel_npu::megakernel {
-
-using Allocate = std::function<void*(std::uint64_t bytes)>;  // zeroed device memory
-
-// What a step is asked to run on: the token ids (Manifest::hasIds) and a block of rows per Manifest::inputs entry (in its
-// order and dtype), `n` rows each.
-struct StepInput {
-    StepInput(const std::uint32_t* ids) : tokens(ids) {}
-    // The input from its token `first` on.
-    StepInput from(std::size_t first, const Manifest& m) const {
-        StepInput input(tokens ? tokens + first : nullptr);
-        for (std::size_t i = 0; i < rows.size(); ++i) {
-            input.rows.push_back(rows[i] ? rows[i] + first * m.inputs.at(i).rowBytes : nullptr);
-        }
-        return input;
-    }
-    const std::uint32_t* tokens = nullptr;
-    std::vector<const std::uint8_t*> rows;
-};
 
 // The kernel contract of the whole-model megakernels: the weights and the state of every layer are addressed through
 // tables whose words the manifest gives (the addresses of its resources among them), every other parameter is a named
@@ -57,47 +40,36 @@ struct BoundKernel {
     void set(const char* bind, std::uint32_t value) const;
 };
 
-// What a session needs of the contract. The contract owns the state the tables point at beside the package's weights:
+// The contract of a version-2 manifest. The contract owns the state the tables point at beside the package's weights:
 // the KV cache and its page directories, and any other state, zero at the start.
-class TableContract final {
+class TableContract final : public Contract {
 public:
     TableContract(Package& package, const Allocate& allocate);
 
-    // The kernels a session launches.
-    std::size_t kernelCount() const {
+    std::size_t kernelCount() const override {
         return m_kernels.size();
     }
     const BoundKernel& kernel(std::size_t index) const {
         return m_kernels[index];
     }
-    const std::shared_ptr<GraphKernel>& compiled(std::size_t kernel) const {
+    const std::shared_ptr<GraphKernel>& compiled(std::size_t kernel) const override {
         return m_kernels[kernel].compiled;
     }
     const std::vector<void*>& params(std::size_t kernel) const {
         return m_kernels[kernel].params;
     }
-    // Whether the state still holds what the first `pos` tokens left in it, after the session went on to a later
-    // position. A paged state does: the pages below `pos` stay as they are. A ring does while no later position
-    // overwrote the window before `pos` (`ringHigh`: the furthest position written). Any other state (a recurrent one)
-    // does not. `ringHigh` is the session's.
-    bool stateHolds(std::size_t pos, std::size_t ringHigh) const ;
-    // A new conversation: the KV pages and every other state are zeroed.
-    void reset() ;
-    // pipeline.long_rope: the kernels read the long table (on) or the one of the weights (off).
-    void useLongRope(bool on) ;
-
-    // Throws when a step of `n` tokens cannot be asked of `kernel`; changes nothing.
-    void validate(std::size_t kernel, std::size_t n) const ;
-    // Asks `kernel` for a step of `n` tokens at `pos`: adds the KV pages the step needs and writes the token or
-    // embeddings buffer and the config words. `wantLogits`: the kernel writes the logits of the last token.
-    void prepare(std::size_t kernel, const StepInput& input, std::size_t n, std::size_t pos, bool wantLogits) ;
-    // Before the launch of a kernel: every SHAVE's status is marked as not written.
-    void armStatus(std::size_t kernel) ;
-    // After the launch: throws when a SHAVE did not report success.
-    void verifyStatus(std::size_t kernel) const ;
-    // The first `count` logits the launch of `kernel` wrote (at most logitsRows; f32, final: the kernel applied any soft cap);
-    // throws when one is not finite.
-    void readLogits(std::size_t kernel, float* logits, std::size_t count) const ;
+    bool stateHolds(std::size_t pos, std::size_t ringHigh) const override;
+    void reset() override;
+    void useLongRope(bool on) override;
+    void validate(std::size_t kernel, std::size_t n) const override;
+    // Writes the token or input buffers and the config words.
+    void prepare(std::size_t kernel, const StepInput& input, std::size_t n, std::size_t pos, bool wantLogits) override;
+    void launch(std::size_t kernel, GraphLaunch& launch) override {
+        launch.run(params(kernel));
+    }
+    void armStatus(std::size_t kernel) override;
+    void verifyStatus(std::size_t kernel) const override;
+    void readLogits(std::size_t kernel, float* logits, std::size_t count) const override;
 
 private:
     Package& m_package;
