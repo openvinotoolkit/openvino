@@ -6,6 +6,7 @@
 
 #include <memory>
 
+#include "intel_gpu/runtime/itt.hpp"
 #include "openvino/itt.hpp"
 
 namespace ov::intel_gpu {
