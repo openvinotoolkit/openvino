@@ -454,8 +454,8 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_to_binary_add_rewrite
     EXPECT_FALSE(list[slot].dims.empty());
     EXPECT_NE(list[slot].tag, dnnl::memory::format_tag::undef);
     EXPECT_NE(list[slot].dt, dnnl::memory::data_type::undef);
-    const auto expected = W.make_onednn_binary_post_op(W.get_input_layout(dep), W.get_output_layout(), [&W](size_t idx) {
-        return W.get_input_layout(idx);
+    const auto expected = W.make_onednn_binary_post_op(W.get_input_layout(dep), W.get_output_layout(), [&W](int32_t idx) {
+        return W.get_input_layout(static_cast<size_t>(idx));
     });
     EXPECT_EQ(list[slot].dims, expected.dims);
     EXPECT_EQ(list[slot].tag, expected.tag);
@@ -1323,8 +1323,8 @@ void run_conv_downgrade_case(format fmt, bool roundtrip_cache) {
         ASSERT_NE(wrp, nullptr);
         EXPECT_TRUE(*wrp->_out_desc == *md_before) << "the rebuilt impl expects another weights md";
     }
-    const auto expected = W.make_onednn_binary_post_op(W.get_input_layout(dep), W.get_output_layout(), [&W](size_t idx) {
-        return W.get_input_layout(idx);
+    const auto expected = W.make_onednn_binary_post_op(W.get_input_layout(dep), W.get_output_layout(), [&W](int32_t idx) {
+        return W.get_input_layout(static_cast<size_t>(idx));
     });
     for (const auto& e : W.get_fused_primitives_onednn()) {
         if (e.op_type == onednn_post_op_type::binary_add && e.mem_dep == static_cast<size_t>(dep)) {
@@ -1448,6 +1448,36 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_deco
 TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_gemm) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     run_weights_primitive_downgrade_case("gemm");
+}
+
+// =============================================================================================================================
+// A static gemm with a zero-element input gets an impl without any compiled attributes: the construction-time check of the compiled
+// post-op chain has nothing to compare with and must not throw on this valid graph.
+// =============================================================================================================================
+TEST(inplace_alias_conflict_onednn_sum_refreeze, gemm_with_zero_element_input_and_fused_activation_constructs) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    auto& eng = get_test_engine();
+    refreeze_graph g;
+    const layout a{ov::PartialShape{1, 1, 0, 16}, data_types::f16, format::bfyx};
+    const layout b{ov::PartialShape{1, 1, 16, 16}, data_types::f16, format::bfyx};
+    g.t.add(input_layout("in1", a));
+    g.t.add(input_layout("in2", b));
+    g.t.add(gemm("W", {input_info("in1"), input_info("in2")}, data_types::f16, false, false));
+    g.t.add(activation("A", input_info("W"), activation_func::relu));
+    g.t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
+    g.forced.emplace("W", impl_desc(impl_types::onednn));
+    g.outs = {"out"};
+    program::ptr prog;
+    ASSERT_NO_THROW(prog = build_staged(eng, g, nullptr));
+    auto& W = prog->get_node("W");
+    if (W.get_selected_impl() == nullptr || !W.get_selected_impl()->is_onednn()) {
+        GTEST_SKIP() << "the oneDNN gemm was not selected for a zero-element input";
+    }
+    if (W.get_fused_primitives_onednn().empty()) {
+        GTEST_SKIP() << "the activation was not fused into the oneDNN gemm";
+    }
+    EXPECT_FALSE(W.get_selected_impl()->has_compiled_post_op_chain());
+    EXPECT_NO_THROW(network(prog, 0));
 }
 
 // =============================================================================================================================

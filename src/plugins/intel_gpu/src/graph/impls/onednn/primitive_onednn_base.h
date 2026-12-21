@@ -110,6 +110,10 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
                post_ops.kind(static_cast<int>(onednn_idx)) == dnnl::primitive::kind::sum;
     }
 
+    bool has_compiled_post_op_chain() const override {
+        return _attrs != nullptr;
+    }
+
     std::vector<size_t> compiled_sum_post_op_slots() const override {
         std::vector<size_t> res;
         if (!_attrs) {

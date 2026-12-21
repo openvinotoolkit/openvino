@@ -1668,7 +1668,7 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
 }
 
 // Binary post-op descriptors must have the same rank as the dst descriptor (see get_conv_memory_descs()).
-bool program_node::onednn_binary_keeps_dst_rank(const layout& out, const std::function<layout(size_t)>& input_layout) const {
+bool program_node::onednn_binary_keeps_dst_rank(const layout& out, const std::function<layout(int32_t)>& input_layout) const {
     bool keep_rank = is_type<reduce>() || cldnn::format::is_blocked(out.format);
     if (is_type<convolution>()) {
         keep_rank |= cldnn::format::is_blocked(input_layout(0).format) || cldnn::format::is_grouped(input_layout(1).format) ||
@@ -1681,7 +1681,7 @@ bool program_node::onednn_binary_keeps_dst_rank(const layout& out, const std::fu
 
 program_node::onednn_binary_post_op program_node::make_onednn_binary_post_op(layout in,
                                                                              const layout& out,
-                                                                             const std::function<layout(size_t)>& input_layout) const {
+                                                                             const std::function<layout(int32_t)>& input_layout) const {
     onednn_binary_post_op res;
     if (is_type<gemm>()) {
         size_t rank = cldnn::format::dimension(in.format);
@@ -1768,8 +1768,8 @@ bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
                     old_ops.len(),
                     ")");
 
-    const auto bin = make_onednn_binary_post_op(get_input_layout(mem_dep), get_output_layout(), [this](size_t idx) {
-        return get_input_layout(idx);
+    const auto bin = make_onednn_binary_post_op(get_input_layout(mem_dep), get_output_layout(), [this](int32_t idx) {
+        return get_input_layout(static_cast<size_t>(idx));
     });
 
     dnnl::post_ops new_ops;

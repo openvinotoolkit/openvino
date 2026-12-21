@@ -135,6 +135,11 @@ struct primitive_impl {
         return false;
     }
 
+    // false if a oneDNN impl was created without compiled attributes (e.g. a gemm with a zero-element input has no primitive at all), so
+    // there is no compiled post-op chain to compare with the node-side list. Non-oneDNN impls have none either way.
+    virtual bool has_compiled_post_op_chain() const {
+        return false;
+    }
     // The compiled post-op slots that hold an in-place sum (dst already holds the addend). Meaningful for oneDNN impls only; others have none.
     virtual std::vector<size_t> compiled_sum_post_op_slots() const {
         return {};
