@@ -441,17 +441,14 @@ WeightlessGraph::InputData WeightlessGraph::allocate_inputs(
     // Due to the large number of init inputs, allocating a single buffer for all of them is more efficient. "View
     // tensors" are used for separating them.
     const ov::Shape initInputsShape({initInputsByteSize});
-    const std::shared_ptr<ZeroTensor> initInputsAllocatedTensor =
-        std::make_shared<ZeroTensor>(_zeroInitStruct,
-                                     ov::element::Type_t::u8,
-                                     initInputsShape,
-                                     true,
-                                     AllocationInfo(memory_purpose::input,
-                                                    make_allocation_name(name_origin::weightless_init,
-                                                                         "inputs",
-                                                                         ov::element::Type_t::u8,
-                                                                         initInputsShape,
-                                                                         initIndex)));
+    const std::shared_ptr<ZeroTensor> initInputsAllocatedTensor = std::make_shared<ZeroTensor>(
+        _zeroInitStruct,
+        ov::element::Type_t::u8,
+        initInputsShape,
+        true,
+        AllocationInfo(
+            memory_purpose::input,
+            make_allocation_name(name_origin::weightless_init, "inputs", ov::element::Type_t::u8, initInputsShape)));
 
     std::vector<size_t> noLongerRequiredIds;
     noLongerRequiredIds.reserve(_initsMetadata.at(initIndex).inputs.size());
@@ -528,17 +525,14 @@ WeightlessGraph::OutputData WeightlessGraph::allocate_outputs(const size_t initI
     }
 
     const ov::Shape initOutputsShape({initOutputsByteSize});
-    const std::shared_ptr<ZeroTensor> initOutputsAllocatedTensor =
-        std::make_shared<ZeroTensor>(_zeroInitStruct,
-                                     ov::element::Type_t::u8,
-                                     initOutputsShape,
-                                     false,
-                                     AllocationInfo(memory_purpose::output,
-                                                    make_allocation_name(name_origin::weightless_init,
-                                                                         "outputs",
-                                                                         ov::element::Type_t::u8,
-                                                                         initOutputsShape,
-                                                                         initIndex)));
+    const std::shared_ptr<ZeroTensor> initOutputsAllocatedTensor = std::make_shared<ZeroTensor>(
+        _zeroInitStruct,
+        ov::element::Type_t::u8,
+        initOutputsShape,
+        false,
+        AllocationInfo(
+            memory_purpose::output,
+            make_allocation_name(name_origin::weightless_init, "outputs", ov::element::Type_t::u8, initOutputsShape)));
 
     size_t offset = 0;
     for (const IODescriptor& descriptor : _initsMetadata.at(initIndex).outputs) {

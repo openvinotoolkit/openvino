@@ -85,7 +85,7 @@ private:
     size_t _size = 0;
     uint64_t _id = 0;
     memory_purpose _purpose = memory_purpose::unknown;
-    AllocationName _name;
+    std::string _name;
     const char* _alloc_type = "unknown";
 };
 

@@ -45,7 +45,6 @@
 using CompilationParams = std::string;
 
 using ::intel_npu::AllocationInfo;
-using ::intel_npu::AllocationName;
 using ::intel_npu::memory_purpose;
 using ::intel_npu::name_origin;
 using ::testing::AllOf;
@@ -480,7 +479,7 @@ TEST_P(ZeroMemPoolTests, AllocateMemoryLogsPurposeNameAndType) {
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
 
-        const AllocationInfo info(memory_purpose::input, AllocationName::make(name_origin::port, "my_input_port"));
+        const AllocationInfo info(memory_purpose::input, "port:my_input_port");
         auto zero_memory = ::intel_npu::zero_mem::allocate_memory(init_struct, 4096, 4096, true, info);
         const auto id_str = "alloc id=" + std::to_string(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(
                                               init_struct->getContext(),
@@ -542,7 +541,7 @@ TEST_P(ZeroMemPoolTests, ImportStandardAllocationLogsTypePurposeAndName) {
         utils::LogCallbackGuard log_callback_guard(log_cb);
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
 
-        const AllocationInfo info(memory_purpose::user_tensor, AllocationName::make(name_origin::other, "user_buffer"));
+        const AllocationInfo info(memory_purpose::unknown, "other:user_buffer");
         auto zero_memory =
             ::intel_npu::zero_mem::import_standard_allocation_memory(init_struct, data, 4096, false, info);
         zero_memory = {};
@@ -550,7 +549,7 @@ TEST_P(ZeroMemPoolTests, ImportStandardAllocationLogsTypePurposeAndName) {
     ::operator delete(data, std::align_val_t(4096));
 
     ASSERT_NE(logs.find("type=standard_import"), std::string::npos) << logs;
-    ASSERT_NE(logs.find("purpose=user_tensor name=\"other:user_buffer\""), std::string::npos) << logs;
+    ASSERT_NE(logs.find("purpose=unknown name=\"other:user_buffer\""), std::string::npos) << logs;
     ASSERT_NE(logs.find("free id="), std::string::npos) << logs;
 }
 
@@ -627,18 +626,17 @@ TEST_P(ZeroMemPoolTests, ZeroTensorLogsExplicitPurpose) {
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
 
         const ov::Shape shape{4096};
-        const AllocationInfo info(
-            memory_purpose::input_output,
-            make_allocation_name(name_origin::weightless_init, "inputs", ov::element::u8, shape, 0));
+        const AllocationInfo info(memory_purpose::input_output,
+                                  make_allocation_name(name_origin::weightless_init, "inputs", ov::element::u8, shape));
         auto tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, ov::element::u8, shape, true, info);
         // the purpose must be kept and the name must follow the new shape when the tensor is reallocated
         tensor->set_shape(ov::Shape{8192});
         tensor = {};
     }
 
-    ASSERT_NE(logs.find("size=4096 purpose=input_output name=\"weightless_init:inputs:u8[4096]#0\""), std::string::npos)
+    ASSERT_NE(logs.find("size=4096 purpose=input_output name=\"weightless_init:inputs:u8[4096]\""), std::string::npos)
         << logs;
-    ASSERT_NE(logs.find("size=8192 purpose=input_output name=\"weightless_init:inputs:u8[8192]#0\""), std::string::npos)
+    ASSERT_NE(logs.find("size=8192 purpose=input_output name=\"weightless_init:inputs:u8[8192]\""), std::string::npos)
         << logs;
     ASSERT_EQ(logs.find("purpose=input name"), std::string::npos) << logs;
 }
@@ -665,7 +663,7 @@ TEST_P(ZeroMemPoolTests, ZeroTensorImportedFromUserTensorLogsUserTensorPurpose) 
         utils::LoggerLevelGuard logger_level_guard(ov::log::Level::INFO);
 
         auto user_tensor = make_tensor(ov::element::f32, shape, data);
-        const AllocationInfo info(memory_purpose::user_tensor,
+        const AllocationInfo info(memory_purpose::unknown,
                                   make_allocation_name(name_origin::port, "user_port", ov::element::f32, shape));
         auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, user_tensor, info);
         zero_tensor = {};
@@ -673,7 +671,7 @@ TEST_P(ZeroMemPoolTests, ZeroTensorImportedFromUserTensorLogsUserTensorPurpose) 
     ::operator delete(data, std::align_val_t(4096));
 
     // the direction of a user tensor is unknown, it must not be reported as input or output
-    ASSERT_NE(logs.find("purpose=user_tensor name=\"port:user_port:f32[1,1024]\""), std::string::npos) << logs;
+    ASSERT_NE(logs.find("purpose=unknown name=\"port:user_port:f32[1,1024]\""), std::string::npos) << logs;
 }
 
 }  // namespace behavior

@@ -4,6 +4,9 @@
 
 #include "intel_npu/utils/zero/zero_tensor.hpp"
 
+#include <algorithm>
+
+#include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_host_tensor.hpp"
@@ -26,9 +29,107 @@ bool is_pointer_representable(const ov::element::Type& tensor_type, const ov::el
                (type == ov::element::string && tensor_type == ov::element::string);
     }
 }
+
+bool is_label_character(const char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+           c == '/' || c == '-';
+}
+
+void append_label(std::string& name, const std::string_view label) {
+    if (label.empty()) {
+        name += '-';
+        return;
+    }
+
+    const size_t length = std::min(label.size(), intel_npu::MAX_ALLOCATION_LABEL_LENGTH);
+    for (size_t i = 0; i < length; ++i) {
+        name += is_label_character(label[i]) ? label[i] : '_';
+    }
+}
+
+void append_type_and_shape(std::string& name, const ov::element::Type& type, const ov::Shape& shape) {
+    name += ':';
+    name += type.get_type_name();
+    name += '[';
+    for (size_t i = 0; i < shape.size(); ++i) {
+        if (i > 0) {
+            name += ',';
+        }
+        name += std::to_string(shape[i]);
+    }
+    name += ']';
+}
+
+void append_index(std::string& name, const std::optional<size_t> index) {
+    if (index.has_value()) {
+        name += '#';
+        name += std::to_string(index.value());
+    }
+}
 }  // namespace
 
 namespace intel_npu {
+
+const char* name_origin_to_string(const name_origin origin) {
+    switch (origin) {
+    case name_origin::port:
+        return "port";
+    case name_origin::port_list:
+        return "port_list";
+    case name_origin::variable_state:
+        return "variable_state";
+    case name_origin::weightless_init:
+        return "weightless_init";
+    case name_origin::remote_l0:
+        return "remote_l0";
+    case name_origin::remote_shared:
+        return "remote_shared";
+    case name_origin::remote_mmap:
+        return "remote_mmap";
+    case name_origin::remote_cpu_va:
+        return "remote_cpu_va";
+    case name_origin::remote_file:
+        return "remote_file";
+    case name_origin::other:
+    default:
+        return "other";
+    }
+}
+
+std::string make_allocation_name(const name_origin origin,
+                                 const std::string_view label,
+                                 const ov::element::Type& type,
+                                 const ov::Shape& shape,
+                                 const std::optional<size_t> index) {
+    if (!Logger::global().isActive(ov::log::Level::INFO)) {
+        return {};
+    }
+
+    std::string name = name_origin_to_string(origin);
+    name += ':';
+    append_label(name, label);
+    append_type_and_shape(name, type, shape);
+    append_index(name, index);
+
+    return name;
+}
+
+void update_allocation_name(std::string& name, const ov::element::Type& type, const ov::Shape& shape) {
+    // the label never contains ':' or '#', so the type starts at the second ':' and the index at the '#' after it
+    const size_t origin_end = name.find(':');
+    const size_t type_start = origin_end == std::string::npos ? std::string::npos : name.find(':', origin_end + 1);
+    if (type_start == std::string::npos) {
+        return;
+    }
+
+    const size_t index_start = name.find('#', type_start);
+    std::string updated = name.substr(0, type_start);
+    append_type_and_shape(updated, type, shape);
+    if (index_start != std::string::npos) {
+        updated.append(name, index_start, std::string::npos);
+    }
+    name = std::move(updated);
+}
 
 ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                        const ov::element::Type element_type,
@@ -198,9 +299,7 @@ void ZeroTensor::set_shape(ov::Shape new_shape) {
         _mem_ref.reset();
         _ptr = nullptr;
 
-        if (!_alloc_info.name.empty()) {
-            _alloc_info.name.set_type_and_shape(_element_type.get_type_name(), _shape);
-        }
+        update_allocation_name(_alloc_info.name, _element_type, _shape);
 
         // allocate buffer and initialize objects from scratch
         const auto byte_size = ov::util::get_memory_size_safe(_element_type, _shape);

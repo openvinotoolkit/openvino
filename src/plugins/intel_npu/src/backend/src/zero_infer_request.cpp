@@ -854,7 +854,7 @@ void ZeroInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest::Found
 
             // Try to use the user tensor directly if its underlying data is already allocated in the same Level Zero
             // context.
-            const AllocationInfo allocationInfo(memory_purpose::user_tensor,
+            const AllocationInfo allocationInfo(memory_purpose::unknown,
                                                 make_allocation_name(name_origin::port,
                                                                      metadata.at(foundPort.idx).nameFromCompiler,
                                                                      tensor->get_element_type(),
@@ -982,7 +982,7 @@ void ZeroInferRequest::sync_zero_tensors_with_graph(const ZeroInferRequest::Foun
                     get_level_zero_input(foundPort.idx, i) = std::make_shared<ZeroTensor>(
                         _initStructs,
                         listTensor,
-                        AllocationInfo(memory_purpose::user_tensor,
+                        AllocationInfo(memory_purpose::unknown,
                                        make_allocation_name(name_origin::port_list,
                                                             _metadata.inputs.at(foundPort.idx).nameFromCompiler,
                                                             listTensor->get_element_type(),

@@ -129,7 +129,7 @@ void ZeroMem::log_allocation(const std::optional<bool> is_input) const {
                      static_cast<unsigned long long>(_id),
                      _size,
                      memory_purpose_to_string(_purpose),
-                     _name.str().c_str(),
+                     _name.c_str(),
                      _ptr,
                      _alloc_type,
                      is_input.value() ? 1 : 0);
@@ -138,7 +138,7 @@ void ZeroMem::log_allocation(const std::optional<bool> is_input) const {
                      static_cast<unsigned long long>(_id),
                      _size,
                      memory_purpose_to_string(_purpose),
-                     _name.str().c_str(),
+                     _name.c_str(),
                      _ptr,
                      _alloc_type);
     }
@@ -149,7 +149,7 @@ ZeroMem::~ZeroMem() {
                  static_cast<unsigned long long>(_id),
                  _size,
                  memory_purpose_to_string(_purpose),
-                 _name.str().c_str(),
+                 _name.c_str(),
                  _ptr,
                  _alloc_type);
 

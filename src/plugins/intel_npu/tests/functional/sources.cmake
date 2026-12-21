@@ -100,6 +100,7 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/internal/plugin/test_properties.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/vcl_loader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_cmd_queue_pool_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_allocation_name_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_mem_pool_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_mem_types_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_wrappers_tests.cpp
