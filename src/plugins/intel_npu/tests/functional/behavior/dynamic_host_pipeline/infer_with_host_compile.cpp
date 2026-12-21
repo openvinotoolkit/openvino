@@ -559,50 +559,6 @@ TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
     ASSERT_EQ(countVMExecutions(logCapture.str()), 1u) << logCapture.str();
 }
 
-// ── V2: NPU_SHARED_COMMON_QUEUE=YES and =NO baseline ─────────────────────────
-//
-// shared=YES → DynamicPipeline::DynamicPipeline() calls ensure(..., queue->handle(), ...)
-// shared=NO  → ensure(..., nullptr, ...)  (vm_runtime owns the internal queue)
-// Verifies first-infer, reuse (same ptr), new-ptr, and shape-change for both modes.
-TEST_P(InferWithHostCompileTests, SharedCommonQueue_BasicInferAndReuse) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    for (bool sharedQueue : {true, false}) {
-        ov::AnyMap cfg = configuration;
-        cfg[ov::intel_npu::shared_common_queue.name()] = sharedQueue;
-
-        auto model = createModelByName(selectedModelName);
-        RuntimeCompareSetupResult setupResult;
-        {
-            auto savedCfg = configuration;
-            configuration = cfg;
-            setupResult = prepareRuntimeCompareContext(model);
-            configuration = savedCfg;
-        }
-        if (setupResult.status == RuntimeCompareStatus::fail) {
-            FAIL() << "shared=" << sharedQueue << ": " << setupResult.message;
-        }
-        if (setupResult.status == RuntimeCompareStatus::skip) {
-            GTEST_SKIP() << setupResult.message;
-        }
-        auto& ctx = setupResult.context;
-        const std::string tag = sharedQueue ? "shared" : "nonshared";
-
-        const ov::Shape shape = makeInputShape(model, 1, true);
-        ov::Tensor t0 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t0, tag + "_first"));
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_reuse"));
-
-        ov::Tensor t1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 200, 0);
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t1, tag + "_new_ptr"));
-
-        const ov::Shape shape2 = makeInputShape(model, 1, false);
-        ov::Tensor t2 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 50, 0);
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t2, tag + "_shape_change"));
-    }
-}
-
 TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 

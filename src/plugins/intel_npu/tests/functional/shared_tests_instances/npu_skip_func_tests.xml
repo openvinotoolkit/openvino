@@ -432,7 +432,6 @@ Example:
             <filter>.*InferWithHostCompileTests.CompileAndImportAndInfer.*</filter>
             <filter>.*InferWithHostCompileTests.CompileAndInferWithDecreasedSize.*</filter>
             <filter>.*InferWithHostCompileTests.CompileAndInferWithZeroTensor.*</filter>
-            <filter>.*InferWithHostCompileTests.SharedCommonQueue_BasicInferAndReuse.*</filter>
             <filter>.*InferWithHostCompileTests.CompileTimeConfig_ModelPriority.*</filter>
             <filter>.*InferWithHostCompileTests.CompileTimeConfig_WorkloadType.*</filter>
             <filter>.*InferWithHostCompileTests.CompileTimeConfig_Turbo_.*</filter>
