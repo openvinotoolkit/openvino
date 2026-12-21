@@ -76,6 +76,15 @@ struct npu_vm_runtime_fntbl {
                                                               npu_vm_runtime_execute_params2_t* pParams);
     using npu_vm_runtime_host_sync_t = npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime,
                                                                npu_vm_runtime_execute_params2_t* pParams);
+    using npu_vm_runtime_validate_runtime_requirements_t =
+        npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime,
+                                ze_device_handle_t device,
+                                const char* pCompatibilityString);
+    using npu_vm_runtime_get_runtime_requirements_t =
+        npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime,
+                                const char* compatibilityString,
+                                char* pVMRuntimeCompatibilityString,
+                                uint32_t* pCompatibilityStringSize);
 
     std::function<npu_vm_runtime_get_api_version_t> npuVMRuntimeGetAPIVersion = nullptr;
     std::function<npu_vm_runtime_create_t> npuVMRuntimeCreate = nullptr;
@@ -91,6 +100,8 @@ struct npu_vm_runtime_fntbl {
     std::function<npu_vm_runtime_create_execution_context2_t> npuVMRuntimeCreateExecutionContext2 = nullptr;
     std::function<npu_vm_runtime_execute2_t> npuVMRuntimeExecute2 = nullptr;
     std::function<npu_vm_runtime_host_sync_t> npuVMRuntimeHostSync = nullptr;
+    std::function<npu_vm_runtime_validate_runtime_requirements_t> npuVMRuntimeValidateRuntimRequirements = nullptr;
+    std::function<npu_vm_runtime_get_runtime_requirements_t> npuVMRuntimeGetRuntimRequirements = nullptr;
 
     void init(std::shared_ptr<void> lib, const std::string&) {
         npuVMRuntimeGetAPIVersion =
@@ -123,6 +134,10 @@ struct npu_vm_runtime_fntbl {
             reinterpret_cast<npu_vm_runtime_execute2_t*>(ov::util::get_symbol(lib, "npuVMRuntimeExecute2"));
         npuVMRuntimeHostSync =
             reinterpret_cast<npu_vm_runtime_execute2_t*>(ov::util::get_symbol(lib, "npuVMRuntimeHostSync"));
+        npuVMRuntimeValidateRuntimRequirements = reinterpret_cast<npu_vm_runtime_validate_runtime_requirements_t*>(
+            ov::util::get_symbol(lib, "npuVMRuntimeValidateRuntimRequirements"));
+        npuVMRuntimeGetRuntimRequirements = reinterpret_cast<npu_vm_runtime_get_runtime_requirements_t*>(
+            ov::util::get_symbol(lib, "npuVMRuntimeGetRuntimRequirements"));
     }
 };
 
@@ -1020,6 +1035,178 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithCmdQueueConfig_v2) {
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     destroyMemRefs(inputArgs);
     destroyMemRefs(outputArgs);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, GetRuntimeRequirements_PrependsRuntimeAttributes) {
+    npu_vm_runtime_handle_t handle = nullptr;
+    npu_vm_runtime_properties_t props;
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+
+    const std::string compilerString = "vmbc=1.0.0";
+    uint32_t size = 0;
+    ASSERT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, compilerString.c_str(), nullptr, &size),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_GT(size, compilerString.size() + 1);
+
+    std::vector<char> buffer(size, 'x');
+    ASSERT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, compilerString.c_str(), buffer.data(), &size),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(size, buffer.size());
+    ASSERT_EQ(buffer.back(), '\0');
+
+    const std::string requirements(buffer.data());
+    EXPECT_EQ(requirements.size() + 1, size);
+    EXPECT_EQ(requirements.rfind("vm=", 0), 0u);
+    EXPECT_NE(requirements.find(";vml0="), std::string::npos);
+    const std::string suffix = ";" + compilerString;
+    ASSERT_GE(requirements.size(), suffix.size());
+    EXPECT_EQ(requirements.substr(requirements.size() - suffix.size()), suffix);
+
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, GetRuntimeRequirements_EmptyCompilerStringHasNoTrailingSeparator) {
+    npu_vm_runtime_handle_t handle = nullptr;
+    npu_vm_runtime_properties_t props;
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+
+    uint32_t size = 0;
+    ASSERT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, "", nullptr, &size), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_GT(size, 1u);
+
+    std::vector<char> buffer(size, 'x');
+    ASSERT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, "", buffer.data(), &size),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(buffer.back(), '\0');
+
+    const std::string requirements(buffer.data());
+    ASSERT_FALSE(requirements.empty());
+    EXPECT_NE(requirements.back(), ';');
+
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, GetRuntimeRequirements_BufferTooSmallReportsRequiredSize) {
+    npu_vm_runtime_handle_t handle = nullptr;
+    npu_vm_runtime_properties_t props;
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+
+    const char* compilerString = "vmbc=1.0.0";
+    uint32_t required = 0;
+    ASSERT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, compilerString, nullptr, &required),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_GT(required, 1u);
+
+    std::vector<char> buffer(required, 'x');
+    uint32_t size = required - 1;
+    EXPECT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, compilerString, buffer.data(), &size),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
+    EXPECT_EQ(size, required);
+    EXPECT_EQ(buffer.front(), 'x');
+
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, GetRuntimeRequirements_NullArguments) {
+    npu_vm_runtime_handle_t handle = nullptr;
+    npu_vm_runtime_properties_t props;
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+
+    uint32_t size = 0;
+    EXPECT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(nullptr, "vmbc=1.0.0", nullptr, &size),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+    EXPECT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, nullptr, nullptr, &size),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+    EXPECT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, "vmbc=1.0.0", nullptr, nullptr),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, ValidateRuntimeRequirements_AcceptsGetRuntimeRequirementsOutput) {
+    npu_vm_runtime_handle_t handle = nullptr;
+    npu_vm_runtime_properties_t props;
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+    auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
+
+    const char* compilerString = "vmbc=1.0.0";
+    uint32_t size = 0;
+    ASSERT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, compilerString, nullptr, &size),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    std::vector<char> buffer(size);
+    ASSERT_EQ(fntbl.npuVMRuntimeGetRuntimRequirements(handle, compilerString, buffer.data(), &size),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+
+    EXPECT_EQ(fntbl.npuVMRuntimeValidateRuntimRequirements(handle, initStruct->getDevice(), buffer.data()),
+              NPU_VM_RUNTIME_RESULT_SUCCESS)
+        << "Requirements: " << buffer.data();
+
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, ValidateRuntimeRequirements_ChecksVersionsAndFormat) {
+    npu_vm_runtime_handle_t handle = nullptr;
+    npu_vm_runtime_properties_t props;
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+    auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
+
+    const std::vector<std::pair<std::string, npu_vm_runtime_result_t>> cases = {
+        {"vm=1.0;vml0=1.0.0;vmbc=1.0.0", NPU_VM_RUNTIME_RESULT_SUCCESS},
+        // Unknown attributes in braces are optional and must be ignored
+        {"vm=1.0;vml0=1.0.0;vmbc=1.0.0;{extra=1}", NPU_VM_RUNTIME_RESULT_SUCCESS},
+        {"vm=99.0;vml0=1.0.0;vmbc=1.0.0", NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_VERSION},
+        {"vm=1.0;vml0=99.0.0;vmbc=1.0.0", NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_VERSION},
+        {"vm=1.0;vml0=1.0.0;vmbc=99.0.0", NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_VERSION},
+        {"vm=1.0;vml0=1.0.0;vmbc=0.9.0", NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_VERSION},
+        {"", NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE},
+        {"vm=1.0;vml0=1.0.0", NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE},
+        {"vm=1.0;vml0=1.0.0;vmbc=1.0.0;", NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE},
+        {"vm=1.0;vm=1.0;vml0=1.0.0;vmbc=1.0.0", NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE},
+        {"vm=1.0;vml0=1.0.0;vmbc=1.0.0;unknown=1", NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE},
+        {"vm=1;vml0=1.0.0;vmbc=1.0.0", NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE},
+        {"vm=1.0;vml0=1.0.0;vmbc=1.0.0.0", NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE},
+        {"vm=1.0;vml0=1.0.0;vmbc=A.0.0", NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE},
+    };
+
+    for (const auto& [requirements, expected] : cases) {
+        EXPECT_EQ(fntbl.npuVMRuntimeValidateRuntimRequirements(handle, initStruct->getDevice(), requirements.c_str()),
+                  expected)
+            << "Requirements: " << requirements;
+    }
+
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, ValidateRuntimeRequirements_RejectsUnknownPlatform) {
+    npu_vm_runtime_handle_t handle = nullptr;
+    npu_vm_runtime_properties_t props;
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+    auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
+
+    // npu, t, elf and mi are forwarded to the driver, which must not accept a platform that does not exist
+    EXPECT_NE(fntbl.npuVMRuntimeValidateRuntimRequirements(handle,
+                                                           initStruct->getDevice(),
+                                                           "vm=1.0;vml0=1.0.0;vmbc=1.0.0;npu=1;t=1;elf=1.0.0;mi=1.0.0"),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, ValidateRuntimeRequirements_NullArguments) {
+    npu_vm_runtime_handle_t handle = nullptr;
+    npu_vm_runtime_properties_t props;
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+    auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
+
+    const char* requirements = "vm=1.0;vml0=1.0.0;vmbc=1.0.0";
+    EXPECT_EQ(fntbl.npuVMRuntimeValidateRuntimRequirements(nullptr, initStruct->getDevice(), requirements),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+    EXPECT_EQ(fntbl.npuVMRuntimeValidateRuntimRequirements(handle, nullptr, requirements),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+    EXPECT_EQ(fntbl.npuVMRuntimeValidateRuntimRequirements(handle, initStruct->getDevice(), nullptr),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
 }
 
 const std::vector<std::string> interpreterModels = {

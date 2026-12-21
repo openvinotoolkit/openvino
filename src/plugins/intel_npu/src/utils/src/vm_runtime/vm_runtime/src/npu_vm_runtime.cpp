@@ -4,11 +4,13 @@
 
 #include "vm_runtime/npu_vm_runtime.hpp"
 #include "intel_npu/config/config.hpp"
+#include "npu_bytecode_utils/bytecode_reader.hpp"
 #include "npu_bytecode_utils/logger.hpp"
 #include "npu_bytecode_utils/network_description.hpp"
 #include "utils/network_metadata.hpp"
 #include "utils/parameters.hpp"
 #include "vm_runtime/virtual_machine.h"
+#include "intel_npu/compat_string_parser.hpp"
 
 #include <ze_command_queue_npu_ext.h>
 #include <openvino/core/layout.hpp>
@@ -19,6 +21,7 @@
 #include <openvino/zero_api.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -26,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -241,6 +245,87 @@ std::pair<npu_vm_batch_mode, uint64_t> getBatchMode(const npu_vm_runtime_handle_
     }
 
     return {batchMode, batchSize};
+}
+
+uint16_t parseUInt(const std::string& str) {
+    size_t pos = 0;
+    const auto value = std::stoul(str, &pos);
+    if (pos != str.size() || value > std::numeric_limits<uint16_t>::max()) {
+        throw std::runtime_error("Invalid number: " + str);
+    }
+    return static_cast<uint16_t>(value);
+}
+
+// Parses "X.Y" or "X.Y.Z"; a missing patch number is treated as 0
+intel_npu::vm::Version parseVersion(const std::string& str) {
+    std::array<uint16_t, intel_npu::vm::VERSION_SIZE> parts{};
+    size_t count = 0;
+    size_t offset = 0;
+    while (true) {
+        if (count == parts.size()) {
+            throw std::runtime_error("Invalid version: " + str);
+        }
+        const auto dot = str.find('.', offset);
+        parts.at(count++) = parseUInt(str.substr(offset, dot == std::string::npos ? dot : dot - offset));
+        if (dot == std::string::npos) {
+            break;
+        }
+        offset = dot + 1;
+    }
+    if (count < 2) {
+        throw std::runtime_error("Invalid version: " + str);
+    }
+    return {parts.at(0), parts.at(1), parts.at(2)};
+}
+
+// Maps a PCI device ID to the platform number used by the "npu" attribute; 0 if unknown
+uint16_t platformFromDeviceId(uint32_t deviceId) {
+    switch (deviceId) {
+    case 0x7D1D:
+    case 0xAD1D:
+        return 3720;
+    case 0x643E:
+        return 4000;
+    case 0xB03E:
+        return 5010;
+    case 0xFD3E:
+        return 5020;
+    case 0xD71D:
+        return 6010;
+    default:
+        return 0;
+    }
+}
+
+// Fallback for drivers without zeDeviceValidateRuntimeRequirements; elf and mi cannot be checked here
+npu_vm_runtime_result_t validateDeviceAttributes(ze_device_handle_t device,
+                                                 const intel_npu::compat::Parser::attr_map_type& attributes) {
+    ze_device_properties_t deviceProperties{};
+    deviceProperties.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+    const auto result = ::intel_npu::zeDeviceGetProperties(device, &deviceProperties);
+    if (result != ZE_RESULT_SUCCESS) {
+        NPU_VM_LOG_ERROR("Failed to get device properties: {}", result);
+        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+    }
+
+    if (const auto platform = attributes.find("npu"); platform != attributes.end()) {
+        const auto devicePlatform = platformFromDeviceId(deviceProperties.deviceId);
+        if (parseUInt(platform->second) != devicePlatform) {
+            NPU_VM_LOG_ERROR("Blob is compiled for platform {}, but the device platform is {}", platform->second,
+                             devicePlatform);
+            return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
+        }
+    }
+
+    if (const auto tiles = attributes.find("t"); tiles != attributes.end()) {
+        if (parseUInt(tiles->second) > deviceProperties.numSlices) {
+            NPU_VM_LOG_ERROR("Blob is compiled for {} tiles, but the device has only {}", tiles->second,
+                             deviceProperties.numSlices);
+            return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
+        }
+    }
+
+    return NPU_VM_RUNTIME_RESULT_SUCCESS;
 }
 }  // namespace
 
@@ -862,6 +947,129 @@ npuVMRuntimeHostSync(npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execute_pa
     const auto result = npu_vm_host_sync(engine);
     if (result != NPU_VM_SUCCESS) {
         NPU_VM_LOG_ERROR("Host sync failed for the given parameters: {}", result);
+        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+    }
+
+    return NPU_VM_RUNTIME_RESULT_SUCCESS;
+}
+
+
+DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
+npuVMRuntimeValidateRuntimRequirements(npu_vm_runtime_handle_t hRuntime, ze_device_handle_t device, const char* pCompatibilityString)
+{
+    if (hRuntime == nullptr || device == nullptr || pCompatibilityString == nullptr) {
+        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
+    }
+
+    try {
+        using intel_npu::vm::BytecodeReader;
+        using intel_npu::vm::Version;
+
+        intel_npu::compat::Parser parser(pCompatibilityString,
+                                         std::array{"vm", "vml0", "vmbc", "npu", "t", "elf", "mi"});
+
+        // Patch numbers are ignored for compatibility checking
+        const auto& runtimeVersion = parser.getAttribute("vm");
+        const Version currentRuntimeVersion(
+                static_cast<uint16_t>(NPU_VM_RUNTIME_MAJOR_VERSION(NPU_VM_RUNTIME_VERSION_CURRENT)),
+                static_cast<uint16_t>(NPU_VM_RUNTIME_MINOR_VERSION(NPU_VM_RUNTIME_VERSION_CURRENT)), 0);
+        if (parseVersion(runtimeVersion).resetPatchNumber() > currentRuntimeVersion) {
+            NPU_VM_LOG_ERROR("Required VM runtime version {} exceeds the current version {}.{}", runtimeVersion,
+                             currentRuntimeVersion.getMajor(), currentRuntimeVersion.getMinor());
+            return NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_VERSION;
+        }
+
+        const auto& levelZeroVersion = parser.getAttribute("vml0");
+        const Version currentLevelZeroVersion(static_cast<uint16_t>(ZE_MAJOR_VERSION(ZE_GRAPH_EXT_VERSION_CURRENT)),
+                                              static_cast<uint16_t>(ZE_MINOR_VERSION(ZE_GRAPH_EXT_VERSION_CURRENT)),
+                                              0);
+        if (parseVersion(levelZeroVersion).resetPatchNumber() > currentLevelZeroVersion) {
+            NPU_VM_LOG_ERROR("Required Level Zero graph extension version {} exceeds the supported version {}.{}",
+                             levelZeroVersion, currentLevelZeroVersion.getMajor(),
+                             currentLevelZeroVersion.getMinor());
+            return NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_VERSION;
+        }
+
+        const auto& bytecodeVersionStr = parser.getAttribute("vmbc");
+        const auto bytecodeVersion = parseVersion(bytecodeVersionStr).resetPatchNumber();
+        if (bytecodeVersion < BytecodeReader::getMinSupportedVersion().resetPatchNumber() ||
+            bytecodeVersion > BytecodeReader::getMaxSupportedVersion().resetPatchNumber()) {
+            NPU_VM_LOG_ERROR("Bytecode version {} is not supported by the VM runtime", bytecodeVersionStr);
+            return NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_VERSION;
+        }
+
+        // The device-specific attributes are validated by the driver
+        std::string deviceRequirements;
+        const auto& attributes = parser.getAttributes();
+        for (const char* name : {"npu", "t", "elf", "mi"}) {
+            if (const auto attribute = attributes.find(name); attribute != attributes.end()) {
+                if (!deviceRequirements.empty()) {
+                    deviceRequirements += ';';
+                }
+                deviceRequirements += attribute->first + "=" + attribute->second;
+            }
+        }
+
+        if (!deviceRequirements.empty()) {
+            ze_validate_runtime_requirements_output_t output{};
+            output.stype = ZE_STRUCTURE_TYPE_RUNTIME_REQUIREMENTS_OUTPUT;
+            const auto result =
+                    ::intel_npu::zeDeviceValidateRuntimeRequirements(device, deviceRequirements.c_str(), &output);
+            // A missing loader symbol is reported as UNSUPPORTED_FEATURE, a missing driver entry as UNINITIALIZED
+            if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE || result == ZE_RESULT_ERROR_UNINITIALIZED) {
+                NPU_VM_LOG_WARN("zeDeviceValidateRuntimeRequirements is not available, elf and mi are not validated");
+                return validateDeviceAttributes(device, attributes);
+            }
+            if (result != ZE_RESULT_SUCCESS) {
+                NPU_VM_LOG_ERROR("zeDeviceValidateRuntimeRequirements failed for '{}': {}", deviceRequirements,
+                                result);
+                return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+            }
+            if (output.result != ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_MET &&
+                output.result != ZE_VALIDATE_RUNTIME_REQUIREMENTS_RESULT_REQUIREMENTS_MET_RECOMPILATION_ADVISABLE) {
+                NPU_VM_LOG_ERROR("The device does not meet the requirements '{}'", deviceRequirements);
+                return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
+            }
+        }
+    } catch (const std::exception& e) {
+        NPU_VM_LOG_ERROR("Invalid compatibility string: {}", e.what());
+        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
+    }
+
+    return NPU_VM_RUNTIME_RESULT_SUCCESS;
+}
+
+DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
+npuVMRuntimeGetRuntimRequirements(
+    npu_vm_runtime_handle_t hRuntime,
+    const char* compatibilityString,
+    char* pVMRuntimeCompatibilityString,
+    uint32_t* pCompatibilityStringSize )
+{
+    if (hRuntime == nullptr || compatibilityString == nullptr || pCompatibilityStringSize == nullptr) {
+        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
+    }
+
+    try {
+        // Construct the VM runtime compatibility string based on the given compatibility string
+        // and internal requirements
+        std::string requirements = "vm=2.0;vml0=1.19.0";
+        if (*compatibilityString != '\0') {
+            requirements += ';';
+            requirements += compatibilityString;
+        }
+
+        const auto size = requirements.size() + 1;  // +1 for null terminator
+        const auto bufferSize = *pCompatibilityStringSize;
+        *pCompatibilityStringSize = static_cast<uint32_t>(size);
+        if (pVMRuntimeCompatibilityString != nullptr) {
+            if (bufferSize < size) {
+                return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
+            }
+            std::memcpy(pVMRuntimeCompatibilityString, requirements.c_str(), size);
+        }
+    } catch (const std::exception& e) {
+        NPU_VM_LOG_ERROR("Exception while getting runtime requirements: {}", e.what());
         return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
     }
 
