@@ -98,12 +98,8 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
             auto indices = context.mark_node(std::make_shared<v15::Squeeze>(non_zero, const_0));
             // Gather the final result using valid indices
             result = std::make_shared<v8::Gather>(tile_flat, indices, const_0);
-        } else {
+        } else if (is_python_scalar_input(context, 1) || repeats.get_partial_shape() == PartialShape{1}) {
             // case (repeats=number, dim=number)
-            // this only supports repeats as a single element tensor
-            FRONT_END_CHECK_IMPLEMENTED(
-                repeats.get_partial_shape().is_dynamic() || shape_size(repeats.get_partial_shape().to_shape()) == 1,
-                "Repeats must be a single element tensor");
             repeats = context.mark_node(std::make_shared<v0::Concat>(OutputVector{repeats, const_1_list}, 0));
             auto shape_perm = context.mark_node(v0::Constant::create(element::i32, Shape{2}, {1, 0}));
             auto dimension = context.get_input(2);
@@ -115,6 +111,23 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
             auto transpose = context.mark_node(std::make_shared<v1::Transpose>(tile, shape_perm));
             auto flatten = context.mark_node(std::make_shared<v1::Reshape>(transpose, const_neg_1, false));
             result = std::make_shared<v8::Gather>(input, flatten, dimension);
+        } else {
+            // case (repeats=tensor, dim=number)
+            // The number of repeats may be unknown here, a single value is broadcasted to the whole dimension
+            auto dimension = context.get_input(2);
+            auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(input, element::i32));
+            auto input_dim_size = context.mark_node(std::make_shared<v8::Gather>(input_shape, dimension, const_0));
+            auto repeats_shape = context.mark_node(std::make_shared<v0::Unsqueeze>(input_dim_size, const_0));
+            auto repeats_bc = context.mark_node(std::make_shared<v3::Broadcast>(repeats, repeats_shape));
+            auto repeat_max = context.mark_node(std::make_shared<v1::ReduceMax>(repeats_bc, const_0, false));
+
+            // Row i of the mask has repeats[i] true values, so row indices of non-zeros are indices to gather
+            auto range = context.mark_node(std::make_shared<v4::Range>(const_0, repeat_max, const_1, element::i32));
+            auto repeats_1 = context.mark_node(std::make_shared<v0::Unsqueeze>(repeats_bc, const_neg_1));
+            auto less = context.mark_node(std::make_shared<v1::Less>(range, repeats_1));
+            auto non_zero = context.mark_node(std::make_shared<v3::NonZero>(less, element::i32));
+            auto indices = context.mark_node(std::make_shared<v8::Gather>(non_zero, const_0, const_0));
+            result = std::make_shared<v8::Gather>(input, indices, dimension);
         }
     }
 

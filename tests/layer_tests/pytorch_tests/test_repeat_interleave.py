@@ -103,6 +103,43 @@ class TestRepeatInterleaveTensorRepeats(PytorchLayerTest):
                    ie_device, precision, ir_version, dynamic_shapes=False)
 
 
+class TestRepeatInterleaveTensorRepeatsWithDim(PytorchLayerTest):
+    def _prepare_input(self):
+        return (self.random.randn(2, 3, 4), self.repeats)
+
+    def create_model(self, dim):
+        class aten_repeat_interleave_tensor_repeats_dim(torch.nn.Module):
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.dim = dim
+
+            def forward(self, input_tensor, repeats):
+                return input_tensor.repeat_interleave(repeats, self.dim)
+
+        return aten_repeat_interleave_tensor_repeats_dim(), "aten::repeat_interleave"
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("dynamic_shapes", [True, False])
+    @pytest.mark.parametrize("dtype", [np.int32, np.int64])
+    @pytest.mark.parametrize("repeats,dim", [([1, 2, 3], 1),
+                                             ([2, 0, 1, 3], -1),
+                                             ([0, 0], 0),
+                                             ([2], -2),
+                                             ([0, 1, 2] * 8, None)])
+    def test_repeat_interleave_tensor_repeats_with_dim(self, ie_device, precision, ir_version, repeats, dim, dtype,
+                                                       dynamic_shapes):
+        if self.use_torch_export() and dynamic_shapes and len(repeats) == 1:
+            pytest.skip("torch.export can't mark a dimension of size 1 as dynamic")
+        self.repeats = np.array(repeats, dtype=dtype)
+        dynamic = torch.export.Dim.DYNAMIC
+        self._test(*self.create_model(dim), ie_device, precision, ir_version, dynamic_shapes=dynamic_shapes,
+                   dynamic_shapes_for_export={"input_tensor": (dynamic,) * 3,
+                                              "repeats": (dynamic,)} if dynamic_shapes else {})
+
+
 class TestRepeatInterleaveWithOutputSize(PytorchLayerTest):
     def _prepare_input(self):
         return (np.array([[1, 2], [3, 4]]), )
