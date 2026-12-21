@@ -20,10 +20,9 @@ inline bool is_device_supported([[maybe_unused]] const device_info& info) {
 #endif
 }
 
-// Enable oneDNN layout selection for programs without optimize_data (mostly unit tests).
-// NVIDIA builds currently have no OpenCL kernels to fall back to; this exception can be
-// removed once that fallback is available. It does not control implementation priority.
-inline bool enable_without_optimize_data() {
+// Whether oneDNN layout selection is enabled for programs built without optimize_data (mostly unit tests).
+// NVIDIA builds have no OpenCL kernels to fall back to; remove this once they do.
+inline bool is_enabled_without_optimize_data() {
 #if defined(OV_GPU_ONEDNN_NVIDIA)
     return true;
 #else

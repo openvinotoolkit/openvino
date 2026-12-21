@@ -14,7 +14,7 @@ TEST(nvidia_onednn_runtime, default_test_engine_initializes_onednn) {
     ASSERT_EQ(engine->get_device_info().vendor_id, NVIDIA_VENDOR_ID);
     ASSERT_TRUE(onednn::is_device_supported(engine->get_device_info()));
 
-    EXPECT_TRUE(onednn::enable_without_optimize_data());
+    EXPECT_TRUE(onednn::is_enabled_without_optimize_data());
     EXPECT_FALSE(engine->get_device_info().supports_immad);
     EXPECT_EQ(get_test_default_config(*engine).get_queue_type(), QueueTypes::in_order);
     EXPECT_NO_THROW(engine->get_onednn_engine());
@@ -25,7 +25,7 @@ TEST(nvidia_onednn_runtime, explicit_test_engine_initializes_onednn) {
     ASSERT_EQ(engine->get_device_info().vendor_id, NVIDIA_VENDOR_ID);
     ASSERT_TRUE(onednn::is_device_supported(engine->get_device_info()));
 
-    EXPECT_TRUE(onednn::enable_without_optimize_data());
+    EXPECT_TRUE(onednn::is_enabled_without_optimize_data());
     EXPECT_FALSE(engine->get_device_info().supports_immad);
     EXPECT_EQ(get_test_default_config(*engine).get_queue_type(), QueueTypes::in_order);
     EXPECT_NO_THROW(engine->get_onednn_engine());

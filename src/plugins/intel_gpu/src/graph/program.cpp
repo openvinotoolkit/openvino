@@ -1767,7 +1767,7 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
     const auto& info = get_engine().get_device_info();
     // Programs without optimize_data (mostly unit tests) use OpenCL kernels where the build has them.
     const bool enable_onednn = get_config().get_optimize_data() || is_internal_program() ||
-                               onednn::enable_without_optimize_data();
+                               onednn::is_enabled_without_optimize_data();
     if (get_config().get_queue_type() == QueueTypes::in_order && enable_onednn) {
         if (onednn::is_device_supported(info)) {
             lo.add_all_onednn_impls_optimization_attribute();
