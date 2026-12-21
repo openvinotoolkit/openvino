@@ -225,7 +225,11 @@ static format_traits_table build_format_traits_table() {
     return table;
 }
 
+namespace detail {
 // Constant-initialized, so it is safe to read during static initialization of other translation units.
+std::atomic<const format_traits*> format_traits_base{nullptr};
+}  // namespace detail
+
 static std::atomic<const format_traits_table*> format_traits_table_ptr{nullptr};
 
 // Cold path: builds the table once (thread-safe function-local static) and publishes the pointer.
@@ -233,6 +237,7 @@ static std::atomic<const format_traits_table*> format_traits_table_ptr{nullptr};
 [[gnu::noinline]] static const format_traits_table& init_format_traits_table() {
     static const format_traits_table table = build_format_traits_table();
     format_traits_table_ptr.store(&table, std::memory_order_release);
+    detail::format_traits_base.store(table.data(), std::memory_order_release);
     return table;
 }
 
@@ -247,7 +252,7 @@ static inline const format_traits_table& get_format_traits_table() {
     OPENVINO_THROW("[GPU] Format description is missing in fmt traits for format value ", value);
 }
 
-const format_traits& format::traits(type fmt) {
+const format_traits& format::traits_slow(type fmt) {
     const auto& table = get_format_traits_table();
     const auto value = static_cast<int32_t>(fmt);
     if (value < 0 || static_cast<size_t>(value) >= table.size()) {
@@ -256,13 +261,9 @@ const format_traits& format::traits(type fmt) {
     return table[static_cast<size_t>(value)];
 }
 
-const format_traits& format::traits() const {
-    if (value == format::custom) {
-        OPENVINO_ASSERT(custom_traits.has_value(), "[GPU] Custom format is created w/o traits");
-        return *custom_traits;
-    }
-
-    return format::traits(value);
+const format_traits& format::custom_traits_slow() const {
+    OPENVINO_ASSERT(custom_traits.has_value(), "[GPU] Custom format is created w/o traits");
+    return *custom_traits;
 }
 
 std::string format::to_string() const {
@@ -307,7 +308,7 @@ format format::get_default_format(size_t rank, bool is_weights, bool is_grouped)
 }
 
 format format::get_default_format() const {
-    return get_default_format(dimension(value));
+    return get_default_format(dimension(*this));
 }
 
 bool format::is_default_format(const format& fmt) {

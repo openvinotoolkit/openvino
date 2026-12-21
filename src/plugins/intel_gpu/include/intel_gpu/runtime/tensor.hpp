@@ -276,7 +276,8 @@ public:
                 continue;
             }
 
-            auto in_idx = in_order.find(channel);
+            // Fast path: channel is at the same position in both orders (the common case)
+            auto in_idx = (out_idx < in_order.size() && in_order[out_idx] == channel) ? out_idx : in_order.find(channel);
             if (in_idx == std::string::npos) {
                 throw std::runtime_error("Internal order of a format contains channel which does not appear in external order.");
             }
@@ -428,16 +429,25 @@ public:
 
     /// @brief Returns a vector of tensors values, ordered regarding to @p format.
     std::vector<value_type> sizes(const cldnn::format& fmt) const {
+        return sizes_with_capacity(fmt, 0);
+    }
+
+private:
+    // Same as sizes(fmt), but reserves @p extra additional elements so that later push_back does not reallocate.
+    std::vector<value_type> sizes_with_capacity(const cldnn::format& fmt, size_t extra) const {
         const auto& output_order = fmt.order();
         const auto& internal_order = fmt.internal_order();
         const size_t n = output_order.size();
 
-        // Fast path: same channel order, so it is a plain copy (single allocation, no zero-fill)
+        std::vector<value_type> sizes;
+        sizes.reserve(n + extra);
+
+        // Fast path: same channel order, so it is a plain copy (no per-element find)
         if (n <= internal_order.size() && internal_order.compare(0, n, output_order) == 0) {
-            return std::vector<value_type>(_sizes, _sizes + n);
+            sizes.assign(_sizes, _sizes + n);
+            return sizes;
         }
 
-        std::vector<value_type> sizes(n);
         for (size_t i = 0; i < n; ++i) {
             const char c = output_order[i];
             const auto pos = internal_order.find(c);
@@ -445,12 +455,13 @@ public:
                 throw std::domain_error(std::string("Unknown coord type: ") + c);
             }
 
-            sizes[i] = _sizes[pos];
+            sizes.push_back(_sizes[pos]);
         }
 
         return sizes;
     }
 
+public:
     /// @brief Returns a vector of tensors values, ordered batch, feature, spatial_x, spatial_y.
     std::vector<value_type> sizes() const {
         return std::vector<value_type>(std::begin(_sizes), std::end(_sizes));
@@ -536,8 +547,10 @@ public:
     /// @brief Calculates linear offset for given @p coord within current tensor.
     /// @param coord The coordinate within current tensor.
     size_t get_linear_offset(const tensor& coord, const cldnn::format& fmt) const {
-        auto my_sizes = this->sizes(fmt);
-        auto adjusted_coords = coord.sizes(fmt);
+        // Reserve room for the extra block dimensions appended below
+        constexpr size_t extra_capacity = 8;
+        auto my_sizes = this->sizes_with_capacity(fmt, extra_capacity);
+        auto adjusted_coords = coord.sizes_with_capacity(fmt, extra_capacity);
 
         // Extend N-dimensional format with B blocked dimensions to (N+B) sizes
         for (const auto& block : fmt.block_sizes()) {

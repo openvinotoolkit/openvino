@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <list>
 #include <cstdint>
@@ -77,6 +78,12 @@ struct format_traits {
             lft.group_num == rft.group_num;
     }
 };
+
+namespace detail {
+/// @brief Pointer to the first element of the format traits table indexed by format::type.
+/// Null until the table is built; constant-initialized, so it is safe to read during static initialization.
+extern std::atomic<const format_traits*> format_traits_base;
+}  // namespace detail
 
 /// @brief Represents memory formats (orders).
 /// @n In CNN most of data is described as 4 dimensional blocks. In GPU plugin we describe memory with 4 letters
@@ -260,10 +267,22 @@ struct format {
     };
 
     /// @brief Get format traits for particular @p format::type
-    static const format_traits& traits(type fmt);
+    static const format_traits& traits(type fmt) {
+        const auto* base = detail::format_traits_base.load(std::memory_order_acquire);
+        const auto idx = static_cast<int32_t>(fmt);
+        if (base != nullptr && idx >= 0 && idx < static_cast<int32_t>(format_num)) {
+            return base[idx];
+        }
+        return traits_slow(fmt);
+    }
 
     /// @brief Get traits for current format
-    const format_traits& traits() const;
+    const format_traits& traits() const {
+        if (value != format::custom) {
+            return traits(value);
+        }
+        return custom_traits_slow();
+    }
     /// @brief Returns number of batch dimensions for a @p format.
     static size_t batch_num(const format& fmt) { return fmt.traits().batch_num; }
     /// @brief Returns number of feature dimensions for a @p format.
@@ -407,6 +426,11 @@ struct format {
     type value;
 
     std::optional<format_traits> custom_traits;
+
+    /// @brief Out-of-line slow path: builds the table on first use or throws for an invalid value.
+    static const format_traits& traits_slow(type fmt);
+    /// @brief Out-of-line path for custom formats.
+    const format_traits& custom_traits_slow() const;
 
     /// @brief Implicit conversion from format::type.
     format(type t) : value(t) {}
