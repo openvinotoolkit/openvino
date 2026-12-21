@@ -9,7 +9,7 @@ import onnx
 import pytest
 from onnx.helper import make_graph, make_model, make_tensor_value_info
 
-from openvino.frontend import FrontEndManager, GeneralFailure
+from openvino.frontend import FrontEndManager, GeneralFailure, NotImplementedFailure
 from openvino import Dimension, PartialShape, Type
 
 
@@ -121,103 +121,6 @@ def create_test_onnx_models():
     models["input_model_3.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
                                               opset_imports=[onnx.helper.make_opsetid("", 13)])
 
-    # Expected for extract_subgraph
-    input_tensors = [
-        make_tensor_value_info("in1", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in2", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("add_out", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    graph = make_graph([add], "test_graph", input_tensors, output_tensors)
-    models["extract_subgraph.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                 opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for extract_subgraph 2
-    input_tensors = [
-        make_tensor_value_info("in1", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in2", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in3", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out3", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("add_out", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    graph = make_graph([add, relu], "test_graph", input_tensors, output_tensors)
-    models["extract_subgraph_2.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                   opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for extract_subgraph 3
-    input_tensors = [
-        make_tensor_value_info("out1/placeholder_port_0", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out1", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out2", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    expected_split = onnx.helper.make_node("Split", inputs=["out1/placeholder_port_0"],
-                                           outputs=["out1", "out2"], name="split1", axis=0)
-    graph = make_graph([expected_split], "test_graph", input_tensors, output_tensors)
-    models["extract_subgraph_3.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                   opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for extract_subgraph 4
-    input_tensors = [
-        make_tensor_value_info("out1/placeholder_port_0", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out4/placeholder_port_0", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out4/placeholder_port_1", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out1", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out2", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out4", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    expected_split = onnx.helper.make_node("Split", inputs=["out1/placeholder_port_0"],
-                                           outputs=["out1", "out2"], name="split1", axis=0)
-    expected_mul = onnx.helper.make_node("Mul", inputs=["out4/placeholder_port_0", "out4/placeholder_port_1"],
-                                         outputs=["out4"])
-    graph = make_graph([expected_split, expected_mul], "test_graph", input_tensors, output_tensors)
-    models["extract_subgraph_4.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                   opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for extract_subgraph 5
-    input_tensors = [
-        make_tensor_value_info("in1", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in2", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("add_out", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    graph = make_graph([add], "test_graph", input_tensors, output_tensors)
-    models["extract_subgraph_5.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                   opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for test_override_all_outputs
-    input_tensors = [
-        make_tensor_value_info("in1", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in2", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in3", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out3", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("add_out", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    graph = make_graph([add, relu], "test_graph", input_tensors, output_tensors)
-    models["test_override_all_outputs.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                          opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for test_override_all_outputs 2
-    input_tensors = [
-        make_tensor_value_info("in1", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in2", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out4", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    graph = make_graph([add, mul], "test_graph", input_tensors, output_tensors)
-    models["test_override_all_outputs_2.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                            opset_imports=[onnx.helper.make_opsetid("", 13)])
-
     # Expected for test_override_all_outputs 3
     input_tensors = [
         make_tensor_value_info("in1", onnx.TensorProto.FLOAT, (2, 2)),
@@ -230,78 +133,6 @@ def create_test_onnx_models():
     graph = make_graph([add_2], "test_graph_3", input_tensors, output_tensors)
     models["test_override_all_outputs_3.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
                                                             opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for test_override_all_inputs
-    input_tensors = [
-        make_tensor_value_info("in3", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out1/placeholder_port_0", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out4/placeholder_port_0", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out4/placeholder_port_1", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out1", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out2", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out3", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out4", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    expected_split = onnx.helper.make_node("Split", inputs=["out1/placeholder_port_0"],
-                                           outputs=["out1", "out2"], name="split1", axis=0)
-    expected_mul = onnx.helper.make_node("Mul", inputs=["out4/placeholder_port_0", "out4/placeholder_port_1"],
-                                         outputs=["out4"])
-    graph = make_graph([expected_split, relu, expected_mul], "test_graph", input_tensors, output_tensors)
-    models["test_override_all_inputs.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                         opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for cut_and_add_new_input_edge
-    input_tensors = [
-        make_tensor_value_info("in1", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in2", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in3", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("new_input", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out1", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out2", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out3", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out4", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    new_mul = onnx.helper.make_node("Mul", inputs=["new_input", "add_out"], outputs=["out4"])
-    graph = make_graph([add, split, relu, new_mul], "test_graph", input_tensors, output_tensors)
-    models["cut_and_add_new_input_edge.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                           opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for cut_and_add_new_input_place
-    input_tensors = [
-        make_tensor_value_info("in3", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("new_input", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out1", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out2", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out3", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("out4", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    new_mul = onnx.helper.make_node("Mul", inputs=["new_input", "new_input"], outputs=["out4"])
-    new_split = onnx.helper.make_node("Split", inputs=["new_input"],
-                                      outputs=["out1", "out2"], name="split1", axis=0)
-    graph = make_graph([new_split, relu, new_mul], "test_graph", input_tensors, output_tensors)
-    models["cut_and_add_new_input_place.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                                            opset_imports=[onnx.helper.make_opsetid("", 13)])
-
-    # Expected for remove_output
-    input_tensors = [
-        make_tensor_value_info("in1", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in2", onnx.TensorProto.FLOAT, (2, 2)),
-        make_tensor_value_info("in3", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    output_tensors = [
-        make_tensor_value_info("out1", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out2", onnx.TensorProto.FLOAT, (1, 2)),
-        make_tensor_value_info("out3", onnx.TensorProto.FLOAT, (2, 2)),
-    ]
-    graph = make_graph([add, relu, split], "test_graph", input_tensors, output_tensors)
-    models["remove_output.onnx"] = make_model(graph, producer_name="OpenVINO ONNX Frontend",
-                                              opset_imports=[onnx.helper.make_opsetid("", 13)])
 
     # test partial shape
     input_tensors = [
@@ -370,29 +201,6 @@ def create_test_onnx_models():
 fem = FrontEndManager()
 test_models_names = []
 ONNX_FRONTEND_NAME = "onnx"
-EDITOR_SKIP_MESSAGE = (
-    "ONNX Editor functionality is not available when the GraphIterator is enabled. "
-    "Set ONNX_ITERATOR=0 to run these tests."
-)
-
-
-def _is_graph_iterator_enabled():
-    value = os.environ.get("ONNX_ITERATOR")
-    if value is None:
-        return True
-
-    normalized = "".join(value.split()).lower()
-    return normalized not in ("", "0", "false", "off", "disable")
-
-
-ONNX_GRAPH_ITERATOR_ENABLED = _is_graph_iterator_enabled()
-EDITOR_XFAIL_MARK = pytest.mark.xfail(
-    ONNX_GRAPH_ITERATOR_ENABLED,
-    reason=EDITOR_SKIP_MESSAGE,
-    strict=True,
-)
-# the GraphIterator path runs no shape inference in the InputModel
-INNER_TENSOR_SHAPE = PartialShape.dynamic() if ONNX_GRAPH_ITERATOR_ENABLED else PartialShape([2, 2])
 
 
 def setup_module():
@@ -414,10 +222,7 @@ def skip_if_onnx_frontend_is_disabled():
 
 
 def _ensure_editor_place(place, description):
-    if place is None:
-        if ONNX_GRAPH_ITERATOR_ENABLED:
-            pytest.xfail(f"{EDITOR_SKIP_MESSAGE} Missing {description}.")
-        pytest.skip(f"{EDITOR_SKIP_MESSAGE} Missing {description}.")
+    assert place is not None, f"Missing {description}."
     return place
 
 
@@ -515,225 +320,6 @@ def compare_models(current, expected):  # noqa: C901 the function is too complex
     return result
 
 
-@EDITOR_XFAIL_MARK
-def test_extract_subgraph():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place1 = get_tensor_place(model, "add_out").get_input_port(input_port_index=0)  # in1
-    place2 = get_tensor_place(model, "add_out").get_input_port(input_port_index=1)  # in2
-    place3 = get_tensor_place(model, "add_out")
-    model.extract_subgraph(inputs=[place1, place2], outputs=[place3])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("extract_subgraph.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_extract_subgraph_2():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place1 = get_tensor_place(model, "out3")
-    place2 = get_tensor_place(model, "add_out")
-    model.extract_subgraph(inputs=[], outputs=[place1, place2])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("extract_subgraph_2.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_extract_subgraph_3():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place1 = get_operation_input_port_place(model, operation_name="split1", input_port_index=0)
-    place2 = get_tensor_place(model, "out1")
-    place3 = get_tensor_place(model, "out2")
-    model.extract_subgraph(inputs=[place1], outputs=[place2, place3])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("extract_subgraph_3.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_extract_subgraph_4():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    out4_tensor = get_tensor_place(model, "out4")
-    place1 = get_operation_input_port_place(model, operation_name="split1", input_port_index=0)
-    place2 = out4_tensor.get_producing_operation().get_input_port(input_port_index=0)
-    place3 = out4_tensor.get_producing_operation().get_input_port(input_port_index=1)
-    place4 = get_tensor_place(model, "out1")
-    place5 = get_tensor_place(model, "out2")
-    place6 = get_tensor_place(model, "out4")
-    model.extract_subgraph(inputs=[place1, place2, place3], outputs=[place4, place5, place6])
-    result_func = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("extract_subgraph_4.onnx"))
-
-    res = compare_models(result_func, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_extract_subgraph_by_op_place_as_input():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    split_op = get_operation_place(model, "split1")
-    out4 = get_tensor_place(model, "out4")
-    mul_op = out4.get_producing_operation()
-    out1 = get_tensor_place(model, "out1")
-    out2 = get_tensor_place(model, "out2")
-
-    model.extract_subgraph(inputs=[split_op, mul_op], outputs=[out1, out2, out4])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("extract_subgraph_4.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_extract_subgraph_by_op_place_as_output():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    in1_tensor = get_tensor_place(model, "in1")
-    in2_tensor = get_tensor_place(model, "in2")
-    add_out_tensor = get_tensor_place(model, "add_out")
-    add_op = add_out_tensor.get_producing_operation()
-
-    model.extract_subgraph(inputs=[in1_tensor, in2_tensor], outputs=[add_op])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("extract_subgraph_5.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_extract_subgraph_by_op_place_as_output_2():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    split_op = get_operation_place(model, "split1")
-    out4 = get_tensor_place(model, "out4")
-    mul_op = out4.get_producing_operation()
-
-    model.extract_subgraph(inputs=[split_op, mul_op], outputs=[])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("test_override_all_inputs.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_extract_subgraph_by_port_place_as_output():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    add_out_tensor = get_tensor_place(model, "add_out")
-    add_op = add_out_tensor.get_producing_operation()
-    add_op_out_port = add_op.get_output_port(output_port_index=0)
-    in1_tensor = get_tensor_place(model, "in1")
-    in2_tensor = get_tensor_place(model, "in2")
-
-    model.extract_subgraph(inputs=[in1_tensor, in2_tensor], outputs=[add_op_out_port])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("extract_subgraph.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_override_all_outputs():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place1 = get_tensor_place(model, "out3")
-    place2 = get_tensor_place(model, "add_out")
-    model.override_all_outputs(outputs=[place1, place2])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("test_override_all_outputs.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_override_all_outputs_2():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place1 = get_tensor_place(model, "out4")
-    model.override_all_outputs(outputs=[place1])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("test_override_all_outputs_2.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
 def test_override_all_outputs_3():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -745,30 +331,6 @@ def test_override_all_outputs_3():
     place1 = get_tensor_place(model, "out1")
     place2 = get_tensor_place(model, "out1")
     model.override_all_outputs(outputs=[place1, place2])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("test_override_all_outputs_3.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_override_all_outputs_invalid_place():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model_3.onnx")
-    assert model
-
-    model2 = fe.load("input_model.onnx")
-    assert model2
-    invalid_place = get_tensor_place(model2, "out3")
-
-    place1 = get_tensor_place(model, "out1")
-    place2 = get_tensor_place(model, "out1")
-    model.override_all_outputs(outputs=[place1, place2, invalid_place])
     result_model = fe.convert(model)
 
     expected_model = fe.convert(fe.load("test_override_all_outputs_3.onnx"))
@@ -799,57 +361,6 @@ def test_override_all_outputs_reorder():
 
     result_output_names = [o.get_any_name() for o in result_model.outputs]
     assert result_output_names == ["out4", "out3", "out2", "out1"]
-
-
-@EDITOR_XFAIL_MARK
-def test_override_all_inputs():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place1 = get_operation_input_port_place(
-        model, operation_name="split1", input_port_index=0)
-    out4_tensor = get_tensor_place(model, "out4")
-    place2 = out4_tensor.get_producing_operation().get_input_port(input_port_index=0)
-    place3 = out4_tensor.get_producing_operation().get_input_port(input_port_index=1)
-    place4 = get_tensor_place(model, "in3")
-    model.override_all_inputs(inputs=[place1, place2, place3, place4])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("test_override_all_inputs.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_override_all_inputs_invalid_place():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model_3.onnx")
-    assert model
-
-    model2 = fe.load("input_model.onnx")
-    assert model2
-
-    out3_tensor = get_tensor_place(model2, "out3")
-    invalid_place = out3_tensor.get_producing_operation().get_input_port(input_port_index=0)
-
-    out1_tensor = get_tensor_place(model, "out1")
-    place1 = out1_tensor.get_producing_operation().get_input_port(input_port_index=0)
-    place2 = out1_tensor.get_producing_operation().get_input_port(input_port_index=1)
-    model.override_all_inputs(inputs=[place1, place2, invalid_place])
-    result_model = fe.convert(model)
-
-    expected_model = fe.convert(fe.load("input_model_3.onnx"))
-
-    res = compare_models(result_model, expected_model)
-    assert res
 
 
 def test_is_input_output():
@@ -919,7 +430,7 @@ def test_get_partial_shape():
     assert model.get_partial_shape(place2) == PartialShape([1, 2])
 
     place3 = get_tensor_place(model, "add_out")
-    assert model.get_partial_shape(place3) == INNER_TENSOR_SHAPE
+    assert model.get_partial_shape(place3) == PartialShape.dynamic()
 
     place4 = get_tensor_place(model, "in3")
     model.set_partial_shape(place4, PartialShape([4, 6]))
@@ -1098,61 +609,6 @@ def test_get_input_port():
 
     assert not split_op.get_input_port(input_port_index=1)
     assert not split_op.get_input_port(input_name="not_existed")
-
-
-@EDITOR_XFAIL_MARK
-def test_add_output_place_is_not_output():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place = get_tensor_place(model, "add_out")
-    model.add_output(place)
-
-    out_names = [place.get_names()[0] for place in model.get_outputs()]
-    assert out_names == ["out1", "out2", "out3", "out4", "add_out"]
-
-
-@EDITOR_XFAIL_MARK
-def test_add_output_place_is_output():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    orig_model = fe.convert(model)
-
-    place = get_tensor_place(model, "out1")
-    model.add_output(place)
-
-    result_model = fe.convert(model)
-
-    res = compare_models(orig_model, result_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_add_output_place_is_input():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    orig_model = fe.convert(model)
-
-    place = get_tensor_place(model, "in1")
-    model.add_output(place)
-    result_model = fe.convert(model)
-
-    res = compare_models(orig_model, result_model)
-    assert res
 
 
 def test_get_consuming_ports():
@@ -1350,44 +806,6 @@ def test_get_producing_port():
     assert split_op_in_port_prod_port.is_equal(add_op_out_port)
 
 
-@EDITOR_XFAIL_MARK
-def test_remove_output():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place = get_tensor_place(model, "out4")
-    model.remove_output(place)
-
-    expected_model = fe.convert(fe.load("remove_output.onnx"))
-    model_converted = fe.convert(model)
-
-    res = compare_models(model_converted, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_remove_output_when_place_is_input():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place = get_tensor_place(model, "in1")
-    model.remove_output(place)
-
-    expected_model = fe.convert(fe.load("input_model.onnx"))
-    model_converted = fe.convert(model)
-
-    res = compare_models(model_converted, expected_model)
-    assert res
-
-
 def test_get_place_by_operation_name_and_input_port():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1416,77 +834,6 @@ def test_get_place_by_operation_name_and_output_port():
     place2 = sp_out1_tensor.get_producing_operation().get_output_port(output_port_index=0)
 
     assert place1.is_equal(place2)
-
-
-@EDITOR_XFAIL_MARK
-def test_cut_and_add_new_input_place():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    place = get_tensor_place(model, "add_out")
-
-    model.cut_and_add_new_input(place, "new_input")
-
-    expected_model = fe.convert(fe.load("cut_and_add_new_input_place.onnx"))
-    model_converted = fe.convert(model)
-
-    res = compare_models(model_converted, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_cut_and_add_new_input_edge():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    out4 = get_tensor_place(model, "out4")
-    mul_op = out4.get_producing_operation()
-    edge_mul0 = mul_op.get_input_port(input_port_index=0)
-
-    model.cut_and_add_new_input(edge_mul0, "new_input")
-
-    expected_model = fe.convert(fe.load("cut_and_add_new_input_edge.onnx"))
-    model_converted = fe.convert(model)
-
-    res = compare_models(model_converted, expected_model)
-    assert res
-
-
-@EDITOR_XFAIL_MARK
-def test_set_tensor_value():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    assert fe
-
-    model = fe.load("input_model.onnx")
-    assert model
-
-    new_values = np.array([[1, 2], [3, 4]], dtype=np.float32)
-
-    place1 = get_tensor_place(model, "in1")
-    model.set_tensor_value(place1, new_values)
-
-    model_converted = fe.convert(model)
-
-    iteration = None
-    current_ops = model_converted.get_ordered_ops()
-
-    for i in range(len(current_ops)):
-        if (current_ops[i].get_friendly_name() == "in1"):
-            iteration = i
-
-    assert current_ops[iteration] is not None
-
-    retrieved_data = current_ops[iteration].get_data()
-    assert np.allclose(new_values, retrieved_data)
 
 
 def test_not_supported_methods():
@@ -1660,24 +1007,6 @@ def test_set_partial_shape_with_range():
     assert ov_model.input("in1").get_partial_shape() == ranged_shape
 
 
-@EDITOR_XFAIL_MARK
-def test_set_partial_shape_with_range_and_cut_it_off():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    model = fe.load("input_model.onnx")
-
-    input1 = get_tensor_place(model, "in1")
-    ranged_shape = PartialShape([Dimension(1, 4), Dimension(2)])
-    model.set_partial_shape(input1, ranged_shape)
-
-    add_out = get_tensor_place(model, "add_out")
-    model.extract_subgraph(inputs=[add_out], outputs=[])
-
-    ov_model = fe.convert(model)
-    for model_input in ov_model.inputs:
-        assert model_input.get_partial_shape() != ranged_shape
-
-
 def test_set_partial_shape_with_range_and_rename_it():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1712,7 +1041,7 @@ def test_get_partial_shape_using_output_edge():
     add_operator = get_operation_place(model, "onnx_add_op")
     add_output_edge = add_operator.get_output_port(output_port_index=0)
 
-    assert model.get_partial_shape(add_output_edge) == INNER_TENSOR_SHAPE
+    assert model.get_partial_shape(add_output_edge) == PartialShape.dynamic()
 
     split_operator = get_tensor_place(model, "out1").get_producing_operation()
     out2_edge = split_operator.get_output_port(output_port_index=1)
@@ -1768,43 +1097,6 @@ def test_add_the_same_name_to_tensor_twice():
     add_input_tensor_names = add_input.get_names()
     assert len(add_input_tensor_names) == 2
     assert "extra_name" in add_input_tensor_names
-
-
-@EDITOR_XFAIL_MARK
-def test_add_name_for_tensor_and_cut_it_off():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    model = fe.load("input_model_2.onnx")
-
-    tensor = get_tensor_place(model, "in2")
-    model.add_name_for_tensor(tensor, "extra_name")
-
-    split_in = get_operation_place(model, "split2").get_input_port(input_port_index=0)
-    model.extract_subgraph(inputs=[split_in], outputs=[])
-
-    ov_model = fe.convert(model)
-
-    model_input = ov_model.input(0)
-    input_tensor_names = model_input.get_names()
-    assert "extra_name" not in input_tensor_names
-
-
-@EDITOR_XFAIL_MARK
-def test_add_name_for_tensor_and_override_all_inputs():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    model = fe.load("input_model_2.onnx")
-
-    # test with an InputEdge type of Place
-    split_in = get_operation_place(model, "split2").get_input_port(input_port_index=0)
-    model.add_name_for_tensor(split_in, "extra_name")
-    model.override_all_inputs([split_in])
-
-    ov_model = fe.convert(model)
-
-    model_input = ov_model.input(0)
-    input_tensor_names = model_input.get_names()
-    assert "extra_name" in input_tensor_names
 
 
 def test_add_name_for_tensor_and_rename_it():
@@ -1874,83 +1166,6 @@ def test_set_name_for_operation_reaches_converted_model():
     assert "split2" not in op_names
 
 
-@EDITOR_XFAIL_MARK
-def test_invalidate_input_place_after_extraction():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    model = fe.load("input_model.onnx")
-
-    split_op = get_operation_place(model, "split1")
-    place_to_cut = split_op.get_input_port(input_port_index=0)
-    model.extract_subgraph(inputs=[split_op], outputs=[])
-
-    with pytest.raises(GeneralFailure) as e:
-        place_to_cut.get_source_tensor()
-    assert "The place InputEdge{1, 0} is outdated" in str(e.value)
-
-
-@EDITOR_XFAIL_MARK
-def test_invalidate_output_place_after_extraction():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    model = fe.load("input_model.onnx")
-
-    split_op = get_operation_place(model, "split1")
-    out1 = get_tensor_place(model, "out1")
-    out2 = get_tensor_place(model, "out2")
-    place_to_cut = get_tensor_place(model, "out3").get_producing_port()
-    model.extract_subgraph(inputs=[split_op], outputs=[out1, out2])
-
-    with pytest.raises(GeneralFailure) as e:
-        place_to_cut.get_target_tensor()
-    assert "The place OutputEdge{2, 0} is outdated" in str(e.value)
-
-
-@EDITOR_XFAIL_MARK
-def test_invalidate_op_place_after_extraction():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    model = fe.load("input_model.onnx")
-
-    add_out_tensor = get_tensor_place(model, "add_out")
-    place_to_cut = get_operation_place(model, "split1")
-    model.override_all_outputs(outputs=[add_out_tensor])
-
-    with pytest.raises(GeneralFailure) as e:
-        place_to_cut.get_input_port(input_port_index=0)
-    assert "The place split1 is outdated" in str(e.value)
-
-
-@EDITOR_XFAIL_MARK
-def test_override_cut_inputs():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    model = fe.load("input_model_2.onnx")
-
-    split = get_tensor_place(model, "sp_out1").get_producing_operation()
-    place_to_cut = get_tensor_place(model, "add_out").get_consuming_ports()[0]
-    model.override_all_inputs(inputs=[split])
-
-    with pytest.raises(GeneralFailure) as e:
-        model.override_all_inputs(inputs=[place_to_cut])
-    assert "The place InputEdge{1, 0} is outdated" in str(e.value)
-
-
-@EDITOR_XFAIL_MARK
-def test_override_cut_outputs():
-    skip_if_onnx_frontend_is_disabled()
-    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
-    model = fe.load("input_model_2.onnx")
-
-    add_out = get_tensor_place(model, "add_out")
-    place_to_cut = get_tensor_place(model, "sp_out1").get_producing_port()
-    model.override_all_outputs(outputs=[add_out])
-
-    with pytest.raises(GeneralFailure) as e:
-        model.override_all_outputs(outputs=[place_to_cut])
-    assert "The place OutputEdge{1, 0} is outdated" in str(e.value)
-
-
 def test_get_element_type():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1978,3 +1193,54 @@ def test_get_element_type_int32():
     # for other places, it returns dynamic type
     const_node = get_tensor_place(model, "const_node")
     assert model.get_element_type(const_node) == Type.dynamic
+
+
+def _load_input_model():
+    skip_if_onnx_frontend_is_disabled()
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    assert fe
+    model = fe.load("input_model.onnx")
+    assert model
+    return model
+
+
+def test_extract_subgraph_not_implemented():
+    model = _load_input_model()
+    with pytest.raises(NotImplementedFailure):
+        model.extract_subgraph(inputs=[get_tensor_place(model, "add_out")], outputs=[])
+
+
+def test_override_all_inputs_with_new_input_not_implemented():
+    model = _load_input_model()
+    with pytest.raises(NotImplementedFailure):
+        model.override_all_inputs(inputs=[get_tensor_place(model, "add_out")])
+
+
+def test_override_all_outputs_with_new_output_not_supported():
+    model = _load_input_model()
+    with pytest.raises(GeneralFailure, match="is not an existing model output"):
+        model.override_all_outputs(outputs=[get_tensor_place(model, "add_out")])
+
+
+def test_add_output_not_implemented():
+    model = _load_input_model()
+    with pytest.raises(NotImplementedFailure):
+        model.add_output(place=get_tensor_place(model, "add_out"))
+
+
+def test_remove_output_not_implemented():
+    model = _load_input_model()
+    with pytest.raises(NotImplementedFailure):
+        model.remove_output(place=get_tensor_place(model, "out1"))
+
+
+def test_cut_and_add_new_input_not_implemented():
+    model = _load_input_model()
+    with pytest.raises(NotImplementedFailure):
+        model.cut_and_add_new_input(place=get_tensor_place(model, "add_out"), new_name="new_input")
+
+
+def test_set_tensor_value_not_implemented():
+    model = _load_input_model()
+    with pytest.raises(NotImplementedFailure):
+        model.set_tensor_value(place=get_tensor_place(model, "in1"), value=np.ones((2, 2), dtype=np.float32))

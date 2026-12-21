@@ -5,6 +5,7 @@
 #include "translate_session.hpp"
 
 #include "core/null_node.hpp"
+#include "core/place.hpp"
 #include "core/tensor.hpp"
 #include "input_model.hpp"
 #include "onnx_framework_node.hpp"
@@ -13,7 +14,6 @@
 #include "openvino/frontend/onnx/graph_iterator.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "ops_bridge.hpp"
-#include "place.hpp"
 
 using namespace ov::frontend::onnx;
 

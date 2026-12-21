@@ -49,7 +49,6 @@
 #include "translate_session.hpp"
 #include "unconverted_ops_report.hpp"
 #include "utils/common.hpp"
-#include "utils/onnx_internal.hpp"
 using namespace ov;
 using namespace ov::frontend::onnx;
 using namespace ov::frontend::onnx::common;
@@ -57,50 +56,6 @@ using ::ONNX_NAMESPACE::ModelProto;
 using ::ONNX_NAMESPACE::Version;
 
 namespace {
-
-bool is_graph_iterator_enabled() {
-    const char* env_value = std::getenv("ONNX_ITERATOR");
-    if (env_value == nullptr) {
-        return true;  // Enabled by default
-    }
-
-    std::string value(env_value);
-    // Remove whitespace
-    value.erase(std::remove_if(value.begin(),
-                               value.end(),
-                               [](unsigned char ch) {
-                                   return std::isspace(ch);
-                               }),
-                value.end());
-    // Convert to lowercase
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-
-    static const std::unordered_map<std::string, bool> valid_values = {{"1", true},
-                                                                       {"true", true},
-                                                                       {"on", true},
-                                                                       {"enable", true},
-                                                                       {"0", false},
-                                                                       {"false", false},
-                                                                       {"off", false},
-                                                                       {"disable", false}};
-
-    auto it = valid_values.find(value);
-    if (it != valid_values.end()) {
-        if (!it->second) {
-            OPENVINO_WARN(
-                "DEPRECATED: Disabling ONNX graph iterator via ONNX_ITERATOR environment variable is deprecated and "
-                "will be removed in a future release. The graph iterator will become mandatory.");
-        }
-        return it->second;
-    }
-
-    OPENVINO_THROW("Unknown value for ONNX_ITERATOR environment variable: '",
-                   env_value,
-                   "'. "
-                   "Expected 1 (enable) or 0 (disable).");
-}
 
 // !!! Experimental feature, it may be changed or removed in the future !!!
 // Constants loaded from an external data file are already marked with a real offset there.
@@ -179,7 +134,6 @@ ONNX_FRONTEND_C_API void* get_front_end_data() {
 }
 
 ov::frontend::InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& variants) const {
-    const bool gi_enabled = is_graph_iterator_enabled();
     if (variants.empty()) {
         return nullptr;
     }
@@ -199,9 +153,6 @@ ov::frontend::InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& va
     };
 
     if (const auto path = get_path_from_any(variants[0])) {
-        if (!gi_enabled) {
-            return std::make_shared<InputModel>(path.value(), enable_mmap, m_extensions);
-        }
         return create_iterator_model(path.value());
     }
     if (variants[0].is<std::istream*>()) {
@@ -214,9 +165,6 @@ ov::frontend::InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& va
                     enable_mmap = variants[2].as<bool>();
                 }
             }
-        }
-        if (!gi_enabled) {
-            return std::make_shared<InputModel>(*stream, model_path, enable_mmap, m_extensions);
         }
         auto graph_iterator = std::make_shared<GraphIteratorProto>(enable_mmap ? Internal_MMAP : Internal_Stream);
         graph_iterator->initialize(*stream, model_path);
@@ -232,9 +180,6 @@ ov::frontend::InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& va
             model_proto_ptr->has_ir_version() && model_proto_ptr->ir_version() < Version::IR_VERSION,
             "A ModelProto object contains unsupported IR version");
         auto model_proto = std::make_shared<ModelProto>(*model_proto_ptr);
-        if (!gi_enabled) {
-            return std::make_shared<InputModel>(std::move(model_proto), m_extensions);
-        }
         auto graph_iterator = std::make_shared<GraphIteratorProto>(enable_mmap ? Internal_MMAP : Internal_Stream);
         graph_iterator->initialize(std::move(model_proto));
         graph_iterator->reset();
@@ -259,34 +204,7 @@ ov::frontend::InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& va
 }
 
 std::shared_ptr<ov::Model> FrontEnd::convert_partially(const ov::frontend::InputModel::Ptr& input_model) const {
-    auto unify_model = std::dynamic_pointer_cast<unify::InputModel>(input_model);
-    if (unify_model != nullptr) {
-        return convert_partially_unify(unify_model);
-    }
-    auto model_onnx = std::dynamic_pointer_cast<InputModel>(input_model);
-    FRONT_END_GENERAL_CHECK(model_onnx != nullptr, "Invalid input model");
-
-    if (!m_transformation_extensions.empty()) {
-        auto model = decode(input_model);
-
-        ov::pass::Manager manager("Frontend:ONNX:convert_partially");
-        for (const auto& transformation : m_transformation_extensions) {
-            transformation->register_pass(manager);
-        }
-        manager.run_passes(model);
-        convert(model);
-        return model;
-    }
-
-    const auto& converted_model = model_onnx->convert();
-
-    normalize(converted_model);
-
-    // For convert_partially, we don't throw on unconverted ops but still send telemetry
-    const auto report = ov::frontend::collect_unconverted_ops(converted_model, make_onnx_extractor());
-    ov::frontend::check_unconverted_ops(report, m_extensions.telemetry, "onnx", "[ONNX Frontend] ", "", nullptr, false);
-
-    return converted_model;
+    return convert_partially_unify(input_model);
 }
 
 void FrontEnd::normalize(const std::shared_ptr<ov::Model>& model) const {
@@ -349,57 +267,16 @@ ov::frontend::AdditionalErrorCallback make_onnx_tokenizer_callback() {
 }
 
 std::shared_ptr<ov::Model> FrontEnd::convert(const InputModel::Ptr& input_model) const {
-    auto unify_model = std::dynamic_pointer_cast<unify::InputModel>(input_model);
-    if (unify_model != nullptr) {
-        return convert_unify(unify_model);
-    }
-
-    auto model_onnx = std::dynamic_pointer_cast<InputModel>(input_model);
-    FRONT_END_GENERAL_CHECK(model_onnx != nullptr, "Invalid input model");
-
-    if (!m_transformation_extensions.empty()) {
-        auto model = decode(input_model);
-
-        ov::pass::Manager manager("Frontend:ONNX:convert");
-        for (const auto& transformation : m_transformation_extensions) {
-            transformation->register_pass(manager);
-        }
-        manager.run_passes(model);
-        convert(model);
-        return model;
-    }
-
-    auto converted_model = model_onnx->convert();
-
-    normalize(converted_model);
-
-    const auto report = ov::frontend::collect_unconverted_ops(converted_model, make_onnx_extractor());
-    ov::frontend::check_unconverted_ops(report,
-                                        m_extensions.telemetry,
-                                        "onnx",
-                                        "[ONNX Frontend] ",
-                                        "",
-                                        make_onnx_tokenizer_callback());
-
-    return converted_model;
+    return convert_unify(input_model);
 }
 
 void FrontEnd::convert(const std::shared_ptr<ov::Model>& partially_converted) const {
-    FRONT_END_GENERAL_CHECK(partially_converted->get_rt_info().count(ONNX_GRAPH_RT_ATTRIBUTE) != 0,
-                            "Conversion of a decoded model is not supported by the ONNX frontend: FrontEnd::decode "
-                            "returns a converted model. Use FrontEnd::convert(InputModel) instead.");
-    ov::frontend::onnx::detail::convert_decoded_model(partially_converted);
-    normalize(partially_converted);
+    FRONT_END_THROW("Conversion of a decoded model is not supported by the ONNX frontend: FrontEnd::decode "
+                    "returns a converted model. Use FrontEnd::convert(InputModel) instead.");
 }
 
 std::shared_ptr<ov::Model> FrontEnd::decode(const ov::frontend::InputModel::Ptr& model) const {
-    auto unify_model = std::dynamic_pointer_cast<unify::InputModel>(model);
-    if (unify_model != nullptr) {
-        return decode_unify(unify_model);
-    }
-    auto model_onnx = std::dynamic_pointer_cast<InputModel>(model);
-    FRONT_END_GENERAL_CHECK(model_onnx != nullptr, "Invalid input model");
-    return model_onnx->decode();
+    return decode_unify(model);
 }
 
 std::string FrontEnd::get_name() const {

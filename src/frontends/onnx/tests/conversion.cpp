@@ -121,9 +121,6 @@ const char* const decoded_model_message = "Conversion of a decoded model is not 
 }  // namespace
 
 TEST(ONNXConversionExtensionTest, decoder_transformation_extension_convert_not_supported) {
-    if (!onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "The legacy importer supports DecoderTransformationExtension";
-    }
     const auto frontend = FrontEndManager().load_by_framework("onnx");
     ASSERT_NE(frontend, nullptr);
     frontend->add_extension(make_decoder_transformation());
@@ -136,9 +133,6 @@ TEST(ONNXConversionExtensionTest, decoder_transformation_extension_convert_not_s
 }
 
 TEST(ONNXConversionExtensionTest, decoder_transformation_extension_convert_partially_not_supported) {
-    if (!onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "The legacy importer supports DecoderTransformationExtension";
-    }
     const auto frontend = FrontEndManager().load_by_framework("onnx");
     ASSERT_NE(frontend, nullptr);
     frontend->add_extension(make_decoder_transformation());
@@ -151,9 +145,6 @@ TEST(ONNXConversionExtensionTest, decoder_transformation_extension_convert_parti
 }
 
 TEST(ONNXConversionExtensionTest, convert_of_decoded_model_not_supported) {
-    if (!onnx::tests::is_graph_iterator_enabled()) {
-        GTEST_SKIP() << "The legacy importer converts a decoded model";
-    }
     FrontEnd::Ptr frontend;
     const auto input_model = onnx::tests::load_model("add_abc.onnx", &frontend);
     const auto decoded = frontend->decode(input_model);

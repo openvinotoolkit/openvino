@@ -4,18 +4,11 @@
 
 #pragma once
 
-#include "core/graph.hpp"
 #include "core/node.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/util/framework_node.hpp"
 
-namespace ONNX_NAMESPACE {
-// forward declaration
-class ModelProto;
-}  // namespace ONNX_NAMESPACE
-
 namespace ov::frontend::onnx {
-class Model;
 
 class ONNXFrameworkNode : public ov::op::util::FrameworkNode {
 public:
@@ -30,14 +23,6 @@ public:
         attrs.set_type_name(node.op_type());
         attrs.set_opset_name(node.domain());
         set_attrs(attrs);
-    }
-
-    ov::OutputVector get_ov_nodes(const std::shared_ptr<ov::frontend::onnx::Graph>& graph) const {
-        ov::OutputVector ov_nodes{graph->make_ov_nodes(m_node)};
-        if (ov_nodes.size() > get_output_size()) {
-            ov_nodes.resize(get_output_size());
-        }
-        return ov_nodes;
     }
 
     int64_t opset_version() const {
@@ -57,31 +42,6 @@ public:
 
 protected:
     ov::frontend::onnx::Node m_node;
-};
-
-class ONNXSubgraphFrameworkNode : public ONNXFrameworkNode {
-public:
-    OPENVINO_OP("ONNXSubgraphFrameworkNode", "util", ONNXFrameworkNode);
-
-    ONNXSubgraphFrameworkNode(const ov::frontend::onnx::Node& node,
-                              const std::vector<std::shared_ptr<ov::Model>>& models,
-                              const ov::OutputVector& inputs)
-        : ONNXFrameworkNode(node, inputs),
-          m_models(models) {}
-
-    void infer_inputs_from_parent() {
-        for (auto& subgraph : m_node.get_subgraphs())
-            subgraph.second->infer_inputs_from_parent();
-    }
-
-    const std::vector<std::shared_ptr<ov::Model>>& get_subgraph_models() const {
-        return m_models;
-    }
-
-    virtual std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& inputs) const override;
-
-private:
-    std::vector<std::shared_ptr<ov::Model>> m_models;
 };
 
 // Be careful with using protobuf references (also ov::frontend::onnx::Node) inside NotSupportedONNXNode

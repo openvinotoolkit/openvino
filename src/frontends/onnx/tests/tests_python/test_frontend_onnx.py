@@ -17,14 +17,6 @@ from openvino.frontend import FrontEndManager
 from tests.runtime import get_runtime
 
 
-def _is_graph_iterator_enabled():
-    env_value = os.environ.get("ONNX_ITERATOR")
-    if env_value is None:
-        return True
-    value = env_value.strip().lower()
-    return value not in {"", "0", "false", "off", "disable"}
-
-
 def create_onnx_model():
     add = onnx.helper.make_node("Add", inputs=["x", "y"], outputs=["z"])
     const_tensor = onnx.helper.make_tensor(
@@ -299,19 +291,7 @@ def test_decode_and_convert(model_filename, inputs, expected):
     decoded_model = fe.decode(model)
     assert decoded_model
 
-    # with the GraphIterator decode returns an already converted model
-    if not _is_graph_iterator_enabled():
-        for op in decoded_model.get_ordered_ops():
-            assert op.get_type_name() in [
-                "Parameter",
-                "Constant",
-                "ONNXFrameworkNode",
-                "ONNXSubgraphFrameworkNode",
-                "Result",
-            ]
-
-        fe.convert(decoded_model)
-        assert decoded_model
+    # decode returns an already converted model
     for op in decoded_model.get_ordered_ops():
         assert op.get_type_name() not in [
             "ONNXFrameworkNode",
@@ -321,10 +301,6 @@ def test_decode_and_convert(model_filename, inputs, expected):
     run_model(decoded_model, *inputs, expected=[expected])
 
 
-@pytest.mark.skipif(
-    not _is_graph_iterator_enabled(),
-    reason="The legacy importer converts a decoded model",
-)
 def test_convert_of_decoded_model_not_supported():
     skip_if_onnx_frontend_is_disabled()
 
@@ -898,8 +874,7 @@ def test_load_bytesio_model():
     model_from_fe = fe.load(model_stream)
     assert model_from_fe
     converted_model = fe.convert(model_from_fe)
-    expected_name = "onnx_Frontend_IR" if _is_graph_iterator_enabled() else "graph"
-    assert converted_model.friendly_name == expected_name
+    assert converted_model.friendly_name == "onnx_Frontend_IR"
 
     core = Core()
     model = core.read_model(model_stream)

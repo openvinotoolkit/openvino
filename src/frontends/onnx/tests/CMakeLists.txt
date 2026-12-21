@@ -62,8 +62,7 @@ set(MULTI_TEST_SRC
     onnx_import_reshape.in.cpp
     onnx_import_rnn.in.cpp
     onnx_import_signal.in.cpp
-    onnx_import_quant.in.cpp
-    onnx_import_with_editor.in.cpp)
+    onnx_import_quant.in.cpp)
 set(SRC
     conversion.cpp
     convert_tests.cpp
@@ -84,7 +83,6 @@ set(SRC
     telemetry.cpp
     lib_close.cpp
     model_support_tests.cpp
-    onnx_ops_registration.cpp
     onnx_reader_external_data.cpp
     skip_tests_config.cpp
     ../frontend/src/core/graph_iterator_proto.cpp
