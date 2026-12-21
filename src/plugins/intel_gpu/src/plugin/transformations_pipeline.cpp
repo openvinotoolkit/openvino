@@ -752,6 +752,47 @@ bool is_grouped_gemm_activation_type(ov::element::Type type) {
     return type == ov::element::f16 || type == ov::element::f32;
 }
 
+// oneDNN grouped_gemm takes only integer weight zero points that are per output channel or grouped, not per-tensor or float ones.
+bool has_grouped_gemm_unsupported_zero_point(const std::shared_ptr<const ov::Node>& gmm) {
+    auto node = gmm->get_input_node_shared_ptr(1);
+    while (ov::is_type<ov::op::v0::Convert>(node) || ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v1::Transpose>(node) ||
+           ov::is_type<ov::op::v1::Multiply>(node)) {
+        node = node->get_input_node_shared_ptr(0);
+    }
+    if (!ov::is_type<ov::op::v1::Subtract>(node)) {
+        return false;
+    }
+    auto zero_point = node->input_value(1);
+    while (ov::is_type<ov::op::v0::Convert>(zero_point.get_node()) || ov::is_type<ov::op::v1::Reshape>(zero_point.get_node()) ||
+           ov::is_type<ov::op::v1::Transpose>(zero_point.get_node())) {
+        zero_point = zero_point.get_node()->input_value(0);
+    }
+    const auto& shape = zero_point.get_partial_shape();
+    return !zero_point.get_element_type().is_integral() || (shape.is_static() && ov::shape_size(shape.to_shape()) == 1);
+}
+
+// The 2Dx3D GroupedMatMul split into per-expert MatMuls before MarkDequantization, so that each expert keeps compressed weights.
+// A separate type gets its own pass callback, apart from the later ConvertGroupedMatMul2Dx3DToMatMul.
+class SplitCompressedGroupedMatMul : public ov::pass::ConvertGroupedMatMul2Dx3DToMatMul {
+public:
+    OPENVINO_RTTI("SplitCompressedGroupedMatMul", "0", ov::pass::ConvertGroupedMatMul2Dx3DToMatMul);
+    SplitCompressedGroupedMatMul() : ov::pass::ConvertGroupedMatMul2Dx3DToMatMul(/*only_compressed_split=*/true) {}
+};
+
+// Without oneDNN grouped_gemm, every 2Dx3D GroupedMatMul with splittable compressed weights is split; with it, only the ones whose
+// zero point grouped_gemm cannot take. The rest are decomposed later by register_grouped_matmul_decomposition() if needed.
+void register_grouped_matmul_split(ov::pass::Manager& manager, const cldnn::device_info& device_info, const ExecutionConfig& config) {
+    if (config.get_enable_mlir()) {
+        return;
+    }
+    manager.register_pass<SplitCompressedGroupedMatMul>();
+    if (supports_onednn_grouped_gemm(device_info, config)) {
+        manager.get_pass_config()->set_callback<SplitCompressedGroupedMatMul>([](const std::shared_ptr<const ov::Node>& node) {
+            return !has_grouped_gemm_unsupported_zero_point(node);
+        });
+    }
+}
+
 // 2Dx3D GroupedMatMul runs on oneDNN grouped_gemm, which supports only f16 and f32 activations, so it is decomposed into MatMuls
 // for other activation types. With dynamic inference precision the activation type is kept as is, so it is checked per node.
 // 3Dx3D GroupedMatMul is lowered to a batched FullyConnected on immad devices and decomposed on the others, because the OCL
@@ -772,9 +813,6 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
     if (decompose_3dx3d) {
         manager.register_pass<ov::pass::ConvertGroupedMatMul3Dx3DToMatMul>();
     }
-    if (!decompose_3dx3d && !check_activation_type) {
-        return;
-    }
     auto needs_decomposition = [=](const std::shared_ptr<const ov::Node>& node) {
         const auto rank = node->get_input_partial_shape(0).rank();
         if (rank == 3) {
@@ -784,8 +822,12 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
                (infer_precision != ov::element::dynamic || !is_grouped_gemm_activation_type(node->get_input_element_type(0)));
     };
     auto pass_config = manager.get_pass_config();
-    // ConvertGroupedMatMulToGroupedMatMulCompressed is registered before: keep the GroupedMatMul to be decomposed uncompressed.
-    pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(needs_decomposition);
+    // ConvertGroupedMatMulToGroupedMatMulCompressed is registered before: keep the GroupedMatMul to be decomposed uncompressed,
+    // and the 2Dx3D ones with a zero point that grouped_gemm cannot take (not split by register_grouped_matmul_split()).
+    pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>([needs_decomposition](const std::shared_ptr<const ov::Node>& node) {
+        return needs_decomposition(node) ||
+               (node->get_input_partial_shape(0).rank() == 2 && has_grouped_gemm_unsupported_zero_point(node));
+    });
     if (!check_activation_type) {
         return;
     }
@@ -1171,12 +1213,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         manager.register_pass<ov::pass::TransposeMatMul>();
 
-        // Without oneDNN grouped_gemm, GroupedMatMul has no native implementation and is decomposed into MatMuls.
-        // 2Dx3D ones with splittable compressed weights are decomposed here, before MarkDequantization, so that each expert
-        // keeps compressed weights; the rest are decomposed later by register_grouped_matmul_decomposition(), as before.
-        if (!supports_onednn_grouped_gemm(device_info, config) && !config.get_enable_mlir()) {
-            manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(/*only_compressed_split=*/true);
-        }
+        // 2Dx3D GroupedMatMuls with splittable compressed weights that oneDNN grouped_gemm cannot run are decomposed here, before
+        // MarkDequantization, so that each expert keeps compressed weights; the rest are decomposed later if needed.
+        register_grouped_matmul_split(manager, device_info, config);
 
         manager.register_pass<ov::pass::MarkDequantization>(
             std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2},

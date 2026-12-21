@@ -69,18 +69,20 @@ protected:
         // the weights_precision / wzp_precision rt_info attributes.
         const auto& test_param = GetParam();
         const ov::element::Type expected_weights_prec = std::get<2>(test_param);
-        // Without immad, GroupedMatMul is decomposed and the FullyConnected zero point follows the inference precision,
-        // or the decompression precision when the inference precision is dynamic. Without bf16 support, bf16 runs in f32.
-        ov::element::Type expected_zp_prec = expected_weights_prec;
+        // The native grouped_matmul keeps the compressed zero point. Without immad, the decomposed FullyConnected zero point
+        // follows the inference precision, or the decompression precision when the inference precision is dynamic.
+        // Without bf16 support, bf16 runs in f32.
+        ov::element::Type decomposed_zp_prec = expected_weights_prec;
         if (!immad_supported()) {
             auto inference_prec = compiledModel.get_property(ov::hint::inference_precision);
             if (inference_prec == ov::element::bf16 && !bf16_supported()) {
                 inference_prec = ov::element::f32;
             }
-            expected_zp_prec = inference_prec == ov::element::dynamic ? std::get<3>(test_param) : inference_prec;
+            decomposed_zp_prec = inference_prec == ov::element::dynamic ? std::get<3>(test_param) : inference_prec;
         }
         const auto subtract_type = std::get<6>(test_param);
-        const bool has_zero_point = (subtract_type != DecompressionType::empty);
+        // A per-tensor zero point may be folded into the primitive or widened, so only full ones are checked.
+        const bool has_zero_point = (subtract_type == DecompressionType::full);
 
         auto runtime_model = compiledModel.get_runtime_model();
         auto nodes = ov::test::GetNodesWithTypes(runtime_model, {"FullyConnected", "grouped_matmul", "Gemm"});
@@ -103,6 +105,8 @@ protected:
                 ASSERT_TRUE(zp_it != rt.end())
                     << "Node '" << n->get_friendly_name()
                     << "' is missing 'wzp_precision' rt_info";
+                const auto expected_zp_prec =
+                    rt.at("layerType").as<std::string>() == "grouped_matmul" ? expected_weights_prec : decomposed_zp_prec;
                 ov::element::Type actual_zp_prec(zp_it->second.as<std::string>());
                 ASSERT_EQ(actual_zp_prec, expected_zp_prec)
                     << "Node '" << n->get_friendly_name()
@@ -246,6 +250,23 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d,
                                             ::testing::Values(-1, 128),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
                                             ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
+                                            ::testing::Values(ov::AnyMap{})),
+                         GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
+
+// oneDNN grouped_gemm has no per-tensor weight zero point, so such a GroupedMatMul is split into per-expert compressed MatMuls.
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d_scalar_zp,
+                         GroupedMatMulCompressedLayerTest_GPU,
+                         ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::scalar),
+                                            ::testing::Values(true),
+                                            ::testing::Values(-1, 128),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU),
+                                            ::testing::Values(std::string("FullyConnectedCompressed")),
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 

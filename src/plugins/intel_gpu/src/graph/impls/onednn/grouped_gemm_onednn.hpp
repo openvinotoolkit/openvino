@@ -69,6 +69,13 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
             if (!one_of(in1.data_type, supported_compressed_weight_types)) {
                 return false;
             }
+            if (desc->decompression_zero_point.is_valid()) {
+                // oneDNN grouped_gemm takes only integer per output channel or grouped weight zero points.
+                const auto& zp = node.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::OFFSETS + 2);
+                if (!ov::element::Type(zp.data_type).is_integral() || zp.count() <= 1) {
+                    return false;
+                }
+            }
         } else if (!one_of(in1.data_type, supported_activation_types)) {
             return false;
         }

@@ -81,7 +81,9 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
                 return true;
             }
             const ov::Shape expert_shape(shape.begin() + 1, shape.end());
-            return (ov::shape_size(expert_shape) * value.get_element_type().bitwidth()) % 8 == 0;
+            // A single element (e.g. a per-tensor zero point) is copied, so it need not fill a whole byte.
+            return ov::shape_size(shape) == 1 ||
+                   (ov::shape_size(expert_shape) * value.get_element_type().bitwidth()) % 8 == 0;
         }
         if (ov::is_type<v0::Convert>(node)) {
             return can_split(node->input_value(0), rank);
@@ -132,12 +134,16 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
             std::shared_ptr<ov::Node> result;
             if (const auto constant = ov::as_type_ptr<v0::Constant>(node)) {
                 const ov::Shape expert_shape(shape.begin() + 1, shape.end());
-                const auto bytes = ov::shape_size(expert_shape) * value.get_element_type().bitwidth() / 8;
-                const auto index = shape[0] == 1 ? 0 : expert_index;
-                const auto data = static_cast<const uint8_t*>(constant->get_data_ptr()) + index * bytes;
-                // A view into the original buffer, kept alive by the original constant, so the weights are not copied.
-                // WeightlessCacheAttribute is not copied: it describes the whole constant, not this slice.
-                result = std::make_shared<v0::Constant>(value.get_element_type(), expert_shape, data, constant);
+                if (ov::shape_size(shape) == 1) {
+                    result = std::make_shared<v0::Constant>(*constant, expert_shape);
+                } else {
+                    const auto bytes = ov::shape_size(expert_shape) * value.get_element_type().bitwidth() / 8;
+                    const auto index = shape[0] == 1 ? 0 : expert_index;
+                    const auto data = static_cast<const uint8_t*>(constant->get_data_ptr()) + index * bytes;
+                    // A view into the original buffer, kept alive by the original constant, so the weights are not
+                    // copied. WeightlessCacheAttribute is not copied: it describes the whole constant, not this slice.
+                    result = std::make_shared<v0::Constant>(value.get_element_type(), expert_shape, data, constant);
+                }
             } else if (ov::is_type<v1::Reshape>(node)) {
                 const std::vector<int64_t> expert_shape(shape.begin() + 1, shape.end());
                 auto pattern = v0::Constant::create(ov::element::i64, ov::Shape{expert_shape.size()}, expert_shape);

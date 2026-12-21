@@ -331,6 +331,75 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul3Dx3D,
                          GroupedMatMul3Dx3DPipelineTest,
                          testing::Combine(testing::Bool(), testing::Values(element::f16, element::f32, element::dynamic)));
 
+namespace {
+enum class ZeroPoint { per_channel_int, per_channel_float, scalar_int, scalar_int_reshaped };
+
+// 2Dx3D GroupedMatMul with u4 [G, N, K] weights: Convert -> Subtract(zero point) -> Multiply(scale [G, N, 1]).
+std::shared_ptr<ov::Model> create_compressed_2d3d_grouped_matmul_model(ZeroPoint zero_point) {
+    constexpr size_t G = 4, N = 256, K = 128;
+    auto data = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, K});
+    auto offsets = std::make_shared<v0::Parameter>(element::i32, PartialShape{G});
+    auto weights = v0::Constant::create(element::u4, Shape{G, N, K}, {3});
+    auto convert = std::make_shared<v0::Convert>(weights, element::f16);
+    std::shared_ptr<ov::Node> zp;
+    switch (zero_point) {
+    case ZeroPoint::per_channel_int:
+        zp = std::make_shared<v0::Convert>(v0::Constant::create(element::u4, Shape{G, N, 1}, {1}), element::f16);
+        break;
+    case ZeroPoint::per_channel_float:
+        zp = v0::Constant::create(element::f16, Shape{G, N, 1}, {1});
+        break;
+    case ZeroPoint::scalar_int:
+        zp = std::make_shared<v0::Convert>(v0::Constant::create(element::u4, Shape{1}, {1}), element::f16);
+        break;
+    case ZeroPoint::scalar_int_reshaped:
+        zp = std::make_shared<v0::Convert>(v0::Constant::create(element::u4, Shape{1}, {1}), element::f16);
+        zp = std::make_shared<ov::op::v1::Reshape>(zp, v0::Constant::create(element::i64, Shape{3}, {1, 1, 1}), false);
+        break;
+    }
+    auto subtract = std::make_shared<ov::op::v1::Subtract>(convert, zp);
+    auto scale = v0::Constant::create(element::f16, Shape{G, N, 1}, {1});
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(subtract, scale);
+    auto gmm = std::make_shared<ov::op::v17::GroupedMatMul>(data, multiply, offsets);
+    return std::make_shared<ov::Model>(OutputVector{gmm}, ParameterVector{data, offsets});
+}
+}  // namespace
+
+using GroupedMatMulZeroPointParams = std::tuple<bool, ZeroPoint>;
+
+class GroupedMatMulZeroPointPipelineTest : public testing::TestWithParam<GroupedMatMulZeroPointParams> {};
+
+// oneDNN grouped_gemm takes only integer per-OC or grouped weight zero points; other compressed 2Dx3D GroupedMatMuls are split.
+TEST_P(GroupedMatMulZeroPointPipelineTest, SplitsZeroPointsGroupedGemmCannotTake) {
+    const auto& [supports_immad, zero_point] = GetParam();
+    cldnn::device_info info{};
+    info.supports_immad = supports_immad;
+    info.arch = cldnn::gpu_arch::xe_hpg;
+    ov::intel_gpu::ExecutionConfig config;
+    config.set_property(ov::intel_gpu::use_onednn(true));
+
+    auto model = create_compressed_2d3d_grouped_matmul_model(zero_point);
+    ov::pass::Manager manager;
+    // Registered as in TransformationsPipeline::apply()
+    ov::intel_gpu::register_grouped_matmul_split(manager, info, config);
+    manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+        std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::i8, ov::element::u8});
+    ov::intel_gpu::register_grouped_matmul_decomposition(manager, info, config, element::f16);
+    manager.run_passes(model);
+
+    const bool grouped_gemm = zero_point == ZeroPoint::per_channel_int;
+    EXPECT_EQ(has_node_type(model, "GroupedMatMulCompressed"), grouped_gemm);
+    EXPECT_EQ(has_node_type(model, "MatMul"), !grouped_gemm);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMulZeroPoint,
+                         GroupedMatMulZeroPointPipelineTest,
+                         testing::Combine(testing::Bool(),
+                                          testing::Values(ZeroPoint::per_channel_int,
+                                                          ZeroPoint::per_channel_float,
+                                                          ZeroPoint::scalar_int,
+                                                          ZeroPoint::scalar_int_reshaped)));
+
 TEST(XAttentionTransformPipelineTest, NormalizesByTokenFp16RtInfoToCompressedCacheLayout) {
     auto& engine = get_test_engine();
     auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
