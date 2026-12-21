@@ -968,7 +968,9 @@ using ScatterReduction = ScatterElementsUpdateOp::Reduction;
 class scatter_elements_update_gpu_bf16_reduction : public testing::TestWithParam<std::tuple<ScatterReduction, bool, bool>> {};
 
 TEST_P(scatter_elements_update_gpu_bf16_reduction, duplicate_indices) {
-    const auto [reduction, use_init_val, is_dynamic] = GetParam();
+    const auto [reduction, use_init_val, is_dynamic_param] = GetParam();
+    // Older clang versions cannot capture structured bindings in lambdas.
+    const bool is_dynamic = is_dynamic_param;
     auto& engine = get_test_engine();
     constexpr int64_t width = 2056;
     constexpr int64_t update_count = 2052;
