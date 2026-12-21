@@ -126,6 +126,38 @@ TEST(CompilerAdapterFactoryTests, DecideCompilerTypeDriverOnlyDeviceDoesNotInvok
     EXPECT_EQ(decide(factory, kUnknownDevice), CompilerType::DRIVER);
 }
 
+struct PciDeviceIdCase {
+    const char* name;
+    uint32_t deviceId;
+    CompilerType expected;
+};
+
+class CompilerAdapterFactoryPciDeviceIdTests : public ::testing::TestWithParam<PciDeviceIdCase> {};
+
+// PREFER_PLUGIN is resolved by the PCI device ID; the function table is loaded only for compiler-in-plugin devices.
+TEST_P(CompilerAdapterFactoryPciDeviceIdTests, DecideCompilerTypeResolvesPreferPluginByDeviceId) {
+    const auto& param = GetParam();
+    fake_vcl::FakeVcl fake;
+    std::size_t providerCalls = 0;
+    const CompilerAdapterFactory factory({}, vcl_provider::counted(providerCalls, fake.provider()));
+
+    EXPECT_EQ(decide(factory, {param.deviceId, 0, 1}), param.expected);
+    EXPECT_EQ(providerCalls, param.expected == CompilerType::PLUGIN ? 1u : 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(CompilerAdapterFactoryTests,
+                         CompilerAdapterFactoryPciDeviceIdTests,
+                         ::testing::Values(PciDeviceIdCase{"NPU4000", 0x643E, CompilerType::PLUGIN},
+                                           PciDeviceIdCase{"NPU5010", 0xB03E, CompilerType::PLUGIN},
+                                           PciDeviceIdCase{"NPU5020", 0xFD3E, CompilerType::PLUGIN},
+                                           PciDeviceIdCase{"NPU6010", 0xD71D, CompilerType::PLUGIN},
+                                           PciDeviceIdCase{"NPU3720_P", 0x7D1D, CompilerType::DRIVER},
+                                           PciDeviceIdCase{"NPU3720_S", 0xAD1D, CompilerType::DRIVER},
+                                           PciDeviceIdCase{"Unknown", 0xFFFF, CompilerType::DRIVER}),
+                         [](const ::testing::TestParamInfo<PciDeviceIdCase>& info) {
+                             return std::string(info.param.name);
+                         });
+
 TEST(CompilerAdapterFactoryTests, DecideCompilerTypePluginDeviceFallsBackWhenProviderIsUnavailable) {
     const CompilerAdapterFactory factory({}, vcl_provider::unavailable());
 
@@ -258,6 +290,30 @@ TEST(CompilerAdapterFactoryTests, GetCompilerDriverTypeForAnotherDeviceThanTheBa
     OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompiler(type, kPluginDevice),
                                   ov::Exception,
                                   "Could not find a valid NPU device");
+}
+
+// The driver compiler cannot be created without a backend, so the "no device" error shows that the request reached it.
+TEST(CompilerAdapterFactoryTests, GetCompilerPreferPluginSelectsDriverForDriverOnlyDevice) {
+    const CompilerAdapterFactory factory(
+        {},
+        vcl_provider::forbidden("A device served only by the driver compiler must not request VCL entry points"));
+    for (const auto& deviceProperties : {kDriverOnlyDevice, kUnknownDevice}) {
+        auto type = CompilerType::PREFER_PLUGIN;
+        OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompiler(type, deviceProperties),
+                                      ov::Exception,
+                                      "Could not find an NPU device");
+        EXPECT_EQ(type, CompilerType::DRIVER);
+    }
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerPreferPluginFallsBackToDriverWhenProviderIsUnavailable) {
+    const CompilerAdapterFactory factory({}, vcl_provider::unavailable());
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompiler(type, kPluginDevice),
+                                  ov::Exception,
+                                  "Could not find an NPU device");
+    EXPECT_EQ(type, CompilerType::DRIVER);
 }
 
 TEST(CompilerAdapterFactoryTests, GetCompilerInvalidCompilerTypeThrowsWithoutInvokingProvider) {
