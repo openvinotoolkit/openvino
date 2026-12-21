@@ -104,8 +104,14 @@ class TestRepeatInterleaveTensorRepeats(PytorchLayerTest):
 
 
 class TestRepeatInterleaveTensorRepeatsWithDim(PytorchLayerTest):
+    input_shape = (2, 3, 4)
+
     def _prepare_input(self):
-        return (self.random.randn(2, 3, 4), self.repeats)
+        return (self.random.randn(*self.input_shape), self.repeats)
+
+    def _resolve_input_shape_dtype(self, om, ov_inputs, dynamic_shapes):
+        self.op_types = {op.get_type_name() for op in om.get_ops()}
+        return super()._resolve_input_shape_dtype(om, ov_inputs, dynamic_shapes)
 
     def create_model(self, dim):
         class aten_repeat_interleave_tensor_repeats_dim(torch.nn.Module):
@@ -118,6 +124,18 @@ class TestRepeatInterleaveTensorRepeatsWithDim(PytorchLayerTest):
                 return input_tensor.repeat_interleave(repeats, self.dim)
 
         return aten_repeat_interleave_tensor_repeats_dim(), "aten::repeat_interleave"
+
+    def create_int_model(self, dim):
+        class aten_repeat_interleave_int_repeats_dim(torch.nn.Module):
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.dim = dim
+
+            def forward(self, input_tensor, repeats):
+                return input_tensor.repeat_interleave(int(repeats.item()), self.dim)
+
+        return aten_repeat_interleave_int_repeats_dim(), "aten::repeat_interleave"
 
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -138,6 +156,26 @@ class TestRepeatInterleaveTensorRepeatsWithDim(PytorchLayerTest):
         self._test(*self.create_model(dim), ie_device, precision, ir_version, dynamic_shapes=dynamic_shapes,
                    dynamic_shapes_for_export={"input_tensor": (dynamic,) * 3,
                                               "repeats": (dynamic,)} if dynamic_shapes else {})
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_repeat_interleave_skewed_repeats(self, ie_device, precision, ir_version):
+        # memory must depend on the output size, not on dim_size * max(repeats)
+        self.input_shape = (100, 2)
+        self.repeats = np.zeros(100, dtype=np.int64)
+        self.repeats[50] = 1000
+        self._test(*self.create_model(0), ie_device, precision, ir_version)
+        assert "Bucketize" in self.op_types and "NonZero" not in self.op_types
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("dim", [1, -1])
+    def test_repeat_interleave_int_repeats_unknown_rank(self, ie_device, precision, ir_version, dim):
+        # the scripted model has no shapes during translation, int repeats must still use Tile
+        self.repeats = np.array([3], dtype=np.int64)
+        self._test(*self.create_int_model(dim), ie_device, precision, ir_version, dynamic_shapes=False)
+        assert "Tile" in self.op_types and "Bucketize" not in self.op_types
 
 
 class TestRepeatInterleaveWithOutputSize(PytorchLayerTest):

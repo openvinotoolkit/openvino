@@ -4,11 +4,14 @@
 
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/bucketize.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cum_sum.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/less.hpp"
+#include "openvino/op/maximum.hpp"
 #include "openvino/op/non_zero.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_max.hpp"
@@ -118,15 +121,19 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
             auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(input, element::i32));
             auto input_dim_size = context.mark_node(std::make_shared<v8::Gather>(input_shape, dimension, const_0));
             auto repeats_shape = context.mark_node(std::make_shared<v0::Unsqueeze>(input_dim_size, const_0));
+            // Cumulative repeats must not decrease, so negative repeats are treated as 0
+            repeats = context.mark_node(std::make_shared<v1::Maximum>(repeats, const_0));
             auto repeats_bc = context.mark_node(std::make_shared<v3::Broadcast>(repeats, repeats_shape));
-            auto repeat_max = context.mark_node(std::make_shared<v1::ReduceMax>(repeats_bc, const_0, false));
 
-            // Row i of the mask has repeats[i] true values, so row indices of non-zeros are indices to gather
-            auto range = context.mark_node(std::make_shared<v4::Range>(const_0, repeat_max, const_1, element::i32));
-            auto repeats_1 = context.mark_node(std::make_shared<v0::Unsqueeze>(repeats_bc, const_neg_1));
-            auto less = context.mark_node(std::make_shared<v1::Less>(range, repeats_1));
-            auto non_zero = context.mark_node(std::make_shared<v3::NonZero>(less, element::i32));
-            auto indices = context.mark_node(std::make_shared<v8::Gather>(non_zero, const_0, const_0));
+            // Output position p comes from the first input index whose cumulative repeats are greater than p.
+            // Zero repeats give equal boundaries, Bucketize skips them as it searches for the upper bound
+            auto cumsum = context.mark_node(std::make_shared<v0::CumSum>(repeats_bc, const_0));
+            // Take the total from cumsum, ReduceSum may be calculated in f32. The leading 0 is for an empty dimension
+            auto const_0_list = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {0}));
+            auto cumsum_from_0 = context.mark_node(std::make_shared<v0::Concat>(OutputVector{const_0_list, cumsum}, 0));
+            auto total = context.mark_node(std::make_shared<v8::Gather>(cumsum_from_0, input_dim_size, const_0));
+            auto range = context.mark_node(std::make_shared<v4::Range>(const_0, total, const_1, element::i32));
+            auto indices = context.mark_node(std::make_shared<v3::Bucketize>(range, cumsum, element::i32, false));
             result = std::make_shared<v8::Gather>(input, indices, dimension);
         }
     }
