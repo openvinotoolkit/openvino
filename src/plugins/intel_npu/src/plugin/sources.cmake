@@ -41,11 +41,11 @@ set(MEGAKERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/arena/launch_words.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/contract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/contract.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_directory.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/kv_directory.hpp
 
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_pool.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/kv_pool.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/per_buffer/per_buffer_contract.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/per_buffer/per_buffer_contract.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/graph_device.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/kernel_op.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/device/launch_abi.hpp

@@ -52,7 +52,7 @@ bool isInput(const ParamDesc& p) {
     return p.role == ParamRole::Io && p.bind.rfind(kInputPrefix, 0) == 0;
 }
 
-KernelDesc parseKernel(const value& v, const std::string& field, const Manifest& m) {
+KernelDesc parsePerBufferKernel(const value& v, const std::string& field, const Manifest& m) {
     KernelDesc k;
     k.name = text(key(v, "name", field), field + ".name");
     k.configBytes = u32(key(v, "config_bytes", field), field + ".config_bytes");
@@ -148,12 +148,14 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
             }
             if (d.bind == "logits") {
                 if (d.dtype != "f32" || d.bytes != std::uint64_t(m.logitsRows) * dtypeBytes(d.dtype)) {
-                    bad(pf, "logits must be limits.logits_rows (default vocab) x f32: the kernel writes the final logits");
+                    bad(pf,
+                        "logits must be limits.logits_rows (default vocab) x f32: the kernel writes the final logits");
                 }
             } else if (d.bind == "tokens" || d.bind == "embeds") {
                 bad(pf + ".bind",
-                    "io bind \"" + d.bind + "\" is gone: a model input is \"input:<port>\" (\"input:input_ids\", "
-                    "\"input:inputs_embeds\")");
+                    "io bind \"" + d.bind +
+                        "\" is gone: a model input is \"input:<port>\" (\"input:input_ids\", "
+                        "\"input:inputs_embeds\")");
             } else if (d.bind == "token_out") {
                 if (d.dtype != "u32" || d.bytes < 4) {
                     bad(pf, "token_out must be u32");
@@ -187,7 +189,7 @@ KernelDesc parseKernel(const value& v, const std::string& field, const Manifest&
 
 }  // namespace
 
-void parseKernels(Context& ctx) {
+void parsePerBufferKernels(Context& ctx) {
     const value& root = ctx.root;
     Manifest& m = ctx.m;
     const auto& unusedStages = ctx.unusedStages;
@@ -200,11 +202,11 @@ void parseKernels(Context& ctx) {
             bad("kernels." + item.key(), "only decode, prefill and the decode_alt kernels are supported");
         }
     }
-    m.decode = parseKernel(key(kernels, "decode", "kernels"), "kernels.decode", m);
-    m.prefill = parseKernel(key(kernels, "prefill", "kernels"), "kernels.prefill", m);
+    m.decode = parsePerBufferKernel(key(kernels, "decode", "kernels"), "kernels.decode", m);
+    m.prefill = parsePerBufferKernel(key(kernels, "prefill", "kernels"), "kernels.prefill", m);
     if (!altStage.empty()) {
         Manifest::DecodeAlt alt;
-        alt.kernel = parseKernel(key(kernels, altStage.c_str(), "kernels"), "kernels." + altStage, m);
+        alt.kernel = parsePerBufferKernel(key(kernels, altStage.c_str(), "kernels"), "kernels." + altStage, m);
         alt.from = altFrom;
         if (alt.kernel.configBind("token") == nullptr || alt.kernel.configBind("position") == nullptr ||
             alt.kernel.ioBind("logits") == nullptr) {
@@ -233,15 +235,15 @@ void parseKernels(Context& ctx) {
     }
     if (m.hasIds && prefillIds->bytes / 4 < m.maxSeq) {
         bad("kernels.prefill.params",
-            "the prefill kernel takes " + std::to_string(prefillIds->bytes / 4) + " tokens, fewer than limits.max_seq (" +
-                std::to_string(m.maxSeq) + "): a request is one launch");
+            "the prefill kernel takes " + std::to_string(prefillIds->bytes / 4) +
+                " tokens, fewer than limits.max_seq (" + std::to_string(m.maxSeq) + "): a request is one launch");
     }
     if (m.decode.name == m.prefill.name) {
         bad("kernels", "decode and prefill must be distinct kernels");
     }
 
-    // The other model inputs the kernels take per token: the decode kernel's buffer is one row, the prefill kernel's the
-    // most rows one launch takes.
+    // The other model inputs the kernels take per token: the decode kernel's buffer is one row, the prefill kernel's
+    // the most rows one launch takes.
     for (const auto& p : m.decode.params) {
         if (!isInput(p)) {
             continue;
@@ -288,7 +290,8 @@ void parseKernels(Context& ctx) {
         }
     }
     if (!m.inputs.empty() && m.longRope) {
-        bad("pipeline.long_rope", "is not supported with model inputs beside input_ids (the session replays the token ids)");
+        bad("pipeline.long_rope",
+            "is not supported with model inputs beside input_ids (the session replays the token ids)");
     }
     if (!m.hasIds && m.longRope) {
         bad("pipeline.long_rope", "needs input_ids (the session replays the token ids)");
@@ -318,8 +321,7 @@ void parseKernels(Context& ctx) {
                 if (twin != other->params.end() && twin->role != p.role) {
                     bad("kernels." + k->name + "." + p.name, "has different roles in the two kernels");
                 }
-                if (p.role == ParamRole::Io &&
-                    !isInput(p)) {  // the input buffers of decode are one row of prefill's
+                if (p.role == ParamRole::Io && !isInput(p)) {  // the input buffers of decode are one row of prefill's
                     const auto* same = other->ioBind(p.bind);
                     if (same != nullptr && same->bytes != p.bytes) {
                         bad("kernels." + k->name + "." + p.name, "io size differs between kernels");
@@ -348,7 +350,7 @@ std::uint64_t layoutWord(const value& v, const std::string& field) {
 }
 
 // A version-3 kernel: its Args entries, checked against the arenas and the resources (manifest.hpp ArgEntry).
-KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) {
+KernelDesc parseArenaKernel(const value& v, const std::string& field, Manifest& m) {
     const auto& a = *m.arenas;
     KernelDesc k;
     k.name = text(key(v, "name", field), field + ".name");
@@ -449,7 +451,8 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
             b.offset = offset();
             const auto s = slotOf.find(b.offset);
             if (s == slotOf.end() || (b.tag == ArgTag::InputU32 && s->second != kIdsPort)) {
-                bad(bf, tag == "io_ptr" ? "is no slot of the regions inputs or pointers" : "is not the slot of input_ids");
+                bad(bf,
+                    tag == "io_ptr" ? "is no slot of the regions inputs or pointers" : "is not the slot of input_ids");
             }
         } else if (tag == "const") {
             b.tag = ArgTag::Const;
@@ -485,7 +488,7 @@ KernelDesc parseKernelV3(const value& v, const std::string& field, Manifest& m) 
 
 }  // namespace
 
-void parseKernelsV3(Context& ctx) {
+void parseArenaKernels(Context& ctx) {
     Manifest& m = ctx.m;
     const auto& kernels = object(key(ctx.root, "kernels", "kernels"), "kernels");
     for (const auto& item : kernels.items()) {
@@ -494,11 +497,11 @@ void parseKernelsV3(Context& ctx) {
             bad("kernels." + item.key(), "only decode, prefill and the decode_alt kernels are supported");
         }
     }
-    m.decode = parseKernelV3(key(kernels, "decode", "kernels"), "kernels.decode", m);
-    m.prefill = parseKernelV3(key(kernels, "prefill", "kernels"), "kernels.prefill", m);
+    m.decode = parseArenaKernel(key(kernels, "decode", "kernels"), "kernels.decode", m);
+    m.prefill = parseArenaKernel(key(kernels, "prefill", "kernels"), "kernels.prefill", m);
     if (!ctx.altStage.empty()) {
         Manifest::DecodeAlt alt;
-        alt.kernel = parseKernelV3(key(kernels, ctx.altStage.c_str(), "kernels"), "kernels." + ctx.altStage, m);
+        alt.kernel = parseArenaKernel(key(kernels, ctx.altStage.c_str(), "kernels"), "kernels." + ctx.altStage, m);
         alt.from = ctx.altFrom;
         if (alt.kernel.name == m.decode.name || alt.kernel.name == m.prefill.name) {
             bad("kernels." + ctx.altStage, "decode_alt must be a kernel of its own");
@@ -518,8 +521,8 @@ void parseKernelsV3(Context& ctx) {
     if (m.decodeAlt) {
         decodes.push_back(&m.decodeAlt->kernel);
     }
-    // The ids reach a decode kernel as its token field (input_u32), the prefill kernel as a buffer (io_ptr); every other
-    // input is a buffer of every kernel.
+    // The ids reach a decode kernel as its token field (input_u32), the prefill kernel as a buffer (io_ptr); every
+    // other input is a buffer of every kernel.
     for (const auto& in : a.inputs) {
         const bool ids = in.port == kIdsPort;
         for (const auto* k : decodes) {
@@ -536,7 +539,8 @@ void parseKernelsV3(Context& ctx) {
         bad("kernels.prefill.args", "needs the step's n_tokens");
     }
     if (!m.inputs.empty() && m.longRope) {
-        bad("pipeline.long_rope", "is not supported with model inputs beside input_ids (the session replays the token ids)");
+        bad("pipeline.long_rope",
+            "is not supported with model inputs beside input_ids (the session replays the token ids)");
     }
     if (!m.hasIds && m.longRope) {
         bad("pipeline.long_rope", "needs input_ids (the session replays the token ids)");

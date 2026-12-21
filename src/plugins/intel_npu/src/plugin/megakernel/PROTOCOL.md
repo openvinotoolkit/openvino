@@ -33,9 +33,9 @@ flowchart LR
 |---|---|---|---|
 | A | **Launch ABI**: how the list of parameters reaches the kernel | the ELF carries `npudsl-launch-abi:compiler_list_v1` | `device/launch_abi.hpp`, `device/npu_device.cpp` |
 | B | **Parameter list**: the order and role of every parameter of a launch | `kernels.<k>.params`, `kernels.<k>.config` | `manifest/kernel.cpp`, `bindKernel()` in `table_contract.cpp` |
-| C | **Tables**: the words the kernel reads to find weights and state | `resources`, `tables` | `manifest/resources.cpp`, `TableContract` constructor |
+| C | **Tables**: the words the kernel reads to find weights and state | `resources`, `tables` | `manifest/resources.cpp`, `PerBufferContract` constructor |
 | D | **KV cache**: pages and the directory that finds them | `pools.kv`, `page_directory` resources | `kv_pool.hpp`, `kv_directory.hpp` |
-| E | **Step protocol**: config words in, status and logits out | `status`, `limits`, config binds | `TableContract::prepare/armStatus/verifyStatus/readLogits` |
+| E | **Step protocol**: config words in, status and logits out | `status`, `limits`, config binds | `PerBufferContract::prepare/armStatus/verifyStatus/readLogits` |
 
 ## 3. Package files
 
@@ -263,7 +263,7 @@ KvDir[layer]:   page 0          page 1          page 2          page 3 ...
 ```mermaid
 sequenceDiagram
     participant S as Session
-    participant C as TableContract
+    participant C as PerBufferContract
     participant N as NPU kernel
     S->>C: prepare(kernel, tokens, n, position, wantLogits)
     Note over C: ensure KV pages; copy token ids (or embeddings)<br/>to the io buffer; write config words

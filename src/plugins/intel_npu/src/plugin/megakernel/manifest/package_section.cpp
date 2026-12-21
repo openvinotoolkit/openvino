@@ -64,7 +64,7 @@ void parsePackageSection(Context& ctx) {
         }
         for (const auto* k : m.kernels()) {
             if (m.version == 3) {
-                break;  // parseKernelsV3 checked that every kernel takes the table through its pointer slot
+                break;  // parseArenaKernels checked that every kernel takes the table through its pointer slot
             }
             const auto slot = std::find_if(k->params.begin(), k->params.end(), [&](const ParamDesc& d) {
                 return d.name == lr.table;

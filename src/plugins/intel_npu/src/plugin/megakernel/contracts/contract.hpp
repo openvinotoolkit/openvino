@@ -18,8 +18,8 @@ namespace intel_npu::megakernel {
 
 using Allocate = std::function<void*(std::uint64_t bytes)>;  // zeroed device memory
 
-// What a step is asked to run on: the token ids (Manifest::hasIds) and a block of rows per Manifest::inputs entry (in its
-// order and dtype), `n` rows each.
+// What a step is asked to run on: the token ids (Manifest::hasIds) and a block of rows per Manifest::inputs entry (in
+// its order and dtype), `n` rows each.
 struct StepInput {
     StepInput(const std::uint32_t* ids) : tokens(ids) {}
     // The input from its token `first` on.
@@ -34,10 +34,11 @@ struct StepInput {
     std::vector<const std::uint8_t*> rows;
 };
 
-// How a session's kernels find their memory and how a step is asked for and read back. The session owns when it launches
-// and what it does when a launch fails; the contract owns the state beside the package's weights (the KV cache, its page
-// directories, any other state) and the buffers the host reads or writes. One implementation per launch layout of the
-// manifest: TableContract (version 2, one parameter per buffer), ArenaContract (version 3, six launch words).
+// How a session's kernels find their memory and how a step is asked for and read back. The session owns when it
+// launches and what it does when a launch fails; the contract owns the state beside the package's weights (the KV
+// cache, its page directories, any other state) and the buffers the host reads or writes. One implementation per launch
+// layout of the manifest: PerBufferContract (version 2, one parameter per buffer), ArenaContract (version 3, six launch
+// words).
 class Contract {
 public:
     virtual ~Contract() = default;
@@ -56,22 +57,26 @@ public:
     virtual void useLongRope(bool on) = 0;
     // Throws when a step of `n` tokens cannot be asked of `kernel`; changes nothing.
     virtual void validate(std::size_t kernel, std::size_t n) const = 0;
-    // Asks `kernel` for a step of `n` tokens at `pos`: adds the KV pages the step needs and writes the inputs and the step's
-    // fields. `wantLogits`: the kernel writes the logits of the last token.
-    virtual void prepare(std::size_t kernel, const StepInput& input, std::size_t n, std::size_t pos, bool wantLogits) = 0;
+    // Asks `kernel` for a step of `n` tokens at `pos`: adds the KV pages the step needs and writes the inputs and the
+    // step's fields. `wantLogits`: the kernel writes the logits of the last token.
+    virtual void prepare(std::size_t kernel,
+                         const StepInput& input,
+                         std::size_t n,
+                         std::size_t pos,
+                         bool wantLogits) = 0;
     // Runs the prepared step of `kernel` on `launch` (a launch of compiled(kernel)).
     virtual void launch(std::size_t kernel, GraphLaunch& launch) = 0;
     // Before the launch of a kernel: every SHAVE's status is marked as not written.
     virtual void armStatus(std::size_t kernel) = 0;
     // After the launch: throws when a SHAVE did not report success.
     virtual void verifyStatus(std::size_t kernel) const = 0;
-    // The first `count` logits the launch of `kernel` wrote (at most logitsRows; f32, final: the kernel applied any soft
-    // cap); throws when one is not finite.
+    // The first `count` logits the launch of `kernel` wrote (at most logitsRows; f32, final: the kernel applied any
+    // soft cap); throws when one is not finite.
     virtual void readLogits(std::size_t kernel, float* logits, std::size_t count) const = 0;
 };
 
-// The parts of the step protocol both launch layouts share: the status area of a launch (a slot of status.slot_bytes per
-// SHAVE) and the logits buffer.
+// The parts of the step protocol both launch layouts share: the status area of a launch (a slot of status.slot_bytes
+// per SHAVE) and the logits buffer.
 namespace step_protocol {
 
 void armStatus(const Manifest& m, std::uint32_t* status);

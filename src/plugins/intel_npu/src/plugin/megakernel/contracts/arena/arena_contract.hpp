@@ -10,17 +10,18 @@
 #include <vector>
 
 #include "megakernel/contracts/contract.hpp"
-#include "megakernel/contracts/table/kv_directory.hpp"
-#include "megakernel/contracts/table/kv_pool.hpp"
+#include "megakernel/contracts/kv_directory.hpp"
+#include "megakernel/contracts/kv_pool.hpp"
 #include "megakernel/package/package.hpp"
 
 namespace intel_npu::megakernel {
 
-// The contract of a version-3 manifest (launch layout 3): a launch is four addresses, the kernel's Args and the Scratch arena (both
-// the package's), the session's State and Io; the step (position, token count, want_logits) is written to the Io region step.
-// The session's memory is these two arenas, plus a buffer per model input that the region `inputs` of Io points at:
-// sized by the request, it grows when a request brings more tokens than it holds, so that a request of any length is
-// one launch. The tables live in the package: their weight words are device addresses, their state words offsets in State.
+// The contract of a version-3 manifest (the arena launch): a launch is four addresses, the kernel's Args and the
+// Scratch arena (both the package's), the session's State and Io; the step (position, token count, want_logits) is
+// written to the Io region step. The session's memory is these two arenas, plus a buffer per model input that the
+// region `inputs` of Io points at: sized by the request, it grows when a request brings more tokens than it holds, so
+// that a request of any length is one launch. The tables live in the package: their weight words are device addresses,
+// their state words offsets in State.
 class ArenaContract final : public Contract {
 public:
     ArenaContract(Package& package, const Allocate& allocate);
@@ -44,7 +45,8 @@ public:
     void verifyStatus(std::size_t kernel) const override;
     void readLogits(std::size_t kernel, float* logits, std::size_t count) const override;
 
-    // The session's arenas, the capacity (bytes) of the buffer of input `i` of Arenas::inputs, the parameters of the prepared launch.
+    // The session's arenas, the capacity (bytes) of the buffer of input `i` of Arenas::inputs, the parameters of the
+    // prepared launch.
     std::uint8_t* state() const {
         return m_state;
     }

@@ -23,7 +23,8 @@ Manifest parseManifest(const std::string& source) {
     const auto version = u32(key(root, "version", "version"), "version");
     if (version != 2 && version != 3) {
         bad("version",
-            "unsupported (this plugin reads version 2 and 3; eng/models_e2e/common/bindings.py upgrade writes version 2 "
+            "unsupported (this plugin reads version 2 and 3; eng/models_e2e/common/bindings.py upgrade writes version "
+            "2 "
             "from version 1)");
     }
 
@@ -42,9 +43,9 @@ Manifest parseManifest(const std::string& source) {
     parseResources(ctx);
     if (version == 3) {
         parseArenas(ctx);
-        parseKernelsV3(ctx);
+        parseArenaKernels(ctx);
     } else {
-        parseKernels(ctx);
+        parsePerBufferKernels(ctx);
     }
     parsePackageSection(ctx);
     return m;

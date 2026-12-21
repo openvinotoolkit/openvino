@@ -12,8 +12,8 @@
 #include <vector>
 
 #include "megakernel/contracts/contract.hpp"
-#include "megakernel/contracts/table/kv_directory.hpp"
-#include "megakernel/contracts/table/kv_pool.hpp"
+#include "megakernel/contracts/kv_directory.hpp"
+#include "megakernel/contracts/kv_pool.hpp"
 #include "megakernel/device/graph_device.hpp"
 #include "megakernel/manifest/manifest.hpp"
 #include "megakernel/package/package.hpp"
@@ -42,9 +42,9 @@ struct BoundKernel {
 
 // The contract of a version-2 manifest. The contract owns the state the tables point at beside the package's weights:
 // the KV cache and its page directories, and any other state, zero at the start.
-class TableContract final : public Contract {
+class PerBufferContract final : public Contract {
 public:
-    TableContract(Package& package, const Allocate& allocate);
+    PerBufferContract(Package& package, const Allocate& allocate);
 
     std::size_t kernelCount() const override {
         return m_kernels.size();

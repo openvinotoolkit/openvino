@@ -41,7 +41,7 @@ if(ENABLE_INTEL_NPU_MEGAKERNEL)
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/package/package_files.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/session.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/step_planner.cpp
-        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/table/table_contract.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/per_buffer/per_buffer_contract.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/arena/arena_contract.cpp
         ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/megakernel/contracts/contract.cpp
     )

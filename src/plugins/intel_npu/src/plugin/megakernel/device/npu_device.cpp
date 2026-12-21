@@ -332,7 +332,7 @@ public:
         m_out = {};
     }
 
-    // The kernel's status area says which SHAVE failed (TableContract::verifyStatus); the fence carries nothing.
+    // The kernel's status area says which SHAVE failed (PerBufferContract::verifyStatus); the fence carries nothing.
     void run(const std::vector<void*>& params) override {
         OPENVINO_ASSERT(params.size() <= launch_abi::kMaxParams, "Megakernel: too many kernel parameters");
         auto* list = static_cast<std::uint64_t*>(m_in->data());

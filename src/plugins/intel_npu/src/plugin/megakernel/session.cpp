@@ -9,14 +9,12 @@
 #include <mutex>
 
 #include "megakernel/contracts/arena/arena_contract.hpp"
-#include "megakernel/contracts/table/table_contract.hpp"
+#include "megakernel/contracts/per_buffer/per_buffer_contract.hpp"
 #include "openvino/core/except.hpp"
 
 namespace intel_npu::megakernel {
 
-Session::Session(std::shared_ptr<Package> package)
-    : m_package(std::move(package)),
-      m_longRope(m_package->manifest()) {
+Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package)), m_longRope(m_package->manifest()) {
     try {
         const auto allocateZeroed = [this](std::uint64_t bytes) {
             return allocate(bytes);
@@ -24,7 +22,7 @@ Session::Session(std::shared_ptr<Package> package)
         if (m_package->manifest().version == 3) {
             m_contract = std::make_unique<ArenaContract>(*m_package, allocateZeroed);
         } else {
-            m_contract = std::make_unique<TableContract>(*m_package, allocateZeroed);
+            m_contract = std::make_unique<PerBufferContract>(*m_package, allocateZeroed);
         }
         for (std::size_t k = 0; k < m_contract->kernelCount(); ++k) {
             m_launches.push_back(m_contract->compiled(k)->createLaunch());
@@ -121,8 +119,11 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
     const auto& m = manifest();
     ensureUsable();
     OPENVINO_ASSERT((!m.hasIds || input.tokens != nullptr) && n != 0, "Megakernel: no tokens");
-    OPENVINO_ASSERT(input.rows.size() == m.inputs.size() &&
-                        std::none_of(input.rows.begin(), input.rows.end(), [](const std::uint8_t* r) { return r == nullptr; }),
+    OPENVINO_ASSERT(input.rows.size() == m.inputs.size() && std::none_of(input.rows.begin(),
+                                                                         input.rows.end(),
+                                                                         [](const std::uint8_t* r) {
+                                                                             return r == nullptr;
+                                                                         }),
                     "Megakernel: the step has ",
                     input.rows.size(),
                     " model inputs, the package takes ",
@@ -138,7 +139,10 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
                     m.maxSeq,
                     " positions");
     for (std::size_t i = 0; m.hasIds && i < n; ++i) {
-        OPENVINO_ASSERT(input.tokens[i] < m.modelVocab, "Megakernel: token ", input.tokens[i], " is outside the vocabulary");
+        OPENVINO_ASSERT(input.tokens[i] < m.modelVocab,
+                        "Megakernel: token ",
+                        input.tokens[i],
+                        " is outside the vocabulary");
     }
     m_contract->validate(pickKernel(m, n, pos), n);
 }
@@ -146,7 +150,8 @@ void Session::check(const StepInput& input, std::size_t n, std::size_t pos) cons
 void Session::eval(const StepInput& input, std::size_t n, std::size_t pos, float* logits, std::size_t count) {
     check(input, n, pos);
     OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");
-    if (n > 1 && manifest().prefillKvOnly) {  // the prefill kernel returns no logits: the last token goes through decode
+    if (n > 1 &&
+        manifest().prefillKvOnly) {  // the prefill kernel returns no logits: the last token goes through decode
         launch(input, n - 1, pos, nullptr, 0);
         launch(input.from(n - 1, manifest()), 1, pos + n - 1, logits, count);
         return;

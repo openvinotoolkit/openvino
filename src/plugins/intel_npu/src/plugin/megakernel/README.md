@@ -37,7 +37,7 @@ flowchart TB
     subgraph plugin["NPU plugin (src/plugin/megakernel)"]
         CM["CompiledModel<br/>ports, GenAI properties"] --> PKG["Package<br/>manifest, kernels, weights, scratch,<br/>launch mutex, unsafe flag"]
         IR["InferRequest<br/>ports, rewind"] --> SES["Session<br/>position, KV pool, state"]
-        SES --> TC["TableContract<br/>tables, config words,<br/>status, logits"]
+        SES --> TC["PerBufferContract<br/>tables, config words,<br/>status, logits"]
         SES --> KV["KvPool + PageDirectory<br/>paged KV cache"]
         SES --> GL["GraphLaunch"]
         PKG --> GD["GraphDevice / GraphKernel"]
@@ -54,9 +54,9 @@ flowchart TB
 | `Package` | `package/package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per weight file), shared scratch. Shared by the requests of a compiled model. The package's files (text files, the weight index and the weight files) are read in `package/package_files.*`. |
 | `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
 | `StepPlanner` | `step_planner.*` | What the model's pipeline asks of the launches, with no knowledge of a kernel's memory: which kernel a launch takes (`decode_alt`) and what the long-rope switch (`long_rope`) keeps. Host-tested. |
-| `TableContract` | `contracts/table/` | The kernel contract of model.json version 2 (below). The only place that knows how such a kernel finds its memory and how a step is asked for and read back. |
-| `ArenaContract` | `contracts/arena/` | The kernel contract of model.json version 3 (launch layout 3): the step words, the session's State and Io, the input buffers. The package writes the tables and the Args once (`Package::writeArenas`). |
-| `KvPool`, `PageDirectory` | `contracts/table/kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
+| `PerBufferContract` | `contracts/per_buffer/` | The kernel contract of model.json version 2 (below). The only place that knows how such a kernel finds its memory and how a step is asked for and read back. |
+| `ArenaContract` | `contracts/arena/` | The kernel contract of model.json version 3 (the arena launch): the step words, the session's State and Io, the input buffers. The package writes the tables and the Args once (`Package::writeArenas`). |
+| `KvPool`, `PageDirectory` | `contracts/kv_pool.hpp`, `contracts/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
 | `GraphDevice`, `GraphKernel`, `GraphLaunch` | `device/graph_device.hpp` | The device as the path uses it. The NPU implementation is in `device/npu_device.*` (it launches kernels built for the launch ABI `compiler_list_v1`, `device/launch_abi.hpp`); everything above it runs on any implementation (the unit tests use one on the host). |
 | `Manifest` | `manifest/manifest.*` | A strict `model.json` reader (nlohmann/json): whatever the plugin cannot run is refused by the field's name. `parseManifest` runs one parser per section of the file: `target.cpp` (target, status, limits), `resources.cpp` (resources, pools, tables), `pipeline.cpp`, `kernel.cpp` (kernels) and `package_section.cpp` (weights, package files); they share `parse.hpp` and the JSON readers of `json_reader.hpp`. |
 | `PrebuiltKernel` | `device/kernel_op.hpp` | The one-op graph around a kernel that the NPU compiler compiles. |
@@ -68,7 +68,7 @@ sequenceDiagram
     participant G as GenAI
     participant R as InferRequest
     participant S as Session
-    participant C as TableContract
+    participant C as PerBufferContract
     participant K as KvPool
     participant N as NPU
     G->>R: infer() (input_ids, attention_mask)
@@ -239,8 +239,8 @@ Not measured yet: a comparison with NPUW, other platforms.
 
 ## Limits and open points
 
-- Two contracts exist behind the `Contract` interface (`contracts/contract.hpp`): `TableContract` (model.json version 2, one
-  launch parameter per buffer) and `ArenaContract` (version 3, launch layout 3: four launch addresses, the package's Args and
+- Two contracts exist behind the `Contract` interface (`contracts/contract.hpp`): `PerBufferContract` (model.json version 2, one
+  launch parameter per buffer) and `ArenaContract` (version 3, the arena launch: four launch addresses, the package's Args and
   Scratch, the session's State and Io, input buffers sized by the request; `docs/design/model_json_v3.md` of the npu_dsl
   repository). Version 2 stays until every model validated on it is validated on version 3; version 3 is validated on the
   device for Qwen3-4B so far.

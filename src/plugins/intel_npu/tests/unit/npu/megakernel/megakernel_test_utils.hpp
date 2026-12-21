@@ -34,9 +34,9 @@ namespace intel_npu::megakernel::test {
 constexpr std::uint32_t kLayers = 2;
 constexpr std::uint32_t kVocab = 8;
 constexpr std::uint32_t kMaxSeq = 16;
-constexpr std::uint32_t kPage = 4;           // positions per KV page
-constexpr std::uint32_t kMaxPages = 4;       // kMaxSeq / kPage
-constexpr std::uint32_t kPageBytes = 32;     // 16 of K, 16 of V
+constexpr std::uint32_t kPage = 4;            // positions per KV page
+constexpr std::uint32_t kMaxPages = 4;        // kMaxSeq / kPage
+constexpr std::uint32_t kPageBytes = 32;      // 16 of K, 16 of V
 constexpr std::uint32_t kPrefillTokens = 16;  // the token buffer of the prefill kernel: kMaxSeq
 constexpr std::uint32_t kWorkers = 2;
 constexpr std::uint32_t kStatusOk = 1;
@@ -224,14 +224,14 @@ inline std::string replaceAll(std::string text, const std::string& from, const s
     return text;
 }
 
-// What the input fixture below states: the model input per_layer_inputs, 3 f16 values per token. A launch's parameters are
-// the config block, the table, embed, scr, then (decode) the input and logits, (prefill) ids, the input and logits.
+// What the input fixture below states: the model input per_layer_inputs, 3 f16 values per token. A launch's parameters
+// are the config block, the table, embed, scr, then (decode) the input and logits, (prefill) ids, the input and logits.
 constexpr std::uint32_t kInputWidth = 3;
 constexpr const char* kInputPort = "per_layer_inputs";
 constexpr std::size_t kDecodeInputParam = 4, kPrefillInputParam = 5;
 
-// The one-table fixture whose kernels also take the model input per_layer_inputs (io bind "input:per_layer_inputs"): the
-// decode kernel's buffer is one row, the prefill kernel's kMaxSeq rows.
+// The one-table fixture whose kernels also take the model input per_layer_inputs (io bind "input:per_layer_inputs"):
+// the decode kernel's buffer is one row, the prefill kernel's kMaxSeq rows.
 inline std::string inputFixtureJson(const std::string& decodeBytes = "6", const std::string& prefillBytes = "96") {
     const std::string logits = R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]})";
     auto json = fixtureJson();
@@ -245,8 +245,8 @@ inline std::string inputFixtureJson(const std::string& decodeBytes = "6", const 
                             prefillBytes + "}," + logits + R"(},"package")");
 }
 
-// The input fixture without ids: the prefill kernel has no input_ids buffer and the decode kernel no token config word, the
-// tokens come as the model input per_layer_inputs only (as a package that takes the embeddings of the tokens). The
+// The input fixture without ids: the prefill kernel has no input_ids buffer and the decode kernel no token config word,
+// the tokens come as the model input per_layer_inputs only (as a package that takes the embeddings of the tokens). The
 // parameters are then the config block, the table, embed, scr, the input and logits in both kernels.
 inline std::string noIdsFixtureJson() {
     return replaceFirst(replaceFirst(inputFixtureJson(),
@@ -333,15 +333,18 @@ struct LaunchRecord {
     std::vector<std::uint32_t> table;   // the first layer table
     std::vector<std::uint32_t> tokens;  // the token buffer (the prefill kernel)
     std::vector<void*> params;          // the parameters, as the device got them (host memory of the mock)
-    // launch layout 3: the kernel's Args (word 0 the layout signature) and the step fields (position, n_tokens, want_logits)
+    // the arena launch: the kernel's Args (word 0 the layout signature) and the step fields (position, n_tokens,
+    // want_logits)
     std::vector<std::uint64_t> args;
     std::vector<std::uint32_t> step;
 };
 
-// What the version-3 fixture states (v3FixtureJson): the Io regions, the Args of each kernel (word i + 1 is args[i]).
-constexpr std::uint64_t kV3LogitsOffset = 64, kV3StatusOffset = 128, kV3InputsOffset = 0, kV3StepOffset = 16;
-constexpr std::size_t kV3DecodeArgsWords = 11, kV3PrefillArgsWords = 10;
-constexpr std::uint64_t kV3DecodeLayout = 0xa1, kV3PrefillLayout = 0xb2;
+// What the version-3 fixture states (arenaFixtureJson): the Io regions, the Args of each kernel (word i + 1 is
+// args[i]).
+constexpr std::uint64_t kArenaLogitsOffset = 64, kArenaStatusOffset = 128, kArenaInputsOffset = 0,
+                        kArenaStepOffset = 16;
+constexpr std::size_t kArenaDecodeArgsWords = 11, kArenaPrefillArgsWords = 10;
+constexpr std::uint64_t kArenaDecodeLayout = 0xa1, kArenaPrefillLayout = 0xb2;
 
 // A device whose memory is host memory at fake device addresses above 4 GiB, and whose kernels are not run: a launch
 // is recorded and answers as the test says (status, logits, a failure).
@@ -459,35 +462,35 @@ private:
             std::memcpy(logits, written.data(), written.size() * sizeof(float));
         }
 
-        // The version-3 fixture's kernels ({&Args, &Scratch, &State, &Io}): the table is Args word 1, the step, the status and the
-        // logits are at their Io offsets, the ids are read through the slot of the region inputs.
+        // The version-3 fixture's kernels ({&Args, &Scratch, &State, &Io}): the table is Args word 1, the step, the
+        // status and the logits are at their Io offsets, the ids are read through the slot of the region inputs.
         void runLayout3(const std::vector<void*>& params) {
             const bool prefill = m_kernel == "prefill";
             LaunchRecord record;
             record.kernel = m_kernel;
             record.params = params;
             const auto* args = static_cast<const std::uint64_t*>(params.at(0));
-            record.args.assign(args, args + (prefill ? kV3PrefillArgsWords : kV3DecodeArgsWords));
+            record.args.assign(args, args + (prefill ? kArenaPrefillArgsWords : kArenaDecodeArgsWords));
             const auto* table = reinterpret_cast<const std::uint32_t*>(m_device.hostPointer(record.args.at(1)));
             record.table.assign(table, table + kTableWords);
             auto* io = static_cast<std::uint8_t*>(params.at(3));
-            const auto* step = reinterpret_cast<const std::uint32_t*>(io + kV3StepOffset);
+            const auto* step = reinterpret_cast<const std::uint32_t*>(io + kArenaStepOffset);
             record.step.assign(step, step + 3);
             std::uint64_t ids = 0;
-            std::memcpy(&ids, io + kV3InputsOffset, sizeof(ids));
+            std::memcpy(&ids, io + kArenaInputsOffset, sizeof(ids));
             const auto* tokens = reinterpret_cast<const std::uint32_t*>(m_device.hostPointer(ids));
             record.tokens.assign(tokens, tokens + (prefill ? step[1] : 1));
             m_device.launches.push_back(std::move(record));
             if (m_device.launchThrows) {
                 throw std::runtime_error("mock device: the launch failed");
             }
-            auto* status = reinterpret_cast<std::uint32_t*>(io + kV3StatusOffset);
+            auto* status = reinterpret_cast<std::uint32_t*>(io + kArenaStatusOffset);
             for (std::uint32_t w = 0; w < kWorkers; ++w) {
                 status[w * kSlotWords] =
                     m_device.statusOk && static_cast<int>(w) != m_device.failingShave ? kStatusOk : 3;
             }
             const auto& written = prefill && !m_device.prefillLogits.empty() ? m_device.prefillLogits : m_device.logits;
-            std::memcpy(io + kV3LogitsOffset, written.data(), written.size() * sizeof(float));
+            std::memcpy(io + kArenaLogitsOffset, written.data(), written.size() * sizeof(float));
         }
 
     private:

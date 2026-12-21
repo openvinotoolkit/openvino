@@ -5,14 +5,14 @@
 // The paged KV memory (KvPool) and the directory the kernels find its pages through (PageDirectory). These tests run
 // on the host with no NPU.
 
-#include "megakernel/contracts/table/kv_pool.hpp"
+#include "megakernel/contracts/kv_pool.hpp"
 
 #include <gtest/gtest.h>
 
 #include <memory>
 #include <vector>
 
-#include "megakernel/contracts/table/kv_directory.hpp"
+#include "megakernel/contracts/kv_directory.hpp"
 #include "megakernel_test_utils.hpp"
 
 namespace intel_npu::megakernel::test {

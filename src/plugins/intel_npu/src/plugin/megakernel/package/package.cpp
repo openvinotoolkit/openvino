@@ -66,7 +66,7 @@ void checkLayout(const Manifest& m, const KernelDesc& kernel, const std::vector<
         OPENVINO_ASSERT(!contains(bytes, "npudsl-layout:"),
                         "Megakernel: kernel ",
                         kernel.name,
-                        " is built for launch layout 3, the package's model.json is version ",
+                        " is built for the arena launch, the package's model.json is version ",
                         m.version);
         return;
     }

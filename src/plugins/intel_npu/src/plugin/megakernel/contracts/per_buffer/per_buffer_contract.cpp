@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "megakernel/contracts/table/table_contract.hpp"
+#include "megakernel/contracts/per_buffer/per_buffer_contract.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -23,7 +23,8 @@ void BoundKernel::set(const char* bind, std::uint32_t value) const {
 
 namespace {
 
-// Wires the parameters of `kernel` to the package's weights and scratch, the session's tables, constants and io buffers.
+// Wires the parameters of `kernel` to the package's weights and scratch, the session's tables, constants and io
+// buffers.
 BoundKernel bindKernel(Package& package,
                        const KernelDesc& kernel,
                        const std::map<std::string, void*>& tables,
@@ -69,7 +70,7 @@ BoundKernel bindKernel(Package& package,
 
 }  // namespace
 
-TableContract::TableContract(Package& package, const Allocate& allocate) : m_package(package) {
+PerBufferContract::PerBufferContract(Package& package, const Allocate& allocate) : m_package(package) {
     const auto& m = package.manifest();
     // The memory of every resource: the package's weights; the session's state and page directories, zero at the start.
     std::vector<const void*> memory;
@@ -171,17 +172,17 @@ TableContract::TableContract(Package& package, const Allocate& allocate) : m_pac
     }
 }
 
-void TableContract::useLongRope(bool on) {
+void PerBufferContract::useLongRope(bool on) {
     for (const auto& s : m_ropeSlots) {
         m_kernels[s.kernel].params[s.slot] = on ? m_package.longRopeTable() : s.shortTable;
     }
 }
 
-bool TableContract::stateHolds(std::size_t pos, std::size_t ringHigh) const {
+bool PerBufferContract::stateHolds(std::size_t pos, std::size_t ringHigh) const {
     return step_protocol::stateHolds(m_rings, m_flatStateWithoutRing, pos, ringHigh);
 }
 
-void TableContract::reset() {
+void PerBufferContract::reset() {
     if (m_kv) {
         m_kv->zeroPages();
     }
@@ -190,7 +191,7 @@ void TableContract::reset() {
     }
 }
 
-void TableContract::validate(std::size_t index, std::size_t n) const {
+void PerBufferContract::validate(std::size_t index, std::size_t n) const {
     const BoundKernel& kernel = m_kernels[index];
     if (const auto* ids = kernel.desc->ioBind(kIdsBind)) {
         OPENVINO_ASSERT(n <= ids->bytes / 4,
@@ -212,11 +213,11 @@ void TableContract::validate(std::size_t index, std::size_t n) const {
     }
 }
 
-void TableContract::prepare(std::size_t index,
-                            const StepInput& input,
-                            std::size_t n,
-                            std::size_t pos,
-                            bool wantLogits) {
+void PerBufferContract::prepare(std::size_t index,
+                                const StepInput& input,
+                                std::size_t n,
+                                std::size_t pos,
+                                bool wantLogits) {
     if (m_kv) {
         m_kv->ensure(pos + n);
     }
@@ -236,15 +237,15 @@ void TableContract::prepare(std::size_t index,
     kernel.set("want_logits", wantLogits ? 1u : 0u);
 }
 
-void TableContract::armStatus(std::size_t kernel) {
+void PerBufferContract::armStatus(std::size_t kernel) {
     step_protocol::armStatus(m_package.manifest(), m_kernels[kernel].status);
 }
 
-void TableContract::verifyStatus(std::size_t kernel) const {
+void PerBufferContract::verifyStatus(std::size_t kernel) const {
     step_protocol::verifyStatus(m_package.manifest(), m_kernels[kernel].status, m_kernels[kernel].desc->name);
 }
 
-void TableContract::readLogits(std::size_t kernel, float* logits, std::size_t count) const {
+void PerBufferContract::readLogits(std::size_t kernel, float* logits, std::size_t count) const {
     step_protocol::readLogits(m_package.manifest(),
                               static_cast<const float*>(m_io.at("logits")),
                               logits,
