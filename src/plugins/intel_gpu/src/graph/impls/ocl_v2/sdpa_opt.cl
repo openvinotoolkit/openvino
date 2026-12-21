@@ -1648,7 +1648,7 @@ KERNEL(sdpa_opt)(
     __local SOFTMAX_ACCUMULATOR_TYPE slm_max_val_cur[TARGET_SEQ_LEN_BLOCK_SIZE];
 #endif
 
-#if !defined(V_HEAD_SIZE_LEFTOVER)
+#if !defined(V_HEAD_SIZE_LEFTOVER) && V_HEAD_SIZE <= 128
     __local SOFTMAX_ACCUMULATOR_TYPE slm_output_acc[TARGET_SEQ_LEN_BLOCK_SIZE * V_HEAD_SIZE * SG_SCALE_FACTOR];
 #endif
 
@@ -1879,7 +1879,7 @@ KERNEL(sdpa_opt)(
     }
 
     // Q*K calculation loop
-#if defined(V_HEAD_SIZE_LEFTOVER)
+#if defined(V_HEAD_SIZE_LEFTOVER) || V_HEAD_SIZE > 128
     MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) output_acc = SOFTMAX_ACCUMULATOR_VAL_ZERO;
 #endif
 
@@ -2951,7 +2951,7 @@ KERNEL(sdpa_opt)(
             // and sub_group_broadcast(scale_*_lane, seq_idx) never use dynamic vector/lane indices
             // (preventing Xe-LP / IGC 24.05 miscompilation and reducing register spills).
             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-#if defined(V_HEAD_SIZE_LEFTOVER)
+#if defined(V_HEAD_SIZE_LEFTOVER) || V_HEAD_SIZE > 128
 #if IS_FLASHATTEN_V2
                 if (start_partition_idx > 0) {
                     output_acc[seq_idx] = output_acc[seq_idx] * slm_update_factor[seq_idx] + acc_output_res[seq_idx];
@@ -2988,7 +2988,7 @@ KERNEL(sdpa_opt)(
         } /* end of QK*V calculation */
     } /* end of iter over source sequence length */
 
-#if !defined(V_HEAD_SIZE_LEFTOVER)
+#if !defined(V_HEAD_SIZE_LEFTOVER) && V_HEAD_SIZE <= 128
     MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) output_acc;
     unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
         output_acc[seq_idx] = slm_output_acc[seq_idx * V_HEAD_SIZE * SG_SCALE_FACTOR + get_local_id(2)];
