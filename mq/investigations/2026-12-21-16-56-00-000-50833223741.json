@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-21-16-56-00-000-50833223741",
+  "timestamp": "2026-12-21T16:56:00Z",
+  "run_id": "50833223741",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50833223741",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40578",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40578",
+  "author": "clee30",
+  "category": "Network",
+  "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "OpenVINO Python API Tests (3.14)",
+      "conclusion": "failure",
+      "symptom": "All pytest runs passed; Upload Test Results failed with CreateArtifact ECONNREFUSED."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because the Python API Tests (3.14) job failed."
+    }
+  ],
+  "key_errors": [
+    "2026-12-21T16:04:48.1318019Z =============== 7528 passed, 91 skipped, 5 deselected in 35.94s ===============",
+    "2026-12-21T16:05:46.8705390Z ====================== 7533 passed, 91 skipped in 33.12s ======================",
+    "2026-12-21T16:05:47.7726447Z With the provided path, there will be 2 files uploaded",
+    "2026-12-21T16:05:49.8320094Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED"
+  ],
+  "root_cause": "Both pytest invocations (default numpy and numpy 2.0.x) finished green. The upload-artifact step found the 2 JUnit XML files and validated the artifact name and root, but its CreateArtifact call to the GitHub artifact service was refused (ECONNREFUSED) about two seconds later, failing the step and the aggregate Windows status job. The repeated 0xc0000139 'Windows fatal exception' faulthandler stack dumps during test collection (first at test_string_infer.py compile_model) are not localized by the log and did not fail the run, which ended with 7528 and 7533 passed. The failure is transient runner-to-artifact-service connectivity, unrelated to the GPU kernel changes in the PR.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed jobs; the tests themselves passed and no code change is indicated.",
+    "If it keeps recurring on the same Windows runner pool, compare GitHub Actions artifact service health and runner egress/proxy connectivity around the failed Upload Test Results step (job log lines 38482-38538)."
+  ],
+  "prevention_strategies": "The workflow rerunner already contains the entry 'Unable to make request', which covers this error. Track recurrence of artifact-service connection refusals on the self-hosted Windows pool and consider a bounded retry in the upload step.",
+  "historical_context": "Signature b6957c2b9e09de1c had 9 prior records (latest 2026-12-17). Sibling signatures for ListArtifacts/FinalizeArtifact ECONNREFUSED are also recorded as Network failures that cleared on rerun."
+}
