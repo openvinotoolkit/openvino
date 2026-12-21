@@ -18,129 +18,94 @@
 namespace ov::frontend::onnx {
 template <>
 ov::Any Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        if (!m_decoder->has_attribute(name)) {
-            throw error::node::UnknownAttribute{this->get_name(), name};
-        }
-        auto attribute_value = m_decoder->get_attribute(name);
-        // We upcast decoder-provided floats here to align the behavior of OpExtension with the legacy approach and
-        // keep both code paths identical.
-        if (attribute_value.is<float>()) {
-            return static_cast<double>(attribute_value.as<float>());
-        } else if (attribute_value.is<std::vector<float>>()) {
-            const auto& float_values = attribute_value.as<std::vector<float>>();
-            std::vector<double> double_values;
-            double_values.reserve(float_values.size());
-            std::transform(float_values.begin(),
-                           float_values.end(),
-                           std::back_inserter(double_values),
-                           [](float v) -> double {
-                               return v;
-                           });
-            return double_values;
-        }
-        return attribute_value;
+    if (!m_decoder->has_attribute(name)) {
+        throw error::node::UnknownAttribute{this->get_name(), name};
     }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    auto attribute_value = m_decoder->get_attribute(name);
+    // Floats are upcast to double: this is the attribute type an OpExtension expects.
+    if (attribute_value.is<float>()) {
+        return static_cast<double>(attribute_value.as<float>());
+    } else if (attribute_value.is<std::vector<float>>()) {
+        const auto& float_values = attribute_value.as<std::vector<float>>();
+        std::vector<double> double_values;
+        double_values.reserve(float_values.size());
+        std::transform(float_values.begin(),
+                       float_values.end(),
+                       std::back_inserter(double_values),
+                       [](float v) -> double {
+                           return v;
+                       });
+        return double_values;
+    }
+    return attribute_value;
 }
 
 Node::Node(std::shared_ptr<const DecoderBaseOperation> decoder, TranslateSession* translate_session)
     : m_decoder(std::move(decoder)),
-      m_translate_session(translate_session) {}
+      m_translate_session(translate_session) {
+    FRONT_END_GENERAL_CHECK(m_decoder != nullptr, "Node requires an operation decoder");
+}
 
 ov::OutputVector Node::get_ov_inputs() const {
-    if (m_decoder != nullptr) {
-        ov::OutputVector result;
-        for (size_t idx = 0; idx < m_decoder->get_input_size(); ++idx) {
-            const std::string& name = m_decoder->get_input_tensor_name(idx);
-            if (!name.empty()) {
-                auto node = m_translate_session->lookup_tensor(name);
-                FRONT_END_GENERAL_CHECK(node.get_node() != nullptr);
-                result.push_back(node);
-            } else {
-                result.push_back(std::make_shared<NullNode>()->get_default_output());
-            }
+    ov::OutputVector result;
+    for (size_t idx = 0; idx < m_decoder->get_input_size(); ++idx) {
+        const std::string& name = m_decoder->get_input_tensor_name(idx);
+        if (!name.empty()) {
+            auto node = m_translate_session->lookup_tensor(name);
+            FRONT_END_GENERAL_CHECK(node.get_node() != nullptr);
+            result.push_back(node);
+        } else {
+            result.push_back(std::make_shared<NullNode>()->get_default_output());
         }
-        return result;
     }
-    FRONT_END_NOT_IMPLEMENTED(get_ov_inputs);
+    return result;
 }
 
 const std::string& Node::domain() const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_domain();
-    }
-    FRONT_END_NOT_IMPLEMENTED(domain);
+    return m_decoder->get_domain();
 }
 
 const std::string& Node::op_type() const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_op_type();
-    }
-    FRONT_END_NOT_IMPLEMENTED(op_type);
+    return m_decoder->get_op_type();
 }
 
 const std::string& Node::get_description() const {
-    if (m_decoder != nullptr) {
-        // Workaround
-        return m_decoder->get_output_tensor_name(0);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_description);
+    // Workaround
+    return m_decoder->get_output_tensor_name(0);
 }
 
 const std::string& Node::get_name() const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_name();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_name);
+    return m_decoder->get_name();
 }
 
 int64_t Node::opset_version() const {
-    if (m_decoder != nullptr) {
-        return static_cast<int64_t>(m_decoder->get_op_set());
-    }
-    FRONT_END_NOT_IMPLEMENTED(opset_version);
+    return static_cast<int64_t>(m_decoder->get_op_set());
 }
 
 const std::vector<std::reference_wrapper<const std::string>> Node::get_output_names() const {
-    if (m_decoder != nullptr) {
-        std::vector<std::reference_wrapper<const std::string>> names{};
-        names.reserve(m_decoder->get_output_size());
-        for (size_t idx = 0; idx < m_decoder->get_output_size(); ++idx) {
-            const auto& name = m_decoder->get_output_tensor_name(idx);
-            names.push_back(name);
-        }
-        return {names.begin(), names.end()};
+    std::vector<std::reference_wrapper<const std::string>> names{};
+    names.reserve(m_decoder->get_output_size());
+    for (size_t idx = 0; idx < m_decoder->get_output_size(); ++idx) {
+        const auto& name = m_decoder->get_output_tensor_name(idx);
+        names.push_back(name);
     }
-    FRONT_END_NOT_IMPLEMENTED(get_output_names);
+    return {names.begin(), names.end()};
 }
 
 const std::string& Node::input(int index) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_input_tensor_name(index);
-    }
-    FRONT_END_NOT_IMPLEMENTED(input);
+    return m_decoder->get_input_tensor_name(index);
 }
 
 std::size_t Node::get_inputs_size() const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_input_size();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_inputs_size);
+    return m_decoder->get_input_size();
 }
 
 const std::string& Node::output(int index) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_output_tensor_name(index);
-    }
-    FRONT_END_NOT_IMPLEMENTED(output);
+    return m_decoder->get_output_tensor_name(index);
 }
 
 std::size_t Node::get_outputs_size() const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_output_size();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_outputs_size);
+    return m_decoder->get_output_size();
 }
 
 ov::PartialShape Node::get_output_partial_shape(std::size_t index) const {
@@ -151,356 +116,263 @@ ov::PartialShape Node::get_output_partial_shape(std::size_t index) const {
 }
 
 bool Node::has_attribute(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->has_attribute(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(has_attribute);
+    return m_decoder->has_attribute(name);
 }
 
 ov::Any Node::get_attribute_any(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_any);
+    return m_decoder->get_attribute(name);
 }
 
 template <>
 float Node::get_attribute_value(const std::string& name, float default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name))
-            return m_decoder->get_attribute(name).as<float>();
-        else
-            return default_value;
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    if (m_decoder->has_attribute(name))
+        return m_decoder->get_attribute(name).as<float>();
+    else
+        return default_value;
 }
 
 template <>
 double Node::get_attribute_value(const std::string& name, double default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name))
-            return m_decoder->get_attribute(name).as<double>();
-        else
-            return default_value;
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    if (m_decoder->has_attribute(name))
+        return m_decoder->get_attribute(name).as<double>();
+    else
+        return default_value;
 }
 
 template <>
 std::int64_t Node::get_attribute_value(const std::string& name, std::int64_t default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name))
-            return m_decoder->get_attribute(name).as<std::int64_t>();
-        else
-            return default_value;
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    if (m_decoder->has_attribute(name))
+        return m_decoder->get_attribute(name).as<std::int64_t>();
+    else
+        return default_value;
 }
 
 template <>
 std::string Node::get_attribute_value(const std::string& name, std::string default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name))
-            return m_decoder->get_attribute(name).as<std::string>();
-        else
-            return default_value;
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    if (m_decoder->has_attribute(name))
+        return m_decoder->get_attribute(name).as<std::string>();
+    else
+        return default_value;
 }
 
 template <>
 Tensor Node::get_attribute_value(const std::string& name, Tensor default_value) const {
-    if (m_decoder != nullptr) {
-        // Non-applicable
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    // Non-applicable
 }
 
 template <>
 SparseTensor Node::get_attribute_value(const std::string& name, SparseTensor default_value) const {
-    if (m_decoder != nullptr) {
-        // Non-applicable
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    // Non-applicable
 }
 
 template <>
 std::vector<float> Node::get_attribute_value(const std::string& name, std::vector<float> default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name))
-            return m_decoder->get_attribute(name).as<std::vector<float>>();
-        else
-            return default_value;
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    if (m_decoder->has_attribute(name))
+        return m_decoder->get_attribute(name).as<std::vector<float>>();
+    else
+        return default_value;
 }
 
 template <>
 std::vector<double> Node::get_attribute_value(const std::string& name, std::vector<double> default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name))
-            return m_decoder->get_attribute(name).as<std::vector<double>>();
-        else
-            return default_value;
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    if (m_decoder->has_attribute(name))
+        return m_decoder->get_attribute(name).as<std::vector<double>>();
+    else
+        return default_value;
 }
 
 template <>
 std::vector<std::int64_t> Node::get_attribute_value(const std::string& name,
                                                     std::vector<std::int64_t> default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name))
-            return m_decoder->get_attribute(name).as<std::vector<std::int64_t>>();
-        else
-            return default_value;
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    if (m_decoder->has_attribute(name))
+        return m_decoder->get_attribute(name).as<std::vector<std::int64_t>>();
+    else
+        return default_value;
 }
 
 template <>
 std::vector<std::size_t> Node::get_attribute_value(const std::string& name,
                                                    std::vector<std::size_t> default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name)) {
-            auto ints = m_decoder->get_attribute(name).as<std::vector<std::int64_t>>();
-            return {ints.begin(), ints.end()};
-        } else {
-            return default_value;
-        }
+    if (m_decoder->has_attribute(name)) {
+        auto ints = m_decoder->get_attribute(name).as<std::vector<std::int64_t>>();
+        return {ints.begin(), ints.end()};
+    } else {
+        return default_value;
     }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
 }
 
 template <>
 std::vector<std::string> Node::get_attribute_value(const std::string& name,
                                                    std::vector<std::string> default_value) const {
-    if (m_decoder != nullptr) {
-        if (m_decoder->has_attribute(name))
-            return m_decoder->get_attribute(name).as<std::vector<std::string>>();
-        else
-            return default_value;
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    if (m_decoder->has_attribute(name))
+        return m_decoder->get_attribute(name).as<std::vector<std::string>>();
+    else
+        return default_value;
 }
 
 template <>
 std::vector<Tensor> Node::get_attribute_value(const std::string& name, std::vector<Tensor> default_value) const {
-    if (m_decoder != nullptr) {
-        // Non-applicable
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    // Non-applicable
 }
 
 template <>
 std::vector<SparseTensor> Node::get_attribute_value(const std::string& name,
                                                     std::vector<SparseTensor> default_value) const {
-    if (m_decoder != nullptr) {
-        // Non-applicable
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    // Non-applicable
 }
 
 template <>
 std::shared_ptr<ov::Model> Node::get_attribute_value(const std::string& name,
                                                      std::shared_ptr<ov::Model> default_value) const {
-    if (m_decoder != nullptr) {
-        if (!has_attribute(name)) {
-            return default_value;
-        }
-        return get_attribute_value<std::shared_ptr<ov::Model>>(name);
+    if (!has_attribute(name)) {
+        return default_value;
     }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return get_attribute_value<std::shared_ptr<ov::Model>>(name);
 }
 
 // Repeat the same for the non-default_value overloads:
 
 template <>
 float Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<float>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<float>();
 }
 
 template <>
 double Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<double>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<double>();
 }
 
 template <>
 std::int64_t Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<std::int64_t>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<std::int64_t>();
 }
 
 template <>
 std::size_t Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<std::size_t>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<std::size_t>();
 }
 
 template <>
 std::string Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<std::string>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<std::string>();
 }
 
 template <>
 Tensor Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        auto tensor_decoder = std::dynamic_pointer_cast<ov::frontend::onnx::DecoderBaseTensor>(
-            m_decoder->get_attribute(name).as<ov::frontend::onnx::DecoderBase::Ptr>());
-        const auto& tensor_meta_info = tensor_decoder->get_tensor_info();
-        auto input_model = m_translate_session ? m_translate_session->get_input_model() : nullptr;
-        FRONT_END_GENERAL_CHECK(input_model != nullptr, "InputModel is not available for tensor attributes");
-        auto tensor_place = std::make_shared<ov::frontend::onnx::TensorONNXPlace>(
-            *input_model,
-            tensor_meta_info.m_partial_shape,
-            tensor_meta_info.m_element_type,
-            std::vector<std::string>{*tensor_meta_info.m_tensor_name},
-            tensor_meta_info.m_tensor_data,
-            tensor_meta_info.m_tensor_data_size,
-            tensor_meta_info.m_tensor_data_any,
-            tensor_meta_info.m_external_location,
-            tensor_meta_info.m_is_raw);
-        return {tensor_place};
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    auto tensor_decoder = std::dynamic_pointer_cast<ov::frontend::onnx::DecoderBaseTensor>(
+        m_decoder->get_attribute(name).as<ov::frontend::onnx::DecoderBase::Ptr>());
+    const auto& tensor_meta_info = tensor_decoder->get_tensor_info();
+    auto input_model = m_translate_session ? m_translate_session->get_input_model() : nullptr;
+    FRONT_END_GENERAL_CHECK(input_model != nullptr, "InputModel is not available for tensor attributes");
+    auto tensor_place = std::make_shared<ov::frontend::onnx::TensorONNXPlace>(
+        *input_model,
+        tensor_meta_info.m_partial_shape,
+        tensor_meta_info.m_element_type,
+        std::vector<std::string>{*tensor_meta_info.m_tensor_name},
+        tensor_meta_info.m_tensor_data,
+        tensor_meta_info.m_tensor_data_size,
+        tensor_meta_info.m_tensor_data_any,
+        tensor_meta_info.m_external_location,
+        tensor_meta_info.m_is_raw);
+    return {tensor_place};
 }
 
 template <>
 SparseTensor Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        auto sparse_tensor_info = m_decoder->get_attribute(name).as<ov::frontend::onnx::SparseTensorInfo>();
-        FRONT_END_GENERAL_CHECK(sparse_tensor_info.m_indices && sparse_tensor_info.m_values,
-                                "Incomplete sparse tensors are not supported");
+    auto sparse_tensor_info = m_decoder->get_attribute(name).as<ov::frontend::onnx::SparseTensorInfo>();
+    FRONT_END_GENERAL_CHECK(sparse_tensor_info.m_indices && sparse_tensor_info.m_values,
+                            "Incomplete sparse tensors are not supported");
 
-        auto input_model = m_translate_session ? m_translate_session->get_input_model() : nullptr;
-        FRONT_END_GENERAL_CHECK(input_model != nullptr, "InputModel is not available for sparse tensor attributes");
+    auto input_model = m_translate_session ? m_translate_session->get_input_model() : nullptr;
+    FRONT_END_GENERAL_CHECK(input_model != nullptr, "InputModel is not available for sparse tensor attributes");
 
-        auto values_decoder =
-            std::dynamic_pointer_cast<ov::frontend::onnx::DecoderBaseTensor>(sparse_tensor_info.m_values);
-        const auto& values_meta_info = values_decoder->get_tensor_info();
-        auto values_place = std::make_shared<ov::frontend::onnx::TensorONNXPlace>(
-            *input_model,
-            values_meta_info.m_partial_shape,
-            values_meta_info.m_element_type,
-            std::vector<std::string>{*values_meta_info.m_tensor_name},
-            values_meta_info.m_tensor_data,
-            values_meta_info.m_tensor_data_size,
-            values_meta_info.m_tensor_data_any,
-            values_meta_info.m_external_location,
-            values_meta_info.m_is_raw);
+    auto values_decoder =
+        std::dynamic_pointer_cast<ov::frontend::onnx::DecoderBaseTensor>(sparse_tensor_info.m_values);
+    const auto& values_meta_info = values_decoder->get_tensor_info();
+    auto values_place = std::make_shared<ov::frontend::onnx::TensorONNXPlace>(
+        *input_model,
+        values_meta_info.m_partial_shape,
+        values_meta_info.m_element_type,
+        std::vector<std::string>{*values_meta_info.m_tensor_name},
+        values_meta_info.m_tensor_data,
+        values_meta_info.m_tensor_data_size,
+        values_meta_info.m_tensor_data_any,
+        values_meta_info.m_external_location,
+        values_meta_info.m_is_raw);
 
-        auto indices_decoder =
-            std::dynamic_pointer_cast<ov::frontend::onnx::DecoderBaseTensor>(sparse_tensor_info.m_indices);
-        const auto& indices_meta_info = indices_decoder->get_tensor_info();
-        auto indices_place = std::make_shared<ov::frontend::onnx::TensorONNXPlace>(
-            *input_model,
-            indices_meta_info.m_partial_shape,
-            indices_meta_info.m_element_type,
-            std::vector<std::string>{*indices_meta_info.m_tensor_name},
-            indices_meta_info.m_tensor_data,
-            indices_meta_info.m_tensor_data_size,
-            indices_meta_info.m_tensor_data_any,
-            indices_meta_info.m_external_location,
-            indices_meta_info.m_is_raw);
-        return {values_place, indices_place, sparse_tensor_info.m_partial_shape};
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    auto indices_decoder =
+        std::dynamic_pointer_cast<ov::frontend::onnx::DecoderBaseTensor>(sparse_tensor_info.m_indices);
+    const auto& indices_meta_info = indices_decoder->get_tensor_info();
+    auto indices_place = std::make_shared<ov::frontend::onnx::TensorONNXPlace>(
+        *input_model,
+        indices_meta_info.m_partial_shape,
+        indices_meta_info.m_element_type,
+        std::vector<std::string>{*indices_meta_info.m_tensor_name},
+        indices_meta_info.m_tensor_data,
+        indices_meta_info.m_tensor_data_size,
+        indices_meta_info.m_tensor_data_any,
+        indices_meta_info.m_external_location,
+        indices_meta_info.m_is_raw);
+    return {values_place, indices_place, sparse_tensor_info.m_partial_shape};
 }
 
 template <>
 std::vector<float> Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<std::vector<float>>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<std::vector<float>>();
 }
 
 template <>
 std::vector<double> Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<std::vector<double>>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<std::vector<double>>();
 }
 
 template <>
 std::vector<std::int64_t> Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<std::vector<std::int64_t>>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<std::vector<std::int64_t>>();
 }
 
 template <>
 std::vector<std::size_t> Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        auto ints = m_decoder->get_attribute(name).as<std::vector<std::int64_t>>();
-        return {ints.begin(), ints.end()};
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    auto ints = m_decoder->get_attribute(name).as<std::vector<std::int64_t>>();
+    return {ints.begin(), ints.end()};
 }
 
 template <>
 std::vector<std::string> Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return m_decoder->get_attribute(name).as<std::vector<std::string>>();
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    return m_decoder->get_attribute(name).as<std::vector<std::string>>();
 }
 
 template <>
 std::vector<Tensor> Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        // Non-applicable
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    // Non-applicable
 }
 
 template <>
 std::vector<SparseTensor> Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        // Non-applicable
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    // Non-applicable
 }
 
 template <>
 std::shared_ptr<ov::Model> Node::get_attribute_value(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        auto graph_iterator = m_decoder->get_attribute(name).as<const ov::frontend::onnx::GraphIterator::Ptr>();
-        FRONT_END_GENERAL_CHECK(graph_iterator != nullptr,
-                                "GraphIterator attribute is missing or of wrong type for attribute: " + name);
-        // GraphIteratorProto builds its decoders lazily inside reset(): a freshly constructed
-        // subgraph proto iterator has an empty decoder list, so reset() is required there. Other
-        // GraphIterator implementations (e.g. the ORT EP delegate) construct already positioned at
-        // their first node and build decoders on demand, so reset() is unnecessary for them; skip
-        // it to mirror the top-level EP flow in FrontEnd::load_impl(), which likewise never resets.
-        if (std::dynamic_pointer_cast<ov::frontend::onnx::GraphIteratorProto>(graph_iterator)) {
-            graph_iterator->reset();
-        }
-        auto parent_model = std::dynamic_pointer_cast<onnx::unify::InputModel>(m_translate_session->get_input_model());
-        FRONT_END_GENERAL_CHECK(parent_model != nullptr, "Parent model is expected to be of onnx InputModel type.");
-        auto input_model = std::make_shared<onnx::unify::InputModel>(graph_iterator, parent_model);
-        TranslateSession translate_session(input_model, m_translate_session, get_name());
-        std::shared_ptr<ov::Model> ov_model(nullptr);
-        translate_session.translate_graph(input_model, ov_model);
-        FRONT_END_GENERAL_CHECK(ov_model != nullptr, "Failed to translate ONNX model to OpenVINO model.");
-        return ov_model;
+    auto graph_iterator = m_decoder->get_attribute(name).as<const ov::frontend::onnx::GraphIterator::Ptr>();
+    FRONT_END_GENERAL_CHECK(graph_iterator != nullptr,
+                            "GraphIterator attribute is missing or of wrong type for attribute: " + name);
+    // GraphIteratorProto builds its decoders lazily inside reset(): a freshly constructed
+    // subgraph proto iterator has an empty decoder list, so reset() is required there. Other
+    // GraphIterator implementations (e.g. the ORT EP delegate) construct already positioned at
+    // their first node and build decoders on demand, so reset() is unnecessary for them; skip
+    // it to mirror the top-level EP flow in FrontEnd::load_impl(), which likewise never resets.
+    if (std::dynamic_pointer_cast<ov::frontend::onnx::GraphIteratorProto>(graph_iterator)) {
+        graph_iterator->reset();
     }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_value);
+    auto parent_model = std::dynamic_pointer_cast<onnx::unify::InputModel>(m_translate_session->get_input_model());
+    FRONT_END_GENERAL_CHECK(parent_model != nullptr, "Parent model is expected to be of onnx InputModel type.");
+    auto input_model = std::make_shared<onnx::unify::InputModel>(graph_iterator, parent_model);
+    TranslateSession translate_session(input_model, m_translate_session, get_name());
+    std::shared_ptr<ov::Model> ov_model(nullptr);
+    translate_session.translate_graph(input_model, ov_model);
+    FRONT_END_GENERAL_CHECK(ov_model != nullptr, "Failed to translate ONNX model to OpenVINO model.");
+    return ov_model;
 }
 
 // get_attribute_as_constant specializations
@@ -539,163 +411,115 @@ std::shared_ptr<ov::op::v0::Constant> Node::get_decoder_attribute_as_constant<st
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant<float>(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<float>(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<float>(name);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant(const std::string& name,
                                                                       float default_value) const {
-    if (m_decoder != nullptr) {
-        float value = default_value;
-        if (m_decoder->has_attribute(name)) {
-            value = m_decoder->get_attribute(name).as<float>();
-        }
-        return ov::op::v0::Constant::create(ov::element::f32, {}, {value});
+    float value = default_value;
+    if (m_decoder->has_attribute(name)) {
+        value = m_decoder->get_attribute(name).as<float>();
     }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return ov::op::v0::Constant::create(ov::element::f32, {}, {value});
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant(const std::string& name,
                                                                       float default_value,
                                                                       ov::element::Type type) const {
-    if (m_decoder != nullptr) {
-        float value = default_value;
-        if (m_decoder->has_attribute(name)) {
-            value = m_decoder->get_attribute(name).as<float>();
-        }
-        return ov::op::v0::Constant::create(type == ov::element::dynamic ? ov::element::f32 : type, {}, {value});
+    float value = default_value;
+    if (m_decoder->has_attribute(name)) {
+        value = m_decoder->get_attribute(name).as<float>();
     }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return ov::op::v0::Constant::create(type == ov::element::dynamic ? ov::element::f32 : type, {}, {value});
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant<float>(const std::string& name,
                                                                              ov::element::Type type) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<float>(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<float>(name);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant<double>(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<double>(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<double>(name);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant(const std::string& name,
                                                                       double default_value) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<double>(name, default_value);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<double>(name, default_value);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant(const std::string& name,
                                                                       double default_value,
                                                                       ov::element::Type type) const {
-    if (m_decoder != nullptr) {
-        double value = default_value;
-        if (m_decoder->has_attribute(name)) {
-            value = m_decoder->get_attribute(name).as<double>();
-        }
-        return ov::op::v0::Constant::create(type == ov::element::dynamic ? ov::element::f64 : type, {0}, {value});
+    double value = default_value;
+    if (m_decoder->has_attribute(name)) {
+        value = m_decoder->get_attribute(name).as<double>();
     }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return ov::op::v0::Constant::create(type == ov::element::dynamic ? ov::element::f64 : type, {0}, {value});
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant<double>(const std::string& name,
                                                                               ov::element::Type type) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<double>(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<double>(name);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant<int64_t>(const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<int64_t>(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<int64_t>(name);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant(const std::string& name,
                                                                       int64_t default_value) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<int64_t>(name, default_value);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<int64_t>(name, default_value);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant(const std::string& name,
                                                                       int64_t default_value,
                                                                       ov::element::Type type) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<int64_t>(name, default_value);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<int64_t>(name, default_value);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant<int64_t>(const std::string& name,
                                                                                ov::element::Type type) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<int64_t>(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<int64_t>(name);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant<std::vector<int64_t>>(
     const std::string& name) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<std::vector<int64_t>>(name);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<std::vector<int64_t>>(name);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant<std::vector<int64_t>>(
     const std::string& name,
     ov::element::Type type) const {
-    if (m_decoder != nullptr) {
-        auto value = m_decoder->get_attribute(name).as<std::vector<int64_t>>();
-        return ov::op::v0::Constant::create(type == ov::element::dynamic ? ov::element::i64 : type,
-                                            {value.size()},
-                                            value);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    auto value = m_decoder->get_attribute(name).as<std::vector<int64_t>>();
+    return ov::op::v0::Constant::create(type == ov::element::dynamic ? ov::element::i64 : type,
+                                        {value.size()},
+                                        value);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant(const std::string& name,
                                                                       std::vector<int64_t> default_value) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<std::vector<int64_t>>(name, default_value);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<std::vector<int64_t>>(name, default_value);
 }
 
 template <>
 std::shared_ptr<ov::op::v0::Constant> Node::get_attribute_as_constant(const std::string& name,
                                                                       std::vector<int64_t> default_value,
                                                                       ov::element::Type type) const {
-    if (m_decoder != nullptr) {
-        return get_decoder_attribute_as_constant<std::vector<int64_t>>(name, default_value);
-    }
-    FRONT_END_NOT_IMPLEMENTED(get_attribute_as_constant);
+    return get_decoder_attribute_as_constant<std::vector<int64_t>>(name, default_value);
 }
 
 }  // namespace ov::frontend::onnx
