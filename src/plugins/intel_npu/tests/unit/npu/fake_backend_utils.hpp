@@ -21,7 +21,7 @@ namespace ov::test::npu {
 
 // Hand written fakes of the backend interfaces: they have no call expectations, only canned values and a device lookup
 // like the real one.
-class FakeDevice final : public ::intel_npu::IDevice {
+class FakeDevice final : public ::intel_npu::IEngineDevice {
 public:
     static constexpr uint32_t kDeviceId = 0;
     static constexpr uint32_t kSubDevId = 3;
@@ -34,6 +34,15 @@ public:
         : _name(std::move(name)),
           _reportsMaxNumSlices(reportsMaxNumSlices) {}
 
+    void* getHandle() const override {
+        return nullptr;
+    }
+    std::shared_ptr<::intel_npu::IDriver> getDriver() const override {
+        return _driver;
+    }
+    void setDriver(std::shared_ptr<::intel_npu::IDriver> driver) {
+        _driver = std::move(driver);
+    }
     std::string getName() const override {
         return _name;
     }
@@ -52,7 +61,37 @@ public:
         return kSubDevId;
     }
     uint32_t getMaxNumSlices() const override {
-        return _reportsMaxNumSlices ? kMaxNumSlices : ::intel_npu::IDevice::getMaxNumSlices();
+        if (!_reportsMaxNumSlices) {
+            OPENVINO_THROW("Get MaxNumSlices is not supported");
+        }
+        return kMaxNumSlices;
+    }
+    ov::device::LUID getLUID() const override {
+        return {};
+    }
+    ov::device::PCIInfo getPciInfo() const override {
+        return {};
+    }
+    ov::device::Type getDeviceType() const override {
+        return ov::device::Type::INTEGRATED;
+    }
+    std::map<ov::element::Type, float> getGops() const override {
+        return {};
+    }
+    uint32_t getCommandQueueGroupOrdinal() const override {
+        return 0;
+    }
+    bool isExternalMemoryStandardAllocationSupported() const override {
+        return false;
+    }
+    bool isExternalMemoryFdWin32Supported() const override {
+        return false;
+    }
+    bool isLost() const override {
+        return false;
+    }
+    CompilerProperties getCompilerProperties() const override {
+        return {};
     }
     std::shared_ptr<::intel_npu::InferRequest> createInferRequest(
         const std::shared_ptr<const ::intel_npu::ICompiledModel>&,
@@ -70,6 +109,7 @@ public:
 private:
     std::string _name;
     bool _reportsMaxNumSlices;
+    std::shared_ptr<::intel_npu::IDriver> _driver;
 };
 
 struct FakeBackendOptions {
@@ -95,10 +135,10 @@ public:
         : _options(options),
           _devices(std::move(devices)) {}
 
-    const std::shared_ptr<::intel_npu::IDevice> getDevice() const override {
+    const std::shared_ptr<::intel_npu::IEngineDevice> getDevice() const override {
         return _devices.empty() ? nullptr : _devices.front();
     }
-    const std::shared_ptr<::intel_npu::IDevice> getDevice(const std::string& name) const override {
+    const std::shared_ptr<::intel_npu::IEngineDevice> getDevice(const std::string& name) const override {
         if (_devices.empty()) {
             return nullptr;
         }
@@ -145,6 +185,9 @@ public:
     }
     bool isContextExtSupported() const override {
         return _options.contextExtensionSupported;
+    }
+    bool isCommandQueueQosExtSupported() const override {
+        return false;
     }
     void updateInfo(const ov::AnyMap& properties) override {
         _updatedProperties = properties;

@@ -22,6 +22,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/average_pool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/batch_norm.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/bernoulli.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/bitshift.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/bitwise_and.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/bitwise_not.cpp
@@ -50,9 +51,11 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/gather_block_quantized.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/group_norm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/group_query_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/matmul_integer_to_float.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/matmulnbits.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/multi_head_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/pad.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/qlinear_activation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/qlinear_concat.cpp
@@ -121,6 +124,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/leaky_relu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/less.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/less_or_equal.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/loop.cpp
@@ -215,6 +219,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/stft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/sub.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/sum.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/swiglu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/swish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/tan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/tanh.cpp
@@ -263,6 +268,7 @@ set(ONNX_FRONTEND_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/conv_factory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/convpool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/dft.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/utils/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/norm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/onnx_internal.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/pooling_factory.cpp
@@ -304,6 +310,7 @@ set(ONNX_FRONTEND_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/conv_factory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/convpool.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/dft.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/utils/linear_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/norm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/onnx_internal.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/utils/pooling_factory.hpp

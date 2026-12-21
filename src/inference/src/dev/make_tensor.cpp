@@ -4,6 +4,7 @@
 
 #include "openvino/runtime/make_tensor.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -14,7 +15,7 @@
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
-#include "openvino/util/mmap_object.hpp"
+#include "openvino/util/memory.hpp"
 #ifdef PROXY_PLUGIN_ENABLED
 #    include "openvino/proxy/plugin.hpp"
 #endif
@@ -80,24 +81,26 @@ size_t compute_roi_offset(const std::shared_ptr<ITensor>& owner, const Coordinat
 }
 }  // namespace
 
-// Hints for the [offset, offset + size) range of a file mapping.
-class MappedRangeHints final : public util::IMemoryHints {
+// Hints relative to the [offset, offset + size) range of a buffer; the buffer ignores regions it can't act on.
+class BufferRangeHints final : public util::IMemoryHints {
 public:
-    MappedRangeHints(std::shared_ptr<MappedMemory> memory, size_t offset, size_t size)
-        : m_memory{std::move(memory)},
+    BufferRangeHints(std::shared_ptr<util::IBuffer> buffer, size_t offset, size_t size)
+        : m_buffer{std::move(buffer)},
           m_offset{offset},
           m_size{size} {}
 
-    void hint_evict() noexcept override {
-        m_memory->hint_evict(m_offset, m_size);
+    void hint_evict(size_t offset, size_t size) noexcept override {
+        const auto first = std::min(offset, m_size);
+        m_buffer->hint_evict(m_offset + first, std::min(size, m_size - first));
     }
 
-    util::PrefetchToken hint_prefetch() noexcept override {
-        return m_memory->hint_prefetch_async(m_offset, m_size);
+    util::PrefetchToken hint_prefetch(size_t offset, size_t size) noexcept override {
+        const auto first = std::min(offset, m_size);
+        return m_buffer->hint_prefetch(m_offset + first, std::min(size, m_size - first));
     }
 
 private:
-    std::shared_ptr<MappedMemory> m_memory;
+    std::shared_ptr<util::IBuffer> m_buffer;
     size_t m_offset;
     size_t m_size;
 };
@@ -791,11 +794,7 @@ std::shared_ptr<util::IMemoryHints> get_memory_hints(const ov::Tensor& tensor) {
     if (offset == 0 && size == buffer->size()) {
         return buffer;
     }
-    // shortcut: only file mappings give hints for a sub-range, add ranged hints to IMemoryHints if others need it.
-    if (auto mapping = std::dynamic_pointer_cast<MappedMemory>(buffer)) {
-        return std::make_shared<MappedRangeHints>(std::move(mapping), offset, size);
-    }
-    return nullptr;
+    return std::make_shared<BufferRangeHints>(buffer, offset, size);
 }
 
 }  // namespace ov

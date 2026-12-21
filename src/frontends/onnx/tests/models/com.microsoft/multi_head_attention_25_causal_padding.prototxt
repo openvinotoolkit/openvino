@@ -1,0 +1,51 @@
+ir_version: 10
+producer_name: "OpenVINO ONNX Frontend"
+graph {
+  node {
+    input: "query"
+    input: "key"
+    input: "value"
+    input: ""
+    input: "mask"
+    output: "output"
+    op_type: "MultiHeadAttention"
+    domain: "com.microsoft"
+    attribute { name: "num_heads" i: 1 type: INT }
+    attribute { name: "unidirectional" i: 1 type: INT }
+    attribute { name: "mask_filter_value" f: -1.0 type: FLOAT }
+  }
+  node {
+    input: "query"
+    input: "key"
+    input: "value"
+    input: ""
+    input: "mask"
+    output: "output_with_qk"
+    output: ""
+    output: ""
+    output: "qk_raw"
+    op_type: "MultiHeadAttention"
+    domain: "com.microsoft"
+    attribute { name: "num_heads" i: 1 type: INT }
+    attribute { name: "unidirectional" i: 1 type: INT }
+    attribute { name: "mask_filter_value" f: -1.0 type: FLOAT }
+  }
+  node {
+    input: "qk_raw"
+    input: "qk_floor"
+    output: "qk"
+    op_type: "Max"
+  }
+  name: "multi_head_attention_25_causal_padding"
+  initializer { name: "qk_floor" data_type: 1 float_data: -1000.0 }
+  input { name: "query" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 1 } } } } }
+  input { name: "key" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 1 } } } } }
+  input { name: "value" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 1 } } } } }
+  input { name: "mask" type { tensor_type { elem_type: 6 shape { dim { dim_value: 1 } dim { dim_value: 2 } } } } }
+  value_info { name: "qk_raw" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 2 } } } } }
+  output { name: "output" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 1 } } } } }
+  output { name: "output_with_qk" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 1 } } } } }
+  output { name: "qk" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 2 } } } } }
+}
+opset_import { version: 11 }
+opset_import { domain: "com.microsoft" version: 1 }

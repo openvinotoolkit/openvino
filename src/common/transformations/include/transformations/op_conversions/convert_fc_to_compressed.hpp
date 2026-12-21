@@ -8,6 +8,7 @@
 #include <tuple>
 #include <vector>
 
+#include "openvino/core/shape.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "ov_ops/fully_connected.hpp"
@@ -26,20 +27,21 @@ class ov::pass::ConvertFullyConnectedToFullyConnectedCompressed : public ov::pas
 public:
     OPENVINO_MATCHER_PASS_RTTI("ConvertFullyConnectedToFullyConnectedCompressed");
 
+    // Arguments: compressed op candidate, IC, OC, decompression group size along IC
     using SupportsPredicate =
         std::function<bool(const std::shared_ptr<ov::op::internal::FullyConnected>&, size_t, size_t, size_t)>;
 
     ConvertFullyConnectedToFullyConnectedCompressed(const std::vector<ov::element::Type>& supported_activation_types,
                                                     const std::vector<ov::element::Type>& supported_weights_types,
                                                     SupportsPredicate supports_config = nullptr,
-                                                    bool convert_u4zp_to_u8 = false);
+                                                    const ov::element::TypeVector& convert_zp_types_to_u8 = {});
 
     /**
      * @brief Processes compressed weights from a pattern block and prepares them for compressed operations.
      *
      * @param weights_block The CompressedWeightsBlock pattern containing the weight compression graph
      * @param pattern_map The pattern value map from the matcher containing matched nodes
-     * @param convert_u4zp_to_u8 Flag indicating whether to convert u4 zero points to u8
+     * @param convert_zp_types_to_u8 Zero point element types to convert to u8 (empty: keep every type)
      * @param has_transpose Flag indicating whether the weights require transpose operation
      * @param grouped Flag indicating whether the compression uses grouped quantization
      * @param batched_weights Flag indicating whether the weights have a batch dimension
@@ -50,9 +52,19 @@ public:
     static std::tuple<std::shared_ptr<ov::Node>, std::shared_ptr<ov::Node>, std::shared_ptr<ov::Node>>
     process_compressed_weights(const std::shared_ptr<ov::pass::pattern::op::CompressedWeightsBlock>& weights_block,
                                const ov::pass::pattern::PatternValueMap& pattern_map,
-                               bool convert_u4zp_to_u8,
+                               const ov::element::TypeVector& convert_zp_types_to_u8,
                                bool has_transpose,
                                bool grouped,
                                bool batched_weights,
                                std::vector<std::shared_ptr<ov::Node>>& result_nodes);
+
+    /**
+     * @brief Returns the decompression group size along IC of processed scales,
+     * i.e. IC divided by the last scale dimension: IC for per-tensor and per-OC, IC / n_groups for grouped,
+     * 1 for per-IC.
+     *
+     * @param ic Number of input channels
+     * @param processed_scale_shape Shape of the decompression scale returned by process_compressed_weights
+     */
+    static size_t get_ic_group_size(size_t ic, const ov::Shape& processed_scale_shape);
 };
