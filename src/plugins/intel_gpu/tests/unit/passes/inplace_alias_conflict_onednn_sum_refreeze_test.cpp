@@ -1384,12 +1384,18 @@ refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
         set_values(mem, v);
         t.add(data(id, mem));
     };
-    if (kind == "conv_int8_zero_points") {
+    if (kind == "conv_int8" || kind == "conv_int8_activation_zero_point" || kind == "conv_int8_zero_points") {
+        const bool with_azp = kind != "conv_int8";
+        const bool with_wzp = kind == "conv_int8_zero_points";
         t.add(reorder("in1_q", input_info("in1"), layout{in_shape, data_types::i8, format::bfyx}));
         add_i8("wW", ov::PartialShape{16, 16, 1, 1}, 0);
-        add_i8("wzp", ov::PartialShape{1, 1, 1, 1}, 1);
-        add_i8("azp", ov::PartialShape{1, 16, 1, 1}, 2);
-        t.add(convolution("W", input_info("in1_q"), "wW", "", "wzp", "azp", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false, data_types::f16));
+        if (with_wzp) {
+            add_i8("wzp", ov::PartialShape{1, 1, 1, 1}, 1);
+        }
+        if (with_azp) {
+            add_i8("azp", ov::PartialShape{1, 16, 1, 1}, 2);
+        }
+        t.add(convolution("W", input_info("in1_q"), "wW", "", with_wzp ? "wzp" : "", with_azp ? "azp" : "", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false, data_types::f16));
         g.forced.emplace("W", impl_desc(impl_types::onednn, format::b_fs_yx_fsv16));
         g.forced.emplace("X", impl_desc(impl_types::ocl, format::b_fs_yx_fsv16));
     } else if (kind == "deconv") {
@@ -1397,29 +1403,6 @@ refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
         t.add(deconvolution("W", input_info("in1"), "wW", ""));
         g.forced.emplace("W", impl_desc(impl_types::onednn, format::b_fs_yx_fsv16));
         g.forced.emplace("X", impl_desc(impl_types::ocl, format::b_fs_yx_fsv16));
-    } else if (kind == "fc_compressed") {
-        const ov::PartialShape fc_shape{32, 16};
-        const layout fc_l{fc_shape, data_types::f16, format::bfyx};
-        g.t = topology();
-        auto& t2 = g.t;
-        t2.add(input_layout("in1", fc_l));
-        t2.add(input_layout("in3", fc_l));
-        g.inputs = {{"in1", fc_l}, {"in3", fc_l}};
-        g.new_shape_infer = true;
-        t2.add(data("wX", make_fc_weights(eng, 16, 16, 1)));
-        t2.add(fully_connected("X", input_info("in3"), "wX"));
-        layout wl{ov::PartialShape{16, 16}, data_types::i8, format::bfyx};
-        auto wmem = eng.allocate_memory(wl);
-        std::vector<int8_t> wv(wl.count());
-        for (size_t i = 0; i < wv.size(); i++) {
-            wv[i] = static_cast<int8_t>(static_cast<int>((i * 5) % 9) - 4);
-        }
-        set_values(wmem, wv);
-        t2.add(data("wW", wmem));
-        t2.add(data("scale", make_f16(eng, ov::PartialShape{16, 1}, 0)));
-        t2.add(fully_connected("W", input_info("in1"), "wW", "", "scale", "", data_types::f16, 2, 2));
-        g.forced.emplace("X", impl_desc(impl_types::ocl));
-        g.forced.emplace("W", impl_desc(impl_types::onednn));
     } else if (kind == "gemm") {
         const layout a{ov::PartialShape{1, 1, 32, 16}, data_types::f16, format::bfyx};
         const layout b{ov::PartialShape{1, 1, 16, 16}, data_types::f16, format::bfyx};
@@ -1475,7 +1458,9 @@ void run_weights_primitive_downgrade_case(const std::string& kind) {
     }
     network net(prog);
     expect_inplace_consistent(*prog, &net, "W", dep, false, /*check_can_share=*/false);
-    expect_match(run_net(net, eng, g), run_reference(eng, g), kind + " downgrade");
+    // the program builder rewrites some primitives in the shared topology (a deconvolution is split), so the reference gets its own copy
+    const auto g_ref = weights_primitive_graph(eng, kind);
+    expect_match(run_net(net, eng, g), run_reference(eng, g_ref), kind + " downgrade");
 }
 }  // namespace
 
@@ -1484,9 +1469,14 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv
     run_weights_primitive_downgrade_case("conv_int8_zero_points");
 }
 
-TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_fc_compressed_weights) {
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8_activation_zero_point) {
     REFREEZE_SKIP_IF_NO_IMMAD();
-    run_weights_primitive_downgrade_case("fc_compressed");
+    run_weights_primitive_downgrade_case("conv_int8_activation_zero_point");
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("conv_int8");
 }
 
 TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_deconvolution) {
