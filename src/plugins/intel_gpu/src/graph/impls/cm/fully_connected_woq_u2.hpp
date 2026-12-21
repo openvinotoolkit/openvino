@@ -243,11 +243,11 @@ struct FullyConnectedWoqU2ImplementationManager : public ImplementationManager {
         const auto& config = node.get_program().get_config();
         const auto& info = engine.get_device_info();
 
-        if (!check_cm_jit_support(engine, config)) {
-            CM_FC_LOG_AND_RETURN_FALSE(node, "CM jit not supported on this device");
-        }
         if (info.arch != gpu_arch::xe2 && info.arch != gpu_arch::xe3) {
             CM_FC_LOG_AND_RETURN_FALSE(node, "unsupported arch (requires Xe2/Xe3)");
+        }
+        if (!check_cm_jit_support(engine, config)) {
+            CM_FC_LOG_AND_RETURN_FALSE(node, "CM jit not supported on this device");
         }
         // Deliberately not gated on config.get_use_cm(): that flag is a blanket switch for every CM
         // kernel (PA/SDPA/LSTM/FC); this impl dispatches on its own whenever all other checks below
@@ -259,7 +259,8 @@ struct FullyConnectedWoqU2ImplementationManager : public ImplementationManager {
     }
 
     static bool validate_base(const program_node& node, bool check_epilogue) {
-        return check_device(node) && validate_node(node, check_epilogue, true);
+        // check_device() JIT-builds a probe CM kernel on first use, so reject non-candidate FCs on the node first.
+        return validate_node(node, check_epilogue, true) && check_device(node);
     }
 
     static bool validate_node(const program_node& node, bool check_epilogue, bool check_dev_info = true) {
