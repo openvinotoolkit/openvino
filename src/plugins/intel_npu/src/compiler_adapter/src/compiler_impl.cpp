@@ -18,6 +18,7 @@
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/vcl/vcl_allocator.hpp"
 #include "intel_npu/utils/vcl/vcl_api.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "model_serializer.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/util/file_util.hpp"
@@ -25,7 +26,6 @@
 #include "vcl_error_utils.hpp"
 #include "vcl_version_utils.hpp"
 #include "weightless_utils.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
 

@@ -38,6 +38,10 @@ ov::Tensor tensor_from_const(const std::shared_ptr<ov::Node>& node);
 // we need to explicitly create a tensor which owns the memory during the execution.
 ov::Tensor copy_tensor_from_const(const std::shared_ptr<ov::Node>& node);
 
+// True if the constant is f16 and one of its values is subnormal: non-zero and below 2^-14 in magnitude.
+// False for a null or non-f16 constant.
+bool has_f16_subnormal(const std::shared_ptr<ov::op::v0::Constant>& constant);
+
 bool starts_with(const std::string& str, const std::string& prefix);
 
 // Case-insensitive substring search.
@@ -73,6 +77,11 @@ std::optional<size_t> find_single_dynamic_axis(const ov::PartialShape& shape);
 // True if `axis` is a plausible GQA KV-cache capacity axis for a rank-4 past_key/
 // past_value parameter: axis 2 ([N,H,S,E]) or axis 3 (--transpose_v's [N,H,E,S]).
 bool is_supported_kv_cache_capacity_axis(size_t axis, size_t rank);
+
+// Resets every GroupQueryAttention present_kv mode to AUTO and re-infers the model.
+// NPUW compiles static subgraphs that update the KV cache in place, so present keeps the past shape.
+// Returns true if any op changed.
+bool reset_gqa_present_kv_to_auto(const std::shared_ptr<ov::Model>& model);
 
 // Names of all RW entries of an ov::supported_properties list (of a compiled model or a plugin)
 std::unordered_set<std::string> mutable_properties(const std::vector<ov::PropertyName>& supported_properties);
