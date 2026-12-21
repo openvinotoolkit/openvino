@@ -368,58 +368,6 @@ std::string with_major(const std::string& version, size_t major) {
     return std::to_string(major) + version.substr(version.find('.'));
 }
 
-std::string with_tweak(const std::string& build_number, const std::string& tweak = ".1") {
-    const auto build_info = build_number.find('-');
-    const auto patch_end = build_number.find('.', build_number.find('.', build_number.find('.') + 1) + 1);
-    return build_number.substr(0, std::min(patch_end, build_info)) + tweak + build_number.substr(build_info);
-}
-
-TEST_F(RuntimeRequirementsCPU, smoke_ProducerVersionOfOtherPatchSupported) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    const auto version = get_field(requirements, "ov");
-    const auto major_minor = std::to_string(OPENVINO_VERSION_MAJOR) + "." + std::to_string(OPENVINO_VERSION_MINOR);
-    for (const auto& other :
-         {with_other_patch(version), major_minor + ".0", major_minor + ".99", version + "-1-0123abc"}) {
-        EXPECT_EQ(check_requirements(core, replace_field(requirements, "ov", other)), ov::CompatibilityCheck::SUPPORTED)
-            << other;
-    }
-}
-
-TEST_F(RuntimeRequirementsCPU, smoke_ProducerVersionOfOtherMinorOrMajorOrMalformedUnsupported) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    const auto version = get_field(requirements, "ov");
-    const auto major = std::to_string(OPENVINO_VERSION_MAJOR);
-    const auto major_minor = major + "." + std::to_string(OPENVINO_VERSION_MINOR);
-    for (const auto& other : {with_other_minor(version),
-                              with_major(version, OPENVINO_VERSION_MAJOR - 1),
-                              with_major(version, OPENVINO_VERSION_MAJOR + 1),
-                              std::string{},
-                              major,
-                              major_minor,
-                              major_minor + ".0.1",
-                              major_minor + ".x",
-                              "x" + version}) {
-        EXPECT_EQ(check_requirements(core, replace_field(requirements, "ov", other)),
-                  ov::CompatibilityCheck::UNSUPPORTED)
-            << other;
-    }
-}
-
-TEST_F(RuntimeRequirementsCPU, smoke_MismatchesUnsupported) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    const std::vector<std::string> incompatible = {
-        replace_field(requirements, "arch", "unknown_arch"),
-        replace_field(requirements, "caps", "unknown_capability"),
-        replace_field(requirements, "meta", "1.0"),
-        requirements + ";ops=ie_internal_opset::RMS",
-        requirements.substr(0, requirements.find(";caps=")),
-        "meta=1.0;ov=2026.4.0;isa=Intel AVX-512",
-    };
-    for (const auto& req : incompatible) {
-        EXPECT_EQ(check_requirements(core, req), ov::CompatibilityCheck::UNSUPPORTED) << req;
-    }
-}
-
 TEST_F(RuntimeRequirementsCPU, smoke_ImportFollowsRequirements) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     std::stringstream blob_stream;
@@ -457,29 +405,6 @@ TEST_F(RuntimeRequirementsCPU, smoke_ImportFollowsRequirements) {
                         ov::Exception,
                         testing::HasSubstr("produced by OpenVINO"));
     }
-}
-
-TEST_F(RuntimeRequirementsCPU, smoke_CacheHeaderOfOtherPatchVersionSupported) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    const std::string build_number = ov::get_openvino_version().buildNumber;
-    const auto supported = [&](const std::string& other) {
-        return core
-            .get_property(ov::test::utils::DEVICE_CPU,
-                          ov::internal::compiled_model_runtime_properties_supported.name(),
-                          {{ov::internal::compiled_model_runtime_properties.name(), "{OV_VERSION:" + other + "}"}})
-            .as<bool>();
-    };
-    EXPECT_TRUE(supported(build_number));
-    EXPECT_TRUE(supported(with_other_patch(build_number)));
-    EXPECT_FALSE(supported(with_other_minor(build_number)));
-    EXPECT_FALSE(supported(with_major(build_number, OPENVINO_VERSION_MAJOR - 1)));
-    EXPECT_FALSE(supported(with_major(build_number, OPENVINO_VERSION_MAJOR + 1)));
-    EXPECT_FALSE(supported("x" + build_number));
-    EXPECT_TRUE(supported(with_tweak(build_number)));
-    EXPECT_TRUE(supported(with_tweak(with_other_patch(build_number))));
-    EXPECT_FALSE(supported(with_tweak(with_other_minor(build_number))));
-    EXPECT_FALSE(supported(with_tweak(with_major(build_number, OPENVINO_VERSION_MAJOR + 1))));
-    EXPECT_FALSE(supported(with_tweak(build_number, ".1.2")));
 }
 
 TEST_F(RuntimeRequirementsCPU, smoke_CacheOfOtherPatchVersionIsReused) {

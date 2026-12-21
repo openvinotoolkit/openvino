@@ -91,7 +91,7 @@ std::vector<std::string> capabilities_missing_on_producer(const ov::Model& model
 
 /**
  * @brief Checks that an OpenVINO version (<major>.<minor>.<patch>, or a build number
- * <major>.<minor>.<patch>[.<tweak>]-<build info>) has the same major and minor version as the runtime.
+ * <major>.<minor>.<patch>[.<tweak>]-<build>-<build info>) has the same major and minor version as the runtime.
  */
 bool is_openvino_version_compatible(std::string_view version);
 

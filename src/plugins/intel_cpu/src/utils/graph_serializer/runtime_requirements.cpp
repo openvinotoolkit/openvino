@@ -38,6 +38,7 @@
 #include "openvino/core/version.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/opsets/opset.hpp"
+#include "openvino/util/ov_version.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "ov_ops/grouped_matmul_compressed.hpp"
@@ -468,41 +469,17 @@ std::string check_caps(const std::string& caps) {
 }  // namespace
 
 bool is_openvino_version_compatible(std::string_view version) {
-    const auto build_info = version.find('-');
-    const auto numbers = version.substr(0, build_info);
-    const auto is_number = [](std::string_view str) {
-        return !str.empty() && std::all_of(str.begin(), str.end(), [](char c) {
-            return c >= '0' && c <= '9';
-        });
-    };
-    std::string_view major;
-    std::string_view minor;
-    size_t count = 0;
-    for (size_t begin = 0;; ++count) {
-        const auto end = numbers.find('.', begin);
-        const auto number = numbers.substr(begin, end == std::string_view::npos ? end : end - begin);
-        if (!is_number(number)) {
-            return false;
-        }
-        if (count == 0) {
-            major = number;
-        } else if (count == 1) {
-            minor = number;
-        }
-        if (end == std::string_view::npos) {
-            break;
-        }
-        begin = end + 1;
-    }
-    // A build number (CI_BUILD_NUMBER) may have a fourth, tweak version number: <major>.<minor>.<patch>.<tweak>-<build>
-    const size_t max_count = build_info == std::string_view::npos ? 2 : 3;
-    if (count < 2 || count > max_count) {
+    try {
+        const ov::util::Version parsed(std::string(version).c_str());
+        // Internal operations stay compatible across patch versions of the same major and minor version. Developers
+        // must not break the compatibility of internal operations within a minor version: any incompatible change,
+        // including adding new internal operations, may only be introduced together with a minor or major version
+        // change.
+        return parsed.major == static_cast<size_t>(OPENVINO_VERSION_MAJOR) &&
+               parsed.minor == static_cast<size_t>(OPENVINO_VERSION_MINOR);
+    } catch (...) {
         return false;
     }
-    // Internal operations stay compatible across patch versions of the same major and minor version. Developers must
-    // not break the compatibility of internal operations within a minor version: any incompatible change, including
-    // adding new internal operations, may only be introduced together with a minor or major version change.
-    return major == std::to_string(OPENVINO_VERSION_MAJOR) && minor == std::to_string(OPENVINO_VERSION_MINOR);
 }
 
 std::string build_runtime_requirements(const std::shared_ptr<const ov::Model>& model, const Config& config) {
