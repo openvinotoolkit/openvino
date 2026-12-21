@@ -500,12 +500,10 @@ bool is_8bit(ov::element::Type dt) {
 }
 
 bool routed_weights_are_4bit(const RuntimeParams& params) {
-    for (const auto idx : {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2}) {
-        if (!is_4bit(params.get_input_layout(static_cast<size_t>(idx)).data_type)) {
-            return false;
-        }
-    }
-    return true;
+    constexpr std::array routed_weights = {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2};
+    return std::all_of(routed_weights.begin(), routed_weights.end(), [&](MOE3GemmInputIndex idx) {
+        return is_4bit(params.get_input_layout(static_cast<size_t>(idx)).data_type);
+    });
 }
 
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
