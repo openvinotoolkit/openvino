@@ -11,6 +11,7 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/primitives/primitive.hpp"
 #include "json_object.h"
+#include "primitive_type_base.h"
 #include "program_node.h"
 #include "vl_sdpa_inst.h"
 

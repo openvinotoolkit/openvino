@@ -4,13 +4,8 @@
 
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
 #include <limits>
 
-#include "openvino/core/core_visibility.hpp"
-#include "openvino/core/node.hpp"
-#include "openvino/core/node_vector.hpp"
 #include "openvino/op/op.hpp"
 
 namespace ov {

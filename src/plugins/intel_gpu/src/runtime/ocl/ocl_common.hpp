@@ -10,9 +10,6 @@
 #include <sstream>
 #include <string>
 
-#include "CL/cl.h"
-#include "CL/cl_platform.h"
-#include "CL/opencl.hpp"
 #include "intel_gpu/runtime/device_info.hpp"
 #include "ocl/ocl_device_detector.hpp"
 #include "ocl_wrapper.hpp"

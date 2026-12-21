@@ -9,11 +9,9 @@
 #include <memory>
 #include <vector>
 
-#include "CL/cl.h"
-#include "CL/cl_platform.h"
-#include "CL/opencl.hpp"
 #include "intel_gpu/runtime/event.hpp"
 #include "ocl_base_event.hpp"
+#include "ocl_common.hpp"
 
 namespace cldnn {
 namespace ocl {
