@@ -51,11 +51,13 @@ std::vector<layout> gated_residual_inst::calc_output_layouts(const gated_residua
                                                                               desc->hidden_size,
                                                                               desc->produce_write_gate,
                                                                               residual_layout.get_partial_shape());
+    const auto output_type = [&](size_t idx) {
+        return desc->output_data_types.size() > idx && desc->output_data_types[idx].has_value() ? desc->output_data_types[idx].value() : out_dt;
+    };
     std::vector<layout> output_layouts;
     output_layouts.emplace_back(shapes[0], out_dt, residual_layout.format);
-    if (shapes.size() > 1) {
-        const auto gate_dt = desc->output_data_types.size() > 1 && desc->output_data_types[1].has_value() ? desc->output_data_types[1].value() : out_dt;
-        output_layouts.emplace_back(shapes[1], gate_dt, residual_layout.format);
+    for (size_t i = 1; i < shapes.size(); ++i) {
+        output_layouts.emplace_back(shapes[i], output_type(i), residual_layout.format);
     }
 
     return output_layouts;
