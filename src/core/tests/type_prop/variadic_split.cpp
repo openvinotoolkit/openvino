@@ -11,6 +11,8 @@
 #include "openvino/op/shape_of.hpp"
 #include "sequence_generator.hpp"
 
+#include <limits>
+
 using namespace std;
 using namespace ov;
 using namespace testing;
@@ -151,6 +153,25 @@ TEST_P(VariadicSplitTest, symbol_propagation) {
     EXPECT_THAT(
         var_split->outputs(),
         Each(Property("Partial shape", &Output<Node>::get_partial_shape, ResultOf(get_shape_symbols, exp_symbols))));
+}
+
+TEST(VariadicSplitValidationTest, rejects_overflowing_split_lengths) {
+    const auto max = std::numeric_limits<int64_t>::max();
+    const auto data = make_shared<op::v0::Parameter>(element::f32, PartialShape{8});
+    const auto axis = make_shared<op::v0::Constant>(element::i64, Shape{}, 0);
+    const auto lengths = make_shared<op::v0::Constant>(
+        element::i64, Shape{3}, std::vector<int64_t>{max - 1, max - 1, 12});
+
+    EXPECT_THROW((static_cast<void>(make_shared<op::v1::VariadicSplit>(data, axis, lengths))), NodeValidationFailure);
+}
+
+TEST(VariadicSplitValidationTest, rejects_negative_inferred_split_length) {
+    const auto data = make_shared<op::v0::Parameter>(element::f32, PartialShape{8});
+    const auto axis = make_shared<op::v0::Constant>(element::i64, Shape{}, 0);
+    const auto lengths =
+        make_shared<op::v0::Constant>(element::i64, Shape{2}, std::vector<int64_t>{9, -1});
+
+    EXPECT_THROW((static_cast<void>(make_shared<op::v1::VariadicSplit>(data, axis, lengths))), NodeValidationFailure);
 }
 
 class VariadicSplitBoundTest : public VariadicSplitTest {

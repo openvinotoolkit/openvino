@@ -5,6 +5,7 @@
 #pragma once
 
 #include "openvino/core/validation_util.hpp"
+#include "openvino/util/math_util.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "utils.hpp"
 
@@ -70,14 +71,22 @@ std::vector<TRShape> shape_infer(const Node* op,
                                               i);
                         negative_one_idx = i;
                     } else {
-                        sum_of_splits += (*split_lengths)[i];
+                        int64_t new_sum = 0;
+                        NODE_VALIDATION_CHECK(op,
+                                              !ov::util::add_overflow(sum_of_splits, (*split_lengths)[i], new_sum),
+                                              "Sum of split lengths overflows int64_t.");
+                        sum_of_splits = new_sum;
                     }
                 }
                 const auto& dimension_at_axis = data_shape[axis];
 
                 if (negative_one_idx >= 0 && dimension_at_axis.is_static()) {
-                    (*split_lengths)[negative_one_idx] = dimension_at_axis.get_length() - sum_of_splits;
-                    sum_of_splits += (*split_lengths)[negative_one_idx];
+                    const auto axis_length = dimension_at_axis.get_length();
+                    NODE_VALIDATION_CHECK(op,
+                                          sum_of_splits <= axis_length,
+                                          "Sum of split lengths exceeds the chosen axis length.");
+                    (*split_lengths)[negative_one_idx] = axis_length - sum_of_splits;
+                    sum_of_splits = axis_length;
                 }
                 if (data_shape[axis].is_static()) {
                     NODE_VALIDATION_CHECK(op,
