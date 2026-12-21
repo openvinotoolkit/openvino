@@ -5,11 +5,13 @@
 #include <gtest/gtest.h>
 
 #include <behavior/compiled_model/import_export.hpp>
+#include <chrono>
 #include <openvino/runtime/intel_npu/properties.hpp>
 #include <sstream>
 
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
+#include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "openvino/opsets/opset6.hpp"
@@ -387,6 +389,42 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SetExportRawBlobOnPluginBatchedCompil
                     ov::Exception,
                     testing::HasSubstr("holds batch information that requires an HSM container to be exported"));
     ASSERT_FALSE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
+}
+
+// The OV cache stores whatever the plugin exports and feeds it back to the plugin's import. With both raw blob flags
+// set, the cache entry is a raw blob (no NPU metadata) and must be importable as such on the second compilation.
+TEST_P(OVCompiledGraphImportExportTestNPU, RawBlobExportImportWorksWithOVCaching) {
+    const auto testName = ::testing::UnitTest::GetInstance()->current_test_info()->name();
+    const auto timestamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    const std::string cacheDir =
+        "raw_blob_cache_" + std::to_string(std::hash<std::string>()(testName)) + "_" + std::to_string(timestamp);
+
+    // Removes the cache directory even if an assertion below fails
+    std::shared_ptr<void> cleanup(nullptr, [&cacheDir](void*) {
+        ov::test::utils::removeFilesWithExt<ov::test::opt::FORCE>(cacheDir, "blob");
+        ov::test::utils::removeDir(cacheDir);
+    });
+
+    {
+        ov::Core core;
+        core.set_property(ov::cache_dir(cacheDir));
+
+        auto config = configuration;
+        config.emplace(ov::intel_npu::export_raw_blob(true));
+        config.emplace(ov::intel_npu::import_raw_blob(true));
+
+        auto model = ov::test::utils::make_conv_pool_relu();
+
+        ov::CompiledModel compiledModel;
+        OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, config));  // writes the cache entry
+        ASSERT_FALSE(compiledModel.get_property(ov::loaded_from_cache));
+
+        OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, config));  // expect a cache hit
+        ASSERT_TRUE(compiledModel.get_property(ov::loaded_from_cache));
+
+        // The imported raw blob must still be usable
+        OV_ASSERT_NO_THROW(compiledModel.create_infer_request().infer());
+    }
 }
 
 TEST_P(OVCompiledGraphImportExportTestNPU, SameBlobAfterImportExport) {
