@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/add.hpp"
@@ -15,10 +16,12 @@
 #include "openvino/op/exp.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/greater.hpp"
+#include "openvino/op/if.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/mvn.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/random_uniform.hpp"
 #include "openvino/op/range.hpp"
@@ -32,6 +35,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/opsets/opset2_decl.hpp"
+#include "openvino/opsets/opset8_decl.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/convert_precision.hpp"
@@ -1562,3 +1566,234 @@ INSTANTIATE_TEST_SUITE_P(
                                   return make_shared<Model>(OutputVector{divide}, ParameterVector{input_1, input_2});
                               }}),
     MarkAndAlignSkipModelWithoutF32::getTestCaseName);
+
+namespace {
+
+struct MeanPoolingEncoderGraph {
+    std::shared_ptr<Model> model;
+    std::vector<std::shared_ptr<Node>> residual_adds;
+    std::vector<std::shared_ptr<Node>> norms;
+    std::shared_ptr<ReduceSum> numerator_sum;
+    std::shared_ptr<ReduceSum> denominator_sum;
+    std::shared_ptr<Multiply> hidden_mask_multiply;
+    std::shared_ptr<Divide> divide;
+    std::shared_ptr<Maximum> denominator_maximum;
+};
+
+struct EpsilonDenominator {
+    std::shared_ptr<Parameter> input;
+    std::shared_ptr<Add> add;
+};
+
+EpsilonDenominator make_epsilon_denominator() {
+    EpsilonDenominator denominator;
+    denominator.input = std::make_shared<Parameter>(element::f32, Shape{1, 4});
+    auto sum = std::make_shared<ReduceSum>(denominator.input, Constant::create(element::i64, Shape{1}, {1}), true);
+    denominator.add = std::make_shared<Add>(sum, Constant::create(element::f32, Shape{1}, {1.e-12f}));
+    return denominator;
+}
+
+MeanPoolingEncoderGraph make_mean_pooling_encoder(bool pre_norm) {
+    MeanPoolingEncoderGraph graph;
+    const auto input = std::make_shared<Parameter>(element::f32, Shape{1, 4});
+    std::shared_ptr<Node> hidden = input;
+    const auto axes = Constant::create(element::i64, Shape{1}, {1});
+    const auto gamma = Constant::create(element::f32, Shape{1, 4}, {1.f, 1.f, 1.f, 1.f});
+    const auto beta = Constant::create(element::f32, Shape{1, 4}, {0.f, 0.f, 0.f, 0.f});
+
+    for (size_t layer = 0; layer < 3; ++layer) {
+        std::shared_ptr<Node> norm;
+        std::shared_ptr<Node> affine;
+        std::shared_ptr<Node> residual;
+        if (pre_norm) {
+            norm = std::make_shared<op::v6::MVN>(hidden, axes, true, 1.e-5f, op::MVNEpsMode::INSIDE_SQRT);
+            auto scaled = std::make_shared<Multiply>(norm, gamma);
+            affine = std::make_shared<Add>(scaled, beta);
+            residual = std::make_shared<Add>(hidden, affine);
+            hidden = residual;
+        } else {
+            auto scaled = std::make_shared<Multiply>(hidden, gamma);
+            affine = std::make_shared<Add>(scaled, beta);
+            residual = std::make_shared<Add>(hidden, affine);
+            norm = std::make_shared<op::v6::MVN>(residual, axes, true, 1.e-5f, op::MVNEpsMode::INSIDE_SQRT);
+            hidden = norm;
+        }
+        graph.norms.push_back(norm);
+        graph.residual_adds.push_back(residual);
+    }
+
+    auto mask = std::make_shared<Parameter>(element::f32, Shape{1, 4});
+    graph.hidden_mask_multiply = std::make_shared<Multiply>(hidden, mask);
+    graph.numerator_sum = std::make_shared<ReduceSum>(graph.hidden_mask_multiply, axes, true);
+    graph.denominator_sum = std::make_shared<ReduceSum>(mask, axes, true);
+    auto epsilon = Constant::create(element::f32, Shape{1}, {1.e-12f});
+    graph.denominator_maximum = std::make_shared<Maximum>(graph.denominator_sum, epsilon);
+    graph.divide = std::make_shared<Divide>(graph.numerator_sum, graph.denominator_maximum);
+    graph.model = std::make_shared<Model>(OutputVector{graph.divide}, ParameterVector{input, mask});
+    return graph;
+}
+
+void expect_pooling_kept_and_encoder_unmarked(const MeanPoolingEncoderGraph& graph) {
+    for (const auto& add : graph.residual_adds) {
+        EXPECT_FALSE(is_conversion_disabled(add, element::f16));
+    }
+    for (const auto& norm : graph.norms) {
+        EXPECT_FALSE(is_conversion_disabled(norm, element::f16));
+    }
+    EXPECT_TRUE(is_conversion_disabled(graph.numerator_sum, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(graph.denominator_sum, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(graph.hidden_mask_multiply, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(graph.divide, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(graph.denominator_maximum, element::f16));
+}
+
+}  // namespace
+
+TEST(TransformationTests, MarkSugraphsToKeepInMixedPrecision_post_norm_mean_pooling_stops_at_hidden_edge) {
+    auto graph = make_mean_pooling_encoder(false);
+    pass::detail::mark_stop_propagate_up(graph.hidden_mask_multiply->input(0));
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.run_passes(graph.model);
+
+    expect_pooling_kept_and_encoder_unmarked(graph);
+    EXPECT_FALSE(pass::detail::is_stop_propagate_up(graph.hidden_mask_multiply->input(0)));
+}
+
+TEST(TransformationTests, MarkSugraphsToKeepInMixedPrecision_pre_norm_mean_pooling_stops_at_hidden_edge) {
+    auto graph = make_mean_pooling_encoder(true);
+    pass::detail::mark_stop_propagate_up(graph.hidden_mask_multiply->input(0));
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.run_passes(graph.model);
+
+    expect_pooling_kept_and_encoder_unmarked(graph);
+    EXPECT_FALSE(pass::detail::is_stop_propagate_up(graph.hidden_mask_multiply->input(0)));
+}
+
+TEST(TransformationTests, MarkSugraphsToKeepInMixedPrecision_untagged_div_with_eps_keeps_numerator_reduce_sum) {
+    auto input = std::make_shared<Parameter>(element::f32, Shape{1, 4});
+    auto numerator = std::make_shared<ReduceSum>(input, Constant::create(element::i64, Shape{1}, {1}), true);
+    const auto denominator = make_epsilon_denominator();
+    auto divide = std::make_shared<Divide>(numerator, denominator.add);
+    auto model = std::make_shared<Model>(OutputVector{divide}, ParameterVector{input, denominator.input});
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.run_passes(model);
+
+    EXPECT_TRUE(is_conversion_disabled(numerator, element::f16));
+}
+
+TEST(TransformationTests, MarkSugraphsToKeepInMixedPrecision_upward_stop_is_per_consumer_edge) {
+    auto input = std::make_shared<Parameter>(element::f32, Shape{1, 4});
+    auto producer = std::make_shared<ReduceSum>(input, Constant::create(element::i64, Shape{1}, {1}), true);
+    const auto denominator = make_epsilon_denominator();
+    auto stopped_consumer = std::make_shared<Divide>(producer, denominator.add);
+    auto flowing_consumer = std::make_shared<Divide>(producer, denominator.add);
+    auto model = std::make_shared<Model>(OutputVector{stopped_consumer, flowing_consumer},
+                                         ParameterVector{input, denominator.input});
+    pass::detail::mark_stop_propagate_up(stopped_consumer->input(0));
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.run_passes(model);
+
+    EXPECT_TRUE(is_conversion_disabled(producer, element::f16));
+
+    auto both_stopped_input = std::make_shared<Parameter>(element::f32, Shape{1, 4});
+    auto both_stopped_producer =
+        std::make_shared<ReduceSum>(both_stopped_input, Constant::create(element::i64, Shape{1}, {1}), true);
+    const auto both_stopped_denominator = make_epsilon_denominator();
+    auto both_stopped_first = std::make_shared<Divide>(both_stopped_producer, both_stopped_denominator.add);
+    auto both_stopped_second = std::make_shared<Divide>(both_stopped_producer, both_stopped_denominator.add);
+    auto both_stopped_model =
+        std::make_shared<Model>(OutputVector{both_stopped_first, both_stopped_second},
+                                ParameterVector{both_stopped_input, both_stopped_denominator.input});
+    pass::detail::mark_stop_propagate_up(both_stopped_first->input(0));
+    pass::detail::mark_stop_propagate_up(both_stopped_second->input(0));
+
+    pass::Manager both_stopped_manager;
+    both_stopped_manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    both_stopped_manager.run_passes(both_stopped_model);
+
+    EXPECT_FALSE(is_conversion_disabled(both_stopped_producer, element::f16));
+}
+
+TEST(TransformationTests, MarkSugraphsToKeepInMixedPrecision_upward_stop_respects_convert_edges) {
+    auto input = std::make_shared<Parameter>(element::f32, Shape{1, 4});
+    auto producer = std::make_shared<ReduceSum>(input, Constant::create(element::i64, Shape{1}, {1}), true);
+    auto convert = std::make_shared<Convert>(producer, element::f32);
+    const auto denominator = make_epsilon_denominator();
+    auto divide = std::make_shared<Divide>(convert, denominator.add);
+    auto model = std::make_shared<Model>(OutputVector{divide}, ParameterVector{input, denominator.input});
+    pass::detail::mark_stop_propagate_up(divide->input(0));
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.run_passes(model);
+
+    EXPECT_FALSE(is_conversion_disabled(convert, element::f16));
+    EXPECT_FALSE(is_conversion_disabled(producer, element::f16));
+
+    auto constant = Constant::create(element::f32, Shape{1, 4}, {1.f, 1.f, 1.f, 1.f});
+    auto constant_convert = std::make_shared<Convert>(constant, element::f32);
+    const auto constant_denominator = make_epsilon_denominator();
+    auto constant_divide = std::make_shared<Divide>(constant_convert, constant_denominator.add);
+    auto constant_model =
+        std::make_shared<Model>(OutputVector{constant_divide}, ParameterVector{constant_denominator.input});
+    pass::detail::mark_stop_propagate_up(constant_convert->input(0));
+
+    pass::Manager constant_manager;
+    constant_manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    constant_manager.run_passes(constant_model);
+
+    EXPECT_TRUE(is_conversion_disabled(constant_convert, element::f16));
+    EXPECT_FALSE(is_conversion_disabled(constant, element::f16));
+}
+
+TEST(TransformationTests, MarkSugraphsToKeepInMixedPrecision_cleans_up_stop_markers_recursively) {
+    auto main_input = std::make_shared<Parameter>(element::f32, Shape{1, 4});
+    auto then_input = std::make_shared<opset8::Parameter>(element::f32, Shape{1, 4});
+    auto then_add =
+        std::make_shared<Add>(then_input, Constant::create(element::f32, Shape{1, 4}, {1.f, 1.f, 1.f, 1.f}));
+    auto then_result = std::make_shared<op::v0::Result>(then_add);
+    auto then_body = std::make_shared<Model>(OutputVector{then_result}, ParameterVector{then_input});
+    auto else_input = std::make_shared<opset8::Parameter>(element::f32, Shape{1, 4});
+    auto else_add =
+        std::make_shared<Add>(else_input, Constant::create(element::f32, Shape{1, 4}, {1.f, 1.f, 1.f, 1.f}));
+    auto else_result = std::make_shared<op::v0::Result>(else_add);
+    auto else_body = std::make_shared<Model>(OutputVector{else_result}, ParameterVector{else_input});
+    auto condition = Constant::create(element::boolean, Shape{}, {true});
+    auto if_op = std::make_shared<opset8::If>(condition);
+    if_op->set_then_body(then_body);
+    if_op->set_else_body(else_body);
+    if_op->set_input(main_input, then_input, else_input);
+    if_op->set_output(then_result, else_result);
+    auto model = std::make_shared<Model>(OutputVector{if_op}, ParameterVector{main_input});
+    pass::detail::mark_stop_propagate_up(if_op->input(0));
+    pass::detail::mark_stop_propagate_up(then_add->input(0));
+    pass::detail::mark_stop_propagate_up(else_add->input(0));
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.run_passes(model);
+
+    for (const auto& node : model->get_ops()) {
+        for (const auto& input : node->inputs()) {
+            EXPECT_FALSE(pass::detail::is_stop_propagate_up(input));
+        }
+    }
+    for (const auto& node : then_body->get_ops()) {
+        for (const auto& input : node->inputs()) {
+            EXPECT_FALSE(pass::detail::is_stop_propagate_up(input));
+        }
+    }
+    for (const auto& node : else_body->get_ops()) {
+        for (const auto& input : node->inputs()) {
+            EXPECT_FALSE(pass::detail::is_stop_propagate_up(input));
+        }
+    }
+}
