@@ -216,13 +216,16 @@ std::shared_ptr<Node> make_native_fc(const std::shared_ptr<Node>& matmul,
         batch_axes = rank == 3 ? ov::op::v0::Constant::create(element::i64, Shape{1}, {0})
                                : ov::op::v0::Constant::create(element::i64, Shape{2}, {0, 1});
         activation = std::make_shared<ov::op::v0::Squeeze>(activation, batch_axes);
-    } else if (activation_shape.rank() == 4) {
+    } else if (activation_shape.rank().get_length() > 2) {
         const auto weights_shape = packed.get_shape();
         const auto shape = std::make_shared<ov::op::v3::ShapeOf>(activation);
         const auto index = [](int64_t value) {
             return ov::op::v0::Constant::create(element::i64, Shape{1}, {value});
         };
-        const auto prefix = std::make_shared<ov::op::v8::Slice>(shape, index(0), index(3), index(1));
+        const auto prefix = std::make_shared<ov::op::v8::Slice>(shape,
+                                       index(0),
+                                       index(activation_shape.rank().get_length() - 1),
+                                       index(1));
         restore_shape = std::make_shared<ov::op::v0::Concat>(
             OutputVector{prefix, index(static_cast<int64_t>(weights_shape.front()))}, 0);
         auto flat_shape = ov::op::v0::Constant::create(element::i64,
@@ -303,22 +306,14 @@ bool can_execute_native_gguf_weights(const Model& model, bool opencl_fp16, bool 
                 return false;
             }
             const auto max_rows = std::numeric_limits<int>::max() / std::max(weight_shape[0], weight_shape[1]);
-            if (activation.rank() == 2 || has_singleton_batch_prefix(activation)) {
-                const auto& rows = activation[activation.rank().get_length() - 2];
-                if (rows == Dimension(0) || static_cast<size_t>(rows.get_min_length()) > max_rows) {
+            size_t min_rows = 1;
+            for (size_t axis = 0; axis + 1 < activation.size(); ++axis) {
+                const auto& dimension = activation[axis];
+                const auto length = static_cast<size_t>(std::max<int64_t>(1, dimension.get_min_length()));
+                if (dimension == Dimension(0) || length > max_rows / min_rows) {
                     return false;
                 }
-            } else if (activation.rank() == 4 && activation.is_static()) {
-                size_t rows = 1;
-                for (size_t axis = 0; axis < 3; ++axis) {
-                    const auto length = static_cast<size_t>(activation[axis].get_length());
-                    if (length == 0 || length > max_rows / rows) {
-                        return false;
-                    }
-                    rows *= length;
-                }
-            } else {
-                return false;
+                min_rows *= length;
             }
         } else if (const auto gather = as_type_ptr<ov::op::v8::Gather>(node);
                    gather && is_type<GGUFFileWeight>(gather->get_input_node_shared_ptr(0))) {
@@ -333,7 +328,8 @@ bool can_execute_native_gguf_weights(const Model& model, bool opencl_fp16, bool 
 
 bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
                                bool shuffle_decode_weights,
-                               const cldnn::engine* fp16_prefill_engine) {
+                               const cldnn::engine* fp16_prefill_engine,
+                               bool allow_flattened_prefill) {
     if (get_gguf_weight_eligibility(*model) != GgufWeightEligibility::NativeCandidate) {
         return false;
     }
@@ -363,14 +359,18 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
                 const auto& shape = packed.get_shape();
                 const auto weight_type = packed.get_element_type();
                 const auto& rows = activation[activation.size() - 2];
-                const bool unbounded = rows.get_max_length() == -1;
+                const bool unbounded = std::any_of(activation.begin(), activation.end() - 1, [](const auto& dimension) {
+                    return dimension.get_max_length() == -1;
+                });
+                const bool flattened_prefill = allow_flattened_prefill && unbounded && activation.rank().get_length() > 2 &&
+                                               !has_singleton_batch_prefix(activation);
                 const bool shuffle_candidate = (weight_type == element::ggufq4k || weight_type == element::ggufq5k ||
                                                 weight_type == element::ggufq6k || weight_type == element::ggufq80) &&
-                                               (activation.rank() == 2 ||
+                                               (activation.rank() == 2 || flattened_prefill ||
                                                 (unbounded && has_singleton_batch_prefix(activation))) &&
                                                shape[1] % 256 == 0;
                 const auto max_rows = unbounded ? 2 : rows.get_max_length();
-                const bool shuffle_decode = shuffle_candidate && shuffle_decode_weights && rows == Dimension(1) &&
+                const bool shuffle_decode = shuffle_candidate && shuffle_decode_weights && !unbounded && rows == Dimension(1) &&
                                             shape[0] > 0 && shape[0] % 16 == 0 && shape[1] > 0 &&
                                             shape[0] <= std::numeric_limits<int>::max() / shape[1];
                 const bool shuffle_prefill = shuffle_candidate && max_rows > 1 && fp16_prefill_engine &&
@@ -388,7 +388,11 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model,
                         }
                         shuffled->get_rt_info()[gguf_shuffle_pending] = true;
                     }
-                    replacement = make_native_fc(consumer, shuffled, inverse_columns, true, shuffle_prefill);
+                    replacement = make_native_fc(consumer,
+                                                 shuffled,
+                                                 inverse_columns,
+                                                 !flattened_prefill,
+                                                 shuffle_prefill && !flattened_prefill);
                 } else {
                     replacement = make_native_fc(consumer, packed, inverse_columns,
                                                  !unbounded && (shuffle_decode_weights || fp16_prefill_engine));

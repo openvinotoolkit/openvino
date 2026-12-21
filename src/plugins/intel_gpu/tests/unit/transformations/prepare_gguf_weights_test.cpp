@@ -222,13 +222,15 @@ TEST(PrepareGGUFWeights, ExecutionGateMatchesCurrentFcAndGatherSupport) {
         *make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 1, 256}), true, true));
     EXPECT_TRUE(can_execute_native_gguf_weights(
         *make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {-1, 256}), true, true));
+    EXPECT_TRUE(can_execute_native_gguf_weights(
+        *make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {-1, 1, 3, 256}), true, true));
+    EXPECT_TRUE(can_execute_native_gguf_weights(
+        *make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {2, 1, 256}), true, true));
     for (const auto& unsupported : {make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {0, 256}),
                                    make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {0, 1, 3, 256}),
                                    make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {32768, 32768, 3, 256}),
-                                   make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, {-1, 1, 3, 256}),
                                    make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 0, 256}),
-                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 1, 0, 256}),
-                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {2, 1, 256})}) {
+                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 1, 0, 256})}) {
         EXPECT_EQ(get_gguf_weight_eligibility(*unsupported), GgufWeightEligibility::NativeCandidate);
         EXPECT_FALSE(can_execute_native_gguf_weights(*unsupported, true, true));
     }
@@ -438,9 +440,21 @@ TEST(PrepareGGUFWeights, GpuCompileAndQueryPreserveCompatibility) {
     if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
         GTEST_SKIP() << "No OpenVINO GPU device";
     }
+    const auto& engine = ::tests::get_test_engine();
+    const auto& device = engine.get_device_info();
+    const bool native_enabled = engine.runtime_type() == cldnn::runtime_types::ocl && device.gfx_ver.major == 30 &&
+                                device.supports_fp16 && device.supports_immad && device.supports_intel_required_subgroup_size;
+    const auto has_native_kernel = [](const auto& profile, const char* kernel) {
+        return std::any_of(profile.begin(), profile.end(), [kernel](const auto& entry) {
+            return entry.status == ProfilingInfo::Status::EXECUTED && entry.exec_type.find(kernel) != std::string::npos;
+        });
+    };
     for (const int64_t axis : {0, 1}) {
         SCOPED_TRACE(axis);
         const auto model = make_model(axis);
+        const auto indices = std::make_shared<ov::op::v0::Parameter>(element::i32, PartialShape{1});
+        model->get_results()[1]->get_input_node_shared_ptr(0)->input(1).replace_source_output(indices->output(0));
+        model->add_parameters({indices});
         model->set_rt_info(Types{gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0}, "quantized_types");
         const auto original = model->get_ordered_ops();
         const auto supported = core.query_model(model, "GPU");
@@ -449,16 +463,29 @@ TEST(PrepareGGUFWeights, GpuCompileAndQueryPreserveCompatibility) {
 
         const auto compatible = model->clone();
         ASSERT_TRUE(pass::ConvertGGUFFileWeights().run_on_model(compatible));
-        auto actual = core.compile_model(model, "GPU").create_infer_request();
-        auto expected = core.compile_model(compatible, "GPU").create_infer_request();
+        auto actual = core.compile_model(model, "GPU", ov::enable_profiling(true)).create_infer_request();
+        auto expected = core.compile_model(compatible, "GPU", ov::enable_profiling(true)).create_infer_request();
         EXPECT_EQ(model->get_ordered_ops(), original);
 
         Tensor input(element::f32, {1, 256});
         std::fill_n(input.data<float>(), input.get_size(), 1.f);
-        actual.set_input_tensor(input);
-        expected.set_input_tensor(input);
+        Tensor index_input(element::i32, {1});
+        index_input.data<int32_t>()[0] = 0;
+        actual.set_input_tensor(0, input);
+        actual.set_input_tensor(1, index_input);
+        expected.set_input_tensor(0, input);
+        expected.set_input_tensor(1, index_input);
         actual.infer();
         expected.infer();
+        const auto actual_profile = actual.get_profiling_info();
+        const auto compatible_profile = expected.get_profiling_info();
+        EXPECT_FALSE(actual_profile.empty());
+        EXPECT_FALSE(compatible_profile.empty());
+        for (const auto* kernel : {"fc_gguf", "gather_gguf"}) {
+            SCOPED_TRACE(kernel);
+            EXPECT_EQ(has_native_kernel(actual_profile, kernel), native_enabled && axis == 0);
+            EXPECT_FALSE(has_native_kernel(compatible_profile, kernel));
+        }
         for (size_t port = 0; port < model->get_output_size(); ++port) {
             const auto output = actual.get_output_tensor(port);
             const auto reference = expected.get_output_tensor(port);
@@ -725,6 +752,11 @@ void check_native_k_quant_fc(element::Type weight_type,
     const auto weights = make_k_quant_weights(weight_type, gguf_type, block_bytes, {channels, width});
     std::vector<Dimension> dimensions(rank - 2, Dimension(1));
     dimensions.insert(dimensions.end(), {dynamic ? Dimension(test_empty_rows ? 0 : 1, -1) : Dimension(3), width});
+    if (dynamic && rank == 3) {
+        dimensions.front() = Dimension(2);
+    } else if (dynamic && rank == 4 && !test_empty_rows) {
+        dimensions.front() = Dimension(1, -1);
+    }
     const auto activation_shape = !dynamic && rank == 4 ? PartialShape{2, 2, 3, width} : PartialShape(dimensions);
     const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, activation_shape);
     const auto projection = std::make_shared<ov::op::v0::MatMul>(activation, weights.packed, false, true);
@@ -744,6 +776,12 @@ void check_native_k_quant_fc(element::Type weight_type,
         for (const auto rows : sequence) {
             Shape shape(rank - 2, 1);
             shape.insert(shape.end(), {rows, width});
+            if (rank == 3) {
+                shape.front() = 2;
+            } else if (rank == 4 && !test_empty_rows) {
+                shape.front() = rows;
+                shape[2] = rows == 5 ? 2 : 1;
+            }
             input_shapes.push_back(shape);
         }
     } else {
@@ -1088,6 +1126,59 @@ TEST(PrepareGGUFWeights, NativeQ80DynamicPrefillSwitchesShuffledStages) {
         ASSERT_NO_FATAL_FAILURE(check_dynamic_shuffled_stages(element::ggufq80, gguf::GGUF_TYPE_Q8_0, 34, "q8_0", channels));
         if (::testing::Test::IsSkipped())
             return;
+    }
+}
+
+TEST(PrepareGGUFWeights, GpuCompileDynamicFlattenedProjectionUsesShuffledWeights) {
+    auto& engine = ::tests::get_test_engine();
+    const auto& device = engine.get_device_info();
+    constexpr size_t width = 512;
+    constexpr size_t channels = 128;
+    if (device.gfx_ver.major != 30 || !device.supports_intel_subgroups || !device.supports_intel_subgroups_short ||
+        !ocl::can_execute_gguf_prefill(engine, 65, channels, width)) {
+        GTEST_SKIP() << "Requires Xe3 FP16 GGUF prefill and shuffled decode";
+    }
+
+    const auto weights = make_k_quant_weights(element::ggufq4k, gguf::GGUF_TYPE_Q4_K, 144, {channels, width});
+    auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{-1, 1, 1, width});
+    auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights.packed, false, true);
+    auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{input});
+    model->set_rt_info(Types{gguf::GGUF_TYPE_Q4_K}, "quantized_types");
+    Core core;
+    auto request = core.compile_model(model, "GPU", enable_profiling(true), ov::hint::inference_precision(element::f16))
+                       .create_infer_request();
+    size_t input_seed = 0;
+    for (const size_t rows : {1, 65, 1}) {
+        SCOPED_TRACE(rows);
+        Tensor activation(element::f32, {rows, 1, 1, width});
+        auto* values = activation.data<float>();
+        for (size_t index = 0; index < activation.get_size(); ++index) {
+            values[index] = 0.25f * (static_cast<int>((index + input_seed) % 23) - 11);
+        }
+        ++input_seed;
+        request.set_input_tensor(activation);
+        request.infer();
+        const auto profile = request.get_profiling_info();
+        std::string implementations;
+        for (const auto& entry : profile) {
+            implementations += entry.node_name + ": " + entry.exec_type + "\n";
+        }
+        EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
+            return entry.status == ProfilingInfo::Status::EXECUTED && entry.exec_type.starts_with("fc_gguf_q4k_dynamic__");
+        })) << implementations;
+        const auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_element_type(), element::f32);
+        ASSERT_EQ(output.get_shape(), (Shape{rows, 1, 1, channels}));
+        for (size_t row = 0; row < rows; ++row) {
+            for (size_t channel = 0; channel < channels; ++channel) {
+                float dot = 0.f;
+                for (size_t index = 0; index < width; ++index) {
+                    const auto weight = weights.dense[channel * width + index];
+                    dot += values[row * width + index] * (rows == 1 ? weight : static_cast<float>(ov::float16(weight)));
+                }
+                EXPECT_EQ(output.data<const float>()[row * channels + channel], static_cast<float>(ov::float16(dot)));
+            }
+        }
     }
 }
 
