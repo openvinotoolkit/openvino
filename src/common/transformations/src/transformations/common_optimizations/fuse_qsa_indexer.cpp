@@ -338,6 +338,17 @@ std::shared_ptr<Indexer> fuse_qsa_indexer_query_rope(const std::shared_ptr<Index
     return fused;
 }
 
+// The mixed precision markup of ConvertPrecision keeps a precision sensitive RMSNorm of an f16 model in f32 and widens
+// its input. While only data movement ops follow the widening Convert, the input holds f16 values and narrows exactly.
+bool is_widened_f16(ov::Output<ov::Node> data) {
+    while (ov::is_type_any_of<v1::Reshape, v1::Transpose, v1::VariadicSplit, v0::Squeeze, v0::Unsqueeze>(
+        data.get_node())) {
+        data = data.get_node()->input_value(0);
+    }
+    return ov::is_type<v0::Convert>(data.get_node()) && data.get_element_type() == element::f32 &&
+           data.get_node()->get_input_element_type(0) == element::f16;
+}
+
 }  // namespace
 
 template <class Indexer>
@@ -522,7 +533,9 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     const auto p_rms_non_affine =
         wrap_type<op_internal::RMS>({any_input()}, keeps_precision, {{"axis", -1}, {"elementwise_affine", false}});
     const auto p_rms = p_rms_affine | p_rms_non_affine;
-    const auto p_query_reshape = optional<v1::Reshape>({p_rms, any_input()}, rank_equals(2));
+    // The Convert that narrows an RMS kept in f32 by the mixed precision markup of an f16 model.
+    const auto p_narrowed_rms = optional<v0::Convert>({p_rms}, type_matches(element::f16));
+    const auto p_query_reshape = optional<v1::Reshape>({p_narrowed_rms, any_input()}, rank_equals(2));
     OutputVector pattern_inputs(In::COUNT);
     for (auto& input : pattern_inputs) {
         input = any_input();
@@ -539,24 +552,35 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
         OPENVINO_ASSERT(rms, "FuseQSAIndexerQueryNorm: expected RMS");
         // The indexer normalizes each head separately; an RMS spanning several heads is not equivalent.
         const auto head_dim = Dimension(static_cast<int64_t>(config.indexer_head_dim));
+        const bool kept_in_f32 = pattern_map.count(p_narrowed_rms) != 0;
         if (rms->get_epsilon() != config.epsilon || rms->get_output_partial_shape(0)[-1] != head_dim ||
-            transformation_callback(indexer)) {
+            (kept_in_f32 && !is_widened_f16(rms->input_value(0))) || transformation_callback(indexer)) {
             return false;
         }
         config.query_norm = true;
         auto inputs = indexer->input_values();
         NodeRegistry rg;
         NodeVector sources{rms, indexer};
+        auto query = rms->input_value(0);
+        if (kept_in_f32) {
+            // QSAIndexer accumulates its norm in f32 with the f32 epsilon as well, so it takes the f16 query.
+            query = ov::is_type<v0::Convert>(query.get_node()) ? query.get_node()->input_value(0)
+                                                               : rg.make<v0::Convert>(query, element::f16)->output(0);
+            sources.push_back(pattern_map.at(p_narrowed_rms).get_node_shared_ptr());
+        }
         if (pattern_map.count(p_query_reshape)) {
             const auto query_reshape = pattern_map.at(p_query_reshape).get_node_shared_ptr();
             inputs[In::INDEX_QUERY] =
-                rg.add(query_reshape->clone_with_new_inputs({rms->input_value(0), query_reshape->input_value(1)}));
+                rg.add(query_reshape->clone_with_new_inputs({query, query_reshape->input_value(1)}));
             sources.push_back(query_reshape);
         } else {
-            inputs[In::INDEX_QUERY] = rms->input_value(0);
+            inputs[In::INDEX_QUERY] = query;
         }
         if (pattern_map.count(p_gamma)) {
             auto gamma = pattern_map.at(p_gamma);
+            if (kept_in_f32) {
+                gamma = rg.add(ov::op::util::make_try_fold<v0::Convert>(gamma, element::f16));
+            }
             if (gamma.get_partial_shape().size() > 1) {
                 const auto shape =
                     rg.make<v0::Constant>(element::i64,

@@ -115,6 +115,12 @@ public:
  * non-affine RMS and affine RMS with matching gamma precision and shape [D] or [1,...,1,D] are supported;
  * affine gamma is flattened to [D] as q_norm_weight.
  * It is fused while query_norm is disabled, regardless of query_rope.
+ * Under f16 inference, the mixed precision markup of ConvertPrecision keeps an RMS with a small epsilon in f32:
+ *
+ *   x ─► Convert(f32) ─► [Reshape, ...] ─► RMS ─► Convert(f16) ─► QSAIndexer
+ *
+ * This RMS is fused with its unrounded epsilon when only data movement ops follow the widening Convert: the query
+ * then holds f16 values, and QSAIndexer accumulates the norm in f32 as the RMS does. Its gamma is converted to f16.
  * The PagedQSAIndexer specialization requires the layout adapters produced by PagedQSAIndexerFusion.
  * It matches RMS before the query's [B, L, H, D] -> [B * L, H * D] Reshape. The RMS axis
  * must be static and equal to indexer_head_dim, so a norm across flattened heads remains outside the indexer.
