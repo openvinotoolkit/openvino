@@ -151,6 +151,7 @@ private:
     std::shared_ptr<TensorONNXPlace> register_tensor_place(const std::shared_ptr<TensorONNXPlace>& tensor_place);
     std::shared_ptr<TensorONNXPlace> find_tensor_place(const TensorMetaInfo& tensor_meta_info) const;
     std::shared_ptr<TensorONNXPlace> ensure_tensor_place(const TensorMetaInfo& tensor_meta_info);
+    std::shared_ptr<TensorPlace> input_or_initializer_of(const ov::frontend::Place::Ptr& place) const;
     void connect_inputs(const std::shared_ptr<OpPlace>& op_place, const std::shared_ptr<DecoderBaseOperation>& decoder);
     void connect_outputs(const std::shared_ptr<OpPlace>& op_place,
                          const std::shared_ptr<DecoderBaseOperation>& decoder);
@@ -458,6 +459,12 @@ std::shared_ptr<TensorPlace> tensor_of(const ov::frontend::Place::Ptr& place) {
     return castToTensorPlace(place);
 }
 
+bool is_initializer(const std::shared_ptr<TensorPlace>& tensor) {
+    const auto onnx_tensor = std::dynamic_pointer_cast<TensorONNXPlace>(tensor);
+    return onnx_tensor && (onnx_tensor->get_data() != nullptr || onnx_tensor->get_data_location() != nullptr ||
+                           !onnx_tensor->get_data_any().empty());
+}
+
 std::shared_ptr<OpPlace> castToOpPlace(const ov::frontend::Place::Ptr& place) {
     if (auto var_place = std::dynamic_pointer_cast<OpPlace>(place)) {
         return var_place;
@@ -465,8 +472,21 @@ std::shared_ptr<OpPlace> castToOpPlace(const ov::frontend::Place::Ptr& place) {
     FRONT_END_GENERAL_CHECK(false, "Cannot cast this Place to TensorPlace.");
 }
 
+// Shape and type of a place reach the converted model only for model inputs and initializers.
+std::shared_ptr<TensorPlace> InputModel::InputModelONNXImpl::input_or_initializer_of(
+    const ov::frontend::Place::Ptr& place) const {
+    const auto tensor = tensor_of(place);
+    const bool is_model_input = std::any_of(m_inputs.begin(), m_inputs.end(), [&tensor](const auto& input) {
+        return input == tensor;
+    });
+    FRONT_END_GENERAL_CHECK(is_model_input || is_initializer(tensor),
+                            "Shape and element type cannot be set: the tensor is neither a model input nor an "
+                            "initializer.");
+    return tensor;
+}
+
 void InputModel::InputModelONNXImpl::set_partial_shape(ov::frontend::Place::Ptr place, const PartialShape& shape) {
-    tensor_of(place)->set_partial_shape(shape);
+    input_or_initializer_of(place)->set_partial_shape(shape);
 }
 
 ov::PartialShape InputModel::InputModelONNXImpl::get_partial_shape(ov::frontend::Place::Ptr place) const {
@@ -474,7 +494,7 @@ ov::PartialShape InputModel::InputModelONNXImpl::get_partial_shape(ov::frontend:
 }
 
 void InputModel::InputModelONNXImpl::set_element_type(ov::frontend::Place::Ptr place, const element::Type& type) {
-    tensor_of(place)->set_element_type(type);
+    input_or_initializer_of(place)->set_element_type(type);
 }
 
 ov::element::Type InputModel::InputModelONNXImpl::get_element_type(ov::frontend::Place::Ptr place) const {
@@ -550,12 +570,8 @@ void InputModel::InputModelONNXImpl::set_name_for_dimension(const Place::Ptr& pl
                                                             size_t shape_dim_index,
                                                             const std::string& dim_name) {
     OPENVINO_ASSERT(!dim_name.empty(), "Dimension name must not be empty.");
-    const auto tensor = tensor_of(place);
-    const auto onnx_tensor = std::dynamic_pointer_cast<TensorONNXPlace>(tensor);
-    const bool is_initializer = onnx_tensor && (onnx_tensor->get_data() != nullptr ||
-                                                onnx_tensor->get_data_location() != nullptr ||
-                                                !onnx_tensor->get_data_any().empty());
-    OPENVINO_ASSERT(!is_initializer, "ONNX initializer shape dimension cannot be dynamic.");
+    const auto tensor = input_or_initializer_of(place);
+    OPENVINO_ASSERT(!is_initializer(tensor), "ONNX initializer shape dimension cannot be dynamic.");
 
     // The name is not kept: a named dimension of an ONNX model is a dynamic dimension of the converted model.
     const auto& shape = tensor->get_partial_shape();
@@ -563,6 +579,7 @@ void InputModel::InputModelONNXImpl::set_name_for_dimension(const Place::Ptr& pl
     if (shape.rank().is_static()) {
         dims.assign(shape.begin(), shape.end());
     }
+    OPENVINO_ASSERT(shape_dim_index < dims.max_size(), "Dimension index is out of range: ", shape_dim_index);
     if (dims.size() <= shape_dim_index) {
         dims.resize(shape_dim_index + 1, Dimension::dynamic());
     }

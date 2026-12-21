@@ -958,14 +958,9 @@ def test_set_name_for_dimension():
     model.set_name_for_dimension(input1, 0, dim_name)
     assert model.get_partial_shape(input1) == PartialShape([-1, 2])
 
-    output1 = get_tensor_place(model, "out1")
-    model.set_name_for_dimension(output1, 1, dim_name)
-    assert model.get_partial_shape(output1) == PartialShape([1, -1])
-
-    # sub_output rank is 2 so setting dim_name at index 3 extends its rank to 4
-    sub_output = get_tensor_place(model, "sub_out")
-    model.set_name_for_dimension(sub_output, 3, dim_name)
-    assert model.get_partial_shape(sub_output) == PartialShape([2, 2, -1, -1])
+    # in1 rank is 2 so setting dim_name at index 3 extends its rank to 4
+    model.set_name_for_dimension(input1, 3, dim_name)
+    assert model.get_partial_shape(input1) == PartialShape([-1, 2, -1, -1])
     with pytest.raises(RuntimeError) as e:
         model.set_name_for_dimension(input1, 0, "")
     assert "name must not be empty" in str(e.value)
@@ -974,6 +969,44 @@ def test_set_name_for_dimension():
     with pytest.raises(RuntimeError) as e:
         model.set_name_for_dimension(one_const, 0, dim_name)
     assert "ONNX initializer shape dimension cannot be dynamic." in str(e.value)
+
+
+def test_set_name_for_dimension_index_out_of_range():
+    skip_if_onnx_frontend_is_disabled()
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    model = fe.load("test_place_names.onnx")
+
+    input1 = get_tensor_place(model, "in1")
+    with pytest.raises(RuntimeError) as e:
+        model.set_name_for_dimension(input1, 2**64 - 1, "batch_size")
+    assert "Dimension index is out of range" in str(e.value)
+    assert model.get_partial_shape(input1) == PartialShape([2, 2])
+
+
+def test_set_shape_and_type_of_not_input_tensor():
+    skip_if_onnx_frontend_is_disabled()
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    model = fe.load("test_place_names.onnx")
+    message = "is neither a model input nor an initializer"
+
+    output1 = get_tensor_place(model, "out1")
+    sub_output = get_tensor_place(model, "sub_out")
+    sub_output_port = sub_output.get_producing_port()
+    sub_input_port = sub_output.get_consuming_ports()[0]
+    for place in (output1, sub_output, sub_output_port, sub_input_port):
+        shape = model.get_partial_shape(place)
+        element_type = model.get_element_type(place)
+        with pytest.raises(GeneralFailure) as e:
+            model.set_partial_shape(place, PartialShape([3, 3]))
+        assert message in str(e.value)
+        with pytest.raises(GeneralFailure) as e:
+            model.set_element_type(place, Type.i64)
+        assert message in str(e.value)
+        with pytest.raises(GeneralFailure) as e:
+            model.set_name_for_dimension(place, 0, "batch_size")
+        assert message in str(e.value)
+        assert model.get_partial_shape(place) == shape
+        assert model.get_element_type(place) == element_type
 
 
 def test_set_input_partial_shape_using_input_edge():
