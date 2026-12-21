@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-21-08-29-11-113-50745091460",
+  "timestamp": "2026-12-21T08:29:11Z",
+  "run_id": "50745091460",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50745091460",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41007",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41007",
+  "author": "Kotomi-Du",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests fails: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache mock import_model called once, expected twice"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called twice / Actual: called once - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (2037 ms)",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Not caused by PR #41007, which changes only intel_gpu files (graph/network.cpp and the stateless_kv unit test). The failing test is a mock-plugin race test in src/inference/tests/functional/caching_test.cpp. It loops for TEST_DURATION_MS (2000 ms) with a varying device count and asserts an exact import_model call count of devCount - 1 (line 2673). Under concurrent multi-device loads that share one cache directory, the number of imports per iteration is timing-dependent, so one iteration saw one import where two were expected. The TearDown check at line 318 then fails because the expectations were not satisfied. The same pattern (43e136cf67333978) has 22 earlier identical failures on Windows across unrelated PRs. The exact race interleaving was not localized in this run.",
+  "reproduction_steps": "Build the C++ functional tests on Windows or Linux and run the binary that contains CachingTest repeatedly: ov_inference_functional_tests --gtest_filter=\"*CachingTest*LoadMultiWithConfig_race*\" (for example 20 times). The test is time-bounded and timing-sensitive, so a single pass does not prove stability.",
+  "recommended_actions": [
+    "No change is needed in PR #41007. Re-run the failed jobs; the failure is unrelated to the intel_gpu changes.",
+    "Make CachingTest LoadMultiWithConfig_race (src/inference/tests/functional/caching_test.cpp, around line 2673) deterministic: do not assert an exact import_model count under concurrent multi-device loads that share one cache directory, or make the expectation tolerant of the race.",
+    "Until fixed, consider quarantining LoadMultiWithConfig_race on Windows so that it stops blocking unrelated merge-queue PRs."
+  ],
+  "prevention_strategies": "Avoid timing-dependent exact mock call-count expectations in race tests. Assert ordering or invariants instead, or bound the number of attempts and check the results after the loop.",
+  "historical_context": "Pattern 43e136cf67333978 now has 23 recorded occurrences (first seen 2026-07-13T10:41:15Z), all Flaky Test on Windows, all the same LoadMultiWithConfig_race mock import_model count mismatch, spread across many unrelated PRs. No fix is recorded in the investigation history. The rerun search string candidate was already stored on the pattern record and is verified against log line 40638 of this run, inside the failed step OpenVINO Inference Functional Tests of the failed C++ unit tests job."
+}

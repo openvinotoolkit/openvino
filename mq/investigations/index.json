@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 708,
+  "total": 709,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7663,6 +7663,17 @@
       "category": "Network",
       "signature_hash": "7dbc5073b882c6d3",
       "pr_number": "41229"
+    },
+    {
+      "investigation_id": "2026-12-21-08-29-11-113-50745091460",
+      "run_id": "50745091460",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50745091460",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-21T08:29:11Z",
+      "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+      "category": "Flaky Test",
+      "signature_hash": "43e136cf67333978",
+      "pr_number": "41007"
     }
   ]
 }
