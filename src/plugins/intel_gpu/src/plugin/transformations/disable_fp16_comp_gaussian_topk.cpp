@@ -42,7 +42,7 @@ DisableFP16CompForGaussianTopK::DisableFP16CompForGaussianTopK() {
     auto threshold = wrap_type<ov::op::v1::Add>({mean, scaled_std_dev}, type_matches(element::f32));
     auto sparsified = wrap_type<ov::op::v1::Subtract>({data, threshold}, type_matches(element::f32));
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto sparsified_node = pattern_map.at(sparsified).get_node_shared_ptr();
         if (transformation_callback(sparsified_node)) {

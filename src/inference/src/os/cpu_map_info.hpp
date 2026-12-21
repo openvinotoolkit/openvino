@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "dev/threading/parallel_custom_arena.hpp"
 #include "dev/threading/thread_affinity.hpp"
 #include "openvino/util/log.hpp"
+#include "system_conf_internal.hpp"
 
 namespace ov {
 
@@ -66,6 +68,8 @@ public:
     std::vector<std::vector<int>> _cpu_mapping_table;
     std::map<int, int> _socketid_mapping_table;
     std::map<int, int> _numaid_mapping_table;
+    std::vector<int> _tbb_core_kind_presence;
+    std::vector<int> _tbb_frequency_group_counts;
     std::mutex _cpu_mutex;
     int _socket_idx = 0;
 
@@ -94,6 +98,12 @@ private:
 CPU& cpu_info();
 
 #ifdef __linux__
+TbbCoreKindTopology collect_tbb_core_kind_topology(const std::vector<std::vector<int>>& cpu_mapping_table,
+                                                   const ov::threading::CpuSet& process_mask,
+                                                   int process_mask_ncpus,
+                                                   bool collect_frequencies,
+                                                   const std::function<int(int)>& read_max_frequency);
+
 /**
  * @brief      Parse nodes information to update _sockets, proc_type_table and cpu_mapping_table on Linux
  * @param[in]  node_info_table nodes information for this platform.
