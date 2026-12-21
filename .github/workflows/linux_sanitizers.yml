@@ -543,7 +543,7 @@ jobs:
       fail-fast: false
       matrix:
         SANITIZER: ['AddressAndLeak', 'UndefinedBehavior', 'Thread']
-        SHARD: [0, 1, 2, 3, 4]
+        SHARD: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
 
     steps:
       - name: Check matrix
@@ -602,8 +602,8 @@ jobs:
         if: ${{ steps.check_matrix.conclusion != 'skipped' }}
         env:
           GTEST_FILTER: ${{ github.event_name == 'workflow_dispatch' && inputs.gtestFilter || '*smoke*' }}
-          GTEST_TOTAL_SHARDS: 5
-          # 5 shards is a minimum amount to keep job duration < 6 hours
+          GTEST_TOTAL_SHARDS: 14
+          # to keep duration under runtime limit
           GTEST_SHARD_INDEX: ${{ matrix.SHARD }}
         run: |
           source ${INSTALL_DIR}/setupvars.sh
