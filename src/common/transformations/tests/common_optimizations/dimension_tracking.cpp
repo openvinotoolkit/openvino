@@ -15,10 +15,14 @@
 #include "openvino/core/dimension.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/common_optimizations/divide_fusion.hpp"
@@ -314,6 +318,41 @@ TEST(TransformationTests, AutoBatch_FindBatch_NegativeTracking) {
 
     const auto& out_shape = f->get_results()[0]->get_output_partial_shape(0);
     ASSERT_TRUE(!out_shape[0].get_symbol()) << out_shape;
+}
+
+// The outermost dim of `indices` is squeezed away on a layout-agnostic path,
+// so FindBatch must not fall back to an inner dim (sequence length) as the batch.
+TEST(TransformationTests, AutoBatch_FindBatch_SqueezedOutermostDimIsNotReplacedByInnerDim) {
+    const auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, 1024});
+    const auto table = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4096, 512});
+
+    const auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    const auto gather = std::make_shared<ov::op::v8::Gather>(table, indices, axis);  // [1, 1, 1024, 512]
+    const auto convert = std::make_shared<ov::op::v0::Convert>(gather, ov::element::f16);
+    const auto squeeze =
+        std::make_shared<ov::op::v0::Squeeze>(convert, ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+    const auto unsqueeze =
+        std::make_shared<ov::op::v0::Unsqueeze>(squeeze, ov::op::v0::Constant::create(ov::element::i64, {1}, {2}));
+
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{unsqueeze}, ov::ParameterVector{indices, table});
+
+    ov::pass::Manager m;
+    m.register_pass<ov::pass::InitNodeInfo>();
+    m.register_pass<ov::pass::FindBatch>();
+    m.run_passes(model);
+    OV_ASSERT_NO_THROW(check_rt_info(model));
+
+    const auto& indices_shape = indices->get_partial_shape();
+    ASSERT_TRUE(!indices_shape[0].get_symbol()) << indices_shape;
+    ASSERT_TRUE(!indices_shape[1].get_symbol()) << indices_shape;
+
+    const auto& table_shape = table->get_partial_shape();
+    ASSERT_TRUE(table_shape[0].get_symbol()) << table_shape;
+    ASSERT_TRUE(!table_shape[1].get_symbol()) << table_shape;
+    ASSERT_TRUE(!table_shape[2].get_symbol()) << table_shape;
+
+    const auto& out_shape = model->get_results()[0]->get_output_partial_shape(0);
+    ASSERT_TRUE(out_shape[0].get_symbol()) << out_shape;
 }
 
 TEST(TransformationTests, AutoBatch_FindBatch_AutoBatch_LabelPropagation_DO_detachment) {
