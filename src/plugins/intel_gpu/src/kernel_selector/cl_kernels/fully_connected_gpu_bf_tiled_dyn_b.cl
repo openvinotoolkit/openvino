@@ -83,7 +83,7 @@
 #define TO_FILTER_VEC_TYPE(x)      CAT(convert_, FILTER_VEC_TYPE)(x)
 #define TO_ACCUMULATOR_VEC_TYPE(x) CAT(convert_, ACCUMULATOR_VEC_TYPE)(x)
 
-#if ACCUMULATOR_IS_FP
+#if PROMOTE_FC_ACCUMULATOR
 #define FC_ACC_TYPE                float
 #define FC_ACC_VEC_TYPE            MAKE_VECTOR_TYPE(float, TILE_OFM)
 #define TO_FC_ACC_TYPE(x)          convert_float(x)

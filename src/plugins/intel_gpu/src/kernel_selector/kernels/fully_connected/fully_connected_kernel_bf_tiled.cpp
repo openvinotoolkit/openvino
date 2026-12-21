@@ -21,7 +21,8 @@ static constexpr size_t default_max_tile_b = 8;
 static constexpr size_t limited_max_tile_b = 4;
 static constexpr size_t horizontal_dq_max_tile_b = 5;
 static constexpr size_t min_output_f_for_horizontal_dq_tile_b5 = 16384;
-// Smaller DQ groups retain wider batch reuse to amortize frequent scale and zero-point loads.
+// Smaller groups accumulate more partials into the running sum and need FP32 promotion.
+static constexpr size_t min_scale_group_for_half_accumulation = 64;
 static constexpr size_t min_scale_group_for_tile_b_limit = 128;
 static constexpr size_t min_slm_size = 256;
 static std::vector<size_t> available_quantize_grp_size = {128, 64, 32};
@@ -157,6 +158,14 @@ size_t get_dynamic_quantize_group_size(const fully_connected_params& params) {
     return 0;
 }
 
+bool should_promote_fc_accumulator(const fully_connected_params& params) {
+    if (params.inputs[0].GetDType() != Datatype::F16) {
+        return false;
+    }
+
+    return !params.compressed || get_scale_group_size(params) < min_scale_group_for_half_accumulation;
+}
+
 bool should_dynamic_quantize(const fully_connected_params& params) {
     size_t dynamic_quantization_group_size = get_dynamic_quantize_group_size(params);
 
@@ -212,7 +221,7 @@ size_t get_max_tile_b(const fully_connected_params& params) {
     const auto weight_type = params.weights.GetDType();
     const bool compressed_int4 = params.compressed && (weight_type == WeightsType::INT4 || weight_type == WeightsType::UINT4);
     const bool dq_eligible_weights = is_weight_dyn_quantizable(params);
-    if (params.engineInfo.supports_immad || params.inputs[0].GetDType() != Datatype::F16 || (!compressed_int4 && !dq_eligible_weights) ||
+    if (params.engineInfo.supports_immad || !should_promote_fc_accumulator(params) || (!compressed_int4 && !dq_eligible_weights) ||
         get_scale_group_size(params) % simd != 0) {
         return default_max_tile_b;
     }
@@ -952,6 +961,7 @@ JitConstants FullyConnected_bf_tiled::GetJitConstants(const fully_connected_para
 
     auto activation_dt = GetActivationType(params);
     auto accumulator_dt = GetAccumulatorType(params);
+    jit.AddConstant(MakeJitConstant("PROMOTE_FC_ACCUMULATOR", should_promote_fc_accumulator(params) ? 1 : 0));
     jit.Merge(MakeTypeJitConstants(activation_dt, "ACTIVATION"));
     jit.Merge(MakeActivationJitConstants(params.activations, activation_dt, "_TYPED"));
     jit.Merge(MakeTypeJitConstants(accumulator_dt, "ACCUMULATOR"));

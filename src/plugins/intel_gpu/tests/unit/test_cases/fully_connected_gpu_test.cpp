@@ -1657,6 +1657,8 @@ TEST(fully_connected_gpu, bf_tiled_fp16_large_k_accumulation_accuracy) {
         ASSERT_NE(fc_inst, nullptr);
         const auto kernels = fc_inst->get_impl()->get_kernels_dump_info(*fc_inst->get_impl_params()).get_entries();
         ASSERT_NE(kernels.find("fully_connected_gpu_bf_tiled"), std::string::npos) << "Executed kernels: " << kernels;
+        EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst, {"#define PROMOTE_FC_ACCUMULATOR 1"}))
+            << "Plain large-K FP16 accumulation must retain FP32 promotion";
 
         auto output_mem = outputs.at("fc_prim").get_memory();
         cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
@@ -2156,19 +2158,15 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_horizontal_dynamic_quantize_us
     auto input_mem = engine.allocate_memory(layout(ov::PartialShape{batch_num, ifm_num}, data_types::f16, format::bfyx));
     set_values(input_mem, std::vector<ov::float16>(static_cast<size_t>(batch_num) * ifm_num, ov::float16(1.0f)));
 
-    struct TileCase {
-        int ofm_num;
-        int expected_non_xmx_tile_b;
-    };
-    for (const auto& tile_case : {TileCase{14336, 4}, TileCase{16384, 4}, TileCase{18432, 5}}) {
-        SCOPED_TRACE(tile_case.ofm_num);
-        auto weights_mem = engine.allocate_memory({{tile_case.ofm_num, ifm_num}, data_types::u4, format::bfyx});
-        set_values(weights_mem, std::vector<uint8_t>(static_cast<size_t>(tile_case.ofm_num) * ifm_num / 2, 0x11));
+    for (const int ofm_num : {14336, 16384, 18432}) {
+        SCOPED_TRACE(ofm_num);
+        auto weights_mem = engine.allocate_memory({{ofm_num, ifm_num}, data_types::u4, format::bfyx});
+        set_values(weights_mem, std::vector<uint8_t>(static_cast<size_t>(ofm_num) * ifm_num / 2, 0x11));
 
         for (const int scale_group_size : {128, 64}) {
             SCOPED_TRACE(scale_group_size);
-            auto scale_mem = engine.allocate_memory({{tile_case.ofm_num, ifm_num / scale_group_size}, data_types::f16, format::bfyx});
-            set_values(scale_mem, std::vector<ov::float16>(static_cast<size_t>(tile_case.ofm_num) * (ifm_num / scale_group_size), ov::float16(1.0f)));
+            auto scale_mem = engine.allocate_memory({{ofm_num, ifm_num / scale_group_size}, data_types::f16, format::bfyx});
+            set_values(scale_mem, std::vector<ov::float16>(static_cast<size_t>(ofm_num) * (ifm_num / scale_group_size), ov::float16(1.0f)));
 
             auto fc_prim = fully_connected("fc_prim", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2);
             fc_prim.decompression_zero_point_scalar = 0;
@@ -2179,20 +2177,17 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_horizontal_dynamic_quantize_us
 
             auto fc_inst = test_net.get_primitive("fc_prim");
             ASSERT_NE(fc_inst, nullptr);
-            const int expected_tile_b = engine.get_device_info().supports_immad                ? 8
-                                        : scale_group_size < 128 && tile_case.ofm_num >= 16384 ? 5
-                                                                                               : tile_case.expected_non_xmx_tile_b;
             EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst,
                                                       {"#define DYNAMIC_QUANTIZE 1",
                                                        "#define USE_SLM 0",
                                                        "#define QUANTIZE_GROUP_SIZE 32",
                                                        "#define DECOMPRESSION_SCALE_GROUP_SIZE " + std::to_string(scale_group_size),
-                                                       "#define TILE_B " + std::to_string(expected_tile_b)}))
-                << "Horizontal dynamic quantization selected TILE_B " << expected_tile_b << " for OFM " << tile_case.ofm_num << " and scale group "
-                << scale_group_size;
+                                                       "#define PROMOTE_FC_ACCUMULATOR 0",
+                                                       "#define TILE_B 8"}))
+                << "Horizontal dynamic quantization should retain release tile sizing for OFM " << ofm_num << " and scale group " << scale_group_size;
 
             cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(test_out, get_test_stream());
-            const size_t expected_count = static_cast<size_t>(batch_num) * tile_case.ofm_num;
+            const size_t expected_count = static_cast<size_t>(batch_num) * ofm_num;
             ASSERT_EQ(test_out->count(), expected_count);
             for (size_t i = 0; i < expected_count; ++i) {
                 ASSERT_NEAR(static_cast<float>(ifm_num), static_cast<float>(out_ptr[i]), 1.0f) << " index = " << i;
@@ -2234,14 +2229,14 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_horizontal_int8_dynamic_quanti
 
         auto fc_inst = test_net.get_primitive("fc_prim");
         ASSERT_NE(fc_inst, nullptr);
-        const int expected_tile_b = engine.get_device_info().supports_immad || scale_group_size < 128 ? 8 : 5;
         EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst,
                                                   {"#define DYNAMIC_QUANTIZE 1",
                                                    "#define USE_SLM 0",
                                                    "#define QUANTIZE_GROUP_SIZE 32",
                                                    "#define DECOMPRESSION_SCALE_GROUP_SIZE " + std::to_string(scale_group_size),
-                                                   "#define TILE_B " + std::to_string(expected_tile_b)}))
-            << "Horizontal asymmetric INT8 dynamic quantization selected an unexpected tile size for scale group " << scale_group_size;
+                                                   "#define PROMOTE_FC_ACCUMULATOR 0",
+                                                   "#define TILE_B 8"}))
+            << "Horizontal asymmetric INT8 dynamic quantization should retain release tile sizing for scale group " << scale_group_size;
     }
 }
 
@@ -2299,6 +2294,8 @@ TEST(fully_connected_gpu, bf_tiled_compressed_post_op_scale_large_k_accumulation
         auto fc_inst = test_net.get_primitive("fc_prim");
         const auto kernels = fc_inst->get_impl()->get_kernels_dump_info(*fc_inst->get_impl_params()).get_entries();
         ASSERT_NE(kernels.find(tc.impl_name), std::string::npos) << "Executed kernels: " << kernels;
+        EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst, {"#define PROMOTE_FC_ACCUMULATOR 1"}))
+            << "Small decompression groups must retain FP32 running accumulation";
         if (tc.impl_name == "fully_connected_gpu_bf_tiled_dyn_b") {
             const int expected_max_tile_b = engine.get_device_info().supports_immad ? 8 : 4;
             EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst, {"#define DYN_B_MAX_TILE_B " + std::to_string(expected_max_tile_b)}))
