@@ -162,7 +162,7 @@ TEST_P(bf16_onednn_conv_post_ops, bias_relu) {
     const auto& p = GetParam();
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad)
-        GTEST_SKIP() << "BF16 oneDNN requires XMX/DPAS support (Xe-HPG+)";
+        GTEST_SKIP() << "The test is skipped (device does not support immad)";
 
     tests::random_generator rg("bf16_conv_post_ops");
     const int in_f = 16, out_f = 32, spatial = 8;
