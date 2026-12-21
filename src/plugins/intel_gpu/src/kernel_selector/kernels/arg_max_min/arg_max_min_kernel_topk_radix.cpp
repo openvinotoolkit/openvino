@@ -280,8 +280,9 @@ JitConstants ArgMaxMinKernelTopKRadix::GetJitConstants(const arg_max_min_params&
 
     // PADDED_K: next power of 2 >= TOP_K (for bitonic sort)
     size_t padded_k = 1;
-    while (padded_k < params.topK)
+    while (padded_k < params.topK) {
         padded_k <<= 1;
+    }
     jit.AddConstant(MakeJitConstant("PADDED_K", padded_k));
 
     if (params.has_dynamic_tensors()) {

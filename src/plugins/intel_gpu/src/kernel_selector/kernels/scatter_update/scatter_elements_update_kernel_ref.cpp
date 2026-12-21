@@ -252,7 +252,7 @@ bool ScatterElementsUpdateKernelRef::Validate(const Params& p) const {
         const bool bf16_data = params.inputs[0].GetDType() == Datatype::BF16;
         const bool bf16_updates = params.inputs[2].GetDType() == Datatype::BF16;
         if ((bf16_data || bf16_updates || params.outputs[0].GetDType() == Datatype::BF16) &&
-            !(bf16_data && bf16_updates && params.inputs[1].GetDType() == Datatype::INT32)) {
+            (!bf16_data || !bf16_updates || params.inputs[1].GetDType() != Datatype::INT32)) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
     }

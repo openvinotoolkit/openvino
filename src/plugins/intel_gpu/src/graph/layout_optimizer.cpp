@@ -789,8 +789,9 @@ bool layout_optimizer::convolution_b_fs_yx_fsv16_opt(const layout& input_layout,
 static bool has_reorder_before_mvn(const program_node& node, size_t cur_depth, size_t max_depth, uint64_t reorder_size_threshold = 0) {
     // MVN with rank size 3 always requires Reorder and Reshape. Due to this pattern, too many Reorder may occur when used with Convolution,
     // which may cause performance degradation. It stands out in Stable-Diffusion Unet and Decoder.
-    if (cur_depth > max_depth)
+    if (cur_depth > max_depth) {
         return false;
+    }
     if (node.is_type<reorder>()) {
         if (node.get_users().size() == 1) {
             const auto* reorder_first_user = node.get_users().front();
@@ -1069,14 +1070,16 @@ bool layout_optimizer::is_mixed_layout(program_node& prev, program_node& next, b
     for (auto& pair : check_list) {
         if ((prev_fmt == pair.first && next_fmt == pair.second) &&
             (!check_data_type || (data_type_traits::is_i8_u8(prev_dt) && data_type_traits::is_floating_point(next_dt)))) {
-            if ((next_fmt == format::bs_fs_yx_bsv32_fsv16 || next_fmt == format::bs_fs_zyx_bsv32_fsv16) && (next_dt == data_types::f32))
+            if ((next_fmt == format::bs_fs_yx_bsv32_fsv16 || next_fmt == format::bs_fs_zyx_bsv32_fsv16) && (next_dt == data_types::f32)) {
                 return false;
+            }
             return (next_fmt != format::bs_fs_yx_bsv16_fsv16 && next_fmt != format::bs_fs_zyx_bsv16_fsv16) || (next_dt != data_types::f16);
         }
         if ((next_fmt == pair.first && prev_fmt == pair.second) &&
             (!check_data_type || (data_type_traits::is_i8_u8(next_dt) && data_type_traits::is_floating_point(prev_dt)))) {
-            if ((prev_fmt == format::bs_fs_yx_bsv32_fsv16 || prev_fmt == format::bs_fs_zyx_bsv32_fsv16) && (prev_dt == data_types::f32))
+            if ((prev_fmt == format::bs_fs_yx_bsv32_fsv16 || prev_fmt == format::bs_fs_zyx_bsv32_fsv16) && (prev_dt == data_types::f32)) {
                 return false;
+            }
             return (prev_fmt != format::bs_fs_yx_bsv16_fsv16 && prev_fmt != format::bs_fs_zyx_bsv16_fsv16) || (prev_dt != data_types::f16);
         }
     }
@@ -1711,10 +1714,12 @@ format layout_optimizer::get_preferred_format(program_node& node) {
 }
 
 bool layout_optimizer::all_users_simple_format_until_output(program_node& origin_node, program_node& cur_node, int32_t cur_depth, int32_t max_depth) {
-    if (cur_node.is_output())
+    if (cur_node.is_output()) {
         return true;
-    if (cur_depth > max_depth)
+    }
+    if (cur_depth > max_depth) {
         return false;
+    }
 
     if (cur_node.is_type<permute>()) {
         if (!cur_node.as<permute>().is_rotating_except_batch()) {
