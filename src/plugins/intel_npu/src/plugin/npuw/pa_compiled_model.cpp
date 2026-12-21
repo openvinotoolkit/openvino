@@ -578,19 +578,30 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
     const auto first = static_cast<int32_t>(global_start);
     const auto last = static_cast<int32_t>(global_start + n_chunk_tokens);
     const auto seq = std::upper_bound(sub.begin(), sub.end(), first) - sub.begin() - 1;
-    const auto blocks_begin = d.block_indices_begins[seq];
     std::vector<int32_t> past_lens;
     std::vector<int32_t> subsequence_begins = {0};
+    std::vector<int32_t> block_indices;
     std::vector<int32_t> block_indices_begins = {0};
     auto seq_end = seq;
     for (; sub[seq_end] < last; ++seq_end) {
         past_lens.push_back(d.past_lens[seq_end] + std::max(first - sub[seq_end], 0));
         subsequence_begins.push_back(std::min(sub[seq_end + 1], last) - first);
-        block_indices_begins.push_back(d.block_indices_begins[seq_end + 1] - blocks_begin);
+        // The blocks of the subsequence up to the end of the chunk, not its whole
+        // table: a GPU sizes the first call of a sequence by the table it gets,
+        // and reads that many tokens.
+        const auto table = d.block_indices.begin() + d.block_indices_begins[seq_end];
+        auto blocks = d.block_indices_begins[seq_end + 1] - d.block_indices_begins[seq_end];
+        if (m_block_size > 0u) {
+            const auto block_size = static_cast<int32_t>(m_block_size);
+            const auto context = past_lens.back() + subsequence_begins.back() - *(subsequence_begins.end() - 2);
+            blocks = std::min(blocks, (context + block_size - 1) / block_size);
+        }
+        block_indices.insert(block_indices.end(), table, table + blocks);
+        block_indices_begins.push_back(static_cast<int32_t>(block_indices.size()));
     }
     set("past_lens", make_vec_tensor(past_lens));
     set("subsequence_begins", make_vec_tensor(subsequence_begins));
-    set("block_indices", slice("block_indices", blocks_begin, block_indices_begins.back()));
+    set("block_indices", make_vec_tensor(block_indices));
     set("block_indices_begins", make_vec_tensor(block_indices_begins));
     if (m_inputs_by_name.count("score_aggregation_window") > 0) {
         set("score_aggregation_window", slice("score_aggregation_window", seq, seq_end - seq));
