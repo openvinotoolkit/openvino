@@ -14,7 +14,8 @@
 #include <vector>
 
 #include "intel_npu/utils/logger/logger.hpp"
-#include "intel_npu/utils/zero/zero_init.hpp"
+#include "intel_npu/utils/zero/icontext.hpp"
+#include "intel_npu/utils/zero/idevice.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 
 namespace intel_npu {
@@ -88,7 +89,7 @@ class CommandList {
 public:
     friend class CommandQueue;
     CommandList() = delete;
-    CommandList(const std::shared_ptr<ZeroInitStructsHolder>& init_structs);
+    CommandList(const std::shared_ptr<IContext>& context, const std::shared_ptr<IDevice>& device);
     CommandList(const CommandList&) = delete;
     CommandList(CommandList&&) = delete;
     CommandList& operator=(const CommandList&) = delete;
@@ -113,7 +114,11 @@ public:
     }
 
 private:
-    std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    // The context and the device are kept to outlive the command list created on them
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
+    std::shared_ptr<ze_graph_dditable_ext_curr_t> _graph_ext;
+    ze_api_version_t _drv_api_version = ZE_API_VERSION_CURRENT;
 
     Logger _log;
 
@@ -148,7 +153,9 @@ private:
 class CommandQueue {
 public:
     CommandQueue() = delete;
-    CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, const CommandQueueDesc& desc);
+    CommandQueue(const std::shared_ptr<IContext>& context,
+                 const std::shared_ptr<IDevice>& device,
+                 const CommandQueueDesc& desc);
     CommandQueue(const CommandQueue&) = delete;
     CommandQueue(CommandQueue&&) = delete;
     CommandQueue& operator=(const CommandQueue&) = delete;
@@ -168,11 +175,16 @@ public:
         return _desc;
     }
     inline ze_context_handle_t getZeroContext() const {
-        return _init_structs->getContext();
+        return static_cast<ze_context_handle_t>(_context->getHandle());
     }
 
 private:
-    std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    // The context and the device are kept to outlive the command queue created on them
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
+    std::shared_ptr<ze_command_queue_npu_dditable_ext_curr_t> _command_queue_ext;
+    bool _qos_supported = false;
+    bool _set_priority_supported = false;
 
     CommandQueueDesc _desc;
     ze_command_queue_handle_t _handle = nullptr;
@@ -183,7 +195,7 @@ private:
 class EventPool {
 public:
     EventPool() = delete;
-    EventPool(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, uint32_t event_count);
+    EventPool(const std::shared_ptr<IContext>& context, const std::shared_ptr<IDevice>& device, uint32_t event_count);
     EventPool(const EventPool&) = delete;
     EventPool(EventPool&&) = delete;
     EventPool& operator=(const EventPool&) = delete;
@@ -193,11 +205,13 @@ public:
         return _handle;
     }
     inline ze_context_handle_t getZeroContext() const {
-        return _init_structs->getContext();
+        return static_cast<ze_context_handle_t>(_context->getHandle());
     }
 
 private:
-    std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    // The context and the device are kept to outlive the event pool created on them
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
 
     ze_event_pool_handle_t _handle = nullptr;
 

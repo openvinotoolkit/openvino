@@ -67,6 +67,9 @@ private:
     void prepare_metadata();
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
+    // Kept next to the holder, they are what the command queues are created on
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
 
     NetworkMetadata _metadata;
 

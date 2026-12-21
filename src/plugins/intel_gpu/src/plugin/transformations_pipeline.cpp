@@ -96,6 +96,7 @@
 #include "plugin/transformations/convert_fc_to_compressed.hpp"
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
+#include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/convert_power_half_to_sqrt.hpp"
 #include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
@@ -771,6 +772,15 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
     });
     manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>();
 }
+
+// Marks the precision sensitive subgraphs when f32 is converted to f16, right before ConvertPrecision.
+void register_mixed_precision_marking(ov::pass::Manager& manager, const precisions_map& fp_convert_precision_map) {
+    const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
+    if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
+        manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
+    }
+}
 }  // namespace
 
 bool TransformationsPipeline::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions) {
@@ -1341,17 +1351,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
-        const auto f32_to_f16 = fp_convert_precision_map.find(ov::element::f32);
-        if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
-            manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
-            manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
-        }
+        register_mixed_precision_marking(manager, fp_convert_precision_map);
 
         manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                           empty_fuse_map,
                                                           keep_precision_sensitive_in_fp32_1,
                                                           convert_input_output_precision,
                                                           store_original_precision_as_rt_attribute);
+
+        // After ConvertPrecision, so the mapper sees the final inference type (its f16 scale guard) and not the
+        // f32 model type; before CommonOptimizations, which decomposes the LinearAttention left unmapped.
+        manager.register_pass<ov::pass::ConvertLinearAttentionToGatedDeltaNet>();
 
         // The one_hot primitive takes on/off as compile time values,
         // so OneHot ops fed by a runtime scalar are turned into a boolean mask + Select.
