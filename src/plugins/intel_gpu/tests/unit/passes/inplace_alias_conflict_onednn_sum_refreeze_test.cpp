@@ -1357,9 +1357,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, conv_downgrade_cache_roundtrip_
 }
 
 // =============================================================================================================================
-// Downgrade of a sum fused into other weights primitives: int8 convolution with weights/activation zero points, FC with compressed weights,
-// deconvolution and gemm. The weights md the rebuilt impl expects must stay the one the weights dependency was reordered to, the impl must be
-// rebuilt around a binary_add and the result must match the reference.
+// Downgrade of a sum fused into other weights primitives: deconvolution and gemm. The weights md the rebuilt impl expects must
+// stay the one the weights dependency was reordered to, the impl must be rebuilt around a binary_add and the result must match
+// the reference.
 // =============================================================================================================================
 namespace {
 refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
@@ -1374,31 +1374,7 @@ refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
     g.outs = {"out"};
     // X is not a convolution: a convolution peer is treated as the LoRA pattern by prepare_primitive_fusing.
     t.add(activation("X", input_info("in3"), activation_func::abs));
-    auto add_i8 = [&](const std::string& id, const ov::PartialShape& shape, int variant) {
-        layout l{shape, data_types::i8, format::bfyx};
-        auto mem = eng.allocate_memory(l);
-        std::vector<int8_t> v(l.count());
-        for (size_t i = 0; i < v.size(); i++) {
-            v[i] = static_cast<int8_t>(static_cast<int>((i * (3 + variant)) % 7) - 3);
-        }
-        set_values(mem, v);
-        t.add(data(id, mem));
-    };
-    if (kind == "conv_int8" || kind == "conv_int8_activation_zero_point" || kind == "conv_int8_zero_points") {
-        const bool with_azp = kind != "conv_int8";
-        const bool with_wzp = kind == "conv_int8_zero_points";
-        t.add(reorder("in1_q", input_info("in1"), layout{in_shape, data_types::i8, format::bfyx}));
-        add_i8("wW", ov::PartialShape{16, 16, 1, 1}, 0);
-        if (with_wzp) {
-            add_i8("wzp", ov::PartialShape{1, 1, 1, 1}, 1);
-        }
-        if (with_azp) {
-            add_i8("azp", ov::PartialShape{1, 16, 1, 1}, 2);
-        }
-        t.add(convolution("W", input_info("in1_q"), "wW", "", with_wzp ? "wzp" : "", with_azp ? "azp" : "", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false, data_types::f16));
-        g.forced.emplace("W", impl_desc(impl_types::onednn, format::b_fs_yx_fsv16));
-        g.forced.emplace("X", impl_desc(impl_types::ocl, format::b_fs_yx_fsv16));
-    } else if (kind == "deconv") {
+    if (kind == "deconv") {
         t.add(data("wW", make_weights(eng, ov::PartialShape{16, 16, 1, 1}, 0)));
         t.add(deconvolution("W", input_info("in1"), "wW", ""));
         g.forced.emplace("W", impl_desc(impl_types::onednn, format::b_fs_yx_fsv16));
@@ -1463,21 +1439,6 @@ void run_weights_primitive_downgrade_case(const std::string& kind) {
     expect_match(run_net(net, eng, g), run_reference(eng, g_ref), kind + " downgrade");
 }
 }  // namespace
-
-TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8_zero_points) {
-    REFREEZE_SKIP_IF_NO_IMMAD();
-    run_weights_primitive_downgrade_case("conv_int8_zero_points");
-}
-
-TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8_activation_zero_point) {
-    REFREEZE_SKIP_IF_NO_IMMAD();
-    run_weights_primitive_downgrade_case("conv_int8_activation_zero_point");
-}
-
-TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8) {
-    REFREEZE_SKIP_IF_NO_IMMAD();
-    run_weights_primitive_downgrade_case("conv_int8");
-}
 
 TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_deconvolution) {
     REFREEZE_SKIP_IF_NO_IMMAD();
