@@ -10,10 +10,6 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
-#include <openvino/openvino.hpp>
-#include <openvino/opsets/opset6.hpp>
-#include <openvino/util/common_util.hpp>
-#include <openvino/util/shared_object.hpp>
 #include <sstream>
 #include <tuple>
 
@@ -24,6 +20,10 @@
 #include "intel_npu/utils/zero/zero_result.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
+#include "openvino/openvino.hpp"
+#include "openvino/opsets/opset6.hpp"
+#include "openvino/util/common_util.hpp"
+#include "openvino/util/shared_object.hpp"
 #include "vm_runtime/npu_vm_runtime.hpp"
 
 struct npu_vm_runtime_fntbl {
@@ -423,7 +423,9 @@ protected:
             true,                              // shared_common_queue
         };
 
-        commandQueue = std::make_shared<intel_npu::CommandQueue>(initStruct, commandQueueDesc);
+        commandQueue = std::make_shared<intel_npu::CommandQueue>(initStruct->getZeroContext(),
+                                                                 initStruct->getZeroDevice(),
+                                                                 commandQueueDesc);
 
         graphDdiTableExt = nullptr;
         checkStatus("zeDriverGetExtensionFunctionAddress",
@@ -439,7 +441,8 @@ protected:
 
         commandLists.reserve(props.numOfSubGraphs);
         for (size_t i = 0; i < props.numOfSubGraphs; ++i) {
-            commandLists.emplace_back(std::make_shared<intel_npu::CommandList>(initStruct));
+            commandLists.emplace_back(
+                std::make_shared<intel_npu::CommandList>(initStruct->getZeroContext(), initStruct->getZeroDevice()));
         }
 
         commandListHandles.reserve(commandLists.size());

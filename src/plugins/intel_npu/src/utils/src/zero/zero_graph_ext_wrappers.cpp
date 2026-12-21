@@ -202,6 +202,8 @@ GraphDescriptor::GraphDescriptor(ze_graph_handle_t handle, bool memoryPersistent
 
 ZeroGraphExtWrappers::ZeroGraphExtWrappers(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct)
     : _zeroInitStruct(zeroInitStruct),
+      _context(zeroInitStruct->getZeroContext()),
+      _device(zeroInitStruct->getZeroDevice()),
       _graphExtVersion(zeroInitStruct->getGraphDdiTable().version()),
       _logger("NPUZeroGraphExtWrappers", Logger::global().level()) {
     _logger.info("Graph ext version used by zero wrapper: %d.%d",
@@ -352,9 +354,10 @@ void ZeroGraphExtWrappers::initializeGraph(const GraphDescriptor& graphDescripto
 
 void ZeroGraphExtWrappers::initializeGraphThroughCommandList(ze_graph_handle_t graphHandle) const {
     _logger.debug("initializeGraphThroughCommandList init start - create graphCommandList");
-    CommandList graphCommandList(_zeroInitStruct);
+    CommandList graphCommandList(_context, _device);
     _logger.debug("initializeGraphThroughCommandList - get commandQueue");
-    const auto graphCommandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, CommandQueueDesc{});
+    const auto graphCommandQueue =
+        ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, CommandQueueDesc{});
 
     _logger.debug("initializeGraphThroughCommandList - create fence");
     Fence fence(graphCommandQueue);

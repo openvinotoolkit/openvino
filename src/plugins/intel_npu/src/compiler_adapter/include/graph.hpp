@@ -105,6 +105,9 @@ protected:
     std::shared_ptr<ZeroGraphExtWrappers> _zeGraphExt;
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
+    // Kept next to the holder, they are what the command queues and the command lists are created on
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
 
     GraphDescriptor _graphDesc;
     NetworkMetadata _metadata;
