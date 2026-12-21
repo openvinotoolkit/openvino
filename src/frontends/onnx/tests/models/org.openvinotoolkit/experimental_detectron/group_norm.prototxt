@@ -33,22 +33,6 @@ graph {
   }
   name: "test-model"
   input {
-    name: "rois"
-    type {
-      tensor_type {
-        elem_type: 1
-        shape {
-          dim {
-            dim_value: 16
-          }
-          dim {
-            dim_value: 4
-          }
-        }
-      }
-    }
-  }
-  input {
     name: "data"
     type {
       tensor_type {

@@ -25,13 +25,6 @@ def _is_graph_iterator_enabled():
     return value not in {"", "0", "false", "off", "disable"}
 
 
-DECODE_AND_CONVERT_XFAIL = pytest.mark.xfail(
-    condition=_is_graph_iterator_enabled(),
-    reason="Decoding via GraphIterator is not supported yet",
-    strict=True,
-)
-
-
 def create_onnx_model():
     add = onnx.helper.make_node("Add", inputs=["x", "y"], outputs=["z"])
     const_tensor = onnx.helper.make_tensor(
@@ -272,7 +265,6 @@ def test_convert():
     run_model(converted_model, input_1, input_2, expected=[expected])
 
 
-@DECODE_AND_CONVERT_XFAIL
 @pytest.mark.parametrize(
     ("model_filename", "inputs", "expected"),
     [
@@ -307,17 +299,19 @@ def test_decode_and_convert(model_filename, inputs, expected):
     decoded_model = fe.decode(model)
     assert decoded_model
 
-    for op in decoded_model.get_ordered_ops():
-        assert op.get_type_name() in [
-            "Parameter",
-            "Constant",
-            "ONNXFrameworkNode",
-            "ONNXSubgraphFrameworkNode",
-            "Result",
-        ]
+    # with the GraphIterator decode returns an already converted model
+    if not _is_graph_iterator_enabled():
+        for op in decoded_model.get_ordered_ops():
+            assert op.get_type_name() in [
+                "Parameter",
+                "Constant",
+                "ONNXFrameworkNode",
+                "ONNXSubgraphFrameworkNode",
+                "Result",
+            ]
 
-    fe.convert(decoded_model)
-    assert decoded_model
+        fe.convert(decoded_model)
+        assert decoded_model
     for op in decoded_model.get_ordered_ops():
         assert op.get_type_name() not in [
             "ONNXFrameworkNode",

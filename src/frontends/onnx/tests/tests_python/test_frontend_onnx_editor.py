@@ -391,6 +391,8 @@ EDITOR_XFAIL_MARK = pytest.mark.xfail(
     reason=EDITOR_SKIP_MESSAGE,
     strict=True,
 )
+# the GraphIterator path runs no shape inference in the InputModel
+INNER_TENSOR_SHAPE = PartialShape.dynamic() if ONNX_GRAPH_ITERATOR_ENABLED else PartialShape([2, 2])
 
 
 def setup_module():
@@ -902,7 +904,6 @@ def test_set_partial_shape():
     assert res
 
 
-@EDITOR_XFAIL_MARK
 def test_get_partial_shape():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -918,7 +919,7 @@ def test_get_partial_shape():
     assert model.get_partial_shape(place2) == PartialShape([1, 2])
 
     place3 = get_tensor_place(model, "add_out")
-    assert model.get_partial_shape(place3) == PartialShape([2, 2])
+    assert model.get_partial_shape(place3) == INNER_TENSOR_SHAPE
 
     place4 = get_tensor_place(model, "in3")
     model.set_partial_shape(place4, PartialShape([4, 6]))
@@ -1703,7 +1704,6 @@ def test_get_partial_shape_using_input_edge():
     assert pshape == PartialShape([2, 2])
 
 
-@EDITOR_XFAIL_MARK
 def test_get_partial_shape_using_output_edge():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1712,7 +1712,7 @@ def test_get_partial_shape_using_output_edge():
     add_operator = get_operation_place(model, "onnx_add_op")
     add_output_edge = add_operator.get_output_port(output_port_index=0)
 
-    assert model.get_partial_shape(add_output_edge) == PartialShape([2, 2])
+    assert model.get_partial_shape(add_output_edge) == INNER_TENSOR_SHAPE
 
     split_operator = get_tensor_place(model, "out1").get_producing_operation()
     out2_edge = split_operator.get_output_port(output_port_index=1)
