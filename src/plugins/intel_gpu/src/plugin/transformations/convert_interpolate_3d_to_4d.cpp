@@ -40,9 +40,8 @@ std::vector<int64_t> interpolation_axes(const std::shared_ptr<Interpolate>& op) 
     return constant->cast_vector<int64_t>();
 }
 
-bool can_normalize(const ov::Output<ov::Node>& output) {
+bool can_convert(const ov::Output<ov::Node>& output) {
     const auto op = ov::as_type_ptr<Interpolate>(output.get_node_shared_ptr());
-    OPENVINO_ASSERT(op, "ConvertInterpolate3DTo4D expects Interpolate-4 or Interpolate-11");
     const auto& shape = op->get_input_partial_shape(0);
     const auto& attrs = op->get_attrs();
     if (shape.rank() != 3 ||
@@ -66,7 +65,7 @@ bool can_normalize(const ov::Output<ov::Node>& output) {
     std::vector<bool> seen(3, false);
     const bool scales_mode = attrs.shape_calculation_mode == Interpolate::ShapeCalcMode::SCALES;
     const auto scales = scales_mode ? values->cast_vector<double>() : std::vector<double>{};
-    const auto sizes = scales_mode ? std::vector<uint64_t>{} : values->cast_vector<uint64_t>();
+    const auto sizes = scales_mode ? std::vector<int64_t>{} : values->cast_vector<int64_t>();
     for (size_t i = 0; i < axes.size(); ++i) {
         const auto axis = axes[i];
         if (axis < 0 || axis >= 3 || seen[axis]) {
@@ -78,8 +77,8 @@ bool can_normalize(const ov::Output<ov::Node>& output) {
                 return false;
             }
         } else {
-            if (sizes[i] == 0 ||
-                (axis != 2 && (shape[axis].is_dynamic() || static_cast<uint64_t>(shape[axis].get_length()) != sizes[i]))) {
+            if (sizes[i] <= 0 ||
+                (axis != 2 && (shape[axis].is_dynamic() || shape[axis].get_length() != sizes[i]))) {
                 return false;
             }
         }
@@ -90,13 +89,12 @@ bool can_normalize(const ov::Output<ov::Node>& output) {
 
 ConvertInterpolate3DTo4D::ConvertInterpolate3DTo4D() {
     const auto interpolate =
-        ov::pass::pattern::wrap_type<ov::op::v4::Interpolate, ov::op::v11::Interpolate>(can_normalize,
+        ov::pass::pattern::wrap_type<ov::op::v4::Interpolate, ov::op::v11::Interpolate>(can_convert,
                                                                                         {{"mode", std::string("linear_onnx")}, {"antialias", false}});
 
     ov::matcher_pass_callback callback = [this, interpolate](ov::pass::pattern::Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();
         const auto op = ov::as_type_ptr<Interpolate>(pattern_map.at(interpolate).get_node_shared_ptr());
-        OPENVINO_ASSERT(op, "ConvertInterpolate3DTo4D expects Interpolate-4 or Interpolate-11");
         if (transformation_callback(op)) {
             return false;
         }
@@ -104,12 +102,12 @@ ConvertInterpolate3DTo4D::ConvertInterpolate3DTo4D() {
         const auto axes = interpolation_axes(op);
         const auto last_index = std::distance(axes.begin(), std::find(axes.begin(), axes.end(), 2));
         const auto values = ov::as_type_ptr<Constant>(op->get_input_node_shared_ptr(values_port(op)));
-        OPENVINO_ASSERT(values, "ConvertInterpolate3DTo4D expects constant active scales/sizes");
         const bool scales_mode = op->get_attrs().shape_calculation_mode == Interpolate::ShapeCalcMode::SCALES;
+        const auto sizes = scales_mode ? std::vector<int64_t>{} : values->cast_vector<int64_t>();
         // Double preserves every supported scale type; keep sizes in the integer domain.
         const auto spatial_values =
             scales_mode ? Constant::create(values->get_element_type(), {2}, std::vector<double>{1, values->cast_vector<double>()[last_index]})
-                        : Constant::create(values->get_element_type(), {2}, std::vector<uint64_t>{1, values->cast_vector<uint64_t>()[last_index]});
+                        : Constant::create(values->get_element_type(), {2}, std::vector<int64_t>{1, sizes[last_index]});
 
         const auto singleton_axis = Constant::create(ov::element::i64, {1}, {2});
         const auto spatial_axes = Constant::create(ov::element::i64, {2}, {2, 3});
