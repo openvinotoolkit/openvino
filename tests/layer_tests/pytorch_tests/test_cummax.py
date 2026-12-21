@@ -64,6 +64,44 @@ class TestCumMaxCumMinNaN(PytorchLayerTest):
                    use_convert_model=True)
 
 
+class TestCumMaxCumMinExactValues(PytorchLayerTest):
+    def _prepare_input(self, data, dtype):
+        return (np.array(data, dtype=dtype),)
+
+    @pytest.mark.parametrize("op", ["cummax", "cummin"])
+    @pytest.mark.parametrize("data,dtype", [
+        ([-np.inf, -np.inf, 1.0, np.inf, np.inf, 2.0], "float32"),
+        ([np.inf, np.inf, 1.0, -np.inf, -np.inf, 2.0], "float32"),
+        # Neighbouring integers that float32 cannot tell apart.
+        ([2 ** 24, 2 ** 24 + 1, 2 ** 24, 2 ** 24 + 1], "int32"),
+        ([2 ** 24 + 1, 2 ** 24, 2 ** 24 + 1, 2 ** 24], "int64"),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_cum_extreme_exact(self, op, data, dtype, ie_device, precision, ir_version):
+        self._test(aten_cum_extreme(op, 0), f"aten::{op}", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"data": data, "dtype": dtype}, use_convert_model=True)
+
+
+class TestCumMaxCumMinLongAxis(PytorchLayerTest):
+    def _prepare_input(self, length, first):
+        # The first element is the extreme of the whole axis, so the scan has to reach back to it.
+        x = np.zeros(length, dtype=np.float32)
+        x[0] = first
+        return (x,)
+
+    @pytest.mark.parametrize("op,first", [("cummax", 1.0), ("cummin", -1.0)])
+    @pytest.mark.parametrize("length", [1, 2, 1024, 1025, 2 ** 21 + 1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_cum_extreme_long_axis(self, op, first, length, ie_device, precision, ir_version):
+        self._test(aten_cum_extreme(op, 0), f"aten::{op}", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"length": length, "first": first}, use_convert_model=True)
+
+
 class TestCumMaxCumMinScalar(PytorchLayerTest):
     def _prepare_input(self):
         return (np.array(3.5, dtype=np.float32),)
