@@ -63,6 +63,18 @@ bool is_single_element(const ov::Output<ov::Node>& output) {
     return pshape.is_static() && ov::shape_size(pshape.to_shape()) == 1;
 }
 
+// Pattern predicate: all inputs of the op have its output element type, so removing a scalar
+// Multiply cannot change the type seen by its consumer (e.g. a TypeRelaxed Multiply(f16, i8 V) -> f16).
+bool keeps_element_type(const ov::Output<ov::Node>& output) {
+    const auto node = output.get_node();
+    for (size_t i = 0; i < node->get_input_size(); ++i) {
+        if (node->get_input_element_type(i) != output.get_element_type()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // A rank-0 scale never changes the rank of the scaled tensor. A higher-rank single-element scale
 // (even [1], which lifts a scalar to rank 1) keeps it only when the data rank is static and not lower.
 bool keeps_rank(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& scale) {
@@ -131,8 +143,8 @@ SDPAScaleFusionPass::SDPAScaleFusionPass() {
     auto sdpa_scale = pattern::wrap_const();
     auto scale_q = pattern::any_input(is_single_element);
     auto scale_k = pattern::any_input(is_single_element);
-    auto scaled_q = pattern::optional<v1::Multiply>({q, scale_q});
-    auto scaled_k = pattern::optional<v1::Multiply>({k, scale_k});
+    auto scaled_q = pattern::optional<v1::Multiply>({q, scale_q}, keeps_element_type);
+    auto scaled_k = pattern::optional<v1::Multiply>({k, scale_k}, keeps_element_type);
     auto q_dm1 = optional_data_movement(scaled_q);
     auto q_dm2 = optional_data_movement(q_dm1);
     auto k_dm1 = optional_data_movement(scaled_k);
@@ -164,9 +176,11 @@ SDPAScaleFusionPass::SDPAScaleFusionPass() {
 
         auto sdpa = m.get_match_root();
 
-        // A scale is usable when the Multiply keeps the data type and rank. A non-constant scale can
-        // only be moved into the SDPA scale input (rank 0 or 1), which is done for a Multiply feeding
-        // SDPA directly.
+        // The element type is checked by the pattern. The remaining conditions relate several matched
+        // values, so they are checked here: removing the Multiply must keep the rank of the data (which
+        // input is the data is only known from the pattern map), and a non-constant scale can only be
+        // moved into the SDPA scale input (rank 0 or 1), which is done for a Multiply feeding SDPA
+        // directly (it depends on which optional data-movement ops matched).
         // A single data-movement op may be matched by either optional label, so both are checked.
         const auto usable_scale = [&](const std::shared_ptr<ov::Node>& scaled,
                                       const std::shared_ptr<ov::Node>& data,
@@ -176,11 +190,8 @@ SDPAScaleFusionPass::SDPAScaleFusionPass() {
             if (!pattern_map.count(scaled)) {
                 return false;
             }
-            const auto mul = pattern_map.at(scaled).get_node_shared_ptr();
             const bool has_chain = pattern_map.count(dm1) > 0 || pattern_map.count(dm2) > 0;
-            return mul->get_input_element_type(0) == mul->get_output_element_type(0) &&
-                   pattern_map.at(data).get_element_type() == mul->get_output_element_type(0) &&
-                   keeps_rank(pattern_map.at(data), pattern_map.at(scale)) &&
+            return keeps_rank(pattern_map.at(data), pattern_map.at(scale)) &&
                    (ov::is_type<v0::Constant>(pattern_map.at(scale).get_node()) ||
                     (!has_chain && pattern_map.at(scale).get_shape().size() <= 1));
         };
@@ -276,7 +287,7 @@ SDPAValueScaleFusionPass::SDPAValueScaleFusionPass() {
     // consumer: otherwise they still run for their other consumers and nothing is saved.
     auto v = pattern::any_input();
     auto v_scale = pattern::wrap_type<v0::Constant>(is_single_element);
-    auto scaled_v = pattern::wrap_type<v1::Multiply>({v, v_scale}, pattern::consumers_count(1));
+    auto scaled_v = pattern::wrap_type<v1::Multiply>({v, v_scale}, pattern::consumers_count(1) && keeps_element_type);
     auto v_dm1 = optional_data_movement(scaled_v);
     auto v_dm2 = optional_data_movement(v_dm1);
     auto q = pattern::any_input();
@@ -288,7 +299,7 @@ SDPAValueScaleFusionPass::SDPAValueScaleFusionPass() {
                 pattern::wrap_type<v13::ScaledDotProductAttention>({q, k, v_dm2, mask, sdpa_scale},
                                                                    pattern::consumers_count(1));
     auto out_scale = pattern::wrap_type<v0::Constant>(is_single_element);
-    auto out_mul = pattern::wrap_type<v1::Multiply>({sdpa, out_scale});
+    auto out_mul = pattern::wrap_type<v1::Multiply>({sdpa, out_scale}, keeps_element_type);
 
     matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
@@ -299,12 +310,8 @@ SDPAValueScaleFusionPass::SDPAValueScaleFusionPass() {
         const auto sdpa_node = pattern_map.at(sdpa).get_node_shared_ptr();
         const auto v_mul = pattern_map.at(scaled_v).get_node_shared_ptr();
         const auto et = out_node->get_output_element_type(0);
-        // The matched V operand (either Multiply input) must already have the type SDPA consumes.
-        if (pattern_map.at(v).get_element_type() != v_mul->get_output_element_type(0) ||
-            v_mul->get_input_element_type(0) != v_mul->get_output_element_type(0) ||
-            sdpa_node->get_output_element_type(0) != et || out_node->get_input_element_type(0) != et) {
-            return false;
-        }
+        // Element types are checked by the pattern. The checks below relate several matched values
+        // (which input is the data, and the product of two constants), so they stay here.
         // Both Multiplies must keep the rank of their data, so that removing them cannot change shapes.
         if (!keeps_rank(pattern_map.at(v), pattern_map.at(v_scale)) ||
             !keeps_rank(pattern_map.at(sdpa), pattern_map.at(out_scale))) {
