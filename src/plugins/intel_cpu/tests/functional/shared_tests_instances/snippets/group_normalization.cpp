@@ -39,21 +39,13 @@ std::vector<GroupNormalizationParams> groupNormalizationParams() {
     for (const auto& shape : ov::test::static_shapes_to_test_representation(inputShape)) {
         for (const auto groups : numGroups) {
             const size_t nodes = useSnippets ? 1 : (shape.second.front().size() == 2 ? 8 : 7);
-            params.emplace_back(shape, groups, 0.0001F, nodes, useSnippets ? 1 : 0, ov::test::utils::DEVICE_CPU);
+            params.emplace_back(shape, groups, 0.0001F, false, nodes, useSnippets ? 1 : 0, ov::test::utils::DEVICE_CPU);
         }
     }
     return params;
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_GroupNormalization, GroupNormalization,
-                     ::testing::Combine(
-                             ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShape)),
-                             ::testing::ValuesIn(numGroups),    // num_group
-                             ::testing::Values(0.0001),         // eps
-                             ::testing::Values(false),          // residual
-                             ::testing::Values(1),              // expected node number
-                             ::testing::Values(1),              // expected subgraph number
-                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                      ::testing::ValuesIn(groupNormalizationParams()),
                      GroupNormalization::getTestCaseName);
 
