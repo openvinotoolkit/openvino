@@ -38,6 +38,14 @@ constexpr size_t kTokens = 2;
 constexpr size_t kTopK = 2;
 const std::vector<size_t> kGroupMajor = {0, 2, 1};
 
+constexpr bool group_major_matcher_enabled() {
+#if defined(SELECTIVE_BUILD)
+    return OV_CC_SCOPE_IS_ENABLED(ov_pass_MoECompressedScaleGroupMajor);
+#else
+    return true;
+#endif
+}
+
 struct Options {
     bool has_zp = false;
     size_t groups = 4;
@@ -202,8 +210,14 @@ protected:
     }
 
     void TearDown() override {
+        if (test_skipped) {
+            return;
+        }
         TransformationTestsF::TearDown();
         ASSERT_NE(context, nullptr);
+        if (expect_callback) {
+            EXPECT_TRUE(callback_called);
+        }
         if (!expected_relayout) {
             EXPECT_TRUE(context->closures_to_permute.empty());
             EXPECT_TRUE(context->closures_to_f32.empty());
@@ -223,7 +237,20 @@ protected:
     Graph graph;
     std::unique_ptr<Context> context;
     bool expected_relayout = false;
+    bool expect_callback = false;
+    bool callback_called = false;
     std::vector<bool> expected_conversion;
+};
+
+class MoECompressedScaleGroupMajorEnabledGraphTest : public MoECompressedScaleGroupMajorGraphTest {
+protected:
+    void SetUp() override {
+        if (!group_major_matcher_enabled()) {
+            test_skipped = true;
+            GTEST_SKIP() << "MoECompressedScaleGroupMajor is excluded from this selective build";
+        }
+        TransformationTestsF::SetUp();
+    }
 };
 
 class MoECompressedScaleGroupMajorUnsupportedInputTest : public MoECompressedScaleGroupMajorGraphTest,
@@ -231,7 +258,7 @@ class MoECompressedScaleGroupMajorUnsupportedInputTest : public MoECompressedSca
 
 }  // namespace
 
-TEST_F(MoECompressedScaleGroupMajorGraphTest, RelayoutsAllThreeScales) {
+TEST_F(MoECompressedScaleGroupMajorEnabledGraphTest, RelayoutsAllThreeScales) {
     set_case({}, true);
 }
 
@@ -240,11 +267,7 @@ TEST(MoECompressedScaleGroupMajorSelectiveBuildTest, RespectsMatcherScope) {
     Context ctx(graph.model, graph.param_base_idx);
     ov::pass::GraphRewrite rewr;
     const auto pass = rewr.add_matcher<MoECompressedScaleGroupMajor>(std::ref(ctx));
-#if defined(SELECTIVE_BUILD)
-    constexpr bool enabled = OV_CC_SCOPE_IS_ENABLED(ov_pass_MoECompressedScaleGroupMajor);
-#else
-    constexpr bool enabled = true;
-#endif
+    constexpr bool enabled = group_major_matcher_enabled();
     ASSERT_EQ(pass->get_matcher() != nullptr, enabled);
     if (enabled) {
         EXPECT_EQ(pass->get_matcher()->get_name(), "MoECompressedScaleGroupMajor");
@@ -253,29 +276,29 @@ TEST(MoECompressedScaleGroupMajorSelectiveBuildTest, RespectsMatcherScope) {
     EXPECT_EQ(ctx.closures_to_permute.size(), enabled ? 3u : 0u);
 }
 
-TEST_F(MoECompressedScaleGroupMajorGraphTest, RelayoutsF32Scales) {
+TEST_F(MoECompressedScaleGroupMajorEnabledGraphTest, RelayoutsF32Scales) {
     Options opts;
     opts.scale_type = ov::element::f32;
     set_case(opts, true);
 }
 
-TEST_F(MoECompressedScaleGroupMajorGraphTest, PreservesScaleRuntimeInfo) {
+TEST_F(MoECompressedScaleGroupMajorEnabledGraphTest, PreservesScaleRuntimeInfo) {
     Options opts;
     opts.mark_runtime_info = true;
     set_case(opts, true);
 }
 
-TEST_F(MoECompressedScaleGroupMajorGraphTest, ConvertsF16ScalesToF32WhenRequested) {
+TEST_F(MoECompressedScaleGroupMajorEnabledGraphTest, ConvertsF16ScalesToF32WhenRequested) {
     set_case({}, true, true);
 }
 
-TEST_F(MoECompressedScaleGroupMajorGraphTest, F32ScalesNeedNoConversion) {
+TEST_F(MoECompressedScaleGroupMajorEnabledGraphTest, F32ScalesNeedNoConversion) {
     Options opts;
     opts.scale_type = ov::element::f32;
     set_case(opts, true, true);
 }
 
-TEST_F(MoECompressedScaleGroupMajorGraphTest, ConvertsOnlyF16InMixedScaleTypes) {
+TEST_F(MoECompressedScaleGroupMajorEnabledGraphTest, ConvertsOnlyF16InMixedScaleTypes) {
     Options opts;
     opts.overridden_scale = 1u;
     opts.overridden_type = ov::element::f32;
@@ -284,6 +307,9 @@ TEST_F(MoECompressedScaleGroupMajorGraphTest, ConvertsOnlyF16InMixedScaleTypes) 
 
 // The partitioner builds permute(...).convert(f32) for these closures
 TEST(MoECompressedScaleGroupMajorTest, F32ClosureDataIsPermutedAndConverted) {
+    if (!group_major_matcher_enabled()) {
+        GTEST_SKIP() << "MoECompressedScaleGroupMajor is excluded from this selective build";
+    }
     constexpr size_t G = 4;
     std::vector<ov::float16> raw(kExperts * kOutRows * G);
     for (size_t i = 0; i < raw.size(); ++i) {
@@ -320,6 +346,9 @@ TEST(MoECompressedScaleGroupMajorTest, F32ClosureDataIsPermutedAndConverted) {
 
 // The lazy closure which the partitioner builds from ctx.closures_to_permute holds the group-major data
 TEST(MoECompressedScaleGroupMajorTest, ClosureDataIsPermutedOriginal) {
+    if (!group_major_matcher_enabled()) {
+        GTEST_SKIP() << "MoECompressedScaleGroupMajor is excluded from this selective build";
+    }
     constexpr size_t G = 4;
     std::vector<uint16_t> raw(kExperts * kOutRows * G);
     std::iota(raw.begin(), raw.end(), uint16_t{1});
@@ -379,7 +408,14 @@ TEST(MoECompressedScaleGroupMajorTest, RelayoutsF16AndF32WithUnalignedDimensions
     }
 }
 
-class MoECompressedScaleGroupMajorPartitioningTest : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
+class MoECompressedScaleGroupMajorPartitioningTest : public ::testing::TestWithParam<std::tuple<bool, bool>> {
+protected:
+    void SetUp() override {
+        if (!group_major_matcher_enabled()) {
+            GTEST_SKIP() << "MoECompressedScaleGroupMajor is excluded from this selective build";
+        }
+    }
+};
 
 TEST_P(MoECompressedScaleGroupMajorPartitioningTest, ConvertsTheCorrectFoldedClosureSlots) {
     const auto [to_f32, share_source] = GetParam();
@@ -505,11 +541,14 @@ TEST_P(MoECompressedScaleGroupMajorUnsupportedInputTest, SkipsWhenAnyScaleHasUns
 
 INSTANTIATE_TEST_SUITE_P(EachScale, MoECompressedScaleGroupMajorUnsupportedInputTest, ::testing::Values(0u, 1u, 2u));
 
-TEST_F(MoECompressedScaleGroupMajorGraphTest, HonorsTransformationCallback) {
+TEST_F(MoECompressedScaleGroupMajorEnabledGraphTest, HonorsTransformationCallback) {
     set_case({}, false);
-    manager.get_pass_config()->set_callback<MoECompressedScaleGroupMajor>([](const std::shared_ptr<const ov::Node>&) {
-        return true;
-    });
+    expect_callback = true;
+    manager.get_pass_config()->set_callback<MoECompressedScaleGroupMajor>(
+        [this](const std::shared_ptr<const ov::Node>&) {
+            callback_called = true;
+            return true;
+        });
 }
 
 TEST_F(MoECompressedScaleGroupMajorGraphTest, SkipsWhenAScaleIsSharedBetweenInputs) {
@@ -518,7 +557,7 @@ TEST_F(MoECompressedScaleGroupMajorGraphTest, SkipsWhenAScaleIsSharedBetweenInpu
     set_case(opts, false);
 }
 
-TEST_F(MoECompressedScaleGroupMajorGraphTest, SecondRunLeavesRelaidGraphAlone) {
+TEST_F(MoECompressedScaleGroupMajorEnabledGraphTest, SecondRunLeavesRelaidGraphAlone) {
     auto input = make_graph();
     Context first(input.model, input.param_base_idx);
     run_pass(input, first);

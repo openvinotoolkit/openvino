@@ -1922,6 +1922,52 @@ TEST(SerializationTest, OVTypes_LazyTensor_concat_permute_convert_roundtrip) {
     EXPECT_EQ(var.eval_meta().type, res.eval_meta().type);
 }
 
+TEST(SerializationTest, OVTypes_LazyTensor_weightless_group_major_f32_roundtrip) {
+    using namespace ov::npuw::s11n;
+    constexpr size_t experts = 2;
+    constexpr size_t rows = 3;
+    constexpr size_t groups = 5;
+    constexpr size_t offset = 32;
+    std::vector<ov::float16> values(experts * rows * groups);
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = ov::float16(static_cast<float>(static_cast<int>(i) - 11) * 0.125f);
+    }
+    auto constant = make_weightless_constant<ov::float16>(ov::element::f16, {experts, rows, groups}, values, offset);
+    std::vector<uint8_t> file_bytes(offset + constant->get_byte_size() + 8, 0xCCu);
+    std::memcpy(file_bytes.data() + offset, constant->get_data_ptr(), constant->get_byte_size());
+    const ScopedFile weights_file = write_binary_file("group_major_f32", file_bytes);
+
+    auto fresh = ov::npuw::weights::LazyTensor(constant).permute({0, 2, 1}).convert(ov::element::f32);
+    const auto expected = fresh.eval();
+    ov::npuw::weights::LazyTensor restored;
+    std::stringstream ss;
+    write(ss, fresh);
+    read(ss, restored);
+    {
+        auto mapped = ov::load_mmap_object(weights_file.path);
+        ASSERT_NE(mapped, nullptr);
+        auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
+        restored.read_weight(WeightsContext(weights, weights_file.path.string(), {}, {}));
+    }
+
+    expect_lazy_tensor_transform_types_equal(fresh, restored);
+    EXPECT_EQ(restored.eval_meta().shape, (ov::Shape{experts, groups, rows}));
+    EXPECT_EQ(restored.eval_meta().type, ov::element::f32);
+    const auto actual = restored.eval();
+    ASSERT_EQ(actual.get_shape(), (ov::Shape{experts, groups, rows}));
+    ASSERT_EQ(actual.get_element_type(), ov::element::f32);
+    expect_tensors_equal(expected, actual);
+    for (size_t e = 0; e < experts; ++e) {
+        for (size_t g = 0; g < groups; ++g) {
+            for (size_t n = 0; n < rows; ++n) {
+                const auto source_idx = (e * rows + n) * groups + g;
+                const auto target_idx = (e * groups + g) * rows + n;
+                EXPECT_EQ(actual.data<const float>()[target_idx], static_cast<float>(values[source_idx]));
+            }
+        }
+    }
+}
+
 TEST(SerializationTest, OVTypes_LazyTensor_subtract128_roundtrip) {
     using namespace ov::npuw::s11n;
 
