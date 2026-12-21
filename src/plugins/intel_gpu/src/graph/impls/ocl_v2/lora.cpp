@@ -4,6 +4,8 @@
 
 #include "lora.hpp"
 
+#include <algorithm>
+
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/lora.hpp"
@@ -757,10 +759,18 @@ protected:
     }
 };
 
+bool can_compile_optimized_kernels(const RuntimeParams& params) {
+    const auto& info = params.get_device_info();
+    if (!info.supports_sub_groups()) {
+        return false;
+    }
+
+    const size_t subgroup_size = LoraOptBase<>::get_subgroup_size(params);
+    return std::ranges::find(info.supported_simd_sizes, subgroup_size) != info.supported_simd_sizes.end();
+}
+
 bool is_optimized_kernel_supported(const RuntimeParams& params) {
-    // The optimized kernels use sub-group built-ins, which devices without sub-groups (NVIDIA) lack; LoraImpl compiles
-    // only the reference kernels for them.
-    if (!params.get_device_info().supports_sub_groups()) {
+    if (!can_compile_optimized_kernels(params)) {
         return false;
     }
 
@@ -921,9 +931,8 @@ public:
     LoraImpl() : PrimitiveImplOCL(Lora::get_type_info_static()) {}
     LoraImpl(const program_node& node, const RuntimeParams& params) : LoraImpl() {
         size_t lora_count = LoraRefBase<>::get_lora_count(params);
-        // The optimized kernels use sub-group built-ins and do not compile for a device without sub-groups (NVIDIA),
-        // which runs the reference kernels only: is_optimized_kernel_supported() never selects the others for it.
-        const bool add_optimized = params.get_device_info().supports_sub_groups();
+        // Skip the optimized kernels where they do not compile: is_optimized_kernel_supported() never selects them there.
+        const bool add_optimized = can_compile_optimized_kernels(params);
 
         if (lora_count == 1) {
             add_stage(lora_ref, params);
