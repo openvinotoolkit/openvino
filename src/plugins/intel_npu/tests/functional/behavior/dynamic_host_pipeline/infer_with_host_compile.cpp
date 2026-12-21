@@ -1304,15 +1304,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSha
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, reqRef, "TwoReq_nonshared_B_HIGH_to_LOW"));
 }
 
-// ── V2 MemRef reuse: same-pointer / same-shape input ──────────────────────────
-//
-// Exercises the v2 execution path across repeated inferences with:
-//  - same tensor pointer / same shape
-//  - different tensor pointer / same shape
-//  - different shape
-// Validates output correctness for all cases (this test does not assert on specific log messages).
-// The test is skipped when the v2 code path is not active (i.e., when
-// "execute_vm_runtime - started" is absent from the first-inference logs).
 TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
@@ -1340,24 +1331,47 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
         const ov::Shape shape = makeInputShape(model, 1, true);
         ov::Tensor t0 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-        // 1st inference: recording expected
         OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t0, tag + "_v2_first"));
 
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_same_reuse"));
 
-        // 3rd inference: new tensor (different pointer, same shape) → recording
+        const auto snapshotOutput = [](ov::InferRequest& request) {
+            const auto output = request.get_output_tensor(0);
+            ov::Tensor snapshot(output.get_element_type(), output.get_shape());
+            output.copy_to(snapshot);
+            return snapshot;
+        };
+        const auto previousReference = snapshotOutput(ctx.reqReference);
+        const auto previousDynamic = snapshotOutput(ctx.reqDynamic);
+        const auto inputPtr = t0.data();
+        const auto strides = t0.get_strides();
+        std::memset(inputPtr, 0, t0.get_byte_size());
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_inplace_data_change"));
+        ASSERT_EQ(t0.data(), inputPtr);
+        ASSERT_EQ(t0.get_shape(), shape);
+        ASSERT_EQ(t0.get_strides(), strides);
+
+        const auto expectChanged = [](const ov::Tensor& previous, const ov::Tensor& current) {
+            ASSERT_EQ(previous.get_shape(), current.get_shape());
+            ASSERT_EQ(previous.get_element_type(), current.get_element_type());
+            EXPECT_NE(std::memcmp(previous.data(), current.data(), previous.get_byte_size()), 0);
+        };
+        expectChanged(previousReference, ctx.reqReference.get_output_tensor(0));
+        expectChanged(previousDynamic, ctx.reqDynamic.get_output_tensor(0));
+
         ov::Tensor t1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 200, 0);
 
         OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t1, tag + "_v2_new_ptr"));
 
-        // 4th inference: same new tensor again → reuse
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_new_ptr_reuse"));
 
-        // 5th inference: different shape → recording
         const ov::Shape shape2 = makeInputShape(model, 1, false);
         ov::Tensor t2 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 50, 0);
         OV_ASSERT_NO_THROW(
             setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t2, tag + "_v2_shape_change"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_shape_reuse"));
+        OV_ASSERT_NO_THROW(
+            setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t0, tag + "_v2_restore_original_shape"));
     }
 }
 
