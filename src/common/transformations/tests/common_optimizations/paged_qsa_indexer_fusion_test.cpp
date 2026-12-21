@@ -28,6 +28,7 @@
 #include "openvino/op/dsa_prepare.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/paged_qsa_indexer.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/qsa_prepare.hpp"
 #include "openvino/op/read_value.hpp"
@@ -397,6 +398,13 @@ protected:
     void TearDown() override {
         PagedQSAIndexerFusionTest::TearDown();
         EXPECT_EQ(var_ids_to_remove, expected_var_ids);
+        // The fixture's rt_info check is disabled for the new parameters and constants, so check the operations here.
+        for (const auto& op : model->get_ops()) {
+            if (!ov::is_type<op::v0::Parameter>(op) && !ov::is_type<op::v0::Constant>(op)) {
+                EXPECT_TRUE(op->get_rt_info().count("fused_names_0"))
+                    << op->get_type_name() << " " << op->get_friendly_name();
+            }
+        }
     }
 
     pass::paged_attention::PaParams pa_params;
@@ -417,7 +425,7 @@ TEST_P(PagedQSAIndexerFusionConvertedTest, ConvertsToPagedQSAIndexer) {
     comparator.enable(FunctionsComparator::CONST_VALUES);
     // The selections are restored by new Transposes and the states bypass the indexer, so Result inputs are renamed.
     disable_result_friendly_names_check();
-    // The new PagedAttention parameters and the ShapeOf of the restored batch and length have no fused names.
+    // The new PagedAttention parameters and constants have no fused names; TearDown checks the operations.
     disable_rt_info_check();
     expected_var_ids = {"block_keys", "incomplete_raw_keys"};
     if (!GetParam().dsa) {
