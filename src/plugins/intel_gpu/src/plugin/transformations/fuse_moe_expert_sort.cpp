@@ -12,7 +12,6 @@
 
 #include "intel_gpu/op/moe_expert_sort.hpp"
 #include "openvino/core/rt_info.hpp"
-#include "openvino/core/symbol.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/cum_sum.hpp"
@@ -31,6 +30,7 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/symbolic_transformations/utils.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
@@ -136,8 +136,7 @@ FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
             const bool same_top_k = static_cast<size_t>(expand_shape[1].get_length()) == top_k;
             // MoEExpertSort computes the token index from topk_ids, so the token source must enumerate the same T tokens.
             // A dynamic T can only be compared by symbol, set by SymbolicPropagation
-            const bool same_num_tokens = (expand_shape[0].is_static() && expand_shape[0] == topk_ids_shape[0]) ||
-                                         ov::symbol::are_equal(expand_shape[0].get_symbol(), topk_ids_shape[0].get_symbol());
+            const bool same_num_tokens = ov::symbol::util::dims_are_equal(expand_shape[0], topk_ids_shape[0]);
             if (!same_top_k || !same_num_tokens) {
                 return false;
             }
