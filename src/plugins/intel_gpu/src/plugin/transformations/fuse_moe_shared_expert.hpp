@@ -58,8 +58,7 @@ public:
  *
  * [ ] marks optional nodes; the Convert / Reshape after the MOE stay in the graph. sh_gate, sh_up and sh_down are
  * group-compressed or per-channel compressed decompression chains: their constants are passed as
- * [1, N, groups, group_size] weights and [1, N, groups, 1] scale / zp (one group for per-channel, and a [1, 1, 1, 1] zp for
- * one zero point of all the weights), and gate_gate is
+ * [1, N, groups, group_size] weights and [1, N, groups, 1] scale / zp (one group for per-channel), and gate_gate is
  * folded into a dense f16 [hidden] vector. The fused primitive computes the shared expert next to the routed ones,
  * which removes four FullyConnected and the eltwise ops per layer. The rewrite requires:
  *  - the shared expert reads the MOE input x: the fused node feeds it the same tensor;
@@ -67,10 +66,11 @@ public:
  *    experts twice, or would receive the shared expert contribution;
  *  - the sigmoid gate, which the kernels always apply to the shared expert;
  *  - an Add that does not broadcast, as the fused node replaces it;
- *  - a routed and a shared expert compression the primitive takes (ocl::is_supported_expert_compression: the weight, scale
- *    and zero point types, one group size for the three GEMMs or per channel in all of them, of a multiple of 32 values for
- *    OneDNN, and a scalar zero point for u3 weights only), weights without a Transpose (it would change the
- *    [N, groups, group_size] layout), and u3 for all the shared GEMMs or none, next to u3 routed experts only.
+ *  - a routed and a shared expert compression the primitive takes (ocl::is_supported_expert_compression), weights without
+ *    a Transpose (it would change the [N, groups, group_size] layout), and u3 for all the shared GEMMs or none, next to
+ *    u3 routed experts only;
+ *  - one shared group size, or per channel in all the shared GEMMs, a multiple of 32 values for OneDNN
+ *    (ocl::is_supported_shared_group_size), and a scalar zero point for u3 weights only.
  * u3 zero points of the shared expert become u8, as OneDNN takes no u3 zero points.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {

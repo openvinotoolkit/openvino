@@ -750,9 +750,7 @@ KERNEL(sdpa_opt)(
                 // Final maximum value of qk after reduction across all subgroups
                 qk_max[seq_idx] = sub_group_reduce_max(qk_max[seq_idx]);
             #ifdef HAS_SINK_INPUT
-                // The finalization sums the partitions, so only the first one takes the sink into account.
-                if (partition_idx == 0)
-                    qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
+                qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
             #endif
             }
 #else
@@ -785,8 +783,7 @@ KERNEL(sdpa_opt)(
             for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                 qk_max[seq_idx] = qk_max_vals[seq_idx * SUBGROUPS_PER_WG];
             #ifdef HAS_SINK_INPUT
-                if (partition_idx == 0)
-                    qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
+                qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
             #endif
             }
 #endif
@@ -825,8 +822,7 @@ KERNEL(sdpa_opt)(
                 // Find the final sum of all exp_sum[seq_idx] values in workgroup
                 exp_sum[seq_idx] = sub_group_reduce_add(exp_sum[seq_idx]);
                 #ifdef HAS_SINK_INPUT
-                if (partition_idx == 0)
-                    exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
+                exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
                 #endif
             }
 #else
@@ -859,8 +855,7 @@ KERNEL(sdpa_opt)(
             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                 exp_sum[seq_idx] = qk_sum_vals[seq_idx * SUBGROUPS_PER_WG];
                 #ifdef HAS_SINK_INPUT
-                if (partition_idx == 0)
-                    exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
+                exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
                 #endif
             }
 #endif

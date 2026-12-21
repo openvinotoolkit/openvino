@@ -733,13 +733,12 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecu
     npu_vm_result result = {};
     npu_vm_module_load_params module_load_params = {};
     module_load_params.concurrentJobCount = 1;
-    ze_device_properties_t deviceProperties{};
-    ::intel_npu::zeDeviceGetProperties(pParams->device, &deviceProperties);
-    module_load_params.tileCount = deviceProperties.numSlices;
     // The reason for checking numStream != 0, there was a bug to set numStream to 0 in the metadata,
     // which is not correct. The correct value should be 1 for single tile and >1 for multi-tile.
     if (hRuntime->metadata.numStreams != 0) {
         // Checks whether a blob is compiled for single tile.
+        ze_device_properties_t deviceProperties{};
+        ::intel_npu::zeDeviceGetProperties(pParams->device, &deviceProperties);
         if (deviceProperties.numSlices > 1 && hRuntime->metadata.numStreams == 1) {
             // The blob is compiled for single tile, but the device has multiple slices.
             // In this case, we need to set the number of tiles to concurrentJobCount

@@ -161,7 +161,6 @@ set(REFERENCE_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/istft.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/less.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/less_eq.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/linear_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/log.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/log_softmax.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/logical_not.hpp

@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <memory>
-#include <utility>
 namespace cldnn {
 namespace onednn {
 
@@ -48,21 +47,6 @@ static void reorder_unreduced_axis_no_fusion(const kernel_impl_params& impl_para
     }
 }
 
-// Builds the oneDNN src/dst memory descriptors of a reduce node. Used both when the primitive is created and when it
-// is loaded from a cached blob, so that the imported primitive descriptor matches the one that was serialized.
-static std::pair<dnnl::memory::desc, dnnl::memory::desc> get_reduction_memory_descs(const kernel_impl_params& impl_params) {
-    auto prim = impl_params.typed_desc<reduce>();
-    auto input_layout = impl_params.get_input_layout(0);
-    auto output_layout = impl_params.get_output_layout();
-
-    // A clDNN Reduce reorders un-reduced axes of its output tensor to b-f and spatial order when keep_dims is false.
-    // oneDNN reduction does not allow this. So this function reverts it.
-    reorder_unreduced_axis_no_fusion(impl_params, input_layout, output_layout, prim->axes);
-
-    return {onednn::layout_to_memory_desc_blocked(input_layout, dnnl::memory::format_tag::undef),
-            onednn::layout_to_memory_desc_blocked(output_layout, dnnl::memory::format_tag::undef)};
-}
-
 struct reduction_onednn : typed_primitive_onednn_impl<reduce> {
     using parent = typed_primitive_onednn_impl<reduce>;
     using parent::parent;
@@ -78,7 +62,15 @@ protected:
                                                                                                const dnnl::primitive_attr& attr = dnnl::primitive_attr()) {
         auto& engine = impl_params.prog->get_engine();
         auto prim = impl_params.typed_desc<reduce>();
-        auto [input_md, output_md] = get_reduction_memory_descs(impl_params);
+        auto input_layout = impl_params.get_input_layout(0);
+        auto output_layout = impl_params.get_output_layout();
+
+        // A clDNN Reduce reorders un-reduced axes of its output tensor to b-f and spatial order when keep_dims is false.
+        // oneDNN reduction does not allow this. So this function reverts it.
+        reorder_unreduced_axis_no_fusion(impl_params, input_layout, output_layout, prim->axes);
+
+        auto input_md = onednn::layout_to_memory_desc_blocked(input_layout, dnnl::memory::format_tag::undef);
+        auto output_md = onednn::layout_to_memory_desc_blocked(output_layout, dnnl::memory::format_tag::undef);
 
         float p = 0.F;
         float eps = 0.F;
@@ -140,10 +132,8 @@ public:
         dnnl::algorithm alg;
         ib >> make_data(&alg, sizeof(dnnl::algorithm));
 
-        // The descriptors must be built exactly as in get_reduction_primitive_descriptor(): the raw output layout of a
-        // keep_dims=false reduce (lower rank with the new shape inference, moved axes with the legacy one) does not
-        // describe the same reduction to oneDNN.
-        auto [input_md, output_md] = get_reduction_memory_descs(*impl_params);
+        auto input_md = onednn::layout_to_memory_desc_blocked(impl_params->get_input_layout(0), dnnl::memory::format_tag::undef);
+        auto output_md = onednn::layout_to_memory_desc_blocked(impl_params->get_output_layout(), dnnl::memory::format_tag::undef);
 
         float p, eps;
         ib >> p >> eps;

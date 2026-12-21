@@ -50,8 +50,7 @@ public:
 
     static ZeroCmdQueuePool& getInstance();
 
-    std::shared_ptr<CommandQueue> getCommandQueue(const std::shared_ptr<IContext>& context,
-                                                  const std::shared_ptr<IDevice>& device,
+    std::shared_ptr<CommandQueue> getCommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                                                   const CommandQueueDesc& command_queue_desc);
 
 private:

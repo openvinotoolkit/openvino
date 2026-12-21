@@ -14,7 +14,6 @@ typedef std::tuple<
         InputShape,                      // Input 0 Shape
         size_t,                          // numGroup
         float,                           // epsilon
-        bool,                            // residual: Relu -> GroupNormalization -> Add(GroupNormalization, Relu)
         size_t,                          // Expected num nodes
         size_t,                          // Expected num subgraphs
         std::string                      // Target Device

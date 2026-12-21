@@ -295,7 +295,6 @@ namespace ov::op::v17 {
 class ErfInv;
 class GroupedMatMul;
 class Histc;
-class LinearAttention;
 class QSAPrepare;
 class SparseAttention;
 class SparseAttentionIndexer;

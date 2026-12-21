@@ -34,10 +34,8 @@ public:
 
 protected:
     void SetUp() override;
-    std::vector<ov::Tensor> calculate_refs() override;
 
 private:
-    bool checkMathRounding = false;
     ov::element::Type netPrecision = ov::element::dynamic;
     utils::ActivationTypes activationType = utils::ActivationTypes::None;
 
