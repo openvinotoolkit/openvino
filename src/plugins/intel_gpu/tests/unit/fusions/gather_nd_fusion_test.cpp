@@ -198,10 +198,11 @@ TEST_P(gather_nd_activation_scale_eltwise, basic) {
         input_rank = 6;
     }
 
+    // A unit bf16 scale keeps the gathered values exact and well above the eltwise_data rounding error.
     create_topologies(
         input_layout("input", get_input_layout(p)),
         data("gather_nd_indices", get_indices_mem(p)),
-        data("scale_data", get_mem(get_per_channel_layout(p), 1.0f / 255)),
+        data("scale_data", get_mem(get_per_channel_layout(p), p.data_type == data_types::bf16 ? 1.0f : 1.0f / 255)),
         data("eltwise_data", get_mem(get_output_layout(p))),
         gather_nd("gather_nd_prim", input_info("input"), input_info("gather_nd_indices"), input_rank, p.indices_rank, p.batch_dims),
         activation("activation", input_info("gather_nd_prim"), activation_func::abs),
@@ -210,8 +211,7 @@ TEST_P(gather_nd_activation_scale_eltwise, basic) {
         reorder("reorder_bfyx", input_info("eltwise"), p.default_format, data_types::f32)
     );
 
-    // The non-fused reference rounds every intermediate result to bf16, the fused kernel only the final one.
-    tolerance = p.data_type == data_types::bf16 ? 1e-2f : 1e-5f;
+    tolerance = 1e-5f;
     execute(p);
 }
 
