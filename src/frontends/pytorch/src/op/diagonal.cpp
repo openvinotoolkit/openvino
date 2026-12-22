@@ -100,8 +100,7 @@ OutputVector translate_diagonal(const NodeContext& context) {
     auto matrix_size_1d = context.mark_node(std::make_shared<v0::Unsqueeze>(matrix_size, zero));
     OutputVector flat_shape_parts{batch_shape, matrix_size_1d};
     if (complex) {
-        auto complex_part_count = context.mark_node(
-            v0::Constant::create(element::i64, Shape{1}, {COMPLEX_PART_COUNT}));
+        auto complex_part_count = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {COMPLEX_PART_COUNT}));
         flat_shape_parts.push_back(complex_part_count);
     }
     auto flat_shape = context.mark_node(std::make_shared<v0::Concat>(flat_shape_parts, 0));
