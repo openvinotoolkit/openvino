@@ -751,9 +751,10 @@ std::string build_single_submodel_orc_blob(const std::string& device,
 }
 
 // Imports `blob` through the public CompiledModel::import_model() entry point and asserts:
-// (1) it is rejected, and (2) the nested-import choke point (the plugin Core's import_model)
-// is never reached - this fails both if the check is deleted and if it is moved too late.
-void expect_rejected_before_nested_import(const std::string& blob, const std::string& allowed_devices) {
+// (1) it is rejected by the device policy (not by an unrelated metadata error), and (2) the
+// nested-import choke point (the plugin Core's import_model) is never reached - this fails
+// both if the check is deleted and if it is moved too late.
+void expect_rejected_before_nested_import(const std::string& blob, const ov::AnyMap& properties) {
     auto [plugin, core] = make_test_plugin_with_core();
     ASSERT_NE(core, nullptr);
     EXPECT_CALL(*core,
@@ -761,7 +762,6 @@ void expect_rejected_before_nested_import(const std::string& blob, const std::st
         .Times(0);
 
     std::stringstream stream(blob, std::ios::in | std::ios::out | std::ios::binary);
-    const ov::AnyMap properties{{"NPU_USE_NPUW", "YES"}, {"NPUW_DEVICES", allowed_devices}};
 
     try {
         ov::npuw::CompiledModel::import_model(stream, plugin, properties);
@@ -769,6 +769,10 @@ void expect_rejected_before_nested_import(const std::string& blob, const std::st
     } catch (const ov::Exception& ex) {
         EXPECT_NE(std::string(ex.what()).find("NPUW_DEVICES"), std::string::npos) << ex.what();
     }
+}
+
+void expect_rejected_before_nested_import(const std::string& blob, const std::string& allowed_devices) {
+    expect_rejected_before_nested_import(blob, ov::AnyMap{{"NPU_USE_NPUW", "YES"}, {"NPUW_DEVICES", allowed_devices}});
 }
 
 // Imports a genuine ORC `blob` with `properties` and returns how many times the choke-point
@@ -814,9 +818,8 @@ TEST(CompiledModelOrcImportValidationTest, RejectsDisallowedDeviceBeforeNestedIm
 // The blob's serialized NPUW_DEVICES cannot authorize its own m_dev_list.
 TEST(CompiledModelOrcImportValidationTest, RejectsDisallowedDeviceEvenWhenBlobEmbedsConflictingDeviceList) {
     const auto blob = build_single_submodel_orc_blob("GPU", /*encrypted=*/false, /*embedded_devices=*/"GPU");
-    const ov::AnyMap properties{{"NPUW_DEVICES", "NPU"}};
 
-    EXPECT_EQ(import_and_count_nested_calls_for_blob(blob, properties), 0);
+    expect_rejected_before_nested_import(blob, ov::AnyMap{{"NPUW_DEVICES", "NPU"}});
 }
 
 TEST(CompiledModelOrcImportValidationTest, RejectsWeightsBankAllocationOutsideCallerDeviceList) {
@@ -824,9 +827,45 @@ TEST(CompiledModelOrcImportValidationTest, RejectsWeightsBankAllocationOutsideCa
                                                      /*encrypted=*/false,
                                                      /*embedded_devices=*/"NPU",
                                                      /*weights_bank_alloc=*/"GPU");
-    const ov::AnyMap properties{{"NPUW_DEVICES", "NPU"}};
 
-    EXPECT_EQ(import_and_count_nested_calls_for_blob(blob, properties), 0);
+    expect_rejected_before_nested_import(blob, ov::AnyMap{{"NPUW_DEVICES", "NPU"}});
+}
+
+// NPUW_DEVICES and NPUW_WEIGHTS_BANK_ALLOC are independent compile options (e.g. the default LLM config
+// compiles for NPU and allocates weights on CPU), so importing with the very same options must work.
+TEST(CompiledModelOrcImportValidationTest, AcceptsWeightsBankAllocationNamedByCallerAllocationOption) {
+    const auto blob = build_single_submodel_orc_blob("NPU",
+                                                     /*encrypted=*/false,
+                                                     /*embedded_devices=*/"NPU",
+                                                     /*weights_bank_alloc=*/"CPU");
+    const ov::AnyMap properties{{"NPUW_DEVICES", "NPU"}, {"NPUW_WEIGHTS_BANK_ALLOC", "CPU"}};
+
+    EXPECT_EQ(import_and_count_nested_calls_for_blob(blob, properties), 1);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsWeightsBankAllocationWhenCallerDidNotNameIt) {
+    const auto blob = build_single_submodel_orc_blob("NPU",
+                                                     /*encrypted=*/false,
+                                                     /*embedded_devices=*/"NPU",
+                                                     /*weights_bank_alloc=*/"CPU");
+
+    expect_rejected_before_nested_import(blob, ov::AnyMap{{"NPUW_DEVICES", "NPU"}});
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsWeightsBankAllocationDifferentFromCallerAllocationOption) {
+    const auto blob = build_single_submodel_orc_blob("NPU",
+                                                     /*encrypted=*/false,
+                                                     /*embedded_devices=*/"NPU",
+                                                     /*weights_bank_alloc=*/"GPU");
+
+    expect_rejected_before_nested_import(blob, ov::AnyMap{{"NPUW_DEVICES", "NPU"}, {"NPUW_WEIGHTS_BANK_ALLOC", "CPU"}});
+}
+
+// The caller's allocation target authorizes allocation only, never a compute device in the blob.
+TEST(CompiledModelOrcImportValidationTest, CallerAllocationOptionDoesNotAuthorizeBlobComputeDevice) {
+    const auto blob = build_single_submodel_orc_blob("CPU");
+
+    expect_rejected_before_nested_import(blob, ov::AnyMap{{"NPUW_DEVICES", "NPU"}, {"NPUW_WEIGHTS_BANK_ALLOC", "CPU"}});
 }
 
 // An ORC blob's own m_dev_list is untrusted (it comes from the deserialized blob metadata,
@@ -879,8 +918,8 @@ TEST(CompiledModelOrcImportValidationTest, AcceptsExplicitEmptyWeightsBankAlloca
 }
 
 TEST(CompiledModelOrcImportValidationTest, RejectsOtherDeviceIdWhenAllowlistNamesExactId) {
-    const ov::AnyMap properties{{"NPUW_DEVICES", "GPU.0"}};
-    EXPECT_EQ(import_and_count_nested_calls("GPU.1", properties), 0);
+    expect_rejected_before_nested_import(build_single_submodel_orc_blob("GPU.1"),
+                                         ov::AnyMap{{"NPUW_DEVICES", "GPU.0"}});
 }
 
 // An ID-less allowlist entry ("GPU") is a wildcard authorizing every ID of that device.
@@ -895,7 +934,8 @@ TEST(CompiledModelOrcImportValidationTest, AcceptsDeviceIdWhenAllowlistNamesWild
 // the outer deserialize_orc_container() gate so execution reaches the per-submodel import path
 // being observed here.
 ov::AnyMap capture_submodel_import_config(const std::string& device,
-                                          const std::optional<std::string>& outer_devices) {
+                                          const std::optional<std::string>& outer_devices,
+                                          const std::optional<std::string>& outer_weights_bank_alloc = std::nullopt) {
     const auto blob = build_single_submodel_orc_blob(device);
     auto [plugin, core] = make_test_plugin_with_core();
 
@@ -910,6 +950,9 @@ ov::AnyMap capture_submodel_import_config(const std::string& device,
     ov::AnyMap properties;
     if (outer_devices) {
         properties["NPUW_DEVICES"] = *outer_devices;
+    }
+    if (outer_weights_bank_alloc) {
+        properties["NPUW_WEIGHTS_BANK_ALLOC"] = *outer_weights_bank_alloc;
     }
 
     std::stringstream stream(blob, std::ios::in | std::ios::out | std::ios::binary);
@@ -941,6 +984,23 @@ TEST(CompiledModelOrcImportValidationTest, DoesNotForwardAllowlistWhenCallerDidN
     const auto config = capture_submodel_import_config("NPU", std::nullopt);
 
     EXPECT_EQ(config.find("NPUW_DEVICES"), config.end());
+    EXPECT_EQ(config.find("NPUW_WEIGHTS_BANK_ALLOC"), config.end());
+}
+
+// A nested NPUW blob must see the same allocation policy as the outer one, or it would reject the
+// allocation target the caller already authorized.
+TEST(CompiledModelOrcImportValidationTest, ForwardsWeightsBankAllocToNestedNpuSubmodelImport) {
+    const auto config = capture_submodel_import_config("NPU", "NPU", "CPU");
+
+    const auto it = config.find("NPUW_WEIGHTS_BANK_ALLOC");
+    ASSERT_NE(it, config.end());
+    EXPECT_EQ(it->second.as<std::string>(), "CPU");
+}
+
+TEST(CompiledModelOrcImportValidationTest, DoesNotForwardWeightsBankAllocToNonNpuSubmodelImport) {
+    const auto config = capture_submodel_import_config("GPU", "GPU", "CPU");
+
+    EXPECT_EQ(config.find("NPUW_WEIGHTS_BANK_ALLOC"), config.end());
 }
 
 void expect_weights_bank_context_calls(const std::string& device,
@@ -1002,6 +1062,23 @@ TEST(CompiledModelOrcImportValidationTest, AcceptsWeightsBankCpuDeviceInsideCall
 
     std::stringstream stream(blob, std::ios::in | std::ios::out | std::ios::binary);
     EXPECT_NO_THROW(ov::npuw::CompiledModel::import_model(stream, plugin, {{"NPUW_DEVICES", "NPU,CPU"}}));
+}
+
+// The weights bank is keyed by the allocation target, which is independent of NPUW_DEVICES.
+TEST(CompiledModelOrcImportValidationTest, AcceptsWeightsBankDeviceNamedByCallerAllocationOption) {
+    const auto blob = build_single_submodel_orc_blob("NPU", false, "NPU", "CPU", "CPU");
+    auto [plugin, core] = make_test_plugin_with_core();
+    EXPECT_CALL(*core, get_default_context(testing::_)).Times(0);
+
+    std::stringstream stream(blob, std::ios::in | std::ios::out | std::ios::binary);
+    EXPECT_NO_THROW(
+        ov::npuw::CompiledModel::import_model(stream,
+                                              plugin,
+                                              {{"NPUW_DEVICES", "NPU"}, {"NPUW_WEIGHTS_BANK_ALLOC", "CPU"}}));
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsWeightsBankDeviceWhenCallerDidNotNameAllocation) {
+    expect_weights_bank_context_calls("CPU", {{"NPUW_DEVICES", "NPU"}}, 0);
 }
 
 class RetainedWeightlessBankImportTest : public testing::TestWithParam<bool> {
@@ -1108,5 +1185,126 @@ INSTANTIATE_TEST_SUITE_P(StandaloneAndLlm,
                          [](const testing::TestParamInfo<bool>& info) {
                              return info.param ? "Llm" : "Standalone";
                          });
+
+// A weightless blob with one lazy closure tensor owned by a submodel on `blob_device`, plus the properties
+// (weights source and caller device list) needed to import it.
+struct WeightlessLazyClosureImport {
+    std::string blob;
+    ov::AnyMap properties;
+};
+
+WeightlessLazyClosureImport make_weightless_lazy_closure_import(const std::string& blob_device,
+                                                                const std::string& allowed_devices) {
+    auto constant = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1}, {1.0f});
+    constant->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(constant->get_byte_size(), 0, constant->get_element_type());
+    auto weights_model = std::make_shared<ov::Model>(ov::OutputVector{constant}, ov::ParameterVector{});
+
+    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
+    compiled->m_dev_list = {blob_device};
+    compiled->m_cfg.update({{"NPUW_DEVICES", blob_device},
+                            {"NPUW_FOLD", "YES"},
+                            {"NPUW_WEIGHTS_BANK_ALLOC", ""},
+                            {"NPUW_ENSURE_COMPATIBILITY", "NO"}});
+    compiled->m_const_to_offset.emplace(constant->get_data_ptr(), 0);
+    add_fake_submodel(compiled, blob_device);
+
+    auto& desc = compiled->m_compiled_submodels.back();
+    desc.replaced_by = 0u;  // a function body replaces itself, as is_read_by_host() requires
+    auto& closure = desc.closure.get();
+    closure.closure.resize(1);
+    closure.closure_uid.assign(1, 0);
+    closure.is_remote.assign(1, false);
+    desc.lazy_closure = {ov::npuw::weights::LazyTensor(constant)};
+
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    compiled->export_model(stream);
+    return {
+        stream.str(),
+        {{ov::hint::model.name(), std::shared_ptr<const ov::Model>(weights_model)}, {"NPUW_DEVICES", allowed_devices}}};
+}
+
+// The nested import returns a child that reports `child_device` as its execution device, which is what
+// the lazy weights are registered and allocated for.
+void make_nested_import_report_device(const std::shared_ptr<TestPlugin>& plugin,
+                                      const std::shared_ptr<TestCore>& core,
+                                      const std::string& child_device) {
+    ON_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
+        .WillByDefault([plugin, child_device](std::istream&, const std::string&, const ov::AnyMap&) {
+            return ov::SoPtr<ov::ICompiledModel>{
+                std::make_shared<FakeSubCompiledModel>(make_simple_model("child"), plugin, child_device)};
+        });
+}
+
+void expect_weightless_lazy_closure_rejected_before_allocation(const std::string& blob_device,
+                                                               const std::string& child_device,
+                                                               const std::string& allowed_devices) {
+    const auto source = make_weightless_lazy_closure_import(blob_device, allowed_devices);
+    auto [plugin, core] = make_test_plugin_with_core();
+    make_nested_import_report_device(plugin, core, child_device);
+    EXPECT_CALL(*core, get_default_context(testing::_)).Times(0);
+    EXPECT_CALL(*core, create_context(testing::_, testing::_)).Times(0);
+
+    std::stringstream stream(source.blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(stream, plugin, source.properties),
+                                  ov::Exception,
+                                  "NPUW_DEVICES");
+}
+
+// The weights allocation reaching the remote context of `child_device` fails the (otherwise asynchronous)
+// finalization, which the import then waits for - that is how these tests observe the allocation target.
+void expect_weightless_lazy_closure_allocates_on(const std::string& blob_device,
+                                                 const std::string& child_device,
+                                                 const std::string& allowed_devices) {
+    auto source = make_weightless_lazy_closure_import(blob_device, allowed_devices);
+    if (allowed_devices.empty()) {
+        source.properties.erase("NPUW_DEVICES");
+    }
+    auto [plugin, core] = make_test_plugin_with_core();
+    make_nested_import_report_device(plugin, core, child_device);
+    const auto reach_remote_context = [] {
+        OPENVINO_THROW("Test weights bank remote context reached");
+    };
+    // NPU weights are allocated with tensor-type parameters, which requires a dedicated context.
+    if (child_device.rfind("NPU", 0) == 0) {
+        EXPECT_CALL(*core, create_context(child_device, testing::_))
+            .Times(testing::AtLeast(1))
+            .WillRepeatedly(testing::InvokeWithoutArgs([&]() -> ov::SoPtr<ov::IRemoteContext> {
+                reach_remote_context();
+                return {};
+            }));
+    } else {
+        EXPECT_CALL(*core, get_default_context(child_device))
+            .Times(testing::AtLeast(1))
+            .WillRepeatedly(testing::InvokeWithoutArgs([&]() -> ov::SoPtr<ov::IRemoteContext> {
+                reach_remote_context();
+                return {};
+            }));
+    }
+
+    std::stringstream stream(source.blob, std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(stream, plugin, source.properties),
+                                  ov::Exception,
+                                  "Test weights bank remote context reached");
+}
+
+// The child's execution device is not taken from the serialized m_dev_list, so it needs its own authorization.
+TEST(CompiledModelOrcImportValidationTest, RejectsWeightlessLazyClosureOnChildDeviceOutsideCallerDeviceList) {
+    expect_weightless_lazy_closure_rejected_before_allocation("NPU", "GPU.0", "NPU");
+}
+
+// The NPU plugin reports "NPU.0" whatever device ID it was asked for, so for an exact ID the serialized and
+// the effective identities differ and the effective one must match the caller's policy too.
+TEST(CompiledModelOrcImportValidationTest, RejectsWeightlessLazyClosureWhenChildIdDiffersFromCallerExactId) {
+    expect_weightless_lazy_closure_rejected_before_allocation("NPU.1", "NPU.0", "NPU.1");
+}
+
+TEST(CompiledModelOrcImportValidationTest, AcceptsWeightlessLazyClosureOnChildDeviceIdOfCallerWildcardDevice) {
+    expect_weightless_lazy_closure_allocates_on("NPU.1", "NPU.0", "NPU");
+}
+
+TEST(CompiledModelOrcImportValidationTest, AcceptsWeightlessLazyClosureOnChildDeviceWhenCallerOmitsDeviceList) {
+    expect_weightless_lazy_closure_allocates_on("NPU", "GPU.0", "");
+}
 
 }  // namespace
