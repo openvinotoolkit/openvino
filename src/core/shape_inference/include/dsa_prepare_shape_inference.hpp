@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "dimension_util.hpp"
 #include "openvino/op/dsa_prepare.hpp"
 #include "utils.hpp"
 
