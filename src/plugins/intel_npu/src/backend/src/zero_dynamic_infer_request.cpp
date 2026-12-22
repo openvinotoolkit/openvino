@@ -46,9 +46,12 @@ npu_vm_runtime_execution_context_handle_t ZeroDynamicInferRequest::ensure_execut
 
         const auto commandQueueDesc = _graph->get_command_queue_desc();
         // The pool hands the same queue to the pipeline created later, as long as the context keeps it alive.
-        const auto commandQueue = commandQueueDesc.sharedCommonQueue()
-                                      ? ZeroCmdQueuePool::getInstance().getCommandQueue(_initStructs, commandQueueDesc)
-                                      : nullptr;
+        const auto commandQueue =
+            commandQueueDesc.sharedCommonQueue()
+                ? ZeroCmdQueuePool::getInstance().getCommandQueue(_initStructs->getZeroContext(),
+                                                                  _initStructs->getZeroDevice(),
+                                                                  commandQueueDesc)
+                : nullptr;
         _executionContext->ensure(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
                                   _initStructs->getContext(),
                                   _initStructs->getDevice(),
