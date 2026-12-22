@@ -241,6 +241,9 @@ void GatedResidual::validate_manifold() {
                           std::isfinite(m_config.mix_eps) && m_config.mix_eps > 0,
                           "GatedResidual (MANIFOLD READ) requires finite positive manifold_mix_eps.");
     NODE_VALIDATION_CHECK(this,
+                          std::isfinite(m_config.epsilon) && m_config.epsilon > 0,
+                          "GatedResidual (MANIFOLD READ) requires finite positive epsilon.");
+    NODE_VALIDATION_CHECK(this,
                           input_size == 5,
                           "GatedResidual (MANIFOLD READ) expects 5 inputs (residual, norm, fn, scale, base), got ",
                           input_size);

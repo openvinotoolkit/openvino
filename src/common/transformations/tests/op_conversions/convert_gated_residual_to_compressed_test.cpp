@@ -394,11 +394,10 @@ TEST_F(ConvertGatedResidualToCompressedTests, ManifoldKindIsNotConverted) {
     Gr::Config config{Gr::Mode::READ, C, D, 0, EPS, true};
     config.kind = Gr::Kind::MANIFOLD;
     auto gr = std::make_shared<Gr>(inputs, config);
-    model = std::make_shared<Model>(
-        ResultVector{std::make_shared<op::v0::Result>(gr->output(0)),
-                     std::make_shared<op::v0::Result>(gr->output(1)),
-                     std::make_shared<op::v0::Result>(gr->output(2))},
-        ParameterVector{residual, gain});
+    model = std::make_shared<Model>(ResultVector{std::make_shared<op::v0::Result>(gr->output(0)),
+                                                 std::make_shared<op::v0::Result>(gr->output(1)),
+                                                 std::make_shared<op::v0::Result>(gr->output(2))},
+                                    ParameterVector{residual, gain});
 }
 
 class ConvertGatedResidualToCompressedUnsupportedTypeTests : public ConvertGatedResidualToCompressedTests {
