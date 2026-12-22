@@ -67,6 +67,7 @@ public:
     void initSupportedPrimitiveDescriptors() override;
     void createPrimitive() override;
     bool isInputReleased(size_t port) const override;
+    bool canReleaseInputAfterPreparation(size_t port) const;
 
     ov::element::Type getRuntimePrecision() const override;
 

@@ -19,6 +19,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/compiled_model.h
     ${CPU_SRC_DIR}/config.cpp
     ${CPU_SRC_DIR}/config.h
+    ${CPU_SRC_DIR}/constant_eviction.cpp
+    ${CPU_SRC_DIR}/constant_eviction.hpp
     ${CPU_SRC_DIR}/cpu_map_scheduling.cpp
     ${CPU_SRC_DIR}/cpu_map_scheduling.hpp
     ${CPU_SRC_DIR}/cpu_memory.cpp
