@@ -31,7 +31,7 @@ using namespace ::tests;
 
 namespace {
 
-struct MoeTile16Params {
+struct MoeGemvSchemeParams {
     size_t tokens;
     data_types zp_type;
     data_types gate_up_type = data_types::u4;
@@ -41,9 +41,10 @@ struct MoeTile16Params {
     bool shared = false;
 };
 
-class moe_3gemm_tile16 : public ::testing::TestWithParam<MoeTile16Params> {
+class moe_3gemm_gemv_scheme : public ::testing::TestWithParam<MoeGemvSchemeParams> {
 protected:
-    // The Qwen3.5/3.6-35B-A3B MoE shape, with its full expert bank
+    // A full-size MoE shape: the gate_up K of 2048 takes a full 32-group scale/zp load (4 batches of 8 groups), the down K of
+    // 512 one batch, and all 256 experts can be routed
     static constexpr size_t hidden = 2048;
     static constexpr size_t intermediate = 512;
     static constexpr size_t experts = 256;
@@ -91,7 +92,7 @@ protected:
         return static_cast<float>(static_cast<int>((5 * k) % 17) - 8) / 256.0f;
     }
 
-    topology make_topology(const MoeTile16Params& param) {
+    topology make_topology(const MoeGemvSchemeParams& param) {
         auto& engine = get_test_engine();
         const auto tokens = static_cast<int64_t>(param.tokens);
         topology topo;
@@ -185,13 +186,13 @@ protected:
     }
 };
 
-TEST_P(moe_3gemm_tile16, accuracy_and_selected_path) {
+TEST_P(moe_3gemm_gemv_scheme, accuracy_and_selected_path) {
 #ifndef ENABLE_ONEDNN_FOR_GPU
     GTEST_SKIP() << "The fused MoE implementation requires a oneDNN-enabled GPU build";
 #endif
     auto& engine = get_test_engine();
     if (engine.get_device_info().arch < gpu_arch::xe2) {
-        GTEST_SKIP() << "Tile16 requires Xe2 or newer (IMMAD is not required)";
+        GTEST_SKIP() << "U4_GROUP_LOAD8 requires 32-wide subgroups (Xe2 or newer; IMMAD is not required)";
     }
     const auto param = GetParam();
     auto topo = make_topology(param);
@@ -202,16 +203,18 @@ TEST_P(moe_3gemm_tile16, accuracy_and_selected_path) {
     const auto inst = net->get_primitive("moe");
     ASSERT_NE(inst->get_impl()->m_manager, nullptr);
     // Compiled networks discard source. Regenerate it with the selected manager and the actual
-    // node/params, including after cache import, to catch a silent Tile4/load8-off fallback.
+    // node/params, including after cache import, to catch a silent fallback from U4_GROUP_LOAD8.
     auto generated = inst->get_impl()->m_manager->create_impl(inst->get_node(), *inst->get_impl_params());
     size_t checked = 0;
-    const bool load8 = param.gate_up_type == data_types::u4 && param.down_type == data_types::u4;
+    const bool load8 = param.gate_up_type == data_types::u4 && param.down_type == data_types::u4 &&
+                       engine.get_device_info().dev_type == device_type::integrated_gpu;
     for (const auto& source : generated->get_kernels_source()) {
         if (source->entry_point.find("moe_3gemm_swiglu_mlp_gate_up") == std::string::npos &&
             source->entry_point.find("moe_3gemm_swiglu_mlp_down") == std::string::npos) {
             continue;
         }
-        // The other configurations keep the tile of the default selection (MOE_WIDE for the signed 4-bit weights)
+        // The other configurations keep the tile of the default selection (MOE_WIDE for 4-bit weights on discrete GPUs and
+        // for the signed ones)
         EXPECT_EQ(source->str.find("#define N_BLOCK 16\n") != std::string::npos, load8);
         if (load8) {
             EXPECT_NE(source->str.find("#define MOE_WIDE 0\n"), std::string::npos);
@@ -296,7 +299,7 @@ TEST_P(moe_3gemm_tile16, accuracy_and_selected_path) {
         if (run != 2) {
             ASSERT_GT(max_reference, 1e-4f);
         }
-        // Account for f16 products/intermediate stores, not Tile4-vs-Tile16 agreement.
+        // Account for f16 products/intermediate stores, not agreement between GEMV schemes.
         const float tolerance = run == 2 ? 0.0f : 0.005f * max_reference + 5e-5f;
         for (size_t i = 0; i < reference.size(); ++i) {
             ASSERT_TRUE(std::isfinite(static_cast<float>(actual[i]))) << i;
@@ -305,24 +308,24 @@ TEST_P(moe_3gemm_tile16, accuracy_and_selected_path) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(target_shape,
-                         moe_3gemm_tile16,
-                         ::testing::Values(MoeTile16Params{1, data_types::u4},
-                                           MoeTile16Params{32, data_types::u4},
-                                           MoeTile16Params{1, data_types::u8},
-                                           MoeTile16Params{2, data_types::u8},
-                                           MoeTile16Params{1, data_types::dynamic},
-                                           MoeTile16Params{2, data_types::dynamic},
-                                           MoeTile16Params{2, data_types::u4, data_types::u4, data_types::u4, true},
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         moe_3gemm_gemv_scheme,
+                         ::testing::Values(MoeGemvSchemeParams{1, data_types::u4},
+                                           MoeGemvSchemeParams{32, data_types::u4},
+                                           MoeGemvSchemeParams{1, data_types::u8},
+                                           MoeGemvSchemeParams{2, data_types::u8},
+                                           MoeGemvSchemeParams{1, data_types::dynamic},
+                                           MoeGemvSchemeParams{2, data_types::dynamic},
+                                           MoeGemvSchemeParams{2, data_types::u4, data_types::u4, data_types::u4, true},
                                            // Signed, byte and mixed weights keep the default tile with load8 off.
-                                           MoeTile16Params{1, data_types::dynamic, data_types::i4, data_types::i4},
-                                           MoeTile16Params{2, data_types::u8, data_types::u8, data_types::u8},
-                                           MoeTile16Params{1, data_types::u8, data_types::u4, data_types::u8},
-                                           // A shared expert in the routed dispatches keeps Tile16 and load8.
-                                           MoeTile16Params{1, data_types::u4, data_types::u4, data_types::u4, false, true},
-                                           MoeTile16Params{32, data_types::u4, data_types::u4, data_types::u4, false, true},
-                                           MoeTile16Params{2, data_types::dynamic, data_types::u4, data_types::u4, true, true},
-                                           MoeTile16Params{1, data_types::u8, data_types::u4, data_types::u8, false, true}));
+                                           MoeGemvSchemeParams{1, data_types::dynamic, data_types::i4, data_types::i4},
+                                           MoeGemvSchemeParams{2, data_types::u8, data_types::u8, data_types::u8},
+                                           MoeGemvSchemeParams{1, data_types::u8, data_types::u4, data_types::u8},
+                                           // A shared expert in the routed dispatches follows the routed scheme: load8 with all-u4 weights only.
+                                           MoeGemvSchemeParams{1, data_types::u4, data_types::u4, data_types::u4, false, true},
+                                           MoeGemvSchemeParams{32, data_types::u4, data_types::u4, data_types::u4, false, true},
+                                           MoeGemvSchemeParams{2, data_types::dynamic, data_types::u4, data_types::u4, true, true},
+                                           MoeGemvSchemeParams{1, data_types::u8, data_types::u4, data_types::u8, false, true}));
 
 }  // namespace
 
@@ -1119,6 +1122,7 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
         return mem;
     };
 
+
     auto create_f16_tensor = [&](const std::vector<ov::float16>& values, int64_t b, int64_t f, int64_t y, int64_t x) {
         auto mem = engine.allocate_memory({data_types::f16, format::bfyx, {b, f, y, x}});
         set_values(mem, values);
@@ -1229,7 +1233,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
 
     // Offload: resident slots are refilled from a weights file holding the routed weights (gate/up/down) in plugin order.
     // Scales and zero points are not streamed: they stay resident and the slot copies are made from them.
-    // One quantization group per row keeps the file layout identical to the device layout.
     std::vector<size_t> weight_bin_offsets;
     // One file per test process: parallel test runners execute these cases at the same time.
     auto weights_path = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + "_moe_3gemm_otd_weights.bin");
@@ -1242,7 +1245,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
         }
     } weights_file_cleanup{param.lru_expert_num > 0 ? weights_path : std::filesystem::path{}};
     if (param.lru_expert_num > 0) {
-        ASSERT_TRUE(group_num == 1 && group_num2 == 1);
         std::ofstream ofs(weights_path, std::ios::binary | std::ios::trunc);
         ASSERT_TRUE(ofs.is_open()) << "Cannot create temp file: " << weights_path;
         auto append = [&](const void* data, size_t bytes) {
@@ -1348,7 +1350,8 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          moe_3gemm_compressed_gpu_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX,
+                                                              cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
                                             ::testing::Values(Moe3GemmTestParams{1, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{16, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 128},
@@ -1387,8 +1390,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_sub128_group_size,
                                                               Moe3GemmTestParams{1, true, 128, 256, 4, 2, 32},
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 32},
                                                               Moe3GemmTestParams{48, true, 128, 256, 4, 2, 32},
-                                                              // u4 groups of 64 and sizes of whole 8-group loads: U4_GROUP_LOAD8 on 32-wide
-                                                              // subgroups, with other experts and top_k than Qwen3.6-35B-A3B
+                                                              // u4 groups of 64 and sizes of whole 8-group loads: U4_GROUP_LOAD8 on integrated
+                                                              // GPUs, with fewer experts and a smaller top_k than moe_3gemm_gemv_scheme
                                                               Moe3GemmTestParams{1, true, 512, 512, 4, 2, 64},
                                                               Moe3GemmTestParams{2, true, 512, 1024, 4, 2, 64})));
 
@@ -1396,7 +1399,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_sub128_group_size,
 // Explicit threshold=32 on seq_len=8 keeps exercising exec_batched_gemv above the Xe2+ default threshold (5).
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_mtp,
                          moe_3gemm_compressed_gpu_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX,
+                                                              cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
                                             ::testing::Values(Moe3GemmTestParams{2, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{4, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{8, true, 128, 256, 4, 2, 128}.with_gemv_threshold(32),
@@ -1415,21 +1419,25 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_mtp,
 // The mlp_reduce local size must divide hidden_size; some drivers reject non-uniform work-groups.
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_hidden_not_multiple_of_1024,
                          moe_3gemm_compressed_gpu_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX,
+                                                              cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
                                             ::testing::Values(Moe3GemmTestParams{1, true, 2816, 512, 4, 2, 128},
                                                               Moe3GemmTestParams{2, true, 2816, 512, 4, 2, 128})));
 
 // Expert weights offloaded to disk (OFFLOAD_RATIO) with 4 of 8 experts resident. Two tokens with top-2 routing
 // always fit the resident slots, so the batched GEMV kernels run on remapped slot ids; eight tokens can exceed
 // them and fall back to the per-expert loop. The fourth case calls execute() twice with new inputs of the same size,
-// so the second call's kernels read the slot-id buffer the first call allocated.
+// so the second call's kernels read the slot-id buffer the first call allocated. The last two take U4_GROUP_LOAD8 on integrated
+// GPUs (u4 groups of 64, sizes of whole 8-group loads).
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                          moe_3gemm_compressed_gpu_random,
                          ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX),
                                             ::testing::Values(Moe3GemmTestParams{2, false, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{8, false, 256, 256, 8, 2, 256, false, 4},
-                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, 2})));
+                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, 2},
+                                                              Moe3GemmTestParams{1, true, 512, 1024, 8, 2, 64, false, 4},
+                                                              Moe3GemmTestParams{2, true, 512, 512, 8, 2, 64, false, 4})));
 
 class moe_3gemm_compressed_gpu_u4 : public ::testing::TestWithParam<cldnn::MoERouterFused::RoutingType> {};
 
@@ -1683,7 +1691,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_mtp_shared,
 // Shared-expert variant of smoke_batched_gemv_hidden_not_multiple_of_1024 (REDUCE_COUNT = MAX_TOPK + 1).
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_hidden_not_multiple_of_1024_shared,
                          moe_3gemm_compressed_gpu_shared_random,
-                         ::testing::Values(Moe3GemmTestParams{1, true, 2816, 512, 4, 2, 128}, Moe3GemmTestParams{2, true, 2816, 512, 4, 2, 128}));
+                         ::testing::Values(Moe3GemmTestParams{1, true, 2816, 512, 4, 2, 128},
+                                           Moe3GemmTestParams{2, true, 2816, 512, 4, 2, 128}));
 
 TEST_P(moe_3gemm_compressed_gpu_u4, moe_accuracy_test_u4) {
     auto routing_type = GetParam();
@@ -1846,7 +1855,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          ::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS));
 
 // Symmetric quantization tests (i4/i8 weights, no zero points)
-class moe_3gemm_compressed_gpu_symmetric_random : public ::testing::TestWithParam<std::tuple<cldnn::MoERouterFused::RoutingType, Moe3GemmTestParams>> {};
+class moe_3gemm_compressed_gpu_symmetric_random : public ::testing::TestWithParam<std::tuple<cldnn::MoERouterFused::RoutingType, Moe3GemmTestParams>> {
+};
 
 TEST_P(moe_3gemm_compressed_gpu_symmetric_random, moe_accuracy_test_symmetric) {
     const auto& [routing_type, param] = GetParam();
@@ -2071,7 +2081,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                                               Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 32},
                                                               Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 0},
                                                               Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 128, 64},
-                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, UINT64_MAX, UINT64_MAX, 40})));
+                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, UINT64_MAX, UINT64_MAX,
+                                                                                 40})));
 
 // Symmetric quantization test with shared expert
 class moe_3gemm_compressed_gpu_shared_symmetric_random : public ::testing::TestWithParam<Moe3GemmTestParams> {};
@@ -2324,7 +2335,8 @@ struct expert_mask_test_result {
     std::vector<std::vector<int>> topk;
 };
 
-void build_expert_mask_cpu(const int32_t* topk_id_buf, int max_tokens, int max_topk, int max_expert_num, expert_mask_test_result& result) {
+void build_expert_mask_cpu(const int32_t* topk_id_buf, int max_tokens, int max_topk, int max_expert_num,
+                           expert_mask_test_result& result) {
     result.pred_flag.assign(max_expert_num, 0);
     result.batch.assign(max_expert_num, {});
     result.topk.assign(max_expert_num, {});
@@ -2730,7 +2742,12 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{33, {true, false, true}, {true, false, true}}.with_shared({false, false, true}, SIZE_MAX),
                              // Per-GEMM routed dtypes next to a shared expert of its own: SHARED_MIXED needs 4-bit routed experts with
                              // groups of whole GEMV iterations, here an 8-bit down and 32-value groups
-                             MoeMixedDtypeParams{1, {true}, {false, true}, 32}.with_shared({false}, SIZE_MAX).on_own_gemv()),
+                             MoeMixedDtypeParams{1, {true}, {false, true}, 32}.with_shared({false}, SIZE_MAX).on_own_gemv(),
+                             // u4 groups of 64, sizes of whole 8-group loads (U4_GROUP_LOAD8 on integrated GPUs): the SHARED_MIXED slot,
+                             // and the shared expert's own GEMV on load8 (its N_BLOCK 16 dispatch) with routed u8 experts
+                             MoeMixedDtypeParams{1, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 512).in_routed_slot(),
+                             MoeMixedDtypeParams{4, {true}, {true}, 64}.with_shared({false}, SIZE_MAX).with_sizes(512, 512).in_routed_slot(),
+                             MoeMixedDtypeParams{4, {false}, {false}, 64}.with_shared({true}, 0).with_sizes(512, 1024).on_own_gemv()),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic
