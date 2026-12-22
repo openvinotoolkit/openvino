@@ -72,7 +72,8 @@ std::vector<TRShape> shape_infer(const Node* op,
                         negative_one_idx = i;
                     } else {
                         int64_t new_sum = 0;
-                        NODE_VALIDATION_CHECK(op,
+                        NODE_SHAPE_INFER_CHECK(op,
+                                              input_shapes,
                                               !ov::util::add_overflow(sum_of_splits, (*split_lengths)[i], new_sum),
                                               "Sum of split lengths overflows int64_t.");
                         sum_of_splits = new_sum;
@@ -82,7 +83,8 @@ std::vector<TRShape> shape_infer(const Node* op,
 
                 if (negative_one_idx >= 0 && dimension_at_axis.is_static()) {
                     const auto axis_length = dimension_at_axis.get_length();
-                    NODE_VALIDATION_CHECK(op,
+                    NODE_SHAPE_INFER_CHECK(op,
+                                          input_shapes,
                                           sum_of_splits <= axis_length,
                                           "Sum of split lengths exceeds the chosen axis length.");
                     (*split_lengths)[negative_one_idx] = axis_length - sum_of_splits;
