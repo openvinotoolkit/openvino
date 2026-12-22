@@ -351,6 +351,19 @@ private:
     ov::npuw::s11n::BF16Cache m_bf16_consts;
     ov::npuw::s11n::WeightsContext m_import_weights_ctx;
 
+    // Reclaimable pool of in-place weights, if any (NPUW_WEIGHTS_POOL_PROVIDER), and the generation of it that the
+    // closures of this model were made from.
+    ov::npuw::s11n::InplacePoolPtr m_inplace_pool;
+    std::uint64_t m_inplace_seen_generation = 0;
+    std::mutex m_inplace_recover_mutex;
+    void refresh_inplace_closures();
+
+public:
+    // Called after an inference failed. If the pool was reclaimed, recovers it and refreshes the closures; returns
+    // true if the infer request has to bind the closures again and run again.
+    bool recover_inplace_weights();
+
+private:
     std::shared_future<void> m_eval_future;
 
     static void validate_submodels(const std::vector<CompiledModelDesc>& submodels);

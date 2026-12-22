@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -23,6 +24,7 @@
 #include "host_flash_attention.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/runtime/file_handle.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "orc.hpp"
 #include "pyramid_attention.hpp"
 #include "spatial.hpp"
@@ -157,6 +159,20 @@ struct CompiledContext {
     BF16Cache bf16_consts;
 };
 
+// Experimental (NPUW_WEIGHTS_POOL): the weights file lives in externally provided memory that is already imported into
+// the NPU context once. Weights are used in place (a view at `base + offset`), no copy into NPUW allocated memory.
+struct InplacePool {
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0;
+    std::shared_ptr<void> keepalive;  // keeps the pool (the remote tensor) alive
+
+    // Reclaimable pool (NPUW_WEIGHTS_POOL_PROVIDER). Without it the pool is fixed.
+    std::function<ov::Tensor()> acquire;
+    std::mutex mutex;              // serializes recoveries
+    std::uint64_t generation = 0;  // changes every time the pool was replaced
+};
+using InplacePoolPtr = std::shared_ptr<InplacePool>;
+
 struct WeightsContext {
     struct CtxHash {
         inline size_t operator()(const std::pair<std::size_t, std::size_t>& p) const {
@@ -193,6 +209,7 @@ struct WeightsContext {
     ConstsCache consts_cache;
     BF16Cache bf16_consts;
     ov::FileHandleProvider handle_provider = nullptr;
+    InplacePoolPtr inplace_pool = nullptr;
 };
 
 // Context for deserializing submodels with dynamic attention mechanisms

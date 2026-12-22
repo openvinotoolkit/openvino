@@ -91,6 +91,11 @@ ov::Tensor Const::eval() const {
         return ov::npuw::util::copy_tensor_from_const(m_node);
     }
 
+    // In-place pool: the weight is a view into the externally provided pool, nothing to map or copy.
+    if (m_inplace_pool) {
+        return ov::Tensor(m_cached_type, m_cached_shape, m_inplace_pool->base + m_offset);
+    }
+
     // Weightless import case. Mmmap CPU weight on demand to avoid allocating all weights at once.
     if (!m_weights_path.empty() || m_handle_provider) {
         NPUW_ASSERT(!m_read_from_bin &&
@@ -120,7 +125,7 @@ LazyTensor::Meta Const::eval_meta() const {
     }
 
     // Weightless import case
-    if (!m_weights_path.empty() || m_handle_provider) {
+    if (!m_weights_path.empty() || m_handle_provider || m_inplace_pool) {
         return {m_cached_shape, m_cached_type};
     }
 
@@ -158,11 +163,16 @@ void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
             // It doesn't introduce extra allocation, however it allows to gradually 1 by 1
             // read mmaped CPU weights and allocate them on device without loading all the weights first.
             // Thus the memory consumption during import is greatly reduced but at the slight cost of performance.
-            NPUW_ASSERT(!ctx.weights_path.empty() || ctx.handle_provider);
-            // Just save weights_path for the eval() to call the actual mmap.
-            m_weights_path = ctx.weights_path;
-            // Also save handle_provider if available
-            m_handle_provider = ctx.handle_provider;
+            NPUW_ASSERT(!ctx.weights_path.empty() || ctx.handle_provider || ctx.inplace_pool);
+            if (ctx.inplace_pool) {
+                NPUW_ASSERT(m_offset + m_byte_size <= ctx.inplace_pool->size && "In-place weight is out of the pool");
+                m_inplace_pool = ctx.inplace_pool;
+            } else {
+                // Just save weights_path for the eval() to call the actual mmap.
+                m_weights_path = ctx.weights_path;
+                // Also save handle_provider if available
+                m_handle_provider = ctx.handle_provider;
+            }
         }
     } else {
         auto it = ctx.consts_cache.find({m_offset, m_byte_size});
@@ -210,6 +220,7 @@ static void drop_file_range(const std::string& path,
 
 void Const::detach() {
     m_node.reset();
+    m_inplace_pool.reset();
     m_read_from_bin = ov::Tensor();
     const bool was_mapped = m_mmaped_weights != nullptr;
     m_mmaped_weights.reset();
@@ -833,6 +844,25 @@ ov::Tensor LazyTensor::eval() const {
         return ov::Tensor();
     }
     return m_impl->eval();
+}
+
+std::size_t LazyTensor::inplace_offset() const {
+    if (m_impl) {
+        if (const auto* c = std::get_if<op::Const>(&m_impl->m_transform)) {
+            return c->inplace_offset();
+        }
+    }
+    return 0;
+}
+
+ov::npuw::s11n::InplacePoolPtr LazyTensor::inplace_pool() const {
+    if (!m_impl) {
+        return nullptr;
+    }
+    if (const auto* c = std::get_if<op::Const>(&m_impl->m_transform)) {
+        return c->inplace_pool();
+    }
+    return nullptr;
 }
 
 LazyTensor::Meta LazyTensor::eval_meta() const {
