@@ -120,6 +120,7 @@
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
+#include "transformations/fp16_compression/mark_sum_div_count.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/op_conversions/convert_avgpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_batch_to_space.hpp"
@@ -131,6 +132,7 @@
 #include "transformations/op_conversions/convert_gather_upgrade.hpp"
 #include "transformations/op_conversions/convert_gelu.hpp"
 #include "transformations/op_conversions/convert_interpolate1_to_interpolate4.hpp"
+#include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 #include "transformations/op_conversions/convert_maxpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_mod.hpp"
 #include "transformations/op_conversions/convert_previous_nms_to_nms_9.hpp"
@@ -615,6 +617,7 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSumDivCount);
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::AlignMixedFP32FP16Types);
         CPU_REGISTER_PASS_COMMON(manager,
                                  ov::pass::ConvertPrecision,
@@ -644,6 +647,19 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexer, false);
     CPU_REGISTER_PASS_X64(manager, SparseAttentionKVCacheFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::GatedDeltaNetFusion);
+    CPU_REGISTER_PASS_COMMON(manager, ov::pass::ConvertLinearAttentionToGatedDeltaNet);
+    // The f16 -> f32 ConvertPrecision is registered later, so the node type is still f16 here even when f16 will be
+    // executed in f32. Keep the decomposition only when f16 is kept for native execution, or when
+    // Graph::EnforceInferencePrecision later narrows the node to bf16: the GatedDeltaNet JIT rounds the state per token
+    // in both cases, while the decomposition keeps f32 accumulation.
+    const auto keep_linear_attention = [f16_kept = precisions.count(ov::element::f16) == 0,
+                                        bf16_enforced = config.inferencePrecision ==
+                                                        ov::element::bf16](const_node_ptr& node) -> bool {
+        const auto type = node->get_output_element_type(0);
+        return (f16_kept && type == ov::element::f16) ||
+               (bf16_enforced && any_of(type, ov::element::f32, ov::element::f16));
+    };
+    CPU_SET_CALLBACK_COMMON(manager, keep_linear_attention, ov::pass::ConvertLinearAttentionToGatedDeltaNet);
     // Before CommonOptimizations, which folds the 1/C scalings of the READ pattern into the weights. The WRITE pattern
     // stays eltwise (its Add is moved next to the Multiply), so the CPU Eltwise fusion can take it.
     CPU_REGISTER_PASS_X64(manager, ov::pass::GatedResidualFusion, false /* fuse_write */);

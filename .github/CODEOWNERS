@@ -70,6 +70,23 @@
 /src/common/snippets/ @openvinotoolkit/openvino-ie-cpu-maintainers
 /thirdparty/xbyak/ @openvinotoolkit/openvino-ie-cpu-maintainers
 
+# OpenVINO CPU ARM:
+/src/plugins/intel_cpu/**/aarch64/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/**/arm/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/**/acl/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/**/kleidiai/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/**/kai/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/src/utils/arm_isa_support.* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/ComputeLibrary/**/* @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/ComputeLibrary @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/kleidiai @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/ACLConfig.cmake @openvinotoolkit/openvino-arm-maintainers
+/src/plugins/intel_cpu/thirdparty/FindACL.cmake @openvinotoolkit/openvino-arm-maintainers
+/cmake/arm*.toolchain.cmake @openvinotoolkit/openvino-arm-maintainers
+/cmake/rpi* @openvinotoolkit/openvino-arm-maintainers
+/cmake/rpi_cross/**/* @openvinotoolkit/openvino-arm-maintainers
+/.github/dockerfiles/**/*arm64*/**/* @openvinotoolkit/openvino-arm-maintainers
+
 # OpenVINO LPT
 /src/common/low_precision_transformations/  @openvinotoolkit/openvino-ie-lpt-maintainers
 
