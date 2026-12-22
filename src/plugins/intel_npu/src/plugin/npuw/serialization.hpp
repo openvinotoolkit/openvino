@@ -123,15 +123,31 @@ public:
     explicit ImportDepthGuard(bool only_if_depth_is_zero = false);
     ~ImportDepthGuard();
 
-    // Number of NPUW imports currently active on this thread
-    static std::size_t current_depth();
-
     ImportDepthGuard(const ImportDepthGuard&) = delete;
     ImportDepthGuard& operator=(const ImportDepthGuard&) = delete;
 
 private:
     bool m_active = false;
 };
+
+// Marks the current thread as importing a backend payload (a submodel blob) of an NPUW blob.
+// Unlike ImportDepthGuard, it is not raised while NPUW runs user callbacks such as decryption.
+class BackendImportScope {
+public:
+    BackendImportScope();
+    ~BackendImportScope();
+
+    static bool active();
+
+    BackendImportScope(const BackendImportScope&) = delete;
+    BackendImportScope& operator=(const BackendImportScope&) = delete;
+};
+
+// Imports one backend payload of an NPUW blob through the core of the given plugin.
+ov::SoPtr<ov::ICompiledModel> import_backend_model(const std::shared_ptr<const ov::IPlugin>& plugin,
+                                                   std::istream& stream,
+                                                   const std::string& device,
+                                                   const std::map<std::string, Any>& config);
 
 // Maps the weights a FileHandleProvider points at.
 //

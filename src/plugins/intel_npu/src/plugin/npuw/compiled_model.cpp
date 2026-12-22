@@ -1317,7 +1317,8 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize_impl(
                 std::string model_blob;
                 stream & model_blob;
                 std::stringstream buffer(model_blob, std::ios::in | std::ios::out | std::ios::binary);
-                imported_compiled_model = submodel_ctx->plugin->get_core()->import_model(buffer, device, import_config);
+                imported_compiled_model =
+                    ov::npuw::s11n::import_backend_model(submodel_ctx->plugin, buffer, device, import_config);
             }
             compiled_model = imported_compiled_model;
             resolved_submodel_ctx.emplace(submodel_ctx->plugin, device, compiled_model, import_config);

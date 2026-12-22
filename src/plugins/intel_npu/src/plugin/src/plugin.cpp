@@ -68,9 +68,9 @@ std::shared_ptr<ov::ICompiledModel> import_model_npuw(std::istream& stream,
                                                       ov::AnyMap& properties,
                                                       std::shared_ptr<const ov::IPlugin> pluginSO) {
     if (ov::npuw::ICompiledModel::is_npuw_blob(stream)) {
-        // NPUW only reaches this gateway while importing its own submodels. This also covers submodels reached
-        // through HETERO/AUTO/MULTI, which the NPU_USE_NPUW=NO override cannot.
-        OPENVINO_ASSERT(ov::npuw::s11n::ImportDepthGuard::current_depth() == 0,
+        // A backend payload of an NPUW blob must not be an NPUW blob itself. This also covers payloads reached
+        // through HETERO, which the NPU_USE_NPUW=NO override cannot.
+        OPENVINO_ASSERT(!ov::npuw::s11n::BackendImportScope::active(),
                         "A submodel blob inside an NPUW blob is itself an NPUW blob: nested NPUW imports are not "
                         "supported. NPU_USE_NPUW of the outer import has no effect on this.");
         const auto use_npuw_it = properties.find(ov::intel_npu::use_npuw.name());

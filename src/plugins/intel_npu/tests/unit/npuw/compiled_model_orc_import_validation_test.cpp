@@ -17,6 +17,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/util/codec_xor.hpp"
 #include "serialization.hpp"
 
 #define private public
@@ -242,6 +243,19 @@ std::string make_nested_npuw_orc_chain(std::size_t depth, const std::string& dev
     }
 
     return blob;
+}
+
+// An NPUW blob whose only submodel has no backend payload, so importing it needs no device.
+std::string make_backend_free_npuw_blob(bool encrypted) {
+    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
+    compiled->m_dev_list = {""};
+    compiled->m_cfg.update({{"NPUW_DEVICES", "NPU"}});
+    compiled->m_compiled_submodels.emplace_back();
+    if (encrypted) {
+        compiled->m_non_npuw_props[ov::cache_encryption_callbacks.name()] =
+            ov::EncryptionCallbacks{ov::util::codec_xor, ov::util::codec_xor};
+    }
+    return export_compiled_model(compiled);
 }
 
 std::string make_nested_batched_wrapper_chain(std::size_t depth) {
@@ -735,6 +749,24 @@ TEST(CompiledModelOrcImportValidationTest, RejectsNestedNpuwAtNpuPluginGateway) 
     OV_EXPECT_THROW_HAS_SUBSTRING(core.import_model(stream, "NPU", {{ov::intel_npu::use_npuw.name(), true}}),
                                   ov::Exception,
                                   "nested NPUW imports are not supported");
+}
+
+TEST(CompiledModelOrcImportValidationTest, AcceptsIndependentNpuwImportFromDecryptCallback) {
+    ov::Core core;
+    const auto inner_blob = make_backend_free_npuw_blob(false);
+    bool callback_imported = false;
+    const ov::EncryptionCallbacks callbacks{ov::util::codec_xor, [&](const std::string& encrypted) {
+                                                std::stringstream inner(
+                                                    inner_blob,
+                                                    std::ios::in | std::ios::out | std::ios::binary);
+                                                EXPECT_NO_THROW(core.import_model(inner, "NPU"));
+                                                callback_imported = true;
+                                                return ov::util::codec_xor(encrypted);
+                                            }};
+
+    std::stringstream outer(make_backend_free_npuw_blob(true), std::ios::in | std::ios::out | std::ios::binary);
+    EXPECT_NO_THROW(core.import_model(outer, "NPU", {{ov::cache_encryption_callbacks.name(), callbacks}}));
+    EXPECT_TRUE(callback_imported);
 }
 
 TEST(CompiledModelOrcImportValidationTest, AcceptsMockedNestedNpuwOrcImportsBelowDepthLimit) {
