@@ -10,7 +10,7 @@ llama.cpp build or model download is needed unless they are regenerated.
 | Suite | Layout | Families |
 |---|---|---|
 | `GGUFMMProjAccuracy` | `inputs`, `embeddings` and family-specific index inputs | `gemma3` (+`_fused`, `_legacy`), `idefics3`, `janus_pro`, `mlp` (+`_norm`, `_feature`), `internvl` (+`_qknorm`), `resampler` (+`_v2`, `_v4`, `_legacy`), `qwen2vl_merger`, `qwen2.5vl_merger` (+`_window_video`), `qwen3vl_merger`, `qwen2a`, `ultravox`, `voxtral` (+`_odd`), `musicflamingo`, `meralion` (+`_frame_norm`), `glma` |
-| `GGUFMMProjDynamicAccuracy` | two input sizes as `0.*` and `1.*`; one compiled model must serve both | `muse-glimmer`, `muse-glimmer-1.5` (+`_video`), `inkling2v`, `pixtral` (+`_merge`), `phi4`, `gemma4v` (+`_one_sided`), `gemma4uv` (+`_low_contrast`), `gemma4ua`, `gemma4a`, `minicpmv4_6`, `minicpm_ocr_1_0_4x`, `deepseekocr` (+`_resize`, `_overview`), `deepseekocr2` (+`_overview`); `qwen2.5vl_merger_grids` and `resampler_grids` rerun single-grid fixture models |
+| `GGUFMMProjDynamicAccuracy` | two input sizes as `0.*` and `1.*`; one compiled model must serve both | `muse-glimmer` (+`_pair`), `muse-glimmer-1.5` (+`_video`), `inkling2v`, `pixtral` (+`_merge`), `phi4`, `gemma4v` (+`_one_sided`), `gemma4uv` (+`_low_contrast`), `gemma4ua`, `gemma4a`, `minicpmv4_6`, `minicpm_ocr_1_0_4x`, `deepseekocr` (+`_resize`, `_overview`), `deepseekocr2` (+`_overview`); `qwen2.5vl_merger_grids` and `resampler_grids` rerun single-grid fixture models |
 
 Suffixes select fixture variants, for example fused QKV, legacy FFN names, concatenated CLIP
 feature layers, whole-tensor QK norms, an odd frame count, one-sided clipping bounds or OCR
@@ -35,8 +35,12 @@ which has aligned-corner position interpolation, the Muse Glimmer encoder, and a
 that no longer clamps its source in place. The Gemma4 fixtures clip only the Q input, so
 clipping that leaks into the shared K/V input fails them.
 
-`muse-glimmer-1.5` and `muse-glimmer-1.5_video` use upstream
-`b4db4ebf88c515e9d525c4065748741e0912e829`. The image fixture feeds one image as both frames
+`muse-glimmer`, `muse-glimmer_pair`, `muse-glimmer-1.5` and `muse-glimmer-1.5_video` use upstream
+`b4db4ebf88c515e9d525c4065748741e0912e829`. For projector type `muse-glimmer` this revision resizes
+the position table with height and width exchanged (ggml-org/llama.cpp#32433), which the base
+revision does not; the two `muse-glimmer` fixtures run at 12x8 and 4x12 pixels, and
+`muse-glimmer_pair` is a `muse-glimmer` file with the second patch slab and a patch bias that is
+not applied. The 1.5 image fixture feeds one image as both frames
 of a pair at 12x8 and 4x12 pixels; the video fixture feeds two different frames with 2x2
 pooled tokens at 16x8 and 8x24 pixels. Build `mmproj_oracle.cpp` with `-DGGUF_ORACLE_VIDEO`
 against this revision; the generator sets `GGUF_ORACLE_VIDEO` for the video fixture.

@@ -1887,13 +1887,15 @@ TEST_F(GGUFMMProj, Qwen25OmniResolvesProjectorPerModality) {
 }
 
 TEST_F(GGUFMMProj, MuseGlimmerFramePairFollowsSecondPatchSlab) {
-    const auto build = [&](const std::string& projector, bool second_slab) {
+    const auto build = [&](const std::string& projector,
+                           bool second_slab,
+                           const std::vector<uint64_t>& slab = {2, 2, 3, 8}) {
         writer = ov_gguf_test::GgufWriter{};
         writer.kv_str("general.architecture", "clip");
         writer.kv_bool("clip.use_gelu", true);
         encoder("vision", projector);
         if (second_slab)
-            weight("v.patch_embd.weight.1", {2, 2, 3, 8});
+            weight("v.patch_embd.weight.1", slab);
         weight("mm.0.weight", {32, 10});
         weight("mm.1.weight", {10, 10});
         weight("mm.2.weight", {10, 6});
@@ -1928,6 +1930,15 @@ TEST_F(GGUFMMProj, MuseGlimmerFramePairFollowsSecondPatchSlab) {
     EXPECT_EQ(additions(pooled), additions(folded));
 
     OV_EXPECT_THROW(build("muse-glimmer-1.5", false), ov::Exception, testing::HasSubstr("v.patch_embd.weight.1"));
+
+    // A second slab of another shape would broadcast or fail at inference.
+    for (const std::vector<uint64_t>& slab : {std::vector<uint64_t>{2, 2, 3, 1}, {1, 1, 3, 8}, {2, 2, 1, 8}}) {
+        for (const std::string projector : {"muse-glimmer", "muse-glimmer-1.5"}) {
+            OV_EXPECT_THROW(build(projector, true, slab),
+                            ov::Exception,
+                            testing::HasSubstr("must have the shape of v.patch_embd.weight"));
+        }
+    }
 }
 
 TEST_F(GGUFMMProj, ResamplerRejectsUnknownVersion) {
@@ -2366,6 +2377,7 @@ TEST_P(GGUFMMProjDynamicAccuracy, ReusesCompiledModelAcrossGrids) {
 INSTANTIATE_TEST_SUITE_P(Reference,
                          GGUFMMProjDynamicAccuracy,
                          ::testing::Values("muse-glimmer",
+                                           "muse-glimmer_pair",
                                            "muse-glimmer-1.5",
                                            "muse-glimmer-1.5_video",
                                            "inkling2v",
