@@ -266,7 +266,7 @@ bool GroupedMatMul::isInputReleased([[maybe_unused]] size_t port) const {
 #if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
     if (port == WEIGHTS) {
         const auto* executor = dynamic_cast<const GroupedMatMulDnnlExecutor*>(m_executor.get());
-        return executor && executor->usesIndependentWeights(*m_memory.at(ARG_GMM_WEIGHTS));
+        return executor != nullptr && executor->usesIndependentWeights(*m_memory.at(ARG_GMM_WEIGHTS));
     }
 #endif
     return false;

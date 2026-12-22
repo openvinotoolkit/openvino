@@ -266,7 +266,7 @@ bool GatherMatmulDnnlExecutor::usesIndependentWeights(const IMemory& original) c
     }
     const auto packed = reinterpret_cast<uintptr_t>(m_weightsMemory->getData());
     const auto source = reinterpret_cast<uintptr_t>(original.getData());
-    return packed != 0u && source != 0u &&
+    return packed != 0U && source != 0U &&
            (packed < source ? source - packed >= m_weightsMemory->getSize() : packed - source >= original.getSize());
 }
 

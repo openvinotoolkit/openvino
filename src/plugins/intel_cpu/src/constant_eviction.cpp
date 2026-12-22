@@ -14,6 +14,7 @@
 
 #include "cpu_memory.h"
 #include "openvino/core/model.hpp"
+#include "openvino/core/type.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
@@ -73,7 +74,8 @@ void ConstantEvictionPlan::init(const ov::Model& model) {
         }
         ranges.push_back({begin, end, inBody ? nullptr : std::move(constant)});
     };
-    const auto collectRanges = [&](const auto& self, const ov::Model& current, bool inBody, bool inNestedGraph) -> void {
+    const auto collectRanges =
+        [&](const auto& self, const ov::Model& current, bool inBody, bool inNestedGraph) -> void {
         for (const auto& op : current.get_ordered_ops()) {
             if (const auto subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
                 const bool nestedGraph = inNestedGraph || !ov::is_type<ov::snippets::op::Subgraph>(op);
@@ -168,10 +170,9 @@ void ConstantEvictionPlan::evictUnread(AddressRanges live) {
                 source.buffer->hint_evict(cursor - source.begin, end - cursor);
             }
         };
-        const auto first =
-            std::lower_bound(live.begin(), live.end(), source.begin, [](const auto& range, auto value) {
-                return range.second <= value;
-            });
+        const auto first = std::lower_bound(live.begin(), live.end(), source.begin, [](const auto& range, auto value) {
+            return range.second <= value;
+        });
         for (auto it = first; it != live.end() && it->first < sourceEnd; ++it) {
             evictUpTo(it->first);
             cursor = std::min(it->second, sourceEnd);
@@ -186,7 +187,8 @@ void ConstantEvictionPlan::addSource(const ov::op::v0::Constant& constant, uintp
     if (ov::wsh::Extension::get_constant_source_id(constant) != ov::wsh::invalid_source_id) {
         const auto base = begin - static_cast<size_t>(ov::wsh::Extension::get_constant_id(constant));
         if (!m_sources.count(base)) {
-            if (const auto buffer = ov::wsh::Extension::get_constant_source_buffer(constant)) {
+            if (const std::shared_ptr<ov::AlignedBuffer> buffer =
+                    ov::wsh::Extension::get_constant_source_buffer(constant)) {
                 m_sources.emplace(base, Source{buffer, base, buffer->size()});
             }
         }

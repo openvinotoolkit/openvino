@@ -864,8 +864,7 @@ bool FullyConnected::canReleaseInputAfterPreparation(size_t port) const {
     const auto widthAxis = inputShape.getRank() - 2;
     const auto minWidth = inputShape.getMinDims()[widthAxis];
     const auto maxWidth = inputShape.getMaxDims()[widthAxis];
-    return (minWidth != Shape::UNDEFINED_DIM && minWidth > fcConv1x1MaxWidth) ||
-           (maxWidth != Shape::UNDEFINED_DIM && maxWidth < fcConv1x1MinWidth);
+    return (minWidth != Shape::UNDEFINED_DIM && minWidth > fcConv1x1MaxWidth) || maxWidth < fcConv1x1MinWidth;
 }
 
 ov::element::Type FullyConnected::getRuntimePrecision() const {

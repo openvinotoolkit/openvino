@@ -431,7 +431,7 @@ static void evictReleasedInputs(const Node& node, ConstantEvictionPlan& eviction
         return;
     }
     const auto* fullyConnected = afterDynamicUpdate ? dynamic_cast<const node::FullyConnected*>(&node) : nullptr;
-    const bool preparationSkipped = fullyConnected && !fullyConnected->isExecutable();
+    const bool preparationSkipped = fullyConnected != nullptr && !fullyConnected->isExecutable();
     for (size_t port = 0; port < node.getParentEdges().size(); ++port) {
         const bool released = node.isInputReleased(port);
         const bool deferred = preparationSkipped && fullyConnected->canReleaseInputAfterPreparation(port);

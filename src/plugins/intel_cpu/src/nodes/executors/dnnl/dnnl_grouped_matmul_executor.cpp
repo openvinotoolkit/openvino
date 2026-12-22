@@ -206,7 +206,7 @@ bool GroupedMatMulDnnlExecutor::usesIndependentWeights(const IMemory& original) 
     }
     const auto packed = reinterpret_cast<uintptr_t>(m_weights_memory->getData());
     const auto source = reinterpret_cast<uintptr_t>(original.getData());
-    return packed != 0u && source != 0u &&
+    return packed != 0U && source != 0U &&
            (packed < source ? source - packed >= m_weights_memory->getSize() : packed - source >= original.getSize());
 }
 
