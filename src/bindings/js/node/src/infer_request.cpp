@@ -71,7 +71,7 @@ void InferRequestWrap::set_input_tensor(const Napi::CallbackInfo& info) {
         if (info.Length() == 1 && info[0].IsObject()) {
             _infer_request.set_input_tensor(cast_to_tensor(info, 0));
         } else if (info.Length() == 2 && info[0].IsNumber() && info[1].IsObject()) {
-            const auto idx = info[0].ToNumber().Int32Value();
+            const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
             _infer_request.set_input_tensor(idx, cast_to_tensor(info, 1));
         } else {
             OPENVINO_THROW(std::string("InferRequest.setInputTensor() invalid argument."));
@@ -86,7 +86,7 @@ void InferRequestWrap::set_output_tensor(const Napi::CallbackInfo& info) {
         if (info.Length() == 1 && info[0].IsObject()) {
             _infer_request.set_output_tensor(cast_to_tensor(info, 0));
         } else if (info.Length() == 2 && info[0].IsNumber() && info[1].IsObject()) {
-            const auto idx = info[0].ToNumber().Int32Value();
+            const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
             _infer_request.set_output_tensor(idx, cast_to_tensor(info, 1));
         } else {
             OPENVINO_THROW(std::string("InferRequest.setOutputTensor() invalid argument."));
@@ -128,7 +128,7 @@ Napi::Value InferRequestWrap::get_input_tensor(const Napi::CallbackInfo& info) {
         if (info.Length() == 0) {
             tensor = _infer_request.get_input_tensor();
         } else {
-            tensor = _infer_request.get_input_tensor(info[0].ToNumber().Int32Value());
+            tensor = _infer_request.get_input_tensor(js_to_cpp<size_t>(info.Env(), info[0]));
         }
         return TensorWrap::wrap(info.Env(), tensor);
     } catch (std::exception& e) {
@@ -149,7 +149,7 @@ Napi::Value InferRequestWrap::get_output_tensor(const Napi::CallbackInfo& info) 
         if (info.Length() == 0) {
             tensor = _infer_request.get_output_tensor();
         } else {
-            tensor = _infer_request.get_output_tensor(info[0].ToNumber().Int32Value());
+            tensor = _infer_request.get_output_tensor(js_to_cpp<size_t>(info.Env(), info[0]));
         }
         return TensorWrap::wrap(info.Env(), tensor);
     } catch (std::exception& e) {

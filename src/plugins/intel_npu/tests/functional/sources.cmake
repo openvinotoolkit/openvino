@@ -71,7 +71,6 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/behavior/remote_tensor_tests/dma_buf_remote_run.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/remote_tensor_tests/dx12_remote_run.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/remote_tensor_tests/remote_run.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/behavior/replace_sw_layers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/roi_tensors_tests/roi_tensors_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/vm/level_zero_allocator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/vm/vm_runtime.cpp
@@ -101,7 +100,9 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/internal/plugin/test_properties.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/vcl_loader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_cmd_queue_pool_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_allocation_name_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_mem_pool_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_mem_types_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/utils/zero/zero_wrappers_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/main.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/compiled_model/compiled_model_base.cpp

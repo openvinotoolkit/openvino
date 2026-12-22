@@ -27,6 +27,11 @@ public:
     std::vector<activation_func> activations() const {
         return get_primitive()->activations;
     }
+    // Shape inference reads no input values. With the default (all inputs), the weights, which oneDNN reads at every
+    // time step, would be kept in host memory.
+    std::vector<size_t> get_shape_infer_dependencies() const override {
+        return {};
+    }
     bool permute_inserted = false;
 };
 
