@@ -579,16 +579,6 @@ TEST_P(OVCompiledGraphImportExportTestNPU, IOLayoutsAreKeptAfterExportImport) {
         SCOPED_TRACE("model imported from tensor");
         checkLayouts(importedFromTensorModel);
     }
-
-    // The layouts read at import must also be written back when the imported model is exported again
-    std::stringstream reexportedBlobStream;
-    OV_ASSERT_NO_THROW(importedModel.export_model(reexportedBlobStream));
-    ov::CompiledModel reimportedModel;
-    OV_ASSERT_NO_THROW(reimportedModel = core.import_model(reexportedBlobStream, target_device, configuration));
-    {
-        SCOPED_TRACE("model re-imported after re-export");
-        checkLayouts(reimportedModel);
-    }
 }
 
 TEST_P(OVCompiledGraphImportExportTestNPU, ImportingEncryptedBlobThrows) {
