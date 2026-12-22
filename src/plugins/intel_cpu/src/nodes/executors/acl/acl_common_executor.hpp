@@ -4,9 +4,15 @@
 
 #pragma once
 
+#include <array>
+#include <functional>
+#include <memory>
+
 #include "arm_compute/runtime/NEON/NEFunctions.h"
 #include "cpu_memory.h"
+#include "memory_desc/cpu_memory_desc.h"
 #include "nodes/executors/executor.hpp"
+#include "nodes/executors/memory_arguments.hpp"
 
 namespace ov::intel_cpu {
 
@@ -24,6 +30,7 @@ enum ACLArgs : uint8_t {
 };
 
 using ACLFunction = std::unique_ptr<arm_compute::IFunction>;
+using ACLDescs = std::array<MemoryDescCPtr, ACLArgs::COUNT_OF_ARGS>;
 using ACLShapes = std::array<arm_compute::TensorShape, ACLArgs::COUNT_OF_ARGS>;
 using ACLInfos = std::array<std::shared_ptr<arm_compute::TensorInfo>, ACLArgs::COUNT_OF_ARGS>;
 using ACLTensors = std::array<std::shared_ptr<arm_compute::Tensor>, ACLArgs::COUNT_OF_ARGS>;
@@ -34,9 +41,12 @@ struct ACLTensorAttrs {
     std::array<bool, ACLArgs::COUNT_OF_ARGS> memoryUsageIndicator{};
 };
 
+ACLInfos make_acl_tensor_infos(const ACLDescs& descs,
+                               const ACLTensorAttrs& attrs,
+                               const std::function<void(ACLShapes&)>& updateShapes);
+
 class ACLCommonExecutor : public Executor {
 public:
-    ACLCommonExecutor();
     virtual void updateTensorsShapes(ACLShapes& aclMemoryShapes) = 0;
     virtual arm_compute::Status validateTensorsInfo(const ACLInfos& aclMemoryInfos) = 0;
     virtual ACLFunction configureFunction(const ACLTensors& aclMemoryTensors) = 0;
@@ -45,20 +55,12 @@ public:
     }
     void execute(const MemoryArgs& memory) override;
     bool update(const MemoryArgs& memory) override;
-    arm_compute::TensorInfo& getTensorInfo(ACLArgs index) {
-        return *aclMemoryInfos[index].get();
-    }
-    ~ACLCommonExecutor() override;
 
 protected:
     ACLTensorAttrs aclTensorAttrs;
-    virtual std::shared_ptr<arm_compute::TensorInfo> initTensorInfo(const arm_compute::TensorShape& tensorShape,
-                                                                    const arm_compute::DataType& dataType,
-                                                                    const arm_compute::DataLayout& dataLayout);
 
 private:
     ACLTensors aclMemoryTensors;
-    ACLInfos aclMemoryInfos;
     ACLFunction iFunction = nullptr;
 };
 

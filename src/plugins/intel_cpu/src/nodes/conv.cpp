@@ -798,7 +798,7 @@ void Convolution::prepareParams() {
     m_memory[ARG_DST] = withSumBroadcast ? subgraph->getInput(0)->getDstMemoryAtPort(0) : getDstMemoryAtPort(0);
     const auto& executor = withSumBroadcast ? createFallbackExecutor() : m_executor;
     assert(executor);
-    executor->update(m_memory);
+    CPU_NODE_ASSERT(executor->update(m_memory), "Failed to prepare the convolution executor");
 }
 
 void Convolution::redefineOutputMemory(const std::vector<VectorDims>& newOutputShapes) {

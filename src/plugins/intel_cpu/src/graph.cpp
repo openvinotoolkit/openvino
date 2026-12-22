@@ -1651,12 +1651,23 @@ template <typename UpdateStrategy>
 void Graph::InferDynamic(SyncInferRequest* request, int numaId, UpdateStrategy&& update) {
     size_t inferCounter = 0;
     for (auto stopIndx : m_executableSyncNodesInds) {
-        std::forward<UpdateStrategy>(update)(stopIndx);
+        try {
+            std::forward<UpdateStrategy>(update)(stopIndx);
 
-        for (; inferCounter < stopIndx; ++inferCounter) {
-            auto& node = m_executableGraphNodes[inferCounter];
+            for (; inferCounter < stopIndx; ++inferCounter) {
+                auto& node = m_executableGraphNodes[inferCounter];
 
-            ExecuteNodeWithCatch(node, request, numaId);
+                ExecuteNodeWithCatch(node, request, numaId);
+            }
+        } catch (...) {
+            // Preparation can change shapes and executors before a node records its input dimensions.
+            for (size_t i = inferCounter; i < stopIndx; ++i) {
+                const auto& node = m_executableGraphNodes[i];
+                if (node->isDynamicNode()) {
+                    node->lastInputDims.clear();
+                }
+            }
+            throw;
         }
     }
 }
