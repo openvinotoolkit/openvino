@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "bagel_infer_request.hpp"
+#include "bagel_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "npuw/llm_compiled_model_utils.hpp"
 #include "npuw/logging.hpp"

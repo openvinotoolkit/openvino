@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "../bagel_compiled_model.hpp"
+#include "../bagel_utils.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 
 namespace ov::npuw::bagel {

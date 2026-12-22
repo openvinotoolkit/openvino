@@ -23,6 +23,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "pipelines/bagel/bagel_compiled_model.hpp"
+#include "pipelines/bagel/bagel_utils.hpp"
 
 namespace {
 

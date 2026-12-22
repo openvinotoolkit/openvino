@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
+#include "bagel_utils.hpp"
 #include "npuw/infer_request_utils.hpp"
 #include "npuw/util.hpp"
 #include "openvino/runtime/iremote_tensor.hpp"

@@ -7,7 +7,8 @@
 #include <string>
 #include <unordered_set>
 
-#include "../bagel_compiled_model.hpp"
+#include "../bagel_utils.hpp"
+#include "npuw/util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/parameter.hpp"
 

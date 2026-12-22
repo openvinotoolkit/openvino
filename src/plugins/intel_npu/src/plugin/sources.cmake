@@ -247,6 +247,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_infer_request.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_utils.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/bagel_utils.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/convert_index_copy_to_scatter_update.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/convert_index_copy_to_scatter_update.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/bagel/transformations/fold_key_padding_mask.cpp
