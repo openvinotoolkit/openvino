@@ -6,8 +6,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <memory>
+#include <vector>
 
 #include "behavior/ov_infer_request/inference.hpp"
 #include "common/utils.hpp"
@@ -34,6 +39,19 @@ using ::testing::HasSubstr;
 namespace ov {
 namespace test {
 namespace behavior {
+
+namespace {
+
+// Stub providers must never hand out a valid handle (0 is stdin on Linux), as the library would take ownership of it
+ov::FileHandle invalid_file_handle() {
+#ifdef _WIN32
+    return reinterpret_cast<ov::FileHandle>(static_cast<std::intptr_t>(-1));  // INVALID_HANDLE_VALUE
+#else
+    return -1;
+#endif
+}
+
+}  // namespace
 
 class WeightsSeparationTests : public ov::test::behavior::OVPluginTestBase,
                                public testing::WithParamInterface<CompilationParams> {
@@ -342,6 +360,54 @@ TEST_P(WeightsSeparationTests, CorrectInferenceResultIfWeightsPathUsed) {
     ASSERT_TRUE(compiled_model);
 
     create_infer_request_and_check_result();
+}
+
+/**
+ * @brief ov::weights_handle_provider is used only by NPUW blobs: compile and non-NPUW import ignore it and never call
+ * it
+ */
+TEST_P(WeightsSeparationTests, WeightsHandleProviderIgnoredOutsideNpuwImport) {
+    model = createTestModel();
+
+    model_path = ov::util::path_join({utils::getCurrentWorkingDir(), utils::generateTestFilePrefix()}).string();
+    ov::serialize(model, model_path + ".xml", model_path + ".bin");
+
+    auto provider_calls = std::make_shared<std::atomic<int>>(0);
+    const ov::FileHandleProvider provider = [provider_calls] {
+        ++*provider_calls;
+        return invalid_file_handle();
+    };
+
+    configuration.insert(ov::enable_weightless(true));
+    configuration.insert(ov::weights_handle_provider(provider));
+    OV_ASSERT_NO_THROW(compiled_model = core->compile_model(model, target_device, configuration));
+    ASSERT_TRUE(compiled_model);
+
+    std::stringstream export_stream;
+    compiled_model.export_model(export_stream);
+
+    configuration.insert(ov::weights_path(model_path + ".bin"));
+    OV_ASSERT_NO_THROW(compiled_model = core->import_model(export_stream, target_device, configuration));
+    ASSERT_TRUE(compiled_model);
+
+    create_infer_request_and_check_result();
+    EXPECT_EQ(*provider_calls, 0);
+}
+
+TEST_P(WeightsSeparationTests, WeightsHandleProviderIsWriteOnlyImportProperty) {
+    std::vector<ov::PropertyName> supported_properties;
+    OV_ASSERT_NO_THROW(supported_properties = core->get_property(target_device, ov::supported_properties));
+    const auto it =
+        std::find(supported_properties.begin(), supported_properties.end(), ov::weights_handle_provider.name());
+    ASSERT_NE(it, supported_properties.end());
+    EXPECT_EQ(it->get_mutability(), ov::PropertyMutability::WO);
+
+    const ov::FileHandleProvider provider = [] {
+        return invalid_file_handle();
+    };
+    OV_EXPECT_THROW(core->set_property(target_device, ov::weights_handle_provider(provider)),
+                    ov::Exception,
+                    HasSubstr("can only be provided when importing a compiled model"));
 }
 
 /**

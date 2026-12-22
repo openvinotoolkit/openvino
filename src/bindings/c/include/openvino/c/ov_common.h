@@ -217,6 +217,27 @@ typedef struct {
 } ov_encryption_callbacks;
 
 /**
+ * @brief Platform-specific file handle: a file descriptor on Linux/Unix, a HANDLE on Windows.
+ */
+#ifdef _WIN32
+typedef void* ov_file_handle_t;
+#else
+typedef int ov_file_handle_t;
+#endif
+
+/**
+ * @brief Provides a file handle on demand, e.g. when file access is controlled externally (Android content providers).
+ * The handle ownership is transferred to the library, which closes it. The callback must return a new handle on
+ * every call. The handle position (lseek / SetFilePointerEx) marks the first byte of the data of interest.
+ * The library may invoke @c open any number of times and from any thread for as long as the compiled model lives,
+ * so @c open and @c user_data must stay valid and thread-safe for that time. The struct itself is copied.
+ */
+typedef struct {
+    ov_file_handle_t (*open)(void* user_data);  // returns a new handle that the library takes ownership of
+    void* user_data;                            // passed back to open
+} ov_file_handle_provider_t;
+
+/**
  * @brief Returns a human-readable description of the given status code.
  * @ingroup ov_base_c_api
  * @param status A status code.

@@ -7,6 +7,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -307,6 +308,23 @@ TEST(PropertiesValidation, BoolPropertyAcceptsIntegerValues) {
     OV_ASSERT_NO_THROW(std::ignore = ov::enable_mmap(1));
     OV_ASSERT_NO_THROW(std::ignore = ov::enable_mmap(2));
     OV_ASSERT_NO_THROW(std::ignore = ov::enable_mmap(0));
+}
+
+// --- ov::weights_handle_provider (write-only callback property) ---
+
+TEST(PropertyWeightsHandleProvider, NameTypeAndMutability) {
+    EXPECT_EQ(std::string(ov::weights_handle_provider.name()), "WEIGHTS_HANDLE_PROVIDER");
+    static_assert(ov::weights_handle_provider.mutability == ov::PropertyMutability::WO);
+    static_assert(std::is_same_v<decltype(ov::weights_handle_provider)::value_type, ov::FileHandleProvider>);
+}
+
+TEST(PropertyWeightsHandleProvider, KeepsCallableValue) {
+    const auto [name, value] = ov::weights_handle_provider([] {
+        return ov::FileHandle{};
+    });
+    EXPECT_EQ(name, ov::weights_handle_provider.name());
+    ASSERT_TRUE(value.is<ov::FileHandleProvider>());
+    EXPECT_EQ(value.as<ov::FileHandleProvider>()(), ov::FileHandle{});
 }
 
 // --- ov::QoS / ov::qos (write-only enum property) ---

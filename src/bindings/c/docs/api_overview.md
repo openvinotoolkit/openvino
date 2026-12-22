@@ -345,6 +345,8 @@ OPENVINO_C_VAR(const char*) ov_property_key_enable_mmap;
 OPENVINO_C_VAR(const char*) ov_property_key_auto_batch_timeout;
 
 OPENVINO_C_VAR(const char*) ov_property_key_qos;
+
+OPENVINO_C_VAR(const char*) ov_property_key_weights_handle_provider;
 ```
 
 ### AUTO plugin specified properties

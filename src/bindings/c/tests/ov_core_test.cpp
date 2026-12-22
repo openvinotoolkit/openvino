@@ -746,6 +746,45 @@ TEST_P(ov_core_test, ov_core_compile_model_props_with_encryption) {
     ov_core_free(core);
 }
 
+// The value of ov_property_key_weights_handle_provider is converted by key, both in the variadic and _props API.
+TEST_P(ov_core_test, ov_core_compile_model_rejects_weights_handle_provider_without_open) {
+    auto device_name = GetParam();
+    ov_core_t* core = nullptr;
+    ov_model_t* model = nullptr;
+    EXPECT_STREQ(ov_property_key_weights_handle_provider, "WEIGHTS_HANDLE_PROVIDER");
+
+    OV_EXPECT_OK(ov_core_create(&core));
+    EXPECT_NE(nullptr, core);
+    OV_EXPECT_OK(ov_core_read_model(core, xml_file_name.c_str(), nullptr, &model));
+    EXPECT_NE(nullptr, model);
+
+    ov_file_handle_provider_t provider{nullptr, nullptr};
+    ov_compiled_model_t* compiled_model = nullptr;
+    ov_property_t props[] = {
+        {ov_property_key_weights_handle_provider, &provider},
+    };
+    OV_EXPECT_NOT_OK(ov_core_compile_model_props(core, model, device_name.c_str(), 1, props, &compiled_model));
+    const char* err_msg = ov_get_last_err_msg();
+    ASSERT_NE(nullptr, err_msg);
+    EXPECT_NE(std::string(err_msg).find("non-null open"), std::string::npos) << err_msg;
+    ov_free(err_msg);
+
+    OV_EXPECT_NOT_OK(ov_core_compile_model(core,
+                                           model,
+                                           device_name.c_str(),
+                                           2,
+                                           &compiled_model,
+                                           ov_property_key_weights_handle_provider,
+                                           &provider));
+    err_msg = ov_get_last_err_msg();
+    ASSERT_NE(nullptr, err_msg);
+    EXPECT_NE(std::string(err_msg).find("non-null open"), std::string::npos) << err_msg;
+    ov_free(err_msg);
+
+    ov_model_free(model);
+    ov_core_free(core);
+}
+
 TEST_P(ov_core_test, ov_core_get_versions_by_device_name) {
     auto device_name = GetParam();
     ov_core_t* core = nullptr;

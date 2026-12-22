@@ -25,6 +25,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/common.hpp"
+#include "openvino/runtime/file_handle.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov {
@@ -1531,6 +1532,33 @@ static constexpr Property<std::vector<std::string>, PropertyMutability::RO> exec
  * @note This property is used for weightless caching. Only used when ov::CacheMode Property is set to "OPTIMIZE_SIZE".
  */
 static constexpr Property<std::string, PropertyMutability::RW> weights_path{"WEIGHTS_PATH"};
+
+/**
+ * @brief Write-only property to provide the weights of a weightless compiled model through file handles instead of a
+ * file path.
+ * @ingroup ov_runtime_cpp_prop_api
+ *
+ * It is an alternative source of the same data as ov::weights_path: the original weights file of the model. It is used
+ * only when a weightless compiled model is imported, i.e. by ov::Core::import_model or by ov::Core::compile_model when
+ * the model is loaded from the cache. It is ignored in all other cases. When used, it takes precedence over
+ * ov::weights_path and ov::hint::model. The value is never stored in a compiled model blob or in the cache, cannot be
+ * read back and cannot be set with set_property.
+ *
+ * Requirements for the ov::FileHandleProvider callback:
+ * - Every call returns a new, open handle with read access. Its ownership is transferred to OpenVINO, which closes it.
+ * - It may be called any number of times, from multiple threads at once and after import_model returns, for as long
+ *   as the compiled model exists.
+ * - The current position of the returned handle marks the first byte of the weights data (position 0 means the whole
+ *   file). The data from this position up to the end of the file must be identical to the weights file the model was
+ *   compiled with.
+ * - Returning an invalid handle fails the weights loading.
+ *
+ * Only devices that report this property in ov::supported_properties support it. NPU uses it only for models compiled
+ * through NPUW (NPU_USE_NPUW=YES, or NPUW selected automatically); for other NPU compiled models it is ignored and
+ * ov::weights_path or ov::hint::model is used instead.
+ */
+inline constexpr Property<FileHandleProvider, PropertyMutability::WO> weights_handle_provider{
+    "WEIGHTS_HANDLE_PROVIDER"};
 
 /**
  * @brief The precision of key cache compression
