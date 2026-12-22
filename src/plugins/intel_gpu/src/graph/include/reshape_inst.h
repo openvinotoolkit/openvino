@@ -209,10 +209,14 @@ public:
         });
     }
 
+    // input() ignores the producer port; multi-output producers (e.g. stateless_kv) pad a non-zero port.
+    const layout& get_input_port_layout() const {
+        const auto dep = get_dependency_with_port(0);
+        return dep.first->get_output_layout(false, dep.second);
+    }
+
     bool has_padding() const {
-        return (this->get_output_layout().data_padding
-                || input().get_output_layout(false).data_padding
-                || input().get_output_layout(false).data_padding.is_dynamic());
+        return (this->get_output_layout().data_padding || get_input_port_layout().data_padding || get_input_port_layout().data_padding.is_dynamic());
     }
 
     bool has_outer_padding_offset() const {
@@ -220,7 +224,7 @@ public:
             return false;
         }
 
-        auto input_layout = input().get_output_layout(false);
+        auto input_layout = get_input_port_layout();
         auto input_pad = input_layout.data_padding;
         for (size_t i = 0 ; i < input_layout.get_spatial_rank() ; i++) {
             if (input_pad._lower_size[2 + i] != 0) {
@@ -247,7 +251,7 @@ public:
             return false;
         }
 
-        if (input().get_output_layout(false).data_padding.is_dynamic() && is_runtime_propagatable_padding()) {
+        if (get_input_port_layout().data_padding.is_dynamic() && is_runtime_propagatable_padding()) {
             return true;
         }
 
@@ -259,7 +263,7 @@ public:
             return;
         }
 
-        auto input_layout = input().get_output_layout(false);
+        auto input_layout = get_input_port_layout();
         auto output_layout = this->get_output_layout();
         if (input_layout.data_padding.is_dynamic()) {
             auto prim = typed_desc();
