@@ -21,7 +21,7 @@ Here is the simplest example of PyTorch model conversion using a model from ``to
    import openvino as ov
 
    model = torchvision.models.resnet50(weights='DEFAULT')
-   ov_model = ov.convert_model(model)
+   ov_model = ov.convert_model(model, example_input=torch.randn(1, 3, 224, 224))
 
 ``openvino.convert_model`` function supports the following PyTorch model object types:
 
@@ -303,6 +303,12 @@ Here is an example of how to convert it:
 
 ScriptModule Format
 +++++++++++++++++++
+
+.. note::
+
+   Loading serialized ``ScriptModule`` files requires PyTorch < 2.16, as PyTorch 2.16 removed
+   ``torch.jit.load()``. With PyTorch >= 2.16, use the ``ExportedProgram`` format
+   (``torch.export.save()``) instead.
 
 `torch.jit.save() <https://pytorch.org/docs/stable/generated/torch.jit.save.html>`__ serializes
 the ``ScriptModule`` object on a drive. To convert the serialized ``ScriptModule`` format, run
