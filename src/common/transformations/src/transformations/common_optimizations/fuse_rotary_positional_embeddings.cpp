@@ -124,15 +124,21 @@ static bool flux_shapes_are_supported(const ov::PartialShape& x,
                                       const ov::PartialShape& sin) {
     using ov::symbol::util::dims_are_equal;
     size_t unknown_dims = 0;
+    bool known_dims_are_positive = true;
     for (size_t i = 0; i < 4; ++i) {
         const bool is_broadcasted = i != 3 && cos[i] == 1;
         if (!dims_are_equal(cos[i], sin[i]) || !(is_broadcasted || dims_are_equal(cos[i], x[i]))) {
             return false;
         }
-        unknown_dims += !dims_are_equal(rotated_x[i], x[i]);
+        if (dims_are_equal(rotated_x[i], x[i])) {
+            known_dims_are_positive &= x[i].get_min_length() > 0;
+        } else {
+            ++unknown_dims;
+        }
     }
-    // x and rotated_x have the same number of elements, so they can't differ in one dimension only.
-    return unknown_dims <= 1;
+    // x and rotated_x have the same number of elements, so they can't differ in one dimension only, unless another
+    // dimension is 0.
+    return unknown_dims == 0 || (unknown_dims == 1 && known_dims_are_positive);
 }
 
 RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
@@ -146,8 +152,15 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
     // y2 = x3 * t_sin
     // y = y1 + y2
     std::string num_heads_pattern = num_heads_transposed ? "?, num_heads, ?" : "?, ?, num_heads";
-    auto x =
-        pattern::any_input(pattern::rank_equals(4) && pattern::shape_matches("[" + num_heads_pattern + ", head_size]"));
+    // With an odd head size, a pair of features would span two steps.
+    auto even_head_size = [](const Output<Node>& output) {
+        const auto& head_size = output.get_partial_shape()[3];
+        return head_size.is_static() && head_size.get_length() % 2 == 0;
+    };
+    // The RoPE kernels compute in floating point, which doesn't keep large integers exact.
+    auto x = pattern::any_input(pattern::rank_equals(4) &&
+                                pattern::shape_matches("[" + num_heads_pattern + ", head_size]") && even_head_size &&
+                                pattern::type_matches_any({element::f32, element::f16, element::bf16}));
     auto t_cos = pattern::any_input(pattern::rank_equals(4));
     auto t_sin = pattern::any_input(pattern::rank_equals(4));
 
@@ -219,19 +232,11 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
         auto new_node = std::make_shared<ov::op::internal::RoPE>(new_args, config);
         new_node->set_friendly_name(old_node->get_friendly_name());
         NodeVector fused_nodes{m.get_pattern_map().at(split)};
-        for (const auto& node : {x1,
-                                 opt_squeeze,
-                                 squeeze_reshape,
-                                 x1_1_neg,
-                                 opt_squeeze_1,
-                                 squeeze_reshape_1,
-                                 opt_unsqueeze,
-                                 unsqueeze_reshape,
-                                 x2,
-                                 x3,
-                                 y1,
-                                 y2,
-                                 result}) {
+        for (const auto& node : {x1, x1_1_neg, x2, x3, y1, y2, result}) {
+            fused_nodes.push_back(pattern_map.at(node).get_node_shared_ptr());
+        }
+        for (const auto& node :
+             {opt_squeeze, squeeze_reshape, opt_squeeze_1, squeeze_reshape_1, opt_unsqueeze, unsqueeze_reshape}) {
             if (pattern_map.count(node)) {
                 fused_nodes.push_back(pattern_map.at(node).get_node_shared_ptr());
             }
@@ -480,10 +485,12 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
     // Transpose input if needed: [B, L, H, S] -> [B, H, L, S]
     auto x = pattern::wrap_type<v1::Transpose>({input_slice | input_to_trans, {0, 2, 1, 3}});
 
-    // RoPE node: supports both 3 and 4 inputs
-    auto result = pattern::wrap_type<ov::op::internal::RoPE>({x, pattern::any_input(), pattern::any_input()}) |
+    // RoPE node: supports both 3 and 4 inputs, but not Transpose on both the input and the output
+    auto result = pattern::wrap_type<ov::op::internal::RoPE>({x, pattern::any_input(), pattern::any_input()},
+                                                             {{"config.output_trans0213", false}}) |
                   pattern::wrap_type<ov::op::internal::RoPE>(
-                      {x, pattern::any_input(), pattern::any_input(), pattern::any_input()});
+                      {x, pattern::any_input(), pattern::any_input(), pattern::any_input()},
+                      {{"config.output_trans0213", false}});
 
     matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
@@ -498,9 +505,6 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
 
         auto config = rope_node->get_config();
         if (config.is_interleaved) {
-            // RoPE does not support Transpose on both the input and the output in the interleaved mode.
-            if (config.output_trans0213)
-                return false;
             // The plugins do not support slicing in the interleaved mode, so Slice stays in the graph.
             config.input_trans0213 = true;
             rope_node->input(0).replace_source_output(pattern_map.at(x).get_node()->input_value(0));
