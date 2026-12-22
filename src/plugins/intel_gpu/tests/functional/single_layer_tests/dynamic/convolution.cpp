@@ -94,6 +94,9 @@ protected:
             abs_threshold = 0.05;
             rel_threshold = 0.05;
         } else if (model_type == ov::element::bf16) {
+#ifndef ENABLE_ONEDNN_FOR_GPU
+            GTEST_SKIP() << "BF16 convolution requires oneDNN";
+#else
             const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
             if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::BF16) == capabilities.end()) {
                 GTEST_SKIP() << "Device does not support BF16";
@@ -104,6 +107,7 @@ protected:
             convert_precisions[ov::element::bf16] = ov::element::f32;
             abs_threshold = 0.1;
             rel_threshold = 0.1;
+#endif
         }
 }
 
