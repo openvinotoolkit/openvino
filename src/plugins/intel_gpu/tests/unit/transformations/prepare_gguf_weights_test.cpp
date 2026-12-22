@@ -35,6 +35,7 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "ov_ops/gather_compressed.hpp"
+#include "ov_ops/gather_matmul.hpp"
 #include "test_utils.h"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
@@ -161,6 +162,83 @@ TEST(PrepareGGUFWeights, AppliesWholeModelCompatibilityWhileNativeIsDisabled) {
         const auto lowered = model->get_ordered_ops();
         prepare_gguf_weights(model);
         EXPECT_EQ(model->get_ordered_ops(), lowered);
+    }
+}
+
+TEST(PrepareGGUFWeights, ExpertGatherMatmulKeepsDenseProjectionOnCompatibilityPath) {
+    const auto type = gguf::GGUF_TYPE_Q4_K;
+    const Shape expert_shape{2, 64, 256};
+    std::vector<uint8_t> bytes(gguf::gguf_packed_byte_size(type, expert_shape));
+    const auto block_size = gguf::gguf_block_layout(type).bytes_per_block;
+    for (size_t offset = 0; offset < bytes.size(); offset += block_size) {
+        bytes[offset + 1] = 0x3c;
+        std::fill_n(bytes.begin() + offset + 4, 4, 1);
+        const auto level = static_cast<uint8_t>(1 + (offset / block_size) / expert_shape[1]);
+        std::fill_n(bytes.begin() + offset + 16, block_size - 16, level | (level << 4));
+    }
+    const auto packed = std::make_shared<Constant>(gguf::gguf_native_element_type(type), expert_shape, bytes.data());
+    const auto expert_weight = std::make_shared<GGUFFileWeight>(packed, expert_shape, type, "expert.weight");
+    const auto input = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{1, 256});
+    const auto projection =
+        std::make_shared<ov::op::v0::MatMul>(input, make_weight(gguf::GGUF_TYPE_Q8_0), false, true);
+    const auto expert_input =
+        std::make_shared<ov::op::v0::Parameter>(element::f32, PartialShape{1, Dimension::dynamic(), 256});
+    const auto indices = std::make_shared<ov::op::v0::Parameter>(element::i32, PartialShape{Dimension::dynamic(), 1});
+    const auto experts = std::make_shared<ov::op::internal::GatherMatmul>(expert_input, expert_weight, indices);
+    const auto model =
+        std::make_shared<Model>(OutputVector{projection, experts}, ParameterVector{input, expert_input, indices});
+
+    EXPECT_EQ(get_gguf_weight_eligibility(*model), GgufWeightEligibility::Compatibility);
+    EXPECT_FALSE(can_execute_native_gguf_weights(*model, true, true));
+    const auto before = model->get_ordered_ops();
+    EXPECT_FALSE(lower_native_gguf_weights(model));
+    EXPECT_EQ(model->get_ordered_ops(), before);
+
+    const auto compatible = model->clone();
+    ASSERT_TRUE(pass::ConvertGGUFFileWeights().run_on_model(compatible));
+    EXPECT_EQ(get_gguf_weight_eligibility(*compatible), GgufWeightEligibility::NoWeights);
+
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
+        GTEST_SKIP() << "No OpenVINO GPU device";
+    }
+    const auto& device = ::tests::get_test_engine().get_device_info();
+    if (!device.supports_immad) {
+        GTEST_SKIP() << "GatherMatmul requires a GPU with IMMAD";
+    }
+    const auto config = AnyMap{ov::enable_profiling(true), ov::hint::inference_precision(element::f16)};
+    auto expected = core.compile_model(compatible, "GPU", config).create_infer_request();
+    auto actual = core.compile_model(model, "GPU", config).create_infer_request();
+    EXPECT_EQ(model->get_ordered_ops(), before);
+    for (auto* request : {&actual, &expected}) {
+        Tensor dense_data(element::f32, {1, 256});
+        Tensor expert_data(element::f32, {1, 1, 256});
+        Tensor expert_ids(element::i32, {1, 1});
+        std::fill_n(dense_data.data<float>(), dense_data.get_size(), 1.f);
+        std::fill_n(expert_data.data<float>(), expert_data.get_size(), 1.f);
+        expert_ids.data<int32_t>()[0] = 1;
+        request->set_input_tensor(0, dense_data);
+        request->set_input_tensor(1, expert_data);
+        request->set_input_tensor(2, expert_ids);
+        request->infer();
+        const auto profile = request->get_profiling_info();
+        EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
+            return entry.status == ProfilingInfo::Status::EXECUTED;
+        }));
+        EXPECT_TRUE(std::none_of(profile.begin(), profile.end(), [](const auto& entry) {
+            return entry.status == ProfilingInfo::Status::EXECUTED &&
+                   (entry.exec_type.find("fc_gguf") != std::string::npos ||
+                    entry.exec_type.find("gather_gguf") != std::string::npos);
+        }));
+    }
+    for (size_t port = 0; port < model->get_output_size(); ++port) {
+        const auto output = actual.get_output_tensor(port);
+        const auto reference = expected.get_output_tensor(port);
+        ASSERT_EQ(output.get_shape(), reference.get_shape());
+        const auto* values = output.data<const float>();
+        EXPECT_TRUE(std::equal(values, values + output.get_size(), reference.data<const float>()));
+        EXPECT_GT(values[0], 0.f);
     }
 }
 
