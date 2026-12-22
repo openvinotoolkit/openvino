@@ -8,9 +8,13 @@
 
 #include <memory>
 #include <tuple>
+#include <unordered_map>
+#include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/type_prop.hpp"
+#include "dsa_prepare_shape_inference.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 
@@ -67,10 +71,37 @@ TEST(type_prop, dsa_prepare_constant_key_length_gives_block_count) {
                     ::testing::HasSubstr("cover the complete blocks of the past tokens"));
 
     inputs = make_dsa_prepare_inputs();
+    inputs[In::KEY_LENGTH] = Constant::create(element::i32, Shape{2}, {3, 2});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<DSAPrepare>(inputs, key_block_size),
+                    NodeValidationFailure,
+                    ::testing::HasSubstr("number of new rows"));
     inputs[In::KEY_LENGTH] = Constant::create(element::i32, Shape{1}, {-4});
     OV_EXPECT_THROW(std::ignore = std::make_shared<DSAPrepare>(inputs, key_block_size),
                     NodeValidationFailure,
                     ::testing::HasSubstr("non-negative key_length values"));
+}
+
+TEST(type_prop, dsa_prepare_reads_key_length_through_constant_subgraph) {
+    auto inputs = make_dsa_prepare_inputs();
+    // max position + 1, as a model builder computes it.
+    inputs[In::KEY_LENGTH] = std::make_shared<op::v1::Add>(Constant::create(element::i32, {2}, {21, 8}),
+                                                           Constant::create(element::i32, {1}, {1}));
+    const auto op = std::make_shared<DSAPrepare>(inputs, key_block_size);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{2, 5, 8}));
+}
+
+TEST(type_prop, dsa_prepare_shape_infer_takes_key_length_from_accessor) {
+    const auto inputs = make_dsa_prepare_inputs();
+    const auto op = std::make_shared<DSAPrepare>(inputs, key_block_size);
+    std::vector<int32_t> lengths{22, 9};
+    const std::unordered_map<size_t, Tensor> values{{In::KEY_LENGTH, Tensor(element::i32, Shape{2}, lengths.data())}};
+    std::vector<PartialShape> shapes;
+    for (const auto& input : inputs) {
+        shapes.push_back(input.get_partial_shape());
+    }
+    const auto outputs = op::internal::shape_infer(op.get(), shapes, make_tensor_accessor(values));
+    EXPECT_EQ(outputs[0], (PartialShape{2, 5, 8}));
+    EXPECT_EQ(outputs[1], (PartialShape{2, key_block_size - 1, 16}));
 }
 
 TEST(type_prop, dsa_prepare_reconciles_dynamic_widths) {
