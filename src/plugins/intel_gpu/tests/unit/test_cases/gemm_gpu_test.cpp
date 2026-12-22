@@ -797,7 +797,7 @@ public:
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
     template <typename T>
-    void test_dynamic_multi_inference_different_shape_onednn_fallback_ocl(bool is_caching_test, data_types data_type) {
+    void test_dynamic_multi_inference_different_shape_onednn(bool is_caching_test, data_types data_type) {
         auto& engine = get_test_engine();
 
         if (!engine.get_device_info().supports_immad)
@@ -833,6 +833,8 @@ public:
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         config.set_property(ov::intel_gpu::use_onednn(true));
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
         auto network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
 
         auto execute_and_check = [&](const memory::ptr& input1, size_t expected_size, const std::vector<float>& expected) {
@@ -842,7 +844,7 @@ public:
 
             auto impl = network->get_primitive("gemm")->get_impl();
             ASSERT_NE(impl, nullptr);
-            ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+            ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
             ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
             ASSERT_TRUE(impl->is_dynamic());
 
@@ -857,8 +859,7 @@ public:
         execute_and_check(input1_2, 4, {-8.f, 30.f, -24.f, -10.f});
     }
 
-    void test_dynamic_multi_inference_different_shape_onednn_fallback_ocl_bias(bool is_caching_test,
-                                                                               size_t weight_rank) {
+    void test_dynamic_multi_inference_different_shape_onednn_bias(bool is_caching_test, size_t weight_rank) {
         auto& engine = get_test_engine();
 
         if (!engine.get_device_info().supports_immad)
@@ -903,6 +904,8 @@ public:
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         config.set_property(ov::intel_gpu::use_onednn(true));
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
         auto network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
 
         auto execute_and_check = [&](const memory::ptr& input1, const memory::ptr& bias, const std::vector<float>& expected) {
@@ -913,7 +916,7 @@ public:
 
             auto impl = network->get_primitive("gemm")->get_impl();
             ASSERT_NE(impl, nullptr);
-            ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+            ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
             ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
             ASSERT_TRUE(impl->is_dynamic());
 
@@ -2806,7 +2809,7 @@ TEST_F(gemm_gpu_tests, onednn_padded_rank1_bias_falls_back) {
     EXPECT_FALSE(transformed_layouts[2].data_padding._dynamic_dims_mask[0]);
 }
 
-TEST_F(gemm_gpu_tests, dynamic_onednn_implementation_not_registered) {
+TEST_F(gemm_gpu_tests, dynamic_onednn_implementation_vendor_selection) {
     auto& engine = get_test_engine();
     const auto& info = engine.get_device_info();
     if (!info.supports_immad || info.arch == gpu_arch::unknown)
@@ -2829,16 +2832,20 @@ TEST_F(gemm_gpu_tests, dynamic_onednn_implementation_not_registered) {
     };
 
     EXPECT_TRUE(has_impl(impl_types::onednn, shape_types::static_shape));
-    EXPECT_FALSE(has_impl(impl_types::onednn, shape_types::dynamic_shape));
+    EXPECT_EQ(has_impl(impl_types::onednn, shape_types::dynamic_shape), info.vendor_id != INTEL_VENDOR_ID);
     EXPECT_TRUE(has_impl(impl_types::ocl, shape_types::static_shape));
     EXPECT_TRUE(has_impl(impl_types::ocl, shape_types::dynamic_shape));
 }
 
-TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_fallback_ocl) {
-    this->test_dynamic_multi_inference_different_shape_onednn_fallback_ocl<ov::float16>(false, data_types::f16);
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn) {
+    this->test_dynamic_multi_inference_different_shape_onednn<ov::float16>(false, data_types::f16);
 }
 
-TEST_F(gemm_gpu_tests, dynamic_multi_inference_mixed_batch_dims_f16_onednn_fallback_ocl) {
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_bf16_onednn) {
+    this->test_dynamic_multi_inference_different_shape_onednn<ov::bfloat16>(false, data_types::bf16);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_mixed_batch_dims_f16_onednn) {
     auto& engine = get_test_engine();
     const auto& info = engine.get_device_info();
     if (!info.supports_immad || info.arch == gpu_arch::unknown)
@@ -2867,6 +2874,8 @@ TEST_F(gemm_gpu_tests, dynamic_multi_inference_mixed_batch_dims_f16_onednn_fallb
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
     auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
 
     const auto execute_and_check = [&](const memory::ptr& src, const std::vector<float>& expected) {
@@ -2876,7 +2885,7 @@ TEST_F(gemm_gpu_tests, dynamic_multi_inference_mixed_batch_dims_f16_onednn_fallb
 
         auto impl = network->get_primitive("gemm")->get_impl();
         ASSERT_NE(impl, nullptr);
-        ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::ocl);
+        ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
         ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
         ASSERT_TRUE(impl->is_dynamic());
 
@@ -2891,24 +2900,28 @@ TEST_F(gemm_gpu_tests, dynamic_multi_inference_mixed_batch_dims_f16_onednn_fallb
     execute_and_check(src2, {9.f, 14.f, 1.f, 2.f, 19.f, 28.f});
 }
 
-TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_fallback_ocl_cached) {
-    this->test_dynamic_multi_inference_different_shape_onednn_fallback_ocl<ov::float16>(true, data_types::f16);
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_cached) {
+    this->test_dynamic_multi_inference_different_shape_onednn<ov::float16>(true, data_types::f16);
 }
 
-TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_fallback_ocl_bias) {
-    this->test_dynamic_multi_inference_different_shape_onednn_fallback_ocl_bias(false, 2);
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_bf16_onednn_cached) {
+    this->test_dynamic_multi_inference_different_shape_onednn<ov::bfloat16>(true, data_types::bf16);
 }
 
-TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_fallback_ocl_bias_cached) {
-    this->test_dynamic_multi_inference_different_shape_onednn_fallback_ocl_bias(true, 2);
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias) {
+    this->test_dynamic_multi_inference_different_shape_onednn_bias(false, 2);
 }
 
-TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_fallback_ocl_bias_rank4_weights) {
-    this->test_dynamic_multi_inference_different_shape_onednn_fallback_ocl_bias(false, 4);
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias_cached) {
+    this->test_dynamic_multi_inference_different_shape_onednn_bias(true, 2);
 }
 
-TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_fallback_ocl_bias_rank4_weights_cached) {
-    this->test_dynamic_multi_inference_different_shape_onednn_fallback_ocl_bias(true, 4);
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias_rank4_weights) {
+    this->test_dynamic_multi_inference_different_shape_onednn_bias(false, 4);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias_rank4_weights_cached) {
+    this->test_dynamic_multi_inference_different_shape_onednn_bias(true, 4);
 }
 #endif
 
