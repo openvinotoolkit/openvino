@@ -5,7 +5,6 @@
 #pragma once
 
 #include <memory>
-#include <optional>
 #include <string>
 
 #include "intel_npu/utils/logger/logger.hpp"
@@ -73,8 +72,7 @@ private:
      */
     uint64_t id();
 
-    // is_input is only reported for the memory allocated by this class
-    void log_allocation(const std::optional<bool> is_input = std::nullopt) const;
+    void log_allocation() const;
 
     ~ZeroMem();
 

@@ -49,12 +49,12 @@ void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest
             // Try to use the user tensor directly if its underlying data is already allocated in the same Level Zero
             // context.
             const auto& metadata = foundPort.is_input() ? _metadata.inputs : _metadata.outputs;
-            const AllocationInfo allocationInfo(memory_purpose::unknown,
-                                                make_allocation_name(name_origin::port,
-                                                                     metadata.at(foundPort.idx).nameFromCompiler,
-                                                                     tensor->get_element_type(),
-                                                                     tensor->get_shape()));
-            levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor, allocationInfo);
+            const AllocationInfo importInfo(memory_purpose::unknown,
+                                            make_allocation_name(name_origin::port,
+                                                                 metadata.at(foundPort.idx).nameFromCompiler,
+                                                                 tensor->get_element_type(),
+                                                                 tensor->get_shape()));
+            levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor, importInfo);
         } catch (const ZeroMemException& exception) {
             _logger.debug("sync_zero_tensor_with_graph - exception caught while trying to create a Level Zero tensor "
                           "from the user tensor: %s",

@@ -17,8 +17,8 @@ TEST(ZeroMemTypesTests, DefaultInfoIsUnknownOtherDash) {
 }
 
 TEST(ZeroMemTypesTests, InfoKeepsThePurposeAndTheName) {
-    const AllocationInfo info(memory_purpose::input_output, "variable_state:state");
-    EXPECT_EQ(info.purpose, memory_purpose::input_output);
+    const AllocationInfo info(memory_purpose::input, "variable_state:state");
+    EXPECT_EQ(info.purpose, memory_purpose::input);
     EXPECT_EQ(info.name, "variable_state:state");
 }
 

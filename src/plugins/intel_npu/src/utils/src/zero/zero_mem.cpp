@@ -33,7 +33,7 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
 
     _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the allocated memory");
-    log_allocation(is_input);
+    log_allocation();
 }
 
 ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
@@ -123,25 +123,14 @@ uint64_t ZeroMem::id() {
     return _id;
 }
 
-void ZeroMem::log_allocation(const std::optional<bool> is_input) const {
-    if (is_input.has_value()) {
-        _logger.info("alloc id=%llu size=%zu purpose=%s name=\"%s\" ptr=%p type=%s is_input=%d",
-                     static_cast<unsigned long long>(_id),
-                     _size,
-                     memory_purpose_to_string(_purpose),
-                     _name.c_str(),
-                     _ptr,
-                     _alloc_type,
-                     is_input.value() ? 1 : 0);
-    } else {
-        _logger.info("alloc id=%llu size=%zu purpose=%s name=\"%s\" ptr=%p type=%s",
-                     static_cast<unsigned long long>(_id),
-                     _size,
-                     memory_purpose_to_string(_purpose),
-                     _name.c_str(),
-                     _ptr,
-                     _alloc_type);
-    }
+void ZeroMem::log_allocation() const {
+    _logger.info("alloc id=%llu size=%zu purpose=%s name=\"%s\" ptr=%p type=%s",
+                 static_cast<unsigned long long>(_id),
+                 _size,
+                 memory_purpose_to_string(_purpose),
+                 _name.c_str(),
+                 _ptr,
+                 _alloc_type);
 }
 
 ZeroMem::~ZeroMem() {

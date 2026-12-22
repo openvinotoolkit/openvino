@@ -488,7 +488,7 @@ TEST_P(ZeroMemPoolTests, AllocateMemoryLogsPurposeNameAndType) {
             std::lock_guard<std::mutex> lock(logs_mutex);
             ASSERT_NE(logs.find(id_str), std::string::npos) << logs;
             ASSERT_NE(logs.find("purpose=input name=\"port:my_input_port\""), std::string::npos) << logs;
-            ASSERT_NE(logs.find("type=host is_input=1"), std::string::npos) << logs;
+            ASSERT_NE(logs.find("type=host"), std::string::npos) << logs;
             ASSERT_EQ(logs.find("free id="), std::string::npos) << logs;
         }
 
