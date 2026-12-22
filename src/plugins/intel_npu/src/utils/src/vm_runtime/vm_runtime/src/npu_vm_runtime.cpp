@@ -13,7 +13,7 @@
 #include <ze_command_queue_npu_ext.h>
 #include <openvino/core/layout.hpp>
 
-#include <intel_npu/utils/zero/zero_init.hpp>
+#include <intel_npu/utils/zero/iext_tables.hpp>
 #include <intel_npu/utils/zero/zero_utils.hpp>
 #include <intel_npu/utils/zero/zero_wrappers.hpp>
 #include <openvino/zero_api.hpp>
@@ -45,9 +45,9 @@ using EnginePtr = std::unique_ptr<npu_vm_engine, EngineDeleter>;
 struct _npu_vm_runtime_handle_t {
     intel_npu::vm::NetworkMetadata metadata;
     npu_vm_module* module{};
-    // Level Zero holder bound on the first successful npuVMRuntimeCreateExecutionContext2 call,
-    // together with any internally managed command queues created for that holder.
-    std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs;
+    // Bound on the first successful npuVMRuntimeCreateExecutionContext2 call.
+    std::shared_ptr<intel_npu::IContext> context;
+    std::shared_ptr<intel_npu::IDevice> device;
     npu_vm_command_queue_desc commandQueueDesc{};
     std::shared_ptr<intel_npu::CommandQueue> commandQueue;
     std::vector<std::shared_ptr<intel_npu::CommandQueue>> commandQueues;
@@ -59,17 +59,16 @@ struct _npu_vm_runtime_handle_t {
 namespace {
 constexpr uint32_t MAX_COMMAND_QUEUE_PRIORITIES = 3;
 
-std::shared_ptr<intel_npu::CommandQueue> createCmdQueue(
-        const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStructs, const npu_vm_command_queue_desc& desc,
-        const void* ownerTag) {
+std::shared_ptr<intel_npu::CommandQueue> createCmdQueue(const std::shared_ptr<intel_npu::IContext>& context,
+                                                        const std::shared_ptr<intel_npu::IDevice>& device,
+                                                        const npu_vm_command_queue_desc& desc,
+                                                        const void* ownerTag) {
     const auto workload = desc.workload_type == ZE_WORKLOAD_TYPE_DEFAULT
                                   ? std::nullopt
                                   : std::make_optional(desc.workload_type);
     const intel_npu::CommandQueueDesc queueDesc(desc.priority, workload, std::nullopt, desc.option_flags, ownerTag,
                                                 false);
-    return std::make_shared<intel_npu::CommandQueue>(initStructs->getZeroContext(),
-                                                     initStructs->getZeroDevice(),
-                                                     queueDesc);
+    return std::make_shared<intel_npu::CommandQueue>(context, device, queueDesc);
 }
 
 npu_vm_runtime_result_t configCmdQueue(npu_vm_runtime_handle_t hRuntime, const npu_vm_runtime_config_desc_t* pConfig) {
@@ -101,14 +100,14 @@ npu_vm_runtime_result_t configCmdQueue(npu_vm_runtime_handle_t hRuntime, const n
         if (priority != desc.priority) {
             auto& queue = hRuntime->commandQueues.at(static_cast<size_t>(priority));
             if (queue == nullptr) {
-                if (hRuntime->initStructs == nullptr) {
-                    NPU_VM_LOG_ERROR("Cannot create internal command queue without Level Zero init structs");
+                if (hRuntime->context == nullptr || hRuntime->device == nullptr) {
+                    NPU_VM_LOG_ERROR("Cannot create internal command queue without a context and device");
                     return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
                 }
                 auto nextDesc = desc;
                 nextDesc.priority = priority;
                 try {
-                    queue = createCmdQueue(hRuntime->initStructs, nextDesc, hRuntime);
+                    queue = createCmdQueue(hRuntime->context, hRuntime->device, nextDesc, hRuntime);
                 } catch (const std::exception& e) {
                     NPU_VM_LOG_ERROR("Failed to create internal command queue: {}", e.what());
                     return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
@@ -270,7 +269,7 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeDestroy(npu
         }
     }
 
-    // Release command queues before initStructs is destroyed with hRuntime.
+    // Release command queues before the context and device.
     hRuntime->commandQueue.reset();
     hRuntime->commandQueues.clear();
 
@@ -495,16 +494,29 @@ npuVMRuntimeCreate2(const npu_vm_runtime_blob_desc_t* desc, const npu_vm_runtime
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecutionContext2(
         npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_create_execution_context_params_t* pParams,
         npu_vm_runtime_execution_context_handle_t* phExecutionHandle) {
-    if (hRuntime == nullptr || hRuntime->module == nullptr || pParams == nullptr || pParams->initStructs == nullptr ||
-        phExecutionHandle == nullptr) {
+    if (hRuntime == nullptr || hRuntime->module == nullptr || pParams == nullptr || pParams->context == nullptr ||
+        pParams->device == nullptr || phExecutionHandle == nullptr) {
         return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
     }
 
     try {
         std::lock_guard<std::mutex> lock(hRuntime->mutex);
-        if (hRuntime->initStructs != nullptr && hRuntime->initStructs != pParams->initStructs) {
-            NPU_VM_LOG_ERROR("VM runtime handle is already bound to a different ZeroInitStructsHolder; destroy and "
-                             "recreate the runtime handle for a new device/context");
+        if (hRuntime->context != nullptr &&
+            (hRuntime->context != pParams->context || hRuntime->device != pParams->device)) {
+            NPU_VM_LOG_ERROR("VM runtime is bound to a different context or device; recreate the runtime");
+            return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
+        }
+
+        const auto driver = pParams->device->getDriver();
+        const auto device = static_cast<ze_device_handle_t>(pParams->device->getHandle());
+        if (pParams->context->getHandle() == nullptr || device == nullptr || driver == nullptr ||
+            pParams->context->getDriver() != driver) {
+            NPU_VM_LOG_ERROR("Invalid context or device, or mismatched drivers");
+            return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
+        }
+        const auto tables = driver->getExtTables();
+        if (tables == nullptr) {
+            NPU_VM_LOG_ERROR("Missing Level Zero extension tables");
             return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
         }
 
@@ -512,12 +524,11 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecu
         auto queue = useInternalQueue ? hRuntime->commandQueue : pParams->commandQueue;
         std::shared_ptr<intel_npu::CommandQueue> createdQueue;
         if (useInternalQueue && queue == nullptr) {
-            createdQueue = createCmdQueue(pParams->initStructs, hRuntime->commandQueueDesc, hRuntime);
+            createdQueue = createCmdQueue(pParams->context, pParams->device, hRuntime->commandQueueDesc, hRuntime);
             queue = createdQueue;
         }
 
-        const auto device = pParams->initStructs->getDevice();
-        auto* const graphDdiTableExt = pParams->initStructs->getGraphDdiTable().getImpl();
+        auto* const graphDdiTableExt = tables->getGraphExt()->getImpl();
 
         bool counterBasedEventSupported = false;
         // The counter based event is supported only on Windows platform for now.
@@ -577,9 +588,10 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecu
             return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
         }
 
-        // Commit holder binding and any newly created internal queue only after context setup succeeds.
-        if (hRuntime->initStructs == nullptr) {
-            hRuntime->initStructs = pParams->initStructs;
+        // Commit the binding and any newly created internal queue only after context setup succeeds.
+        if (hRuntime->context == nullptr) {
+            hRuntime->context = pParams->context;
+            hRuntime->device = pParams->device;
         }
         if (createdQueue != nullptr) {
             hRuntime->commandQueues.at(static_cast<size_t>(hRuntime->commandQueueDesc.priority)) = createdQueue;

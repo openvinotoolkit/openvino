@@ -24,7 +24,8 @@ struct VMExecutionContext {
     ~VMExecutionContext();
 
     npu_vm_runtime_execution_context_handle_t ensure(npu_vm_runtime_handle_t vmRuntime,
-                                                     const std::shared_ptr<ZeroInitStructsHolder>& initStructs,
+                                                     const std::shared_ptr<IContext>& context,
+                                                     const std::shared_ptr<IDevice>& device,
                                                      const std::shared_ptr<CommandQueue>& commandQueue);
     npu_vm_runtime_execution_context_handle_t handle() const {
         return _handle;

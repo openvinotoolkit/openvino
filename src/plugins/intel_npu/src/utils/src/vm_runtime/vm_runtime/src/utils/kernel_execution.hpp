@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <intel_npu/utils/zero/zero_init.hpp>
 #include <intel_npu/utils/zero/zero_wrappers.hpp>
 #include <openvino/zero_api.hpp>
 
@@ -361,7 +360,8 @@ public:
 protected:
     // Shared owners of Level Zero driver/device/context and command queue (v2).
     // Declared before sync objects and command list pools so they outlive all L0 handles destroyed in ~ExecutionContext.
-    std::shared_ptr<intel_npu::ZeroInitStructsHolder> _initStructs;
+    std::shared_ptr<intel_npu::IContext> _contextHolder;
+    std::shared_ptr<intel_npu::IDevice> _deviceHolder;
     std::shared_ptr<intel_npu::CommandQueue> _commandQueueHolder;
 
     // CmdList index to get the next command list from an array of command lists,
@@ -503,8 +503,7 @@ public:
                                         ze_command_queue_npu_dditable_ext_t* cmdQueueDdiTable,
                                         bool useInternalCmdQueue);
 
-    result_t initializeExecutionObjects(std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs,
-                                        std::shared_ptr<intel_npu::CommandQueue> commandQueue,
+    result_t initializeExecutionObjects(const npu_vm_runtime_create_execution_context_params_t& params,
                                         bool useInternalCmdQueue);
 
     // Returns the current command list index,

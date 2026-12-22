@@ -104,10 +104,11 @@ VMExecutionContext::~VMExecutionContext() {
 
 npu_vm_runtime_execution_context_handle_t VMExecutionContext::ensure(
     npu_vm_runtime_handle_t vmRuntime,
-    const std::shared_ptr<ZeroInitStructsHolder>& initStructs,
+    const std::shared_ptr<IContext>& context,
+    const std::shared_ptr<IDevice>& device,
     const std::shared_ptr<CommandQueue>& commandQueue) {
     if (_handle == nullptr) {
-        npu_vm_runtime_create_execution_context_params_t params = {initStructs, commandQueue};
+        npu_vm_runtime_create_execution_context_params_t params = {context, device, commandQueue};
         const npu_vm_runtime_result_t result = npuVMRuntimeCreateExecutionContext2(vmRuntime, &params, &_handle);
         OPENVINO_ASSERT(result == NPU_VM_RUNTIME_RESULT_SUCCESS, "Failed to create a VM execution context (v2)");
     }
@@ -162,7 +163,10 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroInitStructsHolder>& i
 
     const npu_vm_runtime_handle_t vmRuntime = static_cast<npu_vm_runtime_handle_t>(_graph->get_handle());
     const auto commandQueueDesc = _graph->get_command_queue_desc();
-    _executionContext.ensure(vmRuntime, _init_structs, commandQueueDesc.sharedCommonQueue() ? _command_queue : nullptr);
+    _executionContext.ensure(vmRuntime,
+                             _context,
+                             _device,
+                             commandQueueDesc.sharedCommonQueue() ? _command_queue : nullptr);
     _runtime_config_command_queue_desc = commandQueueDesc;
     _runtime_config_command_queue_desc_valid = true;
 

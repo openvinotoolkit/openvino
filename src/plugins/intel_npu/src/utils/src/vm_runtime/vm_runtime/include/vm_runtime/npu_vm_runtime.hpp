@@ -10,8 +10,9 @@
 #include <memory>
 
 namespace intel_npu {
-class ZeroInitStructsHolder;
 class CommandQueue;
+class IContext;
+class IDevice;
 
 namespace vm {
 struct NetworkMetadata;
@@ -257,8 +258,9 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
 ///////////////////////////////////////////////////////////////////////////////
 /// @brief Init VM runtime execution context with Level Zero objects (v2.0)
 struct npu_vm_runtime_create_execution_context_params_t {
-    /// @brief Level Zero initialization structs holder (driver, device, context, and DDI extension tables).
-    std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs;
+    /// @brief Context and device must belong to the same driver instance.
+    std::shared_ptr<intel_npu::IContext> context;
+    std::shared_ptr<intel_npu::IDevice> device;
 
     /// @brief Initial Level Zero command queue. Used by interpreter to create a fence for host synchronization.
     ///        Later npuVMRuntimeExecute2 calls may provide a different commandQueue.
@@ -300,10 +302,10 @@ extern "C" {
 
 ///////////////////////////////////////////////////////////////////////////////
 /// @brief Create an execution context (v2.0)
-/// @details Binds hRuntime to pParams->initStructs on the first successful call;
-///          subsequent calls with a different initStructs return
+/// @details The first successful call binds hRuntime to the context and device objects.
+///          Subsequent calls with a different context or device return
 ///          NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE without modifying state.
-///          Holder binding and internal queue creation commit only on success, so
+///          Binding and internal queue creation commit only on success, so
 ///          after failure callers may retry or destroy hRuntime. On device/context
 ///          loss, destroy all execution contexts and hRuntime, then recreate hRuntime.
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecutionContext2(

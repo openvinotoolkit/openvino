@@ -17,6 +17,7 @@
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
+#include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_mem.hpp"
 #include "intel_npu/utils/zero/zero_result.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
@@ -547,9 +548,9 @@ TEST_P(NPUVMRuntimeCAPITest, DISABLED_PredictShape2) {
     auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
 
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    npu_vm_runtime_create_execution_context_params_t createContextParams;
-    createContextParams.initStructs = initStruct;
-    createContextParams.commandQueue = nullptr;
+    npu_vm_runtime_create_execution_context_params_t createContextParams{initStruct->getZeroContext(),
+                                                                         initStruct->getZeroDevice(),
+                                                                         nullptr};
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
     ASSERT_NE(executionContextHandle, nullptr);
@@ -746,22 +747,29 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModel_v2) {
     extractHandles(outputs, outputArgs);
 
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    npu_vm_runtime_create_execution_context_params_t createContextParams;
-    createContextParams.initStructs = initStruct;
-    createContextParams.commandQueue = nullptr;
+    npu_vm_runtime_create_execution_context_params_t createContextParams{initStruct->getZeroContext(),
+                                                                         initStruct->getZeroDevice(),
+                                                                         nullptr};
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
     ASSERT_NE(executionContextHandle, nullptr);
 
-    npu_vm_runtime_create_execution_context_params_t other{std::make_shared<intel_npu::ZeroInitStructsHolder>(),
-                                                           nullptr};
-    npu_vm_runtime_execution_context_handle_t rejected = nullptr;
-    EXPECT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &other, &rejected),
-              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
-    EXPECT_EQ(rejected, nullptr);
-    if (rejected != nullptr) {
-        EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(rejected), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    }
+    const auto expectRejected = [&](npu_vm_runtime_create_execution_context_params_t other) {
+        npu_vm_runtime_execution_context_handle_t rejected = nullptr;
+        EXPECT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &other, &rejected),
+                  NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
+        EXPECT_EQ(rejected, nullptr);
+        if (rejected != nullptr) {
+            EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(rejected), NPU_VM_RUNTIME_RESULT_SUCCESS);
+        }
+    };
+    const auto driver = std::static_pointer_cast<intel_npu::ZeroDriver>(initStruct->getZeroDriver());
+    expectRejected({std::make_shared<intel_npu::ZeroContext>(driver, driver->getContextExt()),
+                    createContextParams.device,
+                    nullptr});
+    expectRejected({createContextParams.context,
+                    std::make_shared<intel_npu::ZeroDevice>(driver, initStruct->getDevice()),
+                    nullptr});
 
     npu_vm_runtime_execution_context_handle_t second = nullptr;
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &second),
@@ -847,7 +855,8 @@ TEST_P(NPUVMRuntimeCAPITest, RecreateRuntimeAfterContextLoss_v2) {
                                            nullptr,
                                            true};
     npu_vm_runtime_create_execution_context_params_t params{
-        holder,
+        holder->getZeroContext(),
+        holder->getZeroDevice(),
         std::make_shared<intel_npu::CommandQueue>(holder->getZeroContext(), holder->getZeroDevice(), desc)};
     const std::weak_ptr<intel_npu::CommandQueue> sharedQueue = params.commandQueue;
     npu_vm_runtime_execution_context_handle_t context = nullptr;
@@ -858,8 +867,13 @@ TEST_P(NPUVMRuntimeCAPITest, RecreateRuntimeAfterContextLoss_v2) {
     intel_npu::ZeroInitStructsHolder::destroyContextForInstance(holder);
     ASSERT_EQ(holder->getContext(), nullptr);
 
-    params.initStructs = std::make_shared<intel_npu::ZeroInitStructsHolder>();
     npu_vm_runtime_execution_context_handle_t replacement = nullptr;
+    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(runtime, &params, &replacement),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
+    ASSERT_EQ(replacement, nullptr);
+
+    const auto newHolder = std::make_shared<intel_npu::ZeroInitStructsHolder>();
+    params = {newHolder->getZeroContext(), newHolder->getZeroDevice(), nullptr};
     EXPECT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(runtime, &params, &replacement),
               NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
     EXPECT_EQ(replacement, nullptr);
@@ -870,6 +884,11 @@ TEST_P(NPUVMRuntimeCAPITest, RecreateRuntimeAfterContextLoss_v2) {
     ASSERT_EQ(fntbl.npuVMRuntimeDestroy(runtime), NPU_VM_RUNTIME_RESULT_SUCCESS);
 
     ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(runtime, props));
+    auto mismatched = params;
+    mismatched.device = holder->getZeroDevice();
+    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(runtime, &mismatched, &replacement),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
+    ASSERT_EQ(replacement, nullptr);
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(runtime, &params, &replacement), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(replacement), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(runtime), NPU_VM_RUNTIME_RESULT_SUCCESS);
@@ -918,9 +937,9 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithSharedCmdQueue_v2) {
 
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
     {
-        npu_vm_runtime_create_execution_context_params_t createContextParams;
-        createContextParams.initStructs = initStruct;
-        createContextParams.commandQueue = commandQueue;
+        npu_vm_runtime_create_execution_context_params_t createContextParams{initStruct->getZeroContext(),
+                                                                             initStruct->getZeroDevice(),
+                                                                             commandQueue};
         ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
                   NPU_VM_RUNTIME_RESULT_SUCCESS);
     }
@@ -1002,9 +1021,9 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithCmdQueueConfig_v2) {
     extractHandles(outputs, outputArgs);
 
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    npu_vm_runtime_create_execution_context_params_t createContextParams;
-    createContextParams.initStructs = initStruct;
-    createContextParams.commandQueue = nullptr;
+    npu_vm_runtime_create_execution_context_params_t createContextParams{initStruct->getZeroContext(),
+                                                                         initStruct->getZeroDevice(),
+                                                                         nullptr};
 
     npu_vm_runtime_config_desc_t configDesc[2];
     configDesc[0].type = NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY;

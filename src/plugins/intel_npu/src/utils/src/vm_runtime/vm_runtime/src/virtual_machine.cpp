@@ -27,6 +27,7 @@
 
 #include <ze_api.h>
 #include <ze_graph_ext.h>
+#include <intel_npu/utils/zero/iext_tables.hpp>
 
 #include <algorithm>
 #include <array>
@@ -744,7 +745,8 @@ bool applyJump(EngineState& engineState, int64_t jumpOffset, const uint8_t* func
 class VMEngine {
     // Declared first so Level Zero driver/device/context stay alive until after _state (graphs, execution context,
     // buffers) and _constantPool release all Level Zero allocations.
-    std::shared_ptr<intel_npu::ZeroInitStructsHolder> _initStructs;
+    std::shared_ptr<intel_npu::IContext> _context;
+    std::shared_ptr<intel_npu::IDevice> _device;
     std::shared_ptr<BytecodeModule> _bytecodeModule;
     ConstantPool _constantPool;
     EngineState _state{};
@@ -840,20 +842,20 @@ bool VMEngine::loadModule(std::shared_ptr<BytecodeModule> bytecodeModule, npu_vm
     uint32_t concurrentJobCount = 1;
     npu_vm_runtime_create_execution_context_params_t* params = nullptr;
     ze_context_handle_t context = nullptr;
-    std::shared_ptr<intel_npu::ZeroInitStructsHolder> previousInitStructs;
+    std::shared_ptr<intel_npu::IContext> previousContext;
+    std::shared_ptr<intel_npu::IDevice> previousDevice;
     if (loadParams != nullptr) {
         if (loadParams->create_execution_context_params) {
             params = loadParams->create_execution_context_params;
-            if (params->initStructs == nullptr) {
-                NPU_VM_LOG_ERROR("Cannot load module with null Level Zero init structs");
+            if (params->context == nullptr || params->device == nullptr) {
+                NPU_VM_LOG_ERROR("Cannot load module without a context and device");
                 return false;
             }
-            // Keep the previous _initStructs alive until ensureConstantPool and execution context re-initialization
-            // finish releasing any resources allocated against the previous context.
-            previousInitStructs = std::move(_initStructs);
-            _initStructs = params->initStructs;
-            context = _initStructs->getContext();
-            setLevelZeroObjects(context, _initStructs->getGraphDdiTable().getImpl());
+            // Keep previous owners alive while the constant pool and execution context release old resources.
+            previousContext = std::exchange(_context, params->context);
+            previousDevice = std::exchange(_device, params->device);
+            context = static_cast<ze_context_handle_t>(_context->getHandle());
+            setLevelZeroObjects(context, _device->getDriver()->getExtTables()->getGraphExt()->getImpl());
         }
         concurrentJobCount = loadParams->concurrentJobCount;
     }
@@ -877,8 +879,7 @@ bool VMEngine::loadModule(std::shared_ptr<BytecodeModule> bytecodeModule, npu_vm
         }
 
         if (params) {
-            auto initResult = executionContext.initializeExecutionObjects(params->initStructs, params->commandQueue,
-                                                                          loadParams->internalCommandQueue);
+            auto initResult = executionContext.initializeExecutionObjects(*params, loadParams->internalCommandQueue);
             if (initResult != ZE_RESULT_SUCCESS) {
                 NPU_VM_LOG_ERROR("Failed to initialize execution context");
                 return false;

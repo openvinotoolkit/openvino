@@ -7,6 +7,7 @@
 #include <ze_graph_ext.h>
 #include <ze_graph_profiling_ext.h>
 #include "intel_npu/config/config.hpp"
+#include "intel_npu/utils/zero/iext_tables.hpp"
 #include "npu_bytecode_utils/logger.hpp"
 #include "vm_runtime/npu_vm_runtime.hpp"
 
@@ -727,25 +728,25 @@ bool ExecutionContext::initialize(uint32_t cmdListCount, uint32_t /*numNetworkAr
     return true;
 }
 
-result_t ExecutionContext::initializeExecutionObjects(std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs,
-                                                      std::shared_ptr<intel_npu::CommandQueue> commandQueue,
+result_t ExecutionContext::initializeExecutionObjects(const npu_vm_runtime_create_execution_context_params_t& params,
                                                       bool useInternalCmdQueue) {
-    if (initStructs == nullptr) {
-        return failure(ZE_RESULT_ERROR_INVALID_NULL_POINTER, "Invalid null pointer for Level Zero init structs");
+    if (params.context == nullptr || params.device == nullptr) {
+        return failure(ZE_RESULT_ERROR_INVALID_NULL_POINTER, "Invalid null pointer for context or device");
     }
 
-    const auto context = initStructs->getContext();
-    const auto device = initStructs->getDevice();
-    auto* const graphDdiTable = initStructs->getGraphDdiTable().getImpl();
-    auto* const cmdQueueDdiTable = initStructs->getCommandQueueDdiTable().getImpl();
-    const auto commandQueueHandle = commandQueue != nullptr ? commandQueue->handle() : nullptr;
+    _contextHolder = params.context;
+    _deviceHolder = params.device;
+    _commandQueueHolder = params.commandQueue;
 
-    // Retain shared ownership of initStructs and commandQueue before creating any Level Zero objects that depend on
-    // them.
-    _initStructs = std::move(initStructs);
-    _commandQueueHolder = std::move(commandQueue);
-
-    return initializeExecutionObjects(context, device, commandQueueHandle, graphDdiTable, cmdQueueDdiTable,
+    const auto context = static_cast<ze_context_handle_t>(_contextHolder->getHandle());
+    const auto device = static_cast<ze_device_handle_t>(_deviceHolder->getHandle());
+    const auto tables = _deviceHolder->getDriver()->getExtTables();
+    const auto queue = _commandQueueHolder != nullptr ? _commandQueueHolder->handle() : nullptr;
+    return initializeExecutionObjects(context,
+                                      device,
+                                      queue,
+                                      tables->getGraphExt()->getImpl(),
+                                      tables->getCommandQueueExt()->getImpl(),
                                       useInternalCmdQueue);
 }
 
