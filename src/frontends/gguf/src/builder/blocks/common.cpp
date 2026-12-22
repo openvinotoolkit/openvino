@@ -5,6 +5,7 @@
 #include "builder/blocks/common.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -129,30 +130,29 @@ void grouped_projections(GraphEmitter& e,
             project(i);
         return;
     }
+    // A registered weight converter can return different element types for one storage type. The concatenation would
+    // round them to the first type, so keep such weights separate.
+    std::optional<ov::element::Type> element_type;
+    bool one_type = true;
+    for (const auto& weight : weights) {
+        if (widest(weight)) {
+            e.add_weight(weight);
+            const auto current = e.value(weight).get_element_type();
+            one_type = one_type && current.is_static() && current == element_type.value_or(current);
+            element_type = current;
+        }
+    }
     std::vector<std::string> rows, names;
     for (size_t i = 0; i < weights.size(); ++i) {
-        if (widest(weights[i])) {
+        if (one_type && widest(weights[i])) {
             rows.push_back(weights[i]);
             names.push_back(outputs[i]);
         } else {
             project(i);
         }
     }
-    // A custom weight converter may emit different element types for the same GGUF storage type.
-    for (const auto& row : rows) {
-        e.add_weight(row);
-    }
-    const auto element_type = e.value(rows.front()).get_element_type();
-    if (element_type.is_dynamic() || std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
-            return e.value(row).get_element_type() != element_type;
-        })) {
-        for (size_t i = 0; i < weights.size(); ++i) {
-            if (widest(weights[i])) {
-                project(i);
-            }
-        }
+    if (rows.empty())
         return;
-    }
     const auto prefix = names.front() + "_joint";
     const auto weight = concat_weight_rows(e, prefix + ".weight", rows);
     const auto joint = e.add_op("GGML_OP_MUL_MAT", prefix, {weight, input});
