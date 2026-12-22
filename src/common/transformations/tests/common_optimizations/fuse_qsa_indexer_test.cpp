@@ -194,7 +194,7 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
         g.index_weights = parameter(o.precision, PartialShape{batch, query_sequence, heads});
     }
     const auto rms_epsilon = o.query_epsilon != 0 ? o.query_epsilon : epsilon;
-    const auto rms =
+    Output<Node> rms =
         o.decomposed_query ? decomposed_rms(g.raw_query, o.rms_axis, rms_epsilon)
         : o.affine_query
             ? std::make_shared<op_internal::RMS>(g.raw_query,
@@ -203,6 +203,11 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
                                                  o.precision,
                                                  o.rms_axis)
             : std::make_shared<op_internal::RMS>(g.raw_query, rms_epsilon, o.precision, o.rms_axis);
+    if (o.decomposed_query && o.affine_query) {
+        rms = std::make_shared<v1::Multiply>(
+            rms,
+            v0::Constant::create(o.precision, Shape{1, 1, head_size}, std::vector<float>{0.5f}));
+    }
 
     g.rope_input = rms;
     if (o.decomposed_query) {
@@ -574,6 +579,7 @@ TEST_F(TransformationTestsF, FuseQSAIndexerQueryLeavesDecomposedQueryUnchanged) 
 TEST_F(TransformationTestsF, FuseQSAIndexerQueryRMSBeforeF16PrecisionConversion) {
     GraphOptions o;
     o.decomposed_query = true;
+    o.affine_query = true;
     model = getModel(o);
     o.precision = element::f16;
     model_ref = getModelRef(o);
