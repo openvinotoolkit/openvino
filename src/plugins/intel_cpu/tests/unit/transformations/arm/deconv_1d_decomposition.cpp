@@ -20,9 +20,6 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/greater_eq.hpp"
-#include "openvino/op/less.hpp"
-#include "openvino/op/logical_or.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -212,13 +209,10 @@ public:
             ov::Output<ov::Node> one_element =
                 ov::op::util::make_try_fold<ov::op::v1::Reshape>(output_shape_i32, c1_1d(), false);
             if (p.output_size < 0) {
-                auto upper = ov::op::v0::Constant::create(ov::element::i32, {}, {1 << 30});
-                auto out_of_range = std::make_shared<ov::op::v1::LogicalOr>(
-                    std::make_shared<ov::op::v1::Less>(one_element, c0_i32()),
-                    std::make_shared<ov::op::v1::GreaterEqual>(one_element, upper));
-                auto size = std::make_shared<ov::op::v1::Multiply>(
-                    std::make_shared<ov::op::v0::Convert>(out_of_range, ov::element::i32),
-                    minus_one);
+                auto below_limit = std::make_shared<ov::op::v1::Subtract>(i32_scalar(1 << 30), one_element);
+                auto left = std::make_shared<ov::op::v1::Add>(below_limit, minus_one);
+                auto smaller = std::make_shared<ov::op::v1::Minimum>(one_element, left);
+                auto size = std::make_shared<ov::op::v1::Minimum>(smaller, c0_i32());
                 auto checked = std::make_shared<ov::op::v3::Broadcast>(c0_i32(), size);
                 one_element = std::make_shared<ov::op::v1::Add>(one_element, shape_of_i32(checked));
             }

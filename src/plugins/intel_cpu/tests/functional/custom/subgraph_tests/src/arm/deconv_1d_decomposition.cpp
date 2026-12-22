@@ -16,7 +16,9 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
@@ -280,6 +282,74 @@ TEST_P(Deconv1DDecompositionOutputShapeRangeCPUTest, FailsTheRangeCheck) {
     }
 }
 
+// The largest valid lengths. The batch is empty, so that the output takes no memory. output_shape is a dimension of the
+// second input: core knows then that the output length isn't 0, and the pass doesn't add nodes of that length.
+class Deconv1DDecompositionMaxOutputShapeCPUTest
+    : public ::testing::WithParamInterface<std::tuple<ov::element::Type, ov::Dimension>>,
+      virtual public SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(
+        const ::testing::TestParamInfo<std::tuple<ov::element::Type, ov::Dimension>>& obj) {
+        const auto& [precision, length] = obj.param;
+        return precision.to_string() + (length.is_static() ? "_static" : "_dynamic");
+    }
+
+protected:
+    void SetUp() override {
+        const auto& [precision, length] = GetParam();
+        if (precision == ov::element::f16 && !ov::with_cpu_neon_fp16()) {
+            GTEST_SKIP() << "f16 is not supported";
+        }
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        configuration.insert(ov::hint::inference_precision(precision));
+
+        const auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, length});
+        const auto sized =
+            std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{ov::Dimension(1, -1), 0});
+        const auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        const auto outputShape =
+            std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(sized), zero, zero);
+        const auto weights = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 3}, {1.f, 2.f, 3.f});
+        const auto deconv = std::make_shared<ov::op::v1::ConvolutionBackpropData>(data,
+                                                                                  weights,
+                                                                                  outputShape,
+                                                                                  ov::Strides{2},
+                                                                                  ov::CoordinateDiff{0},
+                                                                                  ov::CoordinateDiff{0},
+                                                                                  ov::Strides{1});
+        deconv->set_friendly_name("deconv");
+        function = std::make_shared<ov::Model>(ov::OutputVector{deconv}, ov::ParameterVector{data, sized});
+    }
+
+    void inferWithOutputShape(int64_t outputSize) {
+        inferRequest.set_input_tensor(0, ov::Tensor(ov::element::f32, {0, 1, 4}));
+        inferRequest.set_input_tensor(1, ov::Tensor(ov::element::f32, {static_cast<size_t>(outputSize), 0}));
+        inferRequest.infer();
+    }
+};
+
+TEST_P(Deconv1DDecompositionMaxOutputShapeCPUTest, ChecksTheLimitExactly) {
+    compile_model();
+    CheckNumberOfNodesWithType(compiledModel, "Deconvolution", 0);
+    inferRequest = compiledModel.create_infer_request();
+    const std::vector<int64_t> validSizes = {
+        maxLength - 33,
+#ifndef OPENVINO_ARCH_ARM  // 32-bit ARM calculates the check in f32, where the last 32 lengths round up to maxLength
+        maxLength - 32,
+        maxLength - 1,
+#endif
+    };
+    for (const auto outputSize : validSizes) {
+        ASSERT_NO_THROW(inferWithOutputShape(outputSize)) << outputSize;
+        EXPECT_EQ(inferRequest.get_output_tensor().get_shape(), ov::Shape({0, 1, static_cast<size_t>(outputSize)}));
+    }
+    for (const int64_t outputSize : {maxLength, maxLength + 1, int64_t{INT32_MAX}}) {
+        OV_EXPECT_THROW(inferWithOutputShape(outputSize),
+                        ov::Exception,
+                        ::testing::HasSubstr("'deconv/output_shape_range_check'"));
+    }
+}
+
 // pads that make the output length negative, or that don't fit in i32
 class Deconv1DDecompositionInvalidPadsCPUTest : public Deconv1DDecompositionCPUTest {};
 
@@ -373,6 +443,8 @@ const DeconvCase dynamicOutputShapeLengthCase =
 
 const std::vector<DeconvCase> outOfRangeOutputShapeCases = {
     {"negative_output_shape", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {-3, -3}},
+    {"output_shape_minus_1", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {-1, -1}},
+    {"output_shape_int32_min", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {INT32_MIN, INT32_MIN}},
     {"output_shape_max_length", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {maxLength, maxLength}},
     {"output_shape_int32_max", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {INT32_MAX, INT32_MAX}},
     {"output_shape_2_31", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {two32 / 2, two32 / 2}},
@@ -493,6 +565,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_OutOfRange,
                                             ::testing::Values(staticLength, dynamicLength),
                                             ::testing::Values(Bias::NONE)),
                          Deconv1DDecompositionCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition,
+                         Deconv1DDecompositionMaxOutputShapeCPUTest,
+                         ::testing::Combine(precisions, ::testing::Values(ov::Dimension(4), ov::Dimension(-1))),
+                         Deconv1DDecompositionMaxOutputShapeCPUTest::getTestCaseName);
 
 // a large runtime output_shape is still valid, also with f16
 INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_LargeOutputShape,

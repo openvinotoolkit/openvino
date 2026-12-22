@@ -97,7 +97,7 @@ namespace ov::intel_cpu {
  * because the ConvolutionBackpropData node would then try to allocate that output.
  *
  * The inserted nodes fail the inference for:
- *  - a non-constant output_shape outside [0, 2^30) (the last 32 values below 2^30 are rejected too);
+ *  - a non-constant output_shape outside [0, 2^30);
  *  - a non-constant output_shape without exactly one element;
  *  - pads that make L' negative for the current input.
  *

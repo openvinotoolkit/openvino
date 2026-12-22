@@ -25,9 +25,6 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/greater_eq.hpp"
-#include "openvino/op/less.hpp"
-#include "openvino/op/logical_or.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
@@ -314,16 +311,15 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
                                     value,
                                     " (the plugin saturates i64 constants to i32 before this pass)");
                 } else {
-                    auto too_small =
-                        add_node(ov::op::util::make_try_fold<ov::op::v1::Less>(output_shape_1d, zero_scalar));
-                    auto too_large = add_node(ov::op::util::make_try_fold<ov::op::v1::GreaterEqual>(
-                        output_shape_1d,
-                        i32_scalar(static_cast<int32_t>(max_length))));
-                    auto out_of_range =
-                        add_node(ov::op::util::make_try_fold<ov::op::v1::LogicalOr>(too_small, too_large));
-                    auto flag =
-                        add_node(ov::op::util::make_try_fold<ov::op::v0::Convert>(out_of_range, ov::element::i32));
-                    auto size = add_node(ov::op::util::make_try_fold<ov::op::v1::Multiply>(flag, minus_one));
+                    // min(value, max_length - 1 - value, 0) is 0 for a valid length and negative otherwise, also when
+                    // the subtraction wraps, as value is negative then. Comparisons would run in f32 here. 32-bit ARM
+                    // runs these nodes in f32 too, so 1 is subtracted last: the rounding can only reject more.
+                    auto limit = i32_scalar(static_cast<int32_t>(max_length));
+                    auto below_limit =
+                        add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(limit, output_shape_1d));
+                    auto left = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(below_limit, minus_one));
+                    auto smaller = add_node(ov::op::util::make_try_fold<ov::op::v1::Minimum>(output_shape_1d, left));
+                    auto size = add_node(ov::op::util::make_try_fold<ov::op::v1::Minimum>(smaller, zero_scalar));
                     auto checked = add_node(ov::op::util::make_try_fold<ov::op::v3::Broadcast>(zero_scalar, size));
                     checked.get_node()->set_friendly_name(deconv->get_friendly_name() + "/output_shape_range_check");
                     auto zero = add_node(ov::op::util::make_try_fold<ov::op::v3::ShapeOf>(checked, ov::element::i32));
