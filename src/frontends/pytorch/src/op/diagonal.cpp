@@ -71,6 +71,11 @@ OutputVector translate_diagonal(const NodeContext& context) {
     auto flat_shape = context.mark_node(std::make_shared<v0::Concat>(OutputVector{batch_shape, n1_n2_1d}, 0));
     auto flat = context.mark_node(std::make_shared<v1::Reshape>(transposed, flat_shape, false));
 
+    // Bound offset to [-n1, n2] so index math cannot overflow; out-of-range offsets give an empty diagonal.
+    auto neg_n1 = context.mark_node(std::make_shared<v0::Negative>(n1));
+    offset = context.mark_node(std::make_shared<v1::Maximum>(offset, neg_n1));
+    offset = context.mark_node(std::make_shared<v1::Minimum>(offset, n2));
+    
     // offset >= 0: start at (0, offset); offset < 0: start at (-offset, 0).
     auto neg_offset = context.mark_node(std::make_shared<v0::Negative>(offset));
     auto row0 = context.mark_node(std::make_shared<v1::Maximum>(neg_offset, zero));
@@ -78,7 +83,6 @@ OutputVector translate_diagonal(const NodeContext& context) {
     auto rows_left = context.mark_node(std::make_shared<v1::Subtract>(n1, row0));
     auto cols_left = context.mark_node(std::make_shared<v1::Subtract>(n2, col0));
     auto diag_len = context.mark_node(std::make_shared<v1::Minimum>(rows_left, cols_left));
-    diag_len = context.mark_node(std::make_shared<v1::Maximum>(diag_len, zero));
 
     auto steps = context.mark_node(std::make_shared<v4::Range>(zero, diag_len, one, element::i64));
     auto stride = context.mark_node(std::make_shared<v1::Add>(n2, one));
