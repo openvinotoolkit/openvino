@@ -2379,6 +2379,51 @@ TEST_F(gemm_gpu_tests, gemm_zero_reduction_legacy_rank_inputs_with_bias) {
         EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "at " << i;
 }
 
+TEST_F(gemm_gpu_tests, gemm_zero_reduction_legacy_rank1_input_with_bias) {
+    auto& engine = get_test_engine();
+    const data_types data_type = data_types::f16;
+    const layout input0_layout{ov::PartialShape{0, 1, 1, 1}, data_type, format::bfyx};
+    const layout input1_layout{ov::PartialShape{0, 3}, data_type, format::bfyx};
+    const layout bias_layout{ov::PartialShape{1, 3}, data_type, format::bfyx};
+
+    topology topology(input_layout("input0", input0_layout),
+                      input_layout("input1", input1_layout),
+                      input_layout("bias", bias_layout),
+                      gemm("gemm",
+                           {input_info("input0"), input_info("input1"), input_info("bias")},
+                           data_type,
+                           false,
+                           false,
+                           1.f,
+                           1.f,
+                           1,
+                           2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+    const auto& node = network->get_program()->get_node("gemm");
+    const auto transformed_inputs =
+        gemm_inst::transform_input_layouts(node.as<gemm>().get_primitive(),
+                                           {input0_layout, input1_layout, bias_layout},
+                                           false);
+    ASSERT_EQ(transformed_inputs[0].get_partial_shape(), ov::PartialShape({1, 1, 1, 0}));
+
+    auto bias = engine.allocate_memory(bias_layout);
+    set_values(bias, std::vector<ov::float16>{1.f, 2.f, 3.f});
+    network->set_input_data("bias", bias);
+    network->set_input_data("input0", engine.allocate_memory(input0_layout));
+    network->set_input_data("input1", engine.allocate_memory(input1_layout));
+    const auto outputs = network->execute();
+    const auto output = outputs.at("gemm").get_memory();
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected{1.f, 2.f, 3.f};
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]);
+    }
+}
+
 TEST_F(gemm_gpu_tests, gemm_zero_reduction_with_unallocated_input_and_bias) {
     auto& engine = get_test_engine();
 
@@ -4860,6 +4905,7 @@ TEST_F(gemm_onednn, static_upper_spatial_padding_uses_onednn) {
                            4));
     auto config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
     network network(engine, topology, config);
     network.set_input_data("input", input);
 
@@ -4942,16 +4988,17 @@ TEST_F(gemm_onednn, static_lower_feature_and_upper_spatial_padding_uses_ocl) {
     const ov::PartialShape matrix_shape{1, 1, 2, 2};
     const padding mixed_padding{{0, 1, 0, 0}, {0, 0, 0, 1}};
     topology topology(
-        input_layout("input", layout{matrix_shape, data_types::bf16, format::bfyx}),
-        input_layout("weights", layout{matrix_shape, data_types::bf16, format::bfyx, mixed_padding}),
-        gemm("gemm", {input_info("input"), input_info("weights")}, data_types::bf16, false, false, 1.f, 0.f, 4, 4));
+        input_layout("input", layout{matrix_shape, data_types::f16, format::bfyx}),
+        input_layout("weights", layout{matrix_shape, data_types::f16, format::bfyx, mixed_padding}),
+        gemm("gemm", {input_info("input"), input_info("weights")}, data_types::f16, false, false, 1.f, 0.f, 4, 4));
 
     auto config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::use_onednn(true));
     auto prog = program::build_program(engine, topology, config, false, true);
     const auto& node = prog->get_node("gemm");
 
-    EXPECT_FALSE(node.can_use(impl_types::onednn));
+    const onednn::GemmImplementationManager manager(shape_types::static_shape);
+    EXPECT_FALSE(manager.validate_impl(node));
     EXPECT_TRUE(node.can_use(impl_types::ocl));
 }
 

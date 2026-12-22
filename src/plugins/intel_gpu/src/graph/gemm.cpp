@@ -185,7 +185,11 @@ std::vector<layout> gemm_inst::transform_input_layouts(const std::shared_ptr<con
         if (input_rank == 1) {
             if (input_pshape.is_static()) {
                 auto input_shape = input_pshape.to_shape();
-                transposed_input_pshape = ov::PartialShape{static_cast<int64_t>(*std::max_element(input_shape.begin(), input_shape.end()))};
+                auto vector_length = *std::max_element(input_shape.begin(), input_shape.end());
+                if (vector_length == 1 && std::find(input_shape.begin(), input_shape.end(), 0) != input_shape.end()) {
+                    vector_length = 0;
+                }
+                transposed_input_pshape = ov::PartialShape{static_cast<int64_t>(vector_length)};
             } else {
                 transposed_input_pshape = ov::PartialShape::dynamic(input_rank);
             }
