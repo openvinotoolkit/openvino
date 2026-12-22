@@ -594,11 +594,7 @@ void primitive_inst::update_shape() {
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
-    auto memory_deps = get_node().get_const_memory_deps();
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
-        if (memory_deps.count(i) > 0) {
-            continue;
-        }
+    for (const size_t i : _runtime_shape_infer_deps) {
         if (i >= _deps.size()) {
             continue;
         }
@@ -628,11 +624,12 @@ void primitive_inst::update_shape() {
         return;
     }
 
+    auto memory_deps = get_node().get_const_memory_deps();
     std::vector<event::ptr> dependencies_events;
     auto queue_type = get_network().get_stream().get_queue_type();
     bool has_runtime_deps = false;
     bool need_queue_finish = false;
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
+    for (auto& i : _shape_infer_deps) {
         // Some primitives may have flexible count of deps (e.g. reshape), thus allow skipping some deps
         if (memory_deps.count(i) > 0 || i >= get_node().get_dependencies().size()) {
             continue;
@@ -834,7 +831,7 @@ bool primitive_inst::need_reset_output_memory() const {
             // The optimized out user aliases its data input only. Shape infer dependencies (e.g. the target shape of a reshape)
             // are read on host to calculate the output shape, so they must not be reset. The reset is an asynchronous fill which
             // may overwrite the values that a CPU impl (e.g. shape_of) has already written on host.
-            const auto shape_infer_deps = user_inst->get_node().get_shape_infer_dependencies();
+            const auto& shape_infer_deps = user_inst->shape_infer_dependencies();
             if (std::find(shape_infer_deps.begin(), shape_infer_deps.end(), dependency_idx) != shape_infer_deps.end()) {
                 continue;
             }
@@ -2816,7 +2813,9 @@ void primitive_inst::prepare_primitive() {
     // If it is optimized out or skipped for zero dimension at the previous iteration,
     // Set this flag true to reset output memory in realloc_if_needed.
     const bool prev_execution_skipped = can_be_optimized() || (_impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0);
-    const auto orig_outputs = _outputs;
+    // Held, not raw pointers: a released buffer could be replaced at the same address before the comparison below.
+    const memory::ptr orig_output = _outputs.empty() ? nullptr : _outputs[0];
+    const std::vector<memory::ptr> orig_other_outputs(_outputs.size() > 1 ? std::next(_outputs.begin()) : _outputs.end(), _outputs.end());
     const bool output_reallocation_requested = _output_reallocation_requested ||
         (_remote_permute_output_alias && !get_network().is_output_remote_memory(*_remote_permute_output_alias));
     _output_reallocation_requested = false;
@@ -2989,15 +2988,21 @@ void primitive_inst::prepare_primitive() {
 
     if (!get_node().is_type<condition>() && !get_node().is_type<loop>()) {
         for (size_t i = 0; i < _outputs.size(); ++i) {
-            if (!orig_outputs[i] && !_outputs[i]) {
+            const memory* orig = nullptr;
+            if (i == 0) {
+                orig = orig_output.get();
+            } else if (i - 1 < orig_other_outputs.size()) {
+                orig = orig_other_outputs[i - 1].get();
+            }
+            if (!orig && !_outputs[i]) {
                 continue;
             }
 
-            if ((!orig_outputs[i] && _outputs[i]) || (orig_outputs[i] && !_outputs[i])) {
+            if ((!orig && _outputs[i]) || (orig && !_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
-            if (!get_network().get_engine().is_the_same_buffer(*orig_outputs[i], *_outputs[i])) {
+            if (orig != _outputs[i].get() && !get_network().get_engine().is_the_same_buffer(*orig, *_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
@@ -3151,6 +3156,16 @@ void primitive_inst::build_deps() {
         for (size_t i = 0; i < _deps.size(); ++i) {
             if (!_deps[i].first->get_node().is_type<data>()) {
                 _runtime_dep_idx.push_back(i);
+            }
+        }
+        const auto& node = get_node();
+        _shape_infer_deps = node.get_shape_infer_dependencies();
+        _runtime_shape_infer_deps.clear();
+        for (const size_t i : _shape_infer_deps) {
+            // As in program_node::get_const_memory_deps()
+            const bool const_memory_dep = i < node.get_dependencies().size() && !node.is_fused_dep(i) && node.get_dependency(i).is_type<data>();
+            if (!const_memory_dep) {
+                _runtime_shape_infer_deps.push_back(i);
             }
         }
     }
