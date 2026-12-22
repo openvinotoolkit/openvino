@@ -596,6 +596,13 @@ void Graph::CreatePrimitivesAndExecConstants() const {
 static bool isReorderAvailable(const MemoryDescPtr& parentDesc,
                                const MemoryDescPtr& childDesc,
                                const dnnl::engine& eng) {
+    // oneDNN's f4_e2m1 reorder requires an even number of elements, which a dynamic shape cannot guarantee.
+    // Fall back to Convert (cpu_convert) so odd runtime sizes are handled safely.
+    if ((!parentDesc->isDefined() || !childDesc->isDefined()) &&
+        (parentDesc->getPrecision() == ov::element::f4e2m1 || childDesc->getPrecision() == ov::element::f4e2m1)) {
+        return false;
+    }
+
     auto definedParentDesc = parentDesc->isDefined() ? parentDesc : MemoryDescUtils::makeDummyDesc(*parentDesc);
     memory::desc srcMemDesc = MemoryDescUtils::convertToDnnlMemoryDesc(definedParentDesc)->getDnnlDesc();
 
