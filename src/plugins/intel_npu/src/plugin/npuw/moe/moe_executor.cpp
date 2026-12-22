@@ -10,6 +10,7 @@
 
 #include "../compiled_model.hpp"  // For CompiledModel::CompiledModelDesc
 #include "../logging.hpp"
+#include "../weight_sharing_tensor_view.hpp"
 #include "moe_infer_utils.hpp"
 #include "moe_types.hpp"  // For MoEIO definition
 #include "openvino/core/except.hpp"
@@ -759,7 +760,7 @@ void MoEExecutor::unpack_single_expert_closure(std::size_t idx, RqPtr request, s
             // When cache is enabled: Use direct set_tensor to avoid polluting shared input tensors
             // When cache is disabled: Use set_tensor_optimized for better performance (copies small tensors)
             if (m_resources.request_cache) {
-                request->set_tensor(iport, sliced_weight);
+                request->set_tensor(iport, ov::npuw::weights::select_tensor_for_device(sliced_weight));
             } else {
                 ov::npuw::moe::set_tensor_optimized(request, iport, sliced_weight);
             }
@@ -769,7 +770,7 @@ void MoEExecutor::unpack_single_expert_closure(std::size_t idx, RqPtr request, s
                 auto clparam = request->get_tensor(iport);
                 ov::get_tensor_impl(closure)->copy_to(clparam._ptr);
             } else {
-                request->set_tensor(iport, ov::get_tensor_impl(closure));
+                request->set_tensor(iport, ov::npuw::weights::select_tensor_for_device(ov::get_tensor_impl(closure)));
             }
         }
     }
@@ -856,7 +857,7 @@ void MoEExecutor::unpack_multiple_experts_closure(std::size_t idx,
                                 "index is invalid");
                     batched_impl->copy_to(clparam._ptr);
                 } else {
-                    request->set_tensor(iport, batched_impl);
+                    request->set_tensor(iport, ov::npuw::weights::select_tensor_for_device(batched_impl));
                 }
             }
             continue;
@@ -882,7 +883,7 @@ void MoEExecutor::unpack_multiple_experts_closure(std::size_t idx,
             // When cache is enabled: use set_tensor to avoid polluting shared input tensors.
             // When cache is disabled: use set_tensor_optimized (copies small tensors, faster).
             if (m_resources.request_cache) {
-                request->set_tensor(iport, sliced_impl);
+                request->set_tensor(iport, ov::npuw::weights::select_tensor_for_device(sliced_impl));
             } else {
                 ov::npuw::moe::set_tensor_optimized(request, iport, sliced_impl);
             }

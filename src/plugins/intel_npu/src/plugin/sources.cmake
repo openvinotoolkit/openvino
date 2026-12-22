@@ -265,6 +265,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/variable_state.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weight_sharing_context_adapter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weight_sharing_context_adapter.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weight_sharing_tensor_view.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weight_sharing_tensor_view.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/whisper/prepare_whisper_model.cpp

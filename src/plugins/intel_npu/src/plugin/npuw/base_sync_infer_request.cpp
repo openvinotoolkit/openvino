@@ -18,6 +18,7 @@
 #include "moe/moe_subgraph.hpp"
 #include "openvino/core/parallel.hpp"
 #include "util.hpp"
+#include "weight_sharing_tensor_view.hpp"
 
 ov::npuw::IBaseInferRequest::IBaseInferRequest(const std::shared_ptr<ov::npuw::CompiledModel>& compiled_model)
     : ov::ISyncInferRequest(compiled_model),
@@ -377,8 +378,9 @@ void ov::npuw::IBaseInferRequest::unpack_closure(std::size_t idx, RqPtr request)
                 // Remember where copy is requried
                 closure_copy_required.push_back(cidx);
             } else {
-                // Easy case, just set one to another
-                request->set_tensor(iport, ov::get_tensor_impl(closure));
+                // Easy case, just set one to another. A shared weight is given as its remote tensor
+                // (WeightSharingTensorView): the device must not get the shared view, a host tensor it does not own.
+                request->set_tensor(iport, ov::npuw::weights::select_tensor_for_device(ov::get_tensor_impl(closure)));
             }
         }
     }  // for(closure)

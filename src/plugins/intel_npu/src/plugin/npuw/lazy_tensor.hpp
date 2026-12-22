@@ -9,7 +9,10 @@
 
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/runtime/iremote_context.hpp"
+#include "openvino/runtime/itensor.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/runtime/so_ptr.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "serialization.hpp"
@@ -78,9 +81,30 @@ public:
     // Only a shared op::Const answers; transformations and non-shared constants return nullptr.
     std::shared_ptr<ov::weight_sharing::Context> get_weight_sharing_ctx() const;
 
+    struct Meta;
+    // Allocates the tensor described by a Meta in the given remote context (see Meta::createTensor())
+    struct MetaTensorAllocationStrategy {
+        virtual ~MetaTensorAllocationStrategy() = default;
+        virtual ov::SoPtr<ov::ITensor> operator()(ov::SoPtr<ov::IRemoteContext> ctx, const Meta& meta) const = 0;
+    };
+
     struct Meta {
+        Meta() = default;
+        Meta(
+            ov::Shape shape,
+            ov::element::Type type,
+            std::shared_ptr<MetaTensorAllocationStrategy> tensor_alloc_strategy = getDefaultTensorAllocationStrategy());
         ov::Shape shape;
         ov::element::Type type;
+        // Factory dispatcher: creates the tensor with the allocation strategy of this Meta.
+        // The default strategy allocates a host tensor in ctx; a shared Const provides a strategy which imports the
+        // shared weight instead (a WeightSharingTensorView: no allocation, no copy) or, if the import is refused,
+        // falls back to the default strategy.
+        ov::SoPtr<ov::ITensor> createTensor(ov::SoPtr<ov::IRemoteContext> ctx) const;
+
+    private:
+        static std::shared_ptr<MetaTensorAllocationStrategy> getDefaultTensorAllocationStrategy();
+        std::shared_ptr<MetaTensorAllocationStrategy> tensor_allocation_strategy = getDefaultTensorAllocationStrategy();
     };
     Meta eval_meta() const;
 

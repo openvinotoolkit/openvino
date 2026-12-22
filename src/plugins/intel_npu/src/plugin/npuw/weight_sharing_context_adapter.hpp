@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "lazy_tensor.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/iplugin.hpp"
@@ -28,6 +29,12 @@ class Stream;
 }
 namespace weights {
 
+// Creates the tensor described by meta. With a remote context, the tensor is created by the allocation strategy of
+// meta (LazyTensor::Meta::createTensor()): a new host tensor by default, the shared weight itself for a shared Const.
+ov::Tensor tensor_factory(std::shared_ptr<ov::IRemoteContext> remote_ctx,
+                          const LazyTensor::Meta& meta,
+                          std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr = {});
+// The same with the default allocation strategy
 ov::Tensor tensor_factory(std::shared_ptr<ov::IRemoteContext> remote_ctx,
                           const ov::element::Type& type,
                           const ov::Shape& shape,

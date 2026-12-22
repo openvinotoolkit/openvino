@@ -90,6 +90,14 @@ ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext>
                                              const ov::element::Type& type,
                                              const ov::Shape& shape,
                                              std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr) {
+    return tensor_factory(std::move(remote_ctx), LazyTensor::Meta(shape, type), std::move(staging_buffer_ptr));
+}
+
+ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext> remote_ctx,
+                                             const LazyTensor::Meta& meta,
+                                             std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr) {
+    const auto& type = meta.type;
+    const auto& shape = meta.shape;
     if (!remote_ctx) {
         return staging_buffer_ptr ? ov::Tensor(type, shape, staging_buffer_ptr->data_as<char>())
                                   : ov::Tensor(type, shape);
@@ -108,7 +116,7 @@ ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext>
                                            "staging buffer for its host tensor creation");
     }
 
-    return ov::make_tensor(remote_ctx->create_host_tensor(type, shape));
+    return ov::make_tensor(meta.createTensor(ov::SoPtr<ov::IRemoteContext>{remote_ctx, nullptr}));
 }
 
 ov::Tensor ov::npuw::weights::WeightSharingContextAccessor::tensor_from_shared_buffer(

@@ -22,14 +22,90 @@
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/reference/convert.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "orc.hpp"
 #include "util.hpp"
+#include "weight_sharing_tensor_view.hpp"
 
 using ov::npuw::weights::LazyTensor;
+
+namespace ov {
+namespace npuw {
+namespace weights {
+
+// The default strategy: a new host tensor allocated in the remote context of the device
+struct HostTensorAllocation : public LazyTensor::MetaTensorAllocationStrategy {
+    ov::SoPtr<ov::ITensor> operator()(ov::SoPtr<ov::IRemoteContext> ctx, const LazyTensor::Meta& meta) const override {
+        LOG_DEBUG("LazyTensor: allocating a host tensor for shape: " << meta.shape << ", type: " << meta.type);
+        NPUW_ASSERT(ctx && "HostTensorAllocation requires a remote context");
+        return ctx->create_host_tensor(meta.type, meta.shape);
+    }
+};
+
+// The strategy of a shared weight (a shared Const): the memory of the shared weight is imported into the device
+// as a remote tensor, no allocation and no copy. The created tensor is a WeightSharingTensorView aggregating the shared
+// view (host) and the remote tensor (device). If the device refuses the import, the strategy falls back to
+// HostTensorAllocation entirely: the caller gets a new host tensor and handles it as any host allocation (it copies
+// the evaluated weight into it).
+struct RemoteTensorAllocation : public LazyTensor::MetaTensorAllocationStrategy {
+    RemoteTensorAllocation(ov::Tensor shared_view, ov::AnyMap shared_view_params)
+        : m_shared_view(std::move(shared_view)),
+          m_shared_view_params(std::move(shared_view_params)) {}
+
+    ov::SoPtr<ov::ITensor> operator()(ov::SoPtr<ov::IRemoteContext> ctx, const LazyTensor::Meta& meta) const override {
+        NPUW_ASSERT(ctx && "RemoteTensorAllocation requires a remote context");
+        NPUW_ASSERT(m_shared_view.get_element_type() == meta.type && m_shared_view.get_shape() == meta.shape);
+        try {
+            // The public remote-context route, so that no level-zero header is needed here.
+            // TODO: NPU properties only: other devices need their own import parameters.
+            // Level Zero imports only whole standard pages: the imported size must be a multiple of the standard
+            // page size even if the weight is not. The memory up to the next page boundary belongs to the same
+            // allocation: the copied shared sources are padded to whole pages, a file mapping covers whole pages.
+            const std::size_t byte_size = m_shared_view.get_byte_size();
+            const std::size_t import_size = (byte_size + kStandardPageSize - 1) / kStandardPageSize * kStandardPageSize;
+            ov::AnyMap params = {{ov::intel_npu::mem_type.name(), ov::intel_npu::MemType::CPU_VA},
+                                 {ov::intel_npu::mem_handle.name(), const_cast<void*>(m_shared_view.data())},
+                                 {ov::intel_npu::import_size.name(), import_size},
+                                 // TODO/REVIEW: INPUT is NOT a read-only import: Level Zero imports an input with the
+                                 // write-combined bias (ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED). If the driver
+                                 // applies it to the imported pages, the host reads of the shared view (data()) are
+                                 // slow: pass INPUT only for the weights the host does not read.
+                                 {ov::intel_npu::tensor_type.name(), ov::intel_npu::TensorType::INPUT}};
+            LOG_INFO("LazyTensor: importing a shared weight: " << m_shared_view.data() << ", size: " << byte_size
+                                                               << ", import size: " << import_size);
+            auto remote = ctx->create_tensor(meta.type, meta.shape, params);
+            // The remote tensor does not own the imported memory: the source of the view does. A device may keep the
+            // remote tensor longer than the WeightSharingTensorView (set_tensor()): it owns the source as well.
+            const auto view = ov::get_tensor_impl(m_shared_view);
+            auto owner =
+                std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<void>>>(remote._so, view._so);
+            ov::SoPtr<ov::ITensor> remote_tensor{remote._ptr, std::move(owner)};
+            return {std::make_shared<WeightSharingTensorView>(view,
+                                                              m_shared_view_params,
+                                                              std::move(remote_tensor),
+                                                              std::move(params)),
+                    nullptr};
+        } catch (const std::exception& e) {
+            // A refused import is not an error: fall back to HostTensorAllocation, as without weight sharing
+            LOG_WARN("[NPUW] could not import a shared weight, falling back to a host tensor allocation: " << e.what());
+            return HostTensorAllocation{}(ctx, meta);
+        }
+    }
+
+private:
+    // The import granularity of Level Zero (intel_npu::utils::STANDARD_PAGE_SIZE), see ov::intel_npu::import_size
+    static constexpr std::size_t kStandardPageSize = 4096;
+    ov::Tensor m_shared_view;
+    ov::AnyMap m_shared_view_params;
+};
+
+}  // namespace weights
+}  // namespace npuw
+}  // namespace ov
 
 namespace {
 ov::weight_sharing::WeightBuffer lock_context_source(const ov::weight_sharing::Context& ctx,
@@ -241,7 +317,12 @@ ov::Tensor Const::eval() const {
 
 LazyTensor::Meta Const::eval_meta() const {
     if (is_shared()) {
-        return {m_cached_shape, m_cached_type};
+        // The device bank takes the shared weight itself instead of allocating a tensor and copying the weight
+        const ov::AnyMap shared_view_params = {{shared_view_source_id_key, m_source_id},
+                                               {shared_view_constant_id_key, m_constant_id}};
+        return LazyTensor::Meta(m_cached_shape,
+                                m_cached_type,
+                                std::make_shared<RemoteTensorAllocation>(shared_view(), shared_view_params));
     }
 
     if (m_node) {
@@ -971,6 +1052,25 @@ ov::Tensor LazyTensor::eval() const {
         return ov::Tensor();
     }
     return m_impl->eval();
+}
+
+LazyTensor::Meta::Meta(ov::Shape shape,
+                       ov::element::Type type,
+                       std::shared_ptr<MetaTensorAllocationStrategy> tensor_alloc_strategy)
+    : shape(std::move(shape)),
+      type(type),
+      tensor_allocation_strategy(std::move(tensor_alloc_strategy)) {
+    NPUW_ASSERT(tensor_allocation_strategy && "LazyTensor::Meta requires a tensor allocation strategy");
+}
+
+ov::SoPtr<ov::ITensor> LazyTensor::Meta::createTensor(ov::SoPtr<ov::IRemoteContext> ctx) const {
+    return (*tensor_allocation_strategy)(std::move(ctx), *this);
+}
+
+std::shared_ptr<LazyTensor::MetaTensorAllocationStrategy> LazyTensor::Meta::getDefaultTensorAllocationStrategy() {
+    // Stateless: one instance serves every Meta
+    static const auto host_tensor_allocation = std::make_shared<HostTensorAllocation>();
+    return host_tensor_allocation;
 }
 
 LazyTensor::Meta LazyTensor::eval_meta() const {
