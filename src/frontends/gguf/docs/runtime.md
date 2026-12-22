@@ -258,15 +258,15 @@ These core `ov::op::internal` operations can remain in the converted model:
 See [`ssm_scan.cpp`](../src/op/ssm_scan.cpp), [`gated_delta_net.cpp`](../src/op/gated_delta_net.cpp)
 and [`mul_mat_id.cpp`](../src/op/mul_mat_id.cpp) for exact selection conditions.
 
+A per-key gate with matching head sizes now emits `GatedDeltaNet`. A fresh `ov::Core` cannot
+reload that internal operation from standard IR. For packed outputs, a decoder can set
+`force_ref` to retain the public `Loop` representation.
+
 Block-sparse attention emits `QSAIndexer` directly, with the index query RMSNorm and RoPE inside
 the operation, and the public opset17 `SparseAttention`
 ([`sparse_attention.cpp`](../src/op/sparse_attention.cpp)), so no plugin fusion is needed.
 `QSAIndexer` takes the block-key cache as is and returns it grown to the complete blocks of the
 longest row, the contract of the CPU implementation.
-
-A per-key gate with matching head sizes used to convert to `Loop` and now emits `GatedDeltaNet`, so
-IR saved from such a model no longer reads back in a fresh `ov::Core` on its own: register the
-internal op first, for example by loading the CPU plugin before `read_model`.
 
 Internal operations are outside the public IR opsets. Saving IR can succeed and still produce a file
 the IR frontend cannot read back, so test the save/read round trip. Compiled-model export, import

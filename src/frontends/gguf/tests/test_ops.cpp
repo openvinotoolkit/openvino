@@ -3367,6 +3367,35 @@ TEST(GGUFOps, GatedDeltaNetPerKeyGateFusedAndRef) {
     }
 }
 
+// A dynamic query head size must not fail the conversion: a scalar gate does not depend on it, and a per-key gate
+// whose match with it is unknown takes the Loop path.
+TEST(GGUFOps, GatedDeltaNetDynamicQueryWidth) {
+    const int64_t B = 1, T = 2, H = 1, D = 2;
+    const ov::PartialShape value_shp{B, T, H, D}, scalar_shp{B, T, H, 1};
+    const ov::PartialShape query_shp{B, T, H, ov::Dimension::dynamic()};
+    const auto count = [&](bool per_key, bool force_ref, const std::string& type) {
+        const auto model = SingleOpBuilder()
+                               .op("GGML_OP_GATED_DELTA_NET")
+                               .input("q", ov::element::f32, query_shp)
+                               .input("k", ov::element::f32, query_shp)
+                               .input("v", ov::element::f32, value_shp)
+                               .input("g", ov::element::f32, per_key ? value_shp : scalar_shp)
+                               .input("beta", ov::element::f32, scalar_shp)
+                               .input("state", ov::element::f32, {B, H, D, D})
+                               .output("out", ov::element::f32, {1, 1, (T + D) * B, D * H})
+                               .attr<bool>("force_ref", force_ref)
+                               .build();
+        const auto ops = model->get_ordered_ops();
+        return std::count_if(ops.begin(), ops.end(), [&](const auto& node) {
+            return node->get_type_name() == type;
+        });
+    };
+    EXPECT_EQ(count(false, false, "GatedDeltaNet"), 1);
+    EXPECT_EQ(count(false, true, "Loop"), 1);
+    EXPECT_EQ(count(true, false, "Loop"), 1);
+    EXPECT_EQ(count(true, false, "GatedDeltaNet"), 0);
+}
+
 // K > 1 (multiple recurrent-state snapshot slots, speculative-decode rollback) reserves K state
 // blocks in the ggml output while both frontend paths pack one, so conversion must fail loudly
 // rather than emit a graph whose snapshot views read the wrong block.
