@@ -183,6 +183,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/dynamic_quantize_fully_connected.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/dynamic_same_padding_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/einsum_decomposition.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/eliminate_partial_split_concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/expand_broadcast_reshape_sdpa_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/sdpa_boolean_mask_to_additive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_convert_fusion.cpp

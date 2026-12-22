@@ -99,6 +99,7 @@
 #include "transformations/op_conversions/convert_linear_attention_to_gated_delta_net.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/convert_power_half_to_sqrt.hpp"
+#include "plugin/transformations/eliminate_partial_split_concat.hpp"
 #include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
@@ -1382,6 +1383,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
         manager.register_pass<ov::pass::CommonOptimizations>();
         pass_config->disable<ov::pass::GroupQueryAttentionDecomposition>();
+        // Feed the Split input straight into a Concat that re-assembles all Split outputs in order (C2f/C3k2 blocks),
+        // which removes a crop and shrinks the concat for the GPU graph.
+        manager.register_pass<ov::intel_gpu::EliminatePartialSplitConcat>();
         // After CommonOptimizations: ShapeOf consumers of static branches are folded and do not block batching
         manager.register_pass<ov::intel_gpu::BatchReplicatedBranches>();
         manager.register_pass<ov::intel_gpu::GroupQueryAttentionDecomposition>(device_info.supports_immad);
