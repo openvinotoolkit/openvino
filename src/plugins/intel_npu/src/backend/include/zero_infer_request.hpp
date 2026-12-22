@@ -130,16 +130,19 @@ protected:
     bool is_level_zero_input_batch_matching(size_t inputIndex, size_t batchSize) const;
 
     /**
-     * @brief Checks that the output tensors set by the user have the batch size decided by the inputs. Outputs never
-     * decide the batch size, they are only validated against it. Throws if one of them does not match.
+     * @brief Checks that the tensors set by the user have the batch size of the request, which is decided by the inputs
+     * with a dynamic batch. Throws if one of them does not match:
+     * - The outputs with a dynamic batch never decide the batch size, they are only validated against it.
+     * - The pipeline gives each command list a batch item of every other input and output as well, so a tensor with
+     *   fewer batch items would be accessed out of bounds when it is used directly.
      */
-    void validate_output_batch_sizes() const;
+    void validate_batch_sizes() const;
 
     /**
      * @brief Synchronizes the output tensors set by the user that were reshaped (e.g. shrunk to the batch size of the
-     * inputs after being rejected by validate_output_batch_sizes) without being set again. Their Level Zero tensor and
+     * inputs after being rejected by validate_batch_sizes) without being set again. Their Level Zero tensor and
      * the arguments of the pipeline would otherwise keep using the previous shape. Must be called after
-     * validate_output_batch_sizes.
+     * validate_batch_sizes.
      */
     void sync_reshaped_user_outputs();
 
