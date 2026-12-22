@@ -63,7 +63,12 @@ std::vector<ov::element::Type> getConstsPrecision(const std::shared_ptr<ov::Node
         auto target_input = node->get_input_source_output(i);
         auto ov_node_parent = target_input.get_node()->shared_from_this();
 
-        if (ov::is_type<ov::opset1::Convert>(ov_node_parent)) {
+        // A Constant read as it is counts too: repeated blocks where one reads a
+        // Constant and another reads a value computed elsewhere (a sliding window
+        // in some layers only) are not alike and are split.
+        if (ov::op::util::is_constant(ov_node_parent)) {
+            precisions.push_back(ov_node_parent->get_element_type());
+        } else if (ov::is_type<ov::opset1::Convert>(ov_node_parent)) {
             auto target_op_input = ov_node_parent->get_input_source_output(0);
             auto parent_op_node = target_op_input.get_node()->shared_from_this();
 
