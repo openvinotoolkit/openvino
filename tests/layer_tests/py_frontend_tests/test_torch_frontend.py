@@ -1696,6 +1696,7 @@ def test_convert_model_with_pytree_output_without_key_paths():
     import collections
     import dataclasses
     import openvino as ov
+    from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
     from torch.utils import _pytree
 
     @dataclasses.dataclass
@@ -1721,11 +1722,20 @@ def test_convert_model_with_pytree_output_without_key_paths():
 
     model = KeylessOutputModel().eval()
     example_input = torch.rand(1, 4)
+    nested_output = {
+        "keyless": KeylessOutput(first=1, second=(2, 3)),
+        "pair": [4, 5],
+        "default": collections.defaultdict(list, {"a": 6, "b": 7}),
+        "last": 8,
+    }
     try:
         converted_model = ov.convert_model(model, example_input=example_input, dynamo=True)
+        leaves, nested_spec = _pytree.tree_flatten(nested_output)
+        nested_names = TorchFXPythonDecoder._output_names_from_spec(nested_spec)
     finally:
         _pytree._deregister_pytree_node(KeylessOutput)
 
+    assert dict(zip(leaves, nested_names)) == {1: "first", 2: "", 3: "", 4: "", 5: "", 6: "a", 7: "b", 8: "last"}
     assert [output.get_any_name() for output in converted_model.outputs] == ["first", "second"]
     compiled_model = ov.compile_model(converted_model, "CPU", default_cfg)
     res = compiled_model((example_input.numpy(),))

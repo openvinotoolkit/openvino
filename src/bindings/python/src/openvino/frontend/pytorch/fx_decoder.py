@@ -8,6 +8,7 @@ import logging
 import inspect
 import math
 import operator
+from collections import defaultdict
 from functools import lru_cache
 import torch
 
@@ -435,8 +436,10 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         """Name leaves by the keys a node keeps in its context, for nodes without key paths."""
         if spec.is_leaf():
             return [name]
-        children = spec.children_specs
+        children = spec_children(spec)
         keys = spec.context
+        if spec.type is defaultdict:
+            keys = keys[1]  # the context is [default_factory, keys]
         if not (isinstance(keys, (list, tuple)) and len(keys) == len(children)
                 and (isinstance(spec.type, type) and issubclass(spec.type, dict)
                      or all(isinstance(key, str) for key in keys))):
