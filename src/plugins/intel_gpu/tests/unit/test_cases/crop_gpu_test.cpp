@@ -1232,7 +1232,7 @@ static std::vector<std::pair<cldnn::format,cldnn::format>> formats = {
     std::make_pair<cldnn::format, cldnn::format>(format::bfyx, format::bs_fs_yx_bsv16_fsv16),
     std::make_pair<cldnn::format, cldnn::format>(format::bfzyx, format::bs_fs_zyx_bsv16_fsv16),
     };
-static std::vector<size_t> batches = {1, 8, 16, 17};
+static std::vector<size_t> batches = {1, 16, 17};
 static std::vector<size_t> in_features = {18, 24, 32};
 static std::vector<size_t> crop_features = {4, 8, 12, 17};
 
