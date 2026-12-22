@@ -21,8 +21,8 @@
 #include "ze_command_list.hpp"
 #include "ze_command_recorder.hpp"
 
-#include "compute_runtime/ze_intel_gpu.h"
-#include "compute_runtime/ze_stypes.h"
+#include "level_zero/ze_intel_gpu.h"
+#include "level_zero/ze_stypes.h"
 
 #include <cassert>
 #include <string>
@@ -100,45 +100,25 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
         ze_result_t status = ZE_RESULT_NOT_READY;
         switch (args[i].t) {
             case args_t::INPUT:
-                if (args[i].index < data.inputs.size() && data.inputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.inputs[args[i].index]);
-                }
-                break;
             case args_t::INPUT_OF_FUSED_PRIMITIVE:
-                if (args[i].index < data.fused_op_inputs.size() && data.fused_op_inputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.fused_op_inputs[args[i].index]);
-                }
-                break;
             case args_t::INTERNAL_BUFFER:
-                if (args[i].index < data.intermediates.size() && data.intermediates[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.intermediates[args[i].index]);
+            case args_t::OUTPUT: {
+                const auto* mem = get_arg_memory(args[i], data);
+                if (mem != nullptr && *mem != nullptr) {
+                    status = set_kernel_arg(kernel, i, *mem);
                 }
                 break;
-            case args_t::OUTPUT:
-                if (args[i].index < data.outputs.size() && data.outputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.outputs[args[i].index]);
-                }
-                break;
+            }
             case args_t::WEIGHTS:
-                status = set_kernel_arg(kernel, i, data.weights);
-                break;
             case args_t::BIAS:
-                status = set_kernel_arg(kernel, i, data.bias);
-                break;
             case args_t::WEIGHTS_ZERO_POINTS:
-                status = set_kernel_arg(kernel, i, data.weights_zero_points);
-                break;
             case args_t::ACTIVATIONS_ZERO_POINTS:
-                status = set_kernel_arg(kernel, i, data.activations_zero_points);
-                break;
             case args_t::COMPENSATION:
-                status = set_kernel_arg(kernel, i, data.compensation);
-                break;
             case args_t::SCALE_TABLE:
-                status = set_kernel_arg(kernel, i, data.scale_table);
-                break;
             case args_t::SLOPE:
-                status = set_kernel_arg(kernel, i, data.slope);
+            case args_t::CELL:
+            case args_t::SHAPE_INFO:
+                status = set_kernel_arg(kernel, i, *get_arg_memory(args[i], data));
                 break;
             case args_t::SCALAR:
                 if (data.scalars && args[i].index < data.scalars->size()) {
@@ -179,12 +159,6 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
                     }
                 }
                 break;
-            case args_t::CELL:
-                status = set_kernel_arg(kernel, i, data.cell);
-                break;
-            case args_t::SHAPE_INFO:
-                status = set_kernel_arg(kernel, i, data.shape_info);
-                break;
             case args_t::LOCAL_MEMORY_SIZE:
                 OPENVINO_ASSERT(args[i].index < data.local_memory_args->size() && data.local_memory_args->at(args[i].index),
                                 "The allocated local memory is necessary to set kernel arguments.");
@@ -200,14 +174,10 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
 }
 
 QueueTypes detect_queue_type(ze_command_list_resource cmd_list) {
-    OPENVINO_ASSERT(cmd_list.has_ocl_handle<ocl_resource_type::command_queue>(), "[GPU] Queue type detection requires OpenCL handle");
-    auto* queue = cmd_list.ocl_handle<ocl_resource_type::command_queue>();
-    cl_command_queue_properties properties;
-
-    auto status = clGetCommandQueueInfo(queue, CL_QUEUE_PROPERTIES, sizeof(cl_command_queue_properties), &properties, nullptr);
-    OPENVINO_ASSERT(status == CL_SUCCESS, "[GPU] clGetCommandQueueInfo failed with error: ", status);
-
-    return (properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) ? QueueTypes::out_of_order : QueueTypes::in_order;
+    OPENVINO_ASSERT(is_command_list_immediate(cmd_list), "[GPU] detect_queue_type expected an immidiate command list.");
+    ze_command_queue_flags_t p_flags;
+    OV_ZE_EXPECT(ze::zeCommandListImmediateGetFlags(cmd_list.handle(), &p_flags));
+    return (p_flags & ZE_COMMAND_QUEUE_FLAG_IN_ORDER) ? QueueTypes::in_order : QueueTypes::out_of_order;
 }
 
 }  // namespace
