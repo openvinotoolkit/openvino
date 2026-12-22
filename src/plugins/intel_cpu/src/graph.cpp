@@ -52,6 +52,7 @@
 #include "node.h"
 #include "nodes/common/cpu_memcpy.h"
 #include "nodes/convert.h"
+#include "nodes/fullyconnected.h"
 #include "nodes/input.h"
 #include "nodes/memory.hpp"
 #include "nodes/paged_attn.h"
@@ -425,16 +426,22 @@ static ConstantEvictionPlan::AddressRanges constantRangesStillRead(const std::ve
     return live;
 }
 
-// Called once the node is prepared: evicts the constants it reads straight from an Input node and has released.
-static void evictReleasedInputs(const Node& node, ConstantEvictionPlan& eviction) {
+static void evictReleasedInputs(const Node& node, ConstantEvictionPlan& eviction, bool afterDynamicUpdate = false) {
     if (node.isConstant()) {
         return;
     }
+    const auto* fullyConnected = afterDynamicUpdate ? dynamic_cast<const node::FullyConnected*>(&node) : nullptr;
+    const bool preparationSkipped = fullyConnected && !fullyConnected->isExecutable();
     for (size_t port = 0; port < node.getParentEdges().size(); ++port) {
+        const bool released = node.isInputReleased(port);
+        const bool deferred = preparationSkipped && fullyConnected->canReleaseInputAfterPreparation(port);
+        if (!released && !deferred) {
+            continue;
+        }
         const auto edge = node.getParentEdgeAt(port);
         const auto* input = dynamic_cast<const node::Input*>(edge->getParent().get());
         const auto* constant = input ? input->getConstantOp() : nullptr;
-        if (!constant || input->getChildEdges().size() != 1 || !node.isInputReleased(port)) {
+        if (!constant || input->getChildEdges().size() != 1) {
             continue;
         }
         // Checked per port: a Convolution with a fused Sum is in-place on the sum input, not on its weights.
@@ -445,7 +452,11 @@ static void evictReleasedInputs(const Node& node, ConstantEvictionPlan& eviction
                                  return conf.inPlace() == inPort;
                              });
         if (!aliased) {
-            eviction.onInputReleased(*constant, *edge->getMemoryPtr());
+            if (released) {
+                eviction.onInputReleased(*constant, *edge->getMemoryPtr());
+            } else {
+                eviction.deferInput(*constant, *edge->getMemoryPtr());
+            }
         }
     }
 }
@@ -476,7 +487,9 @@ void Graph::Activate() {
 
     CreatePrimitivesAndExecConstants();
     if (m_constantEviction) {
-        m_constantEviction->evictUnread(constantRangesStillRead(graphNodes));
+        if (m_constantEviction->hasMappingsToSweep()) {
+            m_constantEviction->evictUnread(constantRangesStillRead(graphNodes));
+        }
         // A static graph prepares no node again.
         if (m_constantEviction->done() || IsStatic()) {
             m_constantEviction.reset();
@@ -1480,7 +1493,7 @@ public:
                 node->updateShapes();
                 node->updateDynamicParams();
                 if (m_eviction) {
-                    evictReleasedInputs(*node, *m_eviction);
+                    evictReleasedInputs(*node, *m_eviction, true);
                 }
             }
         }
@@ -1534,7 +1547,7 @@ public:
                 if (node->isDynamicNode()) {
                     node->updateDynamicParams();
                     if (m_eviction) {
-                        evictReleasedInputs(*node, *m_eviction);
+                        evictReleasedInputs(*node, *m_eviction, true);
                     }
                 }
             }
@@ -1784,8 +1797,12 @@ void Graph::Infer(SyncInferRequest* request) {
                         static_cast<int>(status));
     }
 
-    // Every executable dynamic node has had its first preparation now.
-    m_constantEviction.reset();
+    if (m_constantEviction) {
+        m_constantEviction->finishInference();
+        if (m_constantEviction->done()) {
+            m_constantEviction.reset();
+        }
+    }
 
     if (infer_count != -1) {
         infer_count++;

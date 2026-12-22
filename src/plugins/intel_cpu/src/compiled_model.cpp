@@ -39,7 +39,6 @@
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
-#include "openvino/util/env_util.hpp"
 #include "openvino/util/log.hpp"
 #include "sub_memory_manager.hpp"
 #include "utils/debug_capabilities.h"
@@ -85,7 +84,8 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                              const std::shared_ptr<const ov::IPlugin>& plugin,
                              Config cfg,
                              const bool loaded_from_cache,
-                             std::shared_ptr<SubMemoryManager> sub_memory_manager)
+                             std::shared_ptr<SubMemoryManager> sub_memory_manager,
+                             const std::shared_ptr<ConstantEvictionPlan>& constant_eviction)
     : ov::ICompiledModel::ICompiledModel(model, plugin),
       m_model(model),
       m_plugin(plugin),
@@ -140,7 +140,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
         };
         do {
             for (auto&& task : tasks) {
-                task = [this] {
+                task = [this, constant_eviction] {
 #if defined(OV_CPU_WITH_ACL)
                     static std::once_flag flag_once;
                     std::call_once(flag_once, [&]() {
@@ -148,13 +148,13 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                         arm_compute::Scheduler::set(std::static_pointer_cast<arm_compute::IScheduler>(acl_scheduler));
                     });
 #endif
-                    CompiledModel::get_graph();
+                    CompiledModel::get_graph(constant_eviction);
                 };
             }
             m_task_executor->run_and_wait(tasks);
         } while (!all_graphs_ready());
     } else {
-        CompiledModel::get_graph();
+        CompiledModel::get_graph(constant_eviction);
     }
     if (m_cfg.numSubStreams > 0) {
         m_has_sub_compiled_models = true;
@@ -208,7 +208,8 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     }
 }
 
-CompiledModel::GraphGuard::Lock CompiledModel::get_graph() const {
+CompiledModel::GraphGuard::Lock CompiledModel::get_graph(
+    const std::shared_ptr<ConstantEvictionPlan>& constant_eviction) const {
     int streamId = 0;
     int socketId = 0;
 
@@ -262,8 +263,12 @@ CompiledModel::GraphGuard::Lock CompiledModel::get_graph() const {
 
                 const std::shared_ptr<const ov::Model> model = m_model;
                 if (m_graphs.size() == 1 && m_cfg.numSubStreams == 0 && !m_sub_memory_manager &&
-                    !m_cfg.enableNodeSplit && ov::util::getenv_string("OV_CPU_ENABLE_CONSTANT_EVICTION") == "1") {
-                    graphLock->_graph.SetConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(*model));
+                    !m_cfg.enableNodeSplit && ConstantEvictionPlan::isEnabled()) {
+                    auto plan = constant_eviction ? constant_eviction : std::make_shared<ConstantEvictionPlan>();
+                    plan->init(*model);
+                    if (!plan->done()) {
+                        graphLock->_graph.SetConstantEvictionPlan(std::move(plan));
+                    }
                 }
                 graphLock->_graph.Init(model, ctx);
                 graphLock->_graph.Activate();

@@ -28,6 +28,7 @@
 
 #include "compiled_model.h"
 #include "config.h"
+#include "constant_eviction.hpp"
 #include "cpu_streams_calculation.hpp"
 #include "graph_context.h"
 #include "internal_properties.hpp"
@@ -391,6 +392,12 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     conf.applyRtInfo(cloned_model);
     conf.readProperties(config, modelType);
 
+    std::shared_ptr<ConstantEvictionPlan> constantEviction;
+    if (ConstantEvictionPlan::isEnabled()) {
+        constantEviction = std::make_shared<ConstantEvictionPlan>();
+        constantEviction->registerMappings(*model);
+    }
+
     Transformations transformations(cloned_model, conf);
 
     transformations.UpToLpt();
@@ -440,7 +447,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         }
     }
 #endif
-    return std::make_shared<CompiledModel>(cloned_model, shared_from_this(), conf, false);
+    return std::make_shared<CompiledModel>(cloned_model, shared_from_this(), conf, false, nullptr, constantEviction);
 }
 
 void Plugin::set_property(const ov::AnyMap& config) {
