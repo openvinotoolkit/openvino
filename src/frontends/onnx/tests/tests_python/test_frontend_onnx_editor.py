@@ -1036,6 +1036,23 @@ def test_set_shape_and_type_of_not_input_tensor():
         assert model.get_element_type(place) == element_type
 
 
+def test_set_element_type_of_initializer():
+    skip_if_onnx_frontend_is_disabled()
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    model = fe.load("test_place_names.onnx")
+
+    initializer = get_tensor_place(model, "one_const")
+    assert model.get_element_type(initializer) == Type.f32
+    for place in (initializer, initializer.get_consuming_ports()[0]):
+        with pytest.raises(GeneralFailure) as e:
+            model.set_element_type(place, Type.f64)
+        assert "Element type of an initializer cannot be changed" in str(e.value)
+        assert model.get_element_type(place) == Type.f32
+        model.set_element_type(place, Type.f32)
+
+    assert fe.convert(model)
+
+
 def test_set_input_partial_shape_using_input_edge():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)

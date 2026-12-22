@@ -495,7 +495,11 @@ ov::PartialShape InputModel::InputModelONNXImpl::get_partial_shape(ov::frontend:
 }
 
 void InputModel::InputModelONNXImpl::set_element_type(ov::frontend::Place::Ptr place, const element::Type& type) {
-    input_or_initializer_of(place)->set_element_type(type);
+    const auto tensor = input_or_initializer_of(place);
+    // The data of an initializer is read with the element type of the place.
+    FRONT_END_GENERAL_CHECK(!is_initializer(tensor) || tensor->get_element_type() == type,
+                            "Element type of an initializer cannot be changed.");
+    tensor->set_element_type(type);
 }
 
 ov::element::Type InputModel::InputModelONNXImpl::get_element_type(ov::frontend::Place::Ptr place) const {
