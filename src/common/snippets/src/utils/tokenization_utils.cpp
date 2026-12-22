@@ -239,6 +239,11 @@ bool tokenize_node(const std::shared_ptr<ov::Node>& node, const ov::snippets::pa
                   << " inputs and " << node->outputs().size() << " outputs" << '\n';
         return true;
     }
+    // Only input Subgraphs with a cloned body can be merged into the new Subgraph. Completed Subgraphs (e.g. GN or MHA)
+    // have no clone and must stay as they are.
+    const auto is_mergeable_subgraph = [&clones](const std::shared_ptr<Node>& n) {
+        return clones.count(n) != 0;
+    };
     std::string subgraph_name = node->get_friendly_name();
     std::string fusedNames{};
     size_t num_result_children = 0;
@@ -249,7 +254,7 @@ bool tokenize_node(const std::shared_ptr<ov::Node>& node, const ov::snippets::pa
     for (size_t input_index = 0; input_index < input_values.size(); ++input_index) {
         const auto& input_value = input_values[input_index];
         auto input_node = input_value.get_node_shared_ptr();
-        if (ov::is_type<op::Subgraph>(input_node) && !cyclicDependencyIsIntoduced(input_node, currentTopoBounds)) {
+        if (is_mergeable_subgraph(input_node) && !cyclicDependencyIsIntoduced(input_node, currentTopoBounds)) {
             auto subgraph = std::static_pointer_cast<op::Subgraph>(input_node);
             if (!input_subgraphs.count(input_node)) {
                 input_subgraphs.insert(input_node);
@@ -283,18 +288,18 @@ bool tokenize_node(const std::shared_ptr<ov::Node>& node, const ov::snippets::pa
 
                         auto internal = input_body_parameters[i];
                         auto internal_consumers = internal->outputs();
-                        if (auto to_replace_with =
-                                ov::as_type_ptr<op::Subgraph>(subgraph->get_input_node_shared_ptr(i))) {
+                        const auto recurrent_input = subgraph->get_input_node_shared_ptr(i);
+                        if (is_mergeable_subgraph(recurrent_input)) {
                             // todo: In principle, we can still attach the node to the subgraph if cyclic dependency is
                             // introduced during ternary merge.
                             //  Need to support.
-                            if (cyclicDependencyIsIntoduced(to_replace_with, currentTopoBounds)) {
+                            if (cyclicDependencyIsIntoduced(recurrent_input, currentTopoBounds)) {
                                 return abort(
                                     "Attempt to perform recurrent merge for cyclic-dependent subgraphs. Aborting.");
                             }
                             for (const auto& output : internal_consumers) {
                                 for (auto consumer : output.get_target_inputs()) {
-                                    auto other_body = clones[subgraph->get_input_node_shared_ptr(i)];
+                                    auto other_body = clones[recurrent_input];
                                     auto other_body_result =
                                         other_body->get_results()[consumer.get_source_output().get_index()];
                                     auto result_producer = other_body_result->input(0).get_source_output();

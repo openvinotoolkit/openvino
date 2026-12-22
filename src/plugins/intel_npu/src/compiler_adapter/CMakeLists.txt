@@ -21,7 +21,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/weightless_graph.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/weightless_utils.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/xml_serializer.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/ze_graph_ext_wrappers.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiler_adapter_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/option_support_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiler_impl.cpp
@@ -39,7 +38,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/weightless_graph.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/weightless_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/xml_serializer.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/ze_graph_ext_wrappers.cpp
 )
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCES})

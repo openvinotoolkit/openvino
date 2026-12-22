@@ -87,6 +87,10 @@ void ConcatSDPTest::SetUp() {
     targetDevice = ov::test::utils::DEVICE_CPU;
     configuration["INFERENCE_PRECISION_HINT"] = ov::element::Type(inType).get_type_name();
     for (const auto& kv : m_cacheCfg) {
+        if (kv.first == TEMPLATE_SDPA_REFERENCE) {
+            m_templateReference = kv.second.as<bool>();
+            continue;
+        }
         configuration[kv.first] = kv.second;
     }
 
@@ -246,9 +250,10 @@ void ConcatSDPTest::generate_inputs(const std::vector<ov::Shape>& targetInputSta
 // outputs. Updates `compiledModel` so TEST_P post-checks inspect the last run.
 // Inputs keyed by original Parameter pointers; match compiled ports by friendly
 // name. Deep-copy outputs.
-std::vector<std::vector<ov::Tensor>>
-ConcatSDPTest::run_test(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& cfg) {
-    compiledModel = core->compile_model(model, targetDevice, cfg);
+std::vector<std::vector<ov::Tensor>> ConcatSDPTest::run_test(const std::shared_ptr<ov::Model>& model,
+                                                             const ov::AnyMap& cfg,
+                                                             const std::string& device) {
+    compiledModel = core->compile_model(model, device, cfg);
     auto req = compiledModel.create_infer_request();
     m_iter = 0;
     m_accum_L_q = 0;
@@ -285,14 +290,22 @@ ConcatSDPTest::run_test(const std::shared_ptr<ov::Model>& model, const ov::AnyMa
 
 void ConcatSDPTest::run() {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    // Reference: SDPA decomposed into matmul/softmax (no cache codec). Strip cache
-    // config keys so reference runs full-precision; keeps quant noise on actual side only.
-    auto ref_config = configuration;
-    for (const auto& key : {"KEY_CACHE_PRECISION", "VALUE_CACHE_PRECISION",
-                            "KEY_CACHE_QUANT_ALG", "VALUE_CACHE_QUANT_ALG"}) {
-        ref_config.erase(key);
+    std::vector<std::vector<ov::Tensor>> expected;
+    if (m_templateReference) {
+        // Reference: direct SDPA on the template plugin, with the beam history replayed by its own ReadValue,
+        // Gather and Concat. Its transformations would decompose SDPA, so they are disabled
+        // (ov::template_plugin::disable_transformations, whose header the CPU tests don't include).
+        expected = run_test(function, {{"DISABLE_TRANSFORMATIONS", true}}, ov::test::utils::DEVICE_TEMPLATE);
+    } else {
+        // Reference: SDPA decomposed into matmul/softmax (no cache codec). Strip cache
+        // config keys so reference runs full-precision; keeps quant noise on actual side only.
+        auto ref_config = configuration;
+        for (const auto& key :
+             {"KEY_CACHE_PRECISION", "VALUE_CACHE_PRECISION", "KEY_CACHE_QUANT_ALG", "VALUE_CACHE_QUANT_ALG"}) {
+            ref_config.erase(key);
+        }
+        expected = run_test(functionRefs, ref_config);
     }
-    auto expected = run_test(functionRefs, ref_config);
     auto actual = run_test(function, configuration);
     for (size_t i = 0; i < actual.size(); ++i) {
         compare(expected[i], actual[i]);
