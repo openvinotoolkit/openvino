@@ -94,13 +94,13 @@ bool is_valid_eps(double eps) {
     return std::isfinite(eps) && eps >= 0.0;
 }
 
-Predicate is_scalar_eps_max() {
+Predicate is_scalar_eps() {
     return Predicate(
         [](const ov::Output<ov::Node>& out) {
-            const auto eps = scalar_value(out.get_node()->input_value(1));
+            const auto eps = scalar_value(out);
             return eps && is_valid_eps(*eps);
         },
-        "is_scalar_eps_max");
+        "is_scalar_eps");
 }
 
 Predicate is_no_op_clip() {
@@ -276,8 +276,8 @@ L2NormToRMSChannelAxis::L2NormToRMSChannelAxis() {
     const Attributes numpy{{"auto_broadcast", "numpy"}};
 
     auto clamp_m = wrap_type<v0::Clamp>({reduce_m}, consumers_count(1) && is_eps_clamp());
-    auto eps_const_m = wrap_type<v0::Constant>();
-    auto max_m = wrap_type<v1::Maximum>({reduce_m, optional<v0::Convert>({eps_const_m})}, consumers_count(1) && is_scalar_eps_max(), numpy);
+    auto eps_const_m = wrap_type<v0::Constant>(is_scalar_eps());
+    auto max_m = wrap_type<v1::Maximum>({reduce_m, optional<v0::Convert>({eps_const_m})}, consumers_count(1), numpy);
     auto clip_m = optional<v0::Convert>({wrap_type<v0::Constant>(is_no_op_clip())}, is_no_op_clip());
     auto min_m = optional<v1::Minimum>({max_m, clip_m}, consumers_count(1), numpy);
     auto floor_m = clamp_m | min_m;
