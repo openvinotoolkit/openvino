@@ -4,7 +4,6 @@
 // Copyright (C) 2026 FUJITSU LIMITED
 //
 
-#include <cmath>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/lora.hpp>
@@ -19,9 +18,9 @@ using namespace ::tests;
 
 namespace {
 
-// Multiples of 1/8 in [-0.5, 0.5], so that the products and sums the test compares stay exact in f32.
+// One nonzero per row of A makes each rank contribute exactly +/-1/16 in f16.
 float test_value(size_t i, size_t salt) {
-    return static_cast<float>(static_cast<int>((i * 7 + salt * 3) % 9) - 4) / 8.0f;
+    return (i * 7 + salt * 3) % 13 < 7 ? 0.5f : -0.5f;
 }
 
 // Runs a lora primitive on one token of 16 inputs with one LoRA of rank `rank` per entry of `outs`, its output width
@@ -31,17 +30,18 @@ void run_lora_test(size_t rank, const std::vector<size_t>& outs) {
     const size_t k = 16;
     const size_t out_total = std::accumulate(outs.begin(), outs.end(), size_t{0});
 
-    auto lora_input = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(k)}, data_types::f32, format::bfyx});
-    auto main_input = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(out_total)}, data_types::f32, format::bfyx});
-    std::vector<float> x(k), expected(out_total);
+    auto lora_input = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+    auto main_input = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(out_total)}, data_types::f16, format::bfyx});
+    std::vector<ov::float16> x(k), main_values(out_total);
     for (size_t i = 0; i < k; ++i) {
         x[i] = test_value(i, 1);
     }
     for (size_t n = 0; n < out_total; ++n) {
-        expected[n] = test_value(n, 2);
+        main_values[n] = test_value(n, 2);
     }
     set_values(lora_input, x);
-    set_values(main_input, expected);
+    set_values(main_input, main_values);
+    std::vector<float> expected(main_values.begin(), main_values.end());
 
     topology topology(input_layout("main_input", main_input->get_layout()), input_layout("lora_input", lora_input->get_layout()));
     std::vector<input_info> inputs = {input_info("main_input"), input_info("lora_input")};
@@ -50,19 +50,17 @@ void run_lora_test(size_t rank, const std::vector<size_t>& outs) {
         // A is [rank, k], alpha [1, rank] and B [out, rank], their memory in the order the kernels read: A as [k][rank]
         // and B as [rank][out], as a stateful LoRA's states hold them once transposed.
         const size_t out = outs[i];
-        std::vector<float> a(k * rank), alpha(rank), b(rank * out);
+        std::vector<ov::float16> a(k * rank, 0.f), alpha(rank), b(rank * out);
         for (size_t r = 0; r < rank; ++r) {
-            for (size_t kk = 0; kk < k; ++kk) {
-                a[kk * rank + r] = test_value(r * k + kk, i);
-            }
+            a[(r % k) * rank + r] = test_value(r, i);
             alpha[r] = test_value(r, i + 3);
             for (size_t n = 0; n < out; ++n) {
                 b[r * out + n] = test_value(n * rank + r, i + 6);
             }
         }
-        auto a_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(rank), static_cast<int64_t>(k)}, data_types::f32, format::bfyx});
-        auto alpha_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(rank)}, data_types::f32, format::bfyx});
-        auto b_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(out), static_cast<int64_t>(rank)}, data_types::f32, format::bfyx});
+        auto a_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(rank), static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+        auto alpha_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(rank)}, data_types::f16, format::bfyx});
+        auto b_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(out), static_cast<int64_t>(rank)}, data_types::f16, format::bfyx});
         set_values(a_mem, a);
         set_values(alpha_mem, alpha);
         set_values(b_mem, b);
@@ -73,11 +71,11 @@ void run_lora_test(size_t rank, const std::vector<size_t>& outs) {
         for (size_t r = 0; r < rank; ++r) {
             float t = 0.0f;
             for (size_t kk = 0; kk < k; ++kk) {
-                t += x[kk] * a[kk * rank + r];
+                t += static_cast<float>(x[kk]) * static_cast<float>(a[kk * rank + r]);
             }
             t *= alpha[r];
             for (size_t n = 0; n < out; ++n) {
-                expected[out_offset + n] += t * b[r * out + n];
+                expected[out_offset + n] += t * static_cast<float>(b[r * out + n]);
             }
         }
         out_offset += out;
@@ -90,10 +88,10 @@ void run_lora_test(size_t rank, const std::vector<size_t>& outs) {
     auto outputs = network.execute();
 
     auto output = outputs.at("lora").get_memory();
-    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
     ASSERT_EQ(output_ptr.size(), out_total);
     for (size_t n = 0; n < out_total; ++n) {
-        ASSERT_NEAR(output_ptr[n], expected[n], 1e-3f * (1.0f + std::fabs(expected[n]))) << "at " << n;
+        ASSERT_EQ(static_cast<float>(output_ptr[n]), expected[n]) << "at " << n;
     }
 }
 
