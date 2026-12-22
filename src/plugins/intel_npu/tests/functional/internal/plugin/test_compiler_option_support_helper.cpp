@@ -234,6 +234,8 @@ TEST_P(CompilerOptionSupportHelperFunctionalTests, ProbesCompilerDirectlyForOpti
 
 // Cross-checks BATCH_MODE support: first against a freshly created compiler adapter directly (ground
 // truth, bypassing the helper's cache), then through CompilerOptionSupportHelper, and asserts both agree.
+// The direct probe gets the device descriptor, like the compiler used for online compilation, while the
+// helper probes without it, so this also checks that option support doesn't depend on the device.
 // Finally, repeats the helper lookup to confirm the second call is served from cache.
 TEST_P(CompilerOptionSupportHelperFunctionalTests, BatchModeSupportMatchesDirectCompilerProbe) {
     const std::string batchModeOption = ov::intel_npu::batch_mode.name();
@@ -241,7 +243,11 @@ TEST_P(CompilerOptionSupportHelperFunctionalTests, BatchModeSupportMatchesDirect
     const CompilerAdapterFactory factory{backend, vclFunctionsProvider};
     auto adapterCompilerType = compilerType;
     std::unique_ptr<ICompilerAdapter> compilerAdapter;
-    OV_ASSERT_NO_THROW(compilerAdapter = factory.getCompiler(adapterCompilerType, std::nullopt));
+    const auto device = backend->getDevice();
+    if (!device) {
+        GTEST_SKIP() << "An NPU device is required to compare online compiler option support";
+    }
+    OV_ASSERT_NO_THROW(compilerAdapter = factory.getCompiler(adapterCompilerType, device->getDeviceProperties()));
 
     bool supportedByCompiler = false;
     OV_ASSERT_NO_THROW(supportedByCompiler = compilerAdapter->is_option_supported(batchModeOption));
