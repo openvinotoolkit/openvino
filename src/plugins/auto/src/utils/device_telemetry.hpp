@@ -39,6 +39,8 @@ public:
 
     // Resolves utilization for multiple (device_name, device_type) devices, keyed by device_name.
     // Fetches and parses the underlying IPF snapshot only once regardless of device count.
+    // Served from a snapshot cached by a background sampler, so consecutive calls cost no
+    // IPF round trip.
     std::unordered_map<std::string, float> utilizations(const std::vector<std::pair<std::string, std::string>>& devices);
 
     // Whether the platform is currently in low power mode, based on startup CurrentGear state and
