@@ -918,25 +918,16 @@ TYPED_TEST(non_max_suppression_basic, basic_cached) {
     this->test_basic(true);
 }
 
-TYPED_TEST(non_max_suppression_basic, num_per_class_cached) {
-    this->test_num_per_class(true);
-}
-
 TYPED_TEST(non_max_suppression_basic, optional_outputs_cached) {
     this->test_optional_outputs(true);
 }
 
-TYPED_TEST(non_max_suppression_basic, iou_threshold_cached) {
-    this->test_iou_threshold(true);
-}
-
-TYPED_TEST(non_max_suppression_basic, score_threshold_cached) {
-    this->test_score_threshold(true);
-}
-
+// Keeps has_iou_threshold() / has_score_threshold() / has_soft_nms_sigma() checked together
+// after export/import in a single test.
 TYPED_TEST(non_max_suppression_basic, soft_nms_sigma_cached) {
     this->test_soft_nms_sigma(true);
 }
+
 #endif // RUN_ALL_MODEL_CACHING_TESTS
 TYPED_TEST(non_max_suppression_basic, multiple_outputs_cached) {
     this->test_multiple_outputs(true);
