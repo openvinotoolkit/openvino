@@ -715,7 +715,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     split_llm_properties(properties, npuw_llm_props, other_props);
     const auto npudesc = extract_npu_descriptor(plugin, other_props);
     auto use_eagle_key = pop_option(other_props, std::string("NPUW_EAGLE"));
-    m_is_text_rerank = pop_option(other_props, std::string("NPUW_TEXT_RERANK")).value_or(false).as<bool>();
 
     // Remove map-valued section configs before m_cfg.update(any_copy(...)), since Config expects string options.
     auto prefill_config_opt = pop_option(npuw_llm_props, std::string("NPUW_LLM_PREFILL_CONFIG"));
@@ -746,11 +745,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         m_cfg.update({{"NPUW_LLM_CACHE_ROPE", "NO"}});
 
         m_eos_token_id = m_cfg.get<::intel_npu::NPUW_WHISPER_EOS_TOKEN>();
-    }
-
-    if (m_is_text_rerank) {
-        // A reranker never generates, so the KV cache needs no room for a response.
-        m_cfg.update({{"NPUW_LLM_MIN_RESPONSE_LEN", "0"}});
     }
 
     m_is_eagle = use_eagle_key.value_or(false).as<bool>() == true;
@@ -848,6 +842,12 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     auto use_text_embed_key = pop_option(other_props, std::string("NPUW_TEXT_EMBED"));
     m_is_embedding = use_text_embed_key.value_or(false).as<bool>() == true;
+
+    // The rerank tag stays out of the submodel configs, like the embed tag above. It is
+    // kept in m_cfg, which travels with the blob.
+    if (pop_option(other_props, std::string("NPUW_TEXT_RERANK")).value_or(false).as<bool>()) {
+        m_cfg.update({{"NPUW_TEXT_RERANK", "YES"}});
+    }
 
     if (m_is_embedding) {
         if (m_attention_mask_is_4d_float) {
@@ -1120,7 +1120,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // built/compiled. A reranker only reads the logits of its prefill. Both use only the prefill
     // model at inference time.
     std::vector<std::shared_ptr<ov::Model>> generate_model_variants;
-    if (!m_is_encoder_embedding && !m_is_text_rerank) {
+    if (!m_is_encoder_embedding && !m_cfg.get<::intel_npu::NPUW_TEXT_RERANK>()) {
         generate_model_variants = create_generate_model_variants(kvcache_model, axes, whisper_lhs_seq_size);
     } else {
         LOG_DEBUG("Prefill-only model: skipping generate model variants.");
@@ -1743,7 +1743,7 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
             m_kvcache_desc.v_tensors_transposed_gen & m_prefill_chunk_size & m_use_chunk_prefill & m_max_lora_rank &
             m_enable_prefix_caching & m_prefix_caching_block_size & m_prefix_caching_max_num_blocks &
             m_longrope_context_limit & m_is_whisper & m_eos_token_id & m_decomposed_sdpa_size & m_is_eagle &
-            m_is_embedding & m_is_block_kv_cache & m_is_encoder_embedding & m_swa_window_size & m_is_text_rerank;
+            m_is_embedding & m_is_block_kv_cache & m_is_encoder_embedding & m_swa_window_size;
 
         // LongRoPE cos/sin tables: the transformed graphs have npuw_lr_cos/npuw_lr_sin
         // inputs the host must fill every call, but deserialization imports already-
@@ -1959,8 +1959,7 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
             compiled->m_prefix_caching_block_size & compiled->m_prefix_caching_max_num_blocks &
             compiled->m_longrope_context_limit & compiled->m_is_whisper & compiled->m_eos_token_id &
             compiled->m_decomposed_sdpa_size & compiled->m_is_eagle & compiled->m_is_embedding &
-            compiled->m_is_block_kv_cache & compiled->m_is_encoder_embedding & compiled->m_swa_window_size &
-            compiled->m_is_text_rerank;
+            compiled->m_is_block_kv_cache & compiled->m_is_encoder_embedding & compiled->m_swa_window_size;
 
         // Not serialized: derived from the restored inputs, the same way as at compile time.
         compiled->m_attention_mask_is_4d_float = is_4d_float_attention_mask(ov_model);
@@ -1990,8 +1989,8 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
                         ").");
         // The encoder embedding request and a reranker run without generate variants.
         const bool is_prefill_only =
-            (!compiled->m_is_whisper && compiled->m_is_embedding && compiled->m_is_encoder_embedding) ||
-            compiled->m_is_text_rerank;
+            !compiled->m_is_whisper && ((compiled->m_is_embedding && compiled->m_is_encoder_embedding) ||
+                                        compiled->m_cfg.get<::intel_npu::NPUW_TEXT_RERANK>());
         OPENVINO_ASSERT(num_variants > 0 || is_prefill_only,
                         "NPUW blob: no generate variants for a model that requires them.");
 
@@ -2134,7 +2133,7 @@ bool ov::npuw::LLMCompiledModel::can_continue_prefill() const {
     if (m_enable_prefix_caching) {
         return false;  // the hash prefix cache restores full prompts, not deltas
     }
-    if (m_is_whisper || m_is_embedding || m_is_text_rerank || m_is_eagle) {
+    if (m_is_whisper || m_is_embedding || m_is_eagle || m_cfg.get<::intel_npu::NPUW_TEXT_RERANK>()) {
         return false;  // out of scope pipelines
     }
     if (m_attention_mask_is_4d_float) {

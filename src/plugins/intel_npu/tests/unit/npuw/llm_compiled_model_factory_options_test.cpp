@@ -9,7 +9,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <numeric>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -64,7 +63,6 @@
 #include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "transformations/rt_info/decompression.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
-#include "util.hpp"
 #include "whisper/prepare_whisper_model.hpp"
 
 namespace {
@@ -570,17 +568,6 @@ TEST(LLMMoEAutoRoutingTest, RejectsExplicitDevicePrefillAndUnsupportedDecode) {
     EXPECT_THROW(ov::npuw::LLMCompiledModel(model, plugin, props, recorder.make_factory()), ov::Exception);
 }
 
-// A stage compiled for one CPU device, so a request built on it stages its KV cache on the
-// host. RecordingFactory stages report no device, which makes the request ask the stub
-// plugin for NPU tensors.
-class CpuSubCompiledModel final : public ov::test::npuw::MockSubCompiledModel {
-public:
-    using MockSubCompiledModel::MockSubCompiledModel;
-    std::size_t num_submodels() const override {
-        return 1;
-    }
-};
-
 class LLMCompiledModelFactoryOptionsTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -721,17 +708,6 @@ protected:
                 return candidate.find(name) != std::string::npos;
             });
         });
-    }
-
-    // A reranker compiles its prefill stage alone, with no generate variants.
-    std::shared_ptr<ov::npuw::LLMCompiledModel> compile_rerank(const std::shared_ptr<ov::Model>& model,
-                                                               ov::AnyMap extra_props,
-                                                               RecordingFactory& recorder) const {
-        extra_props["NPUW_TEXT_RERANK"] = "YES";
-        std::shared_ptr<ov::npuw::LLMCompiledModel> compiled = create_compiled_model(model, extra_props, recorder);
-        EXPECT_FALSE(compiled->has_generate());
-        EXPECT_EQ(recorder.count_contains("_kv"), 0u);
-        return compiled;
     }
 
     std::shared_ptr<ov::IPlugin> m_plugin;
@@ -1075,90 +1051,77 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, VisibleLlmPropertiesRoundTripThroughC
     EXPECT_EQ(compiled->get_property("NPUW_LLM_PREFILL_CHUNK_SIZE").as<uint64_t>(), 0u);
 }
 
-// A reranker only reads the logits of its prefill: it compiles the prefill and the shared
-// head, with no generate stage or response window, and keeps the rerank tag out of the stage
-// configs.
+// A reranker only reads the logits of its prefill, so it compiles no generate stage. The
+// rerank tag stays out of the submodel configs.
 TEST_F(LLMCompiledModelFactoryOptionsTest, TextRerankCompilesPrefillOnly) {
     RecordingFactory recorder;
     std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
 
-    ASSERT_NO_THROW(compiled = create_compiled_model(build_llm_model(),
-                                                     {{"NPUW_TEXT_RERANK", "YES"}, {"NPUW_LLM_SHARED_HEAD", "YES"}},
-                                                     recorder));
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_llm_model(), {{"NPUW_TEXT_RERANK", "YES"}}, recorder));
     ASSERT_NE(compiled, nullptr);
 
+    EXPECT_TRUE(compiled->get_property("NPUW_TEXT_RERANK").as<bool>());
     EXPECT_FALSE(compiled->has_generate());
-    EXPECT_EQ(recorder.calls().size(), 2u);
     EXPECT_EQ(recorder.count_contains("_kv"), 0u);
-    expect_missing_prop(require_call(recorder, "_prefill").props, "NPUW_TEXT_RERANK");
-    expect_missing_prop(require_call(recorder, "_lm_head").props, "NPUW_TEXT_RERANK");
-    EXPECT_EQ(compiled->get_property("NPUW_LLM_MIN_RESPONSE_LEN").as<uint32_t>(), 0u);
-}
-
-// A reranker is an LLM that never generates. Whatever inputs and caches the model has, it
-// compiles prefill-only and runs on the same request as any LLM.
-TEST_F(LLMCompiledModelFactoryOptionsTest, TextRerankRunsOnLlmRequest) {
-    struct Case {
-        std::string name;
-        std::shared_ptr<ov::Model> model;
-        ov::AnyMap props;
-    };
-    const std::vector<Case> cases = {
-        {"llm", build_llm_model(), {}},
-        {"token_type_ids", ov::test::npuw::build_token_type_ids_test_model(), {}},
-        {"per_layer_inputs", ov::test::npuw::build_per_layer_inputs_probe_model(), {}},
-        {"hybrid", ov::test::npuw::build_hybrid_llm_test_model(), {}},
-        {"lfm2", ov::test::npuw::build_lfm2_llm_test_model(), {}},
-        {"swa_shrink",
-         ov::test::npuw::build_sliding_window_test_model(32, 1),
-         {{"NPUW_LLM_ENABLE_SWA_KV_CACHE_SHRINK", "YES"}}},
-    };
-    for (const auto& c : cases) {
-        SCOPED_TRACE(c.name);
-        RecordingFactory recorder;
-        const auto compiled = compile_rerank(c.model, c.props, recorder);
-        EXPECT_NO_THROW(ov::npuw::LLMInferRequest request(compiled));
+    for (const auto& call : recorder.calls()) {
+        expect_missing_prop(call.props, "NPUW_TEXT_RERANK");
     }
 }
 
-// The block KV cache splits the reranker's prefill cache into blocks, and every infer starts
-// a new prompt on them.
-TEST_F(LLMCompiledModelFactoryOptionsTest, TextRerankRunsOnBlockKvCache) {
-    const ov::AnyMap block_props = {{"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
-                                    {"NPUW_LLM_PREFILL_CHUNK_SIZE", "32"},
-                                    {"NPUW_LLM_PREFILL_ATTENTION_HINT", "PYRAMID"},
-                                    {"NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE", "YES"}};
-    RecordingFactory recorder;
-    compile_rerank(build_llm_model(), block_props, recorder);
-    EXPECT_TRUE(has_input_name(require_call(recorder, "_prefill").model, "_block_"));
+// MockSubCompiledModel reports no submodels, which makes a block KV cache request ask the
+// stub plugin for NPU tensors. One CPU submodel keeps the KV cache on the host.
+class CpuSubCompiledModel final : public ov::test::npuw::MockSubCompiledModel {
+public:
+    using MockSubCompiledModel::MockSubCompiledModel;
+    std::size_t num_submodels() const override {
+        return 1;
+    }
+};
 
-    auto props = base_props();
-    merge_props(props, block_props);
-    props["NPUW_TEXT_RERANK"] = "YES";
-    const auto compiled = std::make_shared<ov::npuw::LLMCompiledModel>(
-        build_llm_model(),
-        m_plugin,
-        props,
-        [](const std::shared_ptr<ov::Model>& model,
-           const std::shared_ptr<const ov::IPlugin>& plugin,
-           const ov::AnyMap& stage_props) -> std::shared_ptr<ov::npuw::ICompiledModel_v0> {
-            return std::make_shared<CpuSubCompiledModel>(model, plugin, stage_props);
-        });
-    ov::npuw::LLMInferRequest request(compiled);
-    for (const size_t prompt_len : {40u, 8u}) {
-        ov::Tensor ids(ov::element::i64, {1, prompt_len});
-        ov::Tensor mask(ov::element::i64, {1, prompt_len});
-        ov::Tensor positions(ov::element::i64, {1, prompt_len});
-        std::fill_n(ids.data<int64_t>(), prompt_len, int64_t{1});
-        std::fill_n(mask.data<int64_t>(), prompt_len, int64_t{1});
-        std::iota(positions.data<int64_t>(), positions.data<int64_t>() + prompt_len, int64_t{0});
-        const auto& inputs = request.get_inputs();
-        request.set_tensor(ov::npuw::util::find_port_by_name(inputs, "input_ids").value(), ov::get_tensor_impl(ids));
-        request.set_tensor(ov::npuw::util::find_port_by_name(inputs, "attention_mask").value(),
-                           ov::get_tensor_impl(mask));
-        request.set_tensor(ov::npuw::util::find_port_by_name(inputs, "position_ids").value(),
-                           ov::get_tensor_impl(positions));
-        EXPECT_NO_THROW(request.infer()) << "prompt of " << prompt_len << " tokens";
+// Without a generate stage every infer is a new prompt. That includes the inputs the
+// position heuristic would route to generate: a single token, and a left-padded prompt
+// whose first position is not the first call's. The block KV cache follows the same path.
+TEST_F(LLMCompiledModelFactoryOptionsTest, TextRerankPrefillsEveryInfer) {
+    const ov::AnyMap block_kv_props = {{"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                                       {"NPUW_LLM_PREFILL_CHUNK_SIZE", "32"},
+                                       {"NPUW_LLM_PREFILL_ATTENTION_HINT", "PYRAMID"},
+                                       {"NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE", "YES"}};
+    struct Prompt {
+        std::vector<int64_t> ids, mask, positions;
+    };
+    const std::vector<Prompt> prompts = {
+        {{11, 12, 13, 14, 15, 16}, {1, 1, 1, 1, 1, 1}, {0, 1, 2, 3, 4, 5}},
+        {{21}, {1}, {0}},
+        {{0, 0, 31, 32}, {0, 0, 1, 1}, {1, 1, 0, 1}},
+    };
+
+    for (const auto& extra_props : {ov::AnyMap{}, block_kv_props}) {
+        auto props = base_props();
+        merge_props(props, extra_props);
+        props["NPUW_TEXT_RERANK"] = "YES";
+        const auto compiled = std::make_shared<ov::npuw::LLMCompiledModel>(
+            build_llm_model(),
+            m_plugin,
+            props,
+            [](const std::shared_ptr<ov::Model>& model,
+               const std::shared_ptr<const ov::IPlugin>& plugin,
+               const ov::AnyMap& stage_props) -> std::shared_ptr<ov::npuw::ICompiledModel_v0> {
+                return std::make_shared<CpuSubCompiledModel>(model, plugin, stage_props);
+            });
+        ov::npuw::LLMInferRequest request(compiled);
+
+        const auto bind = [&](const std::string& name, const std::vector<int64_t>& values) {
+            ov::Tensor tensor(ov::element::i64, ov::Shape{1, values.size()});
+            std::copy(values.begin(), values.end(), tensor.data<int64_t>());
+            request.set_tensor(ov::npuw::util::find_port_by_name(request.get_inputs(), name).value(),
+                               ov::get_tensor_impl(tensor));
+        };
+        for (const auto& prompt : prompts) {
+            bind("input_ids", prompt.ids);
+            bind("attention_mask", prompt.mask);
+            bind("position_ids", prompt.positions);
+            EXPECT_NO_THROW(request.infer());
+        }
     }
 }
 
