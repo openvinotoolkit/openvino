@@ -1717,6 +1717,7 @@ struct mvn_5d_forced_params {
     bool normalize_variance;
     bool eps_inside_sqrt;
     float offset;  // added to all inputs; large values stress single-pass variance stability
+    float first_outlier = 0.f;  // if non-zero: first voxel of each channel is this value, all others are 0
 };
 
 class mvn_5d_forced_kernel_test : public ::testing::TestWithParam<mvn_5d_forced_params> {};
@@ -1735,6 +1736,8 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
     for (size_t i = 0; i < src.size(); ++i) {
         const size_t f = (i / S) % F;
         src[i] = p.offset + 0.25f * static_cast<float>(f) + noise[i];
+        if (p.first_outlier != 0.f)
+            src[i] = (i % S == 0) ? p.first_outlier : 0.f;
     }
 
     const layout in_l{ov::PartialShape(p.shape), p.dt, format::bfzyx};
@@ -1790,4 +1793,6 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 9, 10, 11}, true, true, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 4, 5, 7}, true, false, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 32, 6, 5, 4}, false, true, 0.f},
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 16, 16, 16}, true, true, 1000.f}));
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 16, 16, 16}, true, true, 1000.f},
+        // first voxel is a large outlier: variance must not collapse
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 128, 128, 64}, true, true, 0.f, 10000.f}));

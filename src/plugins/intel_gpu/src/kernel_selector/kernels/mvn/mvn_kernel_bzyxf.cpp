@@ -37,6 +37,7 @@ ParamsKey MVNKernel_bzyxf::GetSupportedKey() const {
 
 DeviceFeaturesKey MVNKernel_bzyxf::get_required_device_features_key(const Params& params) const {
     auto k = get_common_subgroups_device_features_key(params);
+    k.requires_subgroup_shuffle();
     k.requires_subgroup_reduce();
     return k;
 }
@@ -130,7 +131,7 @@ KernelsData MVNKernel_bzyxf::GetKernelsData(const Params& p) const {
         kernel.params.arguments.clear();
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INPUT, 0});
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
-        kd.internalBuffers.push_back(batch * d.groups * features * 2 * sizeof(float));
+        kd.internalBuffers.push_back(batch * d.groups * features * 3 * sizeof(float));
     }
     {
         auto jit = base_jit(d.finalize);
