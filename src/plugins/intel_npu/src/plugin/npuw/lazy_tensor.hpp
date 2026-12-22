@@ -66,6 +66,8 @@ public:
     bool operator!=(const LazyTensor& other) const;
 
     ov::Tensor eval() const;
+    // Non-null only for a plain weight that lives in an imported in-place pool (no transformations).
+    ov::npuw::s11n::InplacePoolPtr inplace_pool() const;
     std::size_t get_hash() const;
     std::vector<Transform> get_transformations() const;
     void detach();
@@ -104,6 +106,9 @@ public:
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
+    ov::npuw::s11n::InplacePoolPtr inplace_pool() const {
+        return m_inplace_pool;
+    }
 
 private:
     // Checks the deserialized weight description (type/shape/offset/byte_size) against the
@@ -120,6 +125,7 @@ private:
     std::string m_weights_path;
     ov::FileHandleProvider m_handle_provider = nullptr;
     mutable ov::npuw::s11n::WeightsPtr m_mmaped_weights = nullptr;
+    ov::npuw::s11n::InplacePoolPtr m_inplace_pool = nullptr;
     // FIXME: special case when a new Constant was added into the model,
     // then made into LazyTensor during folding. We need to keep a copy of it,
     // so during weightless deserialization we can access it.

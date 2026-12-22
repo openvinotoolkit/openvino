@@ -157,6 +157,15 @@ struct CompiledContext {
     BF16Cache bf16_consts;
 };
 
+// Experimental (NPUW_WEIGHTS_POOL): the weights file lives in externally provided memory that is already imported into
+// the NPU context once. Weights are used in place (a view at `base + offset`), no copy into NPUW allocated memory.
+struct InplacePool {
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0;
+    std::shared_ptr<void> keepalive;  // keeps the pool (the remote tensor) alive
+};
+using InplacePoolPtr = std::shared_ptr<InplacePool>;
+
 struct WeightsContext {
     struct CtxHash {
         inline size_t operator()(const std::pair<std::size_t, std::size_t>& p) const {
@@ -193,6 +202,7 @@ struct WeightsContext {
     ConstsCache consts_cache;
     BF16Cache bf16_consts;
     ov::FileHandleProvider handle_provider = nullptr;
+    InplacePoolPtr inplace_pool = nullptr;
 };
 
 // Context for deserializing submodels with dynamic attention mechanisms
