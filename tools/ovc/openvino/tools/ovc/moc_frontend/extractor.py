@@ -382,14 +382,19 @@ def convert_params_lists_to_dicts(input_model,
     input_user_data_types_dict = {}
     input_user_shapes_dict = {}
 
+    def get_input_name_by_idx(idx: int, param_name: str) -> str:
+        if idx >= len(model_inputs):
+            raise Error("Could not set {}, as model does not have enough inputs.".format(param_name))
+        return model_inputs[idx].get_names()[0]
+
     # input_user_shapes is list only if unnamed inputs were used
     if isinstance(input_user_shapes, list):
 
-        # this cycle adds each unnamed shape to dictionary using name from model_inputs
+        # this cycle adds each unnamed shape to dictionary using positional model_inputs name
         for idx, shape in enumerate(input_user_shapes):
-            assert isinstance(shape, PartialShape), "Got incorrect format of input shapes {}.".format(type(shape))
+            assert shape is None or isinstance(shape, PartialShape), "Got incorrect format of input shapes {}.".format(type(shape))
 
-            inp_name = find_first_unused_input(model_inputs, input_user_shapes_dict, "shape")
+            inp_name = get_input_name_by_idx(idx, "shape")
             input_user_shapes_dict[inp_name] = shape
     else:
         input_user_shapes_dict = input_user_shapes
@@ -401,15 +406,18 @@ def convert_params_lists_to_dicts(input_model,
         if input_user_shapes_dict is None:
             input_user_shapes_dict = {}
 
-        # this cycle adds each unnamed type to dictionary using name from model_inputs
+        # this cycle adds each unnamed type to dictionary using positional model_inputs name
         for idx, node_type in enumerate(input_user_data_types):
-            assert isinstance(node_type, (type, np.dtype, Type)), "Got incorrect format of input types. " \
-                                                                  "Expected numpy type or openvino.Type, " \
-                                                                  "got {}.".format(type(node_type))
+            assert node_type is None or isinstance(node_type, (type, np.dtype, Type)), (
+                "Got incorrect format of input types. "
+                "Expected numpy type or openvino.Type, "
+                "got {}.".format(type(node_type))
+            )
 
-            inp_name = find_first_unused_input(model_inputs, input_user_data_types_dict, "type")
-            input_user_data_types_dict[inp_name] = node_type
-            # FE postprocessing expects input_user_shapes_dict to always have shapes for corresponding types.
+            inp_name = get_input_name_by_idx(idx, "type")
+            if node_type is not None:
+                input_user_data_types_dict[inp_name] = node_type
+            # FE postprocessing expects input_user_shapes_dict to always have keys for corresponding inputs.
             # If shape is not set it is expected to have None shape in input_user_shapes_dict dictionary.
             if inp_name not in input_user_shapes_dict:
                 input_user_shapes_dict[inp_name] = None
