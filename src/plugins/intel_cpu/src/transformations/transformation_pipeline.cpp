@@ -605,9 +605,13 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();
-    // Before the mixed precision markup, which keeps a decomposed norm with a small epsilon in f32 between Converts.
-    // The internal RMS has the epsilon as an attribute, so FuseQSAIndexerQuery absorbs it in any precision.
-    CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQueryRMS);
+    // The QSA indexers take the RMSNorm and RoPE of the query before the mixed precision markup, which keeps a
+    // decomposed norm with a small epsilon in f32 between Converts, while the indexers take the query in f16.
+    CPU_REGISTER_PASS_X64(manager, ov::pass::RoPEFusion, true);
+    CPU_REGISTER_PASS_ARM64(manager, ov::pass::RoPEFusion, true);
+    CPU_DISABLE_PASS_COMMON(manager, ov::pass::RoPEFusionCohere);
+    CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexer, false);
+    CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQuery);
     if (config.inferencePrecision == ov::element::f16) {
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -645,7 +649,6 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         ov::pass::KeepConstAndDecompression);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::AUGRUCellFusion);
     CPU_REGISTER_PASS_COMMON(manager, SDPASubgraphFusion);
-    CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexer, false);
     CPU_REGISTER_PASS_X64(manager, SparseAttentionKVCacheFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::GatedDeltaNetFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::ConvertLinearAttentionToGatedDeltaNet);

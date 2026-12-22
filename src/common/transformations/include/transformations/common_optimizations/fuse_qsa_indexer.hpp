@@ -107,28 +107,6 @@ public:
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief Fuses the decomposed RMSNorm of a QSA indexer query into the internal RMS op, as RMSFusion does.
- *
- *   x ─► x * 1 / sqrt(mean(x ^ 2) + eps) ─► RoPE ─► indexer   ──►   x ─► RMS ─► RoPE ─► indexer
- *
- * The indexer is SparseAttentionIndexer, or QSAIndexer / PagedQSAIndexer with query_norm disabled, which
- * SDPAToPagedAttention creates before a plugin compiles the model.
- * Register before the mixed precision markup of ConvertPrecision. The markup keeps a decomposed norm with a small
- * epsilon in f32 between Converts, while the internal RMS has the epsilon as an attribute and takes the query in the
- * inference precision, as the indexer does. FuseQSAIndexerQuery then absorbs the RMS in any precision.
- * Only the query norm is fused: its output reaches the query input through the ops of the query RoPE, decomposed or
- * fused, and the layout adapters. Other norms, such as the norm of a hidden state in front of the query projection,
- * are left to the RMSFusion of the caller, whose RMSFusionMatcher disable settings and callback also apply here.
- */
-class TRANSFORMATIONS_API FuseQSAIndexerQueryRMS : public ModelPass {
-public:
-    OPENVINO_MODEL_PASS_RTTI("FuseQSAIndexerQueryRMS");
-
-    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
-};
-
-/**
- * @ingroup ov_transformation_common_api
  * @brief Moves the query RMSNorm into a dense or paged QSA indexer, enabling query_norm.
  *
  *   x ─► RMS ─► QSAIndexer   ──►   x ─► QSAIndexer(query_norm)
@@ -136,6 +114,13 @@ public:
  * The RMS is the last-axis RMS that keeps the precision, and its epsilon equals the QSAIndexer epsilon. Both
  * non-affine RMS and affine RMS with matching gamma precision and shape [D] or [1,...,1,D] are supported;
  * affine gamma is flattened to [D] as q_norm_weight.
+ * The RMSNorm that RMSFusion has not fused yet is absorbed as well, in its decompositions over the last axis with
+ * keep_dims, a constant epsilon and s = mean(x ^ 2) + eps:
+ *
+ *   x * (1 / sqrt(s)),   x * sqrt(s) ^ -1,   x * s ^ -0.5,   x / sqrt(s),   each optionally scaled by gamma
+ *
+ * The pass can thus run before the mixed precision markup of ConvertPrecision, which keeps a decomposed norm with a
+ * small epsilon in f32 between Converts, while QSAIndexer takes the query in the inference precision.
  * It is fused while query_norm is disabled, regardless of query_rope.
  * The PagedQSAIndexer specialization requires the layout adapters produced by PagedQSAIndexerFusion.
  * It matches RMS before the query's [B, L, H, D] -> [B * L, H * D] Reshape. The RMS axis
@@ -160,7 +145,8 @@ public:
  * @ingroup ov_transformation_common_api
  * @brief Absorbs canonical query RMS and RoPE into dense and paged QSA indexers.
  *
- * Register after RMSFusion and RoPEFusion, before passes that combine or decompose RMS/RoPE.
+ * Register after RoPEFusion, before passes that combine or decompose RMS/RoPE. The query RMSNorm is absorbed both
+ * as the RMS op and decomposed, so RMSFusion is not required and the pass can run before ConvertPrecision.
  * Does not run those model-wide canonicalization passes itself. Runs the dense and paged canonical and split-RoPE
  * matchers over the whole model first and FuseQSAIndexerQueryNorm second, with the caller's PassConfig, since
  * QSAIndexer normalizes before it rotates. The split-RoPE matcher handles an explicit input Transpose followed by
