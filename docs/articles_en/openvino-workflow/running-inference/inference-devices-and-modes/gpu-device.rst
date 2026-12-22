@@ -419,7 +419,7 @@ All parameters must be set before calling ``ov::Core::compile_model()`` in order
 - ``ov::hint::activations_scale_factor``
 - ``ov::hint::dynamic_quantization_group_size``
 - ``ov::hint::enable_cpu_pinning``
-- ``ov::hint::enable_cpu_reservation``: supported on Linux and Windows only; the
+- ``ov::hint::enable_cpu_reservation`` - supported on Linux and Windows only; the
   reservation applies to models compiled after it is enabled, within the same
   process
 - ``ov::hint::execution_mode``
