@@ -140,7 +140,7 @@ TEST(moe_expert_weight_provider, offload_acquire_one_basic) {
 TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from_resident_tensors) {
     auto& engine = get_test_engine();
     auto& stream = get_test_stream();
-    constexpr size_t num_expert = 4, capacity = 2, rows = 8, cols = 16, groups = 2;
+    constexpr size_t num_expert = 5, capacity = 3, rows = 8, cols = 16, groups = 2;
     constexpr size_t weights_offset = 64, weight_bytes = rows * cols;
 
     constexpr size_t projection_bytes = num_expert * weight_bytes;
@@ -212,15 +212,15 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
             ASSERT_TRUE(lease.has_value());
             ASSERT_EQ(lease->size(), experts.size());
             ASSERT_NE((*lease)[0], (*lease)[1]);
-            EXPECT_EQ((*lease)[0], (*lease)[2]);
+            EXPECT_EQ(lease->front(), lease->back());
             stream.finish();
             for (size_t index = 0; index < experts.size(); ++index) {
                 verify_slot(experts[index], (*lease)[index]);
             }
         };
-        ASSERT_NO_FATAL_FAILURE(verify_batch({1, 2, 1}));
-        ASSERT_NO_FATAL_FAILURE(verify_batch({2, 3, 2}));
-        ASSERT_NO_FATAL_FAILURE(verify_batch({3, 0, 3}));
+        ASSERT_NO_FATAL_FAILURE(verify_batch({0, 1, 2, 0}));
+        ASSERT_NO_FATAL_FAILURE(verify_batch({3, 4, 3}));
+        ASSERT_NO_FATAL_FAILURE(verify_batch({4, 1, 4}));
 
         const uint32_t expert = 1;
         const auto slot = provider.acquire_one(expert, inputs, slots, stream);

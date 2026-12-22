@@ -5,6 +5,7 @@
 #include "moe_otd_runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -169,18 +170,31 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
         return;
     }
 
-    std::vector<cldnn::memory::ptr> staging;
+    std::vector<std::array<cldnn::memory::ptr, 2>> staging;
     if (staging_bytes != 0) {
         const cldnn::layout layout{ov::Shape{1, 1, 1, staging_bytes}, cldnn::data_types::u8, cldnn::format::bfyx};
-        staging.reserve(workers);
+        staging.resize(workers);
+        const auto allocate_staging = [&] {
+            return staging_engine->allocate_memory(layout, cldnn::allocation_type::usm_host, false);
+        };
         try {
-            for (int worker = 0; worker < workers; ++worker) {
-                staging.push_back(staging_engine->allocate_memory(layout, cldnn::allocation_type::usm_host, false));
+            for (auto& buffers : staging) {
+                buffers[0] = allocate_staging();
             }
         } catch (const ov::Exception&) {
             staging.clear();
             load_serially();
             return;
+        }
+        const auto workers_with_next_task = std::min(task_count - workers, static_cast<size_t>(workers));
+        try {
+            for (size_t worker = 0; worker < workers_with_next_task; ++worker) {
+                staging[worker][1] = allocate_staging();
+            }
+        } catch (const ov::Exception&) {
+            for (auto& buffers : staging) {
+                buffers[1].reset();
+            }
         }
     }
 
@@ -189,6 +203,19 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
     std::mutex queue_mutex;
     std::vector<std::exception_ptr> errors(workers);
     ov::parallel_nt(workers, [&](int worker, int worker_count) {
+        std::array<cldnn::event::ptr, 2> uploads{};
+        size_t buffer = 0;
+        const auto wait_for_upload = [&](size_t pending_buffer) {
+            auto& upload = uploads[pending_buffer];
+            if (upload) {
+                const auto start = std::chrono::steady_clock::now();
+                upload->wait();
+                upload.reset();
+                if (perf) {
+                    perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+                }
+            }
+        };
         try {
             auto& reader = weight_reader.worker(worker);
             for (size_t task = worker; task < task_count; task += worker_count) {
@@ -197,17 +224,22 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
                 const auto src_offset = checked_file_offset(reader, tensor, index);
                 const auto dst_offset = slot * tensor.slice_size;
                 const bool direct = can_read_directly(tensor);
-                auto* destination = direct ? static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset : static_cast<char*>(staging[worker]->buffer_ptr());
+                if (!direct) {
+                    wait_for_upload(buffer);
+                }
+                auto* destination =
+                    direct ? static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset : static_cast<char*>(staging[worker][buffer]->buffer_ptr());
                 const auto start = std::chrono::steady_clock::now();
                 reader.read(destination, tensor.slice_size, src_offset);
                 const auto read_done = std::chrono::steady_clock::now();
                 if (!direct) {
-                    cldnn::event::ptr copy;
                     {
                         std::lock_guard<std::mutex> lock(queue_mutex);
-                        copy = tensor.slots->copy_from(exec_stream, *staging[worker], 0, dst_offset, tensor.slice_size, false);
+                        uploads[buffer] = tensor.slots->copy_from(exec_stream, *staging[worker][buffer], 0, dst_offset, tensor.slice_size, false);
                     }
-                    copy->wait();
+                    if (staging[worker][1]) {
+                        buffer ^= 1;
+                    }
                 }
                 if (perf) {
                     perf->disk_io_ns.fetch_add(static_cast<uint64_t>((read_done - start).count()), std::memory_order_relaxed);
@@ -219,6 +251,15 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
             }
         } catch (...) {
             errors[worker] = std::current_exception();
+        }
+        for (size_t pending_buffer = 0; pending_buffer < uploads.size(); ++pending_buffer) {
+            try {
+                wait_for_upload(pending_buffer);
+            } catch (...) {
+                if (!errors[worker]) {
+                    errors[worker] = std::current_exception();
+                }
+            }
         }
     });
     for (const auto& error : errors) {
