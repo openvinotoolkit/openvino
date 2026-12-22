@@ -344,11 +344,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Dynamic,
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          ScatterElementsUpdate12LayerTest::getTestCaseName);
 
-// Every update row repeats positions and mixes positive and negative aliases along the scattered axis of size 4.
+// Each axis-2 pair targets the same output using positive and negative aliases.
 const std::vector<int64_t> bf16_4d_indices = [] {
     std::vector<int64_t> indices(60);
     for (size_t i = 0; i < indices.size(); ++i) {
-        indices[i] = static_cast<int64_t>((i * 5) % 8) - 4;
+        const auto index = static_cast<int64_t>((i / 10 + i % 5) % 4);
+        indices[i] = i % 10 < 5 ? index : index - 4;
     }
     return indices;
 }();
