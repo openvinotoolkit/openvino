@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-22-13-47-00-720-51054854689",
+  "timestamp": "2026-12-22T13:47:00Z",
+  "run_id": "51054854689",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51054854689",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41294",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41294",
+  "author": "riverlijunjie",
+  "category": "Network",
+  "title": "Artifact download fails with ECONNREFUSED from GitHub artifact service on self-hosted runner",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "1808e665f1f70825",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "failure",
+      "symptom": "Download OpenVINO artifacts (tests) failed with ECONNREFUSED on ListArtifacts; later steps failed with 'python3 is not recognized'"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because NPU Models Tests / 3720 failed"
+    }
+  ],
+  "key_errors": [
+    "##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+    "'python3' is not recognized as an internal or external command, operable program or batch file.",
+    "##[error]No files were found with the provided path: C:\\actions-runner\\_work\\openvino\\openvino\\install\\tests\\TEST*.html"
+  ],
+  "root_cause": "The 'Download OpenVINO artifacts (tests)' step on self-hosted runner aks-win-4-cores-8gb-test-qhqcx-runner-ddj6x failed with ECONNREFUSED while listing artifacts from the GitHub Actions artifact service, so the runner could not reach that endpoint. Steps without a !cancelled() guard (Extract, Setup Python, install wheels) were skipped, so python3 was never put on PATH. Steps guarded only by !cancelled() still ran and failed with 'python3 is not recognized'. Those python3 errors and the upload-artifact 'No files were found' error are downstream effects of the download failure. The same signature has 10 earlier records in memory.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Retry the failed jobs of run 51054854689 (remediate_transient_failure, PR 41294 head baa5cbae).",
+    "If ECONNREFUSED recurs on aks-win-4-cores-8gb-test runners, escalate to CI infrastructure to check runner egress to the GitHub Actions artifact service.",
+    "Optional: gate the python3 steps in job_npu_tests.yml on a successful Setup Python step, so a download failure is not reported as 'python3 is not recognized'."
+  ],
+  "prevention_strategies": "Add retries around artifact download on self-hosted Windows runners, or move the affected runner pool to a network path that reliably reaches the artifact service. Track the recurrence rate per runner pool.",
+  "historical_context": "Signature 1808e665f1f70825 was recorded 10 times before this run (first 2026-07-01T18:01:12Z, last 2026-12-17T07:06:22Z) across PRs 41058, 39602, 41033, 39843, 39483, 39428, 37622, 36925, 36880 and 36423. Related signatures: b6957c2b9e09de1c (CreateArtifact ECONNREFUSED, count 10) and 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED, count 7). The rerunner list already covers this text through 'Unable to make request' (ticket 135715)."
+}
