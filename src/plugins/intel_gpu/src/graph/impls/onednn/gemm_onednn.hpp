@@ -44,6 +44,10 @@ struct GemmImplementationManager : public ImplementationManager {
             return true;
         }
 
+        if (!one_of(input_layout.format.value, {format::bfyx, format::bfzyx, format::bfwzyx})) {
+            return false;
+        }
+
         const auto format_rank = input_layout.get_rank();
         if (format_rank != output_layout.get_rank() || format_rank < primitive.input_rank ||
             format_rank < primitive.weight_rank) {

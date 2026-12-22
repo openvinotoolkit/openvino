@@ -4923,6 +4923,28 @@ TEST_F(gemm_onednn, static_upper_spatial_padding_uses_onednn) {
     }
 }
 
+TEST_F(gemm_onednn, static_upper_spatial_padding_with_byxf_is_rejected_by_onednn) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+    }
+
+    const ov::PartialShape matrix_shape{1, 1, 2, 2};
+    const padding upper_x_padding{{0, 0, 0, 0}, {0, 0, 0, 1}};
+    topology topology(input_layout("input", layout{matrix_shape, data_types::f16, format::byxf}),
+                      input_layout("weights", layout{matrix_shape, data_types::f16, format::byxf, upper_x_padding}),
+                      gemm("gemm", {input_info("input"), input_info("weights")}, data_types::f16, false, false, 1.f, 0.f, 4, 4));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    const auto& node = prog->get_node("gemm");
+
+    const onednn::GemmImplementationManager manager(shape_types::static_shape);
+    EXPECT_FALSE(manager.validate_impl(node));
+    EXPECT_FALSE(node.can_use(impl_types::onednn));
+}
+
 TEST_F(gemm_onednn, static_upper_spatial_padding_with_rank_mismatch_uses_ocl) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
