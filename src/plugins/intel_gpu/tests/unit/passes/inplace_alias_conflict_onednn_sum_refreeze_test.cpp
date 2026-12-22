@@ -144,6 +144,7 @@ struct refreeze_graph {
     std::vector<std::string> custom_outputs;  // empty: the sink reorder is the only output
     std::vector<std::pair<std::string, layout>> inputs;
     bool new_shape_infer = true;
+    bool int_in1 = false;  // in1 holds integer values: the f16 -> i8 input reorders of the OCL and oneDNN paths round fractions differently
     std::vector<std::string> extra_probe;  // node ids whose output buffer is compared after execute() (not network outputs)
     // Host memory of the `data` primitives, kept to rebuild from the same topology more than once (see keep_data_alive()).
     mutable std::map<primitive_id, memory::ptr> saved_data;
@@ -191,6 +192,18 @@ using result_map = std::map<std::string, std::vector<float>>;
 result_map run_net(network& net, engine& eng, const refreeze_graph& g, const std::vector<std::string>& probes = {}) {
     int variant = 1;
     for (const auto& in : g.inputs) {
+        if (g.int_in1 && in.first == "in1") {
+            variant++;
+            layout il{in.second.get_partial_shape(), data_types::f16, in.second.format};
+            auto imem = eng.allocate_memory(il);
+            std::vector<ov::float16> iv(il.count());
+            for (size_t i = 0; i < iv.size(); i++) {
+                iv[i] = ov::float16(static_cast<float>(static_cast<int>((i * 4) % 13) - 6));
+            }
+            set_values(imem, iv);
+            net.set_input_data(in.first, imem);
+            continue;
+        }
         net.set_input_data(in.first, make_f16(eng, in.second.get_partial_shape(), variant++, in.second.format));
     }
     auto outs = net.execute();
@@ -1357,7 +1370,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, conv_downgrade_cache_roundtrip_
 }
 
 // =============================================================================================================================
-// Downgrade of a sum fused into other weights primitives: deconvolution and gemm. The weights md the rebuilt impl expects must
+// Downgrade of a sum fused into other weights primitives: int8 convolution with weights/activation zero points, deconvolution and gemm. The weights md the rebuilt impl expects must
 // stay the one the weights dependency was reordered to, the impl must be rebuilt around a binary_add and the result must match
 // the reference.
 // =============================================================================================================================
@@ -1372,9 +1385,41 @@ refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
     g.inputs = {{"in1", in_l}, {"in3", in_l}};
     g.new_shape_infer = false;
     g.outs = {"out"};
+    const bool is_int8_conv = kind.rfind("conv_int8", 0) == 0;
+    g.int_in1 = is_int8_conv;
     // X is not a convolution: a convolution peer is treated as the LoRA pattern by prepare_primitive_fusing.
-    t.add(activation("X", input_info("in3"), activation_func::abs));
-    if (kind == "deconv") {
+    if (is_int8_conv) {
+        // X is computed in f32 so that the sum into the int8 convolution output stays in place
+        t.add(reorder("in3c", input_info("in3"), layout{in_shape, data_types::f32, format::bfyx}));
+        t.add(activation("X", input_info("in3c"), activation_func::abs));
+    } else {
+        t.add(activation("X", input_info("in3"), activation_func::abs));
+    }
+    auto add_i8 = [&](const std::string& id, const ov::PartialShape& shape, int variant) {
+        layout l{shape, data_types::i8, format::bfyx};
+        auto mem = eng.allocate_memory(l);
+        std::vector<int8_t> v(l.count());
+        for (size_t i = 0; i < v.size(); i++) {
+            v[i] = static_cast<int8_t>(static_cast<int>((i * (3 + variant)) % 7) - 3);
+        }
+        set_values(mem, v);
+        t.add(data(id, mem));
+    };
+    if (kind == "conv_int8" || kind == "conv_int8_activation_zero_point" || kind == "conv_int8_zero_points") {
+        const bool with_azp = kind != "conv_int8";
+        const bool with_wzp = kind == "conv_int8_zero_points";
+        t.add(reorder("in1_q", input_info("in1"), layout{in_shape, data_types::i8, format::bfyx}));
+        add_i8("wW", ov::PartialShape{16, 16, 1, 1}, 0);
+        if (with_wzp) {
+            add_i8("wzp", ov::PartialShape{1, 1, 1, 1}, 1);
+        }
+        if (with_azp) {
+            add_i8("azp", ov::PartialShape{1, 16, 1, 1}, 2);
+        }
+        t.add(convolution("W", input_info("in1_q"), "wW", "", with_wzp ? "wzp" : "", with_azp ? "azp" : "", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false, data_types::f16));
+        g.forced.emplace("W", impl_desc(impl_types::onednn, format::byxf));
+        g.forced.emplace("X", impl_desc(impl_types::ocl, format::byxf));
+    } else if (kind == "deconv") {
         t.add(data("wW", make_weights(eng, ov::PartialShape{16, 16, 1, 1}, 0)));
         t.add(deconvolution("W", input_info("in1"), "wW", ""));
         g.forced.emplace("W", impl_desc(impl_types::onednn, format::b_fs_yx_fsv16));
@@ -1397,6 +1442,30 @@ refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
     g.t.add(eltwise("S", {input_info("W"), input_info("X")}, eltwise_mode::sum));
     g.t.add(reorder("out", input_info("S"), format::bfyx, data_types::f32));
     return g;
+}
+
+// The OCL convolution does not apply a scalar weights zero point the way the oneDNN one does (it disagrees with a plain C++ evaluation
+// of conv(x - azp, w - wzp), which the oneDNN result matches), so that case is checked against the plain evaluation instead.
+result_map int8_conv_with_zero_points_expected(engine& eng) {
+    auto in1 = to_f32(make_f16(eng, {1, 16, 8, 8}, 1));
+    for (size_t i = 0; i < in1.size(); i++) {
+        in1[i] = static_cast<float>(static_cast<int>((i * 4) % 13) - 6);  // integer values, see refreeze_graph::int_in1
+    }
+    const auto in3 = to_f32(make_f16(eng, {1, 16, 8, 8}, 2));
+    auto i8_value = [](int variant, size_t i) {  // the pattern of add_i8() in weights_primitive_graph()
+        return static_cast<float>(static_cast<int>((i * (3 + variant)) % 7) - 3);
+    };
+    std::vector<float> out(16 * 64);
+    for (size_t o = 0; o < 16; o++) {
+        for (size_t p = 0; p < 64; p++) {
+            float acc = 0.f;
+            for (size_t c = 0; c < 16; c++) {
+                acc += (in1[c * 64 + p] - i8_value(2, c)) * (i8_value(0, o * 16 + c) - i8_value(1, 0));
+            }
+            out[o * 64 + p] = static_cast<float>(ov::float16(acc)) + std::fabs(in3[o * 64 + p]);
+        }
+    }
+    return {{"out", out}};
 }
 
 void run_weights_primitive_downgrade_case(const std::string& kind) {
@@ -1436,9 +1505,25 @@ void run_weights_primitive_downgrade_case(const std::string& kind) {
     expect_inplace_consistent(*prog, &net, "W", dep, false, /*check_can_share=*/false);
     // the program builder rewrites some primitives in the shared topology (a deconvolution is split), so the reference gets its own copy
     const auto g_ref = weights_primitive_graph(eng, kind);
-    expect_match(run_net(net, eng, g), run_reference(eng, g_ref), kind + " downgrade");
+    const auto expected = kind == "conv_int8_zero_points" ? int8_conv_with_zero_points_expected(eng) : run_reference(eng, g_ref);
+    expect_match(run_net(net, eng, g), expected, kind + " downgrade");
 }
 }  // namespace
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8_zero_points) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("conv_int8_zero_points");
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8_activation_zero_point) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("conv_int8_activation_zero_point");
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv_int8) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("conv_int8");
+}
 
 TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_deconvolution) {
     REFREEZE_SKIP_IF_NO_IMMAD();
