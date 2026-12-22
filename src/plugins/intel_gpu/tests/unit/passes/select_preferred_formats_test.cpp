@@ -485,6 +485,7 @@ TEST(test_select_preferred_formats, onednn_dyn_conv_fp16_grouped_preferred_forma
         {3, 16, 16, fsv16, fsv16},
         {2, 16, 12, fsv16, planar},
         {2, 12, 16, planar, fsv16},
+        {17, 1, 1, fsv16, fsv16},  // depthwise is exempt even though 17 % (16 / 1) != 0
     };
 
     for (const auto& tc : cases) {
