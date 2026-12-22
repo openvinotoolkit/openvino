@@ -12,18 +12,28 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 
 namespace cldnn {
 namespace onednn {
+
+// The rows of the experts of one chunk, in slot order. The calls of a stream run one after another, so its instances share the buffers.
+struct gmm_rows_scratch {
+    memory::ptr src, dst;
+};
+
 
 // OFFLOAD_RATIO state of an instance, shared by the impls of its shapes: the weights hold `lru_expert_num` expert slots only
 struct grouped_gemm_otd_state {
     ov::intel_gpu::ocl::moe::OffloadExpertWeightProvider provider;
     memory::ptr offsets;                  // end of the rows of each slot
     memory::ptr scale_slots, zp_slots;    // scale / zero point of the experts in the slots
-    memory::ptr src, dst;                 // rows of the experts of one chunk, in slot order
+    std::shared_ptr<gmm_rows_scratch> rows;
+    std::vector<int32_t> group_ends;      // host source of the upload to `offsets`
 
     grouped_gemm_otd_state(const moe_otd_descriptor& desc, size_t num_expert)
         : provider(desc.lru_expert_num,
@@ -35,6 +45,16 @@ struct grouped_gemm_otd_state {
                    desc.weight_bin_offsets,
                    desc.weights_path) {}
 };
+
+// The rows of each expert read by the last GMM of the thread. The next GMM with the same routing (the down projection after the gate-up
+// projection of an MoE layer) takes it instead of waiting for the device to finish its input.
+struct gmm_routing {
+    const primitive_inst* owner = nullptr;
+    const void* offsets = nullptr;
+    const primitive_inst* producer = nullptr;
+    std::vector<int32_t> ends;
+};
+thread_local gmm_routing last_routing;
 
 // Executes the GroupedMatMul-17 2D x 3D case via dnnl::matmul with grouped
 // memory encoding. Layout:
@@ -78,13 +98,24 @@ protected:
             if (prim.decompression_zero_point.is_valid()) {
                 state->zp_slots = engine.allocate_memory(slots_layout(idx++));
             }
+            static std::mutex scratch_mutex;
+            static std::map<const stream*, std::weak_ptr<gmm_rows_scratch>> scratches;
+            std::lock_guard<std::mutex> lock(scratch_mutex);
+            auto& scratch = scratches[&instance.get_network().get_stream()];
+            if (!(state->rows = scratch.lock())) {
+                state->rows = std::make_shared<gmm_rows_scratch>();
+                scratch = state->rows;
+            }
             instance.otd_state = state;
         }
         auto& state = *std::static_pointer_cast<grouped_gemm_otd_state>(instance.otd_state);
-        for (const auto& [buffer, rows_layout] : {std::pair{&state.src, instance.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::INPUT)},
-                                                  std::pair{&state.dst, instance.get_output_layout()}}) {
-            if (!*buffer || (*buffer)->get_layout().count() < rows_layout.count()) {
-                *buffer = engine.allocate_memory(rows_layout);
+        for (const auto& [buffer, rows_layout] : {std::pair{&state.rows->src, instance.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::INPUT)},
+                                                  std::pair{&state.rows->dst, instance.get_output_layout()}}) {
+            if (!*buffer || (*buffer)->size() < rows_layout.bytes_count()) {
+                if (*buffer) {
+                    instance.get_network().get_stream().finish();  // the calls of the other instances may still use the buffer
+                }
+                *buffer = engine.allocate_memory(layout{ov::Shape{rows_layout.bytes_count()}, data_types::u8, format::bfyx});
             }
         }
         return state;
@@ -98,7 +129,12 @@ protected:
             return parent::execute_impl(events, instance);
         }
         auto& stream = instance.get_network().get_stream();
+        auto* perf = ov::intel_gpu::ocl::moe_otd::get_perf_counters();
+        const auto call_start = std::chrono::steady_clock::now();
+        const uint64_t misses_before = perf ? perf->gpu_misses.load() : 0;
+        std::chrono::nanoseconds lease_time{0};
         auto& state = get_otd_state(instance);
+        const bool in_order = stream.get_queue_type() == QueueTypes::in_order;
         const auto& input = instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::INPUT);
         auto& output = instance.output_memory(0);
         const size_t num_expert = instance.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::WEIGHT).get_shape()[0];
@@ -108,9 +144,21 @@ protected:
         const size_t out_row = out_layout.get_shape()[1] * data_type_traits::size_of(out_layout.data_type);
 
         // The end of the rows of each expert is on the device
-        std::vector<int32_t> ends(num_expert);
-        stream.finish();
-        instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::OFFSETS).copy_to(stream, ends.data(), 0, 0, ends.size() * sizeof(int32_t), true);
+        std::vector<int32_t> ends;
+        const void* offsets = instance.input_memory_ptr(grouped_matmul::GroupedMatmulInputIdx::OFFSETS).get();
+        const auto* producer = instance.dependencies().at(grouped_matmul::GroupedMatmulInputIdx::OFFSETS).first;
+        if (in_order && last_routing.owner && last_routing.owner != &instance && last_routing.offsets == offsets && last_routing.producer == producer &&
+            last_routing.ends.size() == num_expert) {
+            ends = std::move(last_routing.ends);
+            last_routing.owner = nullptr;
+        } else {
+            ends.resize(num_expert);
+            if (!in_order) {
+                stream.finish();
+            }
+            instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::OFFSETS).copy_to(stream, ends.data(), 0, 0, ends.size() * sizeof(int32_t), true);
+            last_routing = {&instance, offsets, producer, ends};
+        }
         std::vector<uint32_t> active;
         for (size_t e = 0; e < num_expert; e++) {
             if (ends[e] > (e > 0 ? ends[e - 1] : 0)) {
@@ -130,7 +178,9 @@ protected:
 
         for (size_t first = 0; first < active.size(); first += otd_slots) {
             const std::vector<uint32_t> chunk(active.begin() + first, active.begin() + std::min(first + otd_slots, active.size()));
+            const auto lease_start = std::chrono::steady_clock::now();
             const auto lease = state.provider.try_acquire_simultaneous(chunk, inputs, slots, stream);
+            lease_time += std::chrono::steady_clock::now() - lease_start;
             OPENVINO_ASSERT(lease.has_value(), "[", instance.id(), "] a chunk has more experts than slots");
             std::vector<size_t> by_slot(chunk.size());
             std::iota(by_slot.begin(), by_slot.end(), 0);
@@ -138,7 +188,8 @@ protected:
                 return (*lease)[a] < (*lease)[b];
             });
 
-            std::vector<int32_t> group_ends(otd_slots, 0);
+            auto& group_ends = state.group_ends;
+            group_ends.assign(otd_slots, 0);
             std::vector<std::array<size_t, 3>> moves;  // first row in the input, first row in slot order, rows
             size_t row = 0;
             for (const auto i : by_slot) {
@@ -146,21 +197,37 @@ protected:
                 const size_t count = ends[chunk[i]] - begin;
                 group_ends[(*lease)[i]] = static_cast<int32_t>(count);
                 moves.push_back({begin, row, count});
-                state.src->copy_from(stream, input, begin * in_row, row * in_row, count * in_row, false);
+                state.rows->src->copy_from(stream, input, begin * in_row, row * in_row, count * in_row, false);
                 row += count;
             }
             std::partial_sum(group_ends.begin(), group_ends.end(), group_ends.begin());
-            state.offsets->copy_from(stream, group_ends.data(), 0, 0, group_ends.size() * sizeof(int32_t), true);
+            // With one chunk the upload is not waited for: the kernels that read the offsets are enqueued after it
+            state.offsets->copy_from(stream, group_ends.data(), 0, 0, group_ends.size() * sizeof(int32_t), !in_order || active.size() > otd_slots);
 
             _args[instance.get_network().get_id()] = get_arguments(instance);
-            stream.finish();  // the copies of the rows are OCL commands, oneDNN reads them
+            if (!in_order) {
+                stream.finish();  // the copies of the rows are OCL commands, oneDNN reads them
+            }
             parent::execute_impl(events, instance);
-            stream.get_onednn_stream().wait();
+            if (!in_order) {
+                stream.get_onednn_stream().wait();
+            }
             for (const auto& [begin, first_row, count] : moves) {
-                output.copy_from(stream, *state.dst, first_row * out_row, begin * out_row, count * out_row, false);
+                output.copy_from(stream, *state.rows->dst, first_row * out_row, begin * out_row, count * out_row, false);
             }
         }
-        stream.finish();
+        if (!in_order) {
+            stream.finish();
+        }
+        if (perf) {
+            constexpr int32_t prefill_rows = 64;
+            perf->record_call(false,
+                              ends.back() > prefill_rows,
+                              active.size(),
+                              perf->gpu_misses.load() - misses_before,
+                              static_cast<uint64_t>(lease_time.count()),
+                              static_cast<uint64_t>((std::chrono::steady_clock::now() - call_start).count()));
+        }
         return instance.needs_completion_event() ? stream.create_user_event(true) : nullptr;
     }
 
@@ -169,10 +236,10 @@ protected:
 
         const size_t otd_slots = instance.get_impl_params()->typed_desc<grouped_matmul>()->_otd.lru_expert_num;
         auto* otd = otd_slots > 0 ? &get_otd_state(instance) : nullptr;
-        auto& input = otd ? *otd->src : instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::INPUT);
+        auto& input = otd ? *otd->rows->src : instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::INPUT);
         auto& weights = instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::WEIGHT);
         auto& offsets = otd ? *otd->offsets : instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::OFFSETS);
-        auto& output = otd ? *otd->dst : instance.output_memory(0);
+        auto& output = otd ? *otd->rows->dst : instance.output_memory(0);
 
         args.insert({DNNL_ARG_SRC, input.get_onednn_grouped_memory(_pd.src_desc(0), offsets)});
         args.insert({DNNL_ARG_WEIGHTS, weights.get_onednn_memory(_pd.weights_desc(0), 0)});

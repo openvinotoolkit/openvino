@@ -720,6 +720,34 @@ public:
 
     // --- OTD helper methods (used when _weight_provider->is_offloaded()) ---
 
+    // MOE_OTD_PERF_LOG: the host time of an OTD call up to the end of the lease, and the hits and misses of the lease
+    struct LeaseStats {
+        moe_otd::OtdPerfCounters* perf = moe_otd::get_perf_counters();
+        uint64_t hits_before = perf ? perf->gpu_hits.load() : 0;
+        uint64_t misses_before = perf ? perf->gpu_misses.load() : 0;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point lease_start = start;
+        std::chrono::nanoseconds lease_time{0};
+
+        void lease_begin() {
+            lease_start = std::chrono::steady_clock::now();
+        }
+        void lease_end() {
+            lease_time = std::chrono::steady_clock::now() - lease_start;
+        }
+        void record(bool prefill) const {
+            if (perf) {
+                const uint64_t misses = perf->gpu_misses.load() - misses_before;
+                perf->record_call(true,
+                                  prefill,
+                                  perf->gpu_hits.load() - hits_before + misses,
+                                  misses,
+                                  static_cast<uint64_t>(lease_time.count()),
+                                  static_cast<uint64_t>((std::chrono::steady_clock::now() - start).count()));
+            }
+        }
+    };
+
     static RoutedWeightViews get_routed_inputs(const typed_primitive_inst<moe_3gemm_fused_compressed>& instance) {
         RoutedWeightViews inputs;
         for (size_t i = 0; i < 3; i++) {
@@ -839,10 +867,13 @@ public:
         }
         stream.finish();
 
+        LeaseStats stats;
         std::vector<uint32_t> expert_ids(topk_count);
         scratch.topk_id->copy_to(stream, expert_ids.data(), 0, 0, topk_count * sizeof(uint32_t), true);
 
+        stats.lease_begin();
         auto lease = _weight_provider->try_acquire_simultaneous(expert_ids, get_routed_inputs(instance), get_slot_views(instance), stream);
+        stats.lease_end();
         if (!lease) {
             if (auto* perf = moe_otd::get_perf_counters()) {
                 perf->batched_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -867,6 +898,7 @@ public:
 
         set_otd_weight_pointers(instance, scratch);
         needs_fallback = false;
+        stats.record(false);
     }
 
     void on_before_prefill(cldnn::stream& stream,
@@ -880,10 +912,13 @@ public:
             return;
         }
 
+        LeaseStats stats;
         std::vector<uint32_t> expert_ids(topk_count);
         batch_mem_ptr->copy_to(stream, expert_ids.data(), 0, 0, topk_count * sizeof(uint32_t), true);
 
+        stats.lease_begin();
         auto lease = _weight_provider->try_acquire_simultaneous(expert_ids, get_routed_inputs(instance), get_slot_views(instance), stream);
+        stats.lease_end();
         if (!lease) {
             if (auto* perf = moe_otd::get_perf_counters()) {
                 perf->grouped_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -906,6 +941,7 @@ public:
         _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
         batch_mem_ptr = _expert_index_buffer;
         needs_fallback = false;
+        stats.record(true);
     }
 
     bool on_load_expert_weights(size_t expert_no,
@@ -964,6 +1000,7 @@ public:
             return false;
         }
 
+        LeaseStats stats;
         stream.finish();  // ensure routing kernel has written topk_ids
 
         size_t topk_count = token_num * max_topk;
@@ -972,7 +1009,9 @@ public:
 
         // Use lease API for capacity-safe simultaneous acquisition.
         // If unique experts exceed resident capacity, returns nullopt → caller falls back.
+        stats.lease_begin();
         auto lease = _weight_provider->try_acquire_simultaneous(raw_topk_ids, get_routed_inputs(instance), get_slot_views(instance), stream);
+        stats.lease_end();
         if (!lease) {
             GPU_DEBUG_TRACE_DETAIL << "exec_grouped_gemm_cpu_mask_gen OTD: unique experts exceed resident_slots=" << resident_slot_count()
                                    << ", falling back to per-expert onednn loop" << std::endl;
@@ -983,6 +1022,7 @@ public:
         }
 
         // Remap using lease slots
+        stats.record(true);
         std::vector<uint32_t> remapped(topk_count);
         for (size_t i = 0; i < topk_count; i++) {
             remapped[i] = static_cast<uint32_t>((*lease)[i]);
