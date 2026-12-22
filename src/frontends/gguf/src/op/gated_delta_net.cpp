@@ -179,8 +179,8 @@ OutputVector translate_gated_delta_net(const NodeContext& context) {
     // The fused op takes a per-key gate only when its width matches the key head size; any other
     // kda gate uses the Loop path. "force_ref" lets tests exercise the Loop path's multi-head
     // packing against the ggml-CPU oracle for the scalar-gate and per-key cases too.
-    const int64_t S_k = q_shape[3].get_length();
-    if ((kda && S_k != S_v) || context.get_attribute<bool>("force_ref", false)) {
+    if ((kda && (q_shape[3].is_dynamic() || q_shape[3].get_length() != S_v)) ||
+        context.get_attribute<bool>("force_ref", false)) {
         FRONT_END_OP_CONVERSION_CHECK(!split_outputs, "GATED_DELTA_NET split outputs require the fused path");
         return translate_gated_delta_net_ref(context, state, kept_state);
     }

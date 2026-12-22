@@ -116,7 +116,8 @@ KERNEL(paged_gated_delta_net_short)
  int g_token_stride,
  int g_offset,
  int b_token_stride,
- int b_offset) {
+ int b_offset,
+ int g_head_stride) {
     const int seq = get_global_id(0);
     const int h = get_global_id(1);
     const int v_block = get_group_id(2);

@@ -140,6 +140,20 @@ TEST(type_prop, gated_delta_net_per_key_gate_width_mismatch) {
                     testing::HasSubstr("A per-key gate must have the key head size as its last dim"));
 }
 
+TEST(type_prop, gated_delta_net_per_key_gate_batch_or_sequence_mismatch) {
+    for (const auto& gate : {Shape{1, 5, 4, 8}, Shape{2, 4, 4, 8}}) {
+        OV_EXPECT_THROW(std::ignore = make_gdn(element::f32,
+                                               Shape{2, 5, 4, 8},
+                                               Shape{2, 5, 4, 8},
+                                               Shape{2, 5, 4, 16},
+                                               Shape{2, 4, 8, 16},
+                                               gate,
+                                               Shape{2, 5, 4}),
+                        NodeValidationFailure,
+                        testing::HasSubstr("A per-key gate must match the batch and sequence dimensions"));
+    }
+}
+
 TEST(type_prop, gated_delta_net_invalid_type) {
     OV_EXPECT_THROW(std::ignore = make_gdn(element::i32,
                                            Shape{2, 5, 4, 8},
