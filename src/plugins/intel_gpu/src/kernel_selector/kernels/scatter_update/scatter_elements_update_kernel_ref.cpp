@@ -125,7 +125,7 @@ static bool is_global_memory(const scatter_elements_update_params& params) {
     return local_bytes > params.engineInfo.maxLocalMemSize;
 }
 
-static size_t GetScatterElementsUpdateChannelIndex(const scatter_elements_update_params& params) {
+size_t GetScatterElementsUpdateChannelIndex(const scatter_elements_update_params& params) {
     Tensor::DataChannelName name = Tensor::DataChannelName::X;
 
     const size_t input_size = params.inputs[0].GetDims().size();
@@ -185,7 +185,7 @@ ParamsKey ScatterElementsUpdateKernelRef::GetSupportedKey() const {
     return k;
 }
 
-static inline std::vector<std::string> GetDefaultOrder(size_t size) {
+std::vector<std::string> GetScatterElementsUpdateDefaultOrder(size_t size) {
     std::vector<std::string> default_order;
     if (size <= 4) {
         default_order = {"b", "f", "y", "x"};
@@ -281,8 +281,14 @@ JitConstants ScatterElementsUpdateKernelRef::GetJitConstants(const scatter_eleme
     }
 
     if (!params.fused_ops.empty()) {
-        FusedOpsConfiguration conf1 = {"_FIRST_KERNEL", GetDefaultOrder(params.outputs[0].GetDims().size()), "val", params.inputs[0].GetDType()};
-        FusedOpsConfiguration conf2 = {"_SECOND_KERNEL", GetDefaultOrder(params.outputs[0].GetDims().size()), "val", params.inputs[0].GetDType()};
+        FusedOpsConfiguration conf1 = {"_FIRST_KERNEL",
+                                       GetScatterElementsUpdateDefaultOrder(params.outputs[0].GetDims().size()),
+                                       "val",
+                                       params.inputs[0].GetDType()};
+        FusedOpsConfiguration conf2 = {"_SECOND_KERNEL",
+                                       GetScatterElementsUpdateDefaultOrder(params.outputs[0].GetDims().size()),
+                                       "val",
+                                       params.inputs[0].GetDType()};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf1, conf2}));
     }
 
