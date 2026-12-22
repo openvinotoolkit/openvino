@@ -923,7 +923,7 @@ TEST_F(TypePropPagedGatedDeltaNetTest, per_key_gate_token_count_mismatch) {
                                                        processed_tokens,
                                                        cache_interval}),
                     NodeValidationFailure,
-                    testing::HasSubstr("A per-key gate must have one row per query token"));
+                    testing::HasSubstr("A per-key gate must have one row per token"));
 }
 
 TEST_F(TypePropPagedGatedDeltaNetTest, gate_incompatible_rank) {
