@@ -309,16 +309,12 @@ protected:
         }
 
         const auto batch_dims = out_dims.size() - 2;
+        const auto has_runtime_batch_dim_in = [batch_dims](const dnnl::memory::dims& dims) {
+            return std::find(dims.begin(), dims.begin() + batch_dims, DNNL_RUNTIME_DIM_VAL) !=
+                   dims.begin() + batch_dims;
+        };
         const bool has_runtime_batch_dim =
-            std::any_of(in0_dims.begin(), in0_dims.begin() + batch_dims, [](int64_t dim) {
-                return dim == DNNL_RUNTIME_DIM_VAL;
-            }) ||
-            std::any_of(in1_dims.begin(), in1_dims.begin() + batch_dims, [](int64_t dim) {
-                return dim == DNNL_RUNTIME_DIM_VAL;
-            }) ||
-            std::any_of(out_dims.begin(), out_dims.begin() + batch_dims, [](int64_t dim) {
-                return dim == DNNL_RUNTIME_DIM_VAL;
-            });
+            has_runtime_batch_dim_in(in0_dims) || has_runtime_batch_dim_in(in1_dims) || has_runtime_batch_dim_in(out_dims);
         if (has_runtime_batch_dim) {
             // oneDNN requires runtime batch dimensions to be consistent across matmul operands.
             std::fill_n(in0_dims.begin(), batch_dims, DNNL_RUNTIME_DIM_VAL);
