@@ -5,8 +5,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/core/except.hpp"
@@ -40,7 +42,9 @@ public:
         return type_info;
     }
 
-    explicit ThrowOnSum(const ov::Output<ov::Node>& input) : Op({input}) {
+    explicit ThrowOnSum(const ov::Output<ov::Node>& input, std::function<void()> cancel = {})
+        : Op({input}),
+          cancel(std::move(cancel)) {
         constructor_validate_and_infer_types();
     }
 
@@ -50,7 +54,7 @@ public:
 
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& inputs) const override {
         check_new_args_count(this, inputs);
-        return std::make_shared<ThrowOnSum>(inputs[0]);
+        return std::make_shared<ThrowOnSum>(inputs[0], cancel);
     }
 
     bool has_evaluate() const override {
@@ -58,10 +62,16 @@ public:
     }
 
     bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override {
-        OPENVINO_ASSERT(inputs[0].data<const float>()[0] != failing_input_sum, execution_failure);
+        if (inputs[0].data<const float>()[0] == failing_input_sum) {
+            OPENVINO_ASSERT(cancel, execution_failure);
+            cancel();
+        }
         inputs[0].copy_to(outputs[0]);
         return true;
     }
+
+private:
+    std::function<void()> cancel;
 };
 
 // ReadyDynamic requires at least 10 executable nodes per sync point and two available threads.
@@ -149,18 +159,21 @@ TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterShapeInferenceFailure) {
     compare_output(expected, infer_with_trigger(new_request, 1));
 }
 
-TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterExecutionFailure) {
+std::shared_ptr<ov::Model> make_execution_model(bool parallel_update, const std::function<void()>& cancel = {}) {
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
     auto relu = std::make_shared<ov::op::v0::Relu>(data);
-    auto checked_sum = std::make_shared<ThrowOnSum>(sum(relu));
+    auto checked_sum = std::make_shared<ThrowOnSum>(sum(relu), cancel);
     ov::Output<ov::Node> output = std::make_shared<ov::op::v1::Add>(data, checked_sum);
-    if (GetParam()) {
+    if (parallel_update) {
         for (size_t index = 0; index < parallel_padding_nodes; ++index) {
             output = std::make_shared<ov::op::v8::Softmax>(output, 1);
         }
     }
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{data});
-    auto reference = prepare_requests(model);
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{data});
+}
+
+TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterExecutionFailure) {
+    auto reference = prepare_requests(make_execution_model(GetParam()));
     set_data(reference, 1);
     reference.infer();
     const auto expected = reference.get_output_tensor();
@@ -176,6 +189,27 @@ TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterExecutionFailure) {
     } catch (const ov::Exception& error) {
         ASSERT_NE(std::string(error.what()).find(execution_failure), std::string::npos) << error.what();
     }
+
+    set_data(inferRequest, 1);
+    inferRequest.infer();
+    compare_output(expected, inferRequest.get_output_tensor());
+}
+
+TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterCancellation) {
+    auto reference = prepare_requests(make_execution_model(GetParam(), [this] {
+        inferRequest.cancel();
+    }));
+    set_data(reference, 1);
+    reference.infer();
+    const auto expected = reference.get_output_tensor();
+
+    set_data(inferRequest, 1);
+    inferRequest.infer();
+    compare_output(expected, inferRequest.get_output_tensor());
+
+    set_data(inferRequest, 2);
+    inferRequest.start_async();
+    ASSERT_THROW(inferRequest.wait(), ov::Cancelled);
 
     set_data(inferRequest, 1);
     inferRequest.infer();
