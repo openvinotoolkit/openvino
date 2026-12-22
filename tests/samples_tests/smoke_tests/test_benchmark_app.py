@@ -213,7 +213,8 @@ def test_4bit_precision_input(sample_language, device, inp, cache, tmp_path):
 def test_u2_precision_input(sample_language, device, inp, cache, tmp_path):
     inp_shape = [128]
     input = opset.parameter(inp_shape, ov.Type.u2, name='in')
-    cvt = opset.convert(input, ov.Type.f32)
+    # f16, not f32: NPU converts sub-byte integers only to f16
+    cvt = opset.convert(input, ov.Type.f16)
     result = opset.result(cvt, name='cvt')
     model_u2 = ov.Model([result], [input], 'model_with_u2_input')
     if inp is not None:
