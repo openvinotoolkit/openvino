@@ -99,6 +99,13 @@ std::vector<TRShape> shape_infer(const GatedDeltaNet* op, const std::vector<T>& 
     if (gate_ps.rank().is_static() && gate_ps.rank().get_length() == 4) {
         NODE_SHAPE_INFER_CHECK(op,
                                input_shapes,
+                               gate_ps[0].compatible(query_ps[0]) && gate_ps[1].compatible(query_ps[1]),
+                               "A per-key gate must have the batch and sequence length of query, but got ",
+                               gate_ps,
+                               " and ",
+                               query_ps);
+        NODE_SHAPE_INFER_CHECK(op,
+                               input_shapes,
                                gate_ps[3].compatible(k_head_size),
                                "A per-key gate must have the key head size as its last dim, but got ",
                                gate_ps[3],
