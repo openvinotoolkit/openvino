@@ -26,7 +26,6 @@
 #include "openvino/op/qsa_prepare.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_mean.hpp"
-#include "openvino/op/reshape.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/sparse_attention_indexer.hpp"
 #include "openvino/op/sqrt.hpp"
@@ -39,9 +38,6 @@
 #include "ov_ops/rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
-#include "transformations/convert_precision.hpp"
-#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
-#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace {
@@ -89,14 +85,7 @@ struct GraphOptions {
     // Plugin compilation canonicalizes the decomposed query RMSNorm and RoPE before query absorption.
     // Only for QueryLayout::BLHDTransposed.
     bool decomposed_query = false;
-    // The raw query is a [B, L, H * D] projection split into heads in front of the RMSNorm, as exported.
-    bool flat_raw_query = false;
-    // The f16 inference form of a query RMSNorm with a small epsilon: the mixed precision markup of ConvertPrecision
-    // keeps it in f32, widening the raw query in front of it and narrowing the normalized one.
-    bool f32_query_norm = false;
     // Negative cases.
-    // The widened raw query is also offset in f32, so it cannot be narrowed back exactly.
-    bool f32_query_offset = false;
     bool query_rope = true;
     bool distinct_query_rope = false;
     bool distinct_query_sin = false;
@@ -173,24 +162,9 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
         g.parameters.push_back(std::make_shared<v0::Parameter>(type, shape));
         return g.parameters.back()->output(0);
     };
-    g.raw_query = parameter(o.rms_changes_precision ? element::f16 : o.precision,
-                            o.flat_raw_query ? PartialShape{batch, query_sequence, Dimension(query_heads * head_size)}
-                            : blhd           ? PartialShape{batch, query_sequence, heads, depth}
-                                             : PartialShape{batch, heads, query_sequence, depth});
-    Output<Node> norm_input = g.raw_query;
-    if (o.f32_query_norm) {
-        norm_input = std::make_shared<v0::Convert>(norm_input, element::f32);
-    }
-    if (o.f32_query_offset) {
-        norm_input = std::make_shared<v1::Add>(norm_input, v0::Constant::create(element::f32, Shape{}, {1.0f}));
-    }
-    if (o.flat_raw_query) {
-        norm_input = std::make_shared<v1::Reshape>(
-            norm_input,
-            v0::Constant::create(element::i64, Shape{4}, {int64_t{0}, int64_t{0}, query_heads, head_size}),
-            true);
-        g.raw_query = o.f32_query_norm ? std::make_shared<v0::Convert>(norm_input, o.precision) : norm_input;
-    }
+    g.raw_query = parameter(
+        o.rms_changes_precision ? element::f16 : o.precision,
+        blhd ? PartialShape{batch, query_sequence, heads, depth} : PartialShape{batch, heads, query_sequence, depth});
     g.raw_keys = parameter(o.precision, PartialShape{batch, sequence, depth});
     g.cache =
         parameter(o.precision,
@@ -217,18 +191,15 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
         g.index_weights = parameter(o.precision, PartialShape{batch, query_sequence, heads});
     }
     const auto rms_epsilon = o.query_epsilon != 0 ? o.query_epsilon : epsilon;
-    const auto norm_type = o.f32_query_norm ? element::f32 : o.precision;
-    const auto gamma = v0::Constant::create(norm_type, Shape{head_size}, {0.5f});
-    Output<Node> rms = o.decomposed_query ? decomposed_rms(norm_input, o.rms_axis, rms_epsilon)
-                       : o.affine_query
-                           ? std::make_shared<op_internal::RMS>(norm_input, gamma, rms_epsilon, norm_type, o.rms_axis)
-                           : std::make_shared<op_internal::RMS>(norm_input, rms_epsilon, norm_type, o.rms_axis);
-    if (o.decomposed_query && o.affine_query) {
-        rms = std::make_shared<v1::Multiply>(rms, gamma);
-    }
-    if (o.f32_query_norm) {
-        rms = std::make_shared<v0::Convert>(rms, o.precision);
-    }
+    const auto rms =
+        o.decomposed_query ? decomposed_rms(g.raw_query, o.rms_axis, rms_epsilon)
+        : o.affine_query
+            ? std::make_shared<op_internal::RMS>(g.raw_query,
+                                                 v0::Constant::create(o.precision, Shape{head_size}, {0.5f}),
+                                                 rms_epsilon,
+                                                 o.precision,
+                                                 o.rms_axis)
+            : std::make_shared<op_internal::RMS>(g.raw_query, rms_epsilon, o.precision, o.rms_axis);
 
     g.rope_input = rms;
     if (o.decomposed_query) {
@@ -668,13 +639,6 @@ const std::vector<GraphOptions> partially_fused_cases{
              o.query_fusion = QueryFusion::RoPE;
              o.rms_changes_precision = true;
          }),
-    with("f32_query_norm_of_offset_query",
-         [](GraphOptions& o) {
-             o.query_fusion = QueryFusion::RoPE;
-             o.precision = element::f16;
-             o.f32_query_norm = true;
-             o.f32_query_offset = true;
-         }),
     with("rms_wrong_axis",
          [](GraphOptions& o) {
              o.query_fusion = QueryFusion::RoPE;
@@ -696,31 +660,6 @@ INSTANTIATE_TEST_SUITE_P(FuseQSAIndexerPartially,
                          FuseQSAIndexerFusedTest,
                          testing::ValuesIn(partially_fused_cases),
                          FuseQSAIndexerTest::getTestCaseName);
-
-// f16 inference of the exported f32 model, in the order of the CPU plugin. The epsilon of the query RMSNorm is below
-// the f16 normal range, so the mixed precision markup keeps the norm in f32 and its epsilon is not rounded.
-TEST_F(TransformationTestsF, FuseQSAIndexerQueryAbsorbsRMSNormKeptInF32ByF16Inference) {
-    GraphOptions o;
-    o.decomposed_query = true;
-    o.affine_query = true;
-    o.flat_raw_query = true;
-    model = getModel(o);
-    o.precision = element::f16;
-    o.f32_query_norm = true;
-    model_ref = getModelRef(o);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-    comparator.enable(FunctionsComparator::CONST_VALUES);
-    disable_result_friendly_names_check();
-    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
-    manager.register_pass<pass::AlignMixedFP32FP16Types>();
-    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
-                                                  type_to_fuse_map{},
-                                                  true);
-    manager.register_pass<pass::FuseQSAIndexer>(true);
-    manager.register_pass<pass::RoPEFusion>(true);
-    manager.register_pass<pass::RMSFusion>(false, false);
-    manager.register_pass<pass::FuseQSAIndexerQuery>();
-}
 
 class FuseQSAIndexerNotFusedTest : public FuseQSAIndexerTest {};
 

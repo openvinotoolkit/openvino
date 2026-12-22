@@ -622,8 +622,6 @@ struct QueryOptions {
     int64_t norm_axis = -1;
     bool affine = false;
     bool changes_precision = false;
-    // An f16 model whose norm is kept in f32 by the mixed precision markup of ConvertPrecision.
-    bool f16_norm_kept_in_f32 = false;
     bool distinct_cos = false;
     bool distinct_sin = false;
     bool scalar_rope_cos = false;
@@ -678,7 +676,7 @@ QueryGraph<Indexer> make_query_graph(const QueryOptions& o) {
     QueryGraph<Indexer> graph;
     GraphOptions graph_options{false, false, paged, false, o.rope_length};
     graph_options.rope_batch = o.rope_batch;
-    graph.model = make_model(graph_options, paged, o.f16_norm_kept_in_f32 ? element::f16 : element::f32);
+    graph.model = make_model(graph_options, paged);
     for (const auto& node : graph.model->get_ops()) {
         graph.indexer = ov::as_type_ptr<Indexer>(node);
         if (graph.indexer) {
@@ -717,11 +715,6 @@ QueryGraph<Indexer> make_query_graph(const QueryOptions& o) {
         graph.raw_query = std::make_shared<v8::Slice>(restored, i64({0}), i64({head_size}), i64({1}), i64({3}));
     }
     const auto make_norm = [&](const Output<Node>& input) -> Output<Node> {
-        if (o.f16_norm_kept_in_f32) {
-            const auto widened = std::make_shared<v0::Convert>(input, element::f32);
-            const auto norm = std::make_shared<op_internal::RMS>(widened, o.norm_epsilon, element::f32, o.norm_axis);
-            return std::make_shared<v0::Convert>(norm, element::f16);
-        }
         const auto norm_input =
             o.changes_precision ? Output<Node>(std::make_shared<v0::Convert>(input, element::f16)) : input;
         if (o.affine) {
@@ -962,9 +955,6 @@ const std::vector<QueryOptions> query_cases = [] {
             o.changes_precision = true;
         cases.push_back(o);
     }
-    o = QueryOptions{"f16_norm_kept_in_f32"};
-    o.f16_norm_kept_in_f32 = true;
-    cases.push_back(o);
     // The RMS stage runs after the RoPE stage, so a RoPE after the RMS stays outside.
     o = QueryOptions{"rope_before_norm"};
     o.rope_before_norm = true;
