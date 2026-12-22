@@ -229,7 +229,7 @@ void set_tensor_optimized(ov::SoPtr<ov::IAsyncInferRequest> request,
         LOG_DEBUG("Using copy for small tensor (" << tensor_bytes << " bytes)");
     } else {
         // Large tensor: use set_tensor (zero-copy). A shared weight is given as its remote tensor
-        request->set_tensor(iport, ov::npuw::weights::select_tensor_for_device(tensor_impl));
+        ov::npuw::weights::set_weight_tensor(request, iport, tensor_impl);
     }
 }
 

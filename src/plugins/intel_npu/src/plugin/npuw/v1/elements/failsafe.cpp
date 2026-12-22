@@ -214,7 +214,7 @@ void ov::npuw::failsafe::InferRequest::infer() {
 
     ensure_inner_request_locked();
     for (auto&& port : m_failsafe_compiled_model->inputs()) {
-        input_tensors.push_back(Binding{port, m_request->get_tensor(port)});
+        input_tensors.push_back(Binding{port, get_tensor_locked(port)});
     }
     for (auto&& port : m_failsafe_compiled_model->outputs()) {
         output_tensors.push_back(Binding{port, m_request->get_tensor(port)});
@@ -224,8 +224,9 @@ void ov::npuw::failsafe::InferRequest::infer() {
         ensure_inner_request_locked();
         try {
             if (need_rebind) {
+                // A shared weight is bound again as the tensor for the new device: its view, not the remote tensor
                 for (auto&& binding : input_tensors) {
-                    m_request->set_tensor(binding.first, binding.second);
+                    set_inner_tensor_locked(binding.first, binding.second);
                 }
                 for (auto&& binding : output_tensors) {
                     m_request->set_tensor(binding.first, binding.second);
@@ -246,17 +247,44 @@ void ov::npuw::failsafe::InferRequest::infer() {
     }
 }
 
+void ov::npuw::failsafe::InferRequest::set_inner_tensor_locked(const ov::Output<const ov::Node>& port,
+                                                               const ov::SoPtr<ov::ITensor>& tensor) const {
+    if (ov::npuw::weights::has_device_tensor(tensor)) {
+        m_request->set_tensor(
+            port,
+            ov::npuw::weights::select_tensor_for_device(tensor, m_failsafe_compiled_model->active_device_name()));
+        return;
+    }
+    m_request->set_tensor(port, tensor);
+}
+
+ov::SoPtr<ov::ITensor> ov::npuw::failsafe::InferRequest::get_tensor_locked(
+    const ov::Output<const ov::Node>& port) const {
+    if (!m_weight_sharing_views.empty()) {
+        const auto it = m_weight_sharing_views.find(port_key_locked(port));
+        if (it != m_weight_sharing_views.end()) {
+            return it->second;
+        }
+    }
+    return m_request->get_tensor(port);
+}
+
 ov::SoPtr<ov::ITensor> ov::npuw::failsafe::InferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_inner_request_locked();
-    return m_request->get_tensor(port);
+    return get_tensor_locked(port);
 }
 
 void ov::npuw::failsafe::InferRequest::set_tensor(const ov::Output<const ov::Node>& port,
                                                   const ov::SoPtr<ov::ITensor>& tensor) {
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_inner_request_locked();
-    m_request->set_tensor(port, tensor);
+    if (ov::npuw::weights::has_device_tensor(tensor)) {
+        m_weight_sharing_views[port_key_locked(port)] = tensor;
+    } else if (!m_weight_sharing_views.empty()) {
+        m_weight_sharing_views.erase(port_key_locked(port));
+    }
+    set_inner_tensor_locked(port, tensor);
 }
 
 void ov::npuw::failsafe::InferRequest::check_tensors() const {}
