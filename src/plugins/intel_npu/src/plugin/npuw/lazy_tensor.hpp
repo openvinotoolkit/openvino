@@ -89,7 +89,7 @@ public:
 
     const void* const_data_ptr() const;
 
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     operator bool() const;
 
 private:
@@ -117,7 +117,7 @@ public:
     const void* data_ptr() const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -156,7 +156,7 @@ public:
     bool operator==(const Concat& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -183,7 +183,7 @@ public:
     bool operator==(const Unpack& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -206,7 +206,7 @@ public:
     bool operator==(const Permute& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -228,7 +228,7 @@ public:
     bool operator==(const Convert& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -250,7 +250,7 @@ public:
     bool operator==(const Subtract128& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 
@@ -268,7 +268,7 @@ public:
     ov::Tensor eval() const;
     ov::Tensor view(const ov::Tensor& owner) const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
 
 private:
@@ -293,7 +293,7 @@ public:
     bool operator==(const Gather& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
-    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void read_weight(const ov::npuw::s11n::ImportWeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
 

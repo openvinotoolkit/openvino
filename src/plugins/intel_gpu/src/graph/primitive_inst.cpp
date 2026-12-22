@@ -24,6 +24,7 @@
 #include "eltwise_inst.h"
 #include "experimental_detectron_roi_feature_extractor_inst.hpp"
 #include "fully_connected_inst.h"
+#include "gated_delta_net_inst.h"
 #include "gather_inst.h"
 #include "gemm_inst.h"
 #include "graph_optimizer/prepare_buffer_fusing.h"
@@ -593,11 +594,7 @@ void primitive_inst::update_shape() {
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
-    auto memory_deps = get_node().get_const_memory_deps();
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
-        if (memory_deps.count(i) > 0) {
-            continue;
-        }
+    for (const size_t i : _runtime_shape_infer_deps) {
         if (i >= _deps.size()) {
             continue;
         }
@@ -627,11 +624,12 @@ void primitive_inst::update_shape() {
         return;
     }
 
+    auto memory_deps = get_node().get_const_memory_deps();
     std::vector<event::ptr> dependencies_events;
     auto queue_type = get_network().get_stream().get_queue_type();
     bool has_runtime_deps = false;
     bool need_queue_finish = false;
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
+    for (auto& i : _shape_infer_deps) {
         // Some primitives may have flexible count of deps (e.g. reshape), thus allow skipping some deps
         if (memory_deps.count(i) > 0 || i >= get_node().get_dependencies().size()) {
             continue;
@@ -833,7 +831,7 @@ bool primitive_inst::need_reset_output_memory() const {
             // The optimized out user aliases its data input only. Shape infer dependencies (e.g. the target shape of a reshape)
             // are read on host to calculate the output shape, so they must not be reset. The reset is an asynchronous fill which
             // may overwrite the values that a CPU impl (e.g. shape_of) has already written on host.
-            const auto shape_infer_deps = user_inst->get_node().get_shape_infer_dependencies();
+            const auto& shape_infer_deps = user_inst->shape_infer_dependencies();
             if (std::find(shape_infer_deps.begin(), shape_infer_deps.end(), dependency_idx) != shape_infer_deps.end()) {
                 continue;
             }
@@ -2815,7 +2813,9 @@ void primitive_inst::prepare_primitive() {
     // If it is optimized out or skipped for zero dimension at the previous iteration,
     // Set this flag true to reset output memory in realloc_if_needed.
     const bool prev_execution_skipped = can_be_optimized() || (_impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0);
-    const auto orig_outputs = _outputs;
+    // Held, not raw pointers: a released buffer could be replaced at the same address before the comparison below.
+    const memory::ptr orig_output = _outputs.empty() ? nullptr : _outputs[0];
+    const std::vector<memory::ptr> orig_other_outputs(_outputs.size() > 1 ? std::next(_outputs.begin()) : _outputs.end(), _outputs.end());
     const bool output_reallocation_requested = _output_reallocation_requested ||
         (_remote_permute_output_alias && !get_network().is_output_remote_memory(*_remote_permute_output_alias));
     _output_reallocation_requested = false;
@@ -2828,6 +2828,12 @@ void primitive_inst::prepare_primitive() {
         if (_impl_params->output_layouts[0].count() == 0) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;
             set_flag(ExecutionFlags::SKIP);
+            // An empty sequence still has to hand the recurrent state through: output 1 is the input state. The copy
+            // runs in execute(), after the producers of the state.
+            if (is_empty_state_passthrough()) {
+                realloc_outputs(prev_execution_skipped);
+                OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            }
         }
 
         // subgraph_input_changed can be available only shape_of is dynamic.
@@ -2982,15 +2988,21 @@ void primitive_inst::prepare_primitive() {
 
     if (!get_node().is_type<condition>() && !get_node().is_type<loop>()) {
         for (size_t i = 0; i < _outputs.size(); ++i) {
-            if (!orig_outputs[i] && !_outputs[i]) {
+            const memory* orig = nullptr;
+            if (i == 0) {
+                orig = orig_output.get();
+            } else if (i - 1 < orig_other_outputs.size()) {
+                orig = orig_other_outputs[i - 1].get();
+            }
+            if (!orig && !_outputs[i]) {
                 continue;
             }
 
-            if ((!orig_outputs[i] && _outputs[i]) || (orig_outputs[i] && !_outputs[i])) {
+            if ((!orig && _outputs[i]) || (orig && !_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
-            if (!get_network().get_engine().is_the_same_buffer(*orig_outputs[i], *_outputs[i])) {
+            if (orig != _outputs[i].get() && !get_network().get_engine().is_the_same_buffer(*orig, *_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
@@ -3040,10 +3052,30 @@ void primitive_inst::prepare_primitive() {
     }
 }
 
+bool primitive_inst::is_empty_state_passthrough() const {
+    return get_node().is_type<gated_delta_net>() && _impl_params->output_layouts.size() == 2 &&
+           _impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0 &&
+           _impl_params->output_layouts[1].is_static() && _impl_params->output_layouts[1].count() != 0;
+}
+
 void primitive_inst::execute() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::execute"));
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::inference);
     if (get_flag(ExecutionFlags::SKIP)) {
+        if (is_empty_state_passthrough()) {
+            // The skipped path collected no dependency events; wait for the producers of the state before copying it.
+            auto& stream = get_network().get_stream();
+            if (stream.get_queue_type() == QueueTypes::out_of_order) {
+                for (auto& input : _exec_deps) {
+                    add_dep_event(input->get_impl_params()->out_event);
+                }
+                stream.wait_for_events(_impl_params->dep_events);
+            }
+            OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            // The raw copy reads the source from byte 0, so a padded (in-place cropped) state cannot be copied.
+            OPENVINO_ASSERT(dep_memory_ptr(3)->size() == _outputs[1]->size(), "[GPU] ", id(), ": a padded past_state is not supported for an empty sequence");
+            _outputs[1]->copy_from(stream, *dep_memory_ptr(3), true);
+        }
         set_out_event(get_network().get_stream().aggregate_events(_impl_params->dep_events));
         return;
     }
@@ -3124,6 +3156,16 @@ void primitive_inst::build_deps() {
         for (size_t i = 0; i < _deps.size(); ++i) {
             if (!_deps[i].first->get_node().is_type<data>()) {
                 _runtime_dep_idx.push_back(i);
+            }
+        }
+        const auto& node = get_node();
+        _shape_infer_deps = node.get_shape_infer_dependencies();
+        _runtime_shape_infer_deps.clear();
+        for (const size_t i : _shape_infer_deps) {
+            // As in program_node::get_const_memory_deps()
+            const bool const_memory_dep = i < node.get_dependencies().size() && !node.is_fused_dep(i) && node.get_dependency(i).is_type<data>();
+            if (!const_memory_dep) {
+                _runtime_shape_infer_deps.push_back(i);
             }
         }
     }

@@ -226,6 +226,7 @@ static constexpr Property<bool, ov::PropertyMutability::RW> disable_runtime_skip
 static constexpr Property<bool, ov::PropertyMutability::RW> asym_dynamic_quantization{"GPU_ASYM_DYNAMIC_QUANTIZATION"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> dynamic_quantization_threshold{"GPU_DYNAMIC_QUANTIZATION_THRESHOLD"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> dynamic_quantization_precomputed_reduction{"GPU_DYNAMIC_QUANTIZATION_PRECOMPUTED_REDUCTION"};
+static constexpr Property<bool, ov::PropertyMutability::RW> dynamic_quantization_fp4_activations{"GPU_DYNAMIC_QUANTIZATION_FP4_ACTIVATIONS"};
 static constexpr Property<uint64_t, PropertyMutability::RW> dynamic_quantization_group_size_max{"GPU_DYNAMIC_QUANTIZATION_GROUP_SIZE_MAX"};
 static constexpr Property<int64_t, PropertyMutability::RW> dynamic_quantization_bisect{"GPU_DYNAMIC_QUANTIZATION_BISECT"};
 static constexpr Property<int64_t, PropertyMutability::RW> dynamic_quantization_single{"GPU_DYNAMIC_QUANTIZATION_SINGLE"};

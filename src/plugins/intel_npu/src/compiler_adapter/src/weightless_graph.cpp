@@ -395,8 +395,9 @@ void WeightlessGraph::initialize_impl(const Config& config) {
     auto commandQueueParams = CommandQueueParams::from_config(config);
     // Init schedules don't need device-sync ordering
     commandQueueParams.runInferencesSequentially = false;
-    _initsCommandQueue =
-        ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, create_command_queue_desc(commandQueueParams));
+    _initsCommandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context,
+                                                                         _device,
+                                                                         create_command_queue_desc(commandQueueParams));
 
 #if USE_SINGLE_THREADED_RUN_INIT
     run_init_single_threaded();
@@ -605,7 +606,7 @@ void WeightlessGraph::create_pipeline(const size_t initIndex,
         OPENVINO_THROW("Zero init structure wasn't initialized");
     }
 
-    _initsCommandLists.at(initIndex) = std::make_unique<CommandList>(_zeroInitStruct);
+    _initsCommandLists.at(initIndex) = std::make_unique<CommandList>(_context, _device);
     _initsFences.at(initIndex) = std::make_unique<Fence>(_initsCommandQueue);
 
     size_t io_index = 0;
