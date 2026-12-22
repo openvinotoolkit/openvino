@@ -542,6 +542,136 @@ TEST_P(ZeroInferRequestImportSizeTests, UndersizedBatchItemsAreNotBoundToLevelZe
     }
 }
 
+TEST_P(ZeroInferRequestImportSizeTests, FixedBatchTensorsAreRejectedForLargerBatches) {
+    if (zeroInitStruct->getMutableCommandListExtVersion() < ZE_MAKE_VERSION(1, 0)) {
+        GTEST_SKIP() << "User memory is never used directly without the mutable command list extension";
+    }
+
+    // The first input/output has a dynamic batch, the second ones have a fixed batch of 1. With a batch of 2, the
+    // pipeline would give each of the 2 command lists a [1, 1024] item of the second input/output.
+    constexpr size_t size = 1024;
+    constexpr size_t batchSize = 2;
+    compile(make_add_one({ov::PartialShape{1, size}, ov::PartialShape{1, size}}),
+            make_add_one({ov::PartialShape{ov::Dimension::dynamic(), size}, ov::PartialShape{1, size}}));
+    if (IsSkipped()) {
+        return;
+    }
+
+    ov::Allocator pageAllocator{::intel_npu::utils::AlignedAllocator{::intel_npu::utils::STANDARD_PAGE_SIZE}};
+    const auto& batchedPort = compiledModel->inputs()[0];
+    const auto& fixedInputPort = compiledModel->inputs()[1];
+    const auto& fixedOutputPort = compiledModel->outputs()[1];
+
+    ov::Tensor fixedInput(ov::element::f32, ov::Shape{1, size}, pageAllocator);
+    ov::Tensor fixedOutput(ov::element::f32, ov::Shape{1, size}, pageAllocator);
+    fill(fixedInput);
+
+    // With a batch of 1, the tensors of the fixed batch input/output are used as usual
+    {
+        auto request =
+            std::make_shared<ZeroInferRequestWithLevelZeroTensors>(zeroInitStruct, compiledModel, *npu_config);
+        ov::Tensor batchedInput(ov::element::f32, ov::Shape{1, size}, pageAllocator);
+        fill(batchedInput);
+        request->set_tensor(batchedPort, ov::get_tensor_impl(batchedInput));
+        request->set_tensor(fixedInputPort, ov::get_tensor_impl(fixedInput));
+        request->set_tensor(fixedOutputPort, ov::get_tensor_impl(fixedOutput));
+        if (request->level_zero_input_data(1) != fixedInput.data() ||
+            request->level_zero_output_data(1) != fixedOutput.data()) {
+            GTEST_SKIP() << "The driver cannot import user memory";
+        }
+        OV_ASSERT_NO_THROW(request->infer());
+        ASSERT_TRUE(is_incremented(fixedInput.data<float>(), fixedOutput.data<float>(), size));
+    }
+
+    ov::Tensor batchedInput(ov::element::f32, ov::Shape{batchSize, size}, pageAllocator);
+    fill(batchedInput);
+
+    // A fixed batch output used directly. It is the first page of a larger allocation, the rest of which must stay
+    // untouched.
+    {
+        auto request =
+            std::make_shared<ZeroInferRequestWithLevelZeroTensors>(zeroInitStruct, compiledModel, *npu_config);
+        constexpr float guardValue = -1.0f;
+        ov::Tensor outputAllocation(ov::element::f32, ov::Shape{1, 2 * batchSize * size}, pageAllocator);
+        std::fill_n(outputAllocation.data<float>(), outputAllocation.get_size(), guardValue);
+        ov::Tensor guardedOutput(ov::element::f32, ov::Shape{1, size}, outputAllocation.data());
+
+        request->set_tensor(batchedPort, ov::get_tensor_impl(batchedInput));
+        request->set_tensor(fixedOutputPort, ov::get_tensor_impl(guardedOutput));
+        ASSERT_EQ(request->level_zero_output_data(1), guardedOutput.data());
+
+        OV_EXPECT_THROW(request->infer(), ov::Exception, ::testing::HasSubstr("whose batch size is fixed"));
+        EXPECT_TRUE(is_untouched(outputAllocation, size, guardValue));
+    }
+
+    // A fixed batch output allocated by the plugin before the batch size is known is reallocated for the batch size of
+    // the request, as when it is obtained after setting the inputs
+    {
+        auto request =
+            std::make_shared<ZeroInferRequestWithLevelZeroTensors>(zeroInitStruct, compiledModel, *npu_config);
+        ASSERT_EQ(request->get_tensor(fixedOutputPort)->get_shape(), (ov::Shape{1, size}));
+        request->set_tensor(batchedPort, ov::get_tensor_impl(batchedInput));
+
+        OV_ASSERT_NO_THROW(request->infer());
+        // Same shape as the one allocated when get_tensor is called after setting the inputs
+        EXPECT_EQ(request->get_tensor(fixedOutputPort)->get_shape(), (ov::Shape{batchSize, size}));
+    }
+
+    // A fixed batch input allocated by the plugin before the batch size is known cannot be used for a larger batch
+    {
+        auto request =
+            std::make_shared<ZeroInferRequestWithLevelZeroTensors>(zeroInitStruct, compiledModel, *npu_config);
+        ASSERT_EQ(request->get_tensor(fixedInputPort)->get_shape(), (ov::Shape{1, size}));
+        request->set_tensor(batchedPort, ov::get_tensor_impl(batchedInput));
+
+        OV_EXPECT_THROW(request->infer(),
+                        ov::Exception,
+                        ::testing::HasSubstr("has different batch size than other tensors"));
+    }
+
+    // A fixed batch input used directly
+    {
+        auto request =
+            std::make_shared<ZeroInferRequestWithLevelZeroTensors>(zeroInitStruct, compiledModel, *npu_config);
+        request->set_tensor(batchedPort, ov::get_tensor_impl(batchedInput));
+        request->set_tensor(fixedInputPort, ov::get_tensor_impl(fixedInput));
+        ASSERT_EQ(request->level_zero_input_data(1), fixedInput.data());
+
+        OV_EXPECT_THROW(request->infer(), ov::Exception, ::testing::HasSubstr("whose batch size is fixed"));
+    }
+}
+
+TEST_P(ZeroInferRequestImportSizeTests, InputsAndOutputsWithoutBatchAxisAreRejectedForLargerBatches) {
+    if (zeroInitStruct->getMutableCommandListExtVersion() < ZE_MAKE_VERSION(1, 0)) {
+        GTEST_SKIP() << "The batch size cannot be changed after running without the mutable command list extension";
+    }
+
+    // The second input has no batch axis ([1024]), so it cannot be split between the command lists of a batch of 2
+    constexpr size_t size = 1024;
+    constexpr size_t batchSize = 2;
+    compile(make_add_one({ov::PartialShape{1, size}, ov::PartialShape{size}}),
+            make_add_one({ov::PartialShape{ov::Dimension::dynamic(), size}, ov::PartialShape{size}}));
+    if (IsSkipped()) {
+        return;
+    }
+
+    auto request = std::make_shared<ZeroInferRequestWithLevelZeroTensors>(zeroInitStruct, compiledModel, *npu_config);
+    ov::Tensor singleInput(ov::element::f32, ov::Shape{1, size});
+    ov::Tensor batchedInput(ov::element::f32, ov::Shape{batchSize, size});
+
+    // A batch of 1 runs as usual, the input without batch axis is allocated by the plugin with its own shape
+    request->set_tensor(compiledModel->inputs()[0], ov::get_tensor_impl(singleInput));
+    OV_ASSERT_NO_THROW(request->infer());
+    ASSERT_EQ(request->get_tensor(compiledModel->inputs()[1])->get_shape(), ov::Shape{size});
+
+    request->set_tensor(compiledModel->inputs()[0], ov::get_tensor_impl(batchedInput));
+    OV_EXPECT_THROW(request->infer(), ov::Exception, ::testing::HasSubstr("is not batched"));
+
+    // The request can run again with a batch of 1
+    request->set_tensor(compiledModel->inputs()[0], ov::get_tensor_impl(singleInput));
+    OV_ASSERT_NO_THROW(request->infer());
+}
+
 using namespace ov::test::behavior;
 
 const std::vector<ov::AnyMap> configs = {

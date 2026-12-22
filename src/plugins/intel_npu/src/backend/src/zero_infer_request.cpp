@@ -174,8 +174,8 @@ ov::PartialShape get_argument_shape(const IODescriptor& desc, const ov::ITensor&
     ov::Shape argumentShape = desc.shapeFromCompiler.get_shape();
     const auto& tensorShape = tensor.get_shape();
     if (has_default_batch_axis(desc) && tensorShape.size() == argumentShape.size()) {
-        // Only the size of a batch item is checked here. The batch size of the inputs/outputs with a dynamic batch is
-        // checked against the request when running (update_batch_size_from_user_inputs, validate_output_batch_sizes).
+        // The batch size is checked against the request when running (update_batch_size_from_user_inputs,
+        // validate_batch_sizes).
         argumentShape[utils::BATCH_AXIS] = tensorShape[utils::BATCH_AXIS];
     }
     return argumentShape;
@@ -287,8 +287,8 @@ ZeroInferRequest::ZeroInferRequest(const std::shared_ptr<ZeroInitStructsHolder>&
         portType = ZeroInferRequest::FoundPort::Type::OUTPUT;
     }
 
-    // Cache the inputs and outputs whose batch size can change, so only these are checked for reshapes and validated
-    // before each inference
+    // Cache the inputs and outputs whose batch size can change, so only these are checked for reshapes and decide (or
+    // follow) the batch size of the request
     if (_graph->get_kind() != GraphKind::Dynamic) {
         for (size_t i = 0; i < _metadata.inputs.size(); ++i) {
             const auto& descriptor = _metadata.inputs.at(i);
@@ -500,6 +500,7 @@ void ZeroInferRequest::setup_pipeline() {
 
         if (get_level_zero_input(inputIndex)) {
             if (_dynamicBatchValueChanged && batchSize.has_value() &&
+                has_default_batch_axis(_metadata.inputs.at(inputIndex)) &&
                 get_level_zero_input(inputIndex)->get_shape()[utils::BATCH_AXIS] != batchSize.value()) {
                 OPENVINO_THROW("Input tensor ",
                                _metadata.inputs.at(inputIndex).nodeFriendlyName.c_str(),
@@ -522,8 +523,10 @@ void ZeroInferRequest::setup_pipeline() {
     for (size_t outputIndex = 0; outputIndex < _metadata.outputs.size(); ++outputIndex) {
         if (_levelZeroOutputTensors.at(outputIndex)) {
             if (_dynamicBatchValueChanged) {
+                // The first dimension of an output without a batch axis does not follow the batch size
                 if (batchSize.has_value() &&
-                    _levelZeroOutputTensors.at(outputIndex)->get_shape()[utils::BATCH_AXIS] == batchSize.value()) {
+                    (!has_default_batch_axis(_metadata.outputs.at(outputIndex)) ||
+                     _levelZeroOutputTensors.at(outputIndex)->get_shape()[utils::BATCH_AXIS] == batchSize.value())) {
                     _logger.debug("setup_pipeline - tensor %s was already allocated",
                                   _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str());
                     continue;
@@ -685,7 +688,7 @@ void ZeroInferRequest::set_tensor(const ov::Output<const ov::Node>& port, const 
             return;
         }
         // Outputs never decide the batch size of the request, the inputs do. The batch size of the output is only
-        // checked against it when running, see validate_output_batch_sizes.
+        // checked against it when running, see validate_batch_sizes.
         _userOutputTensors.at(foundPort.idx) = tensor;
     }
 
@@ -701,15 +704,27 @@ void ZeroInferRequest::update_dynamic_batch_size(const size_t batchSizeCandidate
         batchSizeIsNew = batchSizeCandidate != _batchSize.value();
     } else {
         // Without a batch size, the pipeline and the tensors returned by get_tensor use the default one. If something
-        // was already built or allocated with it (a pipeline, or output tensors obtained before the input batch was
-        // known), it must be rebuilt/reallocated when the new batch size is different.
-        // Only the outputs that follow the batch size are considered: the state and shape tensor outputs are
-        // allocated when the request is created, using their own shapes.
-        const bool defaultBatchWasUsed =
-            _pipelineIsCreated ||
-            std::any_of(_dynamicBatchOutputs.begin(), _dynamicBatchOutputs.end(), [this](const size_t outputIndex) {
-                return _levelZeroOutputTensors.at(outputIndex) != nullptr;
-            });
+        // was already built or allocated with it (a pipeline, or tensors obtained before the input batch was known), it
+        // must be rebuilt/reallocated when the new batch size is different. This includes the inputs/outputs with a
+        // fixed batch, which the pipeline splits between the command lists as well.
+        // The state and shape tensors are not considered: they are allocated when the request is created, using their
+        // own shapes.
+        const auto allocatedWithDefaultBatch = [](const IODescriptor& descriptor,
+                                                  const std::shared_ptr<ZeroTensor>& levelZeroTensor) {
+            return levelZeroTensor != nullptr && !descriptor.isStateInput && !descriptor.isStateOutput &&
+                   !descriptor.isShapeTensor && !descriptor.isMainInputWeights && has_default_batch_axis(descriptor);
+        };
+
+        bool defaultBatchWasUsed = _pipelineIsCreated;
+        for (size_t inputIndex = 0; inputIndex < _metadata.inputs.size() && !defaultBatchWasUsed; ++inputIndex) {
+            defaultBatchWasUsed =
+                !is_batched_input(inputIndex) &&
+                allocatedWithDefaultBatch(_metadata.inputs.at(inputIndex), get_level_zero_input(inputIndex));
+        }
+        for (size_t outputIndex = 0; outputIndex < _metadata.outputs.size() && !defaultBatchWasUsed; ++outputIndex) {
+            defaultBatchWasUsed =
+                allocatedWithDefaultBatch(_metadata.outputs.at(outputIndex), _levelZeroOutputTensors.at(outputIndex));
+        }
         batchSizeIsNew = defaultBatchWasUsed && batchSizeCandidate != utils::DEFAULT_BATCH_SIZE;
     }
 
@@ -722,35 +737,108 @@ void ZeroInferRequest::update_dynamic_batch_size(const size_t batchSizeCandidate
     _batchSize = batchSizeCandidate;
 }
 
-void ZeroInferRequest::validate_output_batch_sizes() const {
-    if (_dynamicBatchOutputs.empty()) {
+void ZeroInferRequest::validate_batch_sizes() const {
+    if (_graph->get_kind() == GraphKind::Dynamic) {
         return;
     }
 
+    // The inputs with a dynamic batch decide the batch size, see update_batch_size_from_user_inputs.
     const size_t batchSize = _batchSize.value_or(utils::DEFAULT_BATCH_SIZE);
-    for (const size_t outputIndex : _dynamicBatchOutputs) {
-        const auto& userOutput = _userOutputTensors.at(outputIndex);
-        if (userOutput._ptr == nullptr || userOutput->get_shape().empty()) {
-            continue;
+
+    // With a batch greater than 1, the pipeline gives each command list a batch item of every input and output (except
+    // the inputs set through set_tensors, which have one tensor per batch item). So all of them must have a batch axis,
+    // as required when batching is handled by the plugin (see validate_batch_size when importing a blob). A blob which
+    // does not declare its batch size can still get here through the inputs with a dynamic batch.
+    if (batchSize != utils::DEFAULT_BATCH_SIZE) {
+        for (const auto* descriptors : {&_metadata.inputs, &_metadata.outputs}) {
+            for (const IODescriptor& descriptor : *descriptors) {
+                if (descriptor.isMainInputWeights || descriptor.isInitInputWeights) {
+                    continue;
+                }
+                OPENVINO_ASSERT(!descriptor.isStateInput && !descriptor.isStateOutput && !descriptor.isShapeTensor &&
+                                    has_default_batch_axis(descriptor),
+                                "The model cannot run with batch size ",
+                                batchSize,
+                                ", since \"",
+                                descriptor.nodeFriendlyName,
+                                "\" is not batched (the batch size is set through the inputs with a dynamic batch)");
+            }
+        }
+    }
+
+    const auto validate = [&](const IODescriptor& descriptor,
+                              const ov::SoPtr<ov::ITensor>& userTensor,
+                              const std::shared_ptr<ZeroTensor>& levelZeroTensor,
+                              const bool hasDynamicBatch) {
+        // The tensors allocated by the plugin (the user tensor is the Level Zero one) are reallocated when the batch
+        // size changes, see update_dynamic_batch_size, and the state and shape tensors are allocated with their own
+        // shapes.
+        if (descriptor.isStateInput || descriptor.isStateOutput || descriptor.isShapeTensor ||
+            descriptor.isMainInputWeights || descriptor.isInitInputWeights || !has_default_batch_axis(descriptor) ||
+            userTensor._ptr == nullptr || userTensor->get_shape().empty() ||
+            userTensor._ptr.get() == static_cast<const ov::ITensor*>(levelZeroTensor.get())) {
+            return;
         }
 
-        // Outputs allocated by the plugin (the user tensor is the Level Zero one) are reallocated when the batch size
-        // changes. Only tensors set by the user must already have the batch size of the inputs.
-        if (userOutput._ptr.get() == static_cast<const ov::ITensor*>(_levelZeroOutputTensors.at(outputIndex).get())) {
-            continue;
+        // Without the batch axis of the argument (e.g. the ports come from the original model), the tensor can only be
+        // used as a whole for a single command list
+        if (userTensor->get_shape().size() != descriptor.shapeFromCompiler.size()) {
+            OPENVINO_ASSERT(batchSize == utils::DEFAULT_BATCH_SIZE,
+                            "Tensor \"",
+                            descriptor.nodeFriendlyName,
+                            "\" has the shape ",
+                            userTensor->get_shape(),
+                            ", which has no batch axis for the batch size ",
+                            batchSize,
+                            " of the request");
+            return;
         }
 
-        const size_t outputBatchSize = userOutput->get_shape()[utils::BATCH_AXIS];
-        if (outputBatchSize != batchSize) {
+        const size_t tensorBatchSize = userTensor->get_shape()[utils::BATCH_AXIS];
+        if (tensorBatchSize == batchSize) {
+            return;
+        }
+
+        if (hasDynamicBatch) {
             OPENVINO_THROW("Output tensor \"",
-                           _metadata.outputs.at(outputIndex).nodeFriendlyName,
+                           descriptor.nodeFriendlyName,
                            "\" has batch size ",
-                           outputBatchSize,
+                           tensorBatchSize,
                            " while the batch size of the inputs is ",
                            batchSize,
                            ". Set an output tensor with the same batch size, or do not set one to let the plugin "
                            "allocate it.");
         }
+
+        OPENVINO_THROW("Tensor \"",
+                       descriptor.nodeFriendlyName,
+                       "\" has batch size ",
+                       tensorBatchSize,
+                       " while the batch size of the request is ",
+                       batchSize,
+                       ". The model cannot run with this batch size, since it has inputs or outputs whose batch size "
+                       "is fixed.");
+    };
+
+    for (size_t inputIndex = 0; inputIndex < _metadata.inputs.size(); ++inputIndex) {
+        if (is_batched_input(inputIndex) ||
+            std::find(_dynamicBatchInputs.begin(), _dynamicBatchInputs.end(), inputIndex) !=
+                _dynamicBatchInputs.end()) {
+            continue;
+        }
+        validate(_metadata.inputs.at(inputIndex), get_user_input(inputIndex), get_level_zero_input(inputIndex), false);
+    }
+
+    for (size_t outputIndex = 0; outputIndex < _metadata.outputs.size(); ++outputIndex) {
+        // The outputs with a related shape tensor are never used directly. Their batch, if dynamic, is not tracked.
+        if (has_related_shape_tensor(_metadata.outputs, outputIndex)) {
+            continue;
+        }
+        validate(_metadata.outputs.at(outputIndex),
+                 _userOutputTensors.at(outputIndex),
+                 _levelZeroOutputTensors.at(outputIndex),
+                 std::find(_dynamicBatchOutputs.begin(), _dynamicBatchOutputs.end(), outputIndex) !=
+                     _dynamicBatchOutputs.end());
     }
 }
 
@@ -775,7 +863,7 @@ void ZeroInferRequest::sync_reshaped_user_outputs() {
         }
 
         // The tensor was reshaped after it was set (e.g. back to the batch size of the inputs after being rejected
-        // by validate_output_batch_sizes), so the Level Zero tensor and the pipeline arguments are stale. Go through
+        // by validate_batch_sizes), so the Level Zero tensor and the pipeline arguments are stale. Go through
         // set_tensor to synchronize them. Copy: set_tensor modifies the stored user tensor, which the reference
         // points to.
         _logger.debug("sync_reshaped_user_outputs - output %zu was reshaped, synchronize it", outputIndex);
@@ -1201,7 +1289,7 @@ std::shared_ptr<ZeroTensor> ZeroInferRequest::allocate_tensor(const size_t index
 
     ov::Shape allocatedTensorShape = descriptor.shapeFromCompiler.get_max_shape();
 
-    if (batchSize.has_value()) {
+    if (batchSize.has_value() && has_default_batch_axis(descriptor)) {
         allocatedTensorShape[utils::BATCH_AXIS] = *batchSize;
     }
 
@@ -1328,10 +1416,10 @@ void ZeroInferRequest::infer_async() {
 
     // The batch size must be settled before the pipeline is created or updated, and it involves both the inputs and
     // the outputs. A user tensor can be reshaped without calling set_tensor again, so make sure the batch size is up to
-    // date, then validate and synchronize the outputs against it. The batch size is per request state, so the graph
-    // mutex (shared with the other requests) is not needed here.
+    // date, then validate the tensors and synchronize the outputs against it. The batch size is per request state, so
+    // the graph mutex (shared with the other requests) is not needed here.
     update_batch_size_from_user_inputs();
-    validate_output_batch_sizes();
+    validate_batch_sizes();
     sync_reshaped_user_outputs();
 
     prepare_inputs();
