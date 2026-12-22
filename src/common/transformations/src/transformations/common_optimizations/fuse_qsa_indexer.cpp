@@ -13,12 +13,14 @@
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/maximum.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_qsa_indexer.hpp"
 #include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/qsa_prepare.hpp"
@@ -27,12 +29,12 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/sparse_attention_indexer.hpp"
 #include "openvino/op/squeeze.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
-#include "openvino/pass/manager.hpp"
 #include "openvino/pass/node_registry.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -341,21 +343,47 @@ std::shared_ptr<Indexer> fuse_qsa_indexer_query_rope(const std::shared_ptr<Index
     return fused;
 }
 
-bool feeds_qsa_query(const std::shared_ptr<const ov::Node>& root) {
-    std::vector<std::shared_ptr<const ov::Node>> pending{root};
+template <class Indexer>
+bool takes_query_without_norm(const ov::Input<ov::Node>& input) {
+    const auto indexer = ov::as_type<Indexer>(input.get_node());
+    return indexer && input.get_index() == Indexer::InputIdx::INDEX_QUERY && !indexer->get_config().query_norm;
+}
+
+// Whether the node is the RMSNorm of a QSA indexer query: its output reaches the query input through the ops of the
+// query RoPE, decomposed or fused, and the layout adapters only. The search stops at any other op, such as the query
+// projection, so the norms of the hidden states in front of it are not query norms.
+bool is_qsa_query_norm(const std::shared_ptr<const ov::Node>& norm) {
+    constexpr size_t sparse_attention_indexer_query = 0;
+    std::vector<const ov::Node*> pending{norm.get()};
     std::unordered_set<const ov::Node*> visited;
     while (!pending.empty()) {
         const auto node = pending.back();
         pending.pop_back();
-        if (!visited.insert(node.get()).second) {
+        if (!visited.insert(node).second) {
             continue;
         }
         for (const auto& output : node->outputs()) {
             for (const auto& input : output.get_target_inputs()) {
-                if (ov::is_type<v17::SparseAttentionIndexer>(input.get_node()) && input.get_index() == 0) {
+                const auto consumer = input.get_node();
+                if ((ov::is_type<v17::SparseAttentionIndexer>(consumer) &&
+                     input.get_index() == sparse_attention_indexer_query) ||
+                    takes_query_without_norm<op_internal::QSAIndexer>(input) ||
+                    takes_query_without_norm<op_internal::PagedQSAIndexer>(input)) {
                     return true;
                 }
-                pending.emplace_back(input.get_node()->shared_from_this());
+                if (ov::is_type_any_of<v1::Reshape,
+                                       v1::Transpose,
+                                       v0::Squeeze,
+                                       v0::Unsqueeze,
+                                       v1::VariadicSplit,
+                                       v8::Slice,
+                                       v1::StridedSlice,
+                                       v0::Concat,
+                                       v1::Multiply,
+                                       v1::Add,
+                                       op_internal::RoPE>(consumer)) {
+                    pending.push_back(consumer);
+                }
             }
         }
     }
@@ -366,12 +394,15 @@ bool feeds_qsa_query(const std::shared_ptr<const ov::Node>& root) {
 
 bool FuseQSAIndexerQueryRMS::run_on_model(const std::shared_ptr<ov::Model>& model) {
     RUN_ON_MODEL_SCOPE(FuseQSAIndexerQueryRMS);
-    Manager manager(get_pass_config(), "FuseQSAIndexerQueryRMS");
-    manager.register_pass<RMSFusion>(false, true);
-    manager.get_pass_config()->set_callback<RMSFusionMatcher>([](const std::shared_ptr<const Node>& root) -> bool {
-        return !feeds_qsa_query(root);
-    });
-    return manager.run_passes(model);
+    // The copy keeps the caller's RMSFusionMatcher settings and keeps this restriction out of the caller's config.
+    const auto config = std::make_shared<PassConfig>(*get_pass_config());
+    config->set_callback<RMSFusionMatcher>(
+        [skip = config->get_callback<RMSFusionMatcher>()](const std::shared_ptr<const Node>& root) -> bool {
+            return skip(root) || !is_qsa_query_norm(root);
+        });
+    RMSFusion fusion(false /* force_tail_convert */, true /* enable_without_gamma */);
+    fusion.set_pass_config(config);
+    return fusion.run_on_model(model);
 }
 
 template <class Indexer>

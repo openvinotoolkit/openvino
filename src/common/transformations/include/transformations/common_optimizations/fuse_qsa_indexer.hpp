@@ -107,18 +107,18 @@ public:
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief Fuses a decomposed QSA query RMSNorm into the internal RMS operation before precision conversion.
+ * @brief Fuses the decomposed RMSNorm of a QSA indexer query into the internal RMS op, as RMSFusion does.
  *
- *   x ─► RMS decomposition ─► RoPE/reshape ─► SparseAttentionIndexer
- *                         └──────────────────────────────►
- *   x ─► RMS ─► RoPE/reshape ─► SparseAttentionIndexer
+ *   x ─► x * 1 / sqrt(mean(x ^ 2) + eps) ─► RoPE ─► indexer   ──►   x ─► RMS ─► RoPE ─► indexer
  *
- * Only an RMS decomposition whose output reaches the query input of SparseAttentionIndexer is considered. This keeps
- * unrelated precision-sensitive normalizations unchanged, while allowing ConvertPrecision to convert the internal RMS
- * operation to f16 without first rounding its epsilon tensor constant.
- *
- * Register before mixed-precision markup and ConvertPrecision. FuseQSAIndexerQuery later absorbs the internal RMS
- * into QSAIndexer or PagedQSAIndexer.
+ * The indexer is SparseAttentionIndexer, or QSAIndexer / PagedQSAIndexer with query_norm disabled, which
+ * SDPAToPagedAttention creates before a plugin compiles the model.
+ * Register before the mixed precision markup of ConvertPrecision. The markup keeps a decomposed norm with a small
+ * epsilon in f32 between Converts, while the internal RMS has the epsilon as an attribute and takes the query in the
+ * inference precision, as the indexer does. FuseQSAIndexerQuery then absorbs the RMS in any precision.
+ * Only the query norm is fused: its output reaches the query input through the ops of the query RoPE, decomposed or
+ * fused, and the layout adapters. Other norms, such as the norm of a hidden state in front of the query projection,
+ * are left to the RMSFusion of the caller, whose RMSFusionMatcher disable settings and callback also apply here.
  */
 class TRANSFORMATIONS_API FuseQSAIndexerQueryRMS : public ModelPass {
 public:

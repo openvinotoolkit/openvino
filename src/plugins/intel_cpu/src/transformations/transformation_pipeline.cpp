@@ -605,8 +605,8 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();
-    // Fuse the QSA query RMS before precision handling. The internal RMS keeps epsilon as an attribute and therefore
-    // has the same semantics for every precision supported by the op; this is independent of later Convert topology.
+    // Before the mixed precision markup, which keeps a decomposed norm with a small epsilon in f32 between Converts.
+    // The internal RMS has the epsilon as an attribute, so FuseQSAIndexerQuery absorbs it in any precision.
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQueryRMS);
     if (config.inferencePrecision == ov::element::f16) {
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
@@ -1231,8 +1231,8 @@ void Transformations::PostLpt() {
     CPU_DISABLE_PASS_COMMON(postLPTPassManager, ov::pass::RoPEFusionCohere);
     CPU_REGISTER_PASS_X64(postLPTPassManager, CausalMaskPreprocessFusion);
 
-    // The QSA query RMS is fused before ConvertPrecision. Keep the existing post-LPT fallback for other affine
-    // norms, while retaining the f16 restriction on gamma-less RMS fusion.
+    // gamma-less fusion keeps the variance in f32 for bf16, which has no ConvertPrecision markup; under
+    // f16 the decomposed norm is already kept precise by ConvertPrecision, so fusing it there regresses it.
     const bool enable_without_gamma = config.inferencePrecision != ov::element::f16;
     CPU_REGISTER_PASS_COMMON(postLPTPassManager,
                              ov::pass::RMSFusion,

@@ -19,6 +19,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/power.hpp"
@@ -88,6 +89,10 @@ struct GraphOptions {
     // Plugin compilation canonicalizes the decomposed query RMSNorm and RoPE before query absorption.
     // Only for QueryLayout::BLHDTransposed.
     bool decomposed_query = false;
+    // With decomposed_query: the RMSNorm is already the internal RMS, as FuseQSAIndexerQueryRMS leaves it.
+    bool fused_query_norm = false;
+    // The raw query is a projection of a normalized hidden state, whose RMSNorm is not a query step.
+    bool projected_query = false;
     // Negative cases.
     bool query_rope = true;
     bool distinct_query_rope = false;
@@ -168,6 +173,10 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
     g.raw_query = parameter(
         o.rms_changes_precision ? element::f16 : o.precision,
         blhd ? PartialShape{batch, query_sequence, heads, depth} : PartialShape{batch, heads, query_sequence, depth});
+    if (o.projected_query) {
+        const auto weights = v0::Constant::create(o.precision, Shape{head_size, head_size}, {0.1f});
+        g.raw_query = std::make_shared<v0::MatMul>(decomposed_rms(g.raw_query, -1, epsilon), weights);
+    }
     g.raw_keys = parameter(o.precision, PartialShape{batch, sequence, depth});
     g.cache =
         parameter(o.precision,
@@ -194,8 +203,9 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
         g.index_weights = parameter(o.precision, PartialShape{batch, query_sequence, heads});
     }
     const auto rms_epsilon = o.query_epsilon != 0 ? o.query_epsilon : epsilon;
+    const bool decomposed_norm = o.decomposed_query && !o.fused_query_norm;
     Output<Node> rms =
-        o.decomposed_query ? decomposed_rms(g.raw_query, o.rms_axis, rms_epsilon)
+        decomposed_norm ? decomposed_rms(g.raw_query, o.rms_axis, rms_epsilon)
         : o.affine_query
             ? std::make_shared<op_internal::RMS>(g.raw_query,
                                                  v0::Constant::create(o.precision, Shape{head_size}, {0.5f}),
@@ -203,7 +213,7 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
                                                  o.precision,
                                                  o.rms_axis)
             : std::make_shared<op_internal::RMS>(g.raw_query, rms_epsilon, o.precision, o.rms_axis);
-    if (o.decomposed_query && o.affine_query) {
+    if (decomposed_norm && o.affine_query) {
         rms = std::make_shared<v1::Multiply>(
             rms,
             v0::Constant::create(o.precision, Shape{1, 1, head_size}, std::vector<float>{0.5f}));
@@ -436,7 +446,7 @@ protected:
         comparator.enable(FunctionsComparator::ATTRIBUTES);
         comparator.enable(FunctionsComparator::CONST_VALUES);
         manager.register_pass<pass::RoPEFusion>(true);
-        manager.register_pass<pass::FuseQSAIndexerQueryRMS>();
+        manager.register_pass<pass::RMSFusion>(false, true);
         manager.register_pass<pass::FuseQSAIndexer>(GetParam().padding);
         manager.register_pass<pass::FuseQSAIndexerQuery>();
     }
@@ -576,6 +586,8 @@ TEST_F(TransformationTestsF, FuseQSAIndexerQueryLeavesDecomposedQueryUnchanged) 
     manager.register_pass<pass::FuseQSAIndexerQuery>();
 }
 
+// f16 inference of the exported f32 model: the epsilon of the query RMSNorm is below the f16 normal range, so the mixed
+// precision markup would keep the decomposed norm in f32 between Converts.
 TEST_F(TransformationTestsF, FuseQSAIndexerQueryRMSBeforeF16PrecisionConversion) {
     GraphOptions o;
     o.decomposed_query = true;
@@ -598,11 +610,31 @@ TEST_F(TransformationTestsF, FuseQSAIndexerQueryRMSBeforeF16PrecisionConversion)
     manager.register_pass<pass::FuseQSAIndexerQuery>();
 }
 
-TEST_F(TransformationTestsF, FuseQSAIndexerQueryRMSLeavesUnrelatedNormUnchanged) {
-    const auto input = std::make_shared<v0::Parameter>(element::f32, Shape{2, head_size});
-    model = std::make_shared<Model>(std::make_shared<v0::Result>(decomposed_rms(input, -1, epsilon)),
-                                    ParameterVector{input});
+// The RMSNorm of the hidden state in front of the query projection is not a query step and stays decomposed.
+TEST_F(TransformationTestsF, FuseQSAIndexerQueryRMSFusesOnlyQueryNorm) {
+    GraphOptions o;
+    o.decomposed_query = true;
+    o.projected_query = true;
+    model = getModel(o);
+    o.fused_query_norm = true;
+    model_ref = getModel(o);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
     manager.register_pass<pass::FuseQSAIndexerQueryRMS>();
+}
+
+// The restriction to query norms stays out of the RMSFusion that the caller runs afterwards.
+TEST_F(TransformationTestsF, FuseQSAIndexerQueryRMSKeepsCallerRMSFusion) {
+    const auto make_model = [](bool fused) {
+        const auto x = std::make_shared<v0::Parameter>(element::f32, Shape{2, head_size});
+        const Output<Node> norm =
+            fused ? std::make_shared<op_internal::RMS>(x, epsilon, element::f32, -1) : decomposed_rms(x, -1, epsilon);
+        return std::make_shared<Model>(OutputVector{norm}, ParameterVector{x});
+    };
+    model = make_model(false);
+    model_ref = make_model(true);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    manager.register_pass<pass::FuseQSAIndexerQueryRMS>();
+    manager.register_pass<pass::RMSFusion>(false, true);
 }
 
 // QSAIndexer keeps the query steps that do not match the kernel ones in the graph.
