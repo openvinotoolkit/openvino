@@ -578,6 +578,7 @@ TEST_F(TransformationTestsF, FuseQSAIndexerQueryLeavesDecomposedQueryUnchanged) 
 // keep the decomposed RMSNorm in f32 between Converts: its epsilon is below the f16 normal range.
 TEST_F(TransformationTestsF, FuseQSAIndexerQueryBeforeF16PrecisionConversion) {
     GraphOptions o;
+    o.padding = false;
     o.decomposed_query = true;
     o.affine_query = true;
     model = getModel(o);
@@ -587,8 +588,10 @@ TEST_F(TransformationTestsF, FuseQSAIndexerQueryBeforeF16PrecisionConversion) {
     comparator.enable(FunctionsComparator::CONST_VALUES);
     disable_result_friendly_names_check();
     manager.register_pass<pass::RoPEFusion>(true);
-    manager.register_pass<pass::FuseQSAIndexer>(true);
+    manager.register_pass<pass::FuseQSAIndexer>(o.padding);
     manager.register_pass<pass::FuseQSAIndexerQuery>();
+    manager.register_pass<pass::RMSFusion>(false, true, false, true);
+    manager.register_pass<pass::FuseQSAIndexerQueryNorm<op_internal::QSAIndexer>>();
     manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
     manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
@@ -677,9 +680,10 @@ const std::vector<GraphOptions> partially_fused_cases{
              o.query_fusion = QueryFusion::RoPE;
              o.query_epsilon = 2 * epsilon;
          }),
-    with("nearly_equal_query_epsilon",
+    with("distinct_epsilons_round_to_same_f16",
          [](GraphOptions& o) {
              o.query_fusion = QueryFusion::RoPE;
+             o.precision = element::f16;
              o.query_epsilon = std::nextafter(epsilon, 2 * epsilon);
          }),
 };

@@ -111,16 +111,9 @@ public:
  *
  *   x ─► RMS ─► QSAIndexer   ──►   x ─► QSAIndexer(query_norm)
  *
- * The RMS is the last-axis RMS that keeps the precision, and its epsilon equals the QSAIndexer epsilon. Both
- * non-affine RMS and affine RMS with matching gamma precision and shape [D] or [1,...,1,D] are supported;
- * affine gamma is flattened to [D] as q_norm_weight.
- * The RMSNorm that RMSFusion has not fused yet is absorbed as well, in its decompositions over the last axis with
- * keep_dims, a constant epsilon and s = mean(x ^ 2) + eps:
- *
- *   x * (1 / sqrt(s)),   x * sqrt(s) ^ -1,   x * s ^ -0.5,   x / sqrt(s),   each optionally scaled by gamma
- *
- * The pass can thus run before the mixed precision markup of ConvertPrecision, which keeps a decomposed norm with a
- * small epsilon in f32 between Converts, while QSAIndexer takes the query in the inference precision.
+ * Only the fused RMS op is matched. It must normalize the last axis, keep the precision, and have exactly the
+ * same epsilon as the QSAIndexer. Both non-affine RMS and affine RMS with matching gamma precision and shape
+ * [D] or [1,...,1,D] are supported. Affine gamma is flattened to [D] as q_norm_weight.
  * It is fused while query_norm is disabled, regardless of query_rope.
  * The PagedQSAIndexer specialization requires the layout adapters produced by PagedQSAIndexerFusion.
  * It matches RMS before the query's [B, L, H, D] -> [B * L, H * D] Reshape. The RMS axis
@@ -145,8 +138,7 @@ public:
  * @ingroup ov_transformation_common_api
  * @brief Absorbs canonical query RMS and RoPE into dense and paged QSA indexers.
  *
- * Register after RoPEFusion, before passes that combine or decompose RMS/RoPE. The query RMSNorm is absorbed both
- * as the RMS op and decomposed, so RMSFusion is not required and the pass can run before ConvertPrecision.
+ * Register after RMSFusion and RoPEFusion, before passes that combine or decompose RMS/RoPE.
  * Does not run those model-wide canonicalization passes itself. Runs the dense and paged canonical and split-RoPE
  * matchers over the whole model first and FuseQSAIndexerQueryNorm second, with the caller's PassConfig, since
  * QSAIndexer normalizes before it rotates. The split-RoPE matcher handles an explicit input Transpose followed by

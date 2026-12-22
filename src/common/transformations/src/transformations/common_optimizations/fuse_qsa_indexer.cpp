@@ -12,24 +12,19 @@
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
-#include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/maximum.hpp"
-#include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_qsa_indexer.hpp"
-#include "openvino/op/power.hpp"
 #include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/qsa_prepare.hpp"
 #include "openvino/op/reduce_max.hpp"
-#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/sparse_attention_indexer.hpp"
-#include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
@@ -506,21 +501,19 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     const auto keeps_precision = rank_more_than(0) && [](const ov::Output<ov::Node>& output) {
         return output.get_element_type() == output.get_node()->get_input_element_type(0);
     };
-    // Gamma can be flattened to [D] only when its leading dimensions are singleton.
-    const auto single_row = [](const ov::PartialShape& shape) {
-        return shape.rank().is_static() && shape.size() > 0 &&
-               std::all_of(shape.begin(), shape.end() - 1, [](const Dimension& dim) {
-                   return dim == 1;
-               });
-    };
-    const auto gamma_matches = [single_row](const ov::Output<ov::Node>& output) {
+    const auto gamma_matches = [](const ov::Output<ov::Node>& output) {
         // Predicates run before inputs are matched, so guard the gamma access.
         const auto rms = output.get_node();
         if (rms->get_input_size() != 2 || rms->get_input_element_type(1) != output.get_element_type()) {
             return false;
         }
         const auto& gamma_shape = rms->get_input_partial_shape(1);
-        return single_row(gamma_shape) && gamma_shape[-1] == output.get_partial_shape()[-1];
+        // Gamma can be flattened to [D] only when its leading dimensions are singleton.
+        return gamma_shape.rank().is_static() && gamma_shape.size() > 0 &&
+               gamma_shape[-1] == output.get_partial_shape()[-1] &&
+               std::all_of(gamma_shape.begin(), gamma_shape.end() - 1, [](const Dimension& dim) {
+                   return dim == 1;
+               });
     };
     const auto p_gamma = any_input();
     const auto p_rms_affine = wrap_type<op_internal::RMS>({any_input(), p_gamma},
@@ -529,36 +522,7 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     const auto p_rms_non_affine =
         wrap_type<op_internal::RMS>({any_input()}, keeps_precision, {{"axis", -1}, {"elementwise_affine", false}});
     const auto p_rms = p_rms_affine | p_rms_non_affine;
-
-    // The RMSNorm that RMSFusion has not fused yet, in its decompositions over the last axis:
-    //   x * (1 / sqrt(s)), x * sqrt(s) ^ -1, x * s ^ -0.5 and x / sqrt(s), each optionally scaled by gamma,
-    // with s = mean(x ^ 2) + eps. The constants of a compressed model have decompression Converts.
-    const auto constant = [](const char* value) {
-        return optional<v0::Convert>(wrap_type<v0::Constant>(value_matches(value)));
-    };
-    const auto reduces_last_axis = [](const ov::Output<ov::Node>& output) {
-        const auto mean = ov::as_type<v1::ReduceMean>(output.get_node());
-        const auto& rank = output.get_partial_shape().rank();
-        return rank.is_static() && mean->reduction_axes_constant() &&
-               mean->get_reduction_axes() == AxisSet{static_cast<size_t>(rank.get_length() - 1)};
-    };
-    const auto p_x = any_input();
-    const auto p_square = wrap_type<v1::Power>({p_x, constant("2")});
-    const auto p_mean =
-        wrap_type<v1::ReduceMean>({p_square, wrap_type<v0::Constant>()}, reduces_last_axis, {{"keep_dims", true}});
-    const auto p_epsilon = wrap_type<v0::Constant>();
-    const auto p_sum = wrap_type<v1::Add>({p_mean, optional<v0::Convert>(p_epsilon)});
-    const auto p_sqrt = wrap_type<v0::Sqrt>({p_sum});
-    const auto p_inverse = wrap_type<v1::Divide>({constant("1"), p_sqrt}) |
-                           wrap_type<v1::Power>({p_sqrt, constant("-1")}) |
-                           wrap_type<v1::Power>({p_sum, constant("-0.5")});
-    const auto p_decomposed = wrap_type<v1::Multiply>({p_x, p_inverse}) | wrap_type<v1::Divide>({p_x, p_sqrt});
-    const auto p_decomposed_gamma = any_input([single_row](const ov::Output<ov::Node>& output) {
-        return single_row(output.get_partial_shape());
-    });
-    const auto p_decomposed_affine = optional<v1::Multiply>({p_decomposed, p_decomposed_gamma});
-
-    const auto p_query_reshape = optional<v1::Reshape>({p_rms | p_decomposed_affine, any_input()}, rank_equals(2));
+    const auto p_query_reshape = optional<v1::Reshape>({p_rms, any_input()}, rank_equals(2));
     OutputVector pattern_inputs(In::COUNT);
     for (auto& input : pattern_inputs) {
         input = any_input();
@@ -571,56 +535,28 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
         const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
         OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryNorm: expected QSA indexer");
         auto config = indexer->get_config();
+        const auto rms = ov::as_type_ptr<op_internal::RMS>(pattern_map.at(p_rms).get_node_shared_ptr());
+        OPENVINO_ASSERT(rms, "FuseQSAIndexerQueryNorm: expected RMS");
         // The indexer normalizes each head separately; an RMS spanning several heads is not equivalent.
         const auto head_dim = Dimension(static_cast<int64_t>(config.indexer_head_dim));
-        const bool decomposed = pattern_map.count(p_decomposed) != 0;
-        const auto p_weight = decomposed ? p_decomposed_gamma : p_gamma;
-        ov::Output<ov::Node> query;
-        NodeVector sources;
-        if (decomposed) {
-            query = pattern_map.at(p_x);
-            const auto norm = pattern_map.count(p_decomposed_affine) ? pattern_map.at(p_decomposed_affine)
-                                                                     : pattern_map.at(p_decomposed);
-            const auto epsilon = ov::as_type_ptr<v0::Constant>(pattern_map.at(p_epsilon).get_node_shared_ptr());
-            OPENVINO_ASSERT(epsilon, "FuseQSAIndexerQueryNorm: expected a constant epsilon");
-            float epsilon_value = 0.0f;
-            // A constant or gamma that broadcasts the query changes the norm shape; it is not a row-wise norm then.
-            if (!ov::op::util::get_single_value(epsilon, epsilon_value) || epsilon_value != config.epsilon ||
-                norm.get_partial_shape() != query.get_partial_shape() || query.get_partial_shape()[-1] != head_dim ||
-                (pattern_map.count(p_weight) && pattern_map.at(p_weight).get_partial_shape()[-1] != head_dim)) {
-                return false;
-            }
-            for (const auto& p_node : {p_square, p_mean, p_sum, p_sqrt, p_inverse, p_decomposed, p_decomposed_affine}) {
-                if (pattern_map.count(p_node)) {
-                    sources.push_back(pattern_map.at(p_node).get_node_shared_ptr());
-                }
-            }
-        } else {
-            const auto rms = ov::as_type_ptr<op_internal::RMS>(pattern_map.at(p_rms).get_node_shared_ptr());
-            OPENVINO_ASSERT(rms, "FuseQSAIndexerQueryNorm: expected RMS");
-            if (rms->get_epsilon() != config.epsilon || rms->get_output_partial_shape(0)[-1] != head_dim) {
-                return false;
-            }
-            query = rms->input_value(0);
-            sources.push_back(rms);
-        }
-        if (transformation_callback(indexer)) {
+        if (rms->get_epsilon() != config.epsilon || rms->get_output_partial_shape(0)[-1] != head_dim ||
+            transformation_callback(indexer)) {
             return false;
         }
         config.query_norm = true;
         auto inputs = indexer->input_values();
         NodeRegistry rg;
-        sources.push_back(indexer);
+        NodeVector sources{rms, indexer};
         if (pattern_map.count(p_query_reshape)) {
             const auto query_reshape = pattern_map.at(p_query_reshape).get_node_shared_ptr();
             inputs[In::INDEX_QUERY] =
-                rg.add(query_reshape->clone_with_new_inputs({query, query_reshape->input_value(1)}));
+                rg.add(query_reshape->clone_with_new_inputs({rms->input_value(0), query_reshape->input_value(1)}));
             sources.push_back(query_reshape);
         } else {
-            inputs[In::INDEX_QUERY] = query;
+            inputs[In::INDEX_QUERY] = rms->input_value(0);
         }
-        if (pattern_map.count(p_weight)) {
-            auto gamma = pattern_map.at(p_weight);
+        if (pattern_map.count(p_gamma)) {
+            auto gamma = pattern_map.at(p_gamma);
             if (gamma.get_partial_shape().size() > 1) {
                 const auto shape =
                     rg.make<v0::Constant>(element::i64,

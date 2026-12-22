@@ -56,6 +56,7 @@
 #include "ov_ops/rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
+#include "transformations/common_optimizations/rms_fusion.hpp"
 #include "transformations/convert_precision.hpp"
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
@@ -625,24 +626,13 @@ INSTANTIATE_TEST_SUITE_P(
 
 enum class SplitRoPEType { VariadicSplit, Slice, StridedSlice };
 
-// The query RMSNorm: the RMS op or a decomposition with s = mean(x ^ 2) + eps.
-enum class QueryNorm {
-    RMS,
-    InverseSqrt,     // x * (1 / sqrt(s)), as exported
-    PowerMinusOne,   // x * sqrt(s) ^ -1
-    PowerMinusHalf,  // x * s ^ -0.5
-    DivideBySqrt,    // x / sqrt(s)
-};
-
 struct QueryOptions {
     std::string name;
     float norm_epsilon = epsilon;
     int64_t norm_axis = -1;
     bool affine = false;
     bool changes_precision = false;
-    QueryNorm norm = QueryNorm::RMS;
-    // The constants of the decomposed norm other than epsilon are f16 with decompression Converts.
-    bool compressed_norm_constants = false;
+    bool decomposed_norm = false;
     element::Type precision = element::f32;
     bool distinct_cos = false;
     bool distinct_sin = false;
@@ -736,42 +726,16 @@ QueryGraph<Indexer> make_query_graph(const QueryOptions& o) {
         const auto restored = std::make_shared<v1::Transpose>(transposed, i64({0, 2, 1, 3}));
         graph.raw_query = std::make_shared<v8::Slice>(restored, i64({0}), i64({head_size}), i64({1}), i64({3}));
     }
-    const auto make_decomposed_norm = [&](const Output<Node>& input) -> Output<Node> {
-        const auto type = input.get_element_type();
-        const auto constant = [&](float value) -> Output<Node> {
-            if (o.compressed_norm_constants) {
-                return std::make_shared<v0::Convert>(v0::Constant::create(element::f16, Shape{}, {value}), type);
-            }
-            return v0::Constant::create(type, Shape{}, {value});
-        };
-        const auto square = std::make_shared<v1::Power>(input, constant(2.0f));
-        const auto mean = std::make_shared<v1::ReduceMean>(square, i64({o.norm_axis}), true);
-        const auto sum = std::make_shared<v1::Add>(mean, v0::Constant::create(type, Shape{}, {o.norm_epsilon}));
-        const auto sqrt = [&sum] {
-            return std::make_shared<v0::Sqrt>(sum);
-        };
-        Output<Node> norm;
-        switch (o.norm) {
-        case QueryNorm::PowerMinusOne:
-            norm = std::make_shared<v1::Multiply>(input, std::make_shared<v1::Power>(sqrt(), constant(-1.0f)));
-            break;
-        case QueryNorm::PowerMinusHalf:
-            norm = std::make_shared<v1::Multiply>(input, std::make_shared<v1::Power>(sum, constant(-0.5f)));
-            break;
-        case QueryNorm::DivideBySqrt:
-            norm = std::make_shared<v1::Divide>(input, sqrt());
-            break;
-        default:
-            norm = std::make_shared<v1::Multiply>(input, std::make_shared<v1::Divide>(constant(1.0f), sqrt()));
-        }
-        if (o.affine) {
-            norm = std::make_shared<v1::Multiply>(norm, v0::Constant::create(type, Shape{head_size}, {0.5f}));
-        }
-        return norm;
-    };
     const auto make_norm = [&](const Output<Node>& input) -> Output<Node> {
-        if (o.norm != QueryNorm::RMS) {
-            return make_decomposed_norm(input);
+        if (o.decomposed_norm) {
+            const auto constant = [&input](float value) {
+                return v0::Constant::create(input.get_element_type(), Shape{}, {value});
+            };
+            const auto square = std::make_shared<v1::Power>(input, constant(2.0f));
+            const auto mean = std::make_shared<v1::ReduceMean>(square, i64({o.norm_axis}), true);
+            const auto sum = std::make_shared<v1::Add>(mean, constant(o.norm_epsilon));
+            const auto inverse = std::make_shared<v1::Divide>(constant(1.0f), std::make_shared<v0::Sqrt>(sum));
+            return std::make_shared<v1::Multiply>(input, inverse);
         }
         const auto norm_input =
             o.changes_precision ? Output<Node>(std::make_shared<v0::Convert>(input, element::f16)) : input;
@@ -1013,31 +977,8 @@ const std::vector<QueryOptions> query_cases = [] {
             o.changes_precision = true;
         cases.push_back(o);
     }
-    // The RMSNorm that RMSFusion has not fused.
-    for (const auto& [name, norm] : {std::pair{"decomposed_norm", QueryNorm::InverseSqrt},
-                                     std::pair{"decomposed_norm_power_minus_one", QueryNorm::PowerMinusOne},
-                                     std::pair{"decomposed_norm_power_minus_half", QueryNorm::PowerMinusHalf},
-                                     std::pair{"decomposed_norm_divide_by_sqrt", QueryNorm::DivideBySqrt}}) {
-        o = QueryOptions{name};
-        o.norm = norm;
-        cases.push_back(o);
-    }
-    o = QueryOptions{"decomposed_affine_norm"};
-    o.norm = QueryNorm::InverseSqrt;
-    o.affine = true;
-    cases.push_back(o);
-    o = QueryOptions{"decomposed_norm_compressed_constants"};
-    o.norm = QueryNorm::InverseSqrt;
-    o.compressed_norm_constants = true;
-    cases.push_back(o);
-    o = QueryOptions{"decomposed_norm_wrong_epsilon"};
-    o.norm = QueryNorm::InverseSqrt;
-    o.norm_epsilon = 2 * epsilon;
-    o.absorb_norm = false;
-    cases.push_back(o);
-    o = QueryOptions{"decomposed_norm_wrong_axis"};
-    o.norm = QueryNorm::InverseSqrt;
-    o.norm_axis = -2;
+    o = QueryOptions{"decomposed_norm"};
+    o.decomposed_norm = true;
     o.absorb_norm = false;
     cases.push_back(o);
     // The RMS stage runs after the RoPE stage, so a RoPE after the RMS stays outside.
@@ -1200,13 +1141,15 @@ INSTANTIATE_TEST_SUITE_P(PagedQSAIndexerFusion,
 // RMSNorm is absorbed before the mixed precision markup, which would keep it in f32 between Converts.
 TEST_F(TransformationTestsF, FusePagedQSAIndexerQueryBeforeF16PrecisionConversion) {
     QueryOptions o;
-    o.norm = QueryNorm::InverseSqrt;
+    o.decomposed_norm = true;
     model = getQueryModel(o);
     o.precision = element::f16;
     model_ref = getQueryModelRef(o);
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     comparator.enable(FunctionsComparator::CONST_VALUES);
     manager.register_pass<pass::FuseQSAIndexerQuery>();
+    manager.register_pass<pass::RMSFusion>(false, true, false, true);
+    manager.register_pass<pass::FuseQSAIndexerQueryNorm<op_internal::PagedQSAIndexer>>();
     manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
     manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
