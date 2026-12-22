@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-22-23-43-36-807-51183234310",
+  "timestamp": "2026-12-22T23:43:36Z",
+  "run_id": "51183234310",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51183234310",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40571",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40571",
+  "author": "Cekaru",
+  "category": "Flaky Test",
+  "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+  "signature": "test_benchmark_app_sub_ms_console_output_only avg latency exceeds 1 0 ms sub millisecond threshold assertionerror|Flaky Test",
+  "signature_hash": "888e75100389da06",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "Samples tests step fails: test_benchmark_app_sub_ms_console_output_only[False-Python] asserts ' us' in output, but benchmark_app printed ms (avg latency 1.02 ms)."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs step fails because the Samples job failed (exit code 1)."
+    }
+  ],
+  "key_errors": [
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-Python] - assert ' us' in \"[Step 1/11] ... [ INFO ]    Average:       1.02 ms ...\"",
+    "[ INFO ]    Median:        0.76 ms / Average:       1.02 ms / Min:       0.05 ms / Max:       3.49 ms",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The test asserts that benchmark_app prints latency in microseconds (' us'). In tools/benchmark_tool/openvino/tools/benchmark/main.py, format_console_latency switches to microseconds only when use_console_microseconds(avg_latency_ms) is true, i.e. avg latency < 1.0 ms. This run measured an average of 1.02 ms for a trivial Relu model, just above the threshold, so the output was in ms and the assertion failed. The outcome depends on host timing, so it is a timing-sensitive flake. PR #40571 changes only the Exp JIT emitter in src/plugins/intel_cpu and is not related to the benchmark formatting path.",
+  "reproduction_steps": "N/A (timing-dependent; reproducible only when the average latency of a single Relu inference on the Windows CPU runner straddles 1.0 ms). Locally: run the benchmark_app sample with a small Relu model, -d CPU -api sync -nireq 1 -niter 20 -report_type no_counters, and check whether the output contains ' us' or ' ms'.",
+  "recommended_actions": [
+    "Remediate this run as a transient failure via remediate_transient_failure (re-run failed jobs or re-queue, depending on live queue status).",
+    "Make test_benchmark_app_sub_ms_console_output_only deterministic: accept either ' us' or ' ms' in the latency lines, or assert on the formatter directly instead of on live timing.",
+    "Alternatively gate the test on a measured sub-millisecond average, so it does not depend on runner speed.",
+    "Do not add this test identifier to workflow_rerun errors_to_look_for.json: it names one test rather than a failure class."
+  ],
+  "prevention_strategies": "Avoid asserting on unit selection that depends on wall-clock timing. Tests that check formatting should drive the formatter with fixed values, not rely on the speed of the host.",
+  "historical_context": "Signature 888e75100389da06 has now been seen 6 times (previously in runs 42026335242, 47818142867, 47910498387, 50346820283 and 51083452576; PRs 39524, 39859, 40440, 38891, 38985). All were Flaky Test occurrences of the same sub-ms assertion. The pattern record has rerun_search_string null because the only candidate is this test's identifier."
+}

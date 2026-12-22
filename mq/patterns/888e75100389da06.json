@@ -4,10 +4,11 @@
   "signature_hash": "888e75100389da06",
   "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
   "category": "Flaky Test",
-  "count": 5,
+  "count": 6,
   "first_seen": "2026-11-05T14:03:59Z",
-  "last_seen": "2026-12-22T16:16:00Z",
+  "last_seen": "2026-12-22T23:43:36Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51183234310",
     "https://github.com/openvinotoolkit/openvino/actions/runs/51083452576",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50346820283",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47910498387",
@@ -15,6 +16,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/42026335242"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40571",
     "https://github.com/openvinotoolkit/openvino/pull/38985",
     "https://github.com/openvinotoolkit/openvino/pull/38891",
     "https://github.com/openvinotoolkit/openvino/pull/40440",
@@ -22,6 +24,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/39524"
   ],
   "recent_timestamps": [
+    "2026-12-22T23:43:36Z",
     "2026-12-22T16:16:00Z"
   ],
   "rerun_search_string": null
