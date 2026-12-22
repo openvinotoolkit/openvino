@@ -10,10 +10,10 @@
 #endif
 
 #ifdef REDUCE_MODE
-#    define TRACK_UPDATES     (REDUCE_MODE == MEAN_MODE || (INPUT2_IS_BF16 && !USE_INIT_VAL))
+#    define TRACK_UPDATES     (REDUCE_MODE == MEAN_MODE || INPUT2_IS_BF16)
 #    define FLOAT_ACCUMULATOR (INPUT2_IS_BF16 || (INPUT2_IS_FP && INPUT2_TYPE_SIZE == 4))
 #    if INPUT2_IS_BF16
-#        define FP_INT_MAX 0x1.fep127f
+#        define FP_INT_MAX INFINITY
 #        define FP_INT_MIN (-FP_INT_MAX)
 #    elif INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE == 4  // f32
 #        define FP_INT_MAX MAXFLOAT
@@ -140,8 +140,10 @@ inline int FUNC(to_int)(INPUT2_TYPE data_in) {
 
     KERNEL(scatter_elements_update_ref)
     (OPTIONAL_SHAPE_INFO_ARG const __global INPUT0_TYPE* data,
+#if !defined(REDUCE_MODE) || !INPUT2_IS_BF16 || ITER == 1
      const __global INPUT1_TYPE* indices,
      const __global INPUT2_TYPE* updates,
+#endif
      __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
      ,
@@ -197,6 +199,8 @@ inline int FUNC(to_int)(INPUT2_TYPE data_in) {
         #if HAS_FUSED_OPS
             FUSED_OPS_FIRST_KERNEL;
             output[output_idx] = FUSED_OPS_RESULT_FIRST_KERNEL;
+#        elif INPUT0_IS_BF16 && OUTPUT_IS_BF16 && !HAS_ACTIVATION
+    output[output_idx] = val;
 #        else
     output[output_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
 #        endif
@@ -337,6 +341,8 @@ inline int FUNC(to_int)(INPUT2_TYPE data_in) {
 #        if HAS_FUSED_OPS
             FUSED_OPS_SECOND_KERNEL;
             output[output_idx] = FUSED_OPS_RESULT_SECOND_KERNEL;
+#        elif INPUT2_IS_BF16 && OUTPUT_IS_BF16 && !HAS_ACTIVATION
+        output[output_idx] = val;
 #        else
         output[output_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT2_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
 #        endif
@@ -374,11 +380,9 @@ inline int FUNC(to_int)(INPUT2_TYPE data_in) {
     }
 #        endif
     INPUT2_TYPE val = TO_INPUT2_TYPE(reduced);
-#        if !USE_INIT_VAL
     if (count_k[output_idx] == 0) {
         val = data[input_idx];
     }
-#        endif
 #    else
 #        if INPUT2_IS_FP == 1
     float val_f32 = FUNC_CALL(from_int)(output_fp[input_idx]);
@@ -408,6 +412,8 @@ inline int FUNC(to_int)(INPUT2_TYPE data_in) {
 #    if HAS_FUSED_OPS
     FUSED_OPS_SECOND_KERNEL;
     output[output_idx] = FUSED_OPS_RESULT_SECOND_KERNEL;
+#    elif INPUT2_IS_BF16 && OUTPUT_IS_BF16 && !HAS_ACTIVATION
+    output[output_idx] = val;
 #    elif INPUT2_IS_BF16
     output[output_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT2_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
 #    else

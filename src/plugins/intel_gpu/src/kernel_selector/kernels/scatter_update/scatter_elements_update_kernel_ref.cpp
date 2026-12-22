@@ -58,7 +58,7 @@ static bool is_global_memory(const scatter_elements_update_params& params) {
 }
 
 static bool needs_update_counts(const scatter_elements_update_params& params) {
-    return params.mode == ScatterUpdateReduction::MEAN || (is_bf16_reduction(params) && !params.use_init_val);
+    return params.mode == ScatterUpdateReduction::MEAN || is_bf16_reduction(params);
 }
 
 static void set_reduction_buffers(KernelData& kd, const scatter_elements_update_params& params) {
@@ -220,6 +220,9 @@ JitConstants ScatterElementsUpdateKernelRef::GetJitConstants(const scatter_eleme
     JitConstants jit = MakeBaseParamsJitConstants(params);
 
     jit.AddConstant(MakeJitConstant("AXIS_VALUE", GetScatterElementsUpdateChannelIndex(params)));
+    jit.AddConstant(MakeJitConstant("HAS_ACTIVATION", std::any_of(params.activations.begin(), params.activations.end(), [](const auto& activation) {
+                                       return activation.function != ActivationFunction::NONE;
+                                   })));
 
     if (!params.is_shape_agnostic) {
         if (is_global_memory(params)) {
@@ -240,7 +243,7 @@ JitConstants ScatterElementsUpdateKernelRef::GetJitConstants(const scatter_eleme
         FusedOpsConfiguration conf2 = {"_SECOND_KERNEL",
                                        GetScatterElementsUpdateDefaultOrder(params.outputs[0].GetDims().size()),
                                        "val",
-                                       params.inputs[0].GetDType()};
+                                       params.inputs[params.mode == ScatterUpdateReduction::NONE ? 2 : 0].GetDType()};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf1, conf2}));
     }
 
@@ -273,10 +276,11 @@ bool ScatterElementsUpdateKernelRef::Validate(const Params& p) const {
 }
 
 bool ScatterElementsUpdateKernelRef::SkipKernelExecution(const scatter_elements_update_params& params, size_t kernel_id) {
+    if (is_bf16_reduction(params) && !is_second_stage(params, kernel_id)) {
+        return params.outputs[0].LogicalSize() == 0;
+    }
+
     if (kernel_id == 0) {
-        if (is_bf16_reduction(params)) {
-            return KernelData::SkipKernelExecution(params);
-        }
         if (params.outputs[0].LogicalSize() != 0 && params.outputs[0] != params.inputs[0]) {
             return false;
         }
@@ -367,6 +371,9 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
         auto dispatchData = SetDefault(newParams, is_second_stage(prim_params, i));
         auto entry_point = GetEntryPoint(kernelName, newParams.layerID, params, i);
         clKernelData& kernel = kd.kernels[i];
+        if (is_bf16_reduction(newParams)) {
+            kernel.skip_execution = SkipKernelExecution(newParams, i);
+        }
 
         int32_t iter = static_cast<int32_t>(i);
         if (has_dynamic_memory_variants(newParams)) {
@@ -386,6 +393,7 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
 
         auto jit = CreateJit(kernelName, cldnn_jit, entry_point);
 
+        const bool bf16_reduction_without_updates = is_bf16_reduction(newParams) && !is_second_stage(newParams, i);
         FillCLKernelData(kernel,
                          dispatchData,
                          params.engineInfo,
@@ -395,7 +403,7 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
                          "",
                          false,
                          false,
-                         3,
+                         bf16_reduction_without_updates ? 1 : 3,
                          GetFusedPrimitiveInputsCount(params),
                          1,
                          params.is_shape_agnostic);

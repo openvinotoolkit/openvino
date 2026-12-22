@@ -989,9 +989,9 @@ TEST_P(scatter_elements_update_gpu_bf16_none, special_values_bits) {
     auto indices = engine.allocate_memory(indices_layout);
     auto updates = engine.allocate_memory({ov::PartialShape{2, 3}, data_types::bf16, format::bfyx});
     const std::vector<uint16_t>
-        data_bits{0x8000, 0x0000, 0x7f80, 0xff80, 0x7fc1, 0xffc0, 0x0001, 0x807f, 0x007f, 0x0080, 0x8001, 0x7f7f, 0xff7f, 0x3f80, 0xbf80, 0x4049};
+        data_bits{0x8000, 0x0000, 0x7f80, 0xff80, 0x7f81, 0xffc0, 0x0001, 0x807f, 0x007f, 0x0080, 0x8001, 0x7f7f, 0xff7f, 0x3f80, 0xbf80, 0x4049};
     const std::vector<int32_t> index_values{0, 5, -1, 2, 6, 3};
-    const std::vector<uint16_t> update_bits{0x0001, 0xffc5, 0x8000, 0x807f, 0x7f80, 0x7fc0};
+    const std::vector<uint16_t> update_bits{0x0001, 0xff85, 0x8000, 0x807f, 0x7f80, 0x7fc0};
     set_values(data, data_bits);
     set_values(indices, index_values);
     set_values(updates, update_bits);
@@ -1046,6 +1046,9 @@ static bf16_reduction_inputs make_bf16_reduction_inputs(int64_t width, int64_t u
     in.data.front() = ov::bfloat16(16.0f);
     in.indices.assign(update_count, 0);
     in.updates.assign(update_count, ov::bfloat16(1.0f));
+    if (update_count == 0) {
+        return in;
+    }
     in.indices[mid] = static_cast<int32_t>(-width);
     in.updates[0] = ov::bfloat16(2.0f);
     in.updates[mid] = ov::bfloat16(4.0f);
@@ -1062,8 +1065,10 @@ static void run_and_check_bf16_reduction(network& net, const bf16_reduction_inpu
     auto indices = engine.allocate_memory({ov::PartialShape(in.update_shape), data_types::i32, format::bfyx});
     auto updates = engine.allocate_memory({ov::PartialShape(in.update_shape), data_types::bf16, format::bfyx});
     set_values(data, in.data);
-    set_values(indices, in.indices);
-    set_values(updates, in.updates);
+    if (!in.indices.empty()) {
+        set_values(indices, in.indices);
+        set_values(updates, in.updates);
+    }
 
     const std::vector<float> fp32_data(in.data.begin(), in.data.end());
     const std::vector<float> fp32_updates(in.updates.begin(), in.updates.end());
@@ -1081,10 +1086,11 @@ static void run_and_check_bf16_reduction(network& net, const bf16_reduction_inpu
     net.set_input_data("data", data);
     net.set_input_data("indices", indices);
     net.set_input_data("updates", updates);
-    auto output = net.execute().at("scatter").get_memory();
-    ASSERT_EQ(output->get_layout().data_type, data_types::bf16);
-    mem_lock<ov::bfloat16, mem_lock_type::read> result(output, get_test_stream());
-    ASSERT_EQ(result.size(), expected.size());
+    const auto output = net.execute().at("scatter");
+    ASSERT_EQ(output.get_layout().data_type, data_types::bf16);
+    ASSERT_EQ(output.get_layout().get_shape(), in.data_shape);
+    mem_lock<ov::bfloat16, mem_lock_type::read> result(output.get_memory(), get_test_stream());
+    ASSERT_GE(result.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
         // Devices with cl_intel_bfloat16_conversions round to nearest even in hardware, while the software fallback
         // mirrors ov::bfloat16, which truncates when the kept LSB is even. Accept either single rounding.
@@ -1145,7 +1151,8 @@ class scatter_elements_update_gpu_bf16_reduction_dynamic : public testing::TestW
 TEST_P(scatter_elements_update_gpu_bf16_reduction_dynamic, shape_change_sequence) {
     const auto& [reduction, use_init_val] = GetParam();
     auto net = build_bf16_reduction_network(reduction, use_init_val, true, false, 0);
-    const std::vector<std::tuple<int64_t, int64_t, float>> runs{{8, 6, -17.0f}, {2056, 2052, -3.0f}, {8, 6, 5.0f}, {2056, 2052, -9.0f}, {37, 33, 7.0f}};
+    const std::vector<std::tuple<int64_t, int64_t, float>> runs{
+        {8, 6, -17.0f}, {8, 0, 11.0f}, {8, 6, 5.0f}, {2056, 2052, -9.0f}, {37, 33, 7.0f}};
     for (const auto& [width, update_count, data_value] : runs) {
         SCOPED_TRACE("width=" + std::to_string(width));
         ASSERT_NO_FATAL_FAILURE(run_and_check_bf16_reduction(*net, make_bf16_reduction_inputs(width, update_count, data_value), reduction, use_init_val));
@@ -1159,6 +1166,84 @@ INSTANTIATE_TEST_SUITE_P(
                      testing::Bool()));
 
 // Reduction::NONE with a fused activation is covered by the BF16 cases in scatter_elements_update_fusion_test.cpp.
+TEST(scatter_elements_update_gpu_bf16, min_max_infinities_and_untouched_bits) {
+    auto& engine = get_test_engine();
+    const layout data_layout{ov::PartialShape{1, 1, 1, 5}, data_types::bf16, format::bfyx};
+    const layout indices_layout{ov::PartialShape{1, 1, 1, 1}, data_types::i32, format::bfyx};
+    const layout updates_layout{ov::PartialShape{1, 1, 1, 1}, data_types::bf16, format::bfyx};
+    auto data = engine.allocate_memory(data_layout);
+    auto indices = engine.allocate_memory(indices_layout);
+    auto updates = engine.allocate_memory(updates_layout);
+    set_values<uint16_t>(data, {0x3f80, 0x7f81, 0xff85, 0x8000, 0x4000});
+    set_values<int32_t>(indices, {0});
+
+    for (const auto reduction : {ScatterReduction::MIN, ScatterReduction::MAX}) {
+        const uint16_t infinity = reduction == ScatterReduction::MIN ? 0x7f80 : 0xff80;
+        SCOPED_TRACE(static_cast<int>(reduction));
+        set_values<uint16_t>(updates, {infinity});
+        for (const bool use_init_val : {false, true}) {
+            SCOPED_TRACE(use_init_val);
+            auto net = build_bf16_reduction_network(reduction, use_init_val, false, false, 5);
+            net->set_input_data("data", data);
+            net->set_input_data("indices", indices);
+            net->set_input_data("updates", updates);
+            auto output = net->execute().at("scatter").get_memory();
+            mem_lock<uint16_t, mem_lock_type::read> result(output, get_test_stream());
+            const std::vector<uint16_t> expected{
+                use_init_val ? uint16_t{0x3f80} : infinity, 0x7f81, 0xff85, 0x8000, 0x4000};
+            EXPECT_EQ(std::vector<uint16_t>(result.begin(), result.end()), expected);
+        }
+    }
+}
+
+TEST(scatter_elements_update_gpu_bf16, fused_relu_mixed_updates) {
+    auto& engine = get_test_engine();
+    const layout indices_layout{data_types::i32, format::bfyx, tensor{1, 1, 2, 1}};
+    auto indices = engine.allocate_memory(indices_layout);
+    set_values<int32_t>(indices, {2, 3});
+    const auto set_float_values = [](const memory::ptr& mem, const std::vector<float>& values) {
+        if (mem->get_layout().data_type == data_types::bf16) {
+            set_values(mem, std::vector<ov::bfloat16>(values.begin(), values.end()));
+        } else {
+            set_values(mem, values);
+        }
+    };
+
+    for (const auto data_type : {data_types::bf16, data_types::f32}) {
+        SCOPED_TRACE(data_type);
+        const auto update_type = data_type == data_types::bf16 ? data_types::f32 : data_types::bf16;
+        const layout data_layout{data_type, format::bfyx, tensor{1, 1, 4, 1}};
+        const layout updates_layout{update_type, format::bfyx, tensor{1, 1, 2, 1}};
+        auto data = engine.allocate_memory(data_layout);
+        auto updates = engine.allocate_memory(updates_layout);
+        set_float_values(data, {1.0f, -4.0f, 8.0f, -3.0f});
+        set_float_values(updates, {2.0f, -1.0f});
+
+        topology topo(input_layout("data", data_layout),
+                      input_layout("indices", indices_layout),
+                      input_layout("updates", updates_layout),
+                      scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 3),
+                      activation("relu", input_info("scatter"), activation_func::relu),
+                      reorder("output", input_info("relu"), format::bfyx, data_types::f32));
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network net(engine, topo, config);
+        const auto& order = net.get_program()->get_processing_order();
+        const auto scatter = std::find_if(order.begin(), order.end(), [](const program_node* node) {
+            return node->is_type<scatter_elements_update>();
+        });
+        ASSERT_NE(scatter, order.end());
+        ASSERT_EQ((*scatter)->get_fused_primitives().size(), 1u);
+        net.set_input_data("data", data);
+        net.set_input_data("indices", indices);
+        net.set_input_data("updates", updates);
+        auto output = net.execute().at("output").get_memory();
+        mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+        const std::vector<float> expected{1.0f, 0.0f, 2.0f, 0.0f};
+        EXPECT_EQ(std::vector<float>(result.begin(), result.end()), expected);
+    }
+}
+
 TEST(scatter_elements_update_gpu_bf16, fused_relu_mean_reduction) {
     auto& engine = get_test_engine();
     const layout data_layout{data_types::bf16, format::bfyx, tensor{1, 1, 4, 1}};
