@@ -159,7 +159,8 @@ struct NetworkMetadata final {
      * same name. The reverse is also applied.
      *
      * For shape tensors, the lookup is performed in the same container (inputs or outputs). The value is once again set
-     * to the index of the entry which bears the same name.
+     * to the index of the entry which bears the same name. Only regular (non-state, non-weights) entries that are not
+     * paired yet are considered.
      */
     void bindRelatedDescriptors();
 };

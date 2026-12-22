@@ -8,6 +8,18 @@
 
 namespace intel_npu {
 
+namespace {
+
+// State and weights descriptors use "relatedDescriptorIndex" to index the other I/O vector, so a shape tensor may only
+// claim a regular tensor that is not paired yet.
+bool isShapeTensorTarget(const IODescriptor& candidate) {
+    return !candidate.isShapeTensor && !candidate.isStateInput && !candidate.isStateOutput &&
+           !candidate.isInitInputWeights && !candidate.isInitOutputWeights && !candidate.isMainInputWeights &&
+           !candidate.relatedDescriptorIndex.has_value();
+}
+
+}  // namespace
+
 void NetworkMetadata::bindRelatedDescriptors() {
     size_t ioIndex = 0;
 
@@ -39,7 +51,7 @@ void NetworkMetadata::bindRelatedDescriptors() {
         } else if (input.isShapeTensor) {
             const auto relatedDescriptorIterator =
                 std::find_if(inputs.begin(), inputs.end(), [&](const IODescriptor& candidate) {
-                    return !candidate.isShapeTensor && (candidate.nameFromCompiler == input.nameFromCompiler);
+                    return isShapeTensorTarget(candidate) && (candidate.nameFromCompiler == input.nameFromCompiler);
                 });
 
             if (relatedDescriptorIterator != inputs.end()) {
@@ -62,7 +74,7 @@ void NetworkMetadata::bindRelatedDescriptors() {
         if (output.isShapeTensor) {
             const auto relatedDescriptorIterator =
                 std::find_if(outputs.begin(), outputs.end(), [&](const IODescriptor& candidate) {
-                    return !candidate.isShapeTensor && (candidate.nameFromCompiler == output.nameFromCompiler);
+                    return isShapeTensorTarget(candidate) && (candidate.nameFromCompiler == output.nameFromCompiler);
                 });
 
             if (relatedDescriptorIterator != outputs.end()) {

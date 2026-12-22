@@ -318,6 +318,13 @@ ZeroInferRequest::ZeroInferRequest(const std::shared_ptr<ZeroInitStructsHolder>&
             OPENVINO_ASSERT(outputDescriptor.relatedDescriptorIndex.has_value(),
                             "The link between state descriptors is missing, state name: ",
                             outputDescriptor.nameFromCompiler);
+            const IODescriptor& relatedInput = _metadata.inputs.at(*outputDescriptor.relatedDescriptorIndex);
+            OPENVINO_ASSERT(relatedInput.isStateInput && relatedInput.relatedDescriptorIndex == ioIndex &&
+                                relatedInput.shapeFromCompiler == outputDescriptor.shapeFromCompiler &&
+                                relatedInput.precision == outputDescriptor.precision,
+                            "State output '",
+                            outputDescriptor.nameFromCompiler,
+                            "' is not linked to a state input of the same shape and precision.");
             _levelZeroOutputTensors.at(ioIndex) = get_level_zero_input(*outputDescriptor.relatedDescriptorIndex);
             _userOutputTensors.at(ioIndex) = _levelZeroOutputTensors.at(ioIndex);
 
