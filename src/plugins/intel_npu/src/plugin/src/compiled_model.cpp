@@ -134,10 +134,10 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 }
 
 void CompiledModel::export_model(std::ostream& stream) const {
-    _logger.debug("CompiledModel::export_model");
-
     const Config config = _propertiesManager->getConfigForExport();
     if (!config.get<EXPORT_RAW_BLOB>()) {
+        _logger.debug("Exporting the compiled model as an HSM container");
+
         // set_property(ov::cache_encryption_callbacks) and export_model() called on multiple simultaneous threads leads
         // to a data race. Thus the need to use a mutex.
         std::lock_guard<std::mutex> lock(_hsmSectionsRegistryMutex);
@@ -145,7 +145,8 @@ void CompiledModel::export_model(std::ostream& stream) const {
         return;
     }
 
-    // Plain raw blob. It should never be encrypted, there's no use case for that.
+    _logger.debug("Exporting the compiled model as a raw blob");
+
     const bool isNullEncryption = !(config.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
                                     config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt != nullptr);
     OPENVINO_ASSERT(isNullEncryption, "A raw blob should not be encrypted or decrypted");
