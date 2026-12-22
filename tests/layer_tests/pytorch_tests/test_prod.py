@@ -96,8 +96,10 @@ class TestProd(PytorchLayerTest):
                    kwargs_to_prepare_input={'input_shape': shape, 'dtype': in_dtype})
 
 
-# KeepReduceProdI64 keeps integer ReduceProd in i64 on the CPU plugin; it is registered for x86-64 only.
-CPU_KEEPS_I64_PROD = platform.machine().lower() in ("x86_64", "amd64")
+def device_keeps_i64_prod(ie_device):
+    # Only the CPU plugin on x86-64 keeps integer ReduceProd in i64 (KeepReduceProdI64). Other devices,
+    # e.g. GPU, and the CPU plugin on other architectures lower it to i32 in ConvertPrecision.
+    return ie_device == "CPU" and platform.machine().lower() in ("x86_64", "amd64")
 
 
 class aten_prod_overflow(torch.nn.Module):
@@ -131,9 +133,9 @@ class TestProdIntegerOverflow(PytorchLayerTest):
         x = self._prepare_input(values, dtype)[0]
         ref = model(torch.from_numpy(x)).numpy()
         exceeds_i32 = np.abs(ref.astype(np.int64)).max() > np.iinfo(np.int32).max
-        if ie_device == "CPU" and exceeds_i32 and not CPU_KEEPS_I64_PROD:
-            # The CPU plugin keeps ReduceProd in i64 only on x86-64 (KeepReduceProdI64); elsewhere it still
-            # computes in i32. Check the frontend promotion on the reference implementation instead.
+        if exceeds_i32 and not device_keeps_i64_prod(ie_device):
+            # The compiled model would compute the product in i32, so the result can't match PyTorch.
+            # Check the frontend promotion on the reference implementation instead.
             ov_model = ov.convert_model(model, example_input=(torch.from_numpy(x),))
             assert ov_model.output(0).get_element_type() == ov.Type.i64
             out = ov.Tensor(ov.Type.i64, ov.Shape(list(ref.shape)))
