@@ -21,6 +21,8 @@ from mmproj_fixtures import finish, save_npz
 CASES = {
     "glm5-next": {},
     "glm5next": {"architecture": "glm5-next"},
+    "glm5-next-moe": {"architecture": "glm5-next", "moe": True},
+    "glm5next-moe": {"architecture": "glm5-next", "moe": True},
     "inkling2": {},
     "inkling2-loop": {"architecture": "inkling2_loop"},
     "inkling2-loop-varying": {"architecture": "inkling2_loop", "varying": True},
@@ -739,7 +741,7 @@ def write_lfm_model(path, arch, opts):
     finish(w)
 
 
-def write_glm5_next_model(path, arch):
+def write_glm5_next_model(path, arch, moe=False):
     w = gguf.GGUFWriter(path, arch)
     w.add_context_length(128)
     w.add_embedding_length(32)
@@ -754,7 +756,7 @@ def write_glm5_next_model(path, arch):
     w.add_vocab_size(64)
     w.add_tokenizer_model("none")
     for key, value in {
-        "leading_dense_block_count": 2, "expert_feed_forward_length": 32, "expert_shared_count": 0,
+        "leading_dense_block_count": 1 if moe else 2, "expert_feed_forward_length": 32, "expert_shared_count": int(moe),
         "hyper_connection.count": 4, "hyper_connection.sinkhorn_iterations": 2,
         "kda.head_dim": 8, "ssm.conv_kernel": 4, "attention.q_lora_rank": 8, "attention.kv_lora_rank": 8,
         "attention.key_length_mla": 8, "attention.value_length_mla": 8, "attention.indexer.head_count": 2,
@@ -765,6 +767,13 @@ def write_glm5_next_model(path, arch):
     w.add_float32(f"{arch}.attention.layer_norm_epsilon", 1e-6)
     w.add_float32(f"{arch}.kda.gate_lower_bound", -5.)
     w.add_bool(f"{arch}.attention.indexer.kpool_select_tail", True)
+    if moe:
+        # No expert_gating_func: the family default is sigmoid. The limit clips part of every gate and up projection.
+        w.add_expert_count(4)
+        w.add_expert_used_count(2)
+        w.add_expert_weights_scale(2.5)
+        for kind in ("exp", "shexp"):
+            w.add_array(f"{arch}.swiglu_clamp_{kind}", [.4, .4])
     rng = np.random.default_rng(40366)
 
     def weight(name, *shape):
@@ -780,8 +789,17 @@ def write_glm5_next_model(path, arch):
             weight(prefix + "hc_" + kind + "_fn.weight", 24, 128)
             weight(prefix + "hc_" + kind + "_scale.weight", 3)
             weight(prefix + "hc_" + kind + "_base.weight", 24)
-        for name in ("attn_output", "ffn_gate", "ffn_up", "ffn_down"):
-            weight(prefix + name + ".weight", 32, 32)
+        weight(prefix + "attn_output.weight", 32, 32)
+        for name in ("ffn_gate", "ffn_up", "ffn_down"):
+            if moe and prefix == "blk.1.":
+                weight(prefix + name + "_exps.weight", 4, 32, 32)
+                weight(prefix + name + "_shexp.weight", 32, 32)
+            else:
+                weight(prefix + name + ".weight", 32, 32)
+    if moe:
+        weight("blk.1.ffn_gate_inp.weight", 4, 32)
+        # Large enough to change the selected experts, which the probabilities alone would not give.
+        w.add_tensor("blk.1.exp_probs_b.bias", np.array([.6, -.6, .3, -.3], np.float32))
     for name in ("attn_q_a", "attn_kv_a_mqa", "indexer.attn_k", "indexer_compressor_gate"):
         weight("blk.0." + name + ".weight", 8, 32)
     for name in ("attn_q_a_norm", "attn_kv_a_norm", "indexer.k_norm"):
@@ -809,7 +827,7 @@ def write_glm5_next_model(path, arch):
 def write_model(path, arch, opts):
     arch = opts.get("architecture", arch)
     if arch == "glm5-next":
-        return write_glm5_next_model(path, arch)
+        return write_glm5_next_model(path, arch, opts.get("moe", False))
     if arch.startswith("inkling2"):
         return write_inkling_model(path, arch, opts)
     if arch == "gemma3n":
@@ -1072,9 +1090,9 @@ def main():
                 save_npz(args.out_dir / f"{arch}.npz", {"model": np.fromfile(model, dtype=np.uint8), "embeddings": expected})
                 print(f"{arch}: embeddings {expected.shape}", flush=True)
                 continue
-            if arch == "glm5next":
+            if arch.startswith("glm5next"):
                 # llama.cpp accepts only glm5-next. Replay the same seed with the legacy metadata prefix.
-                write_glm5_next_model(model, arch)
+                write_glm5_next_model(model, "glm5next", CASES[arch].get("moe", False))
             vocab = np.fromfile(reference, dtype="<i4", count=1)[0]
             logits = np.fromfile(reference, dtype="<f4", offset=4).reshape(-1, vocab)
             if CASES[arch].get("d2t"):

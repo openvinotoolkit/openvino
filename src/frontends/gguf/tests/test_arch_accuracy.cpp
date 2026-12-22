@@ -3250,7 +3250,7 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const bool legacy_hadamard = std::string(GetParam()) == "qwen3next-legacy-hadamard";
     // Keeps the exact llama.cpp attention soft cap, which the default adaptation drops.
     const bool exact_soft_cap = std::string(GetParam()) == "gemma2-exact-softcap";
-    const bool glm5_next = std::string(GetParam()) == "glm5-next" || std::string(GetParam()) == "glm5next";
+    const bool glm5_next = std::string(GetParam()).find("glm5") == 0;
     const bool bundled_only = legacy_hadamard || exact_soft_cap || glm5_next;
     const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : exact_soft_cap ? "gemma2" : GetParam();
     const bool inkling = std::string(GetParam()).find("inkling2") == 0;
@@ -3572,6 +3572,8 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                          GGUFArchitectureAccuracy,
                          ::testing::Values("glm5-next",
                                            "glm5next",
+                                           "glm5-next-moe",
+                                           "glm5next-moe",
                                            "inkling2",
                                            "inkling2-loop",
                                            "inkling2-loop-varying",
