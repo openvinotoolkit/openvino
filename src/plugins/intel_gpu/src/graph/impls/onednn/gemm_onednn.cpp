@@ -532,6 +532,10 @@ public:
             return std::make_unique<gemm_onednn>(engine);
         }
 
+        // Dynamic node attributes may not yet use the plugin-managed scratchpad.
+        if (is_dynamic && attr->get_scratchpad_mode() != dnnl::scratchpad_mode::user) {
+            attr->set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        }
         auto prim_desc = get_gemm_primitive_descriptor(impl_params, *attr);
 
         return std::make_unique<gemm_onednn>(engine, config, attr, *prim_desc);

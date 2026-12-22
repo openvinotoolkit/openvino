@@ -25,6 +25,7 @@
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include "graph/impls/onednn/gemm_onednn.hpp"
+#include "graph/impls/onednn/primitive_onednn_base.h"
 #endif
 
 #include <cstddef>
@@ -2086,6 +2087,70 @@ TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape) {
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
+TEST_F(gemm_gpu_tests, dynamic_onednn_concurrent_scratchpad) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    constexpr size_t m = 64, k = 128, n = 128;
+    const layout dynamic_input{ov::PartialShape{1, 1, ov::Dimension(1, 128), k}, data_types::f16, format::bfyx};
+    const layout input_layout_value{ov::PartialShape{1, 1, m, k}, data_types::f16, format::bfyx};
+    const layout weights_layout{ov::PartialShape{1, 1, k, n}, data_types::f16, format::bfyx};
+    topology topology(input_layout("input", dynamic_input),
+                      input_layout("weights", weights_layout),
+                      gemm("gemm", {input_info("input"), input_info("weights")},
+                           data_types::f16, false, false, 1.f, 0.f, 4, 4));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
+    auto prog = program::build_program(engine, topology, config);
+    cldnn::network network0(prog, 0);
+    cldnn::network network1(prog, 1);
+    auto input0 = engine.allocate_memory(input_layout_value);
+    auto input1 = engine.allocate_memory(input_layout_value);
+    auto weights = engine.allocate_memory(weights_layout);
+    set_values(input0, std::vector<ov::float16>(m * k, ov::float16(1.f)));
+    set_values(input1, std::vector<ov::float16>(m * k, ov::float16(2.f)));
+    set_values(weights, std::vector<ov::float16>(k * n, ov::float16(1.f)));
+    network0.set_input_data("input", input0);
+    network1.set_input_data("input", input1);
+    network0.set_input_data("weights", weights);
+    network1.set_input_data("weights", weights);
+
+    for (size_t iteration = 0; iteration < 10; ++iteration) {
+        auto outputs0 = network0.execute();
+        auto outputs1 = network1.execute();
+        auto output0 = outputs0.at("gemm").get_memory();
+        auto output1 = outputs1.at("gemm").get_memory();
+        for (auto* network : {&network0, &network1}) {
+            auto* impl = network->get_primitive("gemm")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+            ASSERT_EQ(impl->m_manager->get_shape_type(), shape_types::dynamic_shape);
+            auto* onednn_impl = dynamic_cast<onednn::typed_primitive_onednn_impl<gemm>*>(impl);
+            ASSERT_NE(onednn_impl, nullptr);
+            EXPECT_EQ(onednn_impl->_pd.get_primitive_attr().get_scratchpad_mode(), dnnl::scratchpad_mode::user);
+        }
+        const auto& scratchpad0 = network0.get_primitive("gemm")->get_intermediates_memories();
+        const auto& scratchpad1 = network1.get_primitive("gemm")->get_intermediates_memories();
+        ASSERT_EQ(scratchpad0.size(), scratchpad1.size());
+        if (!scratchpad0.empty()) {
+            EXPECT_NE(scratchpad0[0]->buffer_ptr(), scratchpad1[0]->buffer_ptr());
+        }
+        mem_lock<ov::float16, mem_lock_type::read> result0(output0, network0.get_stream());
+        mem_lock<ov::float16, mem_lock_type::read> result1(output1, network1.get_stream());
+        ASSERT_EQ(result0.size(), m * n);
+        ASSERT_EQ(result1.size(), m * n);
+        for (size_t i = 0; i < m * n; ++i) {
+            EXPECT_FLOAT_EQ(static_cast<float>(result0[i]), static_cast<float>(k));
+            EXPECT_FLOAT_EQ(static_cast<float>(result1[i]), static_cast<float>(2 * k));
+        }
+    }
+}
+
 TEST_F(gemm_gpu_tests, dynamic_onednn_rejects_static_params) {
     auto& engine = get_test_engine();
     const auto& info = engine.get_device_info();
