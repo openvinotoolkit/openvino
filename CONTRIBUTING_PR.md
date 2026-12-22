@@ -19,10 +19,11 @@ git log --oneline -S "<function or class name>" upstream/master
 ```
 
 In the `git` commands in this file, `upstream` is the remote that points to
-`openvinotoolkit/openvino`. A clone of your fork has only `origin`; add it with
+`openvinotoolkit/openvino`. If it is missing (a clone of your fork has only
+`origin`), add it:
 `git remote add upstream https://github.com/openvinotoolkit/openvino.git`.
-Run `git fetch upstream` first, and run the `git` history checks only if it
-succeeds; otherwise report them as skipped.
+Then run `git fetch upstream`. If the fetch fails, do not run the `git` history
+checks and report them as skipped.
 
 * If an open or draft PR already addresses the same problem, do not open
   another one. Review, test, or comment on the existing PR instead.
