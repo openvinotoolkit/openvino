@@ -495,12 +495,16 @@ TEST_F(BagelCompiledModelTest, MaxLmVariantsEvictsLeastRecentlyUsed) {
 
 TEST_F(BagelCompiledModelTest, MaskFoldingNeedsSeveralGenerationTokens) {
     RecordingFactory recorder;
-    const auto enabled = create_compiled_model(make_lm_model(), {{"NPUW_BAGEL_FOLD_MASK", "YES"}}, recorder);
+    const auto enabled = create_compiled_model(make_lm_model(), {{"NPUW_BAGEL_FOLD_MASK", true}}, recorder);
     EXPECT_FALSE(enabled->folds_mask(1));
     EXPECT_TRUE(enabled->folds_mask(2));
 
-    const auto disabled = create_compiled_model(make_lm_model(), {{"NPUW_BAGEL_FOLD_MASK", "NO"}}, recorder);
+    const auto disabled =
+        create_compiled_model(make_lm_model(),
+                              {{"NPUW_BAGEL_FOLD_MASK", false}, {"NPUW_BAGEL_MAX_LM_VARIANTS", uint64_t{4}}},
+                              recorder);
     EXPECT_FALSE(disabled->folds_mask(2));
+    EXPECT_EQ(disabled->max_lm_variants(), 4u);
 }
 
 // The attention model compiled twice: with the mask as an SDPA input, and with the mask folded into Q.K^T

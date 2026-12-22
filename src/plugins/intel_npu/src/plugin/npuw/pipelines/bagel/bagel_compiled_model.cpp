@@ -6,32 +6,22 @@
 
 #include <algorithm>
 #include <charconv>
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <sstream>
-#include <unordered_set>
 
 #include "bagel_infer_request.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "npuw/llm_compiled_model_utils.hpp"
 #include "npuw/logging.hpp"
 #include "npuw/util.hpp"
-#include "openvino/core/graph_util.hpp"
-#include "openvino/core/rt_info.hpp"
-#include "openvino/op/broadcast.hpp"
-#include "openvino/op/clamp.hpp"
-#include "openvino/op/concat.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/scaled_dot_product_attention.hpp"
-#include "openvino/op/scatter_elements_update.hpp"
-#include "openvino/op/scatter_update.hpp"
-#include "openvino/op/slice.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "transformations/convert_index_copy_to_scatter_update.hpp"
+#include "transformations/fold_key_padding_mask.hpp"
+#include "transformations/output_new_kv_only.hpp"
+#include "transformations/remove_result_by_name.hpp"
 
 namespace {
 
@@ -39,29 +29,9 @@ bool is_bagel_key(const std::string& key) {
     return key.rfind("NPUW_BAGEL", 0) == 0;
 }
 
-std::map<std::string, std::string> to_string_map(const ov::AnyMap& params) {
-    std::map<std::string, std::string> result;
-    for (const auto& [key, value] : params) {
-        if (value.is<bool>()) {
-            result.emplace(key, value.as<bool>() ? "YES" : "NO");
-        } else if (value.is<uint64_t>()) {
-            result.emplace(key, std::to_string(value.as<uint64_t>()));
-        } else if (value.is<int64_t>()) {
-            result.emplace(key, std::to_string(value.as<int64_t>()));
-        } else if (value.is<uint32_t>()) {
-            result.emplace(key, std::to_string(value.as<uint32_t>()));
-        } else if (value.is<int32_t>()) {
-            result.emplace(key, std::to_string(value.as<int32_t>()));
-        } else {
-            result.emplace(key, value.as<std::string>());
-        }
-    }
-    return result;
-}
-
-std::vector<std::size_t> parse_buckets(const std::string& csv, const char* option, bool allow_empty = false) {
+std::vector<std::size_t> parse_buckets(const std::string& buckets_str, const char* option, bool allow_empty = false) {
     std::vector<std::size_t> buckets;
-    std::stringstream ss(csv);
+    std::stringstream ss(buckets_str);
     std::string item;
     while (std::getline(ss, item, ',')) {
         const auto first = item.find_first_not_of(' ');
@@ -80,227 +50,14 @@ std::vector<std::size_t> parse_buckets(const std::string& csv, const char* optio
                         " sizes must be positive integers, got '",
                         item,
                         "' in '",
-                        csv,
+                        buckets_str,
                         "'");
         buckets.push_back(static_cast<std::size_t>(value));
     }
-    OPENVINO_ASSERT(allow_empty || !buckets.empty(), option, " must list at least one size, got '", csv, "'");
+    OPENVINO_ASSERT(allow_empty || !buckets.empty(), option, " must list at least one size, got '", buckets_str, "'");
     std::sort(buckets.begin(), buckets.end());
     buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
     return buckets;
-}
-
-// index_copy is exported as ScatterElementsUpdate(data, Broadcast(index[K], axes_mapping = {0}), updates, axis = 0):
-// a copy of whole rows, which ScatterUpdate does row-wise instead of element-wise. Returns the rewritten count
-std::size_t convert_index_copy_to_scatter_update(const std::shared_ptr<ov::Model>& model) {
-    std::size_t count = 0;
-    for (const auto& node : model->get_ordered_ops()) {
-        const auto seu = ov::as_type_ptr<ov::op::v12::ScatterElementsUpdate>(node);
-        if (!seu || seu->get_reduction() != ov::op::v12::ScatterElementsUpdate::Reduction::NONE) {
-            continue;
-        }
-        const auto axis = ov::as_type_ptr<ov::op::v0::Constant>(seu->get_input_node_shared_ptr(3));
-        const auto bcast = ov::as_type_ptr<ov::op::v1::Broadcast>(seu->get_input_node_shared_ptr(1));
-        if (!axis || axis->cast_vector<int64_t>() != std::vector<int64_t>{0} || !bcast ||
-            bcast->get_broadcast_spec().m_type != ov::op::AutoBroadcastType::NONE) {
-            continue;
-        }
-        const auto axes = ov::as_type_ptr<ov::op::v0::Constant>(bcast->get_input_node_shared_ptr(2));
-        const auto index = bcast->input_value(0);
-        const auto& data_shape = seu->get_input_partial_shape(0);
-        if (!axes || axes->cast_vector<int64_t>() != std::vector<int64_t>{0} || index.get_partial_shape().rank() != 1 ||
-            data_shape.rank().is_dynamic() || data_shape.size() < 2) {
-            continue;
-        }
-        // Explicit Broadcast may expand a singleton index to several rows, which ScatterUpdate can't express:
-        // only rewrite once the index provably holds one entry per update row
-        const auto& updates_shape = seu->get_input_partial_shape(2);
-        const auto& index_len = index.get_partial_shape()[0];
-        if (updates_shape.rank() != data_shape.rank() || index_len.is_dynamic() || updates_shape[0].is_dynamic() ||
-            index_len != updates_shape[0] ||
-            !std::equal(data_shape.begin() + 1, data_shape.end(), updates_shape.begin() + 1)) {
-            continue;
-        }
-
-        // Rows are flattened to 2D so every rank maps to the same [N, M] row scatter
-        std::vector<int64_t> row_shape{0};
-        std::vector<int64_t> full_shape{0};
-        int64_t row = 1;
-        for (std::size_t d = 1; d < data_shape.size(); ++d) {
-            if (data_shape[d].is_dynamic()) {
-                row = -1;
-                break;
-            }
-            row *= data_shape[d].get_length();
-            full_shape.push_back(data_shape[d].get_length());
-        }
-        if (row < 0) {
-            continue;
-        }
-        row_shape.push_back(row);
-        const auto flat = [&](const ov::Output<ov::Node>& value, const std::vector<int64_t>& shape) {
-            const auto target = ov::op::v0::Constant::create(ov::element::i64, {shape.size()}, shape);
-            return std::make_shared<ov::op::v1::Reshape>(value, target, true)->output(0);
-        };
-        const auto zero = ov::op::v0::Constant::create(ov::element::i64, {}, {0});
-        const auto scatter = std::make_shared<ov::op::v3::ScatterUpdate>(flat(seu->input_value(0), row_shape),
-                                                                         index,
-                                                                         flat(seu->input_value(2), row_shape),
-                                                                         zero);
-        const auto result = flat(scatter, full_shape).get_node_shared_ptr();
-        result->set_friendly_name(seu->get_friendly_name());
-        ov::copy_runtime_info(
-            seu,
-            {scatter->get_input_node_shared_ptr(0), scatter->get_input_node_shared_ptr(2), scatter, result});
-        ov::replace_node(seu, result);
-        ++count;
-    }
-    return count;
-}
-
-// Half of the fp16 maximum: the largest magnitude of the mask term added to Q.K^T inside the folded attention
-constexpr double kMaxFoldedTerm = 32752.0;
-
-// Q' = [Q * sqrt((E+1)/E) | 1], K' = [K | clamp(mask row) * sqrt(E+1)] adds the mask inside Q.K^T: SDPA without a scale
-// input divides by sqrt(E+1), which turns the Q scale into the original 1 / sqrt(E) and the mask column into the
-// original additive mask. Exact for masks accepted by mask_can_be_folded(), which the request checks per call
-std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
-    if (!ov::npuw::util::has_input(model, "attention_mask")) {
-        return 0;
-    }
-    const auto attn_mask = model->input("attention_mask");
-    std::size_t count = 0;
-    for (const auto& node : model->get_ordered_ops()) {
-        const auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node);
-        if (!sdpa || sdpa->get_input_size() != 4 || sdpa->get_causal()) {
-            continue;
-        }
-        const auto q = sdpa->input_value(0);
-        const auto k = sdpa->input_value(1);
-        const auto mask = sdpa->input_value(3);
-        // Runtime checks apply only to the external attention mask.
-        if (mask != attn_mask) {
-            continue;
-        }
-        const auto& qps = q.get_partial_shape();
-        const auto& kps = k.get_partial_shape();
-        const auto& mps = mask.get_partial_shape();
-        if (!qps.is_static() || !kps.is_static() || !mps.is_static() || qps.size() != 4 || kps.size() != 4 ||
-            mps.size() != 4 || !mask.get_element_type().is_real()) {
-            continue;
-        }
-        const auto qs = qps.to_shape();
-        const auto ks = kps.to_shape();
-        const auto ms = mps.to_shape();
-        if (ms[0] != 1 || ms[1] != 1 || ms[3] != ks[2] || qs[3] == 0) {
-            continue;
-        }
-
-        const auto i64_const = [](const std::vector<std::size_t>& v) {
-            return ov::op::v0::Constant::create(ov::element::i64, {v.size()}, v);
-        };
-        const auto E = qs[3];
-        const auto S = ks[2];
-        const auto sdpa_scale = std::sqrt(double(E + 1));
-        if (ov::npuw::bagel::kFoldedMaskBiasLimit * sdpa_scale > kMaxFoldedTerm) {
-            continue;  // the scaled bias column would not fit fp16, the attention keeps its mask input
-        }
-        const auto q_type = q.get_element_type();
-        const auto k_type = k.get_element_type();
-        // Enlarging narrow floats such as fp16 Q by sqrt((E + 1) / E) > 1 can overflow finite values near the
-        // type maximum to infinity (e.g. 65504 * 1.00390625), turning zero keys into NaN in Q.K^T. Keep the
-        // unfolded SDPA when Q or K is narrower than f32.
-        if (!q_type.is_real() || !k_type.is_real() || q_type.bitwidth() < 32 || k_type.bitwidth() < 32) {
-            continue;
-        }
-
-        const auto q_scale = ov::op::v0::Constant::create(q_type, {}, {sdpa_scale / std::sqrt(double(E))});
-        const auto q_scaled = std::make_shared<ov::op::v1::Multiply>(q, q_scale);
-        const auto ones = ov::op::v0::Constant::create(q_type, {qs[0], qs[1], qs[2], 1}, {1});
-        const auto q_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{q_scaled, ones}, 3);
-
-        const auto row = std::make_shared<ov::op::v8::Slice>(mask,
-                                                             i64_const({0, 0, 0, 0}),
-                                                             i64_const({1, 1, 1, S}),
-                                                             i64_const({1, 1, 1, 1}));
-        ov::Output<ov::Node> column = std::make_shared<ov::op::v1::Reshape>(row, i64_const({1, 1, S, 1}), false);
-        ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
-        if (mask.get_element_type() != k_type) {
-            column = std::make_shared<ov::op::v0::Convert>(column, k_type);
-            ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
-        }
-        // The column is multiplied by sqrt(E + 1) to undo SDPA's scale. It is clamped first so that the product stays
-        // within fp16 range; mask_can_be_folded() only admits masks the clamp leaves unchanged
-        const auto limit = ov::npuw::bagel::kFoldedMaskBiasLimit;
-        column = std::make_shared<ov::op::v0::Clamp>(column, -limit, limit);
-        ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
-        column = std::make_shared<ov::op::v1::Multiply>(column, ov::op::v0::Constant::create(k_type, {}, {sdpa_scale}));
-        const auto column_b = std::make_shared<ov::op::v3::Broadcast>(column, i64_const({ks[0], ks[1], S, 1}));
-        const auto k_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{k, column_b}, 3);
-
-        const auto folded =
-            std::make_shared<ov::op::v13::ScaledDotProductAttention>(q_new, k_new, sdpa->input_value(2), false);
-        folded->set_friendly_name(sdpa->get_friendly_name());
-        ov::copy_runtime_info(sdpa,
-                              {q_scaled, ones, q_new, row, column.get_node_shared_ptr(), column_b, k_new, folded});
-        ov::replace_node(sdpa, folded);
-        ++count;
-    }
-    return count;
-}
-
-std::size_t output_new_kv_only(const std::shared_ptr<ov::Model>& model) {
-    std::size_t count = 0;
-    for (const auto& result : model->get_results()) {
-        auto out = result->input_value(0);
-        if (!ov::npuw::bagel::port_has_prefix(out, "present.")) {
-            continue;
-        }
-        const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(out.get_node_shared_ptr());
-        if (!concat || concat->get_input_size() != 2) {
-            continue;
-        }
-        const auto& rank = concat->get_output_partial_shape(0).rank();
-        if (rank.is_dynamic() || rank.get_length() != 4) {
-            continue;
-        }
-        const auto axis = concat->get_axis() < 0 ? concat->get_axis() + 4 : concat->get_axis();
-        if (axis != 2) {
-            continue;
-        }
-        const auto past = concat->input_value(0);
-        if (!ov::as_type_ptr<ov::op::v0::Parameter>(past.get_node_shared_ptr()) ||
-            !ov::npuw::bagel::port_has_prefix(past, "past_key_values.")) {
-            continue;
-        }
-        auto new_kv = concat->input_value(1);
-        if (ov::npuw::bagel::port_has_prefix(new_kv, "present.")) {
-            continue;
-        }
-        std::unordered_set<std::string> moved_names;
-        std::unordered_set<std::string> kept_names;
-        bool suffix_matches = true;
-        for (const auto& name : out.get_names()) {
-            if (name.rfind("present.", 0) == 0) {
-                if (!ov::npuw::bagel::port_has_name(past, "past_key_values." + name.substr(8))) {
-                    suffix_matches = false;
-                    break;
-                }
-                moved_names.insert(name);
-            } else {
-                kept_names.insert(name);
-            }
-        }
-        if (!suffix_matches || moved_names.empty()) {
-            continue;
-        }
-        out.get_tensor().set_names(kept_names);
-        new_kv.get_tensor().add_names(moved_names);
-        result->input(0).replace_source_output(new_kv);
-        result->validate_and_infer_types();
-        ++count;
-    }
-    return count;
 }
 
 std::size_t pick_bucket(const std::vector<std::size_t>& buckets, std::size_t n, const char* what) {
@@ -376,7 +133,9 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
     }
     m_inner_props.insert(defaults.begin(), defaults.end());
     m_cfg.parseEnvVars();
-    m_cfg.update(to_string_map(bagel_props));
+    for (const auto& [key, value] : bagel_props) {
+        m_cfg.update(key, value);
+    }
     m_seq_buckets = parse_buckets(m_cfg.get<::intel_npu::NPUW_BAGEL_SEQ_BUCKETS>(), "NPUW_BAGEL_SEQ_BUCKETS", true);
     if (m_seq_buckets.empty()) {
         m_decode_seq_bucket = 2;
@@ -420,28 +179,21 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::compile_variant(
     bool fold_mask) const {
     auto model = m_model->clone();
     model->reshape(shapes);
+
+    ov::pass::Manager manager("NPUW:Bagel:" + tag);
     if (m_mode == Mode::LANGUAGE_MODEL) {
         // Done on the static variant: only there can the index length be matched against the update rows
-        const auto converted = convert_index_copy_to_scatter_update(model);
-        LOG_INFO("BagelCompiledModel: converted " << converted << " index_copy ScatterElementsUpdate ops of variant "
-                                                  << tag << " to ScatterUpdate");
-        const auto trimmed = output_new_kv_only(model);
-        LOG_INFO("BagelCompiledModel: trimmed " << trimmed << " present KV outputs of variant " << tag
-                                                << " to new tokens only");
+        manager.register_pass<bagel::ConvertIndexCopyToScatterUpdate>();
+        manager.register_pass<bagel::OutputNewKVOnly>();
     }
     if (fold_mask) {
-        const auto folded = fold_key_padding_mask(model);
-        LOG_INFO("BagelCompiledModel: folded the attention mask into " << folded << " SDPA ops of variant " << tag);
+        manager.register_pass<bagel::FoldKeyPaddingMask>();
     }
     if (drop_logits) {
-        const auto results = model->get_results();
-        const auto logits = std::find_if(results.begin(), results.end(), [](const auto& result) {
-            return result->input_value(0).get_names().count("logits") > 0;
-        });
-        if (logits != results.end()) {
-            model->remove_result(*logits);
-        }
+        manager.register_pass<bagel::RemoveResultByName>("logits");
     }
+    manager.run_passes(model);
+
     LOG_INFO("BagelCompiledModel: compiling " << m_model->get_friendly_name() << " variant " << tag);
     return ov::SoPtr<ov::ICompiledModel>(m_compiled_model_factory(model, get_plugin(), m_inner_props), nullptr);
 }
