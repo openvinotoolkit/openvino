@@ -31,8 +31,9 @@ Here is the simplest example of PyTorch model conversion using a model from ``to
 * ``torch.export.ExportedProgram``
 
 When using ``torch.nn.Module`` as an input model, ``openvino.convert_model`` often requires the
-``example_input`` parameter to be specified. Internally, it triggers the model tracing during
-the model conversion process, using the capabilities  of the ``torch.jit.trace`` function.
+``example_input`` parameter to be specified. Internally, ``example_input`` is passed to the
+selected capture backend: ``torch.export`` (the default on PyTorch >= 2.16, or when ``dynamo=True``
+is set on PyTorch >= 2.6) or ``torch.jit.trace`` for TorchScript tracing on PyTorch < 2.16.
 
 The use of ``example_input`` can lead to a better quality OpenVINO model in terms of correctness
 and performance compared to converting the same original model without specifying
