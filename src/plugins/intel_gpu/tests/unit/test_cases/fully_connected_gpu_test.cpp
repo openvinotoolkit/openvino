@@ -11457,5 +11457,80 @@ TEST(fully_connected_compressed_f16_zp_fusion, quantize_after_flagged_fc_is_not_
         }
     }
 }
+
+// The deterministic attribute is requested only for f32 data: an f16 oneDNN FC keeps the default implementations in every mode,
+// and its result still matches the reference (also after a model cache export/import).
+TEST(fully_connected_onednn_gpu, f16_data_keeps_default_onednn_attributes) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN fully_connected requires a device with immad";
+
+    const int64_t m = 4, k = 8192, n = 64;
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto x = rg.generate_random_1d<ov::float16>(m * k, -1.0f, 1.0f, 1 << 8);
+    auto w = rg.generate_random_1d<ov::float16>(n * k, -1.0f, 1.0f, 1 << 8);
+    auto input_mem = engine.allocate_memory({{m, k}, data_types::f16, format::bfyx});
+    auto weights_mem = engine.allocate_memory({{n, k}, data_types::f16, format::bfyx});
+    set_values(input_mem, x);
+    set_values(weights_mem, w);
+
+    // Reference in double of the f16 values; the f16 output rounding (2^-11 relative) dominates the f32 accumulation error
+    std::vector<double> ref(m * n), tol(m * n);
+    for (int64_t i = 0; i < m; ++i) {
+        for (int64_t j = 0; j < n; ++j) {
+            double sum = 0.0, abs_sum = 0.0;
+            for (int64_t kk = 0; kk < k; ++kk) {
+                const double p = static_cast<double>(static_cast<float>(x[i * k + kk])) * static_cast<float>(w[j * k + kk]);
+                sum += p;
+                abs_sum += std::abs(p);
+            }
+            ref[i * n + j] = sum;
+            tol[i * n + j] = std::abs(sum) * std::pow(2.0, -10) + std::sqrt(static_cast<double>(k)) * std::numeric_limits<float>::epsilon() * abs_sum;
+        }
+    }
+
+    const std::vector<ov::AnyMap> cases = {
+        {},
+        {ov::hint::inference_precision(ov::element::f32)},
+        {ov::hint::inference_precision(ov::element::dynamic)},
+        {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)},
+        {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::inference_precision(ov::element::f16)},
+    };
+    for (size_t c = 0; c < cases.size(); ++c) {
+        for (const bool is_dynamic : {false, true}) {
+            for (const bool is_caching_test : {false, true}) {
+                SCOPED_TRACE("case " + std::to_string(c) + (is_dynamic ? " dynamic" : " static") + (is_caching_test ? " cached" : ""));
+                const auto in_shape = is_dynamic ? ov::PartialShape{-1, k} : ov::PartialShape{m, k};
+                topology topology(input_layout("input", layout{in_shape, data_types::f16, format::bfyx}),
+                                  data("weights", weights_mem),
+                                  fully_connected("fc", input_info("input"), "weights"));
+
+                auto config = get_test_default_config(engine);
+                config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+                config.set_property(ov::intel_gpu::optimize_data(true));
+                config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::bfyx, "", impl_types::onednn}}}));
+                config.set_user_property(cases[c]);
+
+                auto net = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+                net->set_input_data("input", input_mem);
+                if (is_dynamic) {
+                    net->execute();
+                    net->get_program()->get_compilation_context().wait_all();
+                }
+                auto outputs = net->execute();
+                cldnn::mem_lock<ov::float16> out(outputs.at("fc").get_memory(), get_test_stream());
+                ASSERT_GE(out.size(), static_cast<size_t>(m * n));
+
+                auto* impl = dynamic_cast<cldnn::onednn::typed_primitive_onednn_impl<cldnn::fully_connected>*>(net->get_primitive("fc")->get_impl());
+                ASSERT_NE(impl, nullptr) << "fc is not a oneDNN primitive implementation";
+                ASSERT_NE(impl->_attrs, nullptr);
+                EXPECT_FALSE(impl->_attrs->get_deterministic());
+
+                for (int64_t i = 0; i < m * n; ++i)
+                    ASSERT_NEAR(static_cast<float>(out[i]), ref[i], tol[i]) << "at (" << i / n << ", " << i % n << ")";
+            }
+        }
+    }
+}
 }  // namespace
 #endif

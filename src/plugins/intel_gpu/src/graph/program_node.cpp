@@ -1841,10 +1841,16 @@ bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
     return true;
 }
 
-// By default oneDNN may select implementations that accumulate with atomics (e.g. k-parallel GEMM),
-// so the result changes from run to run. When accuracy is prioritized, request deterministic ones.
-// Inference precision dynamic keeps the model's precision, as ACCURACY mode does.
-static void set_onednn_deterministic_mode(dnnl::primitive_attr& attrs, const ExecutionConfig& config) {
+// By default oneDNN may select implementations that accumulate with atomics (e.g. k-parallel GEMM of an f32 FullyConnected
+// with few rows), so the result changes from run to run. When accuracy is prioritized, request deterministic ones.
+// Only f32 matmul-like nodes are affected: other primitives (e.g. convolution) and f16 data keep the default implementations,
+// as the deterministic ones can be slower. Inference precision dynamic keeps the model's precision, as ACCURACY mode does.
+static void set_onednn_deterministic_mode(dnnl::primitive_attr& attrs, const program_node& node) {
+    if (!node.is_type<fully_connected>() && !node.is_type<gemm>())
+        return;
+    if (node.get_input_layout(0).data_type != ov::element::f32)
+        return;
+    const auto& config = node.get_config();
     const auto precision = config.get_inference_precision();
     if (precision == ov::element::f32 || precision == ov::element::dynamic || config.get_execution_mode() == ov::hint::ExecutionMode::ACCURACY) {
         attrs.set_deterministic(true);
@@ -1866,7 +1872,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
         attrs->set_scratchpad_mode(dnnl::scratchpad_mode::user);
     }
 
-    set_onednn_deterministic_mode(*attrs, get_config());
+    set_onednn_deterministic_mode(*attrs, *this);
 
     const auto& get_input_layout = [&](int32_t idx) -> cldnn::layout {
         if (impl_params != nullptr) {
@@ -2291,7 +2297,7 @@ void program_node::init_onednn_primitive_attributes() {
         create_onednn_primitive_attributes(cldnn_post_ops, attrs, fused_ops, nullptr);
     } else {
         // Shape-agnostic oneDNN impls of a dynamic node are built from these attributes
-        set_onednn_deterministic_mode(*attrs, get_config());
+        set_onednn_deterministic_mode(*attrs, *this);
     }
 
     add_onednn_fused_primitives(fused_ops);
