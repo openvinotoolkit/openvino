@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -108,9 +109,14 @@ using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
                             GgufWeightTable,
                             std::vector<std::shared_ptr<ov::MappedMemory>>>;
 
+// Q3_K embedding tables keep centered i4 codes because plugins have no u3 Gather.
+inline bool q3_k_keeps_i4(const std::string& name) {
+    return name.find("token_embd") != std::string::npos;
+}
+
 // Fill pre-allocated weights and f16 scales from a symmetric GGUF tensor
-// (Q8_0/Q8_1/Q5_0/Q6_K: i8 weights; Q4_0/Q3_K: i4 weights; Q1_0: u1 weights).
-// Integer weights are centered during unpacking; Q1_0 keeps binary codes and applies 2 * bit - 1 in the graph.
+// (Q8_0/Q8_1/Q5_0/Q6_K: i8 weights; Q4_0: i4 weights; Q3_K: u3 or i4 codes; Q1_0: u1 codes).
+// Q1_0 and Q3_K apply their code offsets in the graph; other weights are centered during unpacking.
 void gguf_fill_sym(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& scales);
 
 // Fill pre-allocated weights, f16 scales, and integer zero-points from an asymmetric GGUF
@@ -150,7 +156,10 @@ void dequant_row_q6_k_f32_for_test(const uint8_t* row, size_t cols, float* y);
 
 struct WeightTensors;
 
-WeightTensors allocate_gguf_weight(const GgufWeight& source, const ov::Shape& shape);
+using WeightTensorAllocator = std::function<ov::Tensor(const ov::element::Type&, const ov::Shape&)>;
+WeightTensors allocate_gguf_weight(const GgufWeight& source,
+                                   const ov::Shape& shape,
+                                   const WeightTensorAllocator& allocator = {});
 void unpack_gguf_weight_into(const GgufWeight& source, WeightTensors& destination);
 WeightTensors unpack_gguf_weight(const GgufWeight& source);
 bool gguf_column_groups_are_aligned(const GgufWeight& source, const std::vector<int64_t>& columns);

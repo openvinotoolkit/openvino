@@ -28,6 +28,9 @@
 #    include "cpu/x64/cpu_isa_traits.hpp"
 #    include "onednn/dnnl.h"
 #endif
+#if defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#endif
 
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
@@ -66,6 +69,10 @@
 #include "utils/cpu_utils.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
+
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/common/common_utils.hpp"
+#endif
 
 // WA for xbyak.h
 #ifdef _WIN32
@@ -865,7 +872,8 @@ void GraphOptimizer::MergeConvertAndEltwise(Graph& graph) {
             graph.CreateEdge(parent, child, inNum, outNum);
         }
 
-        childNode->setOriginalInputPrecisionAtPort(0, parentNode->getOriginalInputPrecisionAtPort(0));
+        childNode->setOriginalInputPrecisionAtPort(edge->getOutputNum(),
+                                                   parentNode->getOriginalInputPrecisionAtPort(0));
         childNode->addOriginalLayer(parentNode->getOriginalLayers());
         graph.DropNode(parentNode);
     }
@@ -948,12 +956,121 @@ void GraphOptimizer::FuseFCAndTransposeOnWeights(Graph& graph) {
 }
 
 void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
-    const auto& graphNodes = graph.GetNodes();
-// zero points fusing is skipped on ARM platforms because oneDNN is not involved into int8 convolution inference
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
-    return;
+    FuseConvolutionAndZeroPointsARM(graph);
+#elif defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+    FuseConvolutionAndZeroPointsX64(graph);
 #endif
+}
 
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+namespace {
+
+bool supportsArm64Int8ZeroPointFusion([[maybe_unused]] const std::shared_ptr<Convolution>& conv,
+                                      [[maybe_unused]] const NodePtr& dataParent) {
+#    if defined(OPENVINO_ARCH_ARM64)
+    if (conv->getAlgorithm() != Algorithm::ConvolutionCommon || conv->isDynamicNode() ||
+        conv->getParentEdges().size() != 2) {
+        return false;
+    }
+    return aarch64::Int8ConvolutionExecutor::supportsZeroPointFusion(
+        dataParent->getOriginalInputPrecisionAtPort(0),
+        dataParent->getOriginalOutputPrecisionAtPort(0),
+        conv->getOriginalInputPrecisionAtPort(1),
+        conv->getParentEdgeAt(1)->getParent()->isConstant(),
+        conv->getOriginalOutputPrecisionAtPort(0),
+        conv->getInputShapeAtPort(0).getStaticDims(),
+        conv->getInputShapeAtPort(1).getStaticDims(),
+        conv->getOutputShapeAtPort(0).getStaticDims(),
+        conv->getStride(),
+        conv->getDilation(),
+        conv->getPaddingL(),
+        conv->getPaddingR());
+#    else
+    return false;
+#    endif
+}
+
+}  // namespace
+
+void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
+    const auto& graphNodes = graph.GetNodes();
+    const auto supportsAcl = [](const NodePtr& conv, const NodePtr& dataParent) {
+        // compare precision of Fakequantize output and real activation output to prevent u8->i8 case
+        // current ACL has no low-precision with f32 output (ACLConvolutionExecutor::supports has isQuantizedI8DstF32
+        // but no u8 equivalent)
+        NodePtr current = conv;
+        for (int hop = 0; hop < 3; hop++) {
+            if (current->getChildEdges().size() != 1) {
+                break;
+            }
+            current = current->getChildEdgeAt(0)->getChild();
+            if (current->getType() == Type::FakeQuantize) {
+                if (current->getOriginalOutputPrecisionAtPort(0) != dataParent->getOriginalInputPrecisionAtPort(0)) {
+                    return false;
+                }
+                // Convolution::canFuse does not fuse a FakeQuantize whose output scale/shift cannot be folded into an
+                // ACL int8 destination, so the u8 convolution would not run on ACL and the zero point would be dropped.
+                const auto* fq = dynamic_cast<const FakeQuantize*>(current.get());
+                return fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
+            }
+        }
+        return false;
+    };
+
+    // Only the ACL and native ARM64 INT8 executors apply the scalar input zero point (and only for 4D non-grouped
+    // convolutions), so fusing into other convolutions would silently drop it.
+    for (const auto& node : graphNodes) {
+        const auto conv = std::dynamic_pointer_cast<Convolution>(node);
+        if (!conv || conv->getGroupNum() != 1 || conv->getInputShapeAtPort(0).getRank() != 4) {
+            continue;
+        }
+
+        CPU_GRAPH_OPTIMIZER_SCOPE(FuseConvolutionAndZeroPoints_ConvNode);
+        const auto dataParent = conv->getParentEdgeAt(0)->getParent();
+        if (dataParent->getType() != Type::Eltwise || dataParent->getAlgorithm() != Algorithm::EltwiseSubtract ||
+            !dataParent->getFusedWith().empty() || dataParent->getParentEdges().size() != 2 ||
+            dataParent->getChildEdges().size() != 1 ||
+            dataParent->getInputShapeAtPort(0) != dataParent->getOutputShapeAtPort(0)) {
+            continue;
+        }
+
+        const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
+        const bool supportsNativeArm64 =
+            conv->memoryFormatFilter.empty() && supportsArm64Int8ZeroPointFusion(conv, dataParent);
+        if (!supportsNativeArm64 && !supportsAcl(conv, dataParent)) {
+            continue;
+        }
+
+        const auto zpEdge = dataParent->getParentEdgeAt(1);
+        const auto zpNode = std::dynamic_pointer_cast<node::Input>(zpEdge->getParent());
+        if (!zpNode || !zpNode->isConstant() || zpNode->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
+            continue;
+        }
+        const auto memory = zpNode->getMemoryPtr();
+        OPENVINO_ASSERT(memory && memory->getData(), "zero point blob not allocated");
+        const auto count = dataParent->getInputShapeAtPort(1).getElementsCount();
+        const auto* zeroPoints = static_cast<const uint8_t*>(memory->getData());
+        if (count == 0 || !std::all_of(zeroPoints, zeroPoints + count, [zeroPoints](uint8_t zp) {
+                return zp == zeroPoints[0];
+            })) {
+            continue;
+        }
+
+        DEBUG_LOG("[GraphOptimizer(ARM)]:Eltwise Subtract Node ##",
+                  dataParent->getName(),
+                  " is optimized as zeropoint of Conv ##",
+                  conv->getName());
+        conv->initializeArmInputZeroPoint(zeroPoints[0]);
+        conv->setOriginalInputPrecisionAtPort(0, activationPrecision);
+        conv->addOriginalLayer(dataParent->getOriginalLayers());
+        graph.RemoveEdge(zpEdge);
+        graph.DropNode(dataParent);
+    }
+}
+#elif defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+void GraphOptimizer::FuseConvolutionAndZeroPointsX64(Graph& graph) {
+    const auto& graphNodes = graph.GetNodes();
     auto isSuitableConvNode = [](const NodePtr& node) {
         bool retVal = false;
         if (node->getType() == Type::Convolution) {
@@ -1131,6 +1248,7 @@ void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
         }
     }
 }
+#endif
 
 void GraphOptimizer::FuseFullyConnectedAndSimpleOperation(Graph& graph) {
     const auto& graphNodes = graph.GetNodes();
@@ -1423,6 +1541,15 @@ void GraphOptimizer::FuseConvolutionAndSimpleOperationThroughMaxPool(Graph& grap
 
 #if defined(OV_CPU_WITH_ACL)
         if (!parentNode->getFusedWith().empty()) {
+            parent++;
+            continue;
+        }
+#endif
+
+#if defined(OPENVINO_ARCH_ARM64)
+        if (const auto conv = std::dynamic_pointer_cast<Convolution>(parentNode);
+            conv && aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(conv->getOriginalInputPrecisionAtPort(0),
+                                                                              conv->getInputZeroPointsType())) {
             parent++;
             continue;
         }
