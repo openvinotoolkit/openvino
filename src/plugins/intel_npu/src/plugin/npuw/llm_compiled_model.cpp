@@ -1556,6 +1556,30 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                         kv_kache_storage_type,
                         " KV cache cannot be re-rotated when the LongRoPE mode changes. "
                         "Use an f16, f32, i8 or u8 KV cache for this model.");
+        // An integer cache is only re-rotatable through the scale and zero-point the NPUW
+        // KV-cache compression adds; a model that quantizes its own cache has none of them.
+        const auto& gen_inputs = generate_model_variants.front()->inputs();
+        const bool has_dq_key_scale = std::any_of(gen_inputs.begin(), gen_inputs.end(), [](const auto& in) {
+            return ov::npuw::util::isDQScaleOrZPKey(in.get_any_name());
+        });
+        for (const auto& in : gen_inputs) {
+            OPENVINO_ASSERT(!ov::npuw::util::isPastKeyParam(in.get_any_name()) ||
+                                !in.get_element_type().is_integral() || has_dq_key_scale,
+                            "NPUW: the ",
+                            in.get_element_type(),
+                            " past key input ",
+                            in.get_any_name(),
+                            " has no NPUW dynamic-quantization scale, so it cannot be re-rotated when the "
+                            "LongRoPE mode changes.");
+        }
+    } else {
+        OPENVINO_ASSERT(m_longrope_context_limit == 0u || m_longrope_context_limit >= m_kvcache_desc.total_size ||
+                            m_longrope_tables.rotary_ndims > 0,
+                        "NPUW: the model switches to its long LongRoPE factors at position ",
+                        m_longrope_context_limit,
+                        " but its RoPE tables were not extracted, so the cached keys cannot be re-rotated when the "
+                        "LongRoPE mode changes. "
+                        "Enable NPUW_LLM_CACHE_ROPE or keep the context at or below the LongRoPE limit.");
     }
 
     // Duplicate shared K/V broadcast chains in the prefill model so that each downstream

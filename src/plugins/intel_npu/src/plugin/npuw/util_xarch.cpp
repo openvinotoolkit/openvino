@@ -6,7 +6,11 @@
 #    include <immintrin.h>
 #endif
 
+#include <algorithm>
+#include <cmath>
 #include <openvino/core/parallel.hpp>
+#include <type_traits>
+#include <vector>
 
 #include "openvino/core/type/float16.hpp"
 #include "util.hpp"
@@ -2093,4 +2097,167 @@ void ov::npuw::util::XARCH::rerotate_f16_rows(uint16_t* plane,
             }
         }
     }
+}
+
+namespace {
+template <typename Q>
+void rerotate_quantized_rows(Q* plane,
+                             float* scale,
+                             Q* zp,
+                             size_t num_tokens,
+                             size_t rows_per_token,
+                             size_t head_dim,
+                             const float* delta_cos,
+                             const float* delta_sin,
+                             size_t half) {
+    constexpr bool is_u8 = std::is_same_v<Q, uint8_t>;
+    const float qmin = is_u8 ? 0.0f : -127.0f;
+    const float qmax = is_u8 ? 255.0f : 127.0f;
+    std::vector<float> row(head_dim);
+    float* x = row.data();
+    for (size_t t = 0; t < num_tokens; ++t) {
+        const float* dcos = delta_cos + t * half;
+        const float* dsin = delta_sin + t * half;
+        for (size_t r = 0; r < rows_per_token; ++r) {
+            const size_t idx = t * rows_per_token + r;
+            Q* q = plane + idx * head_dim;
+            const float s_old = scale[idx];
+            const float z_old = zp ? static_cast<float>(zp[idx]) : 0.0f;
+
+            size_t j = 0;
+#if defined(HAVE_AVX2)
+            const __m256 vs_old = _mm256_set1_ps(s_old);
+            const __m256 vz_old = _mm256_set1_ps(z_old);
+            for (; j + 8 <= head_dim; j += 8) {
+                const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + j));
+                const __m256i w = is_u8 ? _mm256_cvtepu8_epi32(b) : _mm256_cvtepi8_epi32(b);
+                _mm256_storeu_ps(x + j, _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(w), vz_old), vs_old));
+            }
+#endif
+            for (; j < head_dim; ++j) {
+                x[j] = (static_cast<float>(q[j]) - z_old) * s_old;
+            }
+
+            j = 0;
+#if defined(HAVE_AVX2)
+            for (; j + 8 <= half; j += 8) {
+                const __m256 a = _mm256_loadu_ps(x + j);
+                const __m256 b = _mm256_loadu_ps(x + j + half);
+                const __m256 c = _mm256_loadu_ps(dcos + j);
+                const __m256 s = _mm256_loadu_ps(dsin + j);
+                _mm256_storeu_ps(x + j, _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s)));
+                _mm256_storeu_ps(x + j + half, _mm256_add_ps(_mm256_mul_ps(b, c), _mm256_mul_ps(a, s)));
+            }
+#endif
+            for (; j < half; ++j) {
+                const float a = x[j];
+                const float b = x[j + half];
+                x[j] = a * dcos[j] - b * dsin[j];
+                x[j + half] = b * dcos[j] + a * dsin[j];
+            }
+
+            // lo/hi include 0, as the graph's asymmetric range does.
+            float lo = 0.0f;
+            float hi = 0.0f;
+            float amax = 0.0f;
+            j = 0;
+#if defined(HAVE_AVX2)
+            __m256 vlo = _mm256_setzero_ps();
+            __m256 vhi = _mm256_setzero_ps();
+            __m256 vamax = _mm256_setzero_ps();
+            const __m256 sign = _mm256_set1_ps(-0.0f);
+            for (; j + 8 <= head_dim; j += 8) {
+                const __m256 v = _mm256_loadu_ps(x + j);
+                vlo = _mm256_min_ps(vlo, v);
+                vhi = _mm256_max_ps(vhi, v);
+                vamax = _mm256_max_ps(vamax, _mm256_andnot_ps(sign, v));
+            }
+            alignas(32) float lanes[3][8];
+            _mm256_store_ps(lanes[0], vlo);
+            _mm256_store_ps(lanes[1], vhi);
+            _mm256_store_ps(lanes[2], vamax);
+            for (size_t k = 0; k < 8; ++k) {
+                lo = std::min(lo, lanes[0][k]);
+                hi = std::max(hi, lanes[1][k]);
+                amax = std::max(amax, lanes[2][k]);
+            }
+#endif
+            for (; j < head_dim; ++j) {
+                lo = std::min(lo, x[j]);
+                hi = std::max(hi, x[j]);
+                amax = std::max(amax, std::abs(x[j]));
+            }
+
+            // Both graph formulas come down to q = round(x * mul / div) + z:
+            // mul = 1, div = s for i8 and mul = 255, div = hi - lo for u8.
+            float s = 0.0f;
+            float mul = 1.0f;
+            float div = 0.0f;
+            if (is_u8) {
+                div = hi - lo;
+                if (div == 0.0f) {
+                    // An all-zero row stays all-zero and its codes already decode to zero.
+                    continue;
+                }
+                s = div / 255.0f;
+                mul = 255.0f;
+            } else {
+                const float range = zp ? hi - lo : amax;
+                s = range == 0.0f ? 1.0f : range * (1.0f / (zp ? 254.0f : 127.0f));
+                div = s;
+            }
+            float z = 0.0f;
+            if (zp) {
+                z = std::clamp(std::nearbyint(qmin - lo / s), qmin, qmax);
+                zp[idx] = static_cast<Q>(z);
+            }
+            scale[idx] = s;
+
+            j = 0;
+#if defined(HAVE_AVX2)
+            const __m256 vmul = _mm256_set1_ps(mul);
+            const __m256 vdiv = _mm256_set1_ps(div);
+            const __m256 vz = _mm256_set1_ps(z);
+            const __m256 vqmin = _mm256_set1_ps(qmin);
+            const __m256 vqmax = _mm256_set1_ps(qmax);
+            for (; j + 8 <= head_dim; j += 8) {
+                const __m256 v = _mm256_div_ps(_mm256_mul_ps(_mm256_loadu_ps(x + j), vmul), vdiv);
+                const __m256 rounded = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                const __m256 clamped = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(rounded, vz), vqmin), vqmax);
+                const __m256i w = _mm256_cvttps_epi32(clamped);
+                const __m128i w16 = _mm_packs_epi32(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1));
+                const __m128i w8 = is_u8 ? _mm_packus_epi16(w16, w16) : _mm_packs_epi16(w16, w16);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(q + j), w8);
+            }
+#endif
+            for (; j < head_dim; ++j) {
+                q[j] = static_cast<Q>(std::clamp(std::nearbyint(x[j] * mul / div) + z, qmin, qmax));
+            }
+        }
+    }
+}
+}  // namespace
+
+void ov::npuw::util::XARCH::rerotate_i8_rows(int8_t* plane,
+                                             float* scale,
+                                             int8_t* zp,
+                                             size_t num_tokens,
+                                             size_t rows_per_token,
+                                             size_t head_dim,
+                                             const float* delta_cos,
+                                             const float* delta_sin,
+                                             size_t half) {
+    rerotate_quantized_rows(plane, scale, zp, num_tokens, rows_per_token, head_dim, delta_cos, delta_sin, half);
+}
+
+void ov::npuw::util::XARCH::rerotate_u8_rows(uint8_t* plane,
+                                             float* scale,
+                                             uint8_t* zp,
+                                             size_t num_tokens,
+                                             size_t rows_per_token,
+                                             size_t head_dim,
+                                             const float* delta_cos,
+                                             const float* delta_sin,
+                                             size_t half) {
+    rerotate_quantized_rows(plane, scale, zp, num_tokens, rows_per_token, head_dim, delta_cos, delta_sin, half);
 }

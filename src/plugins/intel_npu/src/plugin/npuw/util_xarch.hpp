@@ -118,6 +118,31 @@ void rerotate_f16_rows(uint16_t* plane,
                        const float* delta_sin,
                        size_t half);
 
+// The same turn for a dynamically quantized key plane whose num_tokens * rows_per_token
+// head_dim-wide rows are densely packed, each with its own f32 scale and, if zp is not
+// null, its own zero-point. A row is dequantized, turned and quantized again with the
+// per-row formula the graph used to store it: DecomposeDynamicQuantize for i8 (symmetric
+// without zp), DecomposeDynamicQuantize2 for asymmetric u8 (zp is required). A u8 row
+// whose range is zero is left as is.
+void rerotate_i8_rows(int8_t* plane,
+                      float* scale,
+                      int8_t* zp,
+                      size_t num_tokens,
+                      size_t rows_per_token,
+                      size_t head_dim,
+                      const float* delta_cos,
+                      const float* delta_sin,
+                      size_t half);
+void rerotate_u8_rows(uint8_t* plane,
+                      float* scale,
+                      uint8_t* zp,
+                      size_t num_tokens,
+                      size_t rows_per_token,
+                      size_t head_dim,
+                      const float* delta_cos,
+                      const float* delta_sin,
+                      size_t half);
+
 }  // namespace XARCH
 }  // namespace util
 }  // namespace npuw

@@ -4,10 +4,6 @@
 
 #include "llm_longrope_kv.hpp"
 
-#include <algorithm>
-#include <cmath>
-#include <type_traits>
-
 #include "logging.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/float16.hpp"
@@ -46,90 +42,6 @@ void rerotate_planes(T* data,
             T* token = plane + t * seq_stride;
             for (size_t r = 0; r < rows_per_token; ++r) {
                 rerotate_row(token + r * head_dim, dcos, dsin, half);
-            }
-        }
-    }
-}
-
-// A quantized key row is turned through f32: dequantize it, rotate it, and quantize it
-// again with the same per-row formula the graph used when it stored the row, so the
-// result is what the model would have cached had it run in the new mode from the start.
-// The formulas mirror DecomposeDynamicQuantize (i8) and DecomposeDynamicQuantize2
-// (asymmetric u8) in npuw_transformations/kv_cache_compressed.cpp.
-float round_half_even(float x) {
-    return std::nearbyint(x);  // the default rounding mode is round-half-to-even
-}
-
-void requantize_i8_row(const float* x, size_t head_dim, int8_t* q, float* scale, int8_t* zp) {
-    float lo = 0.0f;
-    float hi = 0.0f;
-    float amax = 0.0f;
-    for (size_t j = 0; j < head_dim; ++j) {
-        lo = std::min(lo, x[j]);
-        hi = std::max(hi, x[j]);
-        amax = std::max(amax, std::abs(x[j]));
-    }
-    // lo/hi already include 0, as the graph's asymmetric range does.
-    const float range = zp ? hi - lo : amax;
-    const float s = range == 0.0f ? 1.0f : range * (1.0f / (zp ? 254.0f : 127.0f));
-    float z = 0.0f;
-    if (zp) {
-        z = std::clamp(round_half_even(-127.0f - lo / s), -127.0f, 127.0f);
-        *zp = static_cast<int8_t>(z);
-    }
-    *scale = s;
-    for (size_t j = 0; j < head_dim; ++j) {
-        q[j] = static_cast<int8_t>(std::clamp(round_half_even(x[j] / s) + z, -127.0f, 127.0f));
-    }
-}
-
-void requantize_u8_row(const float* x, size_t head_dim, uint8_t* q, float* scale, uint8_t* zp) {
-    float lo = 0.0f;
-    float hi = 0.0f;
-    for (size_t j = 0; j < head_dim; ++j) {
-        lo = std::min(lo, x[j]);
-        hi = std::max(hi, x[j]);
-    }
-    const float span = hi - lo;
-    if (span == 0.0f) {
-        // An all-zero row stays all-zero under rotation and its stored codes already
-        // decode to zero. The graph has no zero-span guard to mirror here.
-        return;
-    }
-    const float s = span / 255.0f;
-    const float z = std::clamp(round_half_even((0.0f - lo) / s), 0.0f, 255.0f);
-    *scale = s;
-    *zp = static_cast<uint8_t>(z);
-    for (size_t j = 0; j < head_dim; ++j) {
-        q[j] = static_cast<uint8_t>(std::clamp(round_half_even(x[j] * 255.0f / span) + z, 0.0f, 255.0f));
-    }
-}
-
-template <typename Q>
-void rerotate_quantized_planes(const ov::npuw::longrope::KeyTensorLayout& layout,
-                               size_t num_tokens,
-                               const float* delta_cos,
-                               const float* delta_sin,
-                               size_t half) {
-    auto* data = static_cast<Q*>(layout.data);
-    auto* zps = static_cast<Q*>(layout.zp);
-    std::vector<float> row(layout.head_dim);
-    for (size_t o = 0; o < layout.outer; ++o) {
-        for (size_t t = 0; t < num_tokens; ++t) {
-            for (size_t r = 0; r < layout.rows_per_token; ++r) {
-                // scale/zp hold one entry per key row, in the key's own row order.
-                const size_t idx = (o * layout.seq_len + t) * layout.rows_per_token + r;
-                Q* q = data + idx * layout.head_dim;
-                const float zp = zps ? static_cast<float>(zps[idx]) : 0.0f;
-                for (size_t j = 0; j < layout.head_dim; ++j) {
-                    row[j] = (static_cast<float>(q[j]) - zp) * layout.scale[idx];
-                }
-                rerotate_row(row.data(), delta_cos + t * half, delta_sin + t * half, half);
-                if constexpr (std::is_same_v<Q, int8_t>) {
-                    requantize_i8_row(row.data(), layout.head_dim, q, layout.scale + idx, zps ? zps + idx : nullptr);
-                } else {
-                    requantize_u8_row(row.data(), layout.head_dim, q, layout.scale + idx, zps + idx);
-                }
             }
         }
     }
@@ -279,10 +191,33 @@ void ov::npuw::longrope::rerotate_keys(const KeyTensorLayout& layout,
                                                      delta_sin,
                                                      delta.half);
         }
-    } else if (layout.type == ov::element::i8) {
-        rerotate_quantized_planes<int8_t>(layout, num_tokens, delta_cos, delta_sin, delta.half);
-    } else if (layout.type == ov::element::u8) {
-        rerotate_quantized_planes<uint8_t>(layout, num_tokens, delta_cos, delta_sin, delta.half);
+    } else if (layout.type == ov::element::i8 || layout.type == ov::element::u8) {
+        // scale/zp hold one entry per key row, in the key's own row order.
+        for (size_t o = 0; o < layout.outer; ++o) {
+            const size_t row0 = o * layout.seq_len * layout.rows_per_token;
+            if (layout.type == ov::element::i8) {
+                auto* zp = static_cast<int8_t*>(layout.zp);
+                ov::npuw::util::XARCH::rerotate_i8_rows(static_cast<int8_t*>(layout.data) + row0 * layout.head_dim,
+                                                        layout.scale + row0,
+                                                        zp ? zp + row0 : nullptr,
+                                                        num_tokens,
+                                                        layout.rows_per_token,
+                                                        layout.head_dim,
+                                                        delta_cos,
+                                                        delta_sin,
+                                                        delta.half);
+            } else {
+                ov::npuw::util::XARCH::rerotate_u8_rows(static_cast<uint8_t*>(layout.data) + row0 * layout.head_dim,
+                                                        layout.scale + row0,
+                                                        static_cast<uint8_t*>(layout.zp) + row0,
+                                                        num_tokens,
+                                                        layout.rows_per_token,
+                                                        layout.head_dim,
+                                                        delta_cos,
+                                                        delta_sin,
+                                                        delta.half);
+            }
+        }
     } else {
         rerotate_planes(static_cast<float*>(layout.data),
                         layout.outer,
@@ -409,6 +344,9 @@ void ov::npuw::longrope::rerotate_cached_keys(const std::shared_ptr<ov::IAsyncIn
         layouts.push_back(
             check_key_tensor(request->get_tensor(port_it->second), seq_dim, num_tokens, delta, scale, zp));
     }
+    OPENVINO_ASSERT(num_tokens == 0u || !layouts.empty(),
+                    "NPUW: the LongRoPE mode changed but the request has no past_key_values.N.key inputs to "
+                    "re-rotate.");
 
     LOG_DEBUG("Re-rotating " << num_tokens << " cached keys of " << layouts.size() << " layers into the "
                              << (to_long ? "long" : "short") << "-factor LongRoPE mode.");
