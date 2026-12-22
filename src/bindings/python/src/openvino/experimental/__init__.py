@@ -8,7 +8,10 @@ This module provides access to experimental functionality that is subject to cha
 
 # flake8: noqa
 
+from openvino._pyopenvino.experimental import disable_conversion
+from openvino._pyopenvino.experimental import enable_conversion
 from openvino._pyopenvino.experimental import evaluate_as_partial_shape
 from openvino._pyopenvino.experimental import evaluate_both_bounds
+from openvino._pyopenvino.experimental import is_conversion_disabled
 from openvino._pyopenvino.experimental import set_element_type
 from openvino._pyopenvino.experimental import set_tensor_type
