@@ -6,6 +6,7 @@
 
 #include "core/operator_set.hpp"
 #include "exceptions.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/reshape.hpp"
 #include "utils/common.hpp"
@@ -42,11 +43,16 @@ ov::OutputVector multi_head_latent_attention(const ov::frontend::onnx::Node& nod
     if (seqlens_rank.is_dynamic() || seqlens_rank.get_length() > 1) {
         if (seqlens_rank.is_static()) {
             ov::Dimension batch;
-            for (const auto idx : {Inputs::QUERY, Inputs::KEY}) {
+            const auto merge_batch = [&](Inputs idx, int64_t expected_rank) {
                 const auto& ps = inputs[static_cast<size_t>(idx)].get_partial_shape();
-                if (ps.rank().is_static() && ps.rank().get_length() > 0 && batch.compatible(ps[0])) {
+                if (ps.rank().is_static() && ps.rank().get_length() == expected_rank && batch.compatible(ps[0])) {
                     ov::Dimension::merge(batch, batch, ps[0]);
                 }
+            };
+            merge_batch(Inputs::QUERY, 3);
+            merge_batch(Inputs::KEY, 3);
+            if (!ov::util::is_empty_constant_tensor(inputs[past_idx])) {
+                merge_batch(Inputs::PAST_KV, 4);
             }
             // ORT: every axis is 1 or the batch and the element count is the batch, so more than one non-unit
             // axis is only valid for an empty batch.

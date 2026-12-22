@@ -11227,6 +11227,45 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_rejects_bounded_matrix_of_lengths)
     OV_EXPECT_THROW_HAS_SUBSTRING(frontend->convert(input_model), ov::Exception, "one batch axis");
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_rejects_bounded_matrix_of_lengths_from_past_kv) {
+    if (!is_graph_iterator_enabled()) {
+        GTEST_SKIP() << "Legacy ONNXModelEditor drops bounded dimensions to unbounded dynamic before op translation.";
+    }
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("com.microsoft/mla_seqlens_2d.onnx", &frontend);
+    auto past_place = input_model->get_place_by_tensor_name("past_kv");
+    auto past_shape = input_model->get_partial_shape(past_place);
+    past_shape[0] = 4;
+    input_model->set_partial_shape(past_place, past_shape);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("seqlens_k"),
+                                   PartialShape{Dimension(1, 2), Dimension(1, 2)});
+    OV_EXPECT_THROW_HAS_SUBSTRING(frontend->convert(input_model), ov::Exception, "one batch axis");
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_validates_lengths_against_past_kv_batch) {
+    const auto convert_with_seqlens = [](const PartialShape& seqlens_shape) {
+        ov::frontend::FrontEnd::Ptr frontend;
+        auto input_model = load_model("com.microsoft/mla_seqlens_2d.onnx", &frontend);
+        auto past_place = input_model->get_place_by_tensor_name("past_kv");
+        auto past_shape = input_model->get_partial_shape(past_place);
+        past_shape[0] = 4;
+        input_model->set_partial_shape(past_place, past_shape);
+        input_model->set_partial_shape(input_model->get_place_by_tensor_name("seqlens_k"), seqlens_shape);
+        return frontend->convert(input_model);
+    };
+    OV_EXPECT_THROW_HAS_SUBSTRING(convert_with_seqlens(PartialShape{1, 1}), ov::Exception, "one batch axis");
+    OV_EXPECT_THROW_HAS_SUBSTRING(convert_with_seqlens(PartialShape{2, 2}), ov::Exception, "one batch axis");
+    OV_ASSERT_NO_THROW(std::ignore = convert_with_seqlens(PartialShape{4, 1}));
+    OV_ASSERT_NO_THROW(std::ignore = convert_with_seqlens(PartialShape{4}));
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_accepts_2d_lengths_without_past_kv) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("com.microsoft/mla_no_past.onnx", &frontend);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("seqlens_k"), PartialShape{4, 1});
+    OV_ASSERT_NO_THROW(std::ignore = frontend->convert(input_model));
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_rejects_lengths_axis_other_than_batch) {
     ov::frontend::FrontEnd::Ptr frontend;
     auto input_model = load_model("com.microsoft/mla_seqlens_2d.onnx", &frontend);
