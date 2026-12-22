@@ -323,7 +323,7 @@ void SingleFileStorage::write_context(const weight_sharing::Context& context) {
                 s.write(reinterpret_cast<const char*>(&device_id), sizeof(device_id));
                 s.write(reinterpret_cast<const char*>(&source_id), sizeof(source_id));
                 write_padding(s, blob_alignment);
-                s.write(weights->get_ptr<char>(), weights->size());
+                s.write(weights->data_as<char>(), weights->size());
             });
             m_shared_context->m_cache_sources[source_id] = weight_buffer;
         }

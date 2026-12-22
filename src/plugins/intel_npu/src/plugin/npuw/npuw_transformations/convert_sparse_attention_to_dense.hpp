@@ -30,17 +30,24 @@ namespace npuw {
 //    states: static shapes and a full-tensor present -> past copy.
 //
 // Run once on the stateless model, before the prefill and generate models are cloned.
+//
+// isolate_sdpa moves the zeroing of the padding query rows after the head merge, so that the dense SDPA is matched
+// as an attention block (HFA, PYRAMID). Turn it off when an attention stage uses the DYNAMIC hint, which cannot run
+// the boolean mask of the dense SDPA.
 class ConvertSparseAttentionToDense : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ov::npuw::ConvertSparseAttentionToDense");
 
-    explicit ConvertSparseAttentionToDense(uint32_t max_kv_len) : m_max_kv_len(max_kv_len) {}
+    explicit ConvertSparseAttentionToDense(uint32_t max_kv_len, bool isolate_sdpa = true)
+        : m_max_kv_len(max_kv_len),
+          m_isolate_sdpa(isolate_sdpa) {}
 
     // Returns true when the model had sparse attention operations and they have been replaced.
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 
 private:
     uint32_t m_max_kv_len;
+    bool m_isolate_sdpa;
 };
 
 }  // namespace npuw

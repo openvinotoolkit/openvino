@@ -34,6 +34,7 @@ public:
     void resolveInPlaceEdges(Edge::LOOK look) override;
 
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
+    static ov::element::TypeVector getSupportedCompressedWeightsTypes();
 
     struct threadExecParams {
         std::vector<int> specIdxInBytes;
@@ -55,10 +56,11 @@ public:
 
     template <typename OUT_TYPE, typename IN_TYPE>
     void execCompressed8Bit();
-    static int8_t get_i4(const uint8_t& val, bool high);
-    static int8_t get_u4(const uint8_t& val, bool high);
-    template <typename OUT_TYPE, int8_t get4Bit(const uint8_t&, bool)>
-    void execCompressed4Bit();
+    static int8_t get_i4(const uint8_t* src, size_t idx);
+    static int8_t get_u4(const uint8_t* src, size_t idx);
+    static int8_t get_u3(const uint8_t* src, size_t idx);
+    template <typename OUT_TYPE, int8_t getLowBit(const uint8_t*, size_t)>
+    void execCompressedLowBit();
     bool canFuse(const NodePtr& node) const override;
 
 protected:
