@@ -4,6 +4,7 @@
 import pytest
 from pytorch_layer_test_class import PytorchLayerTest
 import numpy as np
+import openvino as ov
 import random
 import torch
 
@@ -176,6 +177,113 @@ class TestRepeatInterleaveTensorRepeatsWithDim(PytorchLayerTest):
         self.repeats = np.array([3], dtype=np.int64)
         self._test(*self.create_int_model(dim), ie_device, precision, ir_version, dynamic_shapes=False)
         assert "Tile" in self.op_types and "Bucketize" not in self.op_types
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("dim", [1, -2, None])
+    @pytest.mark.parametrize("repeats_op", ["full", "arange"])
+    def test_repeat_interleave_folded_repeats(self, ie_device, precision, ir_version, repeats_op, dim):
+        # with static shapes repeats and the output length don't depend on any input value
+        class aten_repeat_interleave_folded_repeats(torch.nn.Module):
+            def forward(self, input_tensor):
+                size = input_tensor.numel() if dim is None else input_tensor.shape[dim]
+                repeats = torch.full((size,), 2) if repeats_op == "full" else torch.arange(size)
+                return input_tensor.repeat_interleave(repeats, dim)
+
+        self._prepare_input = lambda: (self.random.randn(2, 3, 4),)
+        self._test(aten_repeat_interleave_folded_repeats(), "aten::repeat_interleave", ie_device, precision, ir_version,
+                   trace_model=True, dynamic_shapes=False)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("dim", [0, None])
+    def test_repeat_interleave_repeats_changed_in_loop(self, ie_device, precision, ir_version, dim):
+        class aten_repeat_interleave_repeats_changed_in_loop(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dim = dim
+
+            def forward(self, input_tensor, count):
+                repeats = torch.ones(4, dtype=torch.long)
+                result = input_tensor.sum()
+                for i in range(int(count.item())):
+                    if i >= 0:
+                        result = result + input_tensor.repeat_interleave(repeats, self.dim).sum()
+                    repeats.add_(1)
+                return result
+
+        self._prepare_input = lambda: (np.ones(4, dtype=np.float32), np.array([3], dtype=np.int64))
+        self._test(aten_repeat_interleave_repeats_changed_in_loop(), "aten::repeat_interleave", ie_device, precision,
+                   ir_version, dynamic_shapes=False)
+
+    def create_nested_model(self, dim):
+        class aten_repeat_interleave_nested(torch.nn.Module):
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.dim = dim
+
+            def forward(self, input_tensor, repeats):
+                if input_tensor.sum() > 0:
+                    result = input_tensor.repeat_interleave(repeats, self.dim)
+                else:
+                    result = input_tensor
+                return result
+
+        return aten_repeat_interleave_nested(), "aten::repeat_interleave"
+
+    def create_const_model(self, repeats, dim):
+        class aten_repeat_interleave_const_repeats(torch.nn.Module):
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.repeats = torch.from_numpy(repeats)
+                self.dim = dim
+
+            def forward(self, input_tensor):
+                return input_tensor.repeat_interleave(self.repeats, self.dim)
+
+        return aten_repeat_interleave_const_repeats(), "aten::repeat_interleave"
+
+    def convert_scripted(self, repeats_kind, dim, input_shape, repeats):
+        inputs = [("input_tensor.1", ov.PartialShape(input_shape), ov.Type.f32)]
+        if repeats_kind == "constant":
+            model = self.create_const_model(repeats, dim)[0]
+        else:
+            model = self.create_nested_model(dim)[0] if repeats_kind == "nested" else self.create_model(dim)[0]
+            inputs.append(("repeats.1", ov.PartialShape(repeats.shape), ov.Type(repeats.dtype)))
+        # script the model, as tracing runs it and torch rejects the invalid repeats itself
+        return ov.convert_model(torch.jit.script(model), dynamo=False, input=inputs)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("dim", [0, None])
+    @pytest.mark.parametrize("repeats_kind", ["input", "nested", "constant"])
+    @pytest.mark.parametrize("repeats,message", [
+        (np.array([[1, 0], [2, 1]], dtype=np.int64), "repeats must be a scalar or a 1D tensor"),
+        (np.array([1, 0, 2, 1], dtype=np.float32), "repeats must have int32 or int64 type"),
+        (np.array([1, 0, 2, 1], dtype=np.int16), "repeats must have int32 or int64 type")])
+    def test_repeat_interleave_invalid_repeats_fails(self, ie_device, precision, ir_version, repeats, message,
+                                                     repeats_kind, dim):
+        with pytest.raises(ov.frontend.OpConversionFailure, match=message):
+            self.convert_scripted(repeats_kind, dim, [4], repeats)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("dim", [0, None])
+    @pytest.mark.parametrize("dtype", [np.int32, np.int64])
+    @pytest.mark.parametrize("repeats_kind", ["input", "nested", "constant"])
+    @pytest.mark.parametrize("repeats", [2, [1, 0, 2, 1]])
+    def test_repeat_interleave_known_repeats_type(self, ie_device, precision, ir_version, repeats, repeats_kind, dtype,
+                                                  dim):
+        input_tensor = np.arange(4, dtype=np.float32)
+        repeats = np.array(repeats, dtype=dtype)
+        ov_model = self.convert_scripted(repeats_kind, dim, [4], repeats)
+        inputs = (input_tensor,) if repeats_kind == "constant" else (input_tensor, repeats)
+        result = ov.Core().compile_model(ov_model, ie_device)(inputs)[0]
+        expected = torch.from_numpy(input_tensor).repeat_interleave(torch.from_numpy(repeats), dim)
+        assert np.array_equal(result, expected.numpy())
 
 
 class TestRepeatInterleaveWithOutputSize(PytorchLayerTest):

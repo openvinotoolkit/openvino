@@ -16,6 +16,7 @@
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
@@ -55,6 +56,18 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
     std::shared_ptr<ov::Node> result;
 
     auto repeats_ext = context.get_input_from_visible_context(1);
+    if (!is_python_scalar_input(context, 1)) {
+        // Same requirements as in PyTorch. Unknown rank or type can't be checked here and is accepted
+        const auto repeats_rank = repeats_ext.get_partial_shape().rank();
+        const auto repeats_type = repeats_ext.get_element_type();
+        PYTORCH_OP_CONVERSION_CHECK(repeats_rank.is_dynamic() || repeats_rank.get_length() <= 1,
+                                    "repeats must be a scalar or a 1D tensor, got rank ",
+                                    repeats_rank);
+        PYTORCH_OP_CONVERSION_CHECK(
+            repeats_type.is_dynamic() || repeats_type == element::i32 || repeats_type == element::i64,
+            "repeats must have int32 or int64 type, got ",
+            repeats_type);
+    }
     auto repeats_const = ov::as_type_ptr<v0::Constant>(repeats_ext.get_node_shared_ptr());
     if (repeats_const && repeats_const->cast_vector<int32_t>().size() > 1) {
         // repeats is Constant with more than 1 element
@@ -128,10 +141,17 @@ OutputVector translate_repeat_interleave(const NodeContext& context) {
             // Output position p comes from the first input index whose cumulative repeats are greater than p.
             // Zero repeats give equal boundaries, Bucketize skips them as it searches for the upper bound
             auto cumsum = context.mark_node(std::make_shared<v0::CumSum>(repeats_bc, const_0));
-            // Take the total from cumsum, ReduceSum may be calculated in f32. The leading 0 is for an empty dimension
+            // Sum repeats with ScatterElementsUpdate: ReduceSum may be calculated in f32, and integer CumSum can't be
+            // folded, which leaves the output length unknown for constant repeats
             auto const_0_list = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {0}));
-            auto cumsum_from_0 = context.mark_node(std::make_shared<v0::Concat>(OutputVector{const_0_list, cumsum}, 0));
-            auto total = context.mark_node(std::make_shared<v8::Gather>(cumsum_from_0, input_dim_size, const_0));
+            auto zeros = context.mark_node(std::make_shared<v3::Broadcast>(const_0, repeats_shape));
+            auto total = context.mark_node(
+                std::make_shared<v12::ScatterElementsUpdate>(const_0_list,
+                                                             zeros,
+                                                             repeats_bc,
+                                                             const_0,
+                                                             v12::ScatterElementsUpdate::Reduction::SUM));
+            total = context.mark_node(std::make_shared<v15::Squeeze>(total, const_0));
             auto range = context.mark_node(std::make_shared<v4::Range>(const_0, total, const_1, element::i32));
             auto indices = context.mark_node(std::make_shared<v3::Bucketize>(range, cumsum, element::i32, false));
             result = std::make_shared<v8::Gather>(input, indices, dimension);
