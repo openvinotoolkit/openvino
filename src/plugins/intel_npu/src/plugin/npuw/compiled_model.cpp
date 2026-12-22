@@ -137,7 +137,7 @@ ov::npuw::s11n::WeightsContext make_import_weights_ctx(const ov::AnyMap& propert
             handle_it = properties.find(ov::intel_npu::npuw::weights_handle_provider.name());
             if (handle_it != properties.end()) {
                 LOG_WARN(ov::intel_npu::npuw::weights_handle_provider.name()
-                         << " is deprecated and will be removed in 2028, use " << ov::weights_handle_provider.name()
+                         << " is deprecated and will be removed, use " << ov::weights_handle_provider.name()
                          << " instead");
             }
             OPENVINO_SUPPRESS_DEPRECATED_END

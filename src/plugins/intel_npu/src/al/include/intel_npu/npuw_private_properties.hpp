@@ -21,7 +21,7 @@ inline constexpr NPUWProperty<Option> npuw_property{::intel_npu::NPUWOptionMeta<
 
 namespace ov::intel_npu::npuw {
 
-OPENVINO_DEPRECATED("NPUW_WEIGHTS_HANDLE_PROVIDER is deprecated and will be removed in 2028. "
+OPENVINO_DEPRECATED("NPUW_WEIGHTS_HANDLE_PROVIDER is deprecated and will be removed. "
                     "Use ov::weights_handle_provider instead.")
 inline constexpr ov::Property<ov::FileHandleProvider> weights_handle_provider{"NPUW_WEIGHTS_HANDLE_PROVIDER"};
 
