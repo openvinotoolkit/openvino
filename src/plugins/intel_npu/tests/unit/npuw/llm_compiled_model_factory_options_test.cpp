@@ -585,6 +585,33 @@ protected:
         return ov::test::npuw::build_qwen3_moe_llm_test_model();
     }
 
+    std::shared_ptr<ov::Model> build_mixed_precision_gemma4_moe_llm_model() const {
+        using namespace ov::test::npuw;
+
+        auto cfg = make_test_model_config();
+        cfg.num_experts = 8;
+        cfg.num_experts_per_tok = 2;
+
+        const CompressedWeight symmetric_i4{ov::element::i4, 0, DCOffPattern::SYMM_NO_ZP};
+        const WeightFn mixed_weights =
+            [symmetric_i4](const std::string& name, const ov::Shape& shape, ov::element::Type precision) {
+                if (name.find("down_proj") != std::string::npos) {
+                    return symmetric_i4(name, shape, precision);
+                }
+                auto weight = ov::op::v0::Constant::create(ov::element::bf16, shape, {1.0f});
+                weight->set_friendly_name(name);
+                return std::make_shared<ov::op::v0::Convert>(weight, precision)->output(0);
+            };
+        cfg.moe_factory = [mixed_weights](size_t hidden_size,
+                                          size_t intermediate_size,
+                                          size_t num_experts,
+                                          size_t top_k,
+                                          ov::element::Type precision) {
+            return Gemma4MoEFFN(hidden_size, intermediate_size, num_experts, top_k, precision, mixed_weights);
+        };
+        return ModelBuilder{}.build_llm(cfg);
+    }
+
     std::shared_ptr<ov::Model> build_qwen3_moe_llm_model_with_scalar_i4_zero_point() const {
         using namespace ov::test::npuw;
 
@@ -1761,16 +1788,49 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintIsIndependentPerStage) {
     expect_prop(generate.props, "NPUW_ONLINE_ISOLATE", "MOE");
 }
 
-TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsTwoGemmExperts) {
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedSupportsGemma4ThreeGemmExperts) {
+    auto model = ov::test::npuw::build_gemma4_moe_llm_test_model();
+
+    ASSERT_NO_THROW(ov::npuw::moe::apply_moe_fusion(model));
+    EXPECT_GT(count_nodes<ov::op::internal::MOECompressed>(model), 0u);
+    EXPECT_EQ(count_nodes<ov::op::internal::GatherMatmulCompressed>(model), 0u);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedFallsBackForMixedPrecisionGemma4Experts) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_mixed_precision_gemma4_moe_llm_model(),
+                                                     {{"NPUW_LLM_SHARED_HEAD", "NO"},
+                                                      {"NPUW_LLM_PREFILL_MOE_HINT", "HOST_ROUTED"},
+                                                      {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"}},
+                                                     recorder));
+    ASSERT_NE(compiled, nullptr);
+    EXPECT_EQ(compiled->get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(), MoEHint::HOST_ROUTED);
+
+    const auto& generate = require_call_containing(recorder, "_kv");
+    EXPECT_EQ(count_moe_nodes(generate.model), 0u);
+    expect_prop(generate.props, "NPUW_ONLINE_ISOLATE", "MOE");
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedFallsBackForTwoGemmExperts) {
     for (const char* stage_hint : {"NPUW_LLM_PREFILL_MOE_HINT", "NPUW_LLM_GENERATE_MOE_HINT"}) {
         SCOPED_TRACE(stage_hint);
         RecordingFactory recorder;
-        OV_EXPECT_THROW_HAS_SUBSTRING(create_compiled_model(build_moe_llm_model(),
-                                                            {{"NPUW_LLM_SHARED_HEAD", "NO"}, {stage_hint, "FUSED"}},
-                                                            recorder),
-                                      ov::Exception,
-                                      "three-GEMM");
-        EXPECT_TRUE(recorder.calls().empty());
+        ov::AnyMap props{{"NPUW_LLM_SHARED_HEAD", "NO"},
+                         {"NPUW_LLM_PREFILL_MOE_HINT", "HOST_ROUTED"},
+                         {"NPUW_LLM_GENERATE_MOE_HINT", "HOST_ROUTED"}};
+        props[stage_hint] = "FUSED";
+
+        std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+        ASSERT_NO_THROW(compiled = create_compiled_model(build_moe_llm_model(), props, recorder));
+        ASSERT_NE(compiled, nullptr);
+        EXPECT_EQ(compiled->get_property(stage_hint).as<MoEHint>(), MoEHint::HOST_ROUTED);
+
+        const auto& stage = std::string(stage_hint) == "NPUW_LLM_PREFILL_MOE_HINT"
+                                ? require_call(recorder, "_prefill")
+                                : require_call_containing(recorder, "_kv");
+        expect_prop(stage.props, "NPUW_ONLINE_ISOLATE", "MOE");
     }
 }
 

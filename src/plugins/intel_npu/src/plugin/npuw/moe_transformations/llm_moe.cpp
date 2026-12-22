@@ -44,6 +44,20 @@
 
 namespace {
 
+class UnsupportedMoEFusion final : public ov::Exception {
+public:
+    explicit UnsupportedMoEFusion(const std::string& message, bool allow_stage_fallback = false)
+        : ov::Exception(message),
+          m_allow_stage_fallback(allow_stage_fallback) {}
+
+    bool allows_stage_fallback() const {
+        return m_allow_stage_fallback;
+    }
+
+private:
+    bool m_allow_stage_fallback;
+};
+
 // The fusion re-creates weight Constants as buffer-sharing reshapes without their weightless cache
 // attribute, which makes NPUW deep-copy every one of them. Same buffer means same file offset, so
 // put the attribute back on Constants which share a buffer with an original one.
@@ -130,8 +144,9 @@ void prepare_moe_fusion(const std::shared_ptr<ov::Model>& model) {
         if (gather == nullptr) {
             continue;
         }
-        OPENVINO_ASSERT(has_zero_bias(gather->input_value(3)),
-                        "MoE hint FUSED supports only three-GEMM experts without bias.");
+        if (!has_zero_bias(gather->input_value(3))) {
+            throw UnsupportedMoEFusion("MoE hint FUSED supports only three-GEMM experts without bias.");
+        }
 
         for (const auto& target : gather->output(0).get_target_inputs()) {
             const auto multiply = ov::as_type_ptr<ov::op::v1::Multiply>(target.get_node()->shared_from_this());
@@ -153,19 +168,20 @@ void prepare_moe_fusion(const std::shared_ptr<ov::Model>& model) {
                 continue;
             }
             const auto order = ov::util::get_constant_from_source(transpose->input_value(1));
-            OPENVINO_ASSERT(transpose->get_input_partial_shape(0).rank() == ov::Rank(2) && order != nullptr &&
-                                order->get_element_type().is_integral_number() &&
-                                order->cast_vector<int64_t>() == std::vector<int64_t>({1, 0}) &&
-                                is_routing_unsqueeze(unsqueeze->output(0)) && is_expert_reduction(reduce->output(0)),
-                            "MoE hint FUSED: unsupported three-GEMM routing layout.");
+            if (transpose->get_input_partial_shape(0).rank() != ov::Rank(2) || order == nullptr ||
+                !order->get_element_type().is_integral_number() ||
+                order->cast_vector<int64_t>() != std::vector<int64_t>({1, 0}) ||
+                !is_routing_unsqueeze(unsqueeze->output(0)) || !is_expert_reduction(reduce->output(0))) {
+                throw UnsupportedMoEFusion("MoE hint FUSED: unsupported three-GEMM routing layout.");
+            }
 
             const auto slice = ov::as_type_ptr<ov::op::v8::Slice>(transpose->get_input_node_shared_ptr(0));
             if (slice != nullptr && slice->get_input_size() == 5) {
                 // The shared matcher bypasses Slice; convert it to an equivalent StridedSlice first.
-                OPENVINO_ASSERT(convert_slice.apply(slice),
-                                "MoE hint FUSED: cannot preserve routing Slice '",
-                                slice->get_friendly_name(),
-                                "'.");
+                if (!convert_slice.apply(slice)) {
+                    throw UnsupportedMoEFusion("MoE hint FUSED: cannot preserve routing Slice '" +
+                                               slice->get_friendly_name() + "'.");
+                }
             }
         }
     }
@@ -174,30 +190,32 @@ void prepare_moe_fusion(const std::shared_ptr<ov::Model>& model) {
 void validate_moe_fused(const std::shared_ptr<ov::Model>& model) {
     const auto ops = model->get_ops();
     const ov::npuw::moe::BatchedMoEPattern pattern;
-    bool has_fused_moe = false;
+    const bool has_fused_moe = std::any_of(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& op) {
+        return ov::is_type<ov::op::internal::MOECompressed>(op);
+    });
     for (const auto& op : ops) {
         if (const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(op)) {
-            OPENVINO_ASSERT(moe->get_config().expert_type == ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU,
-                            "MoE hint FUSED supports only three-GEMM experts.");
-            has_fused_moe = true;
+            if (moe->get_config().expert_type != ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU) {
+                throw UnsupportedMoEFusion("MoE hint FUSED supports only three-GEMM experts.");
+            }
             continue;
         }
         if (ov::is_type<ov::op::internal::GatherMatmul>(op) ||
             ov::is_type<ov::op::internal::GatherMatmulCompressed>(op) || ov::is_type<ov::op::internal::MOE>(op)) {
-            OPENVINO_THROW("MoE hint FUSED: residual ",
-                           op->get_type_name(),
-                           " node '",
-                           op->get_friendly_name(),
-                           "' remains after fusion; only three-GEMM experts can be fused.");
+            throw UnsupportedMoEFusion("MoE hint FUSED: residual " + std::string(op->get_type_name()) + " node '" +
+                                           op->get_friendly_name() +
+                                           "' remains after fusion; only three-GEMM experts can be fused.",
+                                       !has_fused_moe);
         }
         if (pattern.has_expert_candidate(op)) {
-            OPENVINO_THROW("MoE hint FUSED: unfused expert block '",
-                           op->get_friendly_name(),
-                           "' remains; only supported three-GEMM experts can be fused.");
+            throw UnsupportedMoEFusion("MoE hint FUSED: unfused expert block '" + op->get_friendly_name() +
+                                           "' remains; only supported three-GEMM experts can be fused.",
+                                       !has_fused_moe);
         }
     }
     if (!has_fused_moe) {
-        OPENVINO_THROW("MoE hint FUSED: no three-GEMM expert block was fused into a MOECompressed op.");
+        throw UnsupportedMoEFusion("MoE hint FUSED: no three-GEMM expert block was fused into a MOECompressed op.",
+                                   true);
     }
 }
 
@@ -343,15 +361,31 @@ void apply_moe_fusion(const std::shared_ptr<ov::Model>& model) {
     restore_weightless_attrs(model, original_attrs);
 }
 
-void fuse_requested_stages(const ::intel_npu::Config& cfg,
-                           const std::shared_ptr<ov::Model>& prefill_model,
-                           const std::shared_ptr<ov::Model>& generate_model) {
+void fuse_requested_stages(::intel_npu::Config& cfg,
+                           std::shared_ptr<ov::Model>& prefill_model,
+                           std::shared_ptr<ov::Model>& generate_model) {
     using MoEHint = ::intel_npu::npuw::llm::MoEHint;
+    const auto fuse_or_fallback =
+        [&cfg](const char* option_name, const char* stage_name, std::shared_ptr<ov::Model>& model) {
+            auto fused_model = model->clone();
+            try {
+                apply_moe_fusion(fused_model);
+                model = std::move(fused_model);
+            } catch (const UnsupportedMoEFusion& ex) {
+                if (!ex.allows_stage_fallback()) {
+                    throw;
+                }
+                LOG_WARN("MoE hint FUSED is not supported for the "
+                         << stage_name << " graph; falling back to HOST_ROUTED. Reason: " << ex.what());
+                cfg.update({{option_name, "HOST_ROUTED"}});
+            }
+        };
+
     if (cfg.get<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>() == MoEHint::FUSED) {
-        apply_moe_fusion(prefill_model);
+        fuse_or_fallback("NPUW_LLM_PREFILL_MOE_HINT", "PREFILL", prefill_model);
     }
     if (cfg.get<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>() == MoEHint::FUSED) {
-        apply_moe_fusion(generate_model);
+        fuse_or_fallback("NPUW_LLM_GENERATE_MOE_HINT", "GENERATE", generate_model);
     }
 }
 

@@ -21,9 +21,9 @@ bool is_moe_model(const std::shared_ptr<ov::Model>& model, const ::intel_npu::Co
 // Must run on a still-dynamic model, before ReshapeToStatic. Throws if any expert block remains unfused.
 void apply_moe_fusion(const std::shared_ptr<ov::Model>& model);
 
-void fuse_requested_stages(const ::intel_npu::Config& cfg,
-                           const std::shared_ptr<ov::Model>& prefill_model,
-                           const std::shared_ptr<ov::Model>& generate_model);
+void fuse_requested_stages(::intel_npu::Config& cfg,
+                           std::shared_ptr<ov::Model>& prefill_model,
+                           std::shared_ptr<ov::Model>& generate_model);
 
 void configure_static_stages(::intel_npu::Config& cfg,
                              const std::optional<ov::npuw::util::NPUDesc>& npudesc,
