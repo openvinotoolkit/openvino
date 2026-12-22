@@ -8,9 +8,9 @@ Skills are available through `.agents/skills/`, a symlink to `.claude/skills/`;
 if the checkout has it as a plain file (Git `core.symlinks=false`), use
 `.claude/skills/` directly. Load a skill when its description matches the task,
 and read it before other documentation.
-For code reviews, start with `.agents/skills/code-review/SKILL.md` and then
+For code reviews, start with `.claude/skills/code-review/SKILL.md` and then
 load the component references selected by its path-routing table. Always load
-and follow `.agents/skills/code-review/references/delivery.md` exactly: the review report
+and follow `.claude/skills/code-review/references/delivery.md` exactly: the review report
 must be the final message, must end with the review summary table, and nothing
 may be emitted after it. Ownership and automatic maintainer review requests are
 defined separately in `.github/CODEOWNERS`.

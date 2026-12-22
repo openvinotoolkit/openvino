@@ -19,7 +19,10 @@ git log --oneline -S "<function or class name>" upstream/master
 ```
 
 In the `git` commands in this file, `upstream` is the remote that points to
-`openvinotoolkit/openvino`; run `git fetch upstream` first.
+`openvinotoolkit/openvino`. A clone of your fork has only `origin`; add it with
+`git remote add upstream https://github.com/openvinotoolkit/openvino.git`.
+Run `git fetch upstream` first, and run the `git` history checks only if it
+succeeds; otherwise report them as skipped.
 
 * If an open or draft PR already addresses the same problem, do not open
   another one. Review, test, or comment on the existing PR instead.
@@ -28,6 +31,7 @@ In the `git` commands in this file, `upstream` is the remote that points to
 * If your approach is materially different, link the existing work and explain
   what your change adds.
 * Work tracked only in internal trackers is not visible to these searches.
+* A backport of a fix already in `master` to a release branch is an exception.
 * AI agents: if these checks find overlapping work, stop and report it to the
   user with the links instead of writing code, unless the user confirms to
   continue. If the checks cannot be run, for example without GitHub access, say
@@ -92,7 +96,7 @@ Regardless of the automated tests, you should ensure the quality of your changes
      ``gh pr list --repo openvinotoolkit/openvino --state all --search "<file or symbol>"``.
    * Read the reviewer feedback on the most relevant few:
      ``gh pr view <number> --repo openvinotoolkit/openvino --comments`` for the
-     conversation and ``gh api repos/openvinotoolkit/openvino/pulls/<number>/comments``
+     conversation and ``gh api --paginate repos/openvinotoolkit/openvino/pulls/<number>/comments``
      for inline review comments.
    * Note recurring reviewer requests and frequent mistakes for this area, check
      your change against each one, and fix the matches before requesting review.
