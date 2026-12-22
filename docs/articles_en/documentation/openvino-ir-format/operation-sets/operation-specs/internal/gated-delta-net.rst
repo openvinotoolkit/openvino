@@ -50,7 +50,9 @@ computation:
            q_t = query[:, i]
            k_t = key[:, i]
            v_t = value[:, i]
-           g_t = gate[:, i].exp().unsqueeze(-1).unsqueeze(-1)
+           g_t = gate[:, i].exp().unsqueeze(-1)
+           if gate.ndim == 3:
+               g_t = g_t.unsqueeze(-1)
            beta_t = beta[:, i].unsqueeze(-1)
 
            output_recurrent_state = output_recurrent_state * g_t
@@ -107,9 +109,10 @@ computation:
 * **4**: ``recurrent_state`` - 4D tensor of type *T* and shape
   ``[batch_size, v_num_heads, key_head_dim, value_head_dim]``, the recurrent (initially all-zeros) hidden state matrix.  **Required.**
 
-* **5**: ``gate`` - 3D tensor of type *T* and shape ``[batch_size, seq_len, v_num_heads]``,
-  the forget gate in log-space. Applied as ``exp(g)`` at each time step to decay the
-  hidden state before the delta update. **Required.**
+* **5**: ``gate`` - Log decay of type *T*. Shape ``[batch_size, seq_len, v_num_heads]``
+  gives one scalar per head. Shape ``[batch_size, seq_len, v_num_heads, key_head_dim]``
+  gives one scalar per key channel. The exponential of each scalar multiplies all
+  corresponding value channels before the delta update. **Required.**
 
 * **6**: ``beta`` - 3D tensor of type *T* and shape ``[batch_size, seq_len, v_num_heads]``,
   the write gate controlling how much of the delta correction is applied to the hidden

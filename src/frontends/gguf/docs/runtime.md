@@ -252,6 +252,8 @@ These core `ov::op::internal` operations can remain in the converted model:
 | `SelectiveSSM` | `SSM_SCAN`, Mamba 2 scalar decay | None |
 | `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate, or per-key gate when the key and value head sizes match | `Loop` reference path for a per-key gate with unequal head sizes, or `force_ref`; not available with `split_outputs` |
 | `GatherMatmul` | `MUL_MAT_ID`, eligible constant expert weights | Generic Gather/MatMul for other weights |
+| `GatedResidual` (MANIFOLD) | GLM-5.3-Flash residual READ and WRITE | In-process conversion only |
+| `DSAPrepare` | GLM-5.3-Flash gated block pooling | In-process conversion. Can fuse with `SparseAttentionIndexer` into `QSAIndexer` |
 | `QSAIndexer` | Qwen Sparse Attention block selection (`qwen4exp`) | None |
 | `NGramHashFunction` | Hashed n-gram embedding rows (`qwen4exp`) | None |
 

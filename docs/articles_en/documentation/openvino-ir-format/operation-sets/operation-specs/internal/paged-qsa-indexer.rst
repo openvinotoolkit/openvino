@@ -672,3 +672,14 @@ all four index-query heads participate in the single selection head's score.
            </port>
        </output>
    </layer>
+
+DSA pooling
+-----------
+
+With ``dsa_kpool=true``, the following rules replace the standard pooling and
+scoring rules above. Each raw key and each raw cache row stores a key followed
+by a gate, doubling the per-head width to ``2 * D_idx``. Summary width stays
+``D_idx``. Input 13 is the pool bias ``pool_ape[D_idx, key_block_size]`` and
+input 14 provides scoring weights ``head_weights[tokens, H_iq]``. The query is
+used as supplied. The operation pools each complete block as in
+:doc:`dsa-prepare` and retains partial rows through the page table.
