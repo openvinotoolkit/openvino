@@ -129,8 +129,7 @@ struct kernel_arguments_data {
     const local_memory_args_desc* local_memory_args = nullptr;
 };
 
-/// The memory slot a buffer argument is bound from. The OpenCL and Level Zero runtimes both set the arguments of a kernel
-/// from it, so they cannot read different slots.
+/// The slot a buffer argument is bound from, shared by the OpenCL and Level Zero runtimes.
 /// nullptr for a scalar, a local memory size or an index out of range; the slot itself may hold no memory.
 inline const memory::cptr* get_arg_memory(const argument_desc& arg, const kernel_arguments_data& data) {
     using Types = argument_desc::Types;

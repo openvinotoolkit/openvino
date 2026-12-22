@@ -87,7 +87,6 @@ void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, con
     for (uint32_t i = 0; i < static_cast<uint32_t>(args.size()); i++) {
         cl_int status = CL_INVALID_ARG_VALUE;
         switch (args[i].t) {
-        // Buffers are taken from the slot get_arg_memory() maps the argument to
         case args_t::INPUT:
         case args_t::INPUT_OF_FUSED_PRIMITIVE:
         case args_t::INTERNAL_BUFFER:

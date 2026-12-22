@@ -2125,7 +2125,6 @@ struct dynamic_step {
     route r;
 };
 
-/// The network input buffers by input id
 std::map<std::string, memory::ptr> input_buffers(network& net) {
     std::map<std::string, memory::ptr> buffers;
     for (const auto& id : net.get_input_ids()) {
@@ -2134,11 +2133,9 @@ std::map<std::string, memory::ptr> input_buffers(network& net) {
     return buffers;
 }
 
-/// Copies the inputs just set on `net` into the buffers of `prev` wherever the layout is unchanged and binds those buffers
-/// again, as the plugin binds the same buffers on every inference: the next execution reads new values from the same memory.
-/// Each buffer is bound through a new view of it, as RemoteTensorImpl::get_memory() returns one on every call: a new memory
-/// object of the same allocation and address.
-/// Returns the number of inputs bound again.
+/// Copies the inputs just set on `net` into the buffers of `prev` where the layout is unchanged and binds those buffers
+/// again, as the plugin binds the same buffers on every inference. It binds a new view of each, as
+/// RemoteTensorImpl::get_memory() does.
 size_t rebind_previous_buffers(network& net, const std::map<std::string, memory::ptr>& prev) {
     size_t rebound = 0;
     for (const auto& [id, old_mem] : prev) {
@@ -2153,7 +2150,6 @@ size_t rebind_previous_buffers(network& net, const std::map<std::string, memory:
     return rebound;
 }
 
-/// The input buffers each paged call of run_dynamic_pair_test() binds
 enum class InputBuffers {
     Fresh,      ///< new buffers on every call
     Reuse,      ///< the buffers of the previous call wherever the layout is unchanged
@@ -2175,9 +2171,8 @@ void run_dynamic_pair_test(bool paged,
     std::unique_ptr<network> net;
     const primitive_impl* indexer_impl = nullptr;
     const primitive_impl* attn_impl = nullptr;
-    // InputBuffers::Alternate: the buffers bound by the last two calls, oldest first; holding them keeps both sets alive
+    // The buffers of the last two calls, oldest first: holding them keeps both sets alive
     std::deque<std::map<std::string, memory::ptr>> bound_history;
-    // InputBuffers::Reuse / Alternate: the number of inputs bound again over all calls
     size_t rebound_total = 0;
     for (const auto& step : steps) {
         SCOPED_TRACE("past_len=" + std::to_string(step.past_len) + " q_len=" + std::to_string(step.q_len));
@@ -2267,7 +2262,7 @@ TEST(qsa_ops_gpu_test, gqa_dense_pair_dynamic_shapes_reuse_one_network) {
 }
 
 // The plugin binds the same input buffers on every inference. Decode steps with the shapes of the previous step keep the
-// dispatch data and the kernel arguments of the QSA stages; they must still read the new values (past_lens, caches) from them.
+// dispatch data of the QSA stages; they must still read the new values (past_lens, caches) from them.
 TEST(qsa_ops_gpu_test, paged_pair_decode_steps_reuse_input_buffers) {
     run_dynamic_pair_test(true,
                           split_dims{},
@@ -2289,7 +2284,7 @@ TEST(qsa_ops_gpu_test, gqa_paged_pair_decode_steps_reuse_input_buffers) {
 }
 
 // Decode steps with the same shapes which bind another live buffer of the same layout, then the first one again: the stages
-// must set the arguments again, as the kernels would otherwise read the buffer of the previous step.
+// must read the buffers bound for each step.
 TEST(qsa_ops_gpu_test, paged_pair_decode_steps_alternate_input_buffers) {
     run_dynamic_pair_test(
         true,

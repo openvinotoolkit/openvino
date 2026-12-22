@@ -2813,9 +2813,7 @@ void primitive_inst::prepare_primitive() {
     // If it is optimized out or skipped for zero dimension at the previous iteration,
     // Set this flag true to reset output memory in realloc_if_needed.
     const bool prev_execution_skipped = can_be_optimized() || (_impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0);
-    // The outputs before the preparation, to tell the users whether they changed. They are held, so a released buffer can not
-    // be replaced by another one at the same address before the comparison; the single output of most primitives is held
-    // without a heap allocation.
+    // Held, not raw pointers: a released buffer could be replaced at the same address before the comparison below.
     const memory::ptr orig_output = _outputs.empty() ? nullptr : _outputs[0];
     const std::vector<memory::ptr> orig_other_outputs(_outputs.size() > 1 ? std::next(_outputs.begin()) : _outputs.end(), _outputs.end());
     const bool output_reallocation_requested = _output_reallocation_requested ||
@@ -3004,7 +3002,6 @@ void primitive_inst::prepare_primitive() {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
-            // The same memory object is the same buffer
             if (orig != _outputs[i].get() && !get_network().get_engine().is_the_same_buffer(*orig, *_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
@@ -3161,12 +3158,11 @@ void primitive_inst::build_deps() {
                 _runtime_dep_idx.push_back(i);
             }
         }
-        // A node without dependencies has no shape infer dependency to read
         const auto& node = get_node();
         _shape_infer_deps = node.get_shape_infer_dependencies();
         _runtime_shape_infer_deps.clear();
         for (const size_t i : _shape_infer_deps) {
-            // The constant memory dependencies of program_node::get_const_memory_deps()
+            // As in program_node::get_const_memory_deps()
             const bool const_memory_dep = i < node.get_dependencies().size() && !node.is_fused_dep(i) && node.get_dependency(i).is_type<data>();
             if (!const_memory_dep) {
                 _runtime_shape_infer_deps.push_back(i);

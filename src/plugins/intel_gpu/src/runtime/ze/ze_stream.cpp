@@ -99,7 +99,6 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
     for (uint32_t i = 0; i < static_cast<uint32_t>(args.size()); i++) {
         ze_result_t status = ZE_RESULT_NOT_READY;
         switch (args[i].t) {
-            // Buffers are taken from the slot get_arg_memory() maps the argument to
             case args_t::INPUT:
             case args_t::INPUT_OF_FUSED_PRIMITIVE:
             case args_t::INTERNAL_BUFFER:

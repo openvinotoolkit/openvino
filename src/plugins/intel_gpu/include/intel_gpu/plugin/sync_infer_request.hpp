@@ -146,7 +146,7 @@ private:
         std::shared_ptr<RemoteTensorImpl> user_tensor;
         std::weak_ptr<cldnn::memory> user_memory;
         std::weak_ptr<cldnn::memory> memory;
-        // Shape of the user tensor when it was bound; a dynamic port is skipped only while the tensor keeps this shape
+        // A smaller set_shape() keeps the buffer, so only the shape tells a reshaped tensor of a dynamic port
         ov::Shape shape;
     };
     std::unordered_map<size_t, BoundRemoteInput> m_bound_remote_inputs;

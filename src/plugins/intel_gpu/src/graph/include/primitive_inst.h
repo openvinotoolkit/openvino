@@ -376,7 +376,6 @@ public:
     size_t get_fused_mem_count() const { return _fused_mem_count; }
     size_t get_fused_mem_offset() const { return _fused_mem_offset; }
     bool has_mutable_input() const { return _has_mutable_input; }
-    // get_node().get_shape_infer_dependencies() without building the vector on every call
     const std::vector<size_t>& shape_infer_dependencies() const { return _shape_infer_deps; }
     void set_mutable_input(bool val) { _has_mutable_input = val; }
     bool is_input() const { return _is_input; }
@@ -463,9 +462,7 @@ protected:
     std::vector<size_t> _runtime_dep_idx;
     // the layouts of the constant dependencies in the impl params are verified once, with the first update_shape()
     bool _const_deps_checked = false;
-    // get_node().get_shape_infer_dependencies(), and the ones of them update_shape() checks on every execution (all but the
-    // constant memory ones, see program_node::get_const_memory_deps()), computed by build_deps(): the node does not change at
-    // runtime
+    // Computed once in build_deps(): the node does not change at runtime. The runtime ones skip constant memory deps.
     std::vector<size_t> _shape_infer_deps;
     std::vector<size_t> _runtime_shape_infer_deps;
 

@@ -472,7 +472,6 @@ void SyncInferRequest::enqueue() {
                 m_bound_remote_inputs.erase(port_idx);
                 auto events = prepare_input(internal_name, port_idx, port, user_tensor, is_repacked);
                 auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(user_tensor.ptr);
-                // Dynamic ports too: the shape the tensor was bound with is kept, so a reshaped tensor is prepared again
                 if (remote_tensor && events.empty() && !is_repacked &&
                     !is_convert_required(remote_tensor->get_element_type(), convert_to_supported_device_type(remote_tensor->get_element_type()))) {
                     m_bound_remote_inputs[port_idx] = {remote_tensor,
