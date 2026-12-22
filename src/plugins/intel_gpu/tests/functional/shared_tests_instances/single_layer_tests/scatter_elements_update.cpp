@@ -344,17 +344,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_ScatterEltsUpdate12_RowReduce_Dynamic,
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          ScatterElementsUpdate12LayerTest::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_BF16_ScatterEltsUpdate12,
-                         ScatterElementsUpdate12LayerTestBF16GPU,
-                         ::testing::Combine(::testing::Values(ov::test::axisShapeInShape{ov::test::static_shapes_to_test_representation({{2, 8}, {2, 4}}), 1}),
-                                            ::testing::Values(std::vector<int64_t>{-1, 0, -1, 0, 3, 1, 3, 1}),
-                                            ::testing::ValuesIn(reduceModes),
-                                            ::testing::Bool(),
-                                            ::testing::Values(ov::element::bf16),
-                                            ::testing::Values(ov::element::i32),
-                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
-                         ScatterElementsUpdate12LayerTest::getTestCaseName);
-
 // Every update row repeats positions and mixes positive and negative aliases along the scattered axis of size 4.
 const std::vector<int64_t> bf16_4d_indices = [] {
     std::vector<int64_t> indices(60);
