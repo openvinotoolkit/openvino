@@ -178,7 +178,7 @@ std::vector<Case> make_cases() {
         numeric_case<::intel_npu::NPUW_KOKORO_BLOCK_SIZE>("NPUW_KOKORO_BLOCK_SIZE", "256", uint64_t{256}),
         numeric_case<::intel_npu::NPUW_KOKORO_OVERLAP_SIZE>("NPUW_KOKORO_OVERLAP_SIZE", "32", uint64_t{32})};
 
-    // Not an option: pins the string key of the deprecated alias, which external callers rely on
+    // Not an option: pins the string key of the deprecated alias
     OPENVINO_SUPPRESS_DEPRECATED_START
     cases.push_back({"NPUW_WEIGHTS_HANDLE_PROVIDER", {}, [](const ::intel_npu::Config&) {
                          EXPECT_EQ(std::string(ov::intel_npu::npuw::weights_handle_provider.name()),
