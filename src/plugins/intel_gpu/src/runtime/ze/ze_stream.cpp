@@ -99,46 +99,27 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
     for (uint32_t i = 0; i < static_cast<uint32_t>(args.size()); i++) {
         ze_result_t status = ZE_RESULT_NOT_READY;
         switch (args[i].t) {
+            // Buffers are taken from the slot get_arg_memory() maps the argument to, as the binding record of the ocl_v2 stages does
             case args_t::INPUT:
-                if (args[i].index < data.inputs.size() && data.inputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.inputs[args[i].index]);
-                }
-                break;
             case args_t::INPUT_OF_FUSED_PRIMITIVE:
-                if (args[i].index < data.fused_op_inputs.size() && data.fused_op_inputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.fused_op_inputs[args[i].index]);
-                }
-                break;
             case args_t::INTERNAL_BUFFER:
-                if (args[i].index < data.intermediates.size() && data.intermediates[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.intermediates[args[i].index]);
+            case args_t::OUTPUT: {
+                const auto* mem = get_arg_memory(args[i], data);
+                if (mem != nullptr && *mem != nullptr) {
+                    status = set_kernel_arg(kernel, i, *mem);
                 }
                 break;
-            case args_t::OUTPUT:
-                if (args[i].index < data.outputs.size() && data.outputs[args[i].index]) {
-                    status = set_kernel_arg(kernel, i, data.outputs[args[i].index]);
-                }
-                break;
+            }
             case args_t::WEIGHTS:
-                status = set_kernel_arg(kernel, i, data.weights);
-                break;
             case args_t::BIAS:
-                status = set_kernel_arg(kernel, i, data.bias);
-                break;
             case args_t::WEIGHTS_ZERO_POINTS:
-                status = set_kernel_arg(kernel, i, data.weights_zero_points);
-                break;
             case args_t::ACTIVATIONS_ZERO_POINTS:
-                status = set_kernel_arg(kernel, i, data.activations_zero_points);
-                break;
             case args_t::COMPENSATION:
-                status = set_kernel_arg(kernel, i, data.compensation);
-                break;
             case args_t::SCALE_TABLE:
-                status = set_kernel_arg(kernel, i, data.scale_table);
-                break;
             case args_t::SLOPE:
-                status = set_kernel_arg(kernel, i, data.slope);
+            case args_t::CELL:
+            case args_t::SHAPE_INFO:
+                status = set_kernel_arg(kernel, i, *get_arg_memory(args[i], data));
                 break;
             case args_t::SCALAR:
                 if (data.scalars && args[i].index < data.scalars->size()) {
@@ -178,12 +159,6 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
                             break;
                     }
                 }
-                break;
-            case args_t::CELL:
-                status = set_kernel_arg(kernel, i, data.cell);
-                break;
-            case args_t::SHAPE_INFO:
-                status = set_kernel_arg(kernel, i, data.shape_info);
                 break;
             case args_t::LOCAL_MEMORY_SIZE:
                 OPENVINO_ASSERT(args[i].index < data.local_memory_args->size() && data.local_memory_args->at(args[i].index),

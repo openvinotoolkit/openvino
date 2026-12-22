@@ -2136,6 +2136,8 @@ std::map<std::string, memory::ptr> input_buffers(network& net) {
 
 /// Copies the inputs just set on `net` into the buffers of `prev` wherever the layout is unchanged and binds those buffers
 /// again, as the plugin binds the same buffers on every inference: the next execution reads new values from the same memory.
+/// Each buffer is bound through a new view of it, as RemoteTensorImpl::get_memory() returns one on every call, so the binding
+/// record of a stage sees a new memory object of the same allocation and address.
 /// Returns the number of inputs bound again.
 size_t rebind_previous_buffers(network& net, const std::map<std::string, memory::ptr>& prev) {
     size_t rebound = 0;
@@ -2145,7 +2147,7 @@ size_t rebind_previous_buffers(network& net, const std::map<std::string, memory:
             continue;
         }
         old_mem->copy_from(net.get_stream(), *new_mem, true);
-        net.set_input_data(id, old_mem);
+        net.set_input_data(id, net.get_engine().reinterpret_buffer(*old_mem, old_mem->get_layout()));
         rebound++;
     }
     return rebound;
@@ -2175,7 +2177,8 @@ void run_dynamic_pair_test(bool paged,
     const primitive_impl* attn_impl = nullptr;
     // InputBuffers::Alternate: the buffers bound by the last two calls, oldest first; holding them keeps both sets alive
     std::deque<std::map<std::string, memory::ptr>> bound_history;
-    size_t alternated = 0;
+    // InputBuffers::Reuse / Alternate: the number of inputs bound again over all calls
+    size_t rebound_total = 0;
     for (const auto& step : steps) {
         SCOPED_TRACE("past_len=" + std::to_string(step.past_len) + " q_len=" + std::to_string(step.q_len));
         const auto ref = make_split_reference(rg, d, step.past_len, step.q_len, Positions::Sequential);
@@ -2190,10 +2193,7 @@ void run_dynamic_pair_test(bool paged,
                     prev = bound_history.front();
                 }
                 set_paged_inputs(engine, *net, in, Stage::Pair, true);
-                const size_t rebound = rebind_previous_buffers(*net, prev);
-                if (buffers == InputBuffers::Alternate) {
-                    alternated += rebound;
-                }
+                rebound_total += rebind_previous_buffers(*net, prev);
             } else {
                 net = build_paged_network(engine, in, Stage::Pair, true, caching);
             }
@@ -2235,8 +2235,10 @@ void run_dynamic_pair_test(bool paged,
         expect_route(paged, gpu, step.r);
         validate_pair(ref, gpu, atol, rtol);
     }
-    if (buffers == InputBuffers::Alternate) {
-        EXPECT_GT(alternated, 0U) << "no call bound the input buffers of the call before the previous one";
+    if (buffers == InputBuffers::Reuse) {
+        EXPECT_GT(rebound_total, 0U) << "no call bound the input buffers of the previous call again";
+    } else if (buffers == InputBuffers::Alternate) {
+        EXPECT_GT(rebound_total, 0U) << "no call bound the input buffers of the call before the previous one";
     }
 }
 

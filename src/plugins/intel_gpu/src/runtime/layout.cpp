@@ -313,7 +313,7 @@ tensor layout::get_tensor() const {
     const bool upper_bound = is_dynamic();
     std::vector<tensor::value_type> dims;
     // The default format of a rank below 4 is 4D
-    dims.reserve(std::max({format.dimension(), size.size(), size_t{4}}));
+    dims.reserve(std::max({format.dimension(), size.rank().is_static() ? size.size() : size_t{0}, size_t{4}}));
     for (const auto& dim : size) {
         dims.push_back(static_cast<tensor::value_type>(static_cast<size_t>(upper_bound ? dim.get_max_length() : dim.get_length())));
     }

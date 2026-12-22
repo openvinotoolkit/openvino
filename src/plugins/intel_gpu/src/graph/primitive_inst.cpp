@@ -321,20 +321,6 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
     return ev;
 }
 
-void primitive_inst::cache_shape_infer_deps() const {
-    const auto& node = get_node();
-    _shape_infer_deps = node.get_shape_infer_dependencies();
-    _runtime_shape_infer_deps.clear();
-    for (const size_t i : _shape_infer_deps) {
-        // The constant memory dependencies of program_node::get_const_memory_deps()
-        const bool const_memory_dep = i < node.get_dependencies().size() && !node.is_fused_dep(i) && node.get_dependency(i).is_type<data>();
-        if (!const_memory_dep) {
-            _runtime_shape_infer_deps.push_back(i);
-        }
-    }
-    _shape_infer_deps_cached = true;
-}
-
 void primitive_inst::rebind_reused_eltw_output() {
     // Called once from network::allocate_primitives(); later calls are no-ops.
     if (!_reused_eltw_rebind_pending) {
@@ -608,9 +594,6 @@ void primitive_inst::update_shape() {
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
-    if (!_shape_infer_deps_cached) {
-        cache_shape_infer_deps();
-    }
     for (const size_t i : _runtime_shape_infer_deps) {
         if (i >= _deps.size()) {
             continue;
@@ -3176,6 +3159,17 @@ void primitive_inst::build_deps() {
         for (size_t i = 0; i < _deps.size(); ++i) {
             if (!_deps[i].first->get_node().is_type<data>()) {
                 _runtime_dep_idx.push_back(i);
+            }
+        }
+        // A node without dependencies has no shape infer dependency to read
+        const auto& node = get_node();
+        _shape_infer_deps = node.get_shape_infer_dependencies();
+        _runtime_shape_infer_deps.clear();
+        for (const size_t i : _shape_infer_deps) {
+            // The constant memory dependencies of program_node::get_const_memory_deps()
+            const bool const_memory_dep = i < node.get_dependencies().size() && !node.is_fused_dep(i) && node.get_dependency(i).is_type<data>();
+            if (!const_memory_dep) {
+                _runtime_shape_infer_deps.push_back(i);
             }
         }
     }
