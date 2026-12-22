@@ -107,6 +107,28 @@ public:
 
 /**
  * @ingroup ov_transformation_common_api
+ * @brief Fuses a decomposed QSA query RMSNorm into the internal RMS operation before precision conversion.
+ *
+ *   x ─► RMS decomposition ─► RoPE/reshape ─► SparseAttentionIndexer
+ *                         └──────────────────────────────►
+ *   x ─► RMS ─► RoPE/reshape ─► SparseAttentionIndexer
+ *
+ * Only an RMS decomposition whose output reaches the query input of SparseAttentionIndexer is considered. This keeps
+ * unrelated precision-sensitive normalizations unchanged, while allowing ConvertPrecision to convert the internal RMS
+ * operation to f16 without first rounding its epsilon tensor constant.
+ *
+ * Register before mixed-precision markup and ConvertPrecision. FuseQSAIndexerQuery later absorbs the internal RMS
+ * into QSAIndexer or PagedQSAIndexer.
+ */
+class TRANSFORMATIONS_API FuseQSAIndexerQueryRMS : public ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("FuseQSAIndexerQueryRMS");
+
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
+};
+
+/**
+ * @ingroup ov_transformation_common_api
  * @brief Moves the query RMSNorm into a dense or paged QSA indexer, enabling query_norm.
  *
  *   x ─► RMS ─► QSAIndexer   ──►   x ─► QSAIndexer(query_norm)

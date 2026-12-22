@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 #include "itt.hpp"
@@ -31,6 +32,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/pass/node_registry.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -38,6 +40,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "ov_ops/rms.hpp"
 #include "ov_ops/rotary_positional_embeddings.hpp"
+#include "transformations/common_optimizations/rms_fusion.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::pass {
@@ -338,7 +341,38 @@ std::shared_ptr<Indexer> fuse_qsa_indexer_query_rope(const std::shared_ptr<Index
     return fused;
 }
 
+bool feeds_qsa_query(const std::shared_ptr<const ov::Node>& root) {
+    std::vector<std::shared_ptr<const ov::Node>> pending{root};
+    std::unordered_set<const ov::Node*> visited;
+    while (!pending.empty()) {
+        const auto node = pending.back();
+        pending.pop_back();
+        if (!visited.insert(node.get()).second) {
+            continue;
+        }
+        for (const auto& output : node->outputs()) {
+            for (const auto& input : output.get_target_inputs()) {
+                if (ov::is_type<v17::SparseAttentionIndexer>(input.get_node()) && input.get_index() == 0) {
+                    return true;
+                }
+                pending.emplace_back(input.get_node()->shared_from_this());
+            }
+        }
+    }
+    return false;
+}
+
 }  // namespace
+
+bool FuseQSAIndexerQueryRMS::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(FuseQSAIndexerQueryRMS);
+    Manager manager(get_pass_config(), "FuseQSAIndexerQueryRMS");
+    manager.register_pass<RMSFusion>(false, true);
+    manager.get_pass_config()->set_callback<RMSFusionMatcher>([](const std::shared_ptr<const Node>& root) -> bool {
+        return !feeds_qsa_query(root);
+    });
+    return manager.run_passes(model);
+}
 
 template <class Indexer>
 FuseQSAIndexerQueryRoPE<Indexer>::FuseQSAIndexerQueryRoPE() {

@@ -613,6 +613,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         type_to_fuse_map fuse_map = {{ov::op::PagedAttentionExtension::get_type_info_static(), fuse_type_to_pa}};
 #endif
         const bool keep_precision_sensitive_in_fp32 = true;
+        // Fuse RMS before mixed-precision markup. The internal RMS keeps its epsilon as an attribute, so it can
+        // execute on f16 inputs without rounding the f32 epsilon through a Constant during ConvertPrecision.
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQueryRMS);
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
@@ -1228,8 +1231,8 @@ void Transformations::PostLpt() {
     CPU_DISABLE_PASS_COMMON(postLPTPassManager, ov::pass::RoPEFusionCohere);
     CPU_REGISTER_PASS_X64(postLPTPassManager, CausalMaskPreprocessFusion);
 
-    // gamma-less fusion keeps the variance in f32 for bf16, which has no ConvertPrecision markup; under
-    // f16 the decomposed norm is already kept precise by ConvertPrecision, so fusing it there regresses it.
+    // The QSA query RMS is fused before ConvertPrecision. Keep the existing post-LPT fallback for other affine
+    // norms, while retaining the f16 restriction on gamma-less RMS fusion.
     const bool enable_without_gamma = config.inferencePrecision != ov::element::f16;
     CPU_REGISTER_PASS_COMMON(postLPTPassManager,
                              ov::pass::RMSFusion,

@@ -38,6 +38,9 @@
 #include "ov_ops/rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
+#include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace {
@@ -428,7 +431,7 @@ protected:
         comparator.enable(FunctionsComparator::ATTRIBUTES);
         comparator.enable(FunctionsComparator::CONST_VALUES);
         manager.register_pass<pass::RoPEFusion>(true);
-        manager.register_pass<pass::RMSFusion>(false, true);
+        manager.register_pass<pass::FuseQSAIndexerQueryRMS>();
         manager.register_pass<pass::FuseQSAIndexer>(GetParam().padding);
         manager.register_pass<pass::FuseQSAIndexerQuery>();
     }
@@ -566,6 +569,34 @@ TEST_F(TransformationTestsF, FuseQSAIndexerQueryLeavesDecomposedQueryUnchanged) 
     o.query_fusion = QueryFusion::None;
     model = getModelRef(o);
     manager.register_pass<pass::FuseQSAIndexerQuery>();
+}
+
+TEST_F(TransformationTestsF, FuseQSAIndexerQueryRMSBeforeF16PrecisionConversion) {
+    GraphOptions o;
+    o.decomposed_query = true;
+    model = getModel(o);
+    o.precision = element::f16;
+    model_ref = getModelRef(o);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    disable_result_friendly_names_check();
+
+    manager.register_pass<pass::FuseQSAIndexerQueryRMS>();
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                  type_to_fuse_map{},
+                                                  true);
+    manager.register_pass<pass::FuseQSAIndexer>(true);
+    manager.register_pass<pass::RoPEFusion>(true);
+    manager.register_pass<pass::FuseQSAIndexerQuery>();
+}
+
+TEST_F(TransformationTestsF, FuseQSAIndexerQueryRMSLeavesUnrelatedNormUnchanged) {
+    const auto input = std::make_shared<v0::Parameter>(element::f32, Shape{2, head_size});
+    model = std::make_shared<Model>(std::make_shared<v0::Result>(decomposed_rms(input, -1, epsilon)),
+                                    ParameterVector{input});
+    manager.register_pass<pass::FuseQSAIndexerQueryRMS>();
 }
 
 // QSAIndexer keeps the query steps that do not match the kernel ones in the graph.
