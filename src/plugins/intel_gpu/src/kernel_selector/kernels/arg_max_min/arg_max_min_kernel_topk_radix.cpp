@@ -3,12 +3,9 @@
 //
 
 #include "arg_max_min_kernel_topk_radix.h"
-
 #include <kernel_selector_utils.h>
-
-#include <cstdlib>
-
 #include "common_tools.h"
+#include <cstdlib>
 
 namespace kernel_selector {
 
@@ -21,7 +18,8 @@ constexpr size_t kNumBuckets = 256;
 constexpr size_t kBucketGroupSize = 16;
 constexpr size_t kTieGroupSize = 16;
 static_assert(kNumBuckets == 256, "The kernel resolves 8-bit digits: NUM_PASSES and its 0xFF masks assume 256 buckets");
-static_assert(kNumBuckets % kBucketGroupSize == 0 && kWgSize % kTieGroupSize == 0, "Bucket and tie groups must evenly divide the buckets and the work-group");
+static_assert(kNumBuckets % kBucketGroupSize == 0 && kWgSize % kTieGroupSize == 0,
+              "Bucket and tie groups must evenly divide the buckets and the work-group");
 
 constexpr size_t kTargetChunkSize = 8192;
 constexpr size_t kMinChunkedSortSize = 2 * kTargetChunkSize;
@@ -38,18 +36,12 @@ struct ChunkConfig {
 
 size_t GetOperationNumber(const arg_max_min_params& params) {
     switch (params.argMaxMinAxis) {
-    case ArgMaxMinAxis::BATCH:
-        return params.outputs[0].Feature().v * params.outputs[0].Z().v * params.outputs[0].Y().v * params.outputs[0].X().v;
-    case ArgMaxMinAxis::FEATURE:
-        return params.outputs[0].Batch().v * params.outputs[0].Z().v * params.outputs[0].Y().v * params.outputs[0].X().v;
-    case ArgMaxMinAxis::Z:
-        return params.outputs[0].Batch().v * params.outputs[0].Feature().v * params.outputs[0].Y().v * params.outputs[0].X().v;
-    case ArgMaxMinAxis::Y:
-        return params.outputs[0].Batch().v * params.outputs[0].Feature().v * params.outputs[0].Z().v * params.outputs[0].X().v;
-    case ArgMaxMinAxis::X:
-        return params.outputs[0].Batch().v * params.outputs[0].Feature().v * params.outputs[0].Z().v * params.outputs[0].Y().v;
-    default:
-        throw std::invalid_argument("Unsupported axis");
+        case ArgMaxMinAxis::BATCH: return params.outputs[0].Feature().v * params.outputs[0].Z().v * params.outputs[0].Y().v * params.outputs[0].X().v;
+        case ArgMaxMinAxis::FEATURE: return params.outputs[0].Batch().v * params.outputs[0].Z().v * params.outputs[0].Y().v * params.outputs[0].X().v;
+        case ArgMaxMinAxis::Z: return params.outputs[0].Batch().v * params.outputs[0].Feature().v * params.outputs[0].Y().v * params.outputs[0].X().v;
+        case ArgMaxMinAxis::Y: return params.outputs[0].Batch().v * params.outputs[0].Feature().v * params.outputs[0].Z().v * params.outputs[0].X().v;
+        case ArgMaxMinAxis::X: return params.outputs[0].Batch().v * params.outputs[0].Feature().v * params.outputs[0].Z().v * params.outputs[0].Y().v;
+        default: throw std::invalid_argument("Unsupported axis");
     }
 }
 
@@ -57,52 +49,34 @@ std::string GetOperationNumberString(const arg_max_min_params& params) {
     const auto& output = params.outputs[0];
     DimensionAccessHelperJit dims(output);
     switch (params.argMaxMinAxis) {
-    case ArgMaxMinAxis::BATCH:
-        return toVectorMulString({dims.x(), dims.y(), dims.z(), dims.f()});
-    case ArgMaxMinAxis::FEATURE:
-        return toVectorMulString({dims.x(), dims.y(), dims.z(), dims.b()});
-    case ArgMaxMinAxis::Z:
-        return toVectorMulString({dims.y(), dims.z(), dims.f(), dims.b()});
-    case ArgMaxMinAxis::Y:
-        return toVectorMulString({dims.x(), dims.z(), dims.f(), dims.b()});
-    case ArgMaxMinAxis::X:
-        return toVectorMulString({dims.y(), dims.z(), dims.f(), dims.b()});
-    default:
-        throw std::invalid_argument("Unsupported axis");
+        case ArgMaxMinAxis::BATCH: return toVectorMulString({dims.x(), dims.y(), dims.z(), dims.f()});
+        case ArgMaxMinAxis::FEATURE: return toVectorMulString({dims.x(), dims.y(), dims.z(), dims.b()});
+        case ArgMaxMinAxis::Z: return toVectorMulString({dims.y(), dims.z(), dims.f(), dims.b()});
+        case ArgMaxMinAxis::Y: return toVectorMulString({dims.x(), dims.z(), dims.f(), dims.b()});
+        case ArgMaxMinAxis::X: return toVectorMulString({dims.y(), dims.z(), dims.f(), dims.b()});
+        default: throw std::invalid_argument("Unsupported axis");
     }
 }
 
 size_t GetSortSize(const arg_max_min_params& params) {
     switch (params.argMaxMinAxis) {
-    case ArgMaxMinAxis::BATCH:
-        return params.inputs[0].Batch().v;
-    case ArgMaxMinAxis::FEATURE:
-        return params.inputs[0].Feature().v;
-    case ArgMaxMinAxis::Z:
-        return params.inputs[0].Z().v;
-    case ArgMaxMinAxis::Y:
-        return params.inputs[0].Y().v;
-    case ArgMaxMinAxis::X:
-        return params.inputs[0].X().v;
-    default:
-        throw std::invalid_argument("Unsupported axis");
+        case ArgMaxMinAxis::BATCH: return params.inputs[0].Batch().v;
+        case ArgMaxMinAxis::FEATURE: return params.inputs[0].Feature().v;
+        case ArgMaxMinAxis::Z: return params.inputs[0].Z().v;
+        case ArgMaxMinAxis::Y: return params.inputs[0].Y().v;
+        case ArgMaxMinAxis::X: return params.inputs[0].X().v;
+        default: throw std::invalid_argument("Unsupported axis");
     }
 }
 
 bool IsSortSizeDynamic(const arg_max_min_params& params) {
     switch (params.argMaxMinAxis) {
-    case ArgMaxMinAxis::BATCH:
-        return params.inputs[0].Batch().is_dynamic;
-    case ArgMaxMinAxis::FEATURE:
-        return params.inputs[0].Feature().is_dynamic;
-    case ArgMaxMinAxis::Z:
-        return params.inputs[0].Z().is_dynamic;
-    case ArgMaxMinAxis::Y:
-        return params.inputs[0].Y().is_dynamic;
-    case ArgMaxMinAxis::X:
-        return params.inputs[0].X().is_dynamic;
-    default:
-        throw std::invalid_argument("Unsupported axis");
+        case ArgMaxMinAxis::BATCH: return params.inputs[0].Batch().is_dynamic;
+        case ArgMaxMinAxis::FEATURE: return params.inputs[0].Feature().is_dynamic;
+        case ArgMaxMinAxis::Z: return params.inputs[0].Z().is_dynamic;
+        case ArgMaxMinAxis::Y: return params.inputs[0].Y().is_dynamic;
+        case ArgMaxMinAxis::X: return params.inputs[0].X().is_dynamic;
+        default: throw std::invalid_argument("Unsupported axis");
     }
 }
 
@@ -173,7 +147,6 @@ void SetInternalBuffers(const arg_max_min_params& params, const ChunkConfig& con
 ParamsKey ArgMaxMinKernelTopKRadix::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
-    k.EnableInputDataType(Datatype::BF16);
     k.EnableInputDataType(Datatype::F32);
     k.EnableAllOutputDataType();
     k.EnableInputLayout(DataLayout::bfyx);
@@ -203,8 +176,7 @@ bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
     const auto& params = static_cast<const arg_max_min_params&>(p);
 
     // Radix approach relies on bit manipulation of the IEEE-754 representation
-    const auto input_type = params.inputs[0].GetDType();
-    if (input_type != Datatype::F16 && input_type != Datatype::BF16 && input_type != Datatype::F32) {
+    if (params.inputs[0].GetDType() != Datatype::F16 && params.inputs[0].GetDType() != Datatype::F32) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -237,8 +209,8 @@ ArgMaxMinKernelBase::DispatchData ArgMaxMinKernelTopKRadix::SetDefault(const arg
         ops_size = GetOperationNumber(params);
     }
 
-    dispatchData.gws = {ops_size * kWgSize, 1, 1};
-    dispatchData.lws = {kWgSize, 1, 1};
+    dispatchData.gws = { ops_size * kWgSize, 1, 1 };
+    dispatchData.lws = { kWgSize, 1, 1 };
 
     return dispatchData;
 }
@@ -247,7 +219,8 @@ void ArgMaxMinKernelTopKRadix::GetUpdateDispatchDataFunc(KernelData& kd) const {
     kd.update_dispatch_data_func = [this](const Params& params, KernelData& kd) {
         const auto& prim_params = static_cast<const arg_max_min_params&>(params);
         auto dispatchData = SetDefault(prim_params);
-        OPENVINO_ASSERT(kd.kernels.size() == 1 || kd.kernels.size() == 2, "[GPU] Invalid kernels size for update dispatch data func");
+        OPENVINO_ASSERT(kd.kernels.size() == 1 || kd.kernels.size() == 2,
+                        "[GPU] Invalid kernels size for update dispatch data func");
         // Only dynamic implementations get here, and their chunk config ignores the operation count.
         // A dynamic sort axis disables chunking at compile time, so the kernel count decides the mode.
         const ChunkConfig config = kd.kernels.size() == 1 ? ChunkConfig{} : GetChunkConfig(prim_params, false);
@@ -276,13 +249,11 @@ JitConstants ArgMaxMinKernelTopKRadix::GetJitConstants(const arg_max_min_params&
     jit.AddConstant(MakeJitConstant("NUM_BUCKETS", kNumBuckets));
     jit.AddConstant(MakeJitConstant("BUCKET_GROUP_SIZE", kBucketGroupSize));
     jit.AddConstant(MakeJitConstant("TIE_GROUP_SIZE", kTieGroupSize));
-    jit.AddConstant(MakeJitConstant("SORTABLE_BITS", params.inputs[0].GetDType() == Datatype::F32 ? 32 : 16));
+    jit.AddConstant(MakeJitConstant("SORTABLE_BITS", params.inputs[0].GetDType() == Datatype::F16 ? 16 : 32));
 
     // PADDED_K: next power of 2 >= TOP_K (for bitonic sort)
     size_t padded_k = 1;
-    while (padded_k < params.topK) {
-        padded_k <<= 1;
-    }
+    while (padded_k < params.topK) padded_k <<= 1;
     jit.AddConstant(MakeJitConstant("PADDED_K", padded_k));
 
     if (params.has_dynamic_tensors()) {
@@ -336,18 +307,9 @@ KernelsData ArgMaxMinKernelTopKRadix::GetKernelsData(const Params& params) const
         auto jit = CreateJit(kernelName, cldnn_jit, entry_point);
 
         auto& kernel = kd.kernels[i];
-        FillCLKernelData(kernel,
-                         dispatchData,
-                         params.engineInfo,
-                         kernelName,
-                         jit,
-                         entry_point,
-                         EXE_MODE_DEFAULT,
-                         false,
-                         false,
-                         1,
-                         GetFusedPrimitiveInputsCount(params),
-                         orgParams.outputs_num,
+        FillCLKernelData(kernel, dispatchData, params.engineInfo, kernelName, jit, entry_point,
+                         EXE_MODE_DEFAULT, false, false, 1,
+                         GetFusedPrimitiveInputsCount(params), orgParams.outputs_num,
                          orgParams.is_shape_agnostic);
         for (uint32_t buffer = 0; buffer < internal_buffers_num; ++buffer) {
             kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, buffer});

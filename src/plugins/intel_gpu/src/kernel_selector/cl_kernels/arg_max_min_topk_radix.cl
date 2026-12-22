@@ -139,28 +139,17 @@ inline void FUNC(get_indices_from_dims)(OPTIONAL_SHAPE_INFO_ARG
 #define NAN_KEY 0xFFFFu
 
 inline uint FUNC(to_sortable)(INPUT0_TYPE val) {
-#    if INPUT0_IS_BF16
-    // BF16 is stored as ushort. Order its bits directly, including subnormals.
-    const ushort bits = val;
-    const uint magnitude = bits & 0x7FFFu;
-    const bool is_nan = magnitude > 0x7F80u;
-    const bool is_zero = magnitude == 0;
-#    else
-    const ushort bits = as_ushort(val);
-    const bool is_nan = isnan(val);
-    const bool is_zero = val == (half)0;
-#    endif
-    const uint key = bits ^ ((bits & 0x8000u) ? 0xFFFFu : 0x8000u);
-    return is_nan ? NAN_KEY : (is_zero ? ZERO_KEY : key);
+    const half h = convert_half(val);
+    ushort bits = as_ushort(h);
+    ushort mask = (bits >> 15) ? (ushort)0xFFFF : (ushort)0x8000;
+    const uint key = (uint)(bits ^ mask);
+    return isnan(h) ? NAN_KEY : (h == (half)0 ? ZERO_KEY : key);
 }
 
 inline INPUT0_TYPE FUNC(from_sortable)(uint sortable) {
-    const ushort bits = (ushort)(sortable ^ ((sortable & 0x8000u) ? 0x8000u : 0xFFFFu));
-#    if INPUT0_IS_BF16
-    return bits;
-#    else
-    return as_half(bits);
-#    endif
+    ushort bits = (ushort)sortable;
+    ushort mask = (bits & 0x8000) ? (ushort)0x8000 : (ushort)0xFFFF;
+    return TO_INPUT0_TYPE(as_half((ushort)(bits ^ mask)));
 }
 #else
 #define ZERO_KEY 0x80000000u
@@ -502,22 +491,16 @@ KERNEL(arg_max_min_topk_radix)(
             base_indices[0], base_indices[1], 0, base_indices[2], base_indices[3], base_indices[4]);
 
 #ifdef TOP_K_ORDER
-#        if INPUT0_IS_BF16 && OUTPUT_IS_BF16
-        output[out_offset] = val;
-#        else
-        output[out_offset] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(val));
-#        endif
+        output[out_offset] = TO_OUTPUT_TYPE(val);
 #else
         output[out_offset] = TO_OUTPUT_TYPE(idx);
 #endif
 #ifdef OUTPUT1_TYPE
     #ifdef TOP_K_ORDER
         second_output[out_offset] = TO_OUTPUT1_TYPE(idx);
-#        elif INPUT0_IS_BF16 && OUTPUT1_IS_BF16
-        second_output[out_offset] = val;
-#        else
-        second_output[out_offset] = TO_OUTPUT1_TYPE(DECODE_INPUT0_COMPUTE_TYPE(val));
-#        endif
+    #else
+        second_output[out_offset] = TO_OUTPUT1_TYPE(val);
+    #endif
 #endif
     }
 #endif

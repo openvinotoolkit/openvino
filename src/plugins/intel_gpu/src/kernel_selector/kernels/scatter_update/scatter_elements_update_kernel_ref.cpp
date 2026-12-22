@@ -33,16 +33,11 @@ enum class DynamicKernelStage : size_t {
     STAGE2_GLOBAL = 4   // Finalize
 };
 
-static bool is_bf16_reduction(const scatter_elements_update_params& params) {
-    return params.mode != ScatterUpdateReduction::NONE && params.inputs[2].GetDType() == Datatype::BF16;
-}
-
-static bool has_dynamic_memory_variants(const scatter_elements_update_params& params) {
-    return params.is_shape_agnostic && params.mode != ScatterUpdateReduction::NONE && !is_bf16_reduction(params);
-}
-
 static bool is_second_stage(const scatter_elements_update_params& params, size_t index) {
-    return index == 1 || (has_dynamic_memory_variants(params) && index == static_cast<size_t>(DynamicKernelStage::STAGE1_GLOBAL));
+    if (params.is_shape_agnostic && (params.mode != ScatterUpdateReduction::NONE)) {
+        return ((index == static_cast<size_t>(DynamicKernelStage::STAGE1_LOCAL)) || (index == static_cast<size_t>(DynamicKernelStage::STAGE1_GLOBAL)));
+    }
+    return (index == 1);
 }
 
 static bool is_dynamic_local_memory_kernel(size_t index) {
@@ -54,27 +49,7 @@ static bool is_dynamic_global_memory_kernel(size_t index) {
 }
 
 static bool is_global_memory(const scatter_elements_update_params& params) {
-    return is_bf16_reduction(params) || params.outputs[0].PhysicalSizeInBytes() * 4 > params.engineInfo.maxLocalMemSize;
-}
-
-static bool needs_update_counts(const scatter_elements_update_params& params) {
-    return params.mode == ScatterUpdateReduction::MEAN || (is_bf16_reduction(params) && !params.use_init_val);
-}
-
-static void set_reduction_buffers(KernelData& kd, const scatter_elements_update_params& params) {
-    const auto& output = params.outputs[0];
-    const auto bytes = is_bf16_reduction(params) ? output.PhysicalSize() * BytesPerElement(Datatype::INT32) : output.PhysicalSizeInBytes() * 2;
-    kd.internalBuffers = {bytes};
-    if (needs_update_counts(params)) {
-        kd.internalBuffers.push_back(bytes);
-    }
-    if (!is_bf16_reduction(params) && is_global_memory(params)) {
-        kd.internalBuffers.push_back(bytes);
-        if (!params.is_shape_agnostic) {
-            kd.internalBuffers.push_back(bytes);
-        }
-    }
-    kd.internalBufferDataType = Datatype::INT32;
+    return (params.outputs[0].PhysicalSizeInBytes() * 4 > params.engineInfo.maxLocalMemSize);
 }
 
 size_t GetScatterElementsUpdateChannelIndex(const scatter_elements_update_params& params) {
@@ -103,7 +78,7 @@ size_t GetScatterElementsUpdateChannelIndex(const scatter_elements_update_params
 
 ParamsKey ScatterElementsUpdateKernelRef::GetSupportedKey() const {
     ParamsKey k;
-    const std::vector<Datatype> supportedTypes{Datatype::F16, Datatype::BF16, Datatype::F32, Datatype::INT32, Datatype::INT8, Datatype::UINT8};
+    const std::vector<Datatype> supportedTypes{Datatype::F16, Datatype::F32, Datatype::INT32, Datatype::INT8, Datatype::UINT8};
     for (const auto t : supportedTypes) {
         k.EnableInputDataType(t);
         k.EnableOutputDataType(t);
@@ -254,15 +229,6 @@ bool ScatterElementsUpdateKernelRef::Validate(const Params& p) const {
 
     const scatter_elements_update_params& params = static_cast<const scatter_elements_update_params&>(p);
 
-    if (params.mode != ScatterUpdateReduction::NONE) {
-        const bool bf16_data = params.inputs[0].GetDType() == Datatype::BF16;
-        const bool bf16_updates = params.inputs[2].GetDType() == Datatype::BF16;
-        if ((bf16_data || bf16_updates || params.outputs[0].GetDType() == Datatype::BF16) &&
-            (!bf16_data || !bf16_updates || params.inputs[1].GetDType() != Datatype::INT32)) {
-            DO_NOT_USE_THIS_KERNEL(p.layerID);
-        }
-    }
-
     if (std::any_of(params.fused_ops.begin(), params.fused_ops.end(), [this](const auto& fused_op) {
             return !IsFusedPrimitiveSupported(fused_op);
         })) {
@@ -274,9 +240,6 @@ bool ScatterElementsUpdateKernelRef::Validate(const Params& p) const {
 
 bool ScatterElementsUpdateKernelRef::SkipKernelExecution(const scatter_elements_update_params& params, size_t kernel_id) {
     if (kernel_id == 0) {
-        if (is_bf16_reduction(params)) {
-            return KernelData::SkipKernelExecution(params);
-        }
         if (params.outputs[0].LogicalSize() != 0 && params.outputs[0] != params.inputs[0]) {
             return false;
         }
@@ -293,16 +256,23 @@ void ScatterElementsUpdateKernelRef::GetUpdateDispatchDataFunc(KernelData& kd) c
         const auto& prim_params = static_cast<const scatter_elements_update_params&>(params);
         if (prim_params.mode == ScatterUpdateReduction::NONE) {
             OPENVINO_ASSERT(kd.kernels.size() == 2, "[GPU] Invalid kernels size for update dispatch data func");
-        } else if (has_dynamic_memory_variants(prim_params)) {
-            OPENVINO_ASSERT(kd.kernels.size() == 5, "[GPU] Invalid kernels size for update dispatch data func");
         } else {
-            OPENVINO_ASSERT(kd.kernels.size() == 3, "[GPU] Invalid kernels size for update dispatch data func");
+            OPENVINO_ASSERT(kd.kernels.size() == 5, "[GPU] Invalid kernels size for update dispatch data func");
         }
 
         const bool use_local_memory = !is_global_memory(prim_params);
         const auto& output = prim_params.outputs[0];
         if (prim_params.mode != ScatterUpdateReduction::NONE) {
-            set_reduction_buffers(kd, prim_params);
+            kd.internalBuffers.clear();
+            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);
+            if (prim_params.mode == ScatterUpdateReduction::MEAN) {
+                kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);
+            }
+
+            if (!use_local_memory) {
+                kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);
+            }
+            kd.internalBufferDataType = Datatype::INT32;
         }
 
         for (size_t i = 0; i < kd.kernels.size(); ++i) {
@@ -311,13 +281,14 @@ void ScatterElementsUpdateKernelRef::GetUpdateDispatchDataFunc(KernelData& kd) c
             kd.kernels[i].params.workGroups.local = dispatchData.lws;
 
             bool is_skip = false;
-            if (has_dynamic_memory_variants(prim_params)) {
+            if (prim_params.mode != ScatterUpdateReduction::NONE) {
                 is_skip = (use_local_memory && is_dynamic_global_memory_kernel(i)) || (!use_local_memory && is_dynamic_local_memory_kernel(i));
             }
 
             kd.kernels[i].skip_execution = is_skip || SkipKernelExecution(prim_params, i);
 
             if (i >= 1 && prim_params.mode != ScatterUpdateReduction::NONE && use_local_memory) {
+                const auto& output = prim_params.outputs[0];
                 const auto buffer_size = output.PhysicalSizeInBytes() * 2;
                 kd.kernels[i].params.local_memory_args.clear();
                 kd.kernels[i].params.local_memory_args.push_back(buffer_size);
@@ -335,7 +306,7 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
 
     const auto& prim_params = static_cast<const scatter_elements_update_params&>(params);
     if (prim_params.mode != ScatterUpdateReduction::NONE) {
-        kernel_size += has_dynamic_memory_variants(prim_params) ? 3 : 1;
+        kernel_size += (params.is_shape_agnostic) ? 3 : 1;
     }
 
     KernelData kd = KernelData::Default<scatter_elements_update_params>(params, kernel_size);
@@ -348,7 +319,17 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
     const auto& output = newParams.outputs[0];
 
     if (!params.is_shape_agnostic && newParams.mode != ScatterUpdateReduction::NONE) {
-        set_reduction_buffers(kd, newParams);
+        kd.internalBuffers.clear();
+        kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // fixed point output
+        if (newParams.mode == ScatterUpdateReduction::MEAN) {
+            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // count for mean
+        }
+
+        if (!use_local_memory_for_static_shape) {
+            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // reduction value output
+            kd.internalBuffers.push_back(output.PhysicalSizeInBytes() * 2);  // reduction_thread_count output
+        }
+        kd.internalBufferDataType = Datatype::INT32;
     }
 
     // Define adjustment map for ITER based on kernel index
@@ -369,16 +350,20 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
         clKernelData& kernel = kd.kernels[i];
 
         int32_t iter = static_cast<int32_t>(i);
-        if (has_dynamic_memory_variants(newParams)) {
-            cldnn_jit.RemoveConstant("NO_LOCAL_MEMORY");
-            if (is_dynamic_global_memory_kernel(i)) {
-                cldnn_jit.AddConstant(MakeJitConstant("NO_LOCAL_MEMORY", 1));
+        if (params.is_shape_agnostic) {
+            if (newParams.mode != ScatterUpdateReduction::NONE) {
+                cldnn_jit.RemoveConstant("NO_LOCAL_MEMORY");
+                if (is_dynamic_global_memory_kernel(i)) {
+                    cldnn_jit.AddConstant(MakeJitConstant("NO_LOCAL_MEMORY", 1));
+                }
+                iter += adjust_iter(i);
             }
-            iter += adjust_iter(i);
-        } else if (!params.is_shape_agnostic && i >= 1 && newParams.mode != ScatterUpdateReduction::NONE && use_local_memory_for_static_shape) {
-            const auto buffer_size = output.PhysicalSizeInBytes() * 2;
-            kd.kernels[i].params.local_memory_args.clear();
-            kd.kernels[i].params.local_memory_args.push_back(buffer_size);
+        } else {
+            if (i >= 1 && newParams.mode != ScatterUpdateReduction::NONE && use_local_memory_for_static_shape) {
+                const auto buffer_size = output.PhysicalSizeInBytes() * 2;
+                kd.kernels[i].params.local_memory_args.clear();
+                kd.kernels[i].params.local_memory_args.push_back(buffer_size);
+            }
         }
 
         cldnn_jit.RemoveConstant("ITER");
@@ -406,11 +391,12 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
             // store output in fixed point
             kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, buf_idx++});
 
-            if (needs_update_counts(newParams)) {
+            // count_k buffer for mean (available for all ITERs including ITER=0)
+            if (newParams.mode == ScatterUpdateReduction::MEAN) {
                 kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, buf_idx++});
             }
 
-            if (i >= 1 && !is_bf16_reduction(newParams)) {
+            if (i >= 1) {
                 bool use_local_memory = use_local_memory_for_static_shape;
                 if (params.is_shape_agnostic) {
                     use_local_memory = is_dynamic_local_memory_kernel(i);

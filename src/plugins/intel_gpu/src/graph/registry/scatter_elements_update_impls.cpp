@@ -8,7 +8,7 @@
 #include "primitive_inst.h"
 
 #if OV_GPU_WITH_OCL
-#    include "impls/ocl/scatter_elements_update.hpp"
+    #include "impls/ocl/scatter_elements_update.hpp"
 #endif
 
 
