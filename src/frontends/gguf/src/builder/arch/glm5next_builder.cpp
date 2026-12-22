@@ -151,7 +151,7 @@ public:
 
 private:
     struct Mix {
-        std::string y;  // [1, 1, T, E] pre-weighted sum of the streams
+        std::string y;     // [1, 1, T, E] pre-weighted sum of the streams
         std::string post;  // [1, T, hc]
         std::string comb;  // [1, T, hc(src), hc(dst)]
     };
