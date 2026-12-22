@@ -277,6 +277,34 @@ class TestPooling(PytorchLayerTest):
         self._test(*self.create_model("max_pool3d_with_indices", **params, ceil_mode=ceil_mode, dilation=dilation),
                    ie_device, precision, ir_version, dynamic_shapes=is_dynamic_shapes)
 
+    @pytest.mark.parametrize("params", [{'kernel_size': 2, 'stride': None, 'padding': 0},
+                                        {'kernel_size': 3, 'stride': 1, 'padding': 1},
+                                        {'kernel_size': 3, 'stride': 2, 'padding': 1}])
+    @pytest.mark.parametrize("count_include_pad", [True, False])
+    @pytest.mark.parametrize("is_dynamic_shapes", [True, False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_avg_pool2d_divisor_override(self, params, count_include_pad, ie_device, precision, ir_version,
+                                         is_dynamic_shapes):
+        # divisor_override replaces the window divisor: out = window_sum / divisor, regardless of
+        # count_include_pad or the kernel area.
+        class aten_avg_pool2d_divisor_override(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.kernel_size = params["kernel_size"]
+                self.stride = params["stride"]
+                self.padding = params["padding"]
+                self.count_include_pad = count_include_pad
+
+            def forward(self, x):
+                return torch.nn.functional.avg_pool2d(x, kernel_size=self.kernel_size, stride=self.stride,
+                                                      padding=self.padding, count_include_pad=self.count_include_pad,
+                                                      divisor_override=3)
+
+        self.input_tensor = self.random.randn(1, 3, 15, 15)
+        self._test(aten_avg_pool2d_divisor_override(), "aten::avg_pool2d", ie_device, precision, ir_version,
+                   trace_model=True, freeze_model=False, dynamic_shapes=is_dynamic_shapes)
+
 
 class TestMaxPoolDynamicKernel(PytorchLayerTest):
     """max_pool with a kernel_size built from x.size(...).
