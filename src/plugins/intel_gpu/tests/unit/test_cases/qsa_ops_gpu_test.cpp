@@ -2136,8 +2136,8 @@ std::map<std::string, memory::ptr> input_buffers(network& net) {
 
 /// Copies the inputs just set on `net` into the buffers of `prev` wherever the layout is unchanged and binds those buffers
 /// again, as the plugin binds the same buffers on every inference: the next execution reads new values from the same memory.
-/// Each buffer is bound through a new view of it, as RemoteTensorImpl::get_memory() returns one on every call, so the binding
-/// record of a stage sees a new memory object of the same allocation and address.
+/// Each buffer is bound through a new view of it, as RemoteTensorImpl::get_memory() returns one on every call: a new memory
+/// object of the same allocation and address.
 /// Returns the number of inputs bound again.
 size_t rebind_previous_buffers(network& net, const std::map<std::string, memory::ptr>& prev) {
     size_t rebound = 0;

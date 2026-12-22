@@ -2259,7 +2259,7 @@ public:
             GPU_DEBUG_TRACE_DETAIL << std::endl;
         }
 
-        bind_arguments(stream, stage, desc, args);
+        stream.set_arguments(*stage.kernel, desc, args);
         desc.workGroups.global = global;
         desc.workGroups.local = local;
 
