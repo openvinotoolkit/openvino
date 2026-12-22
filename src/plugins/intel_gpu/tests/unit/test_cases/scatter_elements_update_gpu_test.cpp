@@ -5,6 +5,7 @@
 #include <gmock/gmock.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1092,6 +1093,10 @@ static void run_and_check_bf16_reduction(network& net, const bf16_reduction_inpu
     mem_lock<ov::bfloat16, mem_lock_type::read> result(output.get_memory(), get_test_stream());
     ASSERT_GE(result.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
+        if (std::isnan(expected[i])) {
+            ASSERT_TRUE(std::isnan(static_cast<float>(result[i]))) << "i=" << i;
+            continue;
+        }
         // Devices with cl_intel_bfloat16_conversions round to nearest even in hardware, while the software fallback
         // mirrors ov::bfloat16, which truncates when the kept LSB is even. Accept either single rounding.
         uint32_t f32_bits = 0;
@@ -1164,6 +1169,24 @@ INSTANTIATE_TEST_SUITE_P(
     scatter_elements_update_gpu_bf16_reduction_dynamic,
     testing::Combine(testing::Values(ScatterReduction::SUM, ScatterReduction::PROD, ScatterReduction::MIN, ScatterReduction::MAX, ScatterReduction::MEAN),
                      testing::Bool()));
+
+TEST(scatter_elements_update_gpu_bf16, min_max_nan_updates) {
+    const auto nan = ov::bfloat16(std::numeric_limits<float>::quiet_NaN());
+    const bf16_reduction_inputs in{
+        {1, 1, 1, 6},
+        {1, 1, 1, 2},
+        {ov::bfloat16(1.0f), nan, ov::bfloat16(3.0f), ov::bfloat16(4.0f), ov::bfloat16(5.0f), ov::bfloat16(6.0f)},
+        {0, 1},
+        {nan, ov::bfloat16(2.0f)}};
+    for (const auto reduction : {ScatterReduction::MIN, ScatterReduction::MAX}) {
+        SCOPED_TRACE(static_cast<int>(reduction));
+        for (const bool use_init_val : {false, true}) {
+            SCOPED_TRACE(use_init_val);
+            auto net = build_bf16_reduction_network(reduction, use_init_val, false, false, 6);
+            EXPECT_NO_FATAL_FAILURE(run_and_check_bf16_reduction(*net, in, reduction, use_init_val));
+        }
+    }
+}
 
 // Reduction::NONE with a fused activation is covered by the BF16 cases in scatter_elements_update_fusion_test.cpp.
 TEST(scatter_elements_update_gpu_bf16, min_max_infinities_and_untouched_bits) {

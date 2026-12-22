@@ -92,11 +92,18 @@ inline int FUNC(to_int)(INPUT2_TYPE data_in) {
     // f32/bf16: use a CAS loop over the float accumulator's bits.
     // fp16 / int: native atomic ops suffice for SUM/MIN/MAX/MEAN (fixed-point representation
     //             preserves ordering); only PROD requires a CAS loop.
+    // BF16 MIN/MAX select the incoming update on unordered comparisons, as in the reference.
 #    if FLOAT_ACCUMULATOR
 #        if REDUCE_MODE == SUM_MODE || REDUCE_MODE == MEAN_MODE
 #            define ATOMIC_REDUCE_OP(addr, val, scope) CAS_OP(addr, val, scope, as_int(as_float(expected_value) + as_float(val)))
+#        elif REDUCE_MODE == MIN_MODE && INPUT2_IS_BF16
+#            define ATOMIC_REDUCE_OP(addr, val, scope) \
+                CAS_OP(addr, val, scope, as_float(expected_value) < as_float(val) ? expected_value : val)
 #        elif REDUCE_MODE == MIN_MODE
 #            define ATOMIC_REDUCE_OP(addr, val, scope) CAS_OP(addr, val, scope, as_int(fmin(as_float(expected_value), as_float(val))))
+#        elif REDUCE_MODE == MAX_MODE && INPUT2_IS_BF16
+#            define ATOMIC_REDUCE_OP(addr, val, scope) \
+                CAS_OP(addr, val, scope, as_float(expected_value) > as_float(val) ? expected_value : val)
 #        elif REDUCE_MODE == MAX_MODE
 #            define ATOMIC_REDUCE_OP(addr, val, scope) CAS_OP(addr, val, scope, as_int(fmax(as_float(expected_value), as_float(val))))
 #        elif REDUCE_MODE == PROD_MODE
