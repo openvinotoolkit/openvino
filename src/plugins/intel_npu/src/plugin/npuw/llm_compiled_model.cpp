@@ -1734,6 +1734,18 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
         is_weightless = false;
     }
 
+    // The shared weights bank is written below by this wrapper, not by the stages. Let the stages report first: weights
+    // that were banked for an NPU without a device cannot be imported once a stage has failed over to another device.
+    if (!is_weightless) {
+        for (const auto& compiled_variant : m_generate_compiled_variants) {
+            compiled_variant->warn_offline_weights_unimportable();
+        }
+        m_prefill_compiled->warn_offline_weights_unimportable();
+        if (m_lm_head_compiled) {
+            m_lm_head_compiled->warn_offline_weights_unimportable();
+        }
+    }
+
     auto write_model_meta = [&](std::ostream& model_stream) {
         auto stream = Stream::writer(model_stream);
         // Serialize name

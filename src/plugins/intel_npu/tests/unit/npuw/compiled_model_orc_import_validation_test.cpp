@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <ranges>
 #include <sstream>
@@ -181,10 +182,13 @@ std::shared_ptr<ov::Model> make_simple_model(const std::string& name) {
 
 class ExportableSubCompiledModel final : public ov::ICompiledModel {
 public:
+    // An NPU compiled model without a physical device reports an empty execution_devices list (offline compile)
     ExportableSubCompiledModel(const std::shared_ptr<ov::Model>& model,
-                               const std::shared_ptr<const ov::IPlugin>& plugin)
+                               const std::shared_ptr<const ov::IPlugin>& plugin,
+                               std::vector<std::string> exec_devices = {"NPU"})
         : ov::ICompiledModel(model, plugin, nullptr, nullptr),
-          m_model(model) {}
+          m_model(model),
+          m_exec_devices(std::move(exec_devices)) {}
 
     void export_model(std::ostream& stream) const override {
         stream.write("compiled", 8);
@@ -195,7 +199,7 @@ public:
     void set_property(const ov::AnyMap&) override {}
     ov::Any get_property(const std::string& name) const override {
         if (name == ov::execution_devices.name()) {
-            return std::vector<std::string>{"NPU"};
+            return m_exec_devices;
         }
         return {};
     }
@@ -208,6 +212,7 @@ public:
 
 private:
     std::shared_ptr<ov::Model> m_model;
+    std::vector<std::string> m_exec_devices;
 };
 
 std::string make_submodel_orc_blob(const std::shared_ptr<TestPlugin>& plugin, const std::shared_ptr<TestCore>& core) {
@@ -635,3 +640,184 @@ TEST(CompiledModelOrcImportValidationTest, RejectsNoLinkPrevOutputProducer) {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// Offline (no physical device) export/import through the real ORC path with a mocked core
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+struct OfflineBlobSpec {
+    std::vector<std::string> dev_list;
+    std::string compile_device;             // what compile_for_success records
+    std::vector<std::string> exec_devices;  // what the compiled submodel reports
+    bool ensure_compatibility = false;
+    bool off_device_weights = false;  // weights were banked off-device (no bank references in these fixtures)
+};
+
+std::shared_ptr<ov::npuw::CompiledModel> make_offline_compiled_model(const std::shared_ptr<TestPlugin>& plugin,
+                                                                     const std::shared_ptr<TestCore>& core,
+                                                                     const OfflineBlobSpec& spec) {
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(make_simple_model("outer"), plugin, true);
+    std::map<std::string, std::string> props = {{"NPUW_DEVICES", spec.dev_list.front()}};
+    if (spec.ensure_compatibility) {
+        props["NPUW_ENSURE_COMPATIBILITY"] = "YES";
+    }
+    compiled->m_cfg.update(props);
+    compiled->m_dev_list = spec.dev_list;
+    compiled->m_inputs_to_submodels_inputs = {ov::npuw::CompiledModel::NO_LINK};
+    compiled->m_outputs_to_submodels_outputs = {{0u, 0u}};
+    compiled->m_param_subscribers.clear();
+    compiled->m_submodels_input_to_prev_output.clear();
+    compiled->set_weights_bank(ov::npuw::weights::bank("test_bank", core, ""));
+
+    ov::npuw::CompiledModel::CompiledModelDesc desc;
+    desc.compiled_model =
+        ov::SoPtr<ov::ICompiledModel>{std::make_shared<ExportableSubCompiledModel>(make_simple_model("submodel"),
+                                                                                   std::make_shared<TestPlugin>(),
+                                                                                   spec.exec_devices)};
+    desc.compile_device = spec.compile_device;
+    desc.off_device_weights = spec.off_device_weights;
+    desc.replaced_by = 0;
+    compiled->m_compiled_submodels.push_back(std::move(desc));
+    return compiled;
+}
+
+std::string export_blob(const ov::npuw::CompiledModel& compiled) {
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    compiled.export_model(stream);
+    return stream.str();
+}
+
+// Imports the blob and returns the device name NPUW asked the core to import the submodel on
+std::string import_and_get_device(const std::string& blob,
+                                  const std::shared_ptr<TestPlugin>& plugin,
+                                  const std::shared_ptr<TestCore>& core,
+                                  const std::vector<std::string>& imported_exec_devices,
+                                  std::shared_ptr<ov::npuw::CompiledModel>* result = nullptr) {
+    std::string device;
+    EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
+        .WillOnce([&](std::istream&, const std::string& dev, const ov::AnyMap&) {
+            device = dev;
+            return ov::SoPtr<ov::ICompiledModel>{
+                std::make_shared<ExportableSubCompiledModel>(make_simple_model("imported"),
+                                                             plugin,
+                                                             imported_exec_devices)};
+        });
+    std::istringstream input(blob, std::ios::in | std::ios::binary);
+    auto imported = ov::npuw::CompiledModel::import_model(input, plugin, {});
+    if (result) {
+        *result = imported;
+    }
+    return device;
+}
+
+}  // namespace
+
+// The bug: an NPU submodel compiled without a device reports no execution device and export threw.
+TEST(OfflineExportTest, ExportsAndImportsOnTheCompileDevice) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU"}, "NPU", {}});
+    std::string blob;
+    ASSERT_NO_THROW(blob = export_blob(*compiled));
+    EXPECT_EQ(std::string::npos, blob.find("OFF_DEVICE"));
+    EXPECT_EQ("NPU", import_and_get_device(blob, plugin, core, {"NPU.0"}));
+}
+
+// Without a recorded compile device there is nothing to export for: a readable error, not an assertion
+TEST(OfflineExportTest, MissingCompileDeviceGivesReadableError) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU"}, "", {}});
+    OV_EXPECT_THROW_HAS_SUBSTRING(export_blob(*compiled), ov::Exception, "not listed in NPUW_DEVICES (NPU)");
+}
+
+// NPUW_DEVICES=NPU.4000,NPU.5010 with a subgraph compiled for the second entry keeps that entry
+TEST(OfflineExportTest, PinnedSecondDeviceSurvivesRoundTrip) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU.4000", "NPU.5010"}, "NPU.5010", {}});
+    const auto blob = export_blob(*compiled);
+    EXPECT_EQ("NPU.5010", import_and_get_device(blob, plugin, core, {}));
+}
+
+TEST(OfflineExportTest, FirstOfTwoDevicesIsKept) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU.4000", "NPU.5010"}, "NPU.4000", {}});
+    EXPECT_EQ("NPU.4000", import_and_get_device(export_blob(*compiled), plugin, core, {}));
+}
+
+// Baseline behaviour pinned: the recorded device name is handed to the core verbatim. NPUW does not retarget a
+// device the host may not have (e.g. NPU.99); the plugin decides ("Device not found.").
+TEST(OfflineExportTest, RecordedDeviceIsImportedVerbatim) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU.99"}, "NPU.99", {}});
+    EXPECT_EQ("NPU.99", import_and_get_device(export_blob(*compiled), plugin, core, {}));
+}
+
+// An on-device model keeps using its execution device; the compile device is never consulted
+TEST(OfflineExportTest, OnDeviceExportIsUnchanged) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU"}, "CPU", {"NPU.0"}});
+    EXPECT_EQ("NPU", import_and_get_device(export_blob(*compiled), plugin, core, {"NPU.0"}));
+}
+
+// NPUW_ENSURE_COMPATIBILITY used to reject the empty device of an off-device submodel
+TEST(OfflineExportTest, EnsureCompatibilityAcceptsOfflineNpu) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU"}, "NPU", {}, true});
+    EXPECT_NO_THROW(export_blob(*compiled));
+}
+
+TEST(OfflineExportTest, EnsureCompatibilityStillRejectsNonNpu) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"CPU"}, "CPU", {}, true});
+    OV_EXPECT_THROW_HAS_SUBSTRING(export_blob(*compiled), ov::Exception, "device \"CPU\"");
+    auto on_device_cpu = make_offline_compiled_model(plugin, core, {{"CPU"}, "CPU", {"CPU"}, true});
+    OV_EXPECT_THROW_HAS_SUBSTRING(export_blob(*on_device_cpu), ov::Exception, "device \"CPU\"");
+}
+
+// An imported model can be exported again even if it still has no execution device
+TEST(OfflineExportTest, ReExportAfterImportKeepsTheDevice) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU.4000", "NPU.5010"}, "NPU.5010", {}});
+    std::shared_ptr<ov::npuw::CompiledModel> imported;
+    ASSERT_EQ("NPU.5010", import_and_get_device(export_blob(*compiled), plugin, core, {}, &imported));
+    ASSERT_NE(nullptr, imported);
+
+    std::string again;
+    ASSERT_NO_THROW(again = export_blob(*imported));
+    EXPECT_EQ("NPU.5010", import_and_get_device(again, plugin, core, {}));
+}
+
+// On a host with the device the imported submodel reports its physical device ("NPU.0"), not the selector it was
+// imported on. A re-export must still keep the pinned entry instead of falling back to the first NPU entry.
+TEST(OfflineExportTest, ReExportAfterImportOnPhysicalNpuKeepsPinnedSelector) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU.4000", "NPU.5010"}, "NPU.5010", {}});
+    std::shared_ptr<ov::npuw::CompiledModel> imported;
+    ASSERT_EQ("NPU.5010", import_and_get_device(export_blob(*compiled), plugin, core, {"NPU.0"}, &imported));
+    ASSERT_NE(nullptr, imported);
+
+    std::string again;
+    ASSERT_NO_THROW(again = export_blob(*imported));
+    EXPECT_EQ("NPU.5010", import_and_get_device(again, plugin, core, {"NPU.0"}));
+}
+
+// The same for the first entry and for an un-indexed selector
+TEST(OfflineExportTest, ReExportOnPhysicalNpuKeepsOtherSelectors) {
+    for (const auto& selector : std::vector<std::string>{"NPU.4000", "NPU"}) {
+        auto [plugin, core] = make_test_plugin_with_core();
+        auto compiled = make_offline_compiled_model(plugin, core, {{"NPU.4000", "NPU.5010", "NPU"}, selector, {}});
+        std::shared_ptr<ov::npuw::CompiledModel> imported;
+        ASSERT_EQ(selector, import_and_get_device(export_blob(*compiled), plugin, core, {"NPU.0"}, &imported));
+        EXPECT_EQ(selector, import_and_get_device(export_blob(*imported), plugin, core, {"NPU.0"})) << selector;
+    }
+}
+
+// An offline subgraph without bank references needs no bank on import: it can be exported after it failed over to
+// CPU and is imported on the device it runs on now.
+TEST(OfflineExportTest, ExportAfterFailoverWithoutBankedWeights) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    auto compiled = make_offline_compiled_model(plugin, core, {{"NPU", "CPU"}, "NPU", {"CPU"}, false, true});
+    std::string blob;
+    ASSERT_NO_THROW(blob = export_blob(*compiled));
+    EXPECT_EQ("CPU", import_and_get_device(blob, plugin, core, {"CPU"}));
+}

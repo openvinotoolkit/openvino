@@ -775,6 +775,31 @@ public:
         model.finalize_weights_bank();
         model.m_eval_future.get();
     }
+
+    static void set_dev_list(CompiledModel& model, std::vector<std::string> devices) {
+        model.m_dev_list = std::move(devices);
+    }
+    static std::string target_device(const CompiledModel& model, std::size_t idx) {
+        return model.target_device(idx);
+    }
+    static std::string weights_bank_device(const CompiledModel& model, std::size_t idx) {
+        return model.weights_bank_device(idx);
+    }
+    static std::string offline_weights_failover_warning(const CompiledModel& model) {
+        return model.offline_weights_failover_warning();
+    }
+    static std::string global_mem_device(const CompiledModel& model) {
+        return model.global_mem_device();
+    }
+    static std::size_t find_device_index_for_test(const std::vector<std::string>& devices, const std::string& name) {
+        return CompiledModel::find_device_index(devices, name);
+    }
+    static std::string offline_target_warning_for_test(const std::string& device, const std::string& platform) {
+        return CompiledModel::offline_target_warning(device, platform);
+    }
+    static bool first_offline_warning_for(CompiledModel& model, const std::string& device) {
+        return model.first_offline_warning_for(device);
+    }
 };
 }  // namespace ov::npuw
 
@@ -3163,6 +3188,469 @@ TEST(SerializationTest, MmapWeights_releases_provider_handle) {
         }
         EXPECT_FALSE(ov::test::utils::is_file_handle_open(last_handle)) << "cycle " << cycle;
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Off-device (offline) compilation: no execution device is reported by the compiled submodels
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+// Reports a fixed execution_devices list: empty is what an NPU compiled model returns without a physical device.
+class ExecDevicesCompiledModel final : public ov::ICompiledModel {
+public:
+    ExecDevicesCompiledModel(const std::shared_ptr<ov::Model>& model,
+                             const std::shared_ptr<const ov::IPlugin>& plugin,
+                             std::vector<std::string> exec_devices)
+        : ov::ICompiledModel(model, plugin, nullptr, nullptr),
+          m_exec_devices(std::move(exec_devices)) {}
+
+    void export_model(std::ostream&) const override {}
+    std::shared_ptr<const ov::Model> get_runtime_model() const override {
+        OPENVINO_THROW("Unexpected get_runtime_model call");
+    }
+    void set_property(const ov::AnyMap&) override {}
+    ov::Any get_property(const std::string& name) const override {
+        OPENVINO_ASSERT(name == ov::execution_devices.name(), "Unsupported property: ", name);
+        return ov::Any(m_exec_devices);
+    }
+    // what a failsafe compiled model reports after the active device changed (e.g. NPU -> CPU failover)
+    void set_exec_devices(std::vector<std::string> exec_devices) {
+        m_exec_devices = std::move(exec_devices);
+    }
+    std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override {
+        OPENVINO_THROW("Unexpected create_sync_infer_request call");
+    }
+
+private:
+    std::vector<std::string> m_exec_devices;
+};
+
+ov::SoPtr<ov::ICompiledModel> make_exec_devices_compiled_model(std::vector<std::string> exec_devices) {
+    auto plugin = std::make_shared<SerializationNullPlugin>();
+    return ov::SoPtr<ov::ICompiledModel>(
+        std::make_shared<ExecDevicesCompiledModel>(make_validation_model(1), plugin, std::move(exec_devices)));
+}
+
+std::string wire_bytes(ov::npuw::weights::Bank& bank) {
+    std::stringstream ss;
+    ov::npuw::s11n::write(ss, bank);
+    return ss.str();
+}
+
+}  // namespace
+
+// target_device() is the execution device whenever there is one (nothing changes for on-device models)
+TEST(OffDeviceTest, TargetDeviceIsExecutionDeviceWhenPresent) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto compiled = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*compiled, {"NPU", "CPU"});
+    DescAccess::compiled_model(Access::append_submodel(*compiled)) = make_exec_devices_compiled_model({"NPU.0"});
+    DescAccess::compiled_model(Access::append_submodel(*compiled)) = make_exec_devices_compiled_model({"CPU"});
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(compiled->submodel_device(i), Access::target_device(*compiled, i));
+        EXPECT_EQ(compiled->submodel_device(i), Access::weights_bank_device(*compiled, i));
+    }
+    EXPECT_EQ("NPU.0", Access::target_device(*compiled, 0));
+    EXPECT_EQ("CPU", Access::weights_bank_device(*compiled, 1));
+}
+
+// An off-device submodel reports no execution device at runtime, but its compile target is known for export
+TEST(OffDeviceTest, TargetDeviceFallsBackToCompileDevice) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto compiled = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*compiled, {"NPU"});
+    auto& off_device = Access::append_submodel(*compiled);
+    DescAccess::compiled_model(off_device) = make_exec_devices_compiled_model({});
+    off_device.compile_device = "NPU";
+    Access::append_submodel(*compiled);                  // optimized out: no compiled model
+    Access::append_submodel(*compiled).replaced_by = 0;  // function call of the off-device body
+
+    EXPECT_EQ("", compiled->submodel_device(0));  // runtime view is unchanged
+    EXPECT_EQ("NPU", Access::target_device(*compiled, 0));
+    EXPECT_EQ("", Access::target_device(*compiled, 1));
+    EXPECT_EQ("NPU", Access::target_device(*compiled, 2));
+}
+
+// NPUW_DEVICES=NPU.4000,NPU.5010 with a subgraph pinned to the second entry keeps its target
+TEST(OffDeviceTest, PinnedTargetIsKept) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto compiled = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*compiled, {"NPU.4000", "NPU.5010"});
+    auto& pinned = Access::append_submodel(*compiled);
+    DescAccess::compiled_model(pinned) = make_exec_devices_compiled_model({});
+    pinned.compile_device = "NPU.5010";
+    EXPECT_EQ("NPU.5010", Access::target_device(*compiled, 0));
+    EXPECT_EQ(1u, Access::find_device_index_for_test(std::vector<std::string>{"NPU.4000", "NPU.5010"}, "NPU.5010"));
+    EXPECT_EQ(0u, Access::find_device_index_for_test(std::vector<std::string>{"NPU.4000", "NPU.5010"}, "NPU.4000"));
+    // un-indexed execution device still matches by the canonical name (first entry)
+    EXPECT_EQ(0u, Access::find_device_index_for_test(std::vector<std::string>{"NPU.4000", "NPU.5010"}, "NPU.0"));
+}
+
+// A model restored from a blob keeps the recorded selector while the runtime device is of the same kind
+TEST(OffDeviceTest, RestoredModelKeepsTheRecordedSelector) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto make = [&](bool from_blob, std::vector<std::string> exec_devices) {
+        auto compiled = Access::make_serialized_compiled_model();
+        Access::set_dev_list(*compiled, {"NPU.4000", "NPU.5010", "CPU"});
+        auto& body = Access::append_submodel(*compiled);
+        DescAccess::compiled_model(body) = make_exec_devices_compiled_model(std::move(exec_devices));
+        body.compile_device = "NPU.5010";
+        body.device_from_blob = from_blob;
+        Access::append_submodel(*compiled).replaced_by = 0;
+        return compiled;
+    };
+
+    auto restored = make(true, {"NPU.0"});  // an NPU always reports NPU.0
+    EXPECT_EQ("NPU.5010", Access::target_device(*restored, 0));
+    EXPECT_EQ("NPU.5010", Access::target_device(*restored, 1));  // function call of the body
+    EXPECT_EQ("NPU.0", restored->submodel_device(0));            // the runtime view is unchanged
+
+    // another kind of device (runtime failover to CPU) is reported as it is
+    EXPECT_EQ("CPU", Access::target_device(*make(true, {"CPU"}), 0));
+    // not restored from a blob: unchanged, the execution device decides (baseline behaviour)
+    EXPECT_EQ("NPU.0", Access::target_device(*make(false, {"NPU.0"}), 0));
+    EXPECT_EQ(0u, Access::find_device_index_for_test({"NPU.4000", "NPU.5010"}, "NPU.0"));
+}
+
+TEST(OffDeviceTest, UnlistedDeviceGivesReadableError) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    OV_EXPECT_THROW_HAS_SUBSTRING(Access::find_device_index_for_test({"CPU"}, "NPU.5010"),
+                                  ov::Exception,
+                                  "not listed in NPUW_DEVICES (CPU)");
+    OV_EXPECT_THROW_HAS_SUBSTRING(Access::find_device_index_for_test({"NPU"}, ""), ov::Exception, "NPUW_DEVICES");
+}
+
+// An off-device NPU submodel must not make the model claim NPU global memory: the infer request caches that flag
+// and would then ask the CPU plugin for an NPU remote context after a CPU failover.
+TEST(OffDeviceTest, GlobalMemDeviceStaysHost) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto compiled = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*compiled, {"NPU", "CPU"});
+    auto& off_device = Access::append_submodel(*compiled);
+    DescAccess::compiled_model(off_device) = make_exec_devices_compiled_model({});
+    off_device.compile_device = "NPU";
+    EXPECT_EQ("CPU", Access::global_mem_device(*compiled));
+}
+
+namespace {
+// Off-device model with one body (index 0) and one folded call site (index 1). `body_banked` / `call_banked` say
+// whether the subgraph references weights bank entries (closure_uid != -1) as opposed to having no banked weights.
+struct OffDeviceFailoverModel {
+    std::shared_ptr<ov::npuw::CompiledModel> model;
+    ov::SoPtr<ov::ICompiledModel> cm;
+
+    OffDeviceFailoverModel(bool body_banked, bool call_banked, bool off_device_weights = true) {
+        using Access = ov::npuw::CompiledModelDescSerializationAccess;
+        using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+        model = Access::make_serialized_compiled_model();
+        Access::set_dev_list(*model, {"NPU", "CPU"});
+        cm = make_exec_devices_compiled_model({});
+        auto& body = Access::append_submodel(*model);
+        DescAccess::compiled_model(body) = cm;
+        body.compile_device = "NPU";
+        body.off_device_weights = off_device_weights;
+        body.closure.unsafe_get().closure_uid = {body_banked ? int64_t{3} : int64_t{-1}};
+        auto& call = Access::append_submodel(*model);  // appended last: `body` may dangle past this point
+        call.replaced_by = 0;
+        call.off_device_weights = off_device_weights;
+        call.closure.unsafe_get().closure_uid = {call_banked ? int64_t{4} : int64_t{-1}};
+    }
+    void run_on(std::vector<std::string> devices) {
+        static_cast<ExecDevicesCompiledModel*>(cm._ptr.get())->set_exec_devices(std::move(devices));
+    }
+    // What the export would tell the user (empty: nothing to report). The export itself is never blocked.
+    std::string warning() const {
+        return ov::npuw::CompiledModelDescSerializationAccess::offline_weights_failover_warning(*model);
+    }
+};
+}  // namespace
+
+// Weights banked off-device are written as the NPU bank. After a CPU failover the exported child would not match
+// that key. As for a model compiled on a device that failed over, the export still goes ahead (the blob only cannot be
+// imported), and the user is warned.
+TEST(OffDeviceTest, FullWeightExportWarnsAfterFailover) {
+    OffDeviceFailoverModel offline(true, true);
+    EXPECT_TRUE(offline.warning().empty());  // still off-device
+    offline.run_on({"CPU"});                 // NPU -> CPU
+    const auto warning = offline.warning();
+    EXPECT_NE(std::string::npos, warning.find("after a failover")) << warning;
+    EXPECT_NE(std::string::npos, warning.find("cannot be imported")) << warning;
+
+    // on-device models are not affected by this check (their export is never reported)
+    OffDeviceFailoverModel on_device(true, true, false);
+    on_device.run_on({"CPU"});
+    EXPECT_TRUE(on_device.warning().empty());
+}
+
+// A subgraph with no bank references needs no bank on import, so a failover has nothing to report
+TEST(OffDeviceTest, FailoverWithoutBankedWeightsHasNoWarning) {
+    OffDeviceFailoverModel model(false, false);
+    model.run_on({"CPU"});
+    EXPECT_TRUE(model.warning().empty());
+}
+
+// Folded functions: every call site owns its closure, so the bank references are looked up per subgraph
+TEST(OffDeviceTest, FailoverChecksBankReferencesOfCallSites) {
+    OffDeviceFailoverModel call_only(false, true);
+    call_only.run_on({"CPU"});
+    EXPECT_NE(std::string::npos, call_only.warning().find("subgraph 1 ")) << call_only.warning();
+
+    OffDeviceFailoverModel body_only(true, false);
+    body_only.run_on({"CPU"});
+    EXPECT_NE(std::string::npos, body_only.warning().find("subgraph 0 ")) << body_only.warning();
+}
+
+// The un-indexed NPU bank is resolved by any NPU.<n>, so moving to a real NPU keeps the blob importable
+TEST(OffDeviceTest, FailoverToAnotherNpuHasNoWarning) {
+    OffDeviceFailoverModel model(true, true);
+    model.run_on({"NPU.0"});
+    EXPECT_TRUE(model.warning().empty());
+}
+
+TEST(OffDeviceTest, WeightsBankDeviceIsOffDeviceKey) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto compiled = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*compiled, {"NPU"});
+    DescAccess::compiled_model(Access::append_submodel(*compiled)) = make_exec_devices_compiled_model({});
+    EXPECT_EQ(ov::npuw::weights::kOffDeviceBank, Access::weights_bank_device(*compiled, 0));
+    EXPECT_NE("CPU", Access::weights_bank_device(*compiled, 0));
+}
+
+// The off-device bank is written under the un-indexed "NPU" name: the format is unchanged and every reader
+// resolves it for any "NPU.<n>". The in-memory key never reaches a blob.
+TEST(OffDeviceTest, BankIsWrittenAsNpuAndResolvedOnDevice) {
+    using namespace ov::npuw::s11n;
+    auto first = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {1.0f, 2.0f}, 0);
+    auto second = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {3.0f, 4.0f}, first->get_byte_size());
+
+    ov::npuw::weights::Bank offline(nullptr, "", "offline");
+    const auto uid0 = offline.registerLT(ov::npuw::weights::LazyTensor(first), ov::npuw::weights::kOffDeviceBank);
+    const auto uid1 = offline.registerLT(ov::npuw::weights::LazyTensor(second), ov::npuw::weights::kOffDeviceBank);
+    offline.evaluate_and_allocate();
+    EXPECT_FALSE(offline.is_remote(uid0));
+
+    const auto bytes = wire_bytes(offline);
+    EXPECT_EQ(std::string::npos, bytes.find("OFF_DEVICE"));
+    EXPECT_NE(std::string::npos, bytes.find("NPU"));
+
+    ov::npuw::weights::Bank imported(make_host_tensor_core(), "", "imported");
+    std::stringstream ss(bytes);
+    read(ss, imported);
+    // Restored under the NPU bank, so closures must be reported as remote (bound without a copy)
+    EXPECT_TRUE(imported.is_remote(uid0));
+    EXPECT_TRUE(imported.is_remote(uid1));
+    for (const std::string dev : {"NPU", "NPU.0", "NPU.5010"}) {
+        expect_tensors_equal(offline.get(uid0, ov::npuw::weights::kOffDeviceBank), imported.get(uid0, dev));
+        expect_tensors_equal(offline.get(uid1, ov::npuw::weights::kOffDeviceBank), imported.get(uid1, dev));
+    }
+    // There is no rule for a CPU bank to serve a device lookup
+    OV_EXPECT_THROW(imported.get(uid0, "CPU"), ov::Exception, testing::HasSubstr("has no storage"));
+}
+
+// NPUW_WEIGHTS_BANK_ALLOC overrides the bank of regular devices, but must not capture off-device weights
+TEST(OffDeviceTest, AllocOverrideDoesNotCaptureOffDeviceWeights) {
+    using namespace ov::npuw::s11n;
+    auto w = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {1.0f, 2.0f}, 0);
+
+    ov::npuw::weights::Bank bank(nullptr, "CPU", "alloc-cpu");
+    const auto off_uid = bank.registerLT(ov::npuw::weights::LazyTensor(w), ov::npuw::weights::kOffDeviceBank);
+    bank.evaluate_and_allocate();
+
+    const auto bytes = wire_bytes(bank);
+    EXPECT_EQ(std::string::npos, bytes.find("OFF_DEVICE"));
+    ov::npuw::weights::Bank imported(make_host_tensor_core(), "", "imported");
+    std::stringstream ss(bytes);
+    read(ss, imported);
+    EXPECT_NO_THROW(imported.get(off_uid, "NPU.0"));  // written as NPU, not as CPU
+}
+
+// A bank restored from an on-device blob keeps resolving the exact device and the legacy un-indexed NPU key
+TEST(OffDeviceTest, OnDeviceBankBehaviourIsUnchanged) {
+    using namespace ov::npuw::s11n;
+    auto w = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {1.0f, 2.0f}, 0);
+    {
+        ov::npuw::weights::Bank cpu(nullptr, "", "cpu");
+        const auto uid = cpu.registerLT(ov::npuw::weights::LazyTensor(w), "CPU");
+        cpu.evaluate_and_allocate();
+        EXPECT_NO_THROW(cpu.get(uid, "CPU"));
+        std::stringstream ss(wire_bytes(cpu));
+        ov::npuw::weights::Bank res(make_host_tensor_core(), "", "res");
+        read(ss, res);
+        EXPECT_NO_THROW(res.get(uid, "CPU"));
+        OV_EXPECT_THROW(res.get(uid, "NPU.0"), ov::Exception, testing::HasSubstr("has no storage"));
+    }
+}
+
+// Finalize with a submodel that has no execution device: weights stay in host memory without asking the core for a
+// remote context (the null core here would crash otherwise), and the closure round-trips through the bank.
+TEST(OffDeviceTest, FinalizeAndReconstructClosure) {
+    using namespace ov::npuw::s11n;
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto offline = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*offline, {"NPU"});
+    auto& submodel = Access::append_submodel(*offline);
+    submodel.replaced_by = 0;  // a function body refers to itself, as in production
+    DescAccess::compiled_model(submodel) = make_exec_devices_compiled_model({});
+    auto weights = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, std::vector<float>{1.f, 2.f});
+    submodel.lazy_closure.emplace_back(weights);
+    auto& closure = submodel.closure.get();
+    closure.closure.resize(1);
+    closure.is_remote.resize(1, true);
+    closure.closure_uid.resize(1, -1);
+
+    auto bank = std::make_shared<ov::npuw::weights::Bank>(nullptr, "", "off-device-bank");
+    Access::set_weights_bank(*offline, bank);
+    Access::run_finalize_and_wait(*offline);
+    const auto uid = closure.closure_uid[0];
+    ASSERT_NE(-1, uid);
+    EXPECT_FALSE(closure.is_remote[0]);
+    ASSERT_TRUE(closure.closure[0]);
+    EXPECT_EQ(1.f, closure.closure[0].data<float>()[0]);
+    EXPECT_EQ(2.f, closure.closure[0].data<float>()[1]);
+
+    // On-device import: the bank comes from the blob, the submodel has a real execution device
+    auto restored = std::make_shared<ov::npuw::weights::Bank>(make_host_tensor_core(), "", "restored");
+    std::stringstream ss(wire_bytes(*bank));
+    read(ss, *restored);
+    auto online = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*online, {"NPU"});
+    auto& on_sub = Access::append_submodel(*online);
+    on_sub.replaced_by = 0;
+    DescAccess::compiled_model(on_sub) = make_exec_devices_compiled_model({"NPU.0"});
+    auto& on_closure = on_sub.closure.get();
+    on_closure.closure.resize(1);
+    on_closure.is_remote.resize(1, false);
+    on_closure.closure_uid.assign(1, uid);
+    Access::set_weights_bank(*online, restored);
+    EXPECT_NO_THROW(Access::run_reconstruct_closure(*online));
+    ASSERT_TRUE(on_closure.closure[0]);
+    EXPECT_EQ(2.f, on_closure.closure[0].data<float>()[1]);
+}
+
+// A CPU failover of an on-device submodel must be reflected by the runtime views (global memory device, bank key),
+// exactly as at baseline, and an off-device NPU submodel must never make the model look NPU-resident: the infer
+// request caches "global memory is NPU" once and would then ask the CPU plugin for an NPU remote context.
+TEST(OffDeviceTest, RuntimeViewsFollowTheExecutionDeviceAcrossFailover) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto compiled = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*compiled, {"NPU", "CPU"});
+    auto& subm = Access::append_submodel(*compiled);
+    subm.replaced_by = 0;
+    auto on_device = make_exec_devices_compiled_model({"NPU.0"});
+    DescAccess::compiled_model(subm) = on_device;
+    subm.compile_device = "NPU";
+    auto* failsafe_like = dynamic_cast<ExecDevicesCompiledModel*>(on_device._ptr.get());
+    ASSERT_NE(nullptr, failsafe_like);
+
+    EXPECT_EQ("NPU", Access::global_mem_device(*compiled));
+    EXPECT_EQ("NPU.0", compiled->submodel_device(0));
+    EXPECT_EQ("NPU.0", Access::target_device(*compiled, 0));
+
+    failsafe_like->set_exec_devices({"CPU"});  // runtime failover to CPU
+    EXPECT_EQ("CPU", Access::global_mem_device(*compiled));
+    EXPECT_EQ("CPU", compiled->submodel_device(0));
+    EXPECT_EQ("CPU", Access::target_device(*compiled, 0));  // the compile device never overrides a real device
+    EXPECT_EQ("CPU", Access::weights_bank_device(*compiled, 0));
+
+    // Off-device: every runtime view stays empty/host, only the export target is known
+    failsafe_like->set_exec_devices({});
+    EXPECT_EQ("CPU", Access::global_mem_device(*compiled));
+    EXPECT_EQ("", compiled->submodel_device(0));
+    EXPECT_EQ("NPU", Access::target_device(*compiled, 0));
+    EXPECT_EQ(ov::npuw::weights::kOffDeviceBank, Access::weights_bank_device(*compiled, 0));
+}
+
+// Offline compile: "NPU.4000" with NPU_PLATFORM=5010 "compiles" (the platform is the target) but the blob would be
+// recorded for NPU.4000. The warning is only a diagnostic and must be precise: no noise for indices, un-indexed
+// names, a matching platform or a platform that is not a number.
+TEST(OffDeviceTest, OfflineTargetWarningFlagsAnotherArchitecture) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    const auto warning = Access::offline_target_warning_for_test("NPU.4000", "5010");
+    EXPECT_NE(std::string::npos, warning.find("NPU.4000"));
+    EXPECT_NE(std::string::npos, warning.find("NPU_PLATFORM=5010"));
+    EXPECT_NE(std::string::npos, warning.find("NPUW_SUBMODEL_DEVICE"));
+    EXPECT_FALSE(Access::offline_target_warning_for_test("NPU.4000", "NPU5010").empty());  // platform spelled NPU5010
+    EXPECT_FALSE(Access::offline_target_warning_for_test("NPU.3720", "NPU.5010").empty());
+}
+
+// A model with many subgraphs on the same mismatching device must warn once for that device, not once per subgraph
+TEST(OffDeviceTest, OfflineTargetWarningIsReportedOncePerDevice) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    auto compiled = Access::make_serialized_compiled_model();
+    EXPECT_TRUE(Access::first_offline_warning_for(*compiled, "NPU.4000"));
+    EXPECT_FALSE(Access::first_offline_warning_for(*compiled, "NPU.4000"));
+    EXPECT_TRUE(Access::first_offline_warning_for(*compiled, "NPU.3720"));
+    EXPECT_FALSE(Access::first_offline_warning_for(*compiled, "NPU.3720"));
+}
+
+TEST(OffDeviceTest, OfflineTargetWarningIsSilentWhenNothingConflicts) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.5010", "5010").empty());     // same architecture
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.5010", "NPU5010").empty());  // same, other spelling
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU", "5010").empty());          // un-indexed
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.0", "5010").empty());        // device index
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.99", "5010").empty());       // index-like id
+    EXPECT_TRUE(Access::offline_target_warning_for_test("CPU", "5010").empty());          // not an NPU label
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.4000", "").empty());         // no platform given
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.4000", "AUTO_DETECT").empty());
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.abcd", "5010").empty());  // not numeric
+}
+
+// An 'X' in an architecture id stands for any digit of a family (NPU.40XX); it never makes a device index comparable
+TEST(OffDeviceTest, OfflineTargetWarningAcceptsFamilyWildcards) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.40XX", "4000").empty());
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.40xx", "NPU4000").empty());
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.XXXX", "5010").empty());
+    EXPECT_FALSE(Access::offline_target_warning_for_test("NPU.40XX", "5010").empty());
+    EXPECT_FALSE(Access::offline_target_warning_for_test("NPU.40xx", "NPU3720").empty());
+    // ids of another length are not comparable to the platform
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.40X", "4000").empty());
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.50100", "5010").empty());
+    // a wildcard-looking platform is never a pattern, and short ids stay device indices
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.3720", "VPUX3720").empty());
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.X", "5010").empty());
+    EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.1", "3720").empty());
+}
+
+// Every spelling of a platform that the plugin accepts reduces to the same architecture id (3720 also has VPU names)
+TEST(OffDeviceTest, OfflineTargetWarningUnderstandsPlatformSpellings) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    for (const auto* platform : {"3720", "NPU3720", "VPU3720", "NPU.3720"}) {
+        EXPECT_TRUE(Access::offline_target_warning_for_test("NPU.3720", platform).empty()) << platform;
+        EXPECT_FALSE(Access::offline_target_warning_for_test("NPU.5010", platform).empty()) << platform;
+    }
+    EXPECT_FALSE(Access::offline_target_warning_for_test("NPU.3720", "5010").empty());
+    EXPECT_FALSE(Access::offline_target_warning_for_test("NPU.3720", "NPU4000").empty());
+}
+
+// The warning never changes which device is recorded or exported
+TEST(OffDeviceTest, OfflineTargetWarningDoesNotChangeTheTarget) {
+    using Access = ov::npuw::CompiledModelDescSerializationAccess;
+    using DescAccess = ov::npuw::CompiledModelDescTestAccessor;
+    auto compiled = Access::make_serialized_compiled_model();
+    Access::set_dev_list(*compiled, {"NPU.4000", "NPU.5010"});
+    auto& subm = Access::append_submodel(*compiled);
+    DescAccess::compiled_model(subm) = make_exec_devices_compiled_model({});
+    subm.compile_device = "NPU.4000";
+    EXPECT_FALSE(Access::offline_target_warning_for_test(subm.compile_device, "5010").empty());
+    EXPECT_EQ("NPU.4000", Access::target_device(*compiled, 0));
 }
 
 // TODO: add tests on CompiledModel and LLMCompiledModel once tests have access to any model to test on

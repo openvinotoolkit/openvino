@@ -4,7 +4,9 @@
 #include "compiled_model.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <string>
@@ -48,6 +50,7 @@
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "intel_npu/npuw_private_properties.hpp"
+#include "intel_npu/utils/logger/logger.hpp"
 #include "llm_compiled_model.hpp"
 #include "openvino/core/descriptor/tensor.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -66,15 +69,6 @@ std::string canonical_device_name(const std::string& device_name) {
 }
 
 void pre_load_transform(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& props);
-
-std::size_t find_device_index(const std::vector<std::string>& devices, const std::string& device_name) {
-    const auto canonical_name = canonical_device_name(device_name);
-    const auto it = std::find_if(devices.begin(), devices.end(), [&](const std::string& candidate) {
-        return canonical_device_name(candidate) == canonical_name;
-    });
-    NPUW_ASSERT(it != devices.end());
-    return static_cast<std::size_t>(it - devices.begin());
-}
 
 void split_properties(const ov::AnyMap& properties,
                       ov::AnyMap& npu_plugin_properties,
@@ -287,8 +281,92 @@ ov::npuw::DeviceProperties get_properties_per_device(const std::shared_ptr<const
     }
     return device_properties;
 }
+
+// The device each model of a subgraph was actually compiled on. The main (un-suffixed) model wins over the sub-models
+// some compile executors (MoE) build, which are only a fallback for when the main model is never compiled. The first
+// recorded device of each kind is kept.
+class CompileDeviceRecord {
+public:
+    void record(const std::string& profile_suffix, const std::string& device) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto& slot = profile_suffix.empty() ? m_main : m_sub;
+        if (slot.empty()) {
+            slot = device;
+        }
+    }
+
+    // The main model's device, else any sub-model's device, else the given last resort (the first candidate)
+    std::string resolve(const std::string& last_resort) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return !m_main.empty() ? m_main : !m_sub.empty() ? m_sub : last_resort;
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    std::string m_main;
+    std::string m_sub;
+};
 }  // anonymous namespace
 }  // namespace npuw
+
+std::string ov::npuw::CompiledModel::offline_target_warning(const std::string& device, const std::string& platform) {
+    const auto dot = device.find('.');
+    if (dot == std::string::npos) {
+        return {};
+    }
+    const auto id = device.substr(dot + 1);
+    // An architecture id is digits, where 'X' stands for any digit of a whole family (NPU.40XX)
+    const auto is_device_version_symbol = [](unsigned char c) {
+        return std::isdigit(c) != 0 || c == 'X' || c == 'x';
+    };
+    // Only architecture-like ids (NPU.4000, NPU.5010) are comparable to a platform; small ids are device indices
+    if (id.size() < 4 || !std::all_of(id.begin(), id.end(), is_device_version_symbol)) {
+        return {};
+    }
+    std::string platform_digits;
+    std::copy_if(platform.begin(), platform.end(), std::back_inserter(platform_digits), [](unsigned char c) {
+        return std::isdigit(c) != 0;  // "NPU5010" -> "5010"; the platform itself is never a pattern
+    });
+    if (platform_digits.size() < 4 || platform_digits.size() != id.size()) {
+        return {};
+    }
+    const bool same_architecture = std::equal(id.begin(), id.end(), platform_digits.begin(), [](char dev, char plat) {
+        return dev == 'X' || dev == 'x' || dev == plat;
+    });
+    if (same_architecture) {
+        return {};
+    }
+    return "device \"" + device + "\" differs from NPU_PLATFORM=" + platform +
+           ": an offline compile targets the platform, not the device name, so the blob is recorded for \"" + device +
+           "\" but was built for " + platform +
+           ". Importing it needs that device; pin the subgraphs with "
+           "NPUW_SUBMODEL_DEVICE or list the matching device first in NPUW_DEVICES.";
+}
+
+std::size_t ov::npuw::CompiledModel::find_device_index(const std::vector<std::string>& devices,
+                                                       const std::string& device_name) {
+    // Prefer the exact name so that e.g. NPU.4000 and NPU.5010 stay distinguishable, then fall back to the
+    // canonical (un-indexed) name: an execution device like "NPU.0" matches a plain "NPU" entry.
+    auto it = std::find(devices.begin(), devices.end(), device_name);
+    if (it == devices.end()) {
+        const auto canonical_name = canonical_device_name(device_name);
+        it = std::find_if(devices.begin(), devices.end(), [&](const std::string& candidate) {
+            return canonical_device_name(candidate) == canonical_name;
+        });
+    }
+    if (it == devices.end()) {
+        std::string list;
+        for (const auto& d : devices) {
+            list += (list.empty() ? "" : ",") + d;
+        }
+        OPENVINO_THROW("NPUW: cannot serialize a submodel for device \"",
+                       device_name,
+                       "\": it is not listed in NPUW_DEVICES (",
+                       list,
+                       ")");
+    }
+    return static_cast<std::size_t>(it - devices.begin());
+}
 }  // namespace ov
 
 namespace {
@@ -1307,6 +1385,9 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize_impl(
             NPUW_ASSERT(submodel_ctx->device_by_index &&
                         "Submodel deserialization context must provide device_by_index for ORC import");
             const auto device = submodel_ctx->device_by_index(device_index);
+            // Remember where the submodel was imported, so that it can be exported again without a physical device
+            compile_device = device;
+            device_from_blob = true;
             const auto import_config = submodel_ctx->import_config_for_device(device);
             if (has_compiled_model) {
                 std::string model_blob;
@@ -1547,7 +1628,7 @@ void ov::npuw::CompiledModel::ensure_phase0_compatibility() const {
         const auto& subm = m_compiled_submodels[idx];
         const auto name = format_subgraph_name(idx, "");
         const auto real_idx = subm.replaced_by.value_or(idx);
-        const auto device = submodel_device(real_idx);
+        const auto device = target_device(real_idx);
         auto fail = [&](const auto& feature) {
             OPENVINO_THROW("Cannot produce ORC-compatible blob: subgraph ",
                            idx,
@@ -1609,6 +1690,9 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
 
     ov::AnyMap serializable_props = non_npuw_props();
     bool is_weightless = should_use_weightless_flow(serializable_props, m_cfg, m_const_to_offset);
+    if (include_weights_bank && !is_weightless) {
+        warn_offline_weights_unimportable();
+    }
     LOG_INFO("Serialization will be done via " << (is_weightless ? "weightless" : "flow with weights") << ".");
     // For top-level CompiledModel export we serialize this model's own BF16 cache.
     // For nested export (e.g. inside LLMCompiledModel) the parent may provide a
@@ -1625,7 +1709,7 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
             auto& subm = const_cast<CompiledModelDesc&>(m_compiled_submodels[idx]);
             const auto real_idx = subm.replaced_by.value_or(idx);
-            const auto device_index = real_idx == idx ? find_device_index(m_dev_list, submodel_device(real_idx)) : 0u;
+            const auto device_index = real_idx == idx ? find_device_index(m_dev_list, target_device(real_idx)) : 0u;
             ov::npuw::orc::with_leaf_section(body_stream,
                                              CompiledModelDesc::kOrcType,
                                              CompiledModelDesc::kOrcVersion,
@@ -2076,7 +2160,12 @@ void ov::npuw::CompiledModel::reconstruct_closure() {
                 continue;
             }
             NPUW_ASSERT(desc_closure.closure_uid[cidx] != -1);
-            desc_closure.closure[cidx] = m_weights_bank->get(desc_closure.closure_uid[cidx], submodel_device(real_idx));
+            desc_closure.closure[cidx] =
+                m_weights_bank->get(desc_closure.closure_uid[cidx], weights_bank_device(real_idx));
+            // The serialized flag reflects the exporting side: an offline compile keeps weights in plain host
+            // memory (false), but the bank restored here may hold NPU host tensors. Derive it from the bank,
+            // as finalize_weights_bank() does, so those tensors are bound directly instead of copied.
+            desc_closure.is_remote[cidx] = m_weights_bank->is_remote(desc_closure.closure_uid[cidx]);
         }
     }
 }
@@ -2133,7 +2222,7 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                                             comp_model_desc.scales.size(),
                                             comp_model_desc.zerops.size());
 
-            std::string preferred_device = submodel_device(real_idx);
+            std::string preferred_device = weights_bank_device(real_idx);
             // NPUW_WEIGHTS_BANK_NONCOHERENT (default YES): allocate NPU-only weights as write-combined
             // (non-snooped) memory.
             // Set NPUW_WEIGHTS_BANK_NONCOHERENT=NO to keep them in regular cacheable memory.
@@ -2175,7 +2264,7 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                 }
                 const auto& uid = desc_closure.closure_uid[tidx];
                 NPUW_ASSERT(uid != -1);  // All tensors should be registered at this point
-                desc_closure.closure[tidx] = m_weights_bank->get(uid, submodel_device(real_idx));
+                desc_closure.closure[tidx] = m_weights_bank->get(uid, weights_bank_device(real_idx));
                 // FIXME: find a more reliable way to do so
                 desc_closure.is_remote[tidx] = m_weights_bank->is_remote(uid);
             }
@@ -2195,6 +2284,8 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
         }
 
         comp_model_desc.closure.set_future(m_eval_future);
+        comp_model_desc.off_device_weights =
+            weights_bank_device(comp_model_desc.replaced_by.value_or(idx)) == ov::npuw::weights::kOffDeviceBank;
     }
 
     LOG_INFO("Done.");
@@ -2397,6 +2488,10 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
         };
     };
 
+    // The device each model was actually compiled on, recorded right after compilation (before any runtime
+    // failover can change the active device).
+    CompileDeviceRecord compile_devices;
+
     auto make_failsafe = [&](const std::shared_ptr<ov::Model>& model,
                              const std::string& profile_suffix,
                              const std::vector<std::string>& devs) -> ov::SoPtr<ov::ICompiledModel> {
@@ -2409,6 +2504,7 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
                     OPENVINO_ASSERT(compiled._ptr != nullptr,
                                     "Failsafe factory returned null compiled model for device ",
                                     device);
+                    compile_devices.record(profile_suffix, device);
                     return compiled;
                 } catch (...) {
                     last_failure = std::current_exception();
@@ -2420,10 +2516,13 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
             OPENVINO_THROW("No candidate devices available for compilation");
         }
 
-        return ov::npuw::failsafe::CompiledModel::create(model,
-                                                         get_plugin(),
-                                                         devs,
-                                                         make_factory(model, profile_suffix));
+        auto failsafe_cm =
+            ov::npuw::failsafe::CompiledModel::create(model, get_plugin(), devs, make_factory(model, profile_suffix));
+        // create() compiles eagerly in the order of the candidates: the active one is the device that compiled
+        if (auto* fs = dynamic_cast<ov::npuw::failsafe::CompiledModel*>(failsafe_cm._ptr.get())) {
+            compile_devices.record(profile_suffix, fs->active_device_name());
+        }
+        return failsafe_cm;
     };
 
     auto make_wrapped = [&](const std::shared_ptr<ov::Model>& model,
@@ -2451,6 +2550,25 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
         desc.pipeline.compile_executor(compile_context);
     } else {
         desc.compiled_model = make_wrapped(desc.model, "", main_candidates);
+    }
+
+    // Remember what the subgraph was compiled for. Only needed when the compiled model reports no execution device
+    // (off-device compile).
+    desc.compile_device = compile_devices.resolve(main_candidates.empty() ? std::string{} : main_candidates.front());
+
+    // Diagnostic only: an offline compile cannot tell whether a candidate named like another architecture exists
+    if (submodel_device(id).empty()) {
+        const auto platform_it = m_non_npuw_props.find(ov::intel_npu::platform.name());
+        if (platform_it != m_non_npuw_props.end()) {
+            const auto warning = offline_target_warning(desc.compile_device, platform_it->second.as<std::string>());
+            if (!warning.empty() && first_offline_warning_for(desc.compile_device)) {
+                // NPUW's LOG_WARN exists only in developer builds; the plugin logger works in release builds too
+                // (visible with LOG_LEVEL=LOG_WARNING / OV_NPU_LOG_LEVEL=LOG_WARNING). Use only the latter so the
+                // warning is not logged twice in developer builds.
+                ::intel_npu::Logger("NPUW", ::intel_npu::Logger::global().level())
+                    .warning("Subgraph[%zu]: %s (reported once per device)", id, warning.c_str());
+            }
+        }
     }
 
     if (auto* pyramid_attn = ov::npuw::attn::get_compiled_pyramid(desc.pipeline.context)) {
@@ -3124,6 +3242,76 @@ std::string ov::npuw::CompiledModel::submodel_device(const std::size_t idx) cons
     const auto exec_devs =
         comp_subm_desc.compiled_model->get_property(ov::execution_devices.name()).as<std::vector<std::string>>();
     return exec_devs.empty() ? "" : exec_devs.front();
+}
+
+std::string ov::npuw::CompiledModel::target_device(const std::size_t idx) const {
+    // Device name used for serialization and the compatibility check. A model compiled off-device reports no
+    // execution device, so fall back to the device it was compiled for. Deliberately separate from
+    // submodel_device(): runtime memory placement and CPU failover must only see devices that are physically there.
+    auto device = submodel_device(idx);
+    const std::size_t real_idx = m_compiled_submodels.at(idx).replaced_by.value_or(idx);
+    const auto& desc = m_compiled_submodels.at(real_idx);
+    if (!device.empty()) {
+        // A model restored from a blob reports its physical device ("NPU.0"), not the selector it was imported on.
+        // Keep the recorded selector while it names the same kind of device, so that a re-export does not fall back
+        // to the first NPUW_DEVICES entry of that kind and lose a pinned one (NPU.5010 -> NPU.4000).
+        if (desc.device_from_blob && !desc.compile_device.empty() &&
+            canonical_device_name(desc.compile_device) == canonical_device_name(device)) {
+            return desc.compile_device;
+        }
+        return device;
+    }
+    return desc.compiled_model ? desc.compile_device : std::string{};
+}
+
+bool ov::npuw::CompiledModel::first_offline_warning_for(const std::string& device) {
+    std::lock_guard<std::mutex> lock(m_offline_warning_mutex);
+    return m_offline_warned_devices.insert(device).second;
+}
+
+std::string ov::npuw::CompiledModel::weights_bank_device(const std::size_t idx) const {
+    // No physical device to allocate on (off-device compilation): keep the weights in host memory under a key that
+    // is not "CPU", so they are neither confused with real CPU weights nor captured by NPUW_WEIGHTS_BANK_ALLOC.
+    auto device = submodel_device(idx);
+    return device.empty() ? std::string(ov::npuw::weights::kOffDeviceBank) : device;
+}
+
+std::string ov::npuw::CompiledModel::offline_weights_failover_warning() const {
+    for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
+        const auto& desc = m_compiled_submodels[idx];
+        // Skip optimized out subgraphs and those whose weights were never banked off-device
+        if ((!desc.compiled_model && !desc.replaced_by) || !desc.off_device_weights) {
+            continue;
+        }
+        // Only closures that live in the weights bank make the blob depend on the bank key. Host closures are
+        // written inline, so a subgraph without bank references exports fine whatever device it runs on now.
+        const auto& closure_uid = desc.closure.get().closure_uid;
+        const bool banked = std::any_of(closure_uid.begin(), closure_uid.end(), [](int64_t uid) {
+            return uid != -1;
+        });
+        if (!banked) {
+            continue;
+        }
+        // The bank is written as the un-indexed "NPU" bank, which any "NPU.<n>" device resolves. Only a child that
+        // moved to another kind of device (CPU after a failover) would look for a bank the blob does not have.
+        const auto real_idx = desc.replaced_by.value_or(idx);
+        const auto device = submodel_device(real_idx);
+        if (!device.empty() && !ov::npuw::util::starts_with(device, "NPU")) {
+            return "subgraph " + std::to_string(idx) +
+                   " was compiled off-device (its weights are kept for an NPU) but now runs on \"" + device +
+                   "\" after a failover. The blob is exported, but it cannot be imported: its weights are in the NPU "
+                   "bank, which a subgraph on \"" +
+                   device + "\" does not resolve (the same as for a model compiled on a device that failed over).";
+        }
+    }
+    return {};
+}
+
+void ov::npuw::CompiledModel::warn_offline_weights_unimportable() const {
+    if (const auto warning = offline_weights_failover_warning(); !warning.empty()) {
+        // NPUW's LOG_WARN exists only in developer builds; the plugin logger works in release builds too
+        ::intel_npu::Logger("NPUW", ::intel_npu::Logger::global().level()).warning("Export: %s", warning.c_str());
+    }
 }
 
 bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx) const {
