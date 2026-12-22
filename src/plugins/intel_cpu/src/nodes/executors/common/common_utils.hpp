@@ -53,7 +53,9 @@ inline void multiplyAndBroadcastScales(std::vector<float>& dstScales,
                     channelCount);
 
     if (dstScales.size() == 1 && srcScales.size() > 1) {
-        dstScales.assign(channelCount, dstScales.front());
+        // Copy the value: assign() must not get a reference to an element of the same vector (libc++ frees it first).
+        const float scale = dstScales.front();
+        dstScales.assign(channelCount, scale);
     }
 
     if (srcScales.size() == 1) {
