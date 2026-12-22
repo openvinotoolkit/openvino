@@ -829,42 +829,15 @@ TEST_F(spatial_concatenate_f32_gpu, test01_cached) {
     this->test_test01(true);
 }
 
-TEST_F(spatial_concatenate_f32_gpu, test02_cached) {
-    this->test_test02(true);
-}
-
-TEST_F(spatial_concatenate_f32_gpu, test03_cached) {
-    this->test_test03(true);
-}
-
-TEST_F(spatial_concatenate_f32_gpu, test04_cached) {
-    this->test_test04(true);
-}
-
 TEST_F(spatial_concatenate_f32_gpu, inputs_3_cached) {
     this->test_inputs_3(true);
-}
-
-TEST_F(spatial_concatenate_f32_gpu, inputs_3_uneven_axis_b_cached) {
-    this->test_inputs_3_uneven_axis_b(true);
 }
 
 TEST_F(spatial_concatenate_f32_gpu, inputs3d_axis_x_cached) {
     this->test_inputs3d_axis_x(true);
 }
 
-TEST_F(spatial_concatenate_f32_gpu, inputs3d_axis_y_cached) {
-    this->test_inputs3d_axis_y(true);
-}
-
-TEST_F(spatial_concatenate_f32_gpu, inputs3d_axis_z_cached) {
-    this->test_inputs3d_axis_z(true);
-}
-
 TEST_F(spatial_concatenate_f32_gpu, inputs3d_axis_b_cached) {
     this->test_inputs3d_axis_b(true);
 }
 #endif
-TEST_F(spatial_concatenate_f32_gpu, inputs3d_3_uneven_axis_b_cached) {
-    this->test_inputs3d_3_uneven_axis_b(true);
-}

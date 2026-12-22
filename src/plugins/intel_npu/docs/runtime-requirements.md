@@ -61,7 +61,7 @@ sequenceDiagram
 
 - Descriptor-to-property generation: `compiled_model_property_manager.cpp`, `buildRuntimeRequirements(...)`
 - Compiler-in-plugin descriptor fetch: `plugin_compiler_adapter.cpp`, `VCLCompilerImpl::compile(...)`
-- Compiler-in-driver descriptor fetch: `driver_compiler_adapter.cpp`, `ze_graph_ext_wrappers.cpp`
+- Compiler-in-driver descriptor fetch: `driver_compiler_adapter.cpp`, `utils/src/zero/zero_graph_ext_wrappers.cpp`
 - Graph storage: `graph.cpp`
 - Export metadata write: `compiled_model.cpp`, `metadata.cpp`
 - Import metadata read and graph reconstruction: `plugin.cpp`, `parser.cpp`, `metadata.cpp`

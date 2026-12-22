@@ -738,10 +738,13 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     h->vmflt_vf(mask_vreg(), src, ln_flt_min_f);
     h->vmv1r_v(zero_mask, mask_vreg());  // save mask
 
-    h->vfmax_vf(dst, src, ln_flt_min_f);
-
+    // Clamp to [log(FLT_MIN), log(FLT_MAX)] into aux1, then restore NaN lanes from src because RVV vfmin/vfmax
+    // return the numeric operand when the other operand is NaN.
+    h->vfmax_vf(aux1, src, ln_flt_min_f);
     load_table_val("ln_flt_max_f", fp1);
-    h->vfmin_vf(dst, dst, fp1);
+    h->vfmin_vf(aux1, aux1, fp1);
+    h->vmfne_vv(mask_vreg(), src, src);
+    h->vmerge_vvm(dst, aux1, src);
 
     // keep dst = x for further computations
     h->vmv_v_v(aux0, dst);
@@ -767,45 +770,56 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     load_table_val("ln2f", fp1);
     h->vfnmsac_vf(aux0, fp1, aux1);
 
-    // compute 2^n
-    h->vfcvt_x_f_v(aux1, dst);
-    load_table_val("exponent_bias", tmp);
-    h->vadd_vx(aux1, aux1, tmp);
-    const int n_mantissa_bits = 23;
-    h->vsll_vi(aux1, aux1, n_mantissa_bits);
-
-    // set zeroes at those points which were < log(FLT_MIN)
-    // Note: Xbyak doesn't support vmv_v_i with mask to set zero where masked
+    // Restore the < log(FLT_MIN) predicate into mask_vreg() before aux2 (which aliases zero_mask) is overwritten.
     h->vmv1r_v(mask_vreg(), zero_mask);  // pop mask
-    h->vand_vx(aux1, aux1, zero, VM::masked);
 
-    // compute polynomial
+    // compute polynomial y = exp(r) into aux1, freeing aux0 afterwards
     FReg pol = fp1;
     load_table_val("pol5", pol);
-    h->vfmv_v_f(dst, pol);
+    h->vfmv_v_f(aux1, pol);
 
     load_table_val("pol4", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
     load_table_val("pol3", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
     load_table_val("pol2", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
     load_table_val("pol1", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
     load_table_val("one", pol);
     h->vfmv_v_f(aux2, pol);
-    h->vfmadd_vv(dst, aux0, aux2);
+    h->vfmadd_vv(aux1, aux0, aux2);
 
-    // y = y * 2^n
+    // Split 2^n = 2^n1 * 2^n2 (n1 = round(n / 2), n2 = n - n1) so both factors stay in normal fp32 range
+    // for all n in [-126, 128], avoiding both 2^128 overflow and 2^-127 premature underflow.
+    load_table_val("half", fp1);
+    h->vfmul_vf(aux0, dst, fp1);
+    h->vfcvt_x_f_v(aux0, aux0);  // n1
+    h->vfcvt_x_f_v(dst, dst);    // n
+    h->vsub_vv(dst, dst, aux0);  // n2 = n - n1
+
+    load_table_val("exponent_bias", tmp);
+    const int n_mantissa_bits = 23;
+    h->vadd_vx(aux0, aux0, tmp);
+    h->vsll_vi(aux0, aux0, n_mantissa_bits);  // 2^n1
+    h->vadd_vx(dst, dst, tmp);
+    h->vsll_vi(dst, dst, n_mantissa_bits);  // 2^n2
+
+    // set zeroes at those points which were < log(FLT_MIN)
+    // Note: Xbyak doesn't support vmv_v_i with mask to set zero where masked
+    h->vand_vx(dst, dst, zero, VM::masked);
+
+    // y = (y * 2^n2) * 2^n1
     h->vfmul_vv(dst, dst, aux1);
+    h->vfmul_vv(dst, dst, aux0);
 }
 
 std::set<std::vector<element::Type>> jit_exp_emitter::get_supported_precisions(

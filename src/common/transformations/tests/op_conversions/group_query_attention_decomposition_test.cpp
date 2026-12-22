@@ -27,6 +27,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/pad.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reshape.hpp"
@@ -577,6 +578,174 @@ TEST(GroupQueryAttentionValues, padded_query_empty_past_keeps_total_sequence_len
     EXPECT_EQ(model->get_results()[2]->get_output_partial_shape(0), expected_shape);
 }
 
+namespace {
+std::shared_ptr<Model> make_present_kv_model(op::internal::GroupQueryAttentionPresentKV present_kv,
+                                             bool constant_total_length = false) {
+    const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 4, 2, 8});
+    const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 2, 8});
+    const auto value = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 2, 8});
+    const auto past_key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 5, 8});
+    const auto past_value = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 5, 8});
+    const auto seqlens_k = std::make_shared<op::v0::Parameter>(element::i32, Shape{1});
+    const auto total_length = std::make_shared<op::v0::Parameter>(element::i32, Shape{});
+    const auto empty = op::v0::Constant::create(element::dynamic, Shape{0}, {});
+    const Output<Node> total = constant_total_length
+                                   ? Output<Node>(op::v0::Constant::create(element::i32, Shape{}, {7}))
+                                   : Output<Node>(total_length);
+    OutputVector args{query, key, value, past_key, past_value, seqlens_k, total};
+    args.resize(16, empty);
+    const auto gqa = std::make_shared<GroupQueryAttention>(args,
+                                                           4,
+                                                           2,
+                                                           0.0f,
+                                                           false,
+                                                           false,
+                                                           0,
+                                                           op::internal::GroupQueryAttentionQuantType::NONE,
+                                                           op::internal::GroupQueryAttentionQuantType::NONE,
+                                                           -1,
+                                                           false,
+                                                           false,
+                                                           true,
+                                                           0.0f,
+                                                           1e-6f,
+                                                           op::internal::GroupQueryAttentionQKOutput::NONE,
+                                                           present_kv);
+    return std::make_shared<Model>(gqa->outputs(),
+                                   ParameterVector{query, key, value, past_key, past_value, seqlens_k, total_length});
+}
+}  // namespace
+
+TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present) {
+    using op::internal::GroupQueryAttentionPresentKV;
+    auto growing = make_present_kv_model(GroupQueryAttentionPresentKV::GROWING);
+    decompose(growing);
+    EXPECT_EQ(growing->get_results()[1]->get_output_partial_shape(0), (PartialShape{1, 2, 7, 8}));
+    EXPECT_EQ(growing->get_results()[2]->get_output_partial_shape(0), (PartialShape{1, 2, 7, 8}));
+    EXPECT_EQ(count_ops_of_type<op::v12::Pad>(growing), 2u);
+
+    auto runtime = make_present_kv_model(GroupQueryAttentionPresentKV::RUNTIME);
+    decompose(runtime);
+    EXPECT_TRUE(runtime->get_results()[1]->get_output_partial_shape(0)[2].is_dynamic());
+    // Present is the padded past itself: one Pad per cache, no trimming copy.
+    EXPECT_EQ(count_ops_of_type<op::v12::Pad>(runtime), 2u);
+    EXPECT_TRUE(ov::is_type<op::v3::ScatterUpdate>(runtime->get_results()[1]->get_input_node_shared_ptr(0)));
+}
+
+// A Constant total_sequence_length folds the runtime headroom into a Constant pad and a static present.
+TEST(GroupQueryAttentionValues, runtime_present_folds_constant_total_length) {
+    auto model = make_present_kv_model(op::internal::GroupQueryAttentionPresentKV::RUNTIME, true);
+    decompose(model);
+    EXPECT_EQ(model->get_results()[1]->get_output_partial_shape(0), (PartialShape{1, 2, 7, 8}));
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto pad = as_type_ptr<op::v12::Pad>(node)) {
+            EXPECT_TRUE(ov::is_type<op::v0::Constant>(pad->input_value(2).get_node_shared_ptr()));
+        }
+    }
+}
+
+// Static batch 1 (scalar writer): same sanitization as the batched writer, present stays unsanitized.
+TEST(GroupQueryAttentionValues, single_batch_present_growth_sanitizes_attention_inputs_only) {
+    for (const auto mode :
+         {op::internal::GroupQueryAttentionPresentKV::GROWING, op::internal::GroupQueryAttentionPresentKV::RUNTIME}) {
+        auto model = make_present_kv_model(mode);
+        decompose(model);
+        const auto is_sanitize_select = [](const std::shared_ptr<Node>& node) {
+            const auto select = as_type_ptr<op::v1::Select>(node);
+            const auto zero_const =
+                select ? as_type_ptr<op::v0::Constant>(select->get_input_node_shared_ptr(2)) : nullptr;
+            return zero_const && zero_const->get_shape().empty();
+        };
+        bool found = false;
+        for (const auto& op : model->get_ordered_ops()) {
+            found |= is_sanitize_select(op);
+        }
+        EXPECT_TRUE(found);
+        EXPECT_FALSE(is_sanitize_select(model->get_results()[1]->get_input_node_shared_ptr(0)));
+        EXPECT_FALSE(is_sanitize_select(model->get_results()[2]->get_input_node_shared_ptr(0)));
+    }
+}
+
+// NaN filler in the unused past rows must not reach attention (0 * NaN through the value product).
+TEST(GroupQueryAttentionValues, single_batch_present_growth_ignores_nan_unused_rows) {
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    for (const auto mode :
+         {op::internal::GroupQueryAttentionPresentKV::GROWING, op::internal::GroupQueryAttentionPresentKV::RUNTIME}) {
+        auto model = make_present_kv_model(mode);
+        decompose(model);
+        // SDPA has no reference evaluate: check the K/V it consumes instead of its output.
+        std::shared_ptr<Node> sdpa;
+        for (const auto& op : model->get_ordered_ops()) {
+            if (ov::is_type<op::v13::ScaledDotProductAttention>(op)) {
+                sdpa = op;
+            }
+        }
+        ASSERT_NE(sdpa, nullptr);
+        model =
+            std::make_shared<Model>(OutputVector{sdpa->input_value(1), sdpa->input_value(2)}, model->get_parameters());
+
+        std::vector<float> q(1 * 4 * 2 * 8, 0.5f), kv(1 * 2 * 2 * 8, 0.25f), past(1 * 2 * 5 * 8, 0.1f);
+        for (size_t head = 0; head < 2; ++head) {
+            for (size_t row = 1; row < 5; ++row) {
+                std::fill_n(past.begin() + (head * 5 + row) * 8, 8, nan);
+            }
+        }
+        std::vector<int32_t> seqlens_k{2};
+        int32_t total = 3;
+        ov::TensorVector inputs{ov::Tensor(element::f32, Shape{1, 4, 2, 8}, q.data()),
+                                ov::Tensor(element::f32, Shape{1, 2, 2, 8}, kv.data()),
+                                ov::Tensor(element::f32, Shape{1, 2, 2, 8}, kv.data()),
+                                ov::Tensor(element::f32, Shape{1, 2, 5, 8}, past.data()),
+                                ov::Tensor(element::f32, Shape{1, 2, 5, 8}, past.data()),
+                                ov::Tensor(element::i32, Shape{1}, seqlens_k.data()),
+                                ov::Tensor(element::i32, Shape{}, &total)};
+        ov::TensorVector outputs(model->get_output_size());
+        ASSERT_TRUE(model->evaluate(outputs, inputs));
+        for (const auto& output : outputs) {
+            const auto* data = output.data<float>();
+            for (size_t i = 0; i < output.get_size(); ++i) {
+                ASSERT_TRUE(std::isfinite(data[i])) << "attention K/V must not carry NaN from unused cache rows";
+            }
+        }
+    }
+}
+
+TEST(GroupQueryAttentionValues, present_kv_padding_has_expected_values_wiring_and_metadata) {
+    using op::internal::GroupQueryAttentionPresentKV;
+    for (const auto mode : {GroupQueryAttentionPresentKV::GROWING, GroupQueryAttentionPresentKV::RUNTIME}) {
+        auto model = make_present_kv_model(mode);
+        for (const auto& op : model->get_ordered_ops()) {
+            if (ov::is_type<GroupQueryAttention>(op)) {
+                op->get_rt_info()["gqa_test_marker"] = true;
+            }
+        }
+        decompose(model);
+
+        size_t pads = 0;
+        for (const auto& op : model->get_ordered_ops()) {
+            const auto pad = ov::as_type_ptr<op::v12::Pad>(op);
+            if (!pad) {
+                continue;
+            }
+            ++pads;
+            EXPECT_EQ(pad->get_pad_mode(), op::PadMode::CONSTANT);
+            EXPECT_TRUE(ov::is_type<op::v0::Parameter>(pad->get_input_node_shared_ptr(0)));
+            const auto begin = ov::as_type_ptr<op::v0::Constant>(pad->get_input_node_shared_ptr(1));
+            ASSERT_TRUE(begin);
+            EXPECT_EQ(begin->cast_vector<int64_t>(), (std::vector<int64_t>{0, 0, 0, 0}));
+            if (mode == GroupQueryAttentionPresentKV::GROWING) {
+                const auto end = ov::as_type_ptr<op::v0::Constant>(pad->get_input_node_shared_ptr(2));
+                ASSERT_TRUE(end);
+                EXPECT_EQ(end->cast_vector<int64_t>(), (std::vector<int64_t>{0, 0, 2, 0}));
+            } else {
+                EXPECT_TRUE(ov::is_type<op::v0::Concat>(pad->get_input_node_shared_ptr(2)));
+            }
+            EXPECT_EQ(pad->get_rt_info().count("gqa_test_marker"), 1u);
+        }
+        EXPECT_EQ(pads, 2u);
+    }
+}
+
 TEST(GroupQueryAttentionValues, absent_past_returns_current_kv_as_present) {
     const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 4, 3, 8});
     const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 3, 8});
@@ -968,7 +1137,7 @@ TEST(GroupQueryAttentionValues, padded_query_growing_cache_present_keeps_total_s
                                                      /*do_rotary*/ false,
                                                      /*rotary_interleaved*/ false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_FALSE(gqa->has_fixed_kv_capacity());
+    ASSERT_FALSE(gqa->has_static_kv_inputs());
 
     // Only present_key/present_value are checked, so only they are declared as Results: they don't depend on the
     // attention output, and Model::evaluate only evaluates a Result's ancestors.
@@ -1068,7 +1237,7 @@ TEST(GroupQueryAttentionValues, padded_query_growing_cache_present_keeps_total_s
                                                      /*do_rotary*/ false,
                                                      /*rotary_interleaved*/ false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_FALSE(gqa->has_fixed_kv_capacity());
+    ASSERT_FALSE(gqa->has_static_kv_inputs());
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
                          std::make_shared<op::v0::Result>(gqa->output(2))};
@@ -1281,7 +1450,7 @@ TEST(GroupQueryAttentionValues, padded_query_static_capacity_grows_and_sanitizes
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_TRUE(gqa->has_fixed_kv_capacity());
+    ASSERT_TRUE(gqa->has_static_kv_inputs());
     ASSERT_EQ(gqa->get_output_partial_shape(1), (PartialShape{1, KV_NUM_HEADS, total_sequence_length, HEAD_SIZE}));
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
@@ -1338,7 +1507,7 @@ TEST(GroupQueryAttentionValues, padded_query_static_capacity_already_sufficient_
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_TRUE(gqa->has_fixed_kv_capacity());
+    ASSERT_TRUE(gqa->has_static_kv_inputs());
     ASSERT_EQ(gqa->get_output_partial_shape(1), (PartialShape{1, KV_NUM_HEADS, past_rows, HEAD_SIZE}));
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
@@ -1388,7 +1557,7 @@ TEST(GroupQueryAttentionValues, padded_query_batched_static_capacity_sanitizes_u
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_TRUE(gqa->has_fixed_kv_capacity());
+    ASSERT_TRUE(gqa->has_static_kv_inputs());
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
                          std::make_shared<op::v0::Result>(gqa->output(2))};
@@ -1405,6 +1574,71 @@ TEST(GroupQueryAttentionValues, padded_query_batched_static_capacity_sanitizes_u
     }
     EXPECT_TRUE(found_sanitize_select)
         << "batched writer must also zero the unwritten capacity tail so NaN filler can't leak through softmax";
+}
+
+// Batched growth without query_seqlens: unused past rows of a shorter batch must not reach attention, while
+// present keeps the buffer as written.
+TEST(GroupQueryAttentionValues, batched_present_growth_sanitizes_attention_inputs_only) {
+    using op::internal::GroupQueryAttentionPresentKV;
+    const auto f32 = element::f32;
+    constexpr int64_t past_rows = 4;
+
+    auto q = std::make_shared<op::v0::Parameter>(f32, PartialShape{Dimension::dynamic(), NUM_HEADS, 1, HEAD_SIZE});
+    auto k = std::make_shared<op::v0::Parameter>(f32, PartialShape{Dimension::dynamic(), KV_NUM_HEADS, 1, HEAD_SIZE});
+    auto v = std::make_shared<op::v0::Parameter>(f32, PartialShape{Dimension::dynamic(), KV_NUM_HEADS, 1, HEAD_SIZE});
+    auto past_key =
+        std::make_shared<op::v0::Parameter>(f32,
+                                            PartialShape{Dimension::dynamic(), KV_NUM_HEADS, past_rows, HEAD_SIZE});
+    auto past_value =
+        std::make_shared<op::v0::Parameter>(f32,
+                                            PartialShape{Dimension::dynamic(), KV_NUM_HEADS, past_rows, HEAD_SIZE});
+    auto seqlens_k = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{Dimension::dynamic()});
+    auto total_seq = std::make_shared<op::v0::Parameter>(element::i32, Shape{});
+    const auto empty = op::v0::Constant::create(element::dynamic, Shape{0}, {});
+    OutputVector args{q, k, v, past_key, past_value, seqlens_k, total_seq};
+    args.resize(16, empty);
+
+    auto gqa = std::make_shared<GroupQueryAttention>(args,
+                                                     NUM_HEADS,
+                                                     KV_NUM_HEADS,
+                                                     0.0f,
+                                                     false,
+                                                     false,
+                                                     0,
+                                                     op::internal::GroupQueryAttentionQuantType::NONE,
+                                                     op::internal::GroupQueryAttentionQuantType::NONE,
+                                                     -1,
+                                                     false,
+                                                     false,
+                                                     true,
+                                                     0.0f,
+                                                     1e-6f,
+                                                     op::internal::GroupQueryAttentionQKOutput::NONE,
+                                                     GroupQueryAttentionPresentKV::RUNTIME);
+    ASSERT_FALSE(gqa->has_query_seqlens());
+    ASSERT_EQ(gqa->get_present_kv(), GroupQueryAttentionPresentKV::RUNTIME);
+
+    ResultVector results{std::make_shared<op::v0::Result>(gqa->output(0)),
+                         std::make_shared<op::v0::Result>(gqa->output(1)),
+                         std::make_shared<op::v0::Result>(gqa->output(2))};
+    auto model = std::make_shared<Model>(results, ParameterVector{q, k, v, past_key, past_value, seqlens_k, total_seq});
+    decompose(model);
+
+    const auto is_sanitize_select = [](const std::shared_ptr<Node>& node) {
+        const auto select = as_type_ptr<op::v1::Select>(node);
+        if (!select) {
+            return false;
+        }
+        const auto zero_const = as_type_ptr<op::v0::Constant>(select->get_input_node_shared_ptr(2));
+        return zero_const && zero_const->get_shape().empty();
+    };
+    bool found_sanitize_select = false;
+    for (const auto& op : model->get_ordered_ops()) {
+        found_sanitize_select |= is_sanitize_select(op);
+    }
+    EXPECT_TRUE(found_sanitize_select) << "unused cache rows of a shorter batch must be zeroed before attention";
+    EXPECT_FALSE(is_sanitize_select(model->get_results()[1]->get_input_node_shared_ptr(0)));
+    EXPECT_FALSE(is_sanitize_select(model->get_results()[2]->get_input_node_shared_ptr(0)));
 }
 
 TEST(GroupQueryAttentionValues, padded_query_batched_dynamic_capacity_sanitizes_unwritten_tail) {
@@ -1430,7 +1664,7 @@ TEST(GroupQueryAttentionValues, padded_query_batched_dynamic_capacity_sanitizes_
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_FALSE(gqa->has_fixed_kv_capacity());
+    ASSERT_FALSE(gqa->has_static_kv_inputs());
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
                          std::make_shared<op::v0::Result>(gqa->output(2))};
@@ -1452,7 +1686,7 @@ TEST(GroupQueryAttentionValues, padded_query_batched_dynamic_capacity_sanitizes_
 
 // resize_kv_to_capacity's no-op fold must trim an OVERSIZED buffer down to capacity, not just skip when the
 // buffer already covers it: batch 2 (triggers the batched writer) with a dynamic query sequence_length
-// (has_fixed_kv_capacity() is false even though K/V/past rows are all static) builds a 12-row Concat-grown
+// (has_static_kv_inputs() is false even though K/V/past rows are all static) builds a 12-row Concat-grown
 // buffer (8 past + 4 current) against a constant total_sequence_length=8, so present must still come out at
 // exactly 8 rows, not the unsliced 12.
 TEST(GroupQueryAttentionValues, padded_query_batched_oversized_buffer_still_trims_to_capacity) {
@@ -1476,7 +1710,7 @@ TEST(GroupQueryAttentionValues, padded_query_batched_oversized_buffer_still_trim
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_FALSE(gqa->has_fixed_kv_capacity());
+    ASSERT_FALSE(gqa->has_static_kv_inputs());
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
                          std::make_shared<op::v0::Result>(gqa->output(2))};

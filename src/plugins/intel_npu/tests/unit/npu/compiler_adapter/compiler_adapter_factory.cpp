@@ -15,7 +15,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "npu/compiler_adapter/fake_vcl.hpp"
-#include "npu/fake_backend_utils.hpp"
+#include "npu/utils/fake_backend_utils.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "vcl_provider_utils.hpp"
