@@ -536,9 +536,9 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
                 one,
                 false);
             const auto attention_cols = get_dimensions(register_new_node<v3::ShapeOf>(attention[1]), {3});
-            const auto pad_end = register_new_node<v1::Subtract>(
-                total_cols,
-                register_new_node<v1::Add>(attention_cols, bias_col_offset));
+            const auto pad_end =
+                register_new_node<v1::Subtract>(total_cols,
+                                                register_new_node<v1::Add>(attention_cols, bias_col_offset));
             const auto pads_begin =
                 register_new_node<v0::Concat>(ov::OutputVector{zero, zero, zero, bias_col_offset}, 0);
             const auto pads_end = register_new_node<v0::Concat>(ov::OutputVector{zero, zero, zero, pad_end}, 0);
