@@ -100,6 +100,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/conditional_assignment.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/control_flow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/conversion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/tiles.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/utils/common.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/utils/common.hpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/span.cpp
