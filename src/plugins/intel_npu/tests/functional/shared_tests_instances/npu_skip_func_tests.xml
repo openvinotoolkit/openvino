@@ -434,7 +434,6 @@ Example:
             <filter>.*InferWithHostCompileTests.CompileAndInferWithZeroTensor.*</filter>
             <filter>.*InferWithHostCompileTests.CompileTimeConfig_ModelPriority.*</filter>
             <filter>.*InferWithHostCompileTests.CompileTimeConfig_WorkloadType.*</filter>
-            <filter>.*InferWithHostCompileTests.CompileTimeConfig_Turbo_.*</filter>
             <filter>.*InferWithHostCompileTests.SetProperty_ModelPriority_SingleCompiledModel.*</filter>
             <filter>.*InferWithHostCompileTests.SetProperty_WorkloadType_SingleCompiledModel.*</filter>
             <filter>.*InferWithHostCompileTests.SetProperty_Priority_BetweenTwoRequests.*</filter>

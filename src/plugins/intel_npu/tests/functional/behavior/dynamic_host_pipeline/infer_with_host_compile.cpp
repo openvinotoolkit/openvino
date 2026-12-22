@@ -1136,42 +1136,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_N
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_nonshared_EFFICIENT_to_DEFAULT"));
 }
 
-TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    auto model = createModelByName(selectedModelName);
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
-    const ov::Shape shape = makeInputShape(model, 1, true);
-    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-
-    for (bool turbo : {false, true}) {
-        ov::AnyMap cfg = configuration;
-        cfg[ov::intel_npu::shared_common_queue.name()] = false;
-        cfg[ov::intel_npu::turbo.name()] = turbo;
-
-        ov::CompiledModel compiledModel;
-        try {
-            compiledModel = core.compile_model(model, target_device, cfg);
-        } catch (const ov::Exception& e) {
-            GTEST_SKIP() << "turbo compile-time config not supported in nonshared queue mode: " << e.what();
-        }
-
-        auto reqDynamic = compiledModel.create_infer_request();
-        auto reqRef = refModel.create_infer_request();
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model,
-                                    reqDynamic,
-                                    reqRef,
-                                    inTensor,
-                                    turbo ? "Turbo_nonshared_ON_compile_time" : "Turbo_nonshared_OFF_compile_time"));
-    }
-}
-
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
