@@ -829,6 +829,18 @@ std::vector<MulticlassNmsParams<T, T_IND>> getParamsForBlockedLayout(bool is_cac
     return {param};
 }
 
+// Model export/import does not depend on attribute values or shapes, only on the graph structure
+// (with or without the roisnum input), so the cached variants keep one case per structure.
+template<typename T, typename T_IND>
+std::vector<MulticlassNmsParams<T, T_IND>> getCachedMulticlassNmsParams() {
+    std::vector<MulticlassNmsParams<T, T_IND>> result;
+    for (auto& p : getMulticlassNmsParams<T, T_IND>(true)) {
+        if (p.test_name == "by_score" || p.test_name == "three_inputs")
+            result.push_back(p);
+    }
+    return result;
+}
+
 INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test,
                      multiclass_nms_test_f32_i32,
                      ::testing::ValuesIn(getMulticlassNmsParams<float, int32_t>()),
@@ -847,12 +859,12 @@ INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test_blocked,
 #ifdef RUN_ALL_MODEL_CACHING_TESTS
 INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test_cached,
                      multiclass_nms_test_f32_i32,
-                     ::testing::ValuesIn(getMulticlassNmsParams<float, int32_t>(true)),
+                     ::testing::ValuesIn(getCachedMulticlassNmsParams<float, int32_t>()),
                      PrintToStringParamName());
 
 INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test_cached,
                      multiclass_nms_test_f16_i64,
-                     ::testing::ValuesIn(getMulticlassNmsParams<ov::float16, int64_t>(true)),
+                     ::testing::ValuesIn(getCachedMulticlassNmsParams<ov::float16, int64_t>()),
                      PrintToStringParamName());
 #endif
 INSTANTIATE_TEST_SUITE_P(multiclass_nms_gpu_test_blocked_cached,

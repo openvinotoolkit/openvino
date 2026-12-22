@@ -109,8 +109,7 @@ ov::pass::PagedSparseAttentionFusion::PagedSparseAttentionFusion(ov::pass::paged
             {p_query, p_key.concat, p_value.concat, p_block_indices, p_block_count, p_key_length, p_scale, p_sinks},
             attrs);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS, &pa_params, &var_ids_to_remove](
-                                             pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this, &pa_params, &var_ids_to_remove](pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }

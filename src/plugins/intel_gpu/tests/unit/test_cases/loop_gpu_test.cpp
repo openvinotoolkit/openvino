@@ -1497,3 +1497,95 @@ TEST(loop_gpu, profiling_dump_with_dynamic_lstm_sequence) {
     std::filesystem::remove_all(dump_dir);
 }
 #endif  // GPU_DEBUG_CONFIG
+
+// The loop reads trip_count on the host from outer memory. When trip_count is produced by a GPU primitive into usm_host memory, mem_lock does not
+// synchronize, so the loop must wait for its dependency events first; otherwise it observes the previous round's trip_count.
+TEST(loop_gpu, trip_count_from_gpu_eltwise_waits_for_producer) {
+    auto& eng = get_test_engine();
+    if (!(eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl)) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    const layout dl{data_types::f32, format::bfyx, tensor{1, 1, 4, 5}};
+    const layout il{data_types::i32, format::bfyx, tensor{1, 1, 1, 1}};
+    auto operand = eng.allocate_memory(dl);
+    std::vector<float> op_data(20);
+    for (size_t i = 0; i < 20; ++i) {
+        op_data[i] = static_cast<float>(i % 5) - 1.f;
+    }
+    set_values(operand, op_data);
+    topology body(input_layout("input", dl),
+                  data("eltwise_operand", operand),
+                  eltwise("eltwise", input_info("input"), input_info("eltwise_operand"), eltwise_mode::sum));
+    std::vector<loop::io_primitive_map> in_maps{loop::io_primitive_map("input", "input")};
+    std::vector<loop::io_primitive_map> out_maps{loop::io_primitive_map("loop", "eltwise")};
+    std::vector<loop::backedge_mapping> back_edges{loop::backedge_mapping("eltwise", "input")};
+    ExecutionConfig bcfg = get_test_default_config(eng);
+    bcfg.set_property(ov::intel_gpu::optimize_data(true));
+    bcfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"eltwise", "eltwise"}));
+    bcfg.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    auto body_program = program::build_program(eng, body, bcfg, false, false, true);
+
+    auto num_iteration_mem = eng.allocate_memory(il);
+    auto one = eng.allocate_memory(il);
+    set_values<int32_t>(one, {1});
+    topology t;
+    t.add(input_layout("input", dl));
+    t.add(input_layout("tc_in", il));
+    t.add(input_layout("initial_condition", il));
+    t.add(data("tc_one", one));
+    t.add(eltwise("trip_count", {input_info("tc_in"), input_info("tc_one")}, eltwise_mode::sum, data_types::i32));
+    t.add(mutable_data("num_iteration", num_iteration_mem));
+    t.add(loop("loop",
+               {input_info("num_iteration"), input_info("trip_count"), input_info("initial_condition"), input_info("input")},
+               body_program,
+               "trip_count",
+               "initial_condition",
+               "num_iteration",
+               in_maps,
+               out_maps,
+               back_edges,
+               8));
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    network net(eng, t, cfg);
+
+    size_t bad_out = 0, bad_iter = 0;
+    const int R = 200;
+    std::string tc_alloc;
+    // One input buffer is reused on purpose: swapping the outer input buffer between rounds is a separate issue of static loops.
+    auto in = eng.allocate_memory(dl);
+    for (int r = 0; r < R; ++r) {
+        const int32_t tc = (r % 2 == 0) ? 8 : 1;
+        std::vector<float> iv(20);
+        for (size_t i = 0; i < 20; ++i) {
+            iv[i] = static_cast<float>((i * 3 + r) % 11);
+        }
+        set_values(in, iv);
+        auto tcm = eng.allocate_memory(il);
+        set_values<int32_t>(tcm, {tc - 1});
+        auto ic = eng.allocate_memory(il);
+        set_values<int32_t>(ic, {1});
+        net.set_input_data("input", in);
+        net.set_input_data("tc_in", tcm);
+        net.set_input_data("initial_condition", ic);
+        auto outs = net.execute();
+        if (tc_alloc.empty()) {
+            std::ostringstream s;
+            s << net.get_primitive("trip_count")->output_memory_ptr()->get_allocation_type();
+            tc_alloc = s.str();
+        }
+        cldnn::mem_lock<float, mem_lock_type::read> got(outs.at("loop").get_memory(), get_test_stream());
+        bool bad = got.size() != 20;
+        for (size_t i = 0; i < got.size() && i < 20 && !bad; ++i) {
+            bad = got[i] != iv[i] + op_data[i] * static_cast<float>(tc);
+        }
+        bad_out += bad ? 1 : 0;
+        cldnn::mem_lock<int32_t, mem_lock_type::read> nl(num_iteration_mem, get_test_stream());
+        bad_iter += (nl[0] != tc) ? 1 : 0;
+    }
+    if (tc_alloc.find("usm_host") == std::string::npos) {
+        GTEST_SKIP() << "trip_count producer output is '" << tc_alloc << "', not usm_host: the unsynchronized host read cannot be observed";
+    }
+    EXPECT_EQ(bad_out, 0u) << "of " << R << " rounds";
+    EXPECT_EQ(bad_iter, 0u) << "of " << R << " rounds";
+}

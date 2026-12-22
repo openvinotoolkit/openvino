@@ -86,7 +86,7 @@ compile_tool [OPTIONS]
                                              Example: -ionl "input:NCHW, output:NHWC".
                                              Notice that quotes are required.
                                              Overwrites layout from il and ol options for specified layers.
-    -shape                       <value>      Set shape for model input. For example, "input1[1,3,224,224],input2[1,4]" or "[1,3,224,224]" in case of one input size. This parameter affect model input shape and can be dynamic. For dynamic dimensions use symbol `?` or '-1'. Ex. [?,3,?,?]. For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?].
+    -shape                       <value>      Set shape for model input. For example, "input1[1,3,224,224],input2[1,4]" or "[1,3,224,224]" in case of one input size. This parameter affect model input shape and can be dynamic. For dynamic dimensions use symbol `?` or '-1'. Ex. [?,3,?,?]. For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?]. The shape is given in the user layout (-il), not in the model layout (-iml).
 ```
 Running the application with the empty list of options yields an error message.
 

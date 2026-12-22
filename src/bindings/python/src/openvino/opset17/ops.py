@@ -6,10 +6,11 @@
 from functools import partial
 from typing import Optional
 
-from openvino import Node
+from openvino import Node, Shape
+from openvino.op import Constant
 from openvino.utils.decorators import nameable_op, unary_op
 from openvino.utils.node_factory import _get_node_factory
-from openvino.utils.types import NodeInput, as_nodes
+from openvino.utils.types import NodeInput, as_node, as_nodes
 
 _get_node_factory_opset17 = partial(_get_node_factory, "opset17")
 
@@ -283,5 +284,55 @@ def sparse_attention(
             "key_block_size": key_block_size,
             "query_block_size": query_block_size,
             "causal": causal,
+        },
+    )
+
+
+@nameable_op
+def linear_attention(
+    query: NodeInput,
+    key: NodeInput,
+    value: NodeInput,
+    past_state: Optional[NodeInput] = None,
+    decay: Optional[NodeInput] = None,
+    beta: Optional[NodeInput] = None,
+    *,
+    update_rule: str = "gated_delta",
+    scale: float = 0.0,
+    name: Optional[str] = None,
+) -> Node:
+    """Return a node which computes recurrent linear attention.
+
+    Every value head keeps a [dk, dv] state that is decayed (gated rules), updated with the delta rule
+    (delta rules) or with k (x) v, and read out as scale * q^T S for every token.
+
+    :param query: Query of shape [B, T, Hq, dk].
+    :param key: Key of shape [B, T, Hk, dk]; Hk divides Hv.
+    :param value: Value of shape [B, T, Hv, dv]; Hq and Hv divide one another.
+    :param past_state: Initial state of shape [B, Hv, dk, dv]; zeros of the query type when omitted.
+    :param decay: Log-space decay of shape [B, T, Hv] or [B, T, Hv, dk]; required by the gated rules.
+    :param beta: Update rate of shape [B, T, Hv] or [B, T, 1]; required by the delta rules.
+    :param update_rule: One of "linear", "gated", "delta" and "gated_delta".
+    :param scale: Readout scale; 0 selects 1 / sqrt(dk).
+    :param name: The optional name for the new output node.
+
+    :return: The new node with outputs output [B, T, max(Hq, Hv), dv], present_state [B, Hv, dk, dv] and
+             states [B, T, Hv, dk, dv].
+    """
+    inputs = list(as_nodes(query, key, value, name=name))
+    optional_inputs = [past_state, decay, beta]
+    last = max((i for i, node in enumerate(optional_inputs) if node is not None), default=-1)
+    for optional_input in optional_inputs[:last + 1]:
+        if optional_input is None:
+            # An absent input before a present one is a Constant of Shape{0}.
+            inputs.append(Constant(inputs[0].get_output_element_type(0), Shape([0]), []))
+        else:
+            inputs.append(as_node(optional_input, name=name))
+    return _get_node_factory_opset17().create(
+        "LinearAttention",
+        inputs,
+        {
+            "update_rule": update_rule,
+            "scale": scale,
         },
     )
