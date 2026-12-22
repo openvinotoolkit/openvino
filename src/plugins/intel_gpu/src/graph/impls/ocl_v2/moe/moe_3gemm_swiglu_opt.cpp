@@ -2272,6 +2272,9 @@ public:
         cldnn::stream& stream = instance.get_network().get_stream();
         cldnn::kernel_arguments_data args;
         cldnn::kernel_arguments_desc desc;
+        desc.arguments.reserve(inputs.size() + outputs.size() + scalar_inputs.size());
+        args.inputs.reserve(inputs.size());
+        args.outputs.reserve(outputs.size());
 
         GPU_DEBUG_TRACE_DETAIL << "moe::execute_stage: " << stage.kernel->get_id() << std::endl;
         for (uint32_t i = 0; i < inputs.size(); i++) {
