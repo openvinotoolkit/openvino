@@ -660,6 +660,7 @@ set(CPU_FUNC_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/matmul_multiply_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/matmul_squeeze_add.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/matmul_transpose_to_reshape.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/mean_pooling_f16.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/memory_LSTMCell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/mul_conv_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/multiple_LSTMCell.cpp
@@ -682,6 +683,7 @@ set(CPU_FUNC_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/simple_if.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/split_concat_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/split_conv_concat.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/stacked_weighted_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/stateful_model.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/transpose_matmul_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/subgraph_tests/variadic_split_pad.cpp
