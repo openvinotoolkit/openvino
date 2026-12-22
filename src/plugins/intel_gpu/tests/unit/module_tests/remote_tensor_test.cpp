@@ -6,19 +6,15 @@
 
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/remote_tensor.hpp"
+#include "openvino/runtime/intel_gpu/remote_properties.hpp"
+
+#include <map>
 
 using namespace cldnn;
 using namespace ov::intel_gpu;
 using namespace ::tests;
 
-class RemoteTensorStridesTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-#ifdef OV_GPU_WITH_SYCL_RT
-        GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
-#endif
-    }
-};
+class RemoteTensorStridesTest : public ::testing::Test {};
 
 TEST_F(RemoteTensorStridesTest, get_strides_byte_granular_type) {
     auto& engine = get_test_engine();
@@ -49,3 +45,23 @@ TEST_F(RemoteTensorStridesTest, get_strides_unaligned_sub_byte_shape_is_empty) {
 
     EXPECT_TRUE(tensor->get_strides().empty());
 }
+
+#ifndef OV_GPU_WITH_SYCL_RT
+// The SYCL context type and SYCL buffers can be shared only with the SYCL runtime.
+TEST(RemoteContextWithoutSyclTest, rejects_sycl_context_type) {
+    const ov::AnyMap params{ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL)};
+    OV_EXPECT_THROW((void)std::make_shared<RemoteContextImpl>(std::map<std::string, RemoteContextImpl::Ptr>{}, params),
+                    ov::Exception,
+                    testing::HasSubstr("ContextType::SYCL can be shared only with the SYCL runtime"));
+}
+
+TEST(RemoteContextWithoutSyclTest, rejects_sycl_buffer) {
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    OV_EXPECT_THROW(context->create_tensor(ov::element::f32,
+                                           ov::Shape{2, 3},
+                                           {ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::SYCL_BUFFER)}),
+                    ov::Exception,
+                    testing::HasSubstr("SYCL_BUFFER can be shared only with the SYCL runtime"));
+}
+#endif

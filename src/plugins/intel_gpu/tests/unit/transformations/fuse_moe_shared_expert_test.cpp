@@ -32,17 +32,17 @@ namespace test {
 namespace intel_gpu {
 
 // Helper to create a weight decompression chain: Const(u4) -> Convert(f16) -> Sub(zp) -> Mul(scale) -> Reshape -> Convert(f32)
-static ov::Output<ov::Node> create_decompression_chain(
-    ov::element::Type wei_type,
-    const ov::Shape& wei_shape,
-    const ov::Shape& zp_shape,
-    const ov::Shape& scale_shape,
-    const ov::Shape& reshape_target,
-    float wei_val = 1.0f,
-    float zp_val = 0.0f,
-    float scale_val = 0.01f) {
+static ov::Output<ov::Node> create_decompression_chain(ov::element::Type wei_type,
+                                                       const ov::Shape& wei_shape,
+                                                       const ov::Shape& zp_shape,
+                                                       const ov::Shape& scale_shape,
+                                                       const ov::Shape& reshape_target,
+                                                       float wei_val = 1.0F,
+                                                       float zp_val = 0.0F,
+                                                       float scale_val = 0.01F,
+                                                       ov::element::Type zp_type = element::dynamic) {
     auto wei = op::v0::Constant::create(wei_type, wei_shape, {wei_val});
-    auto zp = op::v0::Constant::create(wei_type, zp_shape, {zp_val});
+    auto zp = op::v0::Constant::create(zp_type == element::dynamic ? wei_type : zp_type, zp_shape, {zp_val});
     auto scale = op::v0::Constant::create(element::f16, scale_shape, {scale_val});
     auto reshape_const = op::v0::Constant::create(element::i32, Shape{reshape_target.size()}, reshape_target);
 
@@ -335,15 +335,36 @@ TEST_F(TransformationTestsF, FuseMOESharedExpertSymmetricWithGating) {
 }
 
 // Compressed MOE tests use small shapes: 8 tokens, hidden 512, group size 128, 4 experts, top-2.
-// Compression of one GEMM: symmetric weights have no zero point.
+// Compression of one GEMM: symmetric weights have no zero point, group size 0 compresses per output channel.
 struct GemmCompression {
     ov::element::Type type = element::u4;
     bool zp = true;
     size_t group_size = 128;
+    ov::element::Type zp_type = element::dynamic;
+    bool zp_scalar = false;  // one zero point for all the weights
+    // Scales of a model whose weights are not compressed to f16 yet keep f32; the per-channel chain then decompresses in f32
+    ov::element::Type scale_type = element::f16;
+
+    GemmCompression with_scale_type(ov::element::Type type_) const {
+        auto c = *this;
+        c.scale_type = type_;
+        return c;
+    }
+    ov::element::Type get_zp_type() const {
+        return zp_type == element::dynamic ? type : zp_type;
+    }
+    // The zero point type of the fused node: u3 zero points of u3 weights become u8
+    ov::element::Type fused_zp_type() const {
+        return type == element::u3 && get_zp_type() == element::u3 ? element::u8 : get_zp_type();
+    }
 };
 using ExpertCompression = std::array<GemmCompression, 3>;  // gate, up, down
 
 static const ExpertCompression symmetric{GemmCompression{element::i4, false}, GemmCompression{element::i4, false}, GemmCompression{element::i4, false}};
+
+static ExpertCompression all_gemms(const GemmCompression& c) {
+    return {c, c, c};
+}
 
 struct SharedExpertConfig {
     size_t inter = 256;
@@ -356,12 +377,25 @@ struct SharedExpertConfig {
 
 // [n, k] weight as a decompression chain of 2 * 0.02, minus the zero point 1 if any.
 static ov::Output<ov::Node> make_chain(const GemmCompression& c, size_t n, size_t k) {
+    if (c.group_size == 0) {
+        // Per output channel: [n, k] weights and [n, 1] scale / zero point, no Reshape.
+        std::shared_ptr<ov::Node> weights = std::make_shared<op::v0::Convert>(op::v0::Constant::create(c.type, Shape{n, k}, {2.0F}), c.scale_type);
+        if (c.zp) {
+            auto zp = std::make_shared<op::v0::Convert>(op::v0::Constant::create(c.get_zp_type(), Shape{n, 1}, {1.0F}), c.scale_type);
+            weights = std::make_shared<op::v1::Subtract>(weights, zp);
+        }
+        std::shared_ptr<ov::Node> scaled = std::make_shared<op::v1::Multiply>(weights, op::v0::Constant::create(c.scale_type, Shape{n, 1}, {0.02F}));
+        if (c.scale_type != element::f32) {
+            scaled = std::make_shared<op::v0::Convert>(scaled, element::f32);
+        }
+        return scaled;
+    }
     const ov::Shape wei_shape{n, k / c.group_size, c.group_size};
     const ov::Shape scale_shape{n, k / c.group_size, 1};
     if (!c.zp) {
         return create_sym_decompression_chain(c.type, wei_shape, scale_shape, {n, k}, 2.0F, 0.02F);
     }
-    return create_decompression_chain(c.type, wei_shape, scale_shape, scale_shape, {n, k}, 2.0F, 1.0F, 0.02F);
+    return create_decompression_chain(c.type, wei_shape, c.zp_scalar ? Shape{} : scale_shape, scale_shape, {n, k}, 2.0F, 1.0F, 0.02F, c.get_zp_type());
 }
 
 // Shared expert on a [tokens, 512] input with cfg.shared compressed weights.
@@ -405,11 +439,12 @@ static std::shared_ptr<ov::op::internal::MOECompressed> make_moe_compressed(cons
         for (size_t i = 0; i < gemms.size(); ++i) {
             const auto& c = gemms[i];
             const auto [n, k] = n_k[i];
-            const ov::Shape scale_shape{experts, n, k / c.group_size, 1};
-            inputs.push_back(op::v0::Constant::create(c.type, Shape{experts, n, k / c.group_size, c.group_size}, {wei}));
-            inputs.push_back(op::v0::Constant::create(element::f16, scale_shape, {scale}));
+            const size_t group_size = c.group_size == 0 ? k : c.group_size;
+            const ov::Shape scale_shape{experts, n, k / group_size, 1};
+            inputs.push_back(op::v0::Constant::create(c.type, Shape{experts, n, k / group_size, group_size}, {wei}));
+            inputs.push_back(op::v0::Constant::create(c.scale_type, scale_shape, {scale}));
             if (c.zp) {
-                inputs.push_back(op::v0::Constant::create(c.type, scale_shape, {zp}));
+                inputs.push_back(op::v0::Constant::create(c.fused_zp_type(), c.zp_scalar ? Shape{1, 1, 1, 1} : scale_shape, {zp}));
             } else {
                 inputs.push_back(std::make_shared<op::v0::Constant>(element::dynamic, Shape{0}));
             }
@@ -429,9 +464,10 @@ static std::shared_ptr<ov::op::internal::MOECompressed> make_moe_compressed(cons
 
     ov::op::internal::MOECompressed::Config config;
     config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
-    config.has_zp = std::any_of(cfg.routed.begin(), cfg.routed.end(), [](const GemmCompression& c) {
+    const auto has_zp = [](const GemmCompression& c) {
         return c.zp;
-    });
+    };
+    config.has_zp = std::any_of(cfg.routed.begin(), cfg.routed.end(), has_zp) || (fused_shared && std::any_of(cfg.shared.begin(), cfg.shared.end(), has_zp));
     config.hidden_size = 512;
     config.inter_size = inter;
     config.num_expert = 4;
@@ -541,7 +577,7 @@ protected:
         const auto has_zp = [](const GemmCompression& c) {
             return c.zp;
         };
-        if (std::all_of(cfg.routed.begin(), cfg.routed.end(), has_zp)) {
+        if (std::all_of(cfg.routed.begin(), cfg.routed.end(), has_zp) && std::all_of(cfg.shared.begin(), cfg.shared.end(), has_zp)) {
             comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
         }
     }
@@ -549,15 +585,53 @@ protected:
 
 TEST_P(FuseMOECompressedSharedExpertTest, Fused) {}
 
-// Zero points are per GEMM: a symmetric GEMM gets the placeholder in both the routed and the shared experts.
-INSTANTIATE_TEST_SUITE_P(FuseMOECompressedSharedExpert,
-                         FuseMOECompressedSharedExpertTest,
-                         testing::Values(SharedExpertCase{"Symmetric", with_compression(symmetric, symmetric)},
-                                         SharedExpertCase{"MixedZeroPoints",
-                                                          with_compression({GemmCompression{}, GemmCompression{}, symmetric[2]},
-                                                                           {GemmCompression{}, GemmCompression{}, symmetric[2]})},
-                                         SharedExpertCase{"DynamicTokens", SharedExpertConfig{}, ov::PartialShape{-1, 512}}),
-                         case_name);
+// Zero points are per GEMM: a symmetric GEMM gets the placeholder in both the routed and the shared experts. The shared expert
+// may be compressed otherwise than the routed ones: other weight types, zero point forms and group size.
+static const ExpertCompression mixed_zero_points{GemmCompression{}, GemmCompression{}, symmetric[2]};
+// u3 routed experts as MoeOpFusion makes them, with u8 zero points
+static const ExpertCompression routed_u3 = all_gemms({element::u3, true, 128, element::u8});
+
+INSTANTIATE_TEST_SUITE_P(
+    FuseMOECompressedSharedExpert,
+    FuseMOECompressedSharedExpertTest,
+    testing::Values(SharedExpertCase{"Symmetric", with_compression(symmetric, symmetric)},
+                    SharedExpertCase{"MixedZeroPoints", with_compression(mixed_zero_points, mixed_zero_points)},
+                    SharedExpertCase{"U8ZeroPointsWithU4Weights", with_compression(all_gemms({element::u4, true, 128, element::u8}), {})},
+                    SharedExpertCase{"DynamicTokens", SharedExpertConfig{}, ov::PartialShape{-1, 512}},
+                    SharedExpertCase{"SharedU4PerChannel", with_compression({}, all_gemms(GemmCompression{element::u4, true, 0}))},
+                    SharedExpertCase{"SharedU8PerChannel", with_compression({}, all_gemms(GemmCompression{element::u8, true, 0}))},
+                    SharedExpertCase{"SharedI8PerChannelSymmetric", with_compression(symmetric, all_gemms(GemmCompression{element::i8, false, 0}))},
+                    SharedExpertCase{"SharedU8NextToSymmetric", with_compression(symmetric, all_gemms(GemmCompression{element::u8}))},
+                    SharedExpertCase{"SharedSymmetricNextToMixedZeroPoints", with_compression(mixed_zero_points, symmetric)},
+                    SharedExpertCase{"SharedUnsignedNextToSignedRouted", with_compression(symmetric, all_gemms({element::u4, false}))},
+                    SharedExpertCase{"RoutedU8SharedU4", with_compression(all_gemms({element::u8}), {})},
+                    SharedExpertCase{"SharedGroupSize64", with_compression({}, all_gemms(GemmCompression{element::u4, true, 64}))},
+                    SharedExpertCase{"SharedGroupSize32", with_compression({}, all_gemms(GemmCompression{element::u4, true, 32}))},
+                    SharedExpertCase{"RoutedU3SharedU3", with_compression(routed_u3, all_gemms({element::u3}))},
+                    SharedExpertCase{"RoutedU3SharedU3PerChannel", with_compression(routed_u3, all_gemms({element::u3, true, 0}))},
+                    SharedExpertCase{"RoutedU3SharedU3ScalarZeroPoint", with_compression(routed_u3, all_gemms({element::u3, true, 128, element::u3, true}))},
+                    SharedExpertCase{"RoutedU3SharedU4", with_compression(routed_u3, {})},
+                    // u3 gate and up next to a down of another type run on the OneDNN grouped GEMM, in the routed experts (e.g.
+                    // int3/int4 mixed precision, one group size) and in the shared one
+                    SharedExpertCase{"RoutedU3GateUpU4Down",
+                                     with_compression({GemmCompression{element::u3, true, 128, element::u8},
+                                                       GemmCompression{element::u3, true, 128, element::u8},
+                                                       GemmCompression{element::u4, true, 128, element::u4}},
+                                                      {})},
+                    SharedExpertCase{"RoutedU3SharedU3GateUpU8Down",
+                                     with_compression(routed_u3, {GemmCompression{element::u3}, GemmCompression{element::u3}, GemmCompression{element::u8}})},
+                    // f32 scales: the fusion runs before ConvertPrecision, and the shared scales have the routed type
+                    SharedExpertCase{"F32Scales",
+                                     with_compression(all_gemms(GemmCompression{}.with_scale_type(element::f32)),
+                                                      all_gemms(GemmCompression{element::u8, true, 0}.with_scale_type(element::f32)))},
+                    SharedExpertCase{"RoutedU3SharedU8PerChannel", with_compression(routed_u3, all_gemms({element::u8, true, 0}))},
+                    SharedExpertCase{"RoutedU3SharedI8Symmetric", with_compression(routed_u3, all_gemms({element::i8, false, 0}))},
+                    SharedExpertCase{"SharedDownWeightWidth", with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u8}})},
+                    SharedExpertCase{"RoutedDownZeroPointPacking",
+                                     with_compression({GemmCompression{}, GemmCompression{}, {element::u4, true, 128, element::u8}}, all_gemms({element::u8}))},
+                    SharedExpertCase{"RoutedDownWeightType",
+                                     with_compression({symmetric[0], symmetric[1], {element::i8, false}}, all_gemms({element::i8, false}))}),
+    case_name);
 
 class FuseMOECompressedSharedExpertNotFusedTest : public testing::WithParamInterface<SharedExpertCase>, public TransformationTestsF {
 protected:
@@ -585,17 +659,48 @@ static SharedExpertConfig without_transpose_b() {
     return cfg;
 }
 
-// Each case breaks one condition only. The kernels need the sigmoid gate, and run each shared GEMM with the
-// compression of the routed one.
+// Ineligible expert combinations must keep the original shared branch. Each case breaks one condition: the others hold in
+// the positive cases of the same configuration.
 INSTANTIATE_TEST_SUITE_P(
     FuseMOECompressedSharedExpert,
     FuseMOECompressedSharedExpertNotFusedTest,
-    testing::Values(SharedExpertCase{"WithoutGating", without_gating()},
-                    SharedExpertCase{"WithoutTransposeB", without_transpose_b()},
-                    SharedExpertCase{"SharedWithoutZeroPoint",
-                                     with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, false}})},
-                    SharedExpertCase{"SharedGroupSize", with_compression({}, {GemmCompression{element::u4, true, 64}, GemmCompression{}, GemmCompression{}})},
-                    SharedExpertCase{"SharedWeightType", with_compression(symmetric, {symmetric[0], GemmCompression{element::i8, false}, symmetric[2]})}),
+    testing::Values(
+        SharedExpertCase{"WithoutGating", without_gating()},
+        SharedExpertCase{"WithoutTransposeB", without_transpose_b()},
+        SharedExpertCase{"SharedMixedPerChannelAndGrouped",
+                         with_compression({}, {GemmCompression{element::u4, true, 0}, GemmCompression{element::u4, true, 0}, GemmCompression{}})},
+        SharedExpertCase{"SharedGateUpSignedness",
+                         with_compression({}, {GemmCompression{element::i4, false}, GemmCompression{element::u4, false}, GemmCompression{element::u4, false}})},
+        SharedExpertCase{"SharedGateUpWeightWidth",
+                         with_compression({}, {GemmCompression{element::u4}, GemmCompression{element::u8}, GemmCompression{element::u4}})},
+        SharedExpertCase{"SharedGateUpWeightWidthReversed",
+                         with_compression({}, {GemmCompression{element::u8}, GemmCompression{element::u4}, GemmCompression{element::u8}})},
+        SharedExpertCase{"RoutedGateUpWeightWidth",
+                         with_compression({GemmCompression{element::u4}, GemmCompression{element::u8}, GemmCompression{element::u4}}, {})},
+        // The OneDNN path that decodes the shared expert where no GEMV kernel does takes groups of a multiple of 32 values only
+        SharedExpertCase{"SharedGroupSize16", with_compression({}, all_gemms(GemmCompression{element::u4, true, 16}))},
+        SharedExpertCase{"SharedGroupSize8", with_compression({}, all_gemms(GemmCompression{element::u8, true, 8}))},
+        // one group size for the three shared GEMMs, or a single group in each
+        SharedExpertCase{"SharedDownGroupSizeDiffers", with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, true, 64}})},
+        SharedExpertCase{"SharedGroupSizeNextToPerChannel",
+                         with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, true, 0}})},
+        SharedExpertCase{"SharedGateUpZeroPoint", with_compression({}, {GemmCompression{}, GemmCompression{element::u4, false}, GemmCompression{}})},
+        SharedExpertCase{"SharedZeroPointWidth", with_compression({}, all_gemms({element::u8, true, 128, element::u4}))},
+        // The u3 kernels take 8-bit zero points only
+        SharedExpertCase{"SharedU3ZeroPointWidth", with_compression(routed_u3, all_gemms({element::u3, true, 128, element::u4}))},
+        SharedExpertCase{"SharedFloatingZeroPoint", with_compression({}, all_gemms({element::u8, true, 128, element::f8e4m3}))},
+        SharedExpertCase{"RoutedGateUpSignedness",
+                         with_compression({symmetric[0], GemmCompression{element::u4, false}, GemmCompression{element::u4, false}}, {})},
+        SharedExpertCase{"SharedU3NextToU4Routed", with_compression({}, all_gemms({element::u3}))},
+        SharedExpertCase{"SharedU8ScalarZeroPoint", with_compression({}, all_gemms({element::u8, true, 128, element::u8, true}))},
+        // no u3 GEMM next to a non-u3 gate: the decode path follows the gate's weight type
+        SharedExpertCase{"SharedU3DownOnly",
+                         with_compression(routed_u3, {GemmCompression{element::u8}, GemmCompression{element::u8}, GemmCompression{element::u3}})},
+        SharedExpertCase{"RoutedPartlyU3",
+                         with_compression({GemmCompression{element::u8}, GemmCompression{element::u8}, GemmCompression{element::u3, true, 128, element::u8}},
+                                          all_gemms({element::u8}))},
+        SharedExpertCase{"SharedScaleTypeDiffers",
+                         with_compression(all_gemms(GemmCompression{}.with_scale_type(element::f32)), all_gemms(GemmCompression{element::u8, true, 0}))}),
     case_name);
 
 // Another consumer of the MOE would keep it alive next to the fused node, computing the experts twice.

@@ -35,8 +35,25 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_GroupNormalization, GroupNormalization,
                              ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShape)),
                              ::testing::ValuesIn(numGroups),    // num_group
                              ::testing::Values(0.0001),         // eps
+                             ::testing::Values(false),          // residual
                              ::testing::Values(1),              // expected node number
                              ::testing::Values(1),              // expected subgraph number
+                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                     GroupNormalization::getTestCaseName);
+
+const std::vector<ov::Shape> inputShapeResidual = {
+    {2, 128, 4, 4},
+    {1, 8, 1, 22},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_Snippets_GroupNormalization_Residual, GroupNormalization,
+                     ::testing::Combine(
+                             ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapeResidual)),
+                             ::testing::ValuesIn(numGroups),    // num_group
+                             ::testing::Values(0.0001),         // eps
+                             ::testing::Values(true),           // residual
+                             ::testing::Values(3),              // expected node number
+                             ::testing::Values(3),              // expected subgraph number
                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
                      GroupNormalization::getTestCaseName);
 
