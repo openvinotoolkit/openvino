@@ -1256,7 +1256,7 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, compiled_chain_structure_mismat
     ASSERT_TRUE(fused_sum_op(W) != nullptr);
     ASSERT_FALSE(W.get_fused_primitives_onednn().empty());
     // the list describes one more compiled slot than the impl was built with
-    fused_primitive_desc_onednn extra;
+    fused_primitive_desc_onednn extra{};
     extra.op_type = onednn_post_op_type::eltwise_act;
     W.get_fused_primitives_onednn().push_back(extra);
     EXPECT_ANY_THROW(network(prog, 0));
