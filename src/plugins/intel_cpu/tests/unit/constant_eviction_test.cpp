@@ -23,8 +23,8 @@
 #include "graph_context.h"
 #include "memory_desc/cpu_blocked_memory_desc.h"
 #include "nodes/input.h"
-#include "openvino/core/model.hpp"
 #include "openvino/core/memory_util.hpp"
+#include "openvino/core/model.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -277,7 +277,8 @@ TEST(ConstantEvictionTest, OnlyEvictsReleasedOuterWeightsOnUnsharedPagesWithNest
     const auto bodyParam = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::Shape{page});
     const auto bodyValue = std::make_shared<ov::op::v1::Add>(bodyParam, bodyWeight);
     const auto loop = std::make_shared<ov::op::v5::Loop>(tripCount, condition);
-    loop->set_function(std::make_shared<ov::Model>(ov::OutputVector{condition, bodyValue}, ov::ParameterVector{bodyParam}));
+    loop->set_function(
+        std::make_shared<ov::Model>(ov::OutputVector{condition, bodyValue}, ov::ParameterVector{bodyParam}));
     loop->set_special_body_ports({-1, 0});
     loop->set_invariant_input(bodyParam, input);
     const auto model = modelReading({sharesBodyPage, independent}, {input}, {loop->get_iter_value(bodyValue, -1)});
@@ -549,7 +550,7 @@ TEST(ConstantEvictionTest, GraphKeepsGatheredEmbeddings) {
 }
 
 #if defined(OPENVINO_ARCH_X86_64)
-#if defined(OV_CPU_WITH_DNNL)
+#    if defined(OV_CPU_WITH_DNNL)
 class ExpertWeightEvictionTest : public testing::TestWithParam<bool> {};
 
 TEST_P(ExpertWeightEvictionTest, EvictsOnlyPackedMainWeightsAtCompileTime) {
@@ -570,10 +571,11 @@ TEST_P(ExpertWeightEvictionTest, EvictsOnlyPackedMainWeightsAtCompileTime) {
     std::fill_n(reinterpret_cast<float*>(mapped + weightBytes), scaleCount, 1.f);
     std::fill_n(mapped + weightBytes + scaleBytes, scaleCount, std::byte{1});
 
-    const auto data = std::make_shared<ov::op::v0::Parameter>(
-        ov::element::f32, grouped ? ov::Shape{2, features} : ov::Shape{1, 2, features});
-    const auto route = std::make_shared<ov::op::v0::Parameter>(
-        ov::element::i32, grouped ? ov::Shape{groups} : ov::Shape{2, 1});
+    const auto data =
+        std::make_shared<ov::op::v0::Parameter>(ov::element::f32,
+                                                grouped ? ov::Shape{2, features} : ov::Shape{1, 2, features});
+    const auto route =
+        std::make_shared<ov::op::v0::Parameter>(ov::element::i32, grouped ? ov::Shape{groups} : ov::Shape{2, 1});
     const auto mainWeights = weights.constant(0, {groups, channels, features});
     const auto scales = weights.constant(weightBytes, {groups, channels, 1}, ov::element::f32);
     const auto zeroPoints = weights.constant(weightBytes + scaleBytes, {groups, channels, 1});
@@ -582,7 +584,12 @@ TEST_P(ExpertWeightEvictionTest, EvictsOnlyPackedMainWeightsAtCompileTime) {
         op = std::make_shared<ov::op::internal::GroupedMatMulCompressed>(data, mainWeights, route, scales, zeroPoints);
     } else {
         const auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0});
-        op = std::make_shared<ov::op::internal::GatherMatmulCompressed>(data, mainWeights, route, bias, scales, zeroPoints);
+        op = std::make_shared<ov::op::internal::GatherMatmulCompressed>(data,
+                                                                        mainWeights,
+                                                                        route,
+                                                                        bias,
+                                                                        scales,
+                                                                        zeroPoints);
     }
     const auto graph = createGraph(std::make_shared<ov::Model>(ov::OutputVector{op}, ov::ParameterVector{data, route}));
     const Evictions expected{{0, weightBytes}};
@@ -622,7 +629,7 @@ INSTANTIATE_TEST_SUITE_P(OneDnn,
                          [](const testing::TestParamInfo<bool>& info) {
                              return info.param ? "GroupedMatMul" : "GatherMatmul";
                          });
-#endif
+#    endif
 
 // The fused Relu rules out the MLAS executor, which packs the weights outside the private cache of the node.
 std::shared_ptr<ov::Model> modelWithFullyConnected(const Weights& weights,
@@ -748,8 +755,10 @@ TEST(ConstantEvictionTest, GraphEvictsLargeDynamicFullyConnectedWeightsOnlyForLL
     constexpr size_t weightBytes = 16 * mib;
     const Weights cnnWeights(weightBytes);
     const Weights llmWeights(weightBytes);
-    const auto cnn = createGraph(modelWithDynamicFullyConnected(cnnWeights, channels), configOf(Config::ModelType::CNN));
-    const auto llm = createGraph(modelWithDynamicFullyConnected(llmWeights, channels), configOf(Config::ModelType::LLM));
+    const auto cnn =
+        createGraph(modelWithDynamicFullyConnected(cnnWeights, channels), configOf(Config::ModelType::CNN));
+    const auto llm =
+        createGraph(modelWithDynamicFullyConnected(llmWeights, channels), configOf(Config::ModelType::LLM));
     ASSERT_TRUE(llmWeights.evictions().empty());
 
     for (const auto batch : {1, 32}) {
