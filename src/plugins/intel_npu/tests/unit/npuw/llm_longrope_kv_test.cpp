@@ -6,7 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <vector>
 
 #include "openvino/runtime/make_tensor.hpp"
@@ -190,9 +192,9 @@ TEST(LongRopeRerotate, PositionsOutsideTheTablesThrow) {
     EXPECT_THROW(lr::make_mode_delta(tables, 1, kSeqLen, true), ov::Exception);
 }
 
-// A quantized cache cannot be turned without dequantizing it, and a half-turned cache is
-// worse than none - so it is refused rather than warned about and skipped.
-TEST(LongRopeRerotate, UnsupportedElementTypeThrows) {
+// A quantized cache cannot be turned without its scale, and a half-turned cache is worse
+// than none - so a bare integer key is refused rather than warned about and skipped.
+TEST(LongRopeRerotate, QuantizedCacheWithoutScaleThrows) {
     auto tables = make_tables(true);
     const auto delta = lr::make_mode_delta(tables, 0, kSeqLen, true);
 
@@ -201,6 +203,123 @@ TEST(LongRopeRerotate, UnsupportedElementTypeThrows) {
         ov::Tensor(ov::element::i8, ov::Shape{1, kHeads, kSeqLen, kHeadDim}, quantized.data()));
 
     EXPECT_THROW(lr::rerotate_keys(tensor, kSeqDim, kSeqLen, delta), ov::Exception);
+    EXPECT_THROW(lr::check_key_tensor(tensor, kSeqDim, kSeqLen, delta), ov::Exception);
+}
+
+namespace {
+
+// Per-row dynamic quantization of a key cache, as the graph stores it: one f32 scale and,
+// if asymmetric, one zero-point per head row. Returns the dequantized values.
+template <typename Q>
+std::vector<float> quantize_rows(const std::vector<float>& keys,
+                                 std::vector<Q>& q,
+                                 std::vector<float>& scale,
+                                 std::vector<Q>* zp) {
+    constexpr bool is_u8 = std::is_same_v<Q, uint8_t>;
+    const float qmin = is_u8 ? 0.0f : -127.0f;
+    const float qmax = is_u8 ? 255.0f : 127.0f;
+    const size_t rows = keys.size() / kHeadDim;
+    q.resize(keys.size());
+    scale.resize(rows);
+    if (zp) {
+        zp->resize(rows);
+    }
+    std::vector<float> deq(keys.size());
+    for (size_t r = 0; r < rows; ++r) {
+        const float* x = keys.data() + r * kHeadDim;
+        float lo = 0.0f, hi = 0.0f, amax = 0.0f;
+        for (size_t j = 0; j < kHeadDim; ++j) {
+            lo = std::min(lo, x[j]);
+            hi = std::max(hi, x[j]);
+            amax = std::max(amax, std::abs(x[j]));
+        }
+        const float s = zp ? (hi - lo) / (qmax - qmin) : amax / qmax;
+        const float z = zp ? std::clamp(std::nearbyint(qmin - lo / s), qmin, qmax) : 0.0f;
+        scale[r] = s;
+        if (zp) {
+            (*zp)[r] = static_cast<Q>(z);
+        }
+        for (size_t j = 0; j < kHeadDim; ++j) {
+            const float v = std::clamp(std::nearbyint(x[j] / s) + z, qmin, qmax);
+            q[r * kHeadDim + j] = static_cast<Q>(v);
+            deq[r * kHeadDim + j] = (v - z) * s;
+        }
+    }
+    return deq;
+}
+
+template <typename Q>
+std::vector<float> dequantize_rows(const std::vector<Q>& q, const std::vector<float>& scale, const std::vector<Q>* zp) {
+    std::vector<float> deq(q.size());
+    for (size_t i = 0; i < q.size(); ++i) {
+        const size_t r = i / kHeadDim;
+        const float z = zp ? static_cast<float>((*zp)[r]) : 0.0f;
+        deq[i] = (static_cast<float>(q[i]) - z) * scale[r];
+    }
+    return deq;
+}
+
+// Turns a quantized short-mode cache to long mode and checks it decodes to the long-mode
+// keys within one quantization step of the row, the same error the graph itself makes.
+template <typename Q>
+void check_quantized_rerotation(bool asymmetric) {
+    const auto type = std::is_same_v<Q, uint8_t> ? ov::element::u8 : ov::element::i8;
+    const ov::Shape shape{1, kHeads, kSeqLen, kHeadDim};
+    const ov::Shape row_shape{1, kHeads, kSeqLen, 1};
+
+    auto tables = make_tables(true);
+    const auto raw = make_raw_keys();
+    const auto short_keys = rotate(raw, tables, false);
+    std::vector<Q> q, zp;
+    std::vector<float> scale;
+    const auto stored = quantize_rows<Q>(short_keys, q, scale, asymmetric ? &zp : nullptr);
+
+    // What the cache holds is the dequantized short keys; turning that exactly gives the reference.
+    auto expected = stored;
+    auto expected_tensor = as_tensor(expected);
+    const auto delta = lr::make_mode_delta(tables, 0, kSeqLen, true);
+    lr::rerotate_keys(expected_tensor, kSeqDim, kSeqLen, delta);
+
+    auto key = ov::get_tensor_impl(ov::Tensor(type, shape, q.data()));
+    auto scale_t = ov::get_tensor_impl(ov::Tensor(ov::element::f32, row_shape, scale.data()));
+    ov::SoPtr<ov::ITensor> zp_t;
+    if (asymmetric) {
+        zp_t = ov::get_tensor_impl(ov::Tensor(type, row_shape, zp.data()));
+    }
+    const auto layout = lr::check_key_tensor(key, kSeqDim, kSeqLen, delta, scale_t, zp_t);
+    lr::rerotate_keys(layout, kSeqLen, delta);
+
+    const auto actual = dequantize_rows<Q>(q, scale, asymmetric ? &zp : nullptr);
+    for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_LE(std::abs(actual[i] - expected[i]), scale[i / kHeadDim] * 0.5f + 1e-5f) << "at element " << i;
+    }
+}
+
+}  // anonymous namespace
+
+TEST(LongRopeRerotate, QuantizedI8AsymmetricCacheBecomesLongCache) {
+    check_quantized_rerotation<int8_t>(true);
+}
+
+TEST(LongRopeRerotate, QuantizedI8SymmetricCacheBecomesLongCache) {
+    check_quantized_rerotation<int8_t>(false);
+}
+
+TEST(LongRopeRerotate, QuantizedU8CacheBecomesLongCache) {
+    check_quantized_rerotation<uint8_t>(true);
+}
+
+// u8 is only ever stored asymmetric, so a u8 key without its zero-point is refused.
+TEST(LongRopeRerotate, QuantizedU8CacheWithoutZeroPointThrows) {
+    auto tables = make_tables(true);
+    const auto delta = lr::make_mode_delta(tables, 0, kSeqLen, true);
+
+    std::vector<uint8_t> q(kHeads * kSeqLen * kHeadDim, 1);
+    std::vector<float> scale(kHeads * kSeqLen, 1.0f);
+    auto key = ov::get_tensor_impl(ov::Tensor(ov::element::u8, ov::Shape{1, kHeads, kSeqLen, kHeadDim}, q.data()));
+    auto scale_t = ov::get_tensor_impl(ov::Tensor(ov::element::f32, ov::Shape{1, kHeads, kSeqLen, 1}, scale.data()));
+
+    EXPECT_THROW(lr::check_key_tensor(key, kSeqDim, kSeqLen, delta, scale_t), ov::Exception);
 }
 
 // Rows are addressed from one base pointer, so anything but a canonically packed tensor

@@ -714,8 +714,14 @@ protected:
     }
 };
 
-TEST_F(LongRopeCompileRejection, QuantizedKvCache) {
-    expect_longrope_rejection(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::i8}});
+TEST_F(LongRopeCompileRejection, UnsupportedKvCachePrecision) {
+    expect_longrope_rejection(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::bf16}});
+}
+
+// Dynamically quantized keys are turned together with their scale and zero-point.
+TEST_F(LongRopeCompileRejection, QuantizedKvCacheIsAccepted) {
+    EXPECT_NO_THROW(compile(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::i8}}));
+    EXPECT_NO_THROW(compile(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::u8}}));
 }
 
 }  // anonymous namespace

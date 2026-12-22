@@ -4,6 +4,10 @@
 
 #include "llm_longrope_kv.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <type_traits>
+
 #include "logging.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/float16.hpp"
@@ -45,6 +49,148 @@ void rerotate_planes(T* data,
             }
         }
     }
+}
+
+// A quantized key row is turned through f32: dequantize it, rotate it, and quantize it
+// again with the same per-row formula the graph used when it stored the row, so the
+// result is what the model would have cached had it run in the new mode from the start.
+// The formulas mirror DecomposeDynamicQuantize (i8) and DecomposeDynamicQuantize2
+// (asymmetric u8) in npuw_transformations/kv_cache_compressed.cpp.
+float round_half_even(float x) {
+    return std::nearbyint(x);  // the default rounding mode is round-half-to-even
+}
+
+void requantize_i8_row(const float* x, size_t head_dim, int8_t* q, float* scale, int8_t* zp) {
+    float lo = 0.0f;
+    float hi = 0.0f;
+    float amax = 0.0f;
+    for (size_t j = 0; j < head_dim; ++j) {
+        lo = std::min(lo, x[j]);
+        hi = std::max(hi, x[j]);
+        amax = std::max(amax, std::abs(x[j]));
+    }
+    // lo/hi already include 0, as the graph's asymmetric range does.
+    const float range = zp ? hi - lo : amax;
+    const float s = range == 0.0f ? 1.0f : range * (1.0f / (zp ? 254.0f : 127.0f));
+    float z = 0.0f;
+    if (zp) {
+        z = std::clamp(round_half_even(-127.0f - lo / s), -127.0f, 127.0f);
+        *zp = static_cast<int8_t>(z);
+    }
+    *scale = s;
+    for (size_t j = 0; j < head_dim; ++j) {
+        q[j] = static_cast<int8_t>(std::clamp(round_half_even(x[j] / s) + z, -127.0f, 127.0f));
+    }
+}
+
+void requantize_u8_row(const float* x, size_t head_dim, uint8_t* q, float* scale, uint8_t* zp) {
+    float lo = 0.0f;
+    float hi = 0.0f;
+    for (size_t j = 0; j < head_dim; ++j) {
+        lo = std::min(lo, x[j]);
+        hi = std::max(hi, x[j]);
+    }
+    const float span = hi - lo;
+    if (span == 0.0f) {
+        // An all-zero row stays all-zero under rotation and its stored codes already
+        // decode to zero. The graph has no zero-span guard to mirror here.
+        return;
+    }
+    const float s = span / 255.0f;
+    const float z = std::clamp(round_half_even((0.0f - lo) / s), 0.0f, 255.0f);
+    *scale = s;
+    *zp = static_cast<uint8_t>(z);
+    for (size_t j = 0; j < head_dim; ++j) {
+        q[j] = static_cast<uint8_t>(std::clamp(round_half_even(x[j] * 255.0f / span) + z, 0.0f, 255.0f));
+    }
+}
+
+template <typename Q>
+void rerotate_quantized_planes(const ov::npuw::longrope::KeyTensorLayout& layout,
+                               size_t num_tokens,
+                               const float* delta_cos,
+                               const float* delta_sin,
+                               size_t half) {
+    auto* data = static_cast<Q*>(layout.data);
+    auto* zps = static_cast<Q*>(layout.zp);
+    std::vector<float> row(layout.head_dim);
+    for (size_t o = 0; o < layout.outer; ++o) {
+        for (size_t t = 0; t < num_tokens; ++t) {
+            for (size_t r = 0; r < layout.rows_per_token; ++r) {
+                // scale/zp hold one entry per key row, in the key's own row order.
+                const size_t idx = (o * layout.seq_len + t) * layout.rows_per_token + r;
+                Q* q = data + idx * layout.head_dim;
+                const float zp = zps ? static_cast<float>(zps[idx]) : 0.0f;
+                for (size_t j = 0; j < layout.head_dim; ++j) {
+                    row[j] = (static_cast<float>(q[j]) - zp) * layout.scale[idx];
+                }
+                rerotate_row(row.data(), delta_cos + t * half, delta_sin + t * half, half);
+                if constexpr (std::is_same_v<Q, int8_t>) {
+                    requantize_i8_row(row.data(), layout.head_dim, q, layout.scale + idx, zps ? zps + idx : nullptr);
+                } else {
+                    requantize_u8_row(row.data(), layout.head_dim, q, layout.scale + idx, zps + idx);
+                }
+            }
+        }
+    }
+}
+
+// Throws unless the tensor is a host-accessible, densely packed tensor of the given
+// type and shape, and returns its data pointer.
+void* check_dense_tensor(const ov::SoPtr<ov::ITensor>& tensor,
+                         const ov::element::Type& type,
+                         const ov::Shape& shape,
+                         const char* what) {
+    OPENVINO_ASSERT(tensor, "NPUW: the LongRoPE re-rotation found no tensor bound to the ", what, " input.");
+    OPENVINO_ASSERT(tensor->get_element_type() == type,
+                    "NPUW: LongRoPE re-rotation expects an ",
+                    type,
+                    " ",
+                    what,
+                    ", got ",
+                    tensor->get_element_type(),
+                    ".");
+    OPENVINO_ASSERT(tensor->get_shape() == shape,
+                    "NPUW: LongRoPE re-rotation expects a ",
+                    what,
+                    " of shape ",
+                    shape,
+                    ", got ",
+                    tensor->get_shape(),
+                    ".");
+
+    // Rows are addressed arithmetically from a single base pointer, which holds only
+    // for a canonically packed tensor. Checking the sequence stride alone is not
+    // enough: a view that crops the sequence axis keeps its parent's outer strides, so
+    // every plane past the first would be read at the wrong offset. Demand the whole
+    // row-major stride vector instead.
+    const auto& strides = tensor->get_strides();
+    OPENVINO_ASSERT(strides.size() == shape.size(),
+                    "NPUW: ",
+                    what,
+                    " tensor reports ",
+                    strides.size(),
+                    " strides for rank ",
+                    shape.size(),
+                    ".");
+    size_t dense_stride = type.size();
+    for (size_t d = shape.size(); d-- > 0;) {
+        OPENVINO_ASSERT(strides[d] == dense_stride,
+                        "NPUW: ",
+                        what,
+                        " tensor is not densely packed (stride ",
+                        strides[d],
+                        " at axis ",
+                        d,
+                        ", expected ",
+                        dense_stride,
+                        "), cannot re-rotate in place.");
+        dense_stride *= shape[d];
+    }
+
+    // Resolving the pointer here is itself a check: a device-side tensor that cannot be
+    // mapped to the host throws, and it does so before any other layer was touched.
+    return tensor->data();
 }
 
 }  // anonymous namespace
@@ -133,6 +279,10 @@ void ov::npuw::longrope::rerotate_keys(const KeyTensorLayout& layout,
                                                      delta_sin,
                                                      delta.half);
         }
+    } else if (layout.type == ov::element::i8) {
+        rerotate_quantized_planes<int8_t>(layout, num_tokens, delta_cos, delta_sin, delta.half);
+    } else if (layout.type == ov::element::u8) {
+        rerotate_quantized_planes<uint8_t>(layout, num_tokens, delta_cos, delta_sin, delta.half);
     } else {
         rerotate_planes(static_cast<float*>(layout.data),
                         layout.outer,
@@ -150,16 +300,19 @@ void ov::npuw::longrope::rerotate_keys(const KeyTensorLayout& layout,
 ov::npuw::longrope::KeyTensorLayout ov::npuw::longrope::check_key_tensor(const ov::SoPtr<ov::ITensor>& tensor,
                                                                          uint32_t seq_dim,
                                                                          uint32_t num_tokens,
-                                                                         const ModeDelta& delta) {
+                                                                         const ModeDelta& delta,
+                                                                         const ov::SoPtr<ov::ITensor>& scale,
+                                                                         const ov::SoPtr<ov::ITensor>& zp) {
     OPENVINO_ASSERT(tensor, "NPUW: a past-key input of a LongRoPE model has no tensor bound to it.");
 
+    // A quantized cache is turned through its scale (and zero-point, if asymmetric);
+    // no other element type reaches the kernels below.
     const auto type = tensor->get_element_type();
-    // A quantized cache cannot be turned without dequantizing it first, and no other
-    // element type reaches the kernels below.
-    OPENVINO_ASSERT(type == ov::element::f16 || type == ov::element::f32,
+    const bool quantized = (type == ov::element::i8 && scale) || (type == ov::element::u8 && scale && zp);
+    OPENVINO_ASSERT(type == ov::element::f16 || type == ov::element::f32 || quantized,
                     "NPUW: a LongRoPE mode change cannot re-rotate a KV cache of element type ",
                     type,
-                    "; only f16 and f32 caches can be turned in place.");
+                    "; only f16, f32 and dynamically quantized i8/u8 caches can be turned in place.");
 
     const auto& shape = tensor->get_shape();
     const size_t rank = shape.size();
@@ -179,46 +332,28 @@ ov::npuw::longrope::KeyTensorLayout ov::npuw::longrope::check_key_tensor(const o
     const size_t seq_len = shape[seq_dim];
     OPENVINO_ASSERT(num_tokens <= seq_len, "NPUW: more cached tokens than the past-key tensor can hold.");
 
-    // Rows are addressed arithmetically from a single base pointer, which holds only
-    // for a canonically packed tensor. Checking the sequence stride alone is not
-    // enough: a view that crops the sequence axis keeps its parent's outer strides, so
-    // every plane past the first would be read at the wrong offset. Demand the whole
-    // row-major stride vector instead.
-    const auto& strides = tensor->get_strides();
-    OPENVINO_ASSERT(strides.size() == rank,
-                    "NPUW: past-key tensor reports ",
-                    strides.size(),
-                    " strides for rank ",
-                    rank,
-                    ".");
-    size_t dense_stride = type.size();
-    for (size_t d = rank; d-- > 0;) {
-        OPENVINO_ASSERT(strides[d] == dense_stride,
-                        "NPUW: past-key tensor is not densely packed (stride ",
-                        strides[d],
-                        " at axis ",
-                        d,
-                        ", expected ",
-                        dense_stride,
-                        "), cannot re-rotate in place.");
-        dense_stride *= shape[d];
-    }
-
     size_t seq_stride = 1u;
     for (size_t d = seq_dim + 1u; d < rank; ++d) {
         seq_stride *= shape[d];
     }
 
     KeyTensorLayout layout;
-    // Resolving the pointer here is itself a check: a device-side tensor that cannot be
-    // mapped to the host throws, and it does so before any other layer was touched.
-    layout.data = tensor->data();
+    layout.data = check_dense_tensor(tensor, type, shape, "past-key");
     layout.type = type;
     layout.outer = tensor->get_size() / (seq_len * seq_stride);
     layout.seq_len = seq_len;
     layout.seq_stride = seq_stride;
     layout.rows_per_token = seq_stride / head_dim;
     layout.head_dim = head_dim;
+    if (quantized) {
+        // One scale (and zero-point) per head row: the key shape with the head axis cut to 1.
+        auto row_shape = shape;
+        row_shape.back() = 1u;
+        layout.scale = static_cast<float*>(check_dense_tensor(scale, ov::element::f32, row_shape, "past-key scale"));
+        if (zp) {
+            layout.zp = check_dense_tensor(zp, type, row_shape, "past-key zero-point");
+        }
+    }
     return layout;
 }
 
@@ -259,7 +394,20 @@ void ov::npuw::longrope::rerotate_cached_keys(const std::shared_ptr<ov::IAsyncIn
                         "NPUW: past-key input ",
                         name,
                         " is missing from the request the LongRoPE mode change has to re-rotate.");
-        layouts.push_back(check_key_tensor(request->get_tensor(port_it->second), seq_dim, num_tokens, delta));
+        // A dynamically quantized cache keeps its per-row scale and zero-point in
+        // separate inputs, named after the layer the key belongs to.
+        ov::SoPtr<ov::ITensor> scale, zp;
+        if (const auto layer = ov::npuw::util::isPastKeyValuesKeyContiguous(name)) {
+            const std::string dq_prefix = "DynamicQuantize/" + std::to_string(*layer) + "/past_key_values/key/";
+            if (const auto it = in_ports.find(dq_prefix + "scale"); it != in_ports.end()) {
+                scale = request->get_tensor(it->second);
+            }
+            if (const auto it = in_ports.find(dq_prefix + "zp"); it != in_ports.end()) {
+                zp = request->get_tensor(it->second);
+            }
+        }
+        layouts.push_back(
+            check_key_tensor(request->get_tensor(port_it->second), seq_dim, num_tokens, delta, scale, zp));
     }
 
     LOG_DEBUG("Re-rotating " << num_tokens << " cached keys of " << layouts.size() << " layers into the "

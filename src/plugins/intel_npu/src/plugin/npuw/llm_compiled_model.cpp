@@ -1544,16 +1544,18 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     // A LongRoPE model can flip between its short- and its long-factor coefficients in
     // the middle of a conversation, and NPUW repairs that by re-rotating the cached keys
-    // in place (llm_longrope_kv.hpp). That rewrite needs a non-quantized key cache.
+    // in place (llm_longrope_kv.hpp). That rewrite handles f16 and f32 keys, and i8/u8
+    // keys together with their dynamic-quantization scale and zero-point.
     // Where it cannot run there is no correct fallback - the cache would stay in the old
     // rotation frame and every answer past the crossing would be garbage - so refuse the
     // combination here rather than at the crossing token.
     if (m_longrope_tables.has_long) {
-        OPENVINO_ASSERT(kv_kache_storage_type == ov::element::f16 || kv_kache_storage_type == ov::element::f32,
+        OPENVINO_ASSERT(kv_kache_storage_type == ov::element::f16 || kv_kache_storage_type == ov::element::f32 ||
+                            kv_kache_storage_type == ov::element::i8 || kv_kache_storage_type == ov::element::u8,
                         "NPUW: a ",
                         kv_kache_storage_type,
                         " KV cache cannot be re-rotated when the LongRoPE mode changes. "
-                        "Use an f16 or f32 KV cache for this model.");
+                        "Use an f16, f32, i8 or u8 KV cache for this model.");
     }
 
     // Duplicate shared K/V broadcast chains in the prefill model so that each downstream
