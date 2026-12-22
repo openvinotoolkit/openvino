@@ -35,7 +35,8 @@ defined separately in `.github/CODEOWNERS`.
 ## Repository practices
 
 - When planning or implementing a change intended for a pull request, read and
-  follow [CONTRIBUTING_PR.md](../CONTRIBUTING_PR.md).
+  follow [CONTRIBUTING_PR.md](../CONTRIBUTING_PR.md). Run its duplicate-work
+  checks before the first edit, not after the fix is written.
 - Inspect the relevant implementation, tests, build files, and documentation
   before editing.
 - Keep changes focused on the requested behavior. Preserve unrelated local
