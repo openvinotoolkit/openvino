@@ -87,6 +87,7 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/inverse_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/irdft_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/istft_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/linear_attention_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/lstm_cell_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/lstm_sequence_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/matmul_shape_inference.hpp
@@ -101,7 +102,7 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/pa_kv_reorder_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/pad_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_attention_shape_inference.hpp
-    ${SHAPE_INFER_INCLUDE_DIR}/paged_sparse_attention_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/multi_head_latent_attention_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_causal_conv1d_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_gated_delta_net_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_selective_ssm_shape_inference.hpp

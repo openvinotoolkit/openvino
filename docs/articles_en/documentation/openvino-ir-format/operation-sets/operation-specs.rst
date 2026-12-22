@@ -126,6 +126,7 @@ Operation Specifications
    LSTMSequence-5 <operation-specs/sequence/lstm-sequence-5>
    LessEqual-1 <operation-specs/comparison/lessequal-1>
    Less-1 <operation-specs/comparison/less-1>
+   LinearAttention-17 <operation-specs/sequence/linear-attention-17>
    Log-1 <operation-specs/arithmetic/log-1>
    LogicalAnd-1 <operation-specs/logical/logical-and-1>
    LogicalNot-1 <operation-specs/logical/logical-not-1>
