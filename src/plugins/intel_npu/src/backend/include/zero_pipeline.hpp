@@ -48,6 +48,9 @@ protected:
     static std::vector<size_t> get_strides(const ov::ITensor& tensor, bool reverse_order = false);
 
     std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    // Kept next to the holder, they are what the command queue, the command lists and the event pool are created on
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
     std::shared_ptr<IGraph> _graph;
     const Config _config;
 

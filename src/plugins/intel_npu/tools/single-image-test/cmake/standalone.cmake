@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-set(CMAKE_CXX_STANDARD 17)
+if(NOT DEFINED CMAKE_CXX_STANDARD)
+    set(CMAKE_CXX_STANDARD 20)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if("${CMAKE_BUILD_TYPE}" STREQUAL "")
@@ -57,6 +59,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/image_quality_helper.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/map_metric_helpers.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/pixellink_helpers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/semantic_segmentation_helpers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/yolo_helpers.cpp
 )

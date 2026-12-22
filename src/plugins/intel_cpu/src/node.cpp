@@ -44,7 +44,6 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "partitioned_mem_blk.h"
 #include "selective_build.h"
 #include "shape_inference/shape_inference_cpu.hpp"
@@ -1134,8 +1133,9 @@ void Node::prepareMemory(const DnnlMemoryDescPtr& intDesc, size_t indx) {
     MemoryPtr ptr;
     auto weightCache = context->getWeightsCache();
     if (weightCache != nullptr && memory::format_kind::blocked == intDesc->getDnnlDesc().get_format_kind()) {
+        const auto srcDesc = MemoryDescUtils::convertToDnnlMemoryDesc(internalBlob->getDescPtr());
         const auto string_hash = name + "_" + std::to_string(indx) + "_" +
-                                 DnnlExtensionUtils::computeWeightsStringHash(internalBlob, intDesc);
+                                 DnnlExtensionUtils::computeWeightsStringHash(internalBlob, srcDesc, intDesc);
         ptr = static_cast<MemoryPtr>(*weightCache->findOrCreate(string_hash, create));
     } else {
         ptr = create();
@@ -1181,7 +1181,7 @@ MemoryPtr Node::prepareWeightMemory(DnnlMemoryDescPtr dstWeightDesc, DnnlMemoryD
 
     auto weightCache = context->getWeightsCache();
     if (weightCache != nullptr) {
-        const auto string_hash = DnnlExtensionUtils::computeWeightsStringHash(edgeMem, dstWeightDesc);
+        const auto string_hash = DnnlExtensionUtils::computeWeightsStringHash(edgeMem, srcWeightDesc, dstWeightDesc);
         ptr = static_cast<MemoryPtr>(*weightCache->findOrCreate(string_hash, create));
     } else {
         ptr = create();
@@ -2002,7 +2002,7 @@ void Node::fuseDQScales(const float* scaleData, const size_t scaleSize) {
             DQScales[i] *= scaleData[i];
         }
     }
-    if (std::all_of(DQScales.begin(), DQScales.end(), [OV_CAPTURE_CPY_AND_THIS](float val) {
+    if (std::all_of(DQScales.begin(), DQScales.end(), [=, this](float val) {
             return (val == DQScales[0]);
         })) {
         DQScales.resize(1);

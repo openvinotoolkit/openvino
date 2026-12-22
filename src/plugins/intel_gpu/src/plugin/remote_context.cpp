@@ -44,9 +44,7 @@ ContextType get_default_context_type() {
     #elif defined(OV_GPU_WITH_OCL_RT)
         return ContextType::OCL;
     #elif defined(OV_GPU_WITH_SYCL_RT)
-        // TODO: return OCL or ZE ContextType according to the underlying SYCL backend.
-        // OCL is used as a placeholder for now.
-        return ContextType::OCL;
+        return ContextType::SYCL;
     #else
         #error "Expected OpenVINO GPU runtime macros to be defined"
     #endif
@@ -72,10 +70,6 @@ RemoteContextImpl::RemoteContextImpl(const std::string& device_name, std::vector
 }
 
 RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const AnyMap& params) {
-#ifdef OV_GPU_WITH_SYCL_RT
-    // TODO: enable shared RemoteContext for SYCL_RT once SYCL interop is wired up.
-    OPENVINO_THROW("[GPU] Shared RemoteContext is not supported with SYCL runtime yet");
-#endif
     gpu_handle_param context_id = nullptr;
     int ctx_device_id = 0;
     int target_tile_id = -1;
@@ -83,17 +77,26 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
 
     if (!params.empty()) {
         auto ctx_type = extract_object(params, ov::intel_gpu::context_type);
+#ifdef OV_GPU_WITH_SYCL_RT
+        // The SYCL engine can only run on a SYCL context, so OpenCL, VA and Level Zero handles can't be shared with it.
+        OPENVINO_ASSERT(ctx_type == ov::intel_gpu::ContextType::SYCL,
+                        "[GPU] Only ContextType::SYCL can be shared with the SYCL runtime, but ", ctx_type, " is specified");
+#else
+        OPENVINO_ASSERT(ctx_type != ov::intel_gpu::ContextType::SYCL, "[GPU] ContextType::SYCL can be shared only with the SYCL runtime");
+#endif
 
-        if (ctx_type == ov::intel_gpu::ContextType::OCL) {
+        if (ctx_type == ov::intel_gpu::ContextType::OCL || ctx_type == ov::intel_gpu::ContextType::SYCL) {
+            // For the SYCL context type ocl_context holds a sycl::context* and ocl_queue a sycl::queue*.
             context_id = extract_object(params, ov::intel_gpu::ocl_context);
-            OPENVINO_ASSERT(context_id != nullptr, "[GPU] Can't create shared OCL context as user handle is nullptr! Params:\n", params);
+            OPENVINO_ASSERT(context_id != nullptr, "[GPU] Can't create shared ", ctx_type, " context as user handle is nullptr! Params:\n", params);
 
             if (params.find(ov::intel_gpu::ocl_queue.name()) != params.end()) {
                 m_external_queue = extract_object(params, ov::intel_gpu::ocl_queue);
             }
 
-            if (params.find(ov::intel_gpu::ocl_context_device_id.name()) != params.end())
+            if (params.find(ov::intel_gpu::ocl_context_device_id.name()) != params.end()) {
                 ctx_device_id = extract_object(params, ov::intel_gpu::ocl_context_device_id);
+            }
         } else if (ctx_type == ov::intel_gpu::ContextType::VA_SHARED) {
             m_va_display = extract_object(params, ov::intel_gpu::va_device);
             OPENVINO_ASSERT(m_va_display != nullptr, "[GPU] Can't create shared VA/DX context as user handle is nullptr! Params:\n", params);
@@ -110,10 +113,16 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
 
     const auto initialize_devices = true;
 
+#ifdef OV_GPU_WITH_SYCL_RT
+    // The SYCL device detector returns no sub-devices for a user context, so a tile of the user context can't be selected.
+    OPENVINO_ASSERT(target_tile_id == -1, "[GPU] tile_id is not supported for a shared context with the SYCL runtime");
+    cldnn::device_query query(cldnn::engine_types::sycl, cldnn::runtime_types::sycl, context_id, nullptr, ctx_device_id, target_tile_id, initialize_devices);
+#else
     // Always use OCL for device query
     // Query will return devices compatible with default runtime
-    cldnn::device_query ocl_device_query(cldnn::engine_types::ocl, cldnn::runtime_types::ocl, context_id, m_va_display, ctx_device_id, target_tile_id, initialize_devices);
-    auto device_map = ocl_device_query.get_available_devices();
+    cldnn::device_query query(cldnn::engine_types::ocl, cldnn::runtime_types::ocl, context_id, m_va_display, ctx_device_id, target_tile_id, initialize_devices);
+#endif
+    auto device_map = query.get_available_devices();
     OPENVINO_ASSERT(device_map.size() == 1, "[GPU] Exactly one device expected in case of context sharing, but ", device_map.size(), " found");
 
     m_device = device_map.begin()->second;
@@ -133,11 +142,6 @@ const cldnn::engine& RemoteContextImpl::get_engine() const {
 }
 
 void RemoteContextImpl::init_properties() {
-#ifdef OV_GPU_WITH_SYCL_RT
-    // TODO: populate SYCL-backed RemoteContext properties once SYCL interop is wired up.
-    // SYCL engine exposes no OCL/ZE user-context handles; leave properties empty (RemoteTensor is blocked separately).
-    return;
-#endif
     switch (m_type) {
     case ContextType::OCL:
         properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::OCL));
@@ -152,6 +156,13 @@ void RemoteContextImpl::init_properties() {
     case ContextType::ZE:
         properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::ZE));
         properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::ze)));
+        break;
+    case ContextType::SYCL:
+        properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL));
+        // ocl_context holds a pointer to the sycl::context that every allocation and command queue of the engine belongs to.
+        // It is the context created by the plugin, or the copy of the user context for a shared RemoteContext.
+        properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::sycl)));
+        properties.insert(ov::intel_gpu::ocl_queue(m_external_queue));
         break;
     default:
         OPENVINO_THROW("[GPU] Unsupported shared context type ", m_type);
@@ -188,6 +199,18 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
                       mem_type == ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER ||
                       mem_type == ov::intel_gpu::SharedMemType::USM_USER_BUFFER;
 
+#ifdef OV_GPU_WITH_SYCL_RT
+        // Only USM and SYCL buffers can be shared on the SYCL runtime. The other types are rejected here, before any
+        // handle is used or any file is mapped. OCL_BUFFER in particular must not reach the SYCL engine, which takes a
+        // shared buffer handle as a sycl::buffer*.
+        if (!is_usm && mem_type != ov::intel_gpu::SharedMemType::SYCL_BUFFER) {
+            OPENVINO_THROW("[GPU] Shared memory type ",
+                           mem_type,
+                           " is not supported on the SYCL runtime. Supported types are USM_USER_BUFFER, "
+                           "USM_HOST_BUFFER, USM_DEVICE_BUFFER and SYCL_BUFFER");
+        }
+#endif
+
         OPENVINO_ASSERT(!is_usm || m_engine->use_unified_shared_memory(),
                         "[GPU] Can't create USM tensor as USM is not supported (or manually disabled) on current device");
 
@@ -211,6 +234,15 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
         } else if (ov::intel_gpu::SharedMemType::USM_USER_BUFFER == mem_type) {
             tensor_type = TensorType::BT_USM_SHARED;
             mem = extract_object(params, ov::intel_gpu::mem_handle);
+        } else if (ov::intel_gpu::SharedMemType::SYCL_BUFFER == mem_type) {
+#ifdef OV_GPU_WITH_SYCL_RT
+            // mem_handle holds a sycl::buffer<std::byte, 1>*, which the SYCL engine shares like a buffer handle.
+            tensor_type = TensorType::BT_BUF_SHARED;
+            mem = extract_object(params, ov::intel_gpu::mem_handle);
+#else
+            // Other runtimes would take the handle for their own buffer type, so a SYCL buffer must not reach them.
+            OPENVINO_THROW("[GPU] SYCL_BUFFER can be shared only with the SYCL runtime");
+#endif
         } else if (ov::intel_gpu::SharedMemType::CPU_VA == mem_type) {
             tensor_type = TensorType::BT_CPU_VA;
             mem = extract_object(params, ov::intel_gpu::cpu_va);
@@ -246,8 +278,7 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
 }
 
 // For external contexts we try to match underlying handles with default contexts created by plugin to find device name
-std::string RemoteContextImpl::get_device_name(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts,
-                                               const cldnn::device::ptr current_device) const {
+std::string RemoteContextImpl::get_device_name(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const cldnn::device::ptr current_device) {
     std::string device_name = "GPU";
     for (const auto& c : known_contexts) {
         if (c.second->m_device->is_same(current_device)) {
@@ -264,12 +295,14 @@ const std::string& RemoteContextImpl::get_device_name() const {
 
 cldnn::memory::ptr RemoteContextImpl::try_get_cached_memory(size_t hash) {
     std::lock_guard<std::mutex> lock(m_cache_mutex);
-    if (!m_memory_cache.has(hash))
+    if (!m_memory_cache.has(hash)) {
         return nullptr;
+    }
 
     auto cached_memory = m_memory_cache.get(hash);
-    if (auto memory = cached_memory.lock())
+    if (auto memory = cached_memory.lock()) {
         return memory;
+    }
 
     // The last tensor which wrapped that memory is gone, so the entry is erased instead of being kept as the most recently used one
     m_memory_cache.erase(hash);
@@ -330,8 +363,7 @@ std::shared_ptr<ov::IRemoteTensor> RemoteContextImpl::reuse_memory_from_file(con
                     alignment);
     // Memory-map the file. The mapping is retained inside the RemoteTensorImpl so it stays
     // alive for the whole tensor lifetime (GPU wraps the host pointer via CL_MEM_USE_HOST_PTR).
-    auto mapped_memory =
-        ov::load_mmap_object(file_path, offset, *byte_size, /*no_placeholder=*/false, to_util_mmap_mode(access));
+    auto mapped_memory = ov::load_mmap_object(file_path, offset, *byte_size, to_util_mmap_mode(access));
 
     auto import_size = *byte_size;
     const auto cacheline_size = static_cast<size_t>(get_engine().get_device_info().cacheline_size.value_or(0));
