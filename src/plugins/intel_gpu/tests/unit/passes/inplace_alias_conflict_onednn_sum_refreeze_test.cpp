@@ -144,7 +144,7 @@ struct refreeze_graph {
     std::vector<std::string> custom_outputs;  // empty: the sink reorder is the only output
     std::vector<std::pair<std::string, layout>> inputs;
     bool new_shape_infer = true;
-    bool int_in1 = false;  // in1 holds integer values: the f16 -> i8 input reorders of the OCL and oneDNN paths round fractions differently
+    bool int_in1 = false;                  // in1 holds integer values: the f16 -> i8 input reorders of the OCL and oneDNN paths round fractions differently
     std::vector<std::string> extra_probe;  // node ids whose output buffer is compared after execute() (not network outputs)
     // Host memory of the `data` primitives, kept to rebuild from the same topology more than once (see keep_data_alive()).
     mutable std::map<primitive_id, memory::ptr> saved_data;
@@ -1370,9 +1370,9 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, conv_downgrade_cache_roundtrip_
 }
 
 // =============================================================================================================================
-// Downgrade of a sum fused into other weights primitives: int8 convolution with weights/activation zero points, deconvolution and gemm. The weights md the rebuilt impl expects must
-// stay the one the weights dependency was reordered to, the impl must be rebuilt around a binary_add and the result must match
-// the reference.
+// Downgrade of a sum fused into other weights primitives: int8 convolution with weights/activation zero points, deconvolution and gemm. The weights md the
+// rebuilt impl expects must stay the one the weights dependency was reordered to, the impl must be rebuilt around a binary_add and the result must match the
+// reference.
 // =============================================================================================================================
 namespace {
 refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
@@ -1416,7 +1416,20 @@ refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
         if (with_azp) {
             add_i8("azp", ov::PartialShape{1, 16, 1, 1}, 2);
         }
-        t.add(convolution("W", input_info("in1_q"), "wW", "", with_wzp ? "wzp" : "", with_azp ? "azp" : "", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false, data_types::f16));
+        t.add(convolution("W",
+                          input_info("in1_q"),
+                          "wW",
+                          "",
+                          with_wzp ? "wzp" : "",
+                          with_azp ? "azp" : "",
+                          "",
+                          1,
+                          {1, 1},
+                          {1, 1},
+                          {0, 0},
+                          {0, 0},
+                          false,
+                          data_types::f16));
         g.forced.emplace("W", impl_desc(impl_types::onednn, format::byxf));
         g.forced.emplace("X", impl_desc(impl_types::ocl, format::byxf));
     } else if (kind == "deconv") {
