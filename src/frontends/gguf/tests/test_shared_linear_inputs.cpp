@@ -629,3 +629,30 @@ TEST(GGUFSharedLinearInputs, IncompatibleProjectionsUseSeparateConverters) {
         EXPECT_EQ(projected, weights);
     }
 }
+
+TEST(GGUFSharedLinearInputs, SeparateProjectionsWhenConvertersChangeWeightPrecision) {
+    GgufWeightTable weights;
+    auto translators = get_supported_ops();
+    size_t conversions = 0;
+    translators["GGML_OP_NONE"] = [&](const NodeContext& context) {
+        auto outputs = op::translate_weight(context);
+        if (++conversions == 1) {
+            outputs[0] = std::make_shared<ov::op::v0::Convert>(outputs[0], ov::element::f16);
+        }
+        return outputs;
+    };
+    GraphEmitter emitter(weights, "test", &translators);
+    emitter.add_input("x", ov::element::f32, {2, 1, -1, 8});
+    weights["a.weight"] = ov::Tensor(ov::element::f32, {4, 8});
+    weights["b.weight"] = ov::Tensor(ov::element::f32, {4, 8});
+    blocks::grouped_projections(emitter, {"a.weight", "b.weight"}, "x", {"a", "b"});
+    EXPECT_EQ(conversions, 2u);
+    std::vector<std::string> projected;
+    for (const auto& node : emitter.graph()->nodes) {
+        EXPECT_NE(node.op_type, "GGML_OP_CONCAT");
+        if (node.op_type == "GGML_OP_MUL_MAT") {
+            projected.push_back(node.input_names.front());
+        }
+    }
+    EXPECT_EQ(projected, (std::vector<std::string>{"a.weight", "b.weight"}));
+}

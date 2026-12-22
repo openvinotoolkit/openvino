@@ -138,6 +138,21 @@ void grouped_projections(GraphEmitter& e,
             project(i);
         }
     }
+    // A custom weight converter may emit different element types for the same GGUF storage type.
+    for (const auto& row : rows) {
+        e.add_weight(row);
+    }
+    const auto element_type = e.value(rows.front()).get_element_type();
+    if (element_type.is_dynamic() || std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return e.value(row).get_element_type() != element_type;
+        })) {
+        for (size_t i = 0; i < weights.size(); ++i) {
+            if (widest(weights[i])) {
+                project(i);
+            }
+        }
+        return;
+    }
     const auto prefix = names.front() + "_joint";
     const auto weight = concat_weight_rows(e, prefix + ".weight", rows);
     const auto joint = e.add_op("GGML_OP_MUL_MAT", prefix, {weight, input});
