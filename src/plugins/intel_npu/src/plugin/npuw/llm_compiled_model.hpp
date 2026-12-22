@@ -196,6 +196,9 @@ protected:
     // SWA (sliding-window attention) window size, 0 if none.
     uint32_t m_swa_window_size = 0;
 
+    // Prefill inputs that ReplaceHFAHostMask connected to SDPA masks (NPUW_ATTN_HFA_HOST_MASK).
+    std::vector<std::string> m_prefill_host_mask_inputs;
+
     // Create generate model variants with different sizes
     std::vector<std::shared_ptr<ov::Model>> create_generate_model_variants(
         const std::shared_ptr<ov::Model>& generate_model,
