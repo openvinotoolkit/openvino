@@ -605,6 +605,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();
+    // Fuse the QSA query RMS before precision handling. The internal RMS keeps epsilon as an attribute and therefore
+    // has the same semantics for every precision supported by the op; this is independent of later Convert topology.
+    CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQueryRMS);
     if (config.inferencePrecision == ov::element::f16) {
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -613,9 +616,6 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         type_to_fuse_map fuse_map = {{ov::op::PagedAttentionExtension::get_type_info_static(), fuse_type_to_pa}};
 #endif
         const bool keep_precision_sensitive_in_fp32 = true;
-        // Fuse RMS before mixed-precision markup. The internal RMS keeps its epsilon as an attribute, so it can
-        // execute on f16 inputs without rounding the f32 epsilon through a Constant during ConvertPrecision.
-        CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexerQueryRMS);
         // ConvertPrecision doesn't mark precision sensitive subgraphs by itself. No passes that change the graph are
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
