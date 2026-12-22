@@ -409,6 +409,29 @@ protected:
 
     std::shared_ptr<ov::IPlugin> m_plugin;
 
+    // Binds the given tensors with a valid two-token attention mask and expects infer() to reject them early.
+    void expect_infer_rejected(const ov::Tensor& input_ids,
+                               const ov::Tensor& position_ids,
+                               const std::string& expected_message) {
+        VariantSwitchFactory factory;
+        auto compiled = create_compiled_model({{"NPUW_LLM_PREFILL_HINT", "STATIC"}}, factory);
+        ASSERT_NE(compiled, nullptr);
+
+        ov::npuw::LLMInferRequest request(compiled);
+        const auto& inputs = request.get_inputs();
+        auto input_ids_port = ov::npuw::util::find_port_by_name(inputs, "input_ids").value();
+        auto attention_mask_port = ov::npuw::util::find_port_by_name(inputs, "attention_mask").value();
+        auto position_ids_port = ov::npuw::util::find_port_by_name(inputs, "position_ids").value();
+
+        ov::Tensor attention_mask(ov::element::i64, ov::Shape{1, 2});
+        std::fill_n(attention_mask.data<int64_t>(), attention_mask.get_size(), 1);
+        request.set_tensor(input_ids_port, ov::get_tensor_impl(input_ids));
+        request.set_tensor(attention_mask_port, ov::get_tensor_impl(attention_mask));
+        request.set_tensor(position_ids_port, ov::get_tensor_impl(position_ids));
+
+        OV_EXPECT_THROW_HAS_SUBSTRING(request.infer(), ov::Exception, expected_message);
+    }
+
     // Fills stored KV of the smallest variant, switches to the next variant, and verifies the
     // migrated bytes match. When expect_aux is set, at least one quantized aux (scale/zp) past
     // input must participate, so the check exercises the aux name mapping too.
@@ -819,50 +842,20 @@ TEST_F(LLMInferRequestVariantSwitchTest, PrefillOtherOutsSeqDimRejectsUnknownTen
 }
 
 TEST_F(LLMInferRequestVariantSwitchTest, RejectsEmptyPositionIdsBeforeStageDispatch) {
-    VariantSwitchFactory factory;
-    auto compiled = create_compiled_model({{"NPUW_LLM_PREFILL_HINT", "STATIC"}}, factory);
-    ASSERT_NE(compiled, nullptr);
-
-    ov::npuw::LLMInferRequest request(compiled);
-    const auto& inputs = request.get_inputs();
-    auto input_ids_port = ov::npuw::util::find_port_by_name(inputs, "input_ids").value();
-    auto attention_mask_port = ov::npuw::util::find_port_by_name(inputs, "attention_mask").value();
-    auto position_ids_port = ov::npuw::util::find_port_by_name(inputs, "position_ids").value();
-
     ov::Tensor input_ids(ov::element::i64, ov::Shape{1, 2});
     std::fill_n(input_ids.data<int64_t>(), input_ids.get_size(), 1);
-    ov::Tensor attention_mask(ov::element::i64, ov::Shape{1, 2});
-    std::fill_n(attention_mask.data<int64_t>(), attention_mask.get_size(), 1);
     ov::Tensor position_ids(ov::element::i64, ov::Shape{1, 0});
-    request.set_tensor(input_ids_port, ov::get_tensor_impl(input_ids));
-    request.set_tensor(attention_mask_port, ov::get_tensor_impl(attention_mask));
-    request.set_tensor(position_ids_port, ov::get_tensor_impl(position_ids));
 
-    EXPECT_THROW(request.infer(), ov::Exception);
+    expect_infer_rejected(input_ids, position_ids, "Position ids must contain at least one element.");
 }
 
 TEST_F(LLMInferRequestVariantSwitchTest, RejectsInputIdsWithRankBelowTwo) {
-    VariantSwitchFactory factory;
-    auto compiled = create_compiled_model({{"NPUW_LLM_PREFILL_HINT", "STATIC"}}, factory);
-    ASSERT_NE(compiled, nullptr);
-
-    ov::npuw::LLMInferRequest request(compiled);
-    const auto& inputs = request.get_inputs();
-    auto input_ids_port = ov::npuw::util::find_port_by_name(inputs, "input_ids").value();
-    auto attention_mask_port = ov::npuw::util::find_port_by_name(inputs, "attention_mask").value();
-    auto position_ids_port = ov::npuw::util::find_port_by_name(inputs, "position_ids").value();
-
     ov::Tensor input_ids(ov::element::i64, ov::Shape{2});
     std::fill_n(input_ids.data<int64_t>(), input_ids.get_size(), 1);
-    ov::Tensor attention_mask(ov::element::i64, ov::Shape{1, 2});
-    std::fill_n(attention_mask.data<int64_t>(), attention_mask.get_size(), 1);
     ov::Tensor position_ids(ov::element::i64, ov::Shape{1, 2});
     std::iota(position_ids.data<int64_t>(), position_ids.data<int64_t>() + position_ids.get_size(), 0);
-    request.set_tensor(input_ids_port, ov::get_tensor_impl(input_ids));
-    request.set_tensor(attention_mask_port, ov::get_tensor_impl(attention_mask));
-    request.set_tensor(position_ids_port, ov::get_tensor_impl(position_ids));
 
-    EXPECT_THROW(request.infer(), ov::Exception);
+    expect_infer_rejected(input_ids, position_ids, "input_ids must have rank of at least 2.");
 }
 
 }  // namespace

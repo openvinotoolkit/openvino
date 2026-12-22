@@ -2089,7 +2089,7 @@ void ov::npuw::LLMInferRequest::infer() {
     auto attention_mask = get_tensor(ov::npuw::util::find_port_by_name(inputs, layer_names::attention_mask).value());
 
     // Dynamic ports accept any rank, but the code below indexes shape dims 0 and 1.
-    OPENVINO_ASSERT(input_ids->get_shape().size() >= 2u, "Input ids must have rank of at least 2.");
+    OPENVINO_ASSERT(input_ids->get_shape().size() >= 2u, m_input_ids_name, " must have rank of at least 2.");
 
     auto position_ids = ov::npuw::util::TensorPtr();
     auto position_ids_opt = ov::npuw::util::find_port_by_name(inputs, layer_names::position_ids);
