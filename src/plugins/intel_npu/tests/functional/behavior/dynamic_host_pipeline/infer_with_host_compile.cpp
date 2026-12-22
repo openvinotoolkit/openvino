@@ -695,50 +695,42 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_WorkloadType) {
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    for (bool sharedQueue : {true, false}) {
-        for (bool turbo : {false, true}) {
+    auto model = createModelByName(selectedModelName);
+    ov::CompiledModel refModel;
+    try {
+        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
+    } catch (const ov::Exception& e) {
+        GTEST_SKIP() << "TEMPLATE plugin unavailable: " << e.what();
+    }
+    const auto shape = makeInputShape(model, 1, true);
+    const auto input = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
+
+    for (bool turbo : {false, true}) {
+        for (bool sharedQueue : {true, false}) {
+            SCOPED_TRACE(::testing::Message() << "shared_common_queue=" << sharedQueue << ", turbo=" << turbo);
             ov::AnyMap cfg = configuration;
             cfg[ov::intel_npu::shared_common_queue.name()] = sharedQueue;
             cfg[ov::intel_npu::turbo.name()] = turbo;
 
-            auto model = createModelByName(selectedModelName);
             ov::CompiledModel compiledModel;
             try {
-                auto savedCfg = configuration;
-                configuration = cfg;
-                compiledModel = core.compile_model(model, target_device, configuration);
-                configuration = savedCfg;
+                compiledModel = core.compile_model(model, target_device, cfg);
             } catch (const ov::Exception& e) {
-                GTEST_SKIP() << "turbo compile-time config not supported: " << e.what();
-            }
-            ov::CompiledModel refModel;
-            try {
-                refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-            } catch (const ov::Exception&) {
-                GTEST_SKIP() << "TEMPLATE plugin unavailable";
+                constexpr std::string_view unsupported = "Turbo is not supported by the current driver";
+                if (!turbo || std::string_view(e.what()).find(unsupported) == std::string_view::npos) {
+                    throw;
+                }
+                const auto properties = core.get_property(target_device, ov::supported_properties);
+                if (std::find(properties.begin(), properties.end(), ov::intel_npu::turbo) != properties.end()) {
+                    throw;
+                }
+                RecordProperty(sharedQueue ? "shared_turbo_unsupported" : "nonshared_turbo_unsupported", e.what());
+                continue;
             }
 
             auto reqDynamic = compiledModel.create_infer_request();
             auto reqRef = refModel.create_infer_request();
-            const ov::Shape shape = makeInputShape(model, 1, true);
-            ov::Tensor inTensor =
-                ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-            OV_ASSERT_NO_THROW(reqDynamic.set_input_tensor(0, inTensor));
-            OV_ASSERT_NO_THROW(reqRef.set_input_tensor(0, inTensor));
-            try {
-                reqDynamic.infer();
-                OV_ASSERT_NO_THROW(reqRef.infer());
-                OV_ASSERT_NO_THROW(compareInferenceResult(model, reqDynamic, reqRef));
-            } catch (const ov::Exception& e) {
-                if (!turbo) {
-                    FAIL() << "Unexpected turbo=false compile-time failure: " << e.what();
-                }
-                const std::string errorMsg = e.what();
-                const bool gotExpectedRuntimeError = errorMsg.find("QUEUE_OPTIONS") != std::string::npos ||
-                                                     errorMsg.find("configCmdQueue") != std::string::npos ||
-                                                     errorMsg.find("vm_runtime") != std::string::npos;
-                ASSERT_TRUE(gotExpectedRuntimeError) << "Unexpected turbo compile-time failure reason: " << errorMsg;
-            }
+            OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, reqRef, input, "CompileTimeConfig_Turbo"));
         }
     }
 }
