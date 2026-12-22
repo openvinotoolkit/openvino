@@ -62,6 +62,10 @@ std::vector<PagedCausalConv1DLayerParams> paged_conv1d_test_cases = {
     // Per-token cache interval (speculative decoding) with sequences at least as long as the window
     {64, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::f32, "CPU"},
     {32, 3, true, {{3, 7}, {4, 2}}, {{1, 1}, {1, 1}}, ov::element::f32, "CPU"},
+    // The last channel block (hidden_size % 64) has a scalar tail and keeps the state-based path while block 0 reads
+    // the input rows: 72 on AVX-512 (8 channels), 92 on AVX2 and AVX-512 (28 channels)
+    {72, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::f32, "CPU"},
+    {92, 3, true, {{3, 7}, {4, 2}}, {{1, 1}, {1, 1}}, ov::element::f32, "CPU"},
 
     // --- f16 tests with dynamic shapes ---
     {1, 3, true, {{2}, {3, 1}}, {{1}, {1, 0}}, ov::element::f16, "CPU"},
@@ -69,6 +73,7 @@ std::vector<PagedCausalConv1DLayerParams> paged_conv1d_test_cases = {
     {64, 4, true, {{4, 2}, {15, 32, 33}}, {{3, 2}, {16, 16, 16}}, ov::element::f16, "CPU"},
     {32, 3, true, {{2}, {5, 3}, {1, 1, 1, 1}}, {{1}, {2, 0}, {1, 1, 1, 1}}, ov::element::f16, "CPU"},
     {64, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::f16, "CPU"},
+    {72, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::f16, "CPU"},
 
     // --- bf16 tests with dynamic shapes ---
     {1, 3, true, {{2}, {3, 1}}, {{1}, {1, 0}}, ov::element::bf16, "CPU"},
@@ -76,6 +81,8 @@ std::vector<PagedCausalConv1DLayerParams> paged_conv1d_test_cases = {
     {64, 4, true, {{4, 2}, {15, 32, 33}}, {{3, 2}, {16, 16, 16}}, ov::element::bf16, "CPU"},
     {32, 3, true, {{2}, {5, 3}, {1, 1, 1, 1}}, {{1}, {2, 0}, {1, 1, 1, 1}}, ov::element::bf16, "CPU"},
     {64, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::bf16, "CPU"},
+    {72, 4, true, {{4, 5}, {8, 3, 6}}, {{1, 1}, {1, 1, 1}}, ov::element::bf16, "CPU"},
+    {92, 3, true, {{3, 7}, {4, 2}}, {{1, 1}, {1, 1}}, ov::element::bf16, "CPU"},
 
     // --- Dilated causal conv (dilation > 1): causal_window = (kernel_size-1)*dilation+1 ---
     // Scalar path: num_taps=2, dilation=2 -> window=3
@@ -84,6 +91,12 @@ std::vector<PagedCausalConv1DLayerParams> paged_conv1d_test_cases = {
     {8, 4, true, {{4, 2, 3}}, {{3, 2, 5}}, ov::element::f32, "CPU", /*dilation=*/3},
     // AVX2/AVX512 fast-path num_taps=3, dilation=2 -> window=5, dynamic shapes
     {32, 3, true, {{2}, {5, 3}, {1, 1, 1, 1}}, {{1}, {2, 0}, {1, 1, 1, 1}}, ov::element::f32, "CPU", /*dilation=*/2},
+    // Sequences at least as long as the dilated window (10 and 5), with and without a tail block
+    {64, 4, true, {{10, 12}, {15, 4, 33}}, {{1, 4}, {16, 1, 0}}, ov::element::f32, "CPU", /*dilation=*/3},
+    {64, 4, true, {{10, 12}, {15, 4, 33}}, {{1, 4}, {16, 1, 0}}, ov::element::f16, "CPU", /*dilation=*/3},
+    {64, 4, true, {{10, 12}, {15, 4, 33}}, {{1, 4}, {16, 1, 0}}, ov::element::bf16, "CPU", /*dilation=*/3},
+    {92, 3, true, {{5, 6}, {9, 3, 17}}, {{1, 0}, {4, 1, 1}}, ov::element::f32, "CPU", /*dilation=*/2},
+    {92, 3, true, {{5, 6}, {9, 3, 17}}, {{1, 0}, {4, 1, 1}}, ov::element::bf16, "CPU", /*dilation=*/2},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_PagedCausalConv1D,
