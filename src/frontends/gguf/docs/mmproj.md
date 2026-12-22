@@ -153,7 +153,12 @@ projector.
 `muse-glimmer-1.5` is the `muse-glimmer` encoder with a patch embedding per frame of a pair
 (`v.patch_embd.weight` and `v.patch_embd.weight.1`) and pooled video tokens. A file of this
 type without `v.patch_embd.weight.1` is rejected. As in llama.cpp, `v.patch_embd.bias` is not
-applied to a frame pair.
+applied to a frame pair, and the second slab must have the shape of the first.
+
+The two types also differ in the learned position table. For `muse-glimmer-1.5` it is resized to
+the patch grid in row-major order. For `muse-glimmer`, as in llama.cpp since
+ggml-org/llama.cpp#32433, it is resized with height and width exchanged and then read in raster
+order; the two forms are equal on a square grid.
 
 It adds two native inputs to those of `muse-glimmer`. `vision.pixel_values_1` (`[1,3,H,W]`) is
 the second frame of the pair; a still image is passed as both frames. A `muse-glimmer` file
@@ -164,7 +169,8 @@ four times for an image. `vision.merge_indices` then address the grid of cells.
 [`muse_glimmer_indices`](../tests/mmproj_fixtures.py) builds both forms.
 
 F32 llama.cpp CPU fixtures at `b4db4ebf88c515e9d525c4065748741e0912e829` check an image on two
-rectangular grids and a pair of different frames with 2x2 pooling. See
+rectangular grids and a pair of different frames with 2x2 pooling, and for `muse-glimmer` a wide
+and a tall grid, without and with the second slab. See
 [Q4_1 projector weights](#q4_1-projector-weights) for the published INT4 file.
 
 ## Runtime metadata
@@ -332,7 +338,11 @@ are NaN, for the file and for its represented-F32 copy (a noise image; the copy 
 photo). Compile the projector with `INFERENCE_PRECISION_HINT=f32` on such a device. With it, and
 with `OV_GGUF_Q4_K_ZP_F16=1`, the embeddings of one 448x224 image on the same GPU differ from a
 llama.cpp CPU run on the same file by NMSE `3.6e-3`; with dynamic quantization off as well they
-differ from a llama.cpp CPU run on the F32 copy by `1.6e-5`. The `muse-glimmer` 1.0 projector
+differ from a llama.cpp CPU run on the F32 copy by `1.6e-5`. The f16 precision also gives finite
+embeddings with the compile property `ACTIVATIONS_SCALE_FACTOR=8`, at a lower accuracy: for one
+448x448 image on the same GPU the F32 copy differs from llama.cpp by NMSE `1.3e-3` (`1.7e-6` in
+f32), and the file with `OV_GGUF_Q4_K_ZP_F16=1` differs from a llama.cpp run on the F32 copy by
+`1.2e-3` with `DYNAMIC_QUANTIZATION_GROUP_SIZE=0` and by `7.0e-2` without it. The `muse-glimmer` 1.0 projector
 (`mmproj-Muse-Glimmer-30B-Q4_K_M.gguf`) has no NaN on the same device with the default precision.
 
 ### Legacy export layouts

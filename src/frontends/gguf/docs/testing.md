@@ -159,6 +159,12 @@ revisions, device, precision, inputs, thresholds, skips, and failures. A represe
 does not erase a failed comparison against quantized CPU arithmetic, and coherent generated text
 does not establish encoder accuracy or broad answer quality.
 
+llama.cpp's `ggml_conv_2d` converts the convolution input to F16 unless the kernel is BF16; OpenVINO
+keeps the pixels in F32. A deep encoder can amplify this rounding above `1e-5` on a real checkpoint
+(Muse Glimmer 1.5, F32 copy, photo input: `5.1e-5`, and `1.3e-9` with the pixels rounded to F16 for
+both sides). Before treating such a difference as a graph defect, repeat the comparison with
+F16-representable pixels; if it disappears, record it as an `nmse=` override with the reason.
+
 CI runs the two C++ binaries through [Smart CI's GGUF component gate](../../../../.github/workflows/job_cxx_unit_tests.yml).
 The jobs invoke GTest directly and upload XML reports. Fixture availability and
 conversion expectations are checked by the architecture suite itself. Run the
