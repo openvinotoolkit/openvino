@@ -78,7 +78,7 @@ void DSAPrepare::validate_and_infer_types() {
 }
 
 std::vector<PartialShape> DSAPrepare::infer_output_shapes(const std::vector<PartialShape>& shapes,
-                                                         const std::optional<std::vector<int64_t>>& lengths) const {
+                                                          const std::optional<std::vector<int64_t>>& lengths) const {
     NODE_VALIDATION_CHECK(this, shapes.size() == InputIdx::COUNT, "Expected five DSAPrepare input shapes");
     const auto& raw_ps = shapes.at(InputIdx::RAW_INDEX_KEYS);
     const auto& past_blocks_ps = shapes.at(InputIdx::PAST_BLOCK_INDEX_KEYS);
