@@ -293,8 +293,7 @@ class TestMaskedScatterRows(PytorchLayerTest):
         source = torch.from_numpy(self.random.randn(60, dtype="float32"))
         inputs = (data, mask, source)
         captured = torch.export.export(model, inputs) if capture == "export" else torch.jit.trace(model, inputs)
-        config = {"INFERENCE_PRECISION_HINT": "f32"} if ie_device == "GPU" else {}
-        compiled = ov.compile_model(ov.convert_model(captured), ie_device, config)
+        compiled = ov.compile_model(ov.convert_model(captured), ie_device, {"INFERENCE_PRECISION_HINT": "f32"})
         result = compiled([tensor.numpy() for tensor in inputs])[0]
         np.testing.assert_allclose(result, model(*inputs).numpy(), rtol=1e-5, atol=1e-5)
 
@@ -372,7 +371,8 @@ class TestMaskedScatterRows(PytorchLayerTest):
         with pytest.raises(RuntimeError):
             model(torch.from_numpy(data), torch.from_numpy(ids), torch.from_numpy(short_source))
         example = (torch.from_numpy(data), torch.from_numpy(ids), torch.zeros(16))
-        compiled = ov.compile_model(ov.convert_model(model, example_input=example), "CPU")
+        compiled = ov.compile_model(ov.convert_model(model, example_input=example), "CPU",
+                                    {"INFERENCE_PRECISION_HINT": "f32"})
         result = compiled((data, ids, short_source))[0]
         expected = data.copy()
         selected_rows = np.zeros((4, 4), dtype="float32")
