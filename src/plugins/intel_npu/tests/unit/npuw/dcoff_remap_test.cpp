@@ -94,6 +94,31 @@ TEST(NpuwDcoffRemap, RejectsCompensatingCrossBoundaryChains) {
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::patterns::build_remap(f, p), ov::Exception, "pindex >= 0");
 }
 
+// A runtime scale is never visited by the closure scan, and the aggregate size checks still add up.
+TEST(NpuwDcoffRemap, RejectsRuntimeScaleOfClosureWeight) {
+    auto s = make_param(ov::element::f16);
+    auto w = make_param(ov::element::u4);
+    auto f = make_function({s, w}, 1);
+
+    DCOFFParams p;
+    p.scales[s] = w;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::patterns::build_remap(f, p), ov::Exception, "pindex >= 0");
+}
+
+TEST(NpuwDcoffRemap, RejectsRuntimeScaleOfAsymmetricClosureWeight) {
+    auto s = make_param(ov::element::f16);
+    auto w = make_param(ov::element::u4);
+    auto z = make_param(ov::element::u4);
+    auto f = make_function({s, w, z}, 1);
+
+    DCOFFParams p;
+    p.zerops_asymm[w] = z;
+    p.scales[s] = w;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::patterns::build_remap(f, p), ov::Exception, "pindex >= 0");
+}
+
 TEST(NpuwDcoffRemap, ApplyRemapRejectsZeroPointIndexOutsideClosure) {
     ov::npuw::Subgraph fcall;
     fcall._closure.resize(1);

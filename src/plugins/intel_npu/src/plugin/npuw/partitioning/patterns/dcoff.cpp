@@ -74,6 +74,17 @@ ClosureRemap build_remap(const Function& fbody, const DCOFFParams& params_to) {
         return static_cast<std::size_t>(pindex) - fbody._param_offset;
     };
 
+    // The scan below only visits closure parameters, so a runtime parameter at either end of a match
+    // (e.g. a runtime scale of a closure weight) would otherwise go unnoticed and be left unremapped.
+    for (const auto& scale_pair : params_to.scales) {
+        static_cast<void>(closure_index_of(scale_pair.first));
+        static_cast<void>(closure_index_of(scale_pair.second));
+    }
+    for (const auto& zerop_pair : params_to.zerops_asymm) {
+        static_cast<void>(closure_index_of(zerop_pair.first));
+        static_cast<void>(closure_index_of(zerop_pair.second));
+    }
+
     // FIXME: use indexed() here instead
     for (std::size_t i = fbody._param_offset; i < body_params.size(); i++) {
         const auto& param = body_params[i];
