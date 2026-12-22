@@ -543,10 +543,10 @@ jobs:
       fail-fast: false
       matrix:
         SANITIZER: ['AddressAndLeak', 'UndefinedBehavior', 'Thread']
-        SHARD: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        SHARD: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
 
     steps:
-      # shard N runs on weekday N % 7 (Mon=0), i.e. 2 of 14 shards per day in scheduled runs
+      # shard N runs on weekday N % 7 (Mon=0), i.e. 4 of 28 shards per day in scheduled runs
       - name: Check weekday
         id: weekday
         run: echo "run=$(( SHARD % 7 == $(date -u +%u) - 1 ))" >> "$GITHUB_OUTPUT"
@@ -609,7 +609,7 @@ jobs:
         if: ${{ steps.check_matrix.conclusion != 'skipped' }}
         env:
           GTEST_FILTER: ${{ github.event_name == 'workflow_dispatch' && inputs.gtestFilter || '*smoke*' }}
-          GTEST_TOTAL_SHARDS: 14
+          GTEST_TOTAL_SHARDS: 28
           # to keep duration under runtime limit
           GTEST_SHARD_INDEX: ${{ matrix.SHARD }}
         run: |
