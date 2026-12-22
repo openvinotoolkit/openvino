@@ -245,9 +245,10 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         const auto heads_padding = [&](int32_t lower, int32_t upper) {
             return p.padded_gate_beta ? padding({0, lower, 0, 0}, {0, upper, 0, 0}) : padding();
         };
-        layout gate_layout = p.per_key_gate
-                                 ? layout({tokens, v_heads, head_size}, p.precision, format::bfyx)
-                                 : layout({tokens, v_heads}, p.precision, format::bfyx, heads_padding(gate_pad_lower, gate_pad_upper));
+        constexpr int32_t key_pad = 4;
+        const auto key_padding = p.padded_gate_beta ? padding({0, 0, 0, 0}, {0, 0, key_pad, 0}) : padding();
+        layout gate_layout = p.per_key_gate ? layout({tokens, v_heads, head_size}, p.precision, format::bfyx, key_padding)
+                                            : layout({tokens, v_heads}, p.precision, format::bfyx, heads_padding(gate_pad_lower, gate_pad_upper));
         layout beta_layout({tokens, v_heads}, p.precision, format::bfyx, heads_padding(beta_pad_lower, beta_pad_upper));
         layout seq_begins_layout({static_cast<int32_t>(subsequence_begins.size())}, data_types::i32, format::bfyx);
         layout block_indices_layout({static_cast<int32_t>(block_indices.size())}, data_types::i32, format::bfyx);
@@ -308,7 +309,18 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                 }
             }
         };
-        set_gate_values(gate_mem, gate, gate_pad_lower, gate_pad_upper);
+        if (p.per_key_gate && p.padded_gate_beta) {
+            const size_t pitch = static_cast<size_t>(head_size + key_pad);
+            cldnn::mem_lock<T, mem_lock_type::write> lock(gate_mem, get_test_stream());
+            const auto heads = static_cast<size_t>(tokens) * v_heads;
+            ASSERT_GE(lock.size(), heads * pitch);
+            std::fill(lock.begin(), lock.end(), static_cast<T>(50));
+            for (size_t i = 0; i < heads; ++i) {
+                std::copy_n(gate.data() + i * head_size, head_size, lock.begin() + i * pitch);
+            }
+        } else {
+            set_gate_values(gate_mem, gate, gate_pad_lower, gate_pad_upper);
+        }
         set_gate_values(beta_mem, beta, beta_pad_lower, beta_pad_upper);
         set_values(state_mem, state);
         set_values(seq_begins_mem, subsequence_begins);
@@ -550,6 +562,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{1, 4, 2}, {0, 2, 0}, {2, 3, 2}, 2, 2, 64, ov::element::f16, false, false, false, true},
                              paged_gated_delta_net_test_params{{16, 32, 48, 64}, {16, 32, 48, 64}, {16, 16, 16, 16}, 2, 2, 128, ov::element::f16, false, false, false, true},
                              paged_gated_delta_net_test_params{{3, 3}, {2, 3}, {2, 3}, 2, 2, 64, ov::element::f16, true, false, false, true}),
+                         paged_gated_delta_net_gpu_test::PrintToStringParamName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_padded_keys,
+                         paged_gated_delta_net_gpu_test,
+                         ::testing::Values(paged_gated_delta_net_test_params{{3, 3}, {2, 3}, {2, 3}, 2, 2, 16, ov::element::f16, false, false, true, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
 
 }  // namespace

@@ -100,8 +100,9 @@ bool has_per_key_gate(const RuntimeParams& params) {
 
 bool uses_short_stage(const RuntimeParams& params) {
     // The short kernel has no per-key gate path.
-    if (has_per_key_gate(params))
+    if (has_per_key_gate(params)) {
         return false;
+    }
     return get_xe_core_count(params.get_device_info()) > 20 || is_short_call(params);
 }
 
@@ -110,7 +111,7 @@ int32_t layout_pitch(const cldnn::layout& layout, size_t idx) {
     return idx < pitches.size() ? static_cast<int32_t>(pitches[idx]) : 1;
 }
 
-constexpr size_t pgdn_scalar_count = 14;
+constexpr size_t pgdn_scalar_count = 15;
 
 // The scalar arguments of the kernels: the sequence count; the head offset of query, key and value; their token and head
 // strides; then the token stride and first element of gate and beta, which are crops of a fused projection with fused_gate
@@ -137,6 +138,8 @@ void set_kernel_scalars(const RuntimeParams& params, size_t sequences, KernelDat
         scalars.push_back(layout_pitch(layout, 0));
         scalars.push_back(static_cast<int32_t>(layout.get_linear_offset()));
     }
+    // Padding on the key dimension can make the gate head stride larger than K_HEAD_DIM.
+    scalars.push_back(layout_pitch(params.input_layouts[paged_gated_delta_net::GATE], 1));
     OPENVINO_ASSERT(scalars.size() == pgdn_scalar_count, "[GPU] paged_gated_delta_net: ", scalars.size(), " scalars for ", pgdn_scalar_count, " arguments");
     kd.params.scalars.clear();
     for (const auto v : scalars) {

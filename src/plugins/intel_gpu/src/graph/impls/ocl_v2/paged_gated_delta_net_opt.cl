@@ -196,7 +196,7 @@
             PGDN_READ_LANE(INPUT4_TYPE, G_KT, g, gp, 0);                       \
             unroll_for(int _g = 0; _g < K_LANE_ELEMS; ++_g) g[_g] = exp(g[_g]);  \
         } while (0)
-#    define G_HEAD_OFFSET(h) ((long)(h) * K_HEAD_DIM)
+#    define G_HEAD_OFFSET(h) ((long)(h) * g_head_stride)
 #else
 #    define PGDN_G_DECL(name) float name
 #    define PGDN_G_COPY(dst, src) dst = src
@@ -420,7 +420,8 @@ KERNEL(paged_gated_delta_net_opt)
  int g_token_stride,
  int g_offset,
  int b_token_stride,
- int b_offset) {
+ int b_offset,
+ int g_head_stride) {
     const int v_tile = (int)get_group_id(0);
     const int h = (int)get_global_id(1);
     const int seq = (int)get_global_id(2);
