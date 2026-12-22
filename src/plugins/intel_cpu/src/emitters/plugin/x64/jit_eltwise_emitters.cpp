@@ -1280,7 +1280,9 @@ void jit_greater_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendvps(vmm_dst, vmm_dst, table_val("one"), vmm_aux0);
     } else {
-        h->vcmpps(k_mask, vmm_src0, vmm_src1, _cmp_gt_os);
+        // _cmp_gt_os and _cmp_ge_os are the "not <=" and "not <" predicates, which are true for NaN.
+        // Swap the operands to use the ordered "<" and "<=" instead.
+        h->vcmpps(k_mask, vmm_src1, vmm_src0, _cmp_lt_os);
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendmps(vmm_dst | k_mask, vmm_dst, table_val("one"));
     }
@@ -1369,7 +1371,9 @@ void jit_greater_equal_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendvps(vmm_dst, vmm_dst, table_val("one"), vmm_aux0);
     } else {
-        h->vcmpps(k_mask, vmm_src0, vmm_src1, _cmp_ge_os);
+        // _cmp_gt_os and _cmp_ge_os are the "not <=" and "not <" predicates, which are true for NaN.
+        // Swap the operands to use the ordered "<" and "<=" instead.
+        h->vcmpps(k_mask, vmm_src1, vmm_src0, _cmp_le_os);
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendmps(vmm_dst | k_mask, vmm_dst, table_val("one"));
     }
@@ -2262,8 +2266,11 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     // get mask of values lower than log(FLT_MIN) to zero them in the output
     compute_cmp_mask(vmm_src, vmm_aux1, _cmp_lt_os);
 
-    h->uni_vminps(vmm_dst, vmm_src, table_val("ln_flt_max_f"));
-    h->uni_vmaxps(vmm_dst, vmm_dst, vmm_aux1);
+    // clamp x to [log(FLT_MIN), log(FLT_MAX)]; minps/maxps return the second operand
+    // when one of them is NaN, so x goes second to keep NaN in the result
+    h->uni_vmovups(vmm_aux0, table_val("ln_flt_max_f"));
+    h->uni_vminps(vmm_aux0, vmm_aux0, vmm_src);
+    h->uni_vmaxps(vmm_dst, vmm_aux1, vmm_aux0);
     h->uni_vmovups(vmm_aux0, vmm_dst);
 
     // calculate exp(x)
@@ -2281,26 +2288,34 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     // x = x - fx * ln2
     h->uni_vfnmadd231ps(vmm_aux0, vmm_aux1, table_val("ln2f"));
 
-    // compute 2^n
-    h->uni_vcvtps2dq(vmm_aux1, vmm_dst);
-    h->uni_vpaddd(vmm_aux1, vmm_aux1, table_val("exponent_bias"));
+    // compute polynomial y = exp(r) into vmm_aux1, freeing vmm_aux0 afterwards
+    h->uni_vmovups(vmm_aux1, table_val("pol5"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("pol4"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("pol3"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("pol2"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("pol1"));
+    h->uni_vfmadd213ps(vmm_aux1, vmm_aux0, table_val("one"));
+
+    // Split 2^n = 2^n1 * 2^n2 (n1 = round(n / 2), n2 = n - n1) so both factors stay in normal fp32 range
+    // for all n in [-126, 128], avoiding both 2^128 overflow and 2^-127 premature underflow.
+    h->uni_vmulps(vmm_aux0, vmm_dst, table_val("half"));
+    h->uni_vcvtps2dq(vmm_aux0, vmm_aux0);       // n1
+    h->uni_vcvtps2dq(vmm_dst, vmm_dst);         // n
+    h->uni_vpsubd(vmm_dst, vmm_dst, vmm_aux0);  // n2 = n - n1
+
     const int n_mantissa_bits = 23;
-    h->uni_vpslld(vmm_aux1, vmm_aux1, n_mantissa_bits);
+    h->uni_vpaddd(vmm_aux0, vmm_aux0, table_val("exponent_bias"));
+    h->uni_vpslld(vmm_aux0, vmm_aux0, n_mantissa_bits);  // 2^n1
+    h->uni_vpaddd(vmm_dst, vmm_dst, table_val("exponent_bias"));
+    h->uni_vpslld(vmm_dst, vmm_dst, n_mantissa_bits);  // 2^n2
 
-    // use vmm_dst as tmp vmm_zero when applying mask
-    h->uni_vpxor(vmm_dst, vmm_dst, vmm_dst);
-    // set zeroes at those points which were < log(FLT_MIN)
-    blend_with_mask(vmm_aux1, vmm_dst);
-
-    // compute polynomial
-    h->uni_vmovups(vmm_dst, table_val("pol5"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol4"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol3"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol2"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol1"));
-    h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("one"));
-    // y = y * 2^n
+    // y = (y * 2^n2) * 2^n1
     h->uni_vmulps(vmm_dst, vmm_dst, vmm_aux1);
+    h->uni_vmulps(vmm_dst, vmm_dst, vmm_aux0);
+
+    // set zeroes at those points which were < log(FLT_MIN)
+    h->uni_vpxor(vmm_aux0, vmm_aux0, vmm_aux0);
+    blend_with_mask(vmm_dst, vmm_aux0);
 }
 
 void jit_exp_emitter::register_table_entries() {
