@@ -35,7 +35,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `gemma3n` | Gemma3n E2B Q4_0 | AltUp, Laurel, sparse FFN, per-layer embeddings and shared KV |
 | `gemma4` | gemma-4-E2B-it Q4_0 | SWA, per-layer embeddings, shared KV, dense plus routed experts |
 | `glm4moe` | GLM-4.5-Air REAP50 Q2_K | Biased sigmoid selection, shared experts, optional QK-norm |
-| `glm5-next`, `glm5next` | GLM-5.3-Flash | Text decoder with manifold residual streams and sparse attention. See [runtime requirements](runtime.md). |
+| `glm5next`, `glm5-next` | — | GLM-5.3-Flash text model: Kimi Delta Attention + MLA with DSA k-pool block-sparse attention, manifold hyper-connection streams, sigmoid-routed and shared experts with clamped SwiGLU; dense and MoE F32 fixtures match llama.cpp on the TEMPLATE plugin; see [GLM-5.3-Flash](#glm-53-flash) |
 | `gpt-oss` | gpt-oss-20b Q4_0 | MoE, attention sinks, SWA, OAI gated activation; CPU expands MXFP4 experts to F32 at compile time (about 120 GiB for 20B) |
 | `hunyuan-dense` | Hunyuan-0.5B-Instruct Q8_0 | Learned QK-norm after RoPE |
 | `hunyuan-moe` | Hunyuan-A13B-Instruct Q2_K | QK-norm after RoPE, routed and shared experts |
@@ -106,6 +106,20 @@ The path also has converters for `LIGHTNING_INDEXER`, `TOP_K_MASK`, `DSV4_HC_PRE
 gated) and `DSV4_HC_POST`, used by `qwen4exp`, without an end-to-end backend run.
 [llama.cpp compatibility CI](../../../../.github/workflows/job_gguf_llamacpp_validation.yml) pins
 the backend revision it is checked against.
+
+## GLM-5.3-Flash
+
+The frontend accepts the architecture names `glm5next` and `glm5-next` (llama.cpp uses `glm5-next`). When
+`expert_gating_func` is missing or `0`, the expert routing is sigmoid, as in llama.cpp.
+
+- **Validated:** small F32 models with dense and MoE layers match llama.cpp CPU logits for prefill and cached decode on the
+  TEMPLATE plugin. Real checkpoint headers convert.
+- **GPU:** this path needs `FuseDSAIndexer` and the GPU `GatedResidual` manifold kernels. End-to-end validation of a real
+  checkpoint on GPU is pending.
+- **CPU:** not supported. The CPU plugin has no DSA k-pool indexer and no manifold `GatedResidual`.
+- **One sequence:** the converted model takes one sequence without padding. A left-padded prompt makes the key length
+  smaller than the number of new rows, and inference stops with an error.
+- **NextN (MTP):** the embedded draft layers are not converted.
 
 ## Qwen4
 

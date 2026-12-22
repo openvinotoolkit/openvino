@@ -100,7 +100,7 @@ TEST_P(GatedResidualManifoldTest, CompareWithTemplate) {
     }
 }
 
-TEST(GatedResidualManifoldGain, smoke_DynamicOperandsCannotBroadcastToHideInvalidWidths) {
+TEST(smoke_GatedResidualManifoldGain, DynamicOperandsCannotBroadcastToHideInvalidWidths) {
     using namespace ov;
     using Constant = op::v0::Constant;
     using Parameter = op::v0::Parameter;
@@ -128,7 +128,7 @@ TEST(GatedResidualManifoldGain, smoke_DynamicOperandsCannotBroadcastToHideInvali
     EXPECT_THROW(run(16, 1), ov::Exception);
 }
 
-TEST(GatedResidualManifoldGain, smoke_HalfProductExceedsHalfRange) {
+TEST(smoke_GatedResidualManifoldGain, HalfProductExceedsHalfRange) {
     using namespace ov;
     using Constant = op::v0::Constant;
     GatedResidual::Config config{GatedResidual::Mode::READ, 4, 64, 0, 1e-6F, true};

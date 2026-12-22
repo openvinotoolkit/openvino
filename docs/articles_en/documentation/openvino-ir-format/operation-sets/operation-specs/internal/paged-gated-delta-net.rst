@@ -39,11 +39,13 @@ value head ``h_v`` (``0 .. v_num_heads - 1``), where the corresponding query/key
     num_groups = v_num_heads // num_heads
     h_q = h_v // num_groups
 
-    # S[h_v] has shape [value_head_dim, key_head_dim].
-    # The scalar or key-channel vector broadcasts across value channels.
-    S[h_v] *= exp(gate[t, h_v])
-    r = S[h_v] @ k[t, h_q]
-    S[h_v] += beta[t, h_v] * outer(v[t, h_v] - r, k[t, h_q])
+    # Retrieve current estimate from state
+    # S[h_v]: recurrent state, shape [value_head_dim, key_head_dim]
+    r = k[t, h_q] @ S[h_v].transpose(1, 0)                           # shape: [value_head_dim]
+
+    # Gated delta update. With a 3D gate, gate[t, h_v] holds one value for each column of S[h_v].
+    S[h_v] = exp(gate[t, h_v]) * S[h_v] \
+           + beta[t, h_v] * outer(k[t, h_q], v[t, h_v] - r).transpose(1, 0)
 
     # Project with query to get output
     output[t, h_v] = q[t, h_q] @ S[h_v].transpose(1, 0)              # shape: [value_head_dim]
@@ -140,9 +142,13 @@ Cases for reading and updating blocks:
   all value heads at a cached token position. This tensor is updated in place during execution.
   The initial state before any tokens are processed is an all-zeros tensor. **Required.**
 
-* **4**: ``gate`` - Log decay of type *T* and shape ``[batch_size_in_tokens, v_num_heads]``
-  or ``[batch_size_in_tokens, v_num_heads, key_head_dim]``. In the latter case each
-  key channel decays independently. **Required.**
+* **4**: ``gate`` - Tensor of type *T*, the gate in log-space. ``exp(gate)`` scales the previous recurrent
+  state in the delta update. **Required.** One of:
+
+  * ``[batch_size_in_tokens, v_num_heads]``: one value per token and value head.
+  * ``[batch_size_in_tokens, v_num_heads, key_head_dim]``: one value per key dimension. Value ``k`` scales
+    column ``k`` of the ``[value_head_dim, key_head_dim]`` state. Every dimension must match the other
+    inputs; the gate is not broadcast.
 
 * **5**: ``beta`` - Tensor of type *T* and shape ``[batch_size_in_tokens, v_num_heads]``.
   Per-token, per-value-head scalar controlling the magnitude of the delta update. **Required.**

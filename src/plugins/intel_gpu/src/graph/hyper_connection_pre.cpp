@@ -40,7 +40,7 @@ std::vector<layout> hyper_connection_pre_inst::calc_output_layouts(const hyper_c
     using Input = GatedResidual::ManifoldReadInput;
     std::vector<ShapeType> shapes(5);
     shapes[Input::RESIDUAL] = impl_param.get_input_layout(0).get<ShapeType>();
-    shapes[Input::NORM_WEIGHT] = ShapeType{static_cast<ov::Dimension::value_type>(config.hc_count * config.hidden_size)};
+    shapes[Input::NORM_WEIGHT] = ShapeType{desc->n_streams * desc->hidden_size};
     shapes[Input::FN] = impl_param.get_input_layout(1).get<ShapeType>();
     shapes[Input::SCALE] = impl_param.get_input_layout(2).get<ShapeType>();
     shapes[Input::BASE] = impl_param.get_input_layout(3).get<ShapeType>();

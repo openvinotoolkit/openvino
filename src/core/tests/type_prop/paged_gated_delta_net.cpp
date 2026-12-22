@@ -898,13 +898,13 @@ TEST_F(TypePropPagedGatedDeltaNetTest, per_key_gate_incompatible_key_dim) {
                     testing::HasSubstr("A per-key gate must have the key head size as its last dim"));
 }
 
-TEST_F(TypePropPagedGatedDeltaNetTest, per_key_gate_incompatible_token_count) {
-    const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 64});
-    const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 64});
-    const auto value = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 16});
+TEST_F(TypePropPagedGatedDeltaNetTest, per_key_gate_token_count_mismatch) {
+    const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 1, 64});
+    const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 1, 64});
+    const auto value = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 1, 16});
     const auto state = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 1, 16, 64});
-    const auto gate = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 1, 64});
-    const auto beta = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1});
+    const auto gate = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 64});  // one row for two tokens
+    const auto beta = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 1});
     const auto subsequence_begins = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
     const auto la_block_indices = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
     const auto la_block_indices_begins = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
@@ -923,7 +923,7 @@ TEST_F(TypePropPagedGatedDeltaNetTest, per_key_gate_incompatible_token_count) {
                                                        processed_tokens,
                                                        cache_interval}),
                     NodeValidationFailure,
-                    testing::HasSubstr("A per-key gate must match the token count"));
+                    testing::HasSubstr("A per-key gate must have one row per token"));
 }
 
 TEST_F(TypePropPagedGatedDeltaNetTest, gate_incompatible_rank) {

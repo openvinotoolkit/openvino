@@ -8,6 +8,7 @@
 #include <limits>
 #include <vector>
 
+#include "dsa_prepare_shape_inference.hpp"
 #include "evaluate_node.hpp"
 
 using namespace ov;
@@ -33,7 +34,8 @@ bool evaluate_node<ov::op::internal::DSAPrepare>(std::shared_ptr<ov::Node> node,
     std::vector<PartialShape> shapes;
     for (const auto& input : inputs)
         shapes.emplace_back(input.get_shape());
-    const auto inferred = ov::as_type_ptr<Op>(node)->infer_output_shapes(shapes, values);
+    const auto inferred =
+        ov::op::internal::shape_infer(ov::as_type_ptr<Op>(node).get(), shapes, make_tensor_accessor(inputs));
     const auto shape = raw.get_shape();
     const auto batch = shape[0], count = shape[1], width = shape[2], dim = width / 2;
     const auto cache = past.get_shape();

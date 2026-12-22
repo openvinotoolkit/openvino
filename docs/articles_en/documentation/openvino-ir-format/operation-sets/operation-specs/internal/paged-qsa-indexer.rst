@@ -199,6 +199,32 @@ The ReLU is applied *per index-query head before reduction over
 heads*, matching the QSA scoring semantics. Under QSA (:math:`H_{iq} = 4`, :math:`H_{ik} = 1`,
 :math:`H_{sel} = 1`) all four index-query heads map to the single selection head.
 
+**DSA k-pool mode**
+
+With ``dsa_kpool`` set to ``true``, the operation runs the indexer of DeepSeek-style sparse attention (DSA) with pooled
+keys. The page table, prefix caching, causal filtering and top-k selection do not change. The differences are:
+
+- **Raw keys**: a row of ``raw_index_keys`` holds ``[key | gate]`` for each index-key head, ``2 * D_idx`` channels.
+  ``index_key_cache`` stores the same rows, so its last dimension is ``2 * D_idx``. The caller normalizes the keys.
+- **Block key**: a per-channel softmax gate replaces the mean, RMSNorm and RoPE. For channel :math:`c` of block :math:`b`:
+
+  .. math::
+
+      \bar{k}_{b,c} = \sum_{j=0}^{r-1} \mathrm{softmax}_j(gate_{b \cdot r + j,\, c} + pool\_ape_{c,j}) \cdot key_{b \cdot r + j,\, c}
+
+  ``block_index_keys_cache`` keeps its last dimension ``D_idx``.
+- **Query**: used as given, without RMSNorm and RoPE.
+- **Score**: every index-query head has its own weight for each token :math:`t`, and ``scale`` is not used:
+
+  .. math::
+
+      s_{b, sh} = \sum_{\substack{h \in [0, H_{iq}) \\ \mathrm{sel}(h) = sh}}
+          head\_weights_{t,h} \cdot \mathrm{ReLU}\!\left( \langle q_{h},\, \bar{k}_{b,\mathrm{kv}(h)} \rangle \right)
+
+The mode needs inputs 13 and 14, and ``indexer_rotary_dim = 0``, ``query_norm = false`` and ``query_rope = false``. The rope
+inputs and ``index_block_rope_cache`` then have a last dimension of zero, and the norm weights are not used. The
+pseudo-code below shows the default mode.
+
 **Selection heads vs. index-key heads**
 
 - ``H_ik`` (index-key heads): the heads of the indexer *key* projection, taken from the ``raw_index_keys`` shape. Each
@@ -455,7 +481,7 @@ multiplication.
   * **Type**: ``boolean``
   * **Default value**: ``true``
   * **Required**: *no*
-  * **Constraints**: Must be ``true`` for execution.
+  * **Constraints**: Must be ``true`` for execution, or ``false`` with ``dsa_kpool``.
 
 * *query_rope*
 
@@ -464,7 +490,15 @@ multiplication.
   * **Type**: ``boolean``
   * **Default value**: ``true``
   * **Required**: *no*
-  * **Constraints**: Must be ``true`` for execution.
+  * **Constraints**: Must be ``true`` for execution, or ``false`` with ``dsa_kpool``.
+
+* *dsa_kpool*
+
+  * **Description**: Selects the DSA k-pool mode (see "DSA k-pool mode").
+  * **Type**: ``boolean``
+  * **Default value**: ``false``
+  * **Required**: *no*
+  * **Constraints**: ``true`` needs ``query_norm = false``, ``query_rope = false`` and ``indexer_rotary_dim = 0``.
 
 
 **Inputs**
@@ -477,7 +511,8 @@ multiplication.
   A 2D tensor of type *T_ACT* with shape ``[tokens, H_ik * D_idx]``.
   Current-step projected indexer keys. The index-key head count ``H_ik`` is derived from this shape and may be
   greater than one. Keys are written to the full-history
-  raw-K cache at the logical token position. **Required.**
+  raw-K cache at the logical token position. With ``dsa_kpool``, the shape is ``[tokens, H_ik * 2 * D_idx]``.
+  **Required.**
 
 * **2**: ``rope_cos``
   A 2D tensor of type *T_ACT* with shape ``[tokens, indexer_rotary_dim]``. ``rope_cos[t, :]`` is the rotate-half RoPE
@@ -523,7 +558,8 @@ multiplication.
   ``shape[2]``. Full-history cache of projected, unnormalized, unrotated keys, addressed through the same ``block_indices`` /
   ``block_indices_begins`` page table as the main KV cache. For logical position ``pos``, the operation writes to physical
   page ``block_indices[block_indices_begins[s] + pos // page_size]`` and offset ``pos % page_size``. The ``H_ik``
-  head count is configurable, never hard-coded to ``1``. Updated in place. **Required.**
+  head count is configurable, never hard-coded to ``1``. With ``dsa_kpool``, the last dimension is ``2 * D_idx``.
+  Updated in place. **Required.**
 
 * **11**: ``index_block_rope_cache``
   A 3D tensor of type *T_CACHE* with shape ``[num_blocks, page_size // key_block_size, 2 * indexer_rotary_dim]``.
@@ -541,6 +577,15 @@ multiplication.
   Mean-pooled + RMSNorm'ed + first-token-RoPE'ed summary keys of each completed block, addressed through the
   shared main PA page table (``block_indices`` / ``block_indices_begins``). The ``H_ik`` head count is
   configurable, never hard-coded to ``1``. Updated in place. **Required.**
+
+* **13**: ``pool_ape``
+  A 2D tensor of type *T_ACT* with shape ``[D_idx, key_block_size]``.
+  The bias added to the gate for each channel and position in the block. **Required with** ``dsa_kpool``, **absent
+  otherwise.**
+
+* **14**: ``head_weights``
+  A 2D tensor of type *T_ACT* with shape ``[tokens, H_iq]``.
+  The weight of each index-query head in the block score. **Required with** ``dsa_kpool``, **absent otherwise.**
 
 Inputs 10, 11 and 12 are mutated in place. When they are model inputs, the bound tensors MUST be device-visible
 storage of the exact port element type (e.g. a GPU RemoteTensor or USM host tensor); a runtime that would stage
@@ -570,7 +615,7 @@ the generalized multi-selection-head form.
 
 **Shape inference and type rules**
 
-* ``T_ACT`` is a floating-point type (``float32``, ``float16``, ``bfloat16``) shared by inputs 0-5.
+* ``T_ACT`` is a floating-point type (``float32``, ``float16``, ``bfloat16``) shared by inputs 0-5, 13 and 14.
 * ``T_CACHE`` is a floating-point type (``float32``, ``float16``, ``bfloat16``) shared by inputs 10-12.
   ``T_ACT`` and ``T_CACHE`` may differ; implementations that require equal types must reject that combination explicitly.
 * ``T_IND`` is ``int32`` (the page-table inputs and both outputs).
@@ -672,14 +717,3 @@ all four index-query heads participate in the single selection head's score.
            </port>
        </output>
    </layer>
-
-DSA pooling
------------
-
-With ``dsa_kpool=true``, the following rules replace the standard pooling and
-scoring rules above. Each raw key and each raw cache row stores a key followed
-by a gate, doubling the per-head width to ``2 * D_idx``. Summary width stays
-``D_idx``. Input 13 is the pool bias ``pool_ape[D_idx, key_block_size]`` and
-input 14 provides scoring weights ``head_weights[tokens, H_iq]``. The query is
-used as supplied. The operation pools each complete block as in
-:doc:`dsa-prepare` and retains partial rows through the page table.

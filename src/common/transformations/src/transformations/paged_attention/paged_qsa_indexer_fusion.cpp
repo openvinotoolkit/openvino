@@ -161,7 +161,7 @@ public:
 
         // The token-major selections [B * L, S, ...] are restored to the QSAIndexer layout [B, S, L, ...].
         const auto batch_and_length =
-            ov::op::util::node_to_get_shape_value_of_indices_from_shape_source(m_query, {0, 1});
+            ov::op::util::node_to_get_shape_value_of_indices_from_shape_source(m_query, {0, 1}, {m_indexer});
         const auto selection_heads = static_cast<int64_t>(config.num_selection_heads);
         const auto restore = [&](size_t output, const std::vector<int64_t>& tail, const std::vector<int64_t>& order) {
             const auto shape = m_rg.make<v0::Concat>(

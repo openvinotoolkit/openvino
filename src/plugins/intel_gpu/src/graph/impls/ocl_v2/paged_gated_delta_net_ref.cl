@@ -55,10 +55,10 @@ KERNEL(paged_gated_delta_net_ref)
  int v_token_stride,
  int v_head_stride,
  int g_token_stride,
+ int g_head_stride,
  int g_offset,
  int b_token_stride,
- int b_offset,
- int g_head_stride) {
+ int b_offset) {
     const int seq = get_global_id(0);
     const int h = get_global_id(1);
     const int v_block = get_group_id(2);
@@ -110,7 +110,7 @@ KERNEL(paged_gated_delta_net_ref)
         int q_base = token * q_token_stride + q_head_base;
         int k_base = token * k_token_stride + k_head_base;
         int v_base = token * v_token_stride + v_head_base;
-        int g_idx = token * g_token_stride + g_offset + (PER_KEY_GATE ? h * g_head_stride : h);
+        int g_idx = token * g_token_stride + g_offset + h * g_head_stride;
         int b_idx = token * b_token_stride + b_offset + h;
 
         for (; token < chunk_end; token++, q_base += q_token_stride, k_base += k_token_stride, v_base += v_token_stride, g_idx += g_token_stride, b_idx += b_token_stride) {

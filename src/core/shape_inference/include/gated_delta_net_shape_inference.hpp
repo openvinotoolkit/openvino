@@ -97,11 +97,15 @@ std::vector<TRShape> shape_infer(const GatedDeltaNet* op, const std::vector<T>& 
     // gate is [batch, seq_len, v_head_nums] (one decay per head) or [batch, seq_len, v_head_nums, k_head_size]
     // (per-key-dimension decay, as in Kimi Delta Attention).
     if (gate_ps.rank().is_static() && gate_ps.rank().get_length() == 4) {
-        for (const auto* tensor : {&query_ps, &key_ps, &value_ps, &beta_ps}) {
+        for (const auto* other : {&query_ps, &key_ps, &value_ps, &beta_ps}) {
             NODE_SHAPE_INFER_CHECK(op,
                                    input_shapes,
-                                   gate_ps[0].compatible((*tensor)[0]) && gate_ps[1].compatible((*tensor)[1]),
-                                   "A per-key gate must match the batch and sequence dimensions.");
+                                   gate_ps[0].compatible((*other)[0]) && gate_ps[1].compatible((*other)[1]),
+                                   "A per-key gate must have the batch and sequence length of query, key, value and "
+                                   "beta, but got ",
+                                   gate_ps,
+                                   " and ",
+                                   *other);
         }
         NODE_SHAPE_INFER_CHECK(op,
                                input_shapes,

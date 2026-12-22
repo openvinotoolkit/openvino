@@ -71,8 +71,9 @@ static void CreateGatedResidualManifoldOp(ProgramBuilder& p, const std::shared_p
     if (!gain_is_one()) {
         // Both operands must be promoted before multiplication. For example, 256 * 256 overflows FP16.
         const auto promote = [&](size_t index, const std::string& suffix) {
-            if (op->get_input_element_type(index) == ov::element::f32)
+            if (op->get_input_element_type(index) == ov::element::f32) {
                 return inputs[index];
+            }
             const auto id = layer_type_name_ID(op) + suffix;
             cldnn::reorder cast(id, inputs[index], cldnn::format::any, cldnn::data_types::f32);
             p.add_primitive(*op, cast);
