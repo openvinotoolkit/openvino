@@ -132,6 +132,9 @@ DynamicGraph::DynamicGraph(const std::shared_ptr<ZeroInitStructsHolder>& zeroIni
                            ov::Tensor blob,
                            BlobType blobType)
     : _zeroInitStruct(zeroInitStruct),
+      // there is no init struct when there is no driver, then the graph is only exported
+      _context(zeroInitStruct ? zeroInitStruct->getZeroContext() : nullptr),
+      _device(zeroInitStruct ? zeroInitStruct->getZeroDevice() : nullptr),
       _blob(std::move(blob)),
       _blobType(blobType),
       _logger("DynamicGraph", Logger::global().level()) {
@@ -250,7 +253,7 @@ void DynamicGraph::set_model_priority(const ov::hint::Priority modelPriority) {
         }
 
         _commandQueueDesc.setPriority(zeModelPriority);
-        _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, _commandQueueDesc);
+        _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _commandQueueDesc);
     }
 
     // Otherwise, the command queue is not created yet. Update the command queue descriptor,
@@ -307,7 +310,7 @@ void DynamicGraph::initialize_impl(const Config& runtimeConfig) {
 
         if (!_commandQueueDesc.sharedCommonQueue()) {
             // Keep it alive per compiled model when the shared common queue feature is disabled.
-            _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, _commandQueueDesc);
+            _commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, _commandQueueDesc);
         }
     }
 

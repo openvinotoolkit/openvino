@@ -13,6 +13,7 @@
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
+#include "intel_npu/utils/zero/zero_mem_types.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -395,8 +396,9 @@ void WeightlessGraph::initialize_impl(const Config& config) {
     auto commandQueueParams = CommandQueueParams::from_config(config);
     // Init schedules don't need device-sync ordering
     commandQueueParams.runInferencesSequentially = false;
-    _initsCommandQueue =
-        ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, create_command_queue_desc(commandQueueParams));
+    _initsCommandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context,
+                                                                         _device,
+                                                                         create_command_queue_desc(commandQueueParams));
 
 #if USE_SINGLE_THREADED_RUN_INIT
     run_init_single_threaded();
@@ -438,8 +440,15 @@ WeightlessGraph::InputData WeightlessGraph::allocate_inputs(
 
     // Due to the large number of init inputs, allocating a single buffer for all of them is more efficient. "View
     // tensors" are used for separating them.
-    const std::shared_ptr<ZeroTensor> initInputsAllocatedTensor =
-        std::make_shared<ZeroTensor>(_zeroInitStruct, ov::element::Type_t::u8, ov::Shape({initInputsByteSize}), true);
+    const ov::Shape initInputsShape({initInputsByteSize});
+    const std::shared_ptr<ZeroTensor> initInputsAllocatedTensor = std::make_shared<ZeroTensor>(
+        _zeroInitStruct,
+        ov::element::Type_t::u8,
+        initInputsShape,
+        true,
+        AllocationInfo(
+            memory_purpose::input,
+            make_allocation_name(name_origin::weightless_init, "inputs", ov::element::Type_t::u8, initInputsShape)));
 
     std::vector<size_t> noLongerRequiredIds;
     noLongerRequiredIds.reserve(_initsMetadata.at(initIndex).inputs.size());
@@ -515,8 +524,15 @@ WeightlessGraph::OutputData WeightlessGraph::allocate_outputs(const size_t initI
         initOutputsByteSize += size.value();
     }
 
-    const std::shared_ptr<ZeroTensor> initOutputsAllocatedTensor =
-        std::make_shared<ZeroTensor>(_zeroInitStruct, ov::element::Type_t::u8, ov::Shape({initOutputsByteSize}), false);
+    const ov::Shape initOutputsShape({initOutputsByteSize});
+    const std::shared_ptr<ZeroTensor> initOutputsAllocatedTensor = std::make_shared<ZeroTensor>(
+        _zeroInitStruct,
+        ov::element::Type_t::u8,
+        initOutputsShape,
+        false,
+        AllocationInfo(
+            memory_purpose::output,
+            make_allocation_name(name_origin::weightless_init, "outputs", ov::element::Type_t::u8, initOutputsShape)));
 
     size_t offset = 0;
     for (const IODescriptor& descriptor : _initsMetadata.at(initIndex).outputs) {
@@ -605,7 +621,7 @@ void WeightlessGraph::create_pipeline(const size_t initIndex,
         OPENVINO_THROW("Zero init structure wasn't initialized");
     }
 
-    _initsCommandLists.at(initIndex) = std::make_unique<CommandList>(_zeroInitStruct);
+    _initsCommandLists.at(initIndex) = std::make_unique<CommandList>(_context, _device);
     _initsFences.at(initIndex) = std::make_unique<Fence>(_initsCommandQueue);
 
     size_t io_index = 0;
