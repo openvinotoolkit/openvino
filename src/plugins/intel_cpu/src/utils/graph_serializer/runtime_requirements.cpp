@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -477,7 +478,9 @@ bool is_openvino_version_compatible(std::string_view version) {
         // change.
         return parsed.major == static_cast<size_t>(OPENVINO_VERSION_MAJOR) &&
                parsed.minor == static_cast<size_t>(OPENVINO_VERSION_MINOR);
-    } catch (...) {
+    } catch (const ov::Exception&) {
+        return false;
+    } catch (const std::out_of_range&) {
         return false;
     }
 }
