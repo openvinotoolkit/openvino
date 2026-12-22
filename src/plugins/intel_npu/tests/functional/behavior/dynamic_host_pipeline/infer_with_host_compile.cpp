@@ -268,6 +268,28 @@ TEST_P(InferWithHostCompileTests, CompileAndImportAndInfer) {
     OV_ASSERT_NO_THROW(reqDynamic.infer());
 }
 
+// Import from an ov::Tensor instead of a stream. The plugin then wraps the dynamic schedule into a read-only view
+// tensor over the given blob, which must be accessed only through const accessors by the DynamicGraph.
+TEST_P(InferWithHostCompileTests, CompileAndImportFromTensorAndInfer) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    auto model = createModelByName(selectedModelName);
+
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, configuration));
+
+    std::stringstream modelStream;
+    OV_ASSERT_NO_THROW(compiledModel.export_model(modelStream));
+    // Must outlive the imported model, the schedule is not copied
+    const std::string blobStr = modelStream.str();
+    const ov::Tensor blobTensor(ov::element::u8, ov::Shape{blobStr.size()}, blobStr.data());
+
+    ov::InferRequest reqDynamic;
+    ov::CompiledModel importedModel;
+    OV_ASSERT_NO_THROW(importedModel = core.import_model(blobTensor, target_device));
+    OV_ASSERT_NO_THROW(reqDynamic = importedModel.create_infer_request());
+    OV_ASSERT_NO_THROW(reqDynamic.infer());
+}
+
 // Compile, infer with a large shape, then shrink the input shape and verify the dynamic v2 execution path still
 // produces the expected outputs and runtime state transitions.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {

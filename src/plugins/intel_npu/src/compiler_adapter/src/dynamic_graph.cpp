@@ -6,6 +6,7 @@
 
 #include <iterator>
 #include <ostream>
+#include <utility>
 
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/config/options.hpp"
@@ -45,7 +46,8 @@ void populateRuntimeConfigChain(NpuVMRuntimeConfigChain& configChain, const Conf
 
 void DynamicGraph::create_execution_engine(const Config& config) {
     npu_vm_runtime_blob_desc_t blobDesc;
-    blobDesc.pInput = reinterpret_cast<const uint8_t*>(_blob.value().data());
+    // The blob may be a read-only view tensor (e.g. when imported from an ov::Tensor), use the const accessor
+    blobDesc.pInput = reinterpret_cast<const uint8_t*>(std::as_const(_blob.value()).data());
     blobDesc.inputSize = _blob.value().get_byte_size();
 
     if (npuVMRuntimeGetAPIVersion(&_apiVersion) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
