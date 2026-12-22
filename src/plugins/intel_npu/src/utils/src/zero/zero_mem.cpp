@@ -50,13 +50,22 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
     }
 
     ze_host_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, zero_memory_flag};
-    THROW_ON_FAIL_FOR_LEVELZERO("zeMemAllocHost",
-                                zeMemAllocHost(_init_structs->getContext(), &desc, _size, alignment, &_ptr),
-                                ". Requested allocation size: ",
-                                _size,
-                                " bytes, alignment: ",
-                                alignment,
-                                " bytes");
+    const ze_result_t result = zeMemAllocHost(_init_structs->getContext(), &desc, _size, alignment, &_ptr);
+    if (ZE_RESULT_SUCCESS != result) {
+        OPENVINO_THROW("L0 zeMemAllocHost result: ",
+                       ze_result_to_string(result),
+                       ", code 0x",
+                       std::hex,
+                       uint64_t(result),
+                       std::dec,
+                       " - ",
+                       ze_result_to_description(result),
+                       ". Requested allocation size: ",
+                       _size,
+                       " bytes, alignment: ",
+                       alignment,
+                       " bytes");
+    }
 
     _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the allocated memory");

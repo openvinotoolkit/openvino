@@ -43,10 +43,7 @@ namespace zeroUtils {
         }                                                                                   \
     }
 
-// "..." may carry additional context (e.g. a requested allocation size) appended to the exception message via
-// the "<<" stream-insertion operator. It is empty for most call sites, in which case the trailing comma is
-// dropped by the "##__VA_ARGS__" GNU extension.
-#define THROW_ON_FAIL_FOR_LEVELZERO(step, result, ...)                \
+#define THROW_ON_FAIL_FOR_LEVELZERO(step, result)                     \
     {                                                                 \
         ze_result_t ret = (result);                                   \
         if (ZE_RESULT_SUCCESS != ret) {                               \
@@ -57,10 +54,8 @@ namespace zeroUtils {
                            ", code 0x",                               \
                            std::hex,                                  \
                            uint64_t(ret),                             \
-                           std::dec,                                  \
                            " - ",                                     \
-                           intel_npu::ze_result_to_description(ret),  \
-                           ##__VA_ARGS__);                             \
+                           intel_npu::ze_result_to_description(ret)); \
         }                                                             \
     }
 
