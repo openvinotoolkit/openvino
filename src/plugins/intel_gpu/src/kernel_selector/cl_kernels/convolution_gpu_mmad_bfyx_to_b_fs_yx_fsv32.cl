@@ -168,9 +168,11 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
                     const int x_chunk = x_wg_start + sg*SLM_CHUNK_SIZE + c;
                     bool x_cross_fm = x_chunk + lid < 0 || x_chunk + lid >= INPUT0_SIZE_X;
 
-                    // SLM_CHUNK_SIZE may not be a multiple of SUB_GROUP_SIZE: do not write into the next line
+#if SLM_TAIL == 0 && SLM_CHUNK_SIZE % SUB_GROUP_SIZE != 0
+                    // Do not write past the end of the line
                     if (sg*SLM_CHUNK_SIZE + c + lid >= SLM_LINE_SIZE)
                         continue;
+#endif
                     if (!x_cross_fm) {
                     #if INPUT0_LAYOUT_BFYX || INPUT0_LAYOUT_BFZYX
                         MAKE_VECTOR_TYPE(INPUT0_TYPE, ISV) src = 0;
