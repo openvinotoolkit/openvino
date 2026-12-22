@@ -36,29 +36,40 @@ TEST(ExecutorManagerTests, returnTheSameExecutorForTheSameDevice) {
     ASSERT_EQ(2, executorMgr->get_executors_number());
 }
 
-TEST(ExecutorManagerTests, idleExecutorReuseRespectsCpuNumaBinding) {
-    auto executorMgr = ov::threading::executor_manager();
-    executorMgr->clear();
-    auto make_config = [](bool numa_binding) {
-        return ov::threading::IStreamsExecutor::Config{"CPUStreamsExecutor",
-                                                       1,
-                                                       1,
-                                                       ov::hint::SchedulingCoreType::ANY_CORE,
-                                                       false,
-                                                       false,
-                                                       true,
-                                                       {},
-                                                       {},
-                                                       true,
-                                                       numa_binding};
-    };
-    auto bound = executorMgr->get_idle_cpu_streams_executor(make_config(true));
-    auto unbound = executorMgr->get_idle_cpu_streams_executor(make_config(false));
-    ASSERT_NE(bound, unbound);
+namespace {
+ov::threading::IStreamsExecutor::Config make_config(bool numa_binding) {
+    return ov::threading::IStreamsExecutor::Config{"CPUStreamsExecutor",
+                                                   1,
+                                                   1,
+                                                   ov::hint::SchedulingCoreType::ANY_CORE,
+                                                   false,
+                                                   false,
+                                                   true,
+                                                   {},
+                                                   {},
+                                                   true,
+                                                   numa_binding};
+}
+}  // namespace
 
-    executorMgr->clear();
-    auto unboundFirst = executorMgr->get_idle_cpu_streams_executor(make_config(false));
-    auto boundSecond = executorMgr->get_idle_cpu_streams_executor(make_config(true));
-    ASSERT_NE(unboundFirst, boundSecond);
-    executorMgr->clear();
+TEST(ExecutorManagerTests, namedExecutorIsSharedAcrossNumaBindingPolicies) {
+    auto manager = ov::threading::executor_manager();
+    for (bool first_binding : {false, true}) {
+        manager->clear();
+        auto first = manager->get_executor("CPU", make_config(first_binding));
+        EXPECT_EQ(first, manager->get_executor("CPU", make_config(!first_binding)));
+    }
+}
+
+TEST(ExecutorManagerTests, idleExecutorReuseRespectsCpuNumaBinding) {
+    auto manager = ov::threading::executor_manager();
+    for (bool first_binding : {false, true}) {
+        manager->clear();
+        std::weak_ptr<ov::threading::IStreamsExecutor> first =
+            manager->get_idle_cpu_streams_executor(make_config(first_binding));
+        auto different = manager->get_idle_cpu_streams_executor(make_config(!first_binding));
+        EXPECT_NE(first.lock(), different);
+        auto same = manager->get_idle_cpu_streams_executor(make_config(first_binding));
+        EXPECT_EQ(first.lock(), same);
+    }
 }

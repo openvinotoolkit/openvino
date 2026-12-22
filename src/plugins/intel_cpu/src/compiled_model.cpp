@@ -97,7 +97,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     const bool cpu_numa_binding = m_cfg.streamExecutorConfig.get_cpu_numa_binding();
     IStreamsExecutor::Config executor_config;
     if (m_cfg.exclusiveAsyncRequests) {
-        // special case when all InferRequests are muxed into a single queue
+        // The queue serializes inference while each model retains its own stream policy.
         IStreamsExecutor::Config exclusive_config{"CPU",
                                                   1,
                                                   0,
@@ -109,7 +109,24 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                                                   {},
                                                   true,
                                                   cpu_numa_binding};
-        m_task_executor = m_plugin->get_executor_manager()->get_executor("CPU", exclusive_config);
+        m_task_executor = m_plugin->get_executor_manager()->get_idle_cpu_streams_executor(exclusive_config);
+        // Sub-model requests run under their parent's exclusive request. Putting
+        // them on the same queue would deadlock when the parent waits for them.
+        if (!m_sub_memory_manager) {
+            IStreamsExecutor::Config queue_config{"CPUExclusiveQueue",
+                                                  1,
+                                                  1,
+                                                  ov::hint::SchedulingCoreType::ANY_CORE,
+                                                  false,
+                                                  false,
+                                                  true,
+                                                  {},
+                                                  {},
+                                                  true,
+                                                  false};
+            m_exclusive_executor =
+                m_plugin->get_executor_manager()->get_executor("CPUExclusiveQueue", queue_config);
+        }
     } else {
         executor_config = m_cfg.numSubStreams > 0 ? IStreamsExecutor::Config{"CPUMainStreamExecutor",
                                                                              1,
@@ -264,7 +281,8 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
         std::make_shared<AsyncInferRequest>(std::static_pointer_cast<SyncInferRequest>(internal_request),
                                             get_task_executor(),
                                             get_callback_executor(),
-                                            m_optimized_single_stream);
+                                            m_optimized_single_stream,
+                                            m_exclusive_executor);
     if (m_has_sub_compiled_models) {
         std::vector<std::shared_ptr<IAsyncInferRequest>> requests;
         requests.reserve(m_sub_compiled_models.size());

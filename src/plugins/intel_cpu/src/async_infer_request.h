@@ -21,7 +21,8 @@ public:
     AsyncInferRequest(const std::shared_ptr<IInferRequest>& request,
                       const std::shared_ptr<ov::threading::ITaskExecutor>& task_executor,
                       const std::shared_ptr<ov::threading::ITaskExecutor>& callback_executor,
-                      bool is_optimized_single_stream = false);
+                      bool is_optimized_single_stream = false,
+                      const std::shared_ptr<ov::threading::ITaskExecutor>& exclusive_executor = nullptr);
     ~AsyncInferRequest() override;
 
     void infer() override;

@@ -43,7 +43,6 @@ private:
     void reset_tbb();
 
     std::unordered_map<std::string, std::shared_ptr<ov::threading::ITaskExecutor>> executors;
-    std::unordered_map<std::string, ov::threading::IStreamsExecutor::Config> executorConfigs;
     std::vector<std::pair<ov::threading::IStreamsExecutor::Config, std::shared_ptr<ov::threading::IStreamsExecutor>>>
         cpuStreamsExecutors;
     mutable std::mutex streamExecutorMutex;
@@ -126,15 +125,11 @@ std::shared_ptr<ov::threading::ITaskExecutor> ExecutorManagerImpl::get_executor(
     std::lock_guard<std::mutex> guard(taskExecutorMutex);
     auto foundEntry = executors.find(id);
     if (foundEntry != executors.end()) {
-        auto configIt = executorConfigs.find(id);
-        if (configIt == executorConfigs.end() || configIt->second == config) {
-            return foundEntry->second;
-        }
+        return foundEntry->second;
     }
     auto newExec = std::make_shared<ov::threading::CPUStreamsExecutor>(config);
     tbbThreadsCreated = true;
     executors[id] = newExec;
-    executorConfigs[id] = config;
     return newExec;
 }
 
@@ -171,11 +166,9 @@ void ExecutorManagerImpl::clear(const std::string& id) {
     std::lock_guard<std::mutex> task_guard(taskExecutorMutex);
     if (id.empty()) {
         executors.clear();
-        executorConfigs.clear();
         cpuStreamsExecutors.clear();
     } else {
         executors.erase(id);
-        executorConfigs.erase(id);
         cpuStreamsExecutors.erase(std::remove_if(cpuStreamsExecutors.begin(),
                                                  cpuStreamsExecutors.end(),
                                                  [&](std::pair<ov::threading::IStreamsExecutor::Config,
