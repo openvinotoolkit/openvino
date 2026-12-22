@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cstdint>
+
 #include "openvino/core/visibility.hpp"
+#include "openvino/runtime/internal_properties.hpp"
+#include "openvino/runtime/iplugin.hpp"
+#include "openvino/util/shared_object.hpp"
 #include "ov_test.hpp"
 #include "test_model_repo.hpp"
 
@@ -745,6 +750,189 @@ TEST_P(ov_core_test, ov_core_compile_model_props_with_encryption) {
     ov_model_free(model);
     ov_core_free(core);
 }
+
+// The value of ov_property_key_weights_handle_provider is converted by key, both in the variadic and _props API.
+TEST_P(ov_core_test, ov_core_compile_model_rejects_weights_handle_provider_without_open) {
+    auto device_name = GetParam();
+    ov_core_t* core = nullptr;
+    ov_model_t* model = nullptr;
+    EXPECT_STREQ(ov_property_key_weights_handle_provider, "WEIGHTS_HANDLE_PROVIDER");
+
+    OV_EXPECT_OK(ov_core_create(&core));
+    EXPECT_NE(nullptr, core);
+    OV_EXPECT_OK(ov_core_read_model(core, xml_file_name.c_str(), nullptr, &model));
+    EXPECT_NE(nullptr, model);
+
+    ov_file_handle_provider_t provider{nullptr, nullptr};
+    ov_compiled_model_t* compiled_model = nullptr;
+    ov_property_t props[] = {
+        {ov_property_key_weights_handle_provider, &provider},
+    };
+    OV_EXPECT_NOT_OK(ov_core_compile_model_props(core, model, device_name.c_str(), 1, props, &compiled_model));
+    const char* err_msg = ov_get_last_err_msg();
+    ASSERT_NE(nullptr, err_msg);
+    EXPECT_NE(std::string(err_msg).find("non-null open"), std::string::npos) << err_msg;
+    ov_free(err_msg);
+
+    OV_EXPECT_NOT_OK(ov_core_compile_model(core,
+                                           model,
+                                           device_name.c_str(),
+                                           2,
+                                           &compiled_model,
+                                           ov_property_key_weights_handle_provider,
+                                           &provider));
+    err_msg = ov_get_last_err_msg();
+    ASSERT_NE(nullptr, err_msg);
+    EXPECT_NE(std::string(err_msg).find("non-null open"), std::string::npos) << err_msg;
+    ov_free(err_msg);
+
+    ov_model_free(model);
+    ov_core_free(core);
+}
+
+#ifndef OPENVINO_STATIC_LIBRARY
+// Records the weights handle providers the core hands over, so no device supporting the property is needed
+class WeightsHandleProviderRecorder : public ov::IPlugin {
+public:
+    void set_property(const ov::AnyMap& properties) override {
+        if (const auto it = properties.find(ov::weights_handle_provider.name()); it != properties.end()) {
+            set_property_provider = it->second.as<ov::FileHandleProvider>();
+        }
+    }
+
+    ov::Any get_property(const std::string& name, const ov::AnyMap&) const override {
+        if (name == ov::supported_properties.name()) {
+            return std::vector<ov::PropertyName>{{ov::weights_handle_provider.name(), ov::PropertyMutability::WO}};
+        }
+        if (name == ov::internal::supported_properties.name()) {
+            return std::vector<ov::PropertyName>{};
+        }
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    std::shared_ptr<ov::ICompiledModel> compile_model(const std::shared_ptr<const ov::Model>&,
+                                                      const ov::AnyMap& properties) const override {
+        if (const auto it = properties.find(ov::weights_handle_provider.name()); it != properties.end()) {
+            compile_model_provider = it->second.as<ov::FileHandleProvider>();
+        }
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    std::shared_ptr<ov::ICompiledModel> compile_model(const std::shared_ptr<const ov::Model>&,
+                                                      const ov::AnyMap&,
+                                                      const ov::SoPtr<ov::IRemoteContext>&) const override {
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    ov::SoPtr<ov::IRemoteContext> create_context(const ov::AnyMap&) const override {
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    ov::SoPtr<ov::IRemoteContext> get_default_context(const ov::AnyMap&) const override {
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    std::shared_ptr<ov::ICompiledModel> import_model(std::istream&, const ov::AnyMap&) const override {
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    std::shared_ptr<ov::ICompiledModel> import_model(std::istream&,
+                                                     const ov::SoPtr<ov::IRemoteContext>&,
+                                                     const ov::AnyMap&) const override {
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    std::shared_ptr<ov::ICompiledModel> import_model(const ov::Tensor&, const ov::AnyMap&) const override {
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    std::shared_ptr<ov::ICompiledModel> import_model(const ov::Tensor&,
+                                                     const ov::SoPtr<ov::IRemoteContext>&,
+                                                     const ov::AnyMap&) const override {
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    ov::SupportedOpsMap query_model(const std::shared_ptr<const ov::Model>&, const ov::AnyMap&) const override {
+        OPENVINO_NOT_IMPLEMENTED;
+    }
+
+    ov::FileHandleProvider set_property_provider;
+    mutable ov::FileHandleProvider compile_model_provider;
+};
+
+// mock_engine keeps a raw pointer to the injected plugin, so it must be dropped whatever the test outcome
+class InjectedMockPlugin {
+public:
+    explicit InjectedMockPlugin(ov::IPlugin& plugin)
+        : m_so(ov::util::load_shared_object(ov::test::utils::get_mock_engine_path())) {
+        ov::test::utils::make_std_function<void(ov::IPlugin*)>(m_so, "InjectPlugin")(&plugin);
+    }
+    InjectedMockPlugin(const InjectedMockPlugin&) = delete;
+    InjectedMockPlugin& operator=(const InjectedMockPlugin&) = delete;
+    ~InjectedMockPlugin() {
+        ov::test::utils::make_std_function<void()>(m_so, "ClearTargets")();
+    }
+
+private:
+    std::shared_ptr<void> m_so;
+};
+
+struct CFileHandleProviderState {
+    int calls = 0;
+    ov_file_handle_t handle{};
+};
+
+ov_file_handle_t fake_file_handle(int value) {
+#    ifdef _WIN32
+    return reinterpret_cast<ov_file_handle_t>(static_cast<std::intptr_t>(value));
+#    else
+    return value;
+#    endif
+}
+
+ov_file_handle_t open_fake_file_handle(void* user_data) {
+    auto* state = static_cast<CFileHandleProviderState*>(user_data);
+    ++state->calls;
+    return state->handle;
+}
+
+TEST_P(ov_core_test, ov_core_weights_handle_provider_reaches_plugin) {
+    WeightsHandleProviderRecorder recorder;
+    const InjectedMockPlugin injected(recorder);
+
+    const std::string plugins_xml = TestDataHelpers::generate_test_xml_file();
+    ov_core_t* core = nullptr;
+    OV_EXPECT_OK(ov_core_create_with_config(plugins_xml.c_str(), &core));
+    ASSERT_NE(nullptr, core);
+    ov_model_t* model = nullptr;
+    OV_EXPECT_OK(ov_core_read_model(core, xml_file_name.c_str(), nullptr, &model));
+
+    CFileHandleProviderState set_property_state{0, fake_file_handle(41)};
+    CFileHandleProviderState compile_state{0, fake_file_handle(42)};
+    {
+        // The structs go out of scope before the providers are called: the library must copy them
+        ov_file_handle_provider_t set_property_provider{open_fake_file_handle, &set_property_state};
+        OV_EXPECT_OK(
+            ov_core_set_property(core, "CUSTOM", ov_property_key_weights_handle_provider, &set_property_provider));
+
+        ov_file_handle_provider_t compile_provider{open_fake_file_handle, &compile_state};
+        ov_property_t props[] = {{ov_property_key_weights_handle_provider, &compile_provider}};
+        ov_compiled_model_t* compiled_model = nullptr;
+        // The recorder rejects the compilation after it has recorded the provider
+        OV_EXPECT_NOT_OK(ov_core_compile_model_props(core, model, "CUSTOM", 1, props, &compiled_model));
+    }
+    ov_model_free(model);
+    ov_core_free(core);
+    TestDataHelpers::delete_test_xml_file();
+
+    ASSERT_TRUE(recorder.set_property_provider);
+    EXPECT_EQ(recorder.set_property_provider(), fake_file_handle(41));
+    EXPECT_EQ(set_property_state.calls, 1);
+    ASSERT_TRUE(recorder.compile_model_provider);
+    EXPECT_EQ(recorder.compile_model_provider(), fake_file_handle(42));
+    EXPECT_EQ(compile_state.calls, 1);
+}
+#endif
 
 TEST_P(ov_core_test, ov_core_get_versions_by_device_name) {
     auto device_name = GetParam();

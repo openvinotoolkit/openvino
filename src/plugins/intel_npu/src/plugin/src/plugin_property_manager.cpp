@@ -816,6 +816,14 @@ void PluginPropertyManager::registerProperties() {
             OPENVINO_THROW("Property '", ov::hint::model.name(),"' can only be provided when importing a compiled model, it cannot be set otherwise");
         }
     );
+    register_property(ov::weights_handle_provider.name(), true, ov::PropertyMutability::WO, alwaysSupported,
+        [](const ov::AnyMap&) -> ov::Any {
+            return ov::Any{};
+        },
+        [](const ov::Any&) {
+            OPENVINO_THROW("Property '", ov::weights_handle_provider.name(),"' can only be provided when importing a compiled model, it cannot be set otherwise");
+        }
+    );
     register_property(ov::supported_properties.name(), true, ov::PropertyMutability::RO, alwaysSupported, [this](const ov::AnyMap& arguments) {
         // Resolve the compiler type once, so the support predicates don't resolve it again for every property.
         auto resolvedArguments = arguments;

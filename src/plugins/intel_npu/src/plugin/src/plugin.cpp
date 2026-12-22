@@ -16,6 +16,7 @@
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "intel_npu/config/options.hpp"
+#include "intel_npu/npuw_private_properties.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/vcl/vcl_api.hpp"
 #include "npuw/compiled_model.hpp"
@@ -75,7 +76,7 @@ std::shared_ptr<ov::ICompiledModel> import_model_npuw(std::istream& stream,
 
     // Drop NPUW properties if there are any
     for (auto it = properties.begin(); it != properties.end();) {
-        if (it->first.find("NPUW") != it->first.npos) {
+        if (it->first.find("NPUW") != it->first.npos || it->first == ov::weights_handle_provider.name()) {
             it = properties.erase(it);
         } else {
             ++it;
@@ -274,6 +275,11 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     // activate the NPUW path
     auto useNpuwKey = ov::intel_npu::use_npuw.name();
     ov::AnyMap localProperties = properties;
+    // Used only on import; must be neither forwarded nor stored in the blob
+    localProperties.erase(ov::weights_handle_provider.name());
+    OPENVINO_SUPPRESS_DEPRECATED_START
+    localProperties.erase(ov::intel_npu::npuw::weights_handle_provider.name());
+    OPENVINO_SUPPRESS_DEPRECATED_END
     if (localProperties.count(useNpuwKey)) {
         if (localProperties.at(useNpuwKey).as<bool>() == true) {
             return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), localProperties);
@@ -668,6 +674,10 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     update_global_properties(properties);
 
     auto localProperties = properties;
+    localProperties.erase(ov::weights_handle_provider.name());
+    OPENVINO_SUPPRESS_DEPRECATED_START
+    localProperties.erase(ov::intel_npu::npuw::weights_handle_provider.name());
+    OPENVINO_SUPPRESS_DEPRECATED_END
 
     std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
     std::shared_ptr<IEngineDevice> device = utils::getDeviceById(_backend, deviceId);

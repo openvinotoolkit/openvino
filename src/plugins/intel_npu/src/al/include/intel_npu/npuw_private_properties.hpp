@@ -5,6 +5,7 @@
 #pragma once
 
 #include "intel_npu/config/npuw.hpp"
+#include "openvino/core/deprecated.hpp"
 #include "openvino/runtime/file_handle.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 
@@ -20,6 +21,8 @@ inline constexpr NPUWProperty<Option> npuw_property{::intel_npu::NPUWOptionMeta<
 
 namespace ov::intel_npu::npuw {
 
+OPENVINO_DEPRECATED("NPUW_WEIGHTS_HANDLE_PROVIDER is deprecated and will be removed. "
+                    "Use ov::weights_handle_provider instead.")
 inline constexpr ov::Property<ov::FileHandleProvider> weights_handle_provider{"NPUW_WEIGHTS_HANDLE_PROVIDER"};
 
 }  // namespace ov::intel_npu::npuw

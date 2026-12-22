@@ -157,10 +157,9 @@ std::vector<Case> make_cases() {
         numeric_case<::intel_npu::NPUW_LLM_PREFIX_CACHING_BLOCK_SIZE>("NPUW_LLM_PREFIX_CACHING_BLOCK_SIZE",
                                                                       "128",
                                                                       uint64_t{128}),
-        numeric_case<::intel_npu::NPUW_LLM_PREFIX_CACHING_MAX_NUM_BLOCKS>(
-            "NPUW_LLM_PREFIX_CACHING_MAX_NUM_BLOCKS",
-            "32",
-            uint64_t{32}),
+        numeric_case<::intel_npu::NPUW_LLM_PREFIX_CACHING_MAX_NUM_BLOCKS>("NPUW_LLM_PREFIX_CACHING_MAX_NUM_BLOCKS",
+                                                                          "32",
+                                                                          uint64_t{32}),
         bool_case<::intel_npu::NPUW_LLM_ENABLE_CONTINUOUS_PREFILL>("NPUW_LLM_ENABLE_CONTINUOUS_PREFILL", "NO", false),
         enum_case<::intel_npu::NPUW_LLM_PREFILL_HINT>("NPUW_LLM_PREFILL_HINT", "STATIC", "STATIC"),
         enum_case<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>("NPUW_LLM_PREFILL_ATTENTION_HINT",
@@ -177,14 +176,15 @@ std::vector<Case> make_cases() {
         bool_case<::intel_npu::NPUW_TEXT_EMBED>("NPUW_TEXT_EMBED", "YES", true),
         bool_case<::intel_npu::NPUW_KOKORO>("NPUW_KOKORO", "YES", true),
         numeric_case<::intel_npu::NPUW_KOKORO_BLOCK_SIZE>("NPUW_KOKORO_BLOCK_SIZE", "256", uint64_t{256}),
-        numeric_case<::intel_npu::NPUW_KOKORO_OVERLAP_SIZE>("NPUW_KOKORO_OVERLAP_SIZE", "32", uint64_t{32}),
-        {"NPUW_WEIGHTS_HANDLE_PROVIDER",
-         {},
-         [](const ::intel_npu::Config&) {
-             EXPECT_EQ(std::string(ov::intel_npu::npuw::weights_handle_provider.name()),
-                       "NPUW_WEIGHTS_HANDLE_PROVIDER");
-         }},
-    };
+        numeric_case<::intel_npu::NPUW_KOKORO_OVERLAP_SIZE>("NPUW_KOKORO_OVERLAP_SIZE", "32", uint64_t{32})};
+
+    // Not an option: pins the string key of the deprecated alias
+    OPENVINO_SUPPRESS_DEPRECATED_START
+    cases.push_back({"NPUW_WEIGHTS_HANDLE_PROVIDER", {}, [](const ::intel_npu::Config&) {
+                         EXPECT_EQ(std::string(ov::intel_npu::npuw::weights_handle_provider.name()),
+                                   "NPUW_WEIGHTS_HANDLE_PROVIDER");
+                     }});
+    OPENVINO_SUPPRESS_DEPRECATED_END
 
 #ifdef NPU_PLUGIN_DEVELOPER_BUILD
     cases.push_back(bool_case<::intel_npu::NPUW_DUMP_FULL>("NPUW_DUMP_FULL", "YES", true));

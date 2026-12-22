@@ -4,16 +4,32 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 
+#include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/file_utils.hpp"
 #include "compiled_model.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
+#include "intel_npu/npuw_private_properties.hpp"
 #include "model_builder.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/util/codec_xor.hpp"
 #include "orc.hpp"
 #include "serialization.hpp"
+
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#else
+#    include <unistd.h>
+#endif
 
 using ov::test::npuw::ModelBuilder;
 
@@ -300,6 +316,122 @@ TEST_P(ImportNonLLMWAIBlobTestNPUW, CacheModeOptimizeSizeNoModelPtrEnsureCompati
     EXPECT_THROW(compiled.export_model(blob), ov::Exception);
 }
 
+// The weights come from a real IR file, so the weightless offsets point into it.
+class ImportNonLLMWeightsHandleProviderTestNPUW : public ImportNonLLMBlobTestNPUW {
+public:
+    void SetUp() override {
+        ImportNonLLMBlobTestNPUW::SetUp();
+        m_dir = std::filesystem::temp_directory_path() /
+                (ov::test::utils::generateTestFilePrefix() + "_npuw_weights_handle_provider");
+        std::filesystem::create_directories(m_dir);
+        m_bin = m_dir / "model.bin";
+        const auto xml = m_dir / "model.xml";
+        ov::serialize(m_ov_model, xml.string(), m_bin.string());
+        m_ov_model = m_core.read_model(xml.string(), m_bin.string());
+
+        const ov::AnyMap wai_props = GetParam();
+        m_props.insert(wai_props.begin(), wai_props.end());
+        m_props["CACHE_MODE"] = "OPTIMIZE_SIZE";
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove_all(m_dir, ec);
+    }
+
+protected:
+    static ov::FileHandle open_at(const std::filesystem::path& path, std::int64_t offset) {
+        const auto handle = ov::test::utils::open_ro_file(path);
+#ifdef _WIN32
+        LARGE_INTEGER position;
+        position.QuadPart = offset;
+        OPENVINO_ASSERT(::SetFilePointerEx(handle, position, nullptr, FILE_BEGIN), "Cannot seek ", path);
+#else
+        OPENVINO_ASSERT(::lseek(handle, offset, SEEK_SET) == offset, "Cannot seek ", path);
+#endif
+        return handle;
+    }
+
+    ov::FileHandleProvider make_provider(const std::filesystem::path& path, std::int64_t offset = 0) {
+        return [path, offset, calls = m_provider_calls] {
+            ++*calls;
+            return open_at(path, offset);
+        };
+    }
+
+    std::filesystem::path m_dir;
+    std::filesystem::path m_bin;
+    std::shared_ptr<std::atomic<int>> m_provider_calls = std::make_shared<std::atomic<int>>(0);
+};
+
+TEST_P(ImportNonLLMWeightsHandleProviderTestNPUW, ImportWithHandleProviderOnly) {
+    auto compile_props = m_props;
+    // Ignored on compile: neither forwarded to the submodels nor stored in the blob
+    compile_props[ov::weights_handle_provider.name()] = make_provider(m_bin);
+    auto compiled = m_core.compile_model(m_ov_model, "NPU", compile_props);
+    auto compiled_outputs = infer_outputs(compiled);
+    EXPECT_EQ(*m_provider_calls, 0);
+
+    std::stringstream blob;
+    compiled.export_model(blob);
+    EXPECT_TRUE(ov::npuw::orc::is_orc(blob).has_value());
+
+    auto import_props = m_props;
+    import_props[ov::weights_handle_provider.name()] = make_provider(m_bin);
+    auto imported = m_core.import_model(blob, "NPU", import_props);
+    auto imported_outputs = infer_outputs(imported);
+    expect_outputs_equal(compiled_outputs, imported_outputs);
+    EXPECT_GT(*m_provider_calls, 0);
+}
+
+TEST_P(ImportNonLLMWeightsHandleProviderTestNPUW, ImportWithDeprecatedHandleProviderKey) {
+    OPENVINO_SUPPRESS_DEPRECATED_START
+    const auto deprecated_key = ov::intel_npu::npuw::weights_handle_provider.name();
+    OPENVINO_SUPPRESS_DEPRECATED_END
+    auto compile_props = m_props;
+    compile_props[deprecated_key] = make_provider(m_bin);
+    auto compiled = m_core.compile_model(m_ov_model, "NPU", compile_props);
+    auto compiled_outputs = infer_outputs(compiled);
+    EXPECT_EQ(*m_provider_calls, 0);
+
+    std::stringstream blob;
+    compiled.export_model(blob);
+
+    auto import_props = m_props;
+    import_props[deprecated_key] = make_provider(m_bin);
+    auto imported = m_core.import_model(blob, "NPU", import_props);
+    auto imported_outputs = infer_outputs(imported);
+    expect_outputs_equal(compiled_outputs, imported_outputs);
+    EXPECT_GT(*m_provider_calls, 0);
+}
+
+TEST_P(ImportNonLLMWeightsHandleProviderTestNPUW, HandlePositionMarksWeightsAndWinsOverWeightsPath) {
+    auto compiled = m_core.compile_model(m_ov_model, "NPU", m_props);
+    auto compiled_outputs = infer_outputs(compiled);
+
+    std::stringstream blob;
+    compiled.export_model(blob);
+
+    // The weights are embedded in a larger file, after a prefix the handle position skips
+    constexpr std::int64_t prefix_size = 64;
+    const auto embedded = m_dir / "embedded.data";
+    {
+        std::ofstream out(embedded, std::ios::binary);
+        const std::string prefix(prefix_size, '\xCC');
+        out.write(prefix.data(), prefix.size());
+        std::ifstream in(m_bin, std::ios::binary);
+        out << in.rdbuf();
+    }
+
+    auto import_props = m_props;
+    import_props[ov::weights_path.name()] = (m_dir / "does_not_exist.bin").string();
+    import_props[ov::weights_handle_provider.name()] = make_provider(embedded, prefix_size);
+    auto imported = m_core.import_model(blob, "NPU", import_props);
+    auto imported_outputs = infer_outputs(imported);
+    expect_outputs_equal(compiled_outputs, imported_outputs);
+    EXPECT_GT(*m_provider_calls, 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(Only_NPU_USE_NPUW, ImportNonLLMBlobTestNPUW, testing::Values(ov::AnyMap{}));
 INSTANTIATE_TEST_SUITE_P(NPUW_FOLD, ImportNonLLMBlobTestNPUW, testing::Values(ov::AnyMap{{"NPUW_FOLD", "YES"}}));
 INSTANTIATE_TEST_SUITE_P(NPUW_CWAI, ImportNonLLMBlobTestNPUW, testing::Values(ov::AnyMap{{"NPUW_CWAI", "YES"}}));
@@ -309,4 +441,7 @@ INSTANTIATE_TEST_SUITE_P(NPUW_NON_WAI,
                          testing::Values(ov::AnyMap{}, ov::AnyMap{{"NPUW_FUNCALL_FOR_ALL", "YES"}}));
 INSTANTIATE_TEST_SUITE_P(NPUW_WAI,
                          ImportNonLLMWAIBlobTestNPUW,
+                         testing::Values(ov::AnyMap{{"NPUW_FOLD", "YES"}}, ov::AnyMap{{"NPUW_CWAI", "YES"}}));
+INSTANTIATE_TEST_SUITE_P(NPUW_WAI,
+                         ImportNonLLMWeightsHandleProviderTestNPUW,
                          testing::Values(ov::AnyMap{{"NPUW_FOLD", "YES"}}, ov::AnyMap{{"NPUW_CWAI", "YES"}}));
