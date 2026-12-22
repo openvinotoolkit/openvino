@@ -25,7 +25,6 @@
 
 namespace intel_npu {
 
-namespace {
 IODescriptor convertVMIODescriptor(const uint32_t indexUsedByDriver,
                                    const bool isInput,
                                    const vm::IODescriptor& vmDesc,
@@ -137,6 +136,7 @@ IODescriptor convertVMIODescriptor(const uint32_t indexUsedByDriver,
             true};
 }
 
+namespace {
 void populateRuntimeConfigChain(NpuVMRuntimeConfigChain& configChain, const Config& config) {
     configChain.append(
         NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY,

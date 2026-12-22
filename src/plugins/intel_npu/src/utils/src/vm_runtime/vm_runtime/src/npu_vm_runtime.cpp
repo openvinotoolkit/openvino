@@ -45,9 +45,8 @@ using EnginePtr = std::unique_ptr<npu_vm_engine, EngineDeleter>;
 struct _npu_vm_runtime_handle_t {
     intel_npu::vm::NetworkMetadata metadata;
     npu_vm_module* module{};
-    // Level Zero holder and internally managed command queues.
-    // A command queue is created when npuVMRuntimeCreateExecutionContext2 is called with
-    // a null command queue.
+    // Level Zero holder bound on the first successful npuVMRuntimeCreateExecutionContext2 call,
+    // together with any internally managed command queues created for that holder.
     std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs;
     npu_vm_command_queue_desc commandQueueDesc{};
     std::shared_ptr<intel_npu::CommandQueue> commandQueue;
@@ -99,7 +98,6 @@ npu_vm_runtime_result_t configCmdQueue(npu_vm_runtime_handle_t hRuntime, const n
     }
 
     if (priority != desc.priority || workloadType != desc.workload_type) {
-        std::lock_guard<std::mutex> lock(hRuntime->mutex);
         if (priority != desc.priority) {
             auto& queue = hRuntime->commandQueues.at(static_cast<size_t>(priority));
             if (queue == nullptr) {
@@ -453,13 +451,12 @@ npuVMRuntimeDestroyExecutionContext(npu_vm_runtime_execution_context_handle_t ph
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
 npuVMRuntimeCreate2(const npu_vm_runtime_blob_desc_t* desc, const npu_vm_runtime_config_desc_t* pConfig,
                     npu_vm_runtime_handle_t* phRuntime, npu_vm_runtime_properties_t* pProperties) {
-    if (npuVMRuntimeCreate(desc, phRuntime, pProperties) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+    if (desc == nullptr || phRuntime == nullptr || pProperties == nullptr) {
+        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
     }
 
+    npu_vm_command_queue_desc cmdQueueDesc{};
     const npu_vm_runtime_config_desc_t* curConfig = pConfig;
-    auto& cmdQueueDesc = (*phRuntime)->commandQueueDesc;
-    (*phRuntime)->commandQueues.resize(MAX_COMMAND_QUEUE_PRIORITIES);
     while (curConfig) {
         switch (curConfig->type) {
         case NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY: {
@@ -484,6 +481,14 @@ npuVMRuntimeCreate2(const npu_vm_runtime_blob_desc_t* desc, const npu_vm_runtime
         }
         curConfig = curConfig->pNext;
     }
+
+    const auto createResult = npuVMRuntimeCreate(desc, phRuntime, pProperties);
+    if (createResult != NPU_VM_RUNTIME_RESULT_SUCCESS) {
+        return createResult;
+    }
+
+    (*phRuntime)->commandQueues.resize(MAX_COMMAND_QUEUE_PRIORITIES);
+    (*phRuntime)->commandQueueDesc = cmdQueueDesc;
     return NPU_VM_RUNTIME_RESULT_SUCCESS;
 }
 
@@ -496,23 +501,19 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecu
     }
 
     try {
-        std::shared_ptr<intel_npu::CommandQueue> queue = pParams->commandQueue;
-        {
-            std::lock_guard<std::mutex> lock(hRuntime->mutex);
-            if (hRuntime->initStructs == nullptr) {
-                hRuntime->initStructs = pParams->initStructs;
-            }
-            if (queue == nullptr) {
-                if (hRuntime->commandQueue == nullptr) {
-                    // Create an internal command queue if none is provided in the parameters and none is stored in the
-                    // runtime handle
-                    auto createdQueue = createCmdQueue(pParams->initStructs, hRuntime->commandQueueDesc, hRuntime);
-                    // Stores the command queue according to priority [0..2]
-                    hRuntime->commandQueues.at(static_cast<size_t>(hRuntime->commandQueueDesc.priority)) = createdQueue;
-                    hRuntime->commandQueue = std::move(createdQueue);
-                }
-                queue = hRuntime->commandQueue;
-            }
+        std::lock_guard<std::mutex> lock(hRuntime->mutex);
+        if (hRuntime->initStructs != nullptr && hRuntime->initStructs != pParams->initStructs) {
+            NPU_VM_LOG_ERROR("VM runtime handle is already bound to a different ZeroInitStructsHolder; destroy and "
+                             "recreate the runtime handle for a new device/context");
+            return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
+        }
+
+        const bool useInternalQueue = pParams->commandQueue == nullptr;
+        auto queue = useInternalQueue ? hRuntime->commandQueue : pParams->commandQueue;
+        std::shared_ptr<intel_npu::CommandQueue> createdQueue;
+        if (useInternalQueue && queue == nullptr) {
+            createdQueue = createCmdQueue(pParams->initStructs, hRuntime->commandQueueDesc, hRuntime);
+            queue = createdQueue;
         }
 
         const auto device = pParams->initStructs->getDevice();
@@ -570,10 +571,19 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecu
         module_load_params.batchMode = hRuntime->batchMode;
         module_load_params.batchSize = hRuntime->batchSize;
         module_load_params.create_execution_context_params = &executionParams;
-        module_load_params.internalCommandQueue = pParams->commandQueue == nullptr;
+        module_load_params.internalCommandQueue = useInternalQueue;
 
         if (npu_vm_load_module(engine.get(), &module_load_params, hRuntime->module) != NPU_VM_SUCCESS) {
             return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+        }
+
+        // Commit holder binding and any newly created internal queue only after context setup succeeds.
+        if (hRuntime->initStructs == nullptr) {
+            hRuntime->initStructs = pParams->initStructs;
+        }
+        if (createdQueue != nullptr) {
+            hRuntime->commandQueues.at(static_cast<size_t>(hRuntime->commandQueueDesc.priority)) = createdQueue;
+            hRuntime->commandQueue = std::move(createdQueue);
         }
 
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
@@ -595,15 +605,13 @@ npuVMRuntimeExecute2(npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execute_pa
     try {
         npu_vm_runtime_execute_params2_t execParams = *pParams;
         if (execParams.commandQueue == nullptr) {
-            if (pParams->pConfig != nullptr) {
-                // update configuration of an internal command queue
-                const auto configResult = configCmdQueue(hRuntime, pParams->pConfig);
+            std::lock_guard<std::mutex> lock(hRuntime->mutex);
+            if (execParams.pConfig != nullptr) {
+                const auto configResult = configCmdQueue(hRuntime, execParams.pConfig);
                 if (configResult != NPU_VM_RUNTIME_RESULT_SUCCESS) {
                     return configResult;
                 }
             }
-
-            std::lock_guard<std::mutex> lock(hRuntime->mutex);
             execParams.commandQueue = hRuntime->commandQueue;
         }
 

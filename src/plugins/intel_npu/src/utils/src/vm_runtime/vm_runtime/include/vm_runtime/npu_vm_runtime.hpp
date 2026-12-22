@@ -128,6 +128,7 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
 
 ///////////////////////////////////////////////////////////////////////////////
 /// @brief Destroy VM runtime instance
+/// @pre Destroy all execution contexts first. No other thread may use hRuntime during destruction.
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeDestroy(
         npu_vm_runtime_handle_t hRuntime  ///< [in][release] handle of VM runtime object to destroy
 );
@@ -176,7 +177,8 @@ npuVMRuntimeParseMemRef(npu_vm_runtime_mem_ref_handle_t hMemRef,  ///< [in] hand
                         int64_t* pDimsCount);                     ///< [out] value of tensor rank
 
 ///////////////////////////////////////////////////////////////////////////////
-/// @brief Destroy VM runtime instance
+/// @brief Destroy an execution context. Other contexts on the same runtime may keep running.
+/// @pre Wait for pending inference with npuVMRuntimeHostSync. No other thread may use this context during destruction.
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeDestroyExecutionContext(
         npu_vm_runtime_execution_context_handle_t
                 phExecutionHandle  ///< [in][release] handle of execution context object to destroy
@@ -296,6 +298,14 @@ struct npu_vm_runtime_execute_params2_t {
 
 extern "C" {
 
+///////////////////////////////////////////////////////////////////////////////
+/// @brief Create an execution context (v2.0)
+/// @details Binds hRuntime to pParams->initStructs on the first successful call;
+///          subsequent calls with a different initStructs return
+///          NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE without modifying state.
+///          Holder binding and internal queue creation commit only on success, so
+///          after failure callers may retry or destroy hRuntime. On device/context
+///          loss, destroy all execution contexts and hRuntime, then recreate hRuntime.
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecutionContext2(
         npu_vm_runtime_handle_t hRuntime,  ///< [in] handle of VM runtime object
         npu_vm_runtime_create_execution_context_params_t*
@@ -311,9 +321,10 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
 ///          its internal command list based on pConfig descriptors and stores it in
 ///          executionContext.
 ///
-///          In both paths, call npuVMRuntimeHostSync(hRuntime, pParams) to block
-///          until the inference completes. The interpreter uses pParams->executionContext
-///          to access the underlying synchronization primitive.
+/// @note Do not overlap calls on the same execution context. Wait for npuVMRuntimeHostSync to succeed
+///       before reusing the context or rebinding its queue.
+///       Different contexts on the same runtime may run concurrently with separate parameters, MemRefs
+///       and writable buffers. Do not change a queue's workload type while another context is using it.
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeExecute2(
         npu_vm_runtime_handle_t hRuntime,          ///< [in] handle of VM runtime object
         npu_vm_runtime_execute_params2_t* pParams  ///< [in] pointer to v2 execution parameters
@@ -324,7 +335,8 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
 /// @details The interpreter internally calls zeEventHostSynchronize or
 ///          zeFenceHostSynchronize depending on which primitive is stored in
 ///          pParams->executionContext. Other pParams fields are ignored by this call.
-///          Output buffers are safe to read after this returns.
+///          Read outputs only after this call succeeds.
+/// @pre Call after npuVMRuntimeExecute2 succeeds. Do not use this context concurrently.
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeHostSync(
         npu_vm_runtime_handle_t hRuntime,          ///< [in] handle of VM runtime object
         npu_vm_runtime_execute_params2_t* pParams  ///< [in] pointer to v2 execution parameters

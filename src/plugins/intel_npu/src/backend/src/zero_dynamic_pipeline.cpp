@@ -219,7 +219,7 @@ void DynamicPipeline::push() {
 
     if (commandQueueVersionChanged && commandQueueDesc.sharedCommonQueue()) {
         // The VM execution context retains shared ownership of the outgoing queue until Execute2 rebinds.
-    _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, commandQueueDesc);
+        _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, commandQueueDesc);
     }
 
     if (_runtime_config_command_queue_desc_valid) {

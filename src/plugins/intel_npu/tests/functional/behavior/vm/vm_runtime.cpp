@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <numeric>
 #include <sstream>
 #include <tuple>
@@ -752,15 +753,126 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModel_v2) {
               NPU_VM_RUNTIME_RESULT_SUCCESS);
     ASSERT_NE(executionContextHandle, nullptr);
 
-    auto execParams = buildExecParams_v2(inputArgs, outputArgs, nullptr, /*pConfig*/ nullptr, executionContextHandle);
-    EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    npu_vm_runtime_create_execution_context_params_t other{std::make_shared<intel_npu::ZeroInitStructsHolder>(),
+                                                           nullptr};
+    npu_vm_runtime_execution_context_handle_t rejected = nullptr;
+    EXPECT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &other, &rejected),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
+    EXPECT_EQ(rejected, nullptr);
+    if (rejected != nullptr) {
+        EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(rejected), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    }
+
+    npu_vm_runtime_execution_context_handle_t second = nullptr;
+    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &second),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_NE(second, nullptr);
+    ASSERT_NE(second, executionContextHandle);
+
+    std::vector<ZeroMemRef> secondInputs, secondOutputs;
+    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(handle, props, initStruct, secondInputs, secondOutputs));
+    std::vector<npu_vm_runtime_mem_ref_handle_t> secondInputArgs, secondOutputArgs;
+    extractHandles(secondInputs, secondInputArgs);
+    extractHandles(secondOutputs, secondOutputArgs);
+
+    npu_vm_runtime_config_desc_t normal{NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY,
+                                        ZE_COMMAND_QUEUE_PRIORITY_NORMAL,
+                                        nullptr};
+    npu_vm_runtime_config_desc_t low{NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY,
+                                     ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW,
+                                     nullptr};
+    auto execParams = buildExecParams_v2(inputArgs, outputArgs, nullptr, &normal, executionContextHandle);
+    auto secondParams = buildExecParams_v2(secondInputArgs, secondOutputArgs, nullptr, &low, second);
+    auto executeAndSync = [&](npu_vm_runtime_execute_params2_t& params) {
+        const auto status = fntbl.npuVMRuntimeExecute2(handle, &params);
+        return status == NPU_VM_RUNTIME_RESULT_SUCCESS ? fntbl.npuVMRuntimeHostSync(handle, &params) : status;
+    };
+
+    std::promise<void> ready;
+    auto start = ready.get_future();
+    auto worker = std::async(std::launch::async, [&] {
+        ready.set_value();
+        return executeAndSync(secondParams);
+    });
+    start.wait();
+    EXPECT_EQ(executeAndSync(execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(worker.get(), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(second), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    destroyMemRefs(secondInputArgs);
+    destroyMemRefs(secondOutputArgs);
+
+    EXPECT_EQ(executeAndSync(execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
 
     // TODO: dump output to check accuracy once more models are supported
     EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     destroyMemRefs(inputArgs);
     destroyMemRefs(outputArgs);
+}
+
+TEST_P(NPUVMRuntimeCAPITest, InvalidQueuePriorityDoesNotPublishRuntime_v2) {
+    npu_vm_runtime_version_t version{};
+    ASSERT_EQ(fntbl.npuVMRuntimeGetAPIVersion(&version), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    if (NPU_VM_RUNTIME_MAJOR_VERSION(version) < 2) {
+        GTEST_SKIP() << "Requires VM Runtime v2";
+    }
+
+    const auto* data = reinterpret_cast<const uint8_t*>(static_cast<const ov::Tensor&>(schedule).data());
+    const npu_vm_runtime_blob_desc_t desc{schedule.get_byte_size(), data};
+    const npu_vm_runtime_config_desc_t config{NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY, 3, nullptr};
+    npu_vm_runtime_properties_t props{};
+    npu_vm_runtime_handle_t runtime = nullptr;
+    EXPECT_EQ(fntbl.npuVMRuntimeCreate2(&desc, &config, &runtime, &props), NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
+    EXPECT_EQ(runtime, nullptr);
+    if (runtime != nullptr) {
+        EXPECT_EQ(fntbl.npuVMRuntimeDestroy(runtime), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    }
+}
+
+TEST_P(NPUVMRuntimeCAPITest, RecreateRuntimeAfterContextLoss_v2) {
+    npu_vm_runtime_version_t version{};
+    ASSERT_EQ(fntbl.npuVMRuntimeGetAPIVersion(&version), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    if (NPU_VM_RUNTIME_MAJOR_VERSION(version) < 2 || std::get<1>(GetParam()) == "bytecode.blob") {
+        GTEST_SKIP() << "Requires a compiled model and VM Runtime v2";
+    }
+
+    npu_vm_runtime_handle_t runtime = nullptr;
+    npu_vm_runtime_properties_t props{};
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(runtime, props));
+    auto holder = std::make_shared<intel_npu::ZeroInitStructsHolder>();
+    const intel_npu::CommandQueueDesc desc{ZE_COMMAND_QUEUE_PRIORITY_NORMAL,
+                                           std::nullopt,
+                                           std::nullopt,
+                                           0,
+                                           nullptr,
+                                           true};
+    npu_vm_runtime_create_execution_context_params_t params{
+        holder,
+        std::make_shared<intel_npu::CommandQueue>(holder->getZeroContext(), holder->getZeroDevice(), desc)};
+    const std::weak_ptr<intel_npu::CommandQueue> sharedQueue = params.commandQueue;
+    npu_vm_runtime_execution_context_handle_t context = nullptr;
+    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(runtime, &params, &context), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(context), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    params.commandQueue.reset();
+    ASSERT_TRUE(sharedQueue.expired());
+    intel_npu::ZeroInitStructsHolder::destroyContextForInstance(holder);
+    ASSERT_EQ(holder->getContext(), nullptr);
+
+    params.initStructs = std::make_shared<intel_npu::ZeroInitStructsHolder>();
+    npu_vm_runtime_execution_context_handle_t replacement = nullptr;
+    EXPECT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(runtime, &params, &replacement),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE);
+    EXPECT_EQ(replacement, nullptr);
+    if (replacement != nullptr) {
+        EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(replacement), NPU_VM_RUNTIME_RESULT_SUCCESS);
+        replacement = nullptr;
+    }
+    ASSERT_EQ(fntbl.npuVMRuntimeDestroy(runtime), NPU_VM_RUNTIME_RESULT_SUCCESS);
+
+    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(runtime, props));
+    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(runtime, &params, &replacement), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(replacement), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(runtime), NPU_VM_RUNTIME_RESULT_SUCCESS);
 }
 
 TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithSharedCmdQueue_v2) {
