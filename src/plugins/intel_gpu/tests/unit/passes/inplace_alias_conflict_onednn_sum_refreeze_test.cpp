@@ -1452,8 +1452,53 @@ refreeze_graph weights_primitive_graph(engine& eng, const std::string& kind) {
         g.forced.emplace("W", impl_desc(impl_types::onednn));
         g.forced.emplace("X", impl_desc(impl_types::ocl));
     }
+    if (kind == "fc_compressed_u4_scale_zero_point" || kind == "fc_compressed_i8_scale") {
+        // a fully connected with compressed weights (decompression scale, and a scalar decompression zero point for u4)
+        const bool is_u4 = kind == "fc_compressed_u4_scale_zero_point";
+        const layout a{kShape, data_types::f16, format::bfyx};
+        g.t = topology();
+        auto& t2 = g.t;
+        t2.add(input_layout("in1", a));
+        t2.add(input_layout("in3", a));
+        g.inputs = {{"in1", a}, {"in3", a}};
+        g.new_shape_infer = true;
+        t2.add(activation("X", input_info("in3"), activation_func::abs));
+        layout wl{ov::PartialShape{16, 16}, is_u4 ? data_types::u4 : data_types::i8, format::bfyx};
+        auto wmem = eng.allocate_memory(wl);
+        std::vector<uint8_t> wv(is_u4 ? wl.count() / 2 : wl.count());
+        for (size_t i = 0; i < wv.size(); i++) {
+            wv[i] = static_cast<uint8_t>(is_u4 ? (i * 7) % 11 : ((i * 5) % 7));
+        }
+        set_values(wmem, wv);
+        t2.add(data("wW", wmem));
+        auto smem = eng.allocate_memory(layout{ov::PartialShape{16, 1}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> sv(16);
+        for (size_t i = 0; i < sv.size(); i++) {
+            sv[i] = ov::float16(0.03125f * static_cast<float>(1 + i % 3));
+        }
+        set_values(smem, sv);
+        t2.add(data("scale", smem));
+        if (is_u4) {
+            auto zmem = eng.allocate_memory(layout{ov::PartialShape{1, 1, 1, 1}, data_types::u8, format::bfyx});
+            set_values<uint8_t>(zmem, {8});
+            t2.add(data("zp", zmem));
+            auto fc = fully_connected("W", input_info("in1"), "wW", "", "scale", "zp", data_types::f16, 2, 2);
+            fc.decompression_zero_point_scalar = 8;
+            t2.add(fc);
+        } else {
+            t2.add(fully_connected("W", input_info("in1"), "wW", "", "scale", "", data_types::f16, 2, 2));
+        }
+        g.forced.emplace("W", impl_desc(impl_types::onednn));
+        g.forced.emplace("X", impl_desc(impl_types::ocl));
+    }
     g.t.add(eltwise("S", {input_info("W"), input_info("X")}, eltwise_mode::sum));
-    g.t.add(reorder("out", input_info("S"), format::bfyx, data_types::f32));
+    if (kind.rfind("fc_", 0) == 0) {
+        // A trailing f32 reorder would fuse into the fully connected and make its destination f32, for which the sum is never chosen
+        // (the matmul adds the addend into dst in place and may split K with float atomics); an f16 activation keeps the f16 destination.
+        g.t.add(activation("out", input_info("S"), activation_func::relu));
+    } else {
+        g.t.add(reorder("out", input_info("S"), format::bfyx, data_types::f32));
+    }
     return g;
 }
 
@@ -1485,10 +1530,25 @@ void run_weights_primitive_downgrade_case(const std::string& kind) {
     auto& eng = get_test_engine();
     auto g = weights_primitive_graph(eng, kind);
     int32_t dep = -1;
+    std::string w_id = "W";
     std::shared_ptr<dnnl::memory::desc> md_before;
     bool had_wrp = false;
     auto hook = [&](program& p) {
-        auto& W = p.get_node("W");
+        // The trailing f32 reorder and the residual add fuse into a compressed fully connected, which then takes over the id of the last
+        // fused primitive; the other kinds keep W under its own id.
+        program_node* w_node = nullptr;
+        if (kind.rfind("fc_", 0) == 0) {
+            for (auto* n : p.get_processing_order()) {
+                if (n->is_type<fully_connected>()) {
+                    w_node = n;
+                }
+            }
+            ASSERT_NE(w_node, nullptr) << kind << ": no fully connected node";
+        } else {
+            w_node = &p.get_node("W");
+        }
+        w_id = w_node->id();
+        auto& W = *w_node;
         ASSERT_NE(fused_sum_op(W), nullptr) << kind << ": the sum did not fuse into W\n" << dump_flags(p);
         dep = fused_sum_op(W)->outer_dep_start_idx;
         ASSERT_TRUE(fusing::is_frozen_inplace_post_op(W, dep, eltwise_mode::sum)) << kind << ": the freeze did not choose sum\n" << dump_flags(p);
@@ -1506,7 +1566,7 @@ void run_weights_primitive_downgrade_case(const std::string& kind) {
     if (::testing::Test::HasFatalFailure()) {
         return;
     }
-    auto& W = prog->get_node("W");
+    auto& W = prog->get_node(w_id);
     EXPECT_EQ(count_inplace_entries(W), 0u) << kind;
     EXPECT_TRUE(W.get_selected_impl()->is_onednn()) << kind;
     auto wrp = std::dynamic_pointer_cast<onednn::WeightsReorderParamsOneDNN>(W.get_selected_impl()->get_weights_reorder_params());
@@ -1515,7 +1575,7 @@ void run_weights_primitive_downgrade_case(const std::string& kind) {
         EXPECT_TRUE(*wrp->_out_desc == *md_before) << kind << ": the rebuilt impl expects another weights md";
     }
     network net(prog);
-    expect_inplace_consistent(*prog, &net, "W", dep, false, /*check_can_share=*/false);
+    expect_inplace_consistent(*prog, &net, w_id, dep, false, /*check_can_share=*/false);
     // the program builder rewrites some primitives in the shared topology (a deconvolution is split), so the reference gets its own copy
     const auto g_ref = weights_primitive_graph(eng, kind);
     const auto expected = kind == "conv_int8_zero_points" ? int8_conv_with_zero_points_expected(eng) : run_reference(eng, g_ref);
@@ -1541,6 +1601,16 @@ TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_conv
 TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_deconvolution) {
     REFREEZE_SKIP_IF_NO_IMMAD();
     run_weights_primitive_downgrade_case("deconv");
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_fully_connected_compressed_u4_scale_zero_point) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("fc_compressed_u4_scale_zero_point");
+}
+
+TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_keeps_weights_md_fully_connected_compressed_i8_scale) {
+    REFREEZE_SKIP_IF_NO_IMMAD();
+    run_weights_primitive_downgrade_case("fc_compressed_i8_scale");
 }
 
 TEST(inplace_alias_conflict_onednn_sum_refreeze, downgrade_gemm) {
