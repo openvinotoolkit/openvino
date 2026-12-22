@@ -64,7 +64,8 @@ protected:
     }
 
     static bool has_effective_bias(const gemm_inst& instance) {
-        return instance.inputs_memory_count() == 3 && instance.get_typed_desc<gemm>()->beta != 0.0f;
+        const auto& primitive = instance.get_typed_desc<gemm>();
+        return primitive->input_size() == 3 && primitive->beta != 0.0f;
     }
 
     kernel_arguments_data get_arguments(const gemm_inst& instance, size_t stage) const override {
