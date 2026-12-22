@@ -17,6 +17,7 @@
 
 #include "intel_npu/config/config.hpp"
 #include "npuw/compiled_model.hpp"
+#include "npuw/util.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/icore.hpp"
 
@@ -32,7 +33,7 @@ inline bool port_has_name(const ov::Output<const ov::Node>& port, const std::str
 inline bool port_has_prefix(const ov::Output<const ov::Node>& port, const std::string& prefix) {
     const auto& names = port.get_names();
     return std::any_of(names.begin(), names.end(), [&](const std::string& n) {
-        return n.rfind(prefix, 0) == 0;
+        return ov::npuw::util::starts_with(n, prefix);
     });
 }
 

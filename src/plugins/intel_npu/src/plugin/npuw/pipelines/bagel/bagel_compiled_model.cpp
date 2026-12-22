@@ -26,7 +26,7 @@
 namespace {
 
 bool is_bagel_key(const std::string& key) {
-    return key.rfind("NPUW_BAGEL", 0) == 0;
+    return ov::npuw::util::starts_with(key, "NPUW_BAGEL");
 }
 
 std::vector<std::size_t> parse_buckets(const std::string& buckets_str, const char* option, bool allow_empty = false) {
@@ -64,23 +64,6 @@ std::size_t pick_bucket(const std::vector<std::size_t>& buckets, std::size_t n, 
     const auto it = std::lower_bound(buckets.begin(), buckets.end(), n);
     OPENVINO_ASSERT(it != buckets.end(), "NPUW_BAGEL: ", what, " ", n, " exceeds the largest bucket ", buckets.back());
     return *it;
-}
-
-bool npu_supports_compiler_dq(const std::shared_ptr<const ov::IPlugin>& plugin) {
-    if (!plugin->get_core()) {
-        return false;
-    }
-    try {
-        if (plugin->get_core()->get_property("NPU", ov::available_devices).empty()) {
-            return false;
-        }
-    } catch (const ov::Exception& ex) {
-        LOG_WARN("BagelCompiledModel: failed to query NPU devices: " << ex.what());
-        return false;
-    }
-    const auto supported =
-        plugin->get_property(ov::supported_properties.name(), ov::AnyMap{}).as<std::vector<ov::PropertyName>>();
-    return std::find(supported.begin(), supported.end(), "NPU_COMPILER_DYNAMIC_QUANTIZATION") != supported.end();
 }
 
 }  // namespace
@@ -122,7 +105,8 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
     if (m_mode == Mode::LANGUAGE_MODEL) {
         // Same choice as NPUW_LLM: with compiler DQ the i4 weights stay in the graph. DCOFF moves the
         // scale to the host and unpacks every folded layer's weights to f16 on each function call.
-        if (npu_supports_compiler_dq(plugin)) {
+        const auto npudesc = util::extract_npu_descriptor(plugin, m_inner_props);
+        if (npudesc && npudesc->compiler_dq) {
             defaults.emplace("NPUW_DQ", "YES");
             defaults.emplace("NPUW_DQ_FULL", "NO");
             defaults.emplace("NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES");

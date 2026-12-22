@@ -9,6 +9,8 @@
 #include <cstring>
 #include <vector>
 
+#include "npuw/infer_request_utils.hpp"
+#include "npuw/util.hpp"
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 
@@ -159,13 +161,7 @@ ov::npuw::BagelInferRequest::Variant& ov::npuw::BagelInferRequest::create_varian
             continue;
         }
         // Some outputs were dropped from the variant, so the rest is matched by name
-        const auto& names = m_compiled_model->outputs()[i].get_names();
-        const auto it = std::find_if(inner.begin(), inner.end(), [&](const ov::Output<const ov::Node>& p) {
-            return std::any_of(names.begin(), names.end(), [&](const std::string& name) {
-                return p.get_names().count(name) > 0;
-            });
-        });
-        variant.outputs.push_back(it == inner.end() ? std::nullopt : std::optional(*it));
+        variant.outputs.push_back(util::find_port_by_names(inner, m_compiled_model->outputs()[i].get_names()));
     }
     return m_variants.emplace(compiled._ptr.get(), std::move(variant)).first->second;
 }
@@ -290,7 +286,7 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
                         "NPUW_BAGEL: x_t and vae_position_ids must have one row per gen_index entry");
     }
     for (const auto& item : m_input_idx) {
-        if (item.first.rfind("past_key_values.", 0) == 0) {
+        if (util::starts_with(item.first, "past_key_values.")) {
             const auto tensor = ov::ISyncInferRequest::get_tensor(m_compiled_model->inputs()[item.second]);
             OPENVINO_ASSERT(tensor->get_shape()[2] == call.kv,
                             "NPUW_BAGEL: all past_key_values inputs must have length ",
@@ -402,7 +398,7 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     m_last_past.clear();
     for (const auto& item : m_input_idx) {
         const auto& name = item.first;
-        if (name.rfind("past_key_values.", 0) != 0) {
+        if (!util::starts_with(name, "past_key_values.")) {
             continue;
         }
         // The real rows are overwritten, so only the padded ones are cleared: a shorter context on the same
@@ -488,7 +484,7 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
             if (c.kv > 0) {
                 std::string past_name;
                 for (const auto& n : port.get_names()) {
-                    if (n.rfind("present.", 0) == 0) {
+                    if (util::starts_with(n, "present.")) {
                         past_name = "past_key_values." + n.substr(8);
                         break;
                     }

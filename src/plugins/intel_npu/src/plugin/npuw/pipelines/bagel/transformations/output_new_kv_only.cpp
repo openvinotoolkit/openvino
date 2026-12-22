@@ -45,7 +45,7 @@ bool OutputNewKVOnly::run_on_model(const std::shared_ptr<ov::Model>& model) {
         std::unordered_set<std::string> kept_names;
         bool suffix_matches = true;
         for (const auto& name : out.get_names()) {
-            if (name.rfind("present.", 0) == 0) {
+            if (ov::npuw::util::starts_with(name, "present.")) {
                 if (!port_has_name(past, "past_key_values." + name.substr(8))) {
                     suffix_matches = false;
                     break;
