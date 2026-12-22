@@ -407,26 +407,44 @@ void Snapshot::splitMixedPrecision() {
 }
 
 void Snapshot::splitIrregularOutputs() {
-    // Copies of a repeated block can only be folded together if they expose the same number of output layers.
+    // Copies of a repeated block can only be folded together if they expose the same output layers.
     // Some copies may expose an extra one, e.g. hidden-state taps consumed by a speculative decoding draft model.
 
     LOG_INFO("Online partitioning: executing splitIrregularOutputs pass...");
     LOG_BLOCK();
 
+    // Output layer identity within a block: metadesc + reptrack (IDs instead of pointers for a stable order).
+    using RetrackDesc = std::vector<std::size_t>;
+    using LayerDesc = std::string;
+    using OutputsDesc = std::set<std::pair<LayerDesc, RetrackDesc>>;
+
+    auto getOutputDesc = [this](const Group::GPtr& group) {
+        OutputsDesc outputs;
+        for (const auto& layer : group->getOutputs()) {
+            LayerDesc layer_desc = getMetaDesc(layer);
+            RetrackDesc reptrack_desc;
+            for (const auto& reptrack : group->getReptrack(layer)) {
+                reptrack_desc.push_back(reptrack->m_id);
+            }
+            outputs.emplace(layer_desc, reptrack_desc);
+        }
+        return outputs;
+    };
+
     for (const auto& [id, group_set] : repeating()) {
-        std::map<std::size_t, GPtrSet> noutputs_to_group;
+        std::map<OutputsDesc, GPtrSet> outputs_to_group;
         for (const auto& group : group_set) {
-            noutputs_to_group[group->getOutputs().size()].insert(group);
+            outputs_to_group[getOutputDesc(group)].insert(group);
         }
 
-        if (noutputs_to_group.size() == 1) {
+        if (outputs_to_group.size() == 1) {
             continue;
         }
 
-        for (const auto& [noutputs, group] : noutputs_to_group) {
+        for (const auto& [outputs, group] : outputs_to_group) {
             auto rep = std::make_shared<Repeated>(getNextRepId());
-            LOG_INFO("Identified irregular Outputs number, splitting a new repeated block of "
-                     << group.size() << " groups with " << noutputs << " outputs.");
+            LOG_INFO("Identified irregular Outputs, splitting a new repeated block of "
+                     << group.size() << " groups with " << outputs.size() << " outputs.");
             for (const auto& gptr : group) {
                 gptr->setRepeated(rep);
             }
