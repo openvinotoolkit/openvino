@@ -133,7 +133,7 @@ ov_property_key_cache_encryption_callbacks;
  * means only when ov_core_compile_model* loads the model from the cache, as ov_core_import_model accepts no properties.
  * See ov_file_handle_provider_t for the callback requirements. Supported only by devices that report it in
  * ov_property_key_supported_properties. NPU uses it only for models compiled through NPUW (NPU_USE_NPUW=YES, or NPUW
- * selected automatically); for other NPU compiled models it is ignored and ov_property_key_weights_path is used.
+ * selected automatically); it is ignored for other NPU compiled models.
  * @ingroup ov_property_c_api
  */
 OPENVINO_C_VAR(const char*)
