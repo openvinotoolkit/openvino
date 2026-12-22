@@ -611,7 +611,14 @@ void Partitioner::identifySubgraphs() {
                 // Note: doing so REQUIRES a Convert node to be present here
                 // to maintain graph contracts. See handling where parameter_from is called.
                 auto otype = output.get_element_type();
-                if (otype == ov::element::f32 && connect_in_f16) {
+                // The producer keeps an original model output in its own precision (no F16IC Convert),
+                // so the reading parameter must stay f32 too.
+                const auto readers = output.get_target_inputs();
+                const bool is_model_output =
+                    std::any_of(readers.begin(), readers.end(), [](const ov::Input<ov::Node>& r) {
+                        return ov::op::util::is_output(r.get_node());
+                    });
+                if (otype == ov::element::f32 && connect_in_f16 && !is_model_output) {
                     if (!is_hp_tag(output)) {
                         otype = ov::element::f16;
                         LOG_DEBUG("Found parameter  " << output << ", will be computed in fp16 precision");
