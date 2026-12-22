@@ -11,7 +11,9 @@
 #include "../patterns/gqa.hpp"
 #include "../patterns/moe.hpp"
 #include "../patterns/sdpa.hpp"
+#include "../traits.hpp"
 #include "group.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/opsets/opset1.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
@@ -63,12 +65,7 @@ std::vector<ov::element::Type> getConstsPrecision(const std::shared_ptr<ov::Node
         auto target_input = node->get_input_source_output(i);
         auto ov_node_parent = target_input.get_node()->shared_from_this();
 
-        // A Constant read as it is counts too: repeated blocks where one reads a
-        // Constant and another reads a value computed elsewhere (a sliding window
-        // in some layers only) are not alike and are split.
-        if (ov::op::util::is_constant(ov_node_parent)) {
-            precisions.push_back(ov_node_parent->get_element_type());
-        } else if (ov::is_type<ov::opset1::Convert>(ov_node_parent)) {
+        if (ov::is_type<ov::opset1::Convert>(ov_node_parent)) {
             auto target_op_input = ov_node_parent->get_input_source_output(0);
             auto parent_op_node = target_op_input.get_node()->shared_from_this();
 
@@ -79,6 +76,28 @@ std::vector<ov::element::Type> getConstsPrecision(const std::shared_ptr<ov::Node
     }
 
     return precisions;
+}
+
+// The values of the tiny Constants the ops of an isolated group read as they are.
+// An isolated op can need them as Constants on its device (the settings of a PA op
+// on a GPU), and a folded function keeps a Constant only when every call has the
+// same value, so isolated groups that read other values are not alike.
+std::string isolatedConstValues(const std::shared_ptr<Group>& group) {
+    if (group->isolatedTag().empty()) {
+        return {};
+    }
+    std::vector<std::string> values;
+    for (const auto& node : group->getContent()) {
+        for (std::size_t i = 0; i < node->get_input_size(); ++i) {
+            const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(i));
+            if (constant && ov::npuw::partitioning::traits::is_tiny_shape(constant->get_shape())) {
+                values.push_back(node->description() + ':' + std::to_string(i) + '=' +
+                                 ov::util::join(constant->get_value_strings()));
+            }
+        }
+    }
+    std::sort(values.begin(), values.end());
+    return ov::util::join(values, ";");
 }
 
 }  // namespace detail
@@ -297,6 +316,7 @@ bool isRegularCrossGroupConsumerCase(const std::unordered_map<std::shared_ptr<Re
 }  // namespace
 
 using ov::npuw::online::detail::getConstsPrecision;
+using ov::npuw::online::detail::isolatedConstValues;
 using ov::npuw::online::detail::isOp;
 
 void Snapshot::buildGraph() {
@@ -383,10 +403,15 @@ void Snapshot::splitMixedPrecision() {
         auto reptag = elem.first;
         auto gset = elem.second;
 
-        // Fill a map of ordered consts precisions to a Group
-        std::unordered_map<std::vector<ov::element::Type>, GPtrSet> prec_to_new_gset;
+        // Fill a map of ordered consts precisions, and of the values of the tiny
+        // Constants an isolated group reads, to a Group
+        std::map<std::string, GPtrSet> prec_to_new_gset;
         for (const auto& gptr : gset) {
-            prec_to_new_gset[gptr->getConstsPrecision()].insert(gptr);
+            std::string key;
+            for (const auto& type : gptr->getConstsPrecision()) {
+                key += type.to_string() + ' ';
+            }
+            prec_to_new_gset[key + '|' + isolatedConstValues(gptr)].insert(gptr);
         }
 
         // In case all precisions match - skip

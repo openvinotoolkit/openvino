@@ -637,24 +637,18 @@ TEST(OnlinePartitioningTest, Partitioning_Avoids_Pipeline_None) {
     EXPECT_EQ(ens.groups.size(), 3);
 }
 
-// The PA ops of a model with sliding window attention in some layers only read
-// the window as a Constant in some layers and as a value computed elsewhere in
-// the others. Such blocks are not alike, so each kind is a repeated block of its own.
-TEST(OnlinePartitioningTest, Partitioning_RepeatedBlocks_SplitByConstantInputs) {
+// Isolated blocks that read tiny Constants of other values are not alike, as a
+// folded function would take those Constants as inputs: the PA ops of a model
+// with sliding window attention in some layers only, which read other windows.
+TEST(OnlinePartitioningTest, Partitioning_RepeatedBlocks_SplitIsolatedByConstantValues) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 8});
     std::shared_ptr<ov::Node> x = input;
-    std::vector<std::shared_ptr<ov::Node>> read_constant, read_computed;
+    std::vector<std::shared_ptr<ov::Node>> read_half, read_two;
     for (int i = 0; i < 6; ++i) {
-        const bool computed = i % 3 == 2;
-        std::shared_ptr<ov::Node> setting;
-        if (computed) {
-            auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1});
-            setting = std::make_shared<ov::op::v1::ReduceMax>(x, axes, false);
-        } else {
-            setting = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.5f});
-        }
+        const bool two = i % 3 == 2;
+        auto setting = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {two ? 2.0f : 0.5f});
         auto add = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v0::Relu>(x), setting);
-        (computed ? read_computed : read_constant).push_back(add);
+        (two ? read_two : read_half).push_back(add);
         x = add;
     }
     auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(x)},
@@ -674,16 +668,16 @@ TEST(OnlinePartitioningTest, Partitioning_RepeatedBlocks_SplitByConstantInputs) 
     const auto repeated = [&](const std::shared_ptr<ov::Node>& node) {
         return node_to_group.at(node)->repeated();
     };
-    const auto constant_kind = repeated(read_constant.front());
-    const auto computed_kind = repeated(read_computed.front());
-    ASSERT_NE(constant_kind, nullptr);
-    ASSERT_NE(computed_kind, nullptr);
-    EXPECT_NE(constant_kind, computed_kind);
-    for (const auto& node : read_constant) {
-        EXPECT_EQ(repeated(node), constant_kind);
+    const auto half_kind = repeated(read_half.front());
+    const auto two_kind = repeated(read_two.front());
+    ASSERT_NE(half_kind, nullptr);
+    ASSERT_NE(two_kind, nullptr);
+    EXPECT_NE(half_kind, two_kind);
+    for (const auto& node : read_half) {
+        EXPECT_EQ(repeated(node), half_kind);
     }
-    for (const auto& node : read_computed) {
-        EXPECT_EQ(repeated(node), computed_kind);
+    for (const auto& node : read_two) {
+        EXPECT_EQ(repeated(node), two_kind);
     }
 }
 
