@@ -54,7 +54,7 @@ When several implementations match, `VariableExecutor` handles fallback.
 Each `ExecutorImplementation<Attrs>` has these fields:
 
 1. **name** — unique human-readable string (e.g. `"op_name_jit_ncsp"`).
-2. **ExecutorType** — `Jit`, `Dnnl`, `Acl`, `Reference`, etc.
+2. **ExecutorType** — `Jit`, `Dnnl`, `Acl`, `Common`, `Reference`, etc.
 3. **OperationType** — `OperationType::OpName`.
 4. **supports** — lambda returning `bool`. Use the `VERIFY(condition, MESSAGE)`
    macro for debuggable rejection. Can take `(const Config&)` or
@@ -384,11 +384,18 @@ layouts. For convolution-specific post-op and zero-point mechanisms see
 - A packed-weight layout chosen with `format_tag::any` must not depend on whichever M value
   arrives first. Use a fixed reference M, or keep a fallback.
 - Explain in a comment the criteria for choosing between executor variants (for example
-  in-place or separate state). Follow comparable ops: a JIT executor plus a reference
-  executor of type Common. A Common implementation is portable code with reasonable
-  performance, not hand-unrolled scalar code.
+  in-place or separate state). Follow comparable ops: a JIT or oneDNN executor plus a
+  portable one. `ExecutorFactory` drops `Reference` implementations when a suitable
+  shape-agnostic implementation of another type (other than ACL) exists
+  (`executor_factory.hpp`), so use
+  `Reference` for a fallback that should run only when nothing else fits, and `Common` for
+  portable code that should stay in the selection (see `eltwise_implementations.cpp` and
+  `selective_ssm_implementations.cpp`). Portable code should have reasonable performance, not
+  be hand-unrolled scalar code.
 - When the x86 type mapping or support conditions change, change the ARM executors to match
   or reject explicitly.
+- Add a new ISA, precision, or backend as another `ExecutorImplementation` entry with its own
+  `supports()` predicate, not as another ISA branch in the node.
 
 ## Guidelines for kernels
 
@@ -397,8 +404,9 @@ layouts. For convolution-specific post-op and zero-point mechanisms see
 - Don't use a stack buffer for data whose size depends on a runtime dim: a fixed
   `float buf[128]` overflows when the head size is above 128. Allocate it in advance as a
   scratch buffer (see below).
-- Don't let tail lanes put NaN or Inf into accumulators. A load emitter leaves unfilled
-  lanes untouched unless `is_fill` is set, and `0 * inf` is NaN.
+- Don't let tail lanes put NaN or Inf into accumulators. The x64 load emitter zeroes the
+  lanes it doesn't load, zero isn't neutral for every reduction (max, min, product), and
+  `0 * inf` is NaN.
 - Handle early exits such as `rows == 0` before dereferencing scratch pointers.
 
 ### Threading and scratchpad
@@ -429,7 +437,7 @@ layouts. For convolution-specific post-op and zero-point mechanisms see
   in a shared header.
 - In JIT code, read and write memory with precision conversion or tails through
   `jit_load_emitter` and `jit_store_emitter`: use one emitter instance per distinct element
-  count, and set `is_fill=true` with a neutral `fill_value` when tail lanes feed reductions.
+  count, and set `is_fill=true` (x64 only) with a neutral `fill_value` when tail lanes feed reductions.
   Don't hand-roll bf16/f16 to f32 bit manipulation, scalar tails, or masking of
   inactive tail lanes, except for values that stay in registers (for
   example a scaled state). Merge "full vector" and "tail" branches that differ only in the

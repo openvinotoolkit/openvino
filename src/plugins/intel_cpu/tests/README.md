@@ -52,11 +52,13 @@ precision itself (or uses the accuracy execution mode). It also converts bf16 an
 f16 to f32 in the reference model, except when the test's inference precision is
 `dynamic`, or when the test sets no inference precision and uses the accuracy
 mode. With the accuracy mode and an explicit bf16 or f16 precision, the
-conversion still happens. Giving a test model a bf16 or f16 element
-type therefore does not make the plugin infer in that precision. To test bf16 or
-f16 inference, set `ov::hint::inference_precision` in the test configuration, for
-example `cpu_bf16_plugin_config` in
-[cpu_test_utils.hpp](functional/utils/cpu_test_utils.hpp).
+conversion still happens. Giving a test model an f16 element type therefore
+does not make the plugin infer in f16: with the f32 hint the plugin converts it to f32.
+A bf16 element type stays in bf16 on hosts with `avx512_core` or AVX2_VNNI_2 and is
+converted to f32 only on other hosts, so derive the expected precision with
+`deduce_expected_precision()`. To test bf16 or f16 inference of an f32 model, set
+`ov::hint::inference_precision` in the test configuration, for example
+`cpu_bf16_plugin_config` in [cpu_test_utils.hpp](functional/utils/cpu_test_utils.hpp).
 
 ## Writing tests
 
@@ -75,7 +77,10 @@ For transformation unit tests, follow
   or an explicit `functionRefs` built from standard ops.
 - Don't run the fusion manually in `SetUp`, and don't add markup that forces a pattern
   (`keep_const_precision`, a hand-placed `mark_as_decompression`). If the plugin doesn't
-  fuse the pattern by itself, the pipeline has a defect. Metadata that frontends or model
+  fuse the pattern by itself on a configuration where the fusion is registered, the
+  pipeline has a defect. Some fusions are registered only for particular hosts and
+  precisions: `MLPFusion` and `QKVProjFusion` need `avx512_core_amx` with the bf16 hint, or
+  `avx512_core_amx_fp16` with the f16 hint. Metadata that frontends or model
   preparation normally supply is fine when the test reproduces that input contract; for
   example, `CompressFloatConstants` creates the decompression marks.
 - A new entry in `shared_tests_instances/skip_tests_config.cpp` that skips a failing test

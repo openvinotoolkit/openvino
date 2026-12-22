@@ -121,9 +121,16 @@ bool OpName::needShapeInfer() const {
 `OPENVINO_THROW` and prefix the message with the node type and name
 (`getTypeStr()`, `getName()`). Nodes use them in their member functions. They
 need `getTypeStr()` and `getName()` in scope, so they cannot be used in static
-functions such as `isSupportedOperation()`, or in code that is not a `Node`
-member; use `OPENVINO_ASSERT` / `OPENVINO_THROW` there. An error message states the
-condition that failed and prints the operands that were compared.
+functions or in code that is not a `Node` member; use `OPENVINO_ASSERT` /
+`OPENVINO_THROW` there. `isSupportedOperation()` doesn't throw at all: it sets
+`errorMessage` and returns `false`. An error message states the condition that failed and
+prints the operands that were compared.
+
+For diagnostics, use `DEBUG_LOG` ([logging.md](../../docs/debug_capabilities/logging.md)),
+which compiles to nothing without `CPU_DEBUG_CAPS`; don't print with `std::cout` or
+`printf`. Guard other debug-only code with `CPU_DEBUG_CAPS` (for example
+`CPU_DEBUG_CAP_ENABLE(...)`), and document a new debug capability in
+[debug_capabilities/](../../docs/debug_capabilities/README.md).
 
 ## Type dispatch with OV_SWITCH
 
@@ -197,7 +204,7 @@ fp16.
 ### Query-time support
 
 - Make sure every configuration that `isSupportedOperation()` accepts has an
-  implementation: trace it to an `Executor::supports()` that accepts it, and to an executor
+  implementation: trace it to an `ExecutorImplementation::supports()` that accepts it, and to an executor
   that doesn't throw in its constructor or in `update()`. A check that sits in only one
   branch (for example inside `if (compressed)`) leaves the other branches unchecked.
 - A node that needs a specific ISA (for example AMX) rejects other hosts in
@@ -225,10 +232,10 @@ fp16.
   `isExecutable()` returns false when an input is empty, and then `executeDynamicImpl()` is
   not called. If a dynamic node must still run when an input is empty, override
   `isExecutable()` to return true for dynamic nodes, as `NonMaxSuppression`, `MatrixNms`,
-  and `MulticlassNms` do (`isDynamicNode() || Node::isExecutable()`). A node that does this
-  must handle zero-sized inputs in `execute()`.
-- Take output dims from `getOutputShapeAtPort` and the shape inference results, not from a
-  fixed input index.
+  and `MultiClassNms` do (`isDynamicNode() || Node::isExecutable()`). A node that does this
+  must handle zero-sized inputs in `executeDynamicImpl()`.
+- Take output dims from the outputs (`getOutputShapeAtPort()` for static shapes, the
+  destination memory after shape inference for dynamic ones), not from a fixed input index.
 
 ### Validation and arithmetic
 
@@ -239,7 +246,7 @@ fp16.
   and `subsequence_begins` cover all tokens (`token_begins[0] == 0`, the last entry equals
   `num_tokens`).
 - Validate runtime values that the kernel uses as sizes or indices, such as frame sizes,
-  lengths, and ids. Shape inference may not validate them: a `needShapeInfer()` override
+  lengths, and ids. Shape inference may not validate them: the default `needShapeInfer()`
   skips it when only values change, and a value can produce a zero output dim that the
   kernel still writes through its default path.
 - Validate in one place, not per token or per page inside the kernel, and don't repeat what
@@ -251,7 +258,8 @@ fp16.
 ### Memory and fusion
 
 - Put packed or repacked weights in the shared weights cache (`context->getWeightsCache()`),
-  keyed by layout, precision, and ISA.
+  keyed by the source weights and every attribute that changes the packing (layout,
+  precision, ISA), as `DnnlExtensionUtils::computeWeightsStringHash` does.
 - Check in-place port configs, `resolveInPlaceEdges` overrides, and `isInPlace()`: they change
   memory allocation and synchronization.
 - Attributes that affect execution must survive `clone_with_new_inputs` and

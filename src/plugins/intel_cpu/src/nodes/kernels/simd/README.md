@@ -8,7 +8,7 @@ translation unit.)
 
 The framework (`cross_compiled_file` in
 [cross_compiled_func.cmake](../../../../../../../cmake/developer_package/cross_compile/cross_compiled_func.cmake))
-compiles a source once for each enabled architecture and defines the matching
+compiles a source once for each architecture in its `ARCH` list that is enabled, and defines the matching
 `HAVE_*` macro (`HAVE_AVX2`, `HAVE_AVX512F`, ...), also for the lower
 architectures. An architecture is built only if its CMake option
 (`ENABLE_AVX2`, `ENABLE_AVX512F`, ...) is on. The headers here choose the ISA

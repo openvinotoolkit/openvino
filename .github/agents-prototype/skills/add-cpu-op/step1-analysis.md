@@ -98,7 +98,10 @@ Choose one of these approaches based on the op characteristics:
 > CPU nodes. Even JIT-optimised and oneDNN-backed ops use the executor framework
 > — the JIT kernel becomes an `ExecutorType::Jit` implementation, the oneDNN
 > primitive becomes an `ExecutorType::Dnnl` implementation, and a portable C++
-> reference becomes an `ExecutorType::Reference` fallback. Study
+> reference becomes an `ExecutorType::Reference` fallback. Portable code that should
+> stay in the selection next to the other implementations is `ExecutorType::Common`;
+> see [Guidelines for executors](../../../../src/plugins/intel_cpu/src/nodes/executors/README.md#guidelines-for-executors)
+> for when to use which. Study
 > `eltwise_implementations.cpp`, `fullyconnected_implementations.cpp`, and
 > `convolution_implementations.cpp` as canonical examples.
 

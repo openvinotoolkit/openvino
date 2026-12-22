@@ -67,8 +67,9 @@ SKILL.md lists all step files with their purpose and execution order.
      ops that map to oneDNN primitives.
    - Use `CpuParallel` for multi-threaded execution within executors; see
      [executors/README.md](../../src/plugins/intel_cpu/src/nodes/executors/README.md#cpuparallel-multithreading).
-   - ISA dispatch is handled by `supports()` predicates in executor
-     implementations, not by ad-hoc `mayiuse()` checks in the node.
+   - Add a new ISA, precision, or backend as another executor implementation with its own
+     `supports()` predicate, not as an ISA branch in the node; see
+     [Guidelines for executors](../../src/plugins/intel_cpu/src/nodes/executors/README.md#guidelines-for-executors).
 5. Run **Testing** skill:
    - Shared single-layer tests
      (`src/plugins/intel_cpu/tests/functional/shared_tests_instances/single_layer_tests/`).
@@ -108,7 +109,7 @@ SKILL.md lists all step files with their purpose and execution order.
 |-----|-----------|-------------|
 | AVX2 | `mayiuse(avx2)` | Most common JIT path |
 | AVX-512 (Core) | `mayiuse(avx512_core)` | High-throughput compute |
-| AVX-512 BF16 | `mayiuse(avx512_core_bf16)` | BF16 compute |
+| AVX-512 BF16 | `mayiuse(avx512_core_bf16)` | Native BF16 arithmetic (without it, BF16 is computed through f32 conversion) |
 | AVX-512 VNNI | `mayiuse(avx512_core_vnni)` | INT8 inference |
 | AMX (BF16/INT8) | `mayiuse(amx_bf16)` / `mayiuse(amx_int8)` | Matrix-heavy ops on SPR+ |
 
