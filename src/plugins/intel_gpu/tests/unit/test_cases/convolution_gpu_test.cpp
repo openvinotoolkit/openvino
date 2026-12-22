@@ -9887,6 +9887,26 @@ struct params_generator : std::vector<convolution_random_test_all_params> {
     }
 };
 
+// Full smoke grid shared by the convolution_random_smoke* suites (the forced-ref and fsv4-input suites filter it).
+static std::vector<convolution_random_test_all_params> convolution_smoke_params() {
+    return params_generator()
+        .smoke_test_params(format::b_fs_yx_fsv4)
+        .smoke_test_params(format::bfyx)
+        .smoke_test_params(format::b_fs_yx_fsv32)
+        .smoke_test_params(format::b_fs_yx_fsv32, true, true)
+        .smoke_test_params(format::b_fs_yx_fsv32, false, true)
+        .smoke_test_params(format::b_fs_yx_fsv32, true, false)
+        .smoke_test_params(format::b_fs_yx_fsv32, false, false, true)
+        .smoke_test_params(format::b_fs_yx_fsv16)
+        .smoke_test_params(format::b_fs_yx_fsv16, true, true)
+        .smoke_test_params(format::b_fs_yx_fsv16, false, true)
+        .smoke_test_params(format::b_fs_yx_fsv16, true, false)
+        .smoke_test_params(format::b_fs_yx_fsv16, false, false, true)
+        .smoke_test_params(format::b_fs_yx_fsv16, false, false, true, true)
+        .bs_test_params(format::bs_fs_yx_bsv16_fsv16)
+        .bs_test_params(format::b_fs_yx_fsv16, false, true, false, false, true);
+}
+
 TEST_P(convolution_random_smoke_test, u8s8f32) {
     convolution_random_test_u8s8f32 test;
     ASSERT_NO_FATAL_FAILURE(test.run_random(GetParam()));
@@ -9906,22 +9926,7 @@ INSTANTIATE_TEST_SUITE_P(
     basic,
     convolution_random_smoke_test,
     testing::ValuesIn(
-        params_generator()
-        .smoke_test_params(format::b_fs_yx_fsv4)
-        .smoke_test_params(format::bfyx)
-        .smoke_test_params(format::b_fs_yx_fsv32)
-        .smoke_test_params(format::b_fs_yx_fsv32, true, true)
-        .smoke_test_params(format::b_fs_yx_fsv32, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv32, true, false)
-        .smoke_test_params(format::b_fs_yx_fsv32, false, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16)
-        .smoke_test_params(format::b_fs_yx_fsv16, true, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, true, false)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, false, true, true)
-        .bs_test_params(format::bs_fs_yx_bsv16_fsv16)
-        .bs_test_params(format::b_fs_yx_fsv16, false, true, false, false, true)
+        convolution_smoke_params()
     ),
     to_string_convolution_all_params
 );
@@ -9954,22 +9959,7 @@ INSTANTIATE_TEST_SUITE_P(
     basic,
     convolution_random_smoke_fsv4_input_u8_test,
     testing::ValuesIn(fsv4_input_u8_params(
-        params_generator()
-        .smoke_test_params(format::b_fs_yx_fsv4)
-        .smoke_test_params(format::bfyx)
-        .smoke_test_params(format::b_fs_yx_fsv32)
-        .smoke_test_params(format::b_fs_yx_fsv32, true, true)
-        .smoke_test_params(format::b_fs_yx_fsv32, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv32, true, false)
-        .smoke_test_params(format::b_fs_yx_fsv32, false, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16)
-        .smoke_test_params(format::b_fs_yx_fsv16, true, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, true, false)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, false, true, true)
-        .bs_test_params(format::bs_fs_yx_bsv16_fsv16)
-        .bs_test_params(format::b_fs_yx_fsv16, false, true, false, false, true)
+        convolution_smoke_params()
     )),
     to_string_convolution_all_params
 );
@@ -10013,22 +10003,7 @@ INSTANTIATE_TEST_SUITE_P(
     basic,
     convolution_random_smoke_forced_ref_test,
     testing::ValuesIn(forced_ref_smoke_params(
-params_generator()
-        .smoke_test_params(format::b_fs_yx_fsv4)
-        .smoke_test_params(format::bfyx)
-        .smoke_test_params(format::b_fs_yx_fsv32)
-        .smoke_test_params(format::b_fs_yx_fsv32, true, true)
-        .smoke_test_params(format::b_fs_yx_fsv32, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv32, true, false)
-        .smoke_test_params(format::b_fs_yx_fsv32, false, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16)
-        .smoke_test_params(format::b_fs_yx_fsv16, true, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, true, false)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, false, true)
-        .smoke_test_params(format::b_fs_yx_fsv16, false, false, true, true)
-        .bs_test_params(format::bs_fs_yx_bsv16_fsv16)
-        .bs_test_params(format::b_fs_yx_fsv16, false, true, false, false, true)
+        convolution_smoke_params()
     )),
     to_string_convolution_all_params
 );
