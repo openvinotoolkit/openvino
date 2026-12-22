@@ -15,7 +15,6 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/vcl_provider_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/vcl_version_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/config.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/npu/fake_backend_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/flash_attention_tile_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_text.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_text.hpp
@@ -23,10 +22,14 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_wrappers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/offline_compilation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/tools_shape_layout_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/utils/fake_backend_utils.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/utils/zero_stubs.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_cmd_queue_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_device_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_driver_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_graph_ext_wrappers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_profiling_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_wrappers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/accuracy_checked.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/const_offsets_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/device_routed_moe_transform_test.cpp
@@ -98,6 +101,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/conditional_assignment.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/control_flow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/conversion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/tiles.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/utils/common.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/instructions/utils/common.hpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/span.cpp
