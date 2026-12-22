@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "ze_graph_ext_wrappers.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 
 #include <cstring>
 #include <string_view>
@@ -196,10 +196,12 @@ GraphDescriptor::GraphDescriptor(ze_graph_handle_t handle, bool memoryPersistent
     : _handle(handle),
       _memoryPersistent(memoryPersistent) {}
 
-ZeGraphExtWrappers::ZeGraphExtWrappers(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct)
+ZeroGraphExtWrappers::ZeroGraphExtWrappers(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct)
     : _zeroInitStruct(zeroInitStruct),
+      _context(zeroInitStruct->getZeroContext()),
+      _device(zeroInitStruct->getZeroDevice()),
       _graphExtVersion(zeroInitStruct->getGraphDdiTable().version()),
-      _logger("ZeGraphExtWrappers", Logger::global().level()) {
+      _logger("NPUZeroGraphExtWrappers", Logger::global().level()) {
     _logger.info("Graph ext version used by zero wrapper: %d.%d",
                  ZE_MAJOR_VERSION(_graphExtVersion),
                  ZE_MINOR_VERSION(_graphExtVersion));
@@ -217,11 +219,11 @@ ZeGraphExtWrappers::ZeGraphExtWrappers(const std::shared_ptr<ZeroInitStructsHold
 #endif
 }
 
-ZeGraphExtWrappers::~ZeGraphExtWrappers() {
+ZeroGraphExtWrappers::~ZeroGraphExtWrappers() {
     _logger.debug("Obj destroyed");
 }
 
-void ZeGraphExtWrappers::destroyGraph(GraphDescriptor& graphDescriptor) {
+void ZeroGraphExtWrappers::destroyGraph(GraphDescriptor& graphDescriptor) {
     if (_zeroInitStruct == nullptr || _zeroInitStruct->getContext() == nullptr || graphDescriptor._handle == nullptr) {
         _logger.warning("Context or graph is null while trying to destroy graph. Graph might be already destroyed.");
         graphDescriptor._handle = nullptr;
@@ -239,10 +241,10 @@ void ZeGraphExtWrappers::destroyGraph(GraphDescriptor& graphDescriptor) {
     }
 }
 
-void ZeGraphExtWrappers::getGraphBinary(const GraphDescriptor& graphDescriptor,
-                                        std::vector<uint8_t>& blob,
-                                        const uint8_t*& blobPtr,
-                                        size_t& blobSize) const {
+void ZeroGraphExtWrappers::getGraphBinary(const GraphDescriptor& graphDescriptor,
+                                          std::vector<uint8_t>& blob,
+                                          const uint8_t*& blobPtr,
+                                          size_t& blobSize) const {
     if (graphDescriptor._handle == nullptr) {
         OPENVINO_THROW("Graph handle is null");
     }
@@ -279,18 +281,18 @@ void ZeGraphExtWrappers::getGraphBinary(const GraphDescriptor& graphDescriptor,
     }
 }
 
-void ZeGraphExtWrappers::setGraphArgumentValue(const GraphDescriptor& graphDescriptor,
-                                               uint32_t id,
-                                               const void* data) const {
+void ZeroGraphExtWrappers::setGraphArgumentValue(const GraphDescriptor& graphDescriptor,
+                                                 uint32_t id,
+                                                 const void* data) const {
     _logger.debug("setGraphArgumentValue - perform pfnSetArgumentValue");
     auto result = _zeroInitStruct->getGraphDdiTable().pfnSetArgumentValue(graphDescriptor._handle, id, data);
     THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnSetArgumentValue", result, _zeroInitStruct->getGraphDdiTable());
 }
 
-void ZeGraphExtWrappers::setGraphArgumentValueWithStrides(const GraphDescriptor& graphDescriptor,
-                                                          uint32_t id,
-                                                          const void* data,
-                                                          const std::vector<size_t>& strides) const {
+void ZeroGraphExtWrappers::setGraphArgumentValueWithStrides(const GraphDescriptor& graphDescriptor,
+                                                            uint32_t id,
+                                                            const void* data,
+                                                            const std::vector<size_t>& strides) const {
     OPENVINO_ASSERT(_graphExtVersion >= ZE_MAKE_VERSION(1, 15),
                     "Strides are not supported by the current driver version.");
     ze_graph_argument_value_tensor_t tensorValue = {};
@@ -324,7 +326,7 @@ void ZeGraphExtWrappers::setGraphArgumentValueWithStrides(const GraphDescriptor&
     THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnSetArgumentValue2 for data", result, _zeroInitStruct->getGraphDdiTable());
 }
 
-void ZeGraphExtWrappers::initializeGraph(const GraphDescriptor& graphDescriptor) const {
+void ZeroGraphExtWrappers::initializeGraph(const GraphDescriptor& graphDescriptor) const {
     if (_graphExtVersion < ZE_MAKE_VERSION(1, 8)) {
         _logger.debug("Use initializeGraphThroughCommandList for ext version smaller than 1.8");
         initializeGraphThroughCommandList(graphDescriptor._handle);
@@ -346,11 +348,12 @@ void ZeGraphExtWrappers::initializeGraph(const GraphDescriptor& graphDescriptor)
     }
 }
 
-void ZeGraphExtWrappers::initializeGraphThroughCommandList(ze_graph_handle_t graphHandle) const {
+void ZeroGraphExtWrappers::initializeGraphThroughCommandList(ze_graph_handle_t graphHandle) const {
     _logger.debug("initializeGraphThroughCommandList init start - create graphCommandList");
-    CommandList graphCommandList(_zeroInitStruct);
+    CommandList graphCommandList(_context, _device);
     _logger.debug("initializeGraphThroughCommandList - get commandQueue");
-    const auto graphCommandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, CommandQueueDesc{});
+    const auto graphCommandQueue =
+        ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, CommandQueueDesc{});
 
     _logger.debug("initializeGraphThroughCommandList - create fence");
     Fence fence(graphCommandQueue);
@@ -386,15 +389,16 @@ std::unordered_set<std::string> parseQueryResult(std::vector<char>& data) {
     return result;
 }
 
-std::unordered_set<std::string> ZeGraphExtWrappers::queryGraph(SerializedIR serializedIR,
-                                                               const std::string& buildFlags) const {
+std::unordered_set<std::string> ZeroGraphExtWrappers::queryGraph(const uint8_t* buffer,
+                                                                 size_t bufferSize,
+                                                                 const std::string& buildFlags) const {
     ze_graph_query_network_handle_t hGraphQueryNetwork = nullptr;
     ze_graph_desc_2_t desc = {
         _graphExtVersion < ZE_MAKE_VERSION(1, 16) ? ZE_STRUCTURE_TYPE_GRAPH_DESC : ZE_STRUCTURE_TYPE_GRAPH_DESC_2,
         nullptr,
         ZE_GRAPH_FORMAT_NGRAPH_LITE,
-        serializedIR.size,
-        serializedIR.buffer.get(),
+        bufferSize,
+        buffer,
         buildFlags.c_str(),
         ZE_GRAPH_FLAG_NONE};
 
@@ -430,7 +434,7 @@ std::unordered_set<std::string> ZeGraphExtWrappers::queryGraph(SerializedIR seri
     return parseQueryResult(supportedLayers);
 }
 
-bool ZeGraphExtWrappers::canCpuVaBeImported(const void* data, size_t size) const {
+bool ZeroGraphExtWrappers::canCpuVaBeImported(const void* data, size_t size) const {
     if (_graphExtVersion < ZE_MAKE_VERSION(1, 13) ||
         !utils::memory_and_size_aligned_to_standard_page_size(data, size)) {
         return false;
@@ -451,28 +455,30 @@ bool ZeGraphExtWrappers::canCpuVaBeImported(const void* data, size_t size) const
     return true;
 }
 
-GraphDescriptor ZeGraphExtWrappers::getGraphDescriptor(SerializedIR serializedIR,
-                                                       const std::string& buildFlags,
-                                                       const bool bypassUmdCache,
-                                                       const bool secureCompile) const {
+GraphDescriptor ZeroGraphExtWrappers::compileGraph(const uint8_t* buffer,
+                                                   size_t bufferSize,
+                                                   const std::optional<uint64_t>& hash,
+                                                   const std::string& buildFlags,
+                                                   const bool bypassUmdCache,
+                                                   const bool secureCompile) const {
     ze_graph_handle_t graphHandle = nullptr;
     void* pNext = nullptr;
     ze_graph_input_hash_t modelHash;
-    if (serializedIR.hash.has_value()) {
-        modelHash = {ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH, nullptr, serializedIR.hash.value()};
+    if (hash.has_value()) {
+        modelHash = {ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH, nullptr, hash.value()};
         pNext = &modelHash;
     }
 
     uint32_t flags = ZE_GRAPH_FLAG_NONE;
     if (bypassUmdCache) {
-        _logger.debug("getGraphDescriptor - set ZE_GRAPH_FLAG_DISABLE_CACHING");
+        _logger.debug("compileGraph - set ZE_GRAPH_FLAG_DISABLE_CACHING");
         flags |= ZE_GRAPH_FLAG_DISABLE_CACHING;
     }
     if (secureCompile) {
         if (_graphExtVersion < ZE_MAKE_VERSION(1, 17)) {
             OPENVINO_THROW("Secure compilation was requested, but the current driver version does not support it.");
         } else {
-            _logger.debug("getGraphDescriptor - set ZE_GRAPH_FLAG_SECURE_COMPILE");
+            _logger.debug("compileGraph - set ZE_GRAPH_FLAG_SECURE_COMPILE");
             flags |= ZE_GRAPH_FLAG_SECURE_COMPILE;
         }
     }
@@ -480,12 +486,12 @@ GraphDescriptor ZeGraphExtWrappers::getGraphDescriptor(SerializedIR serializedIR
     ze_graph_desc_2_t desc = {ZE_STRUCTURE_TYPE_GRAPH_DESC_2,
                               pNext,
                               ZE_GRAPH_FORMAT_NGRAPH_LITE,
-                              serializedIR.size,
-                              serializedIR.buffer.get(),
+                              bufferSize,
+                              buffer,
                               buildFlags.c_str(),
                               flags};
 
-    _logger.debug("getGraphDescriptor - perform pfnCreate2");
+    _logger.debug("compileGraph - perform pfnCreate2");
     auto result = _zeroInitStruct->getGraphDdiTable().pfnCreate2(_zeroInitStruct->getContext(),
                                                                  _zeroInitStruct->getDevice(),
                                                                  &desc,
@@ -505,7 +511,7 @@ GraphDescriptor ZeGraphExtWrappers::getGraphDescriptor(SerializedIR serializedIR
     return GraphDescriptor{graphHandle};
 }
 
-GraphDescriptor ZeGraphExtWrappers::getGraphDescriptor(const void* blobData, size_t blobSize) const {
+GraphDescriptor ZeroGraphExtWrappers::parseGraph(const void* blobData, size_t blobSize) const {
     ze_graph_handle_t graphHandle = nullptr;
 
     if (blobSize == 0) {
@@ -515,7 +521,7 @@ GraphDescriptor ZeGraphExtWrappers::getGraphDescriptor(const void* blobData, siz
     uint32_t flags = ZE_GRAPH_FLAG_NONE;
     bool setPersistentFlag = canCpuVaBeImported(blobData, blobSize);
     if (setPersistentFlag) {
-        _logger.debug("getGraphDescriptor - set ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT");
+        _logger.debug("parseGraph - set ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT");
         flags |= ZE_GRAPH_FLAG_INPUT_GRAPH_PERSISTENT;
     }
 
@@ -527,7 +533,7 @@ GraphDescriptor ZeGraphExtWrappers::getGraphDescriptor(const void* blobData, siz
                               nullptr,
                               flags};
 
-    _logger.debug("getGraphDescriptor - perform pfnCreate2");
+    _logger.debug("parseGraph - perform pfnCreate2");
     auto result = _zeroInitStruct->getGraphDdiTable().pfnCreate2(_zeroInitStruct->getContext(),
                                                                  _zeroInitStruct->getDevice(),
                                                                  &desc,
@@ -537,7 +543,7 @@ GraphDescriptor ZeGraphExtWrappers::getGraphDescriptor(const void* blobData, siz
     return GraphDescriptor{graphHandle, setPersistentFlag};
 }
 
-bool ZeGraphExtWrappers::isBlobDataImported(const GraphDescriptor& graphDescriptor) const {
+bool ZeroGraphExtWrappers::isBlobDataImported(const GraphDescriptor& graphDescriptor) const {
     if (_graphExtVersion < ZE_MAKE_VERSION(1, 14)) {
         return graphDescriptor._memoryPersistent;
     }
@@ -556,7 +562,7 @@ bool ZeGraphExtWrappers::isBlobDataImported(const GraphDescriptor& graphDescript
     return graphDescriptor._memoryPersistent;
 }
 
-bool ZeGraphExtWrappers::isInitStageRequired(const GraphDescriptor& graphDescriptor) const {
+bool ZeroGraphExtWrappers::isInitStageRequired(const GraphDescriptor& graphDescriptor) const {
     // Every path below reports false for the same reason: the requirement is something only the
     // driver can establish, and a requirement that was never established is not asserted.
 
@@ -585,7 +591,7 @@ bool ZeGraphExtWrappers::isInitStageRequired(const GraphDescriptor& graphDescrip
     return (properties.initStageRequired & ZE_GRAPH_STAGE_INITIALIZE) != 0;
 }
 
-std::optional<bool> ZeGraphExtWrappers::isProfilingEnabled(const GraphDescriptor& graphDescriptor) const {
+std::optional<bool> ZeroGraphExtWrappers::isProfilingEnabled(const GraphDescriptor& graphDescriptor) const {
     if (_graphExtVersion < ZE_MAKE_VERSION(1, 16)) {
         _logger.debug("Reporting whether a graph was compiled for profiling is not supported by the current driver "
                       "version.");
@@ -601,10 +607,10 @@ std::optional<bool> ZeGraphExtWrappers::isProfilingEnabled(const GraphDescriptor
     return (graphProperties.flags & ZE_GRAPH_PROPERTIES_FLAG_PROFILING_ENABLED) != 0;
 }
 
-void ZeGraphExtWrappers::getMetadata(ze_graph_handle_t graphHandle,
-                                     uint32_t indexUsedByDriver,
-                                     std::vector<IODescriptor>& inputs,
-                                     std::vector<IODescriptor>& outputs) const {
+void ZeroGraphExtWrappers::getMetadata(ze_graph_handle_t graphHandle,
+                                       uint32_t indexUsedByDriver,
+                                       std::vector<IODescriptor>& inputs,
+                                       std::vector<IODescriptor>& outputs) const {
     // A bug inside the driver makes the "pfnGraphGetArgumentMetadata" call not safe for use prior to
     // "ze_graph_dditable_ext_1_6_t".
     // See: E#117498
@@ -677,7 +683,7 @@ void ZeGraphExtWrappers::getMetadata(ze_graph_handle_t graphHandle,
     }
 }
 
-std::optional<std::string> ZeGraphExtWrappers::getCompatibilityDescriptor(ze_graph_handle_t graphHandle) const {
+std::optional<std::string> ZeroGraphExtWrappers::getCompatibilityDescriptor(ze_graph_handle_t graphHandle) const {
     if (_zeroInitStruct->getZeDrvApiVersion() < ZE_MAKE_VERSION(1, 16)) {
         return std::nullopt;
     }
@@ -726,7 +732,7 @@ std::optional<std::string> ZeGraphExtWrappers::getCompatibilityDescriptor(ze_gra
     return descriptor;
 }
 
-NetworkMetadata ZeGraphExtWrappers::getNetworkMeta(GraphDescriptor& graphDescriptor) const {
+NetworkMetadata ZeroGraphExtWrappers::getNetworkMeta(GraphDescriptor& graphDescriptor) const {
     ze_graph_properties_t graphProperties = {};
     graphProperties.stype = ZE_STRUCTURE_TYPE_GRAPH_PROPERTIES;
 
@@ -743,7 +749,7 @@ NetworkMetadata ZeGraphExtWrappers::getNetworkMeta(GraphDescriptor& graphDescrip
     return meta;
 }
 
-std::optional<std::string> ZeGraphExtWrappers::getCompilerSupportedOptions() const {
+std::optional<std::string> ZeroGraphExtWrappers::getCompilerSupportedOptions() const {
     // Early exit if api is not supported
     if (!_isCompilerOptionQuerySupported) {
         _logger.debug("Compiler options query is not supported by the driver - skipping!");
@@ -790,8 +796,8 @@ std::optional<std::string> ZeGraphExtWrappers::getCompilerSupportedOptions() con
     return "";
 }
 
-std::optional<bool> ZeGraphExtWrappers::isOptionSupported(const std::string& optName,
-                                                          const std::optional<std::string>& optValue) const {
+std::optional<bool> ZeroGraphExtWrappers::isOptionSupported(const std::string& optName,
+                                                            const std::optional<std::string>& optValue) const {
     // Early exit if api is not supported
     if (!_isCompilerOptionQuerySupported) {
         _logger.debug("Compiler option query is not supported by the driver - skipping!");
@@ -815,11 +821,11 @@ std::optional<bool> ZeGraphExtWrappers::isOptionSupported(const std::string& opt
     return false;
 }
 
-bool ZeGraphExtWrappers::isPluginModelHashSupported() const {
+bool ZeroGraphExtWrappers::isPluginModelHashSupported() const {
     return _graphExtVersion > ZE_MAKE_VERSION(1, 13);
 }
 
-void ZeGraphExtWrappers::evict_memory(const GraphDescriptor& graphDescriptor) const {
+void ZeroGraphExtWrappers::evict_memory(const GraphDescriptor& graphDescriptor) const {
     if (_graphExtVersion < ZE_MAKE_VERSION(1, 16)) {
         _logger.info("Memory eviction is not supported by the current driver version.");
         return;

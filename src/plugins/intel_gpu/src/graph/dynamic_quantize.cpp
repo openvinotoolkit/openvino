@@ -60,10 +60,12 @@ static bool should_skip_execution(const dynamic_quantize_node& node, const layou
     }
 
     // Do not skip dynamic quantization if any user node is not fully connected.(such as SDPA)
+    bool all_users_u2 = true;
     for (const auto& user : node.get_users()) {
         if (!user->is_type<fully_connected>()) {
             return false;
         }
+        all_users_u2 = all_users_u2 && user->as<fully_connected>().weights().get_output_layout().data_type == data_types::u2;
     }
 
     // If batch size is 1, dynamic_quantize is disabled for performance reason
@@ -73,9 +75,13 @@ static bool should_skip_execution(const dynamic_quantize_node& node, const layou
         input_batch = act_layout.batch() * act_layout.feature();
     }
 
-    if (node.get_program().get_config().get_dynamic_quantization_threshold() >= input_batch) {
+    size_t threshold = node.get_program().get_config().get_dynamic_quantization_threshold();
+    if (all_users_u2) {
+        threshold = std::max(threshold, u2_dynamic_quantization_threshold);
+    }
+    if (threshold >= input_batch) {
         GPU_DEBUG_TAGGED(TRACE, "dynquan") << node.id() << " skipped at runtime: token count " << input_batch << " <= dynamic_quantization_threshold "
-                                           << node.get_program().get_config().get_dynamic_quantization_threshold() << std::endl;
+                                           << threshold << std::endl;
         return true;
     }
 
