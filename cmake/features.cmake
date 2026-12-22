@@ -46,7 +46,7 @@ ov_dependent_option (ENABLE_ONEDNN_FOR_GPU "Enable oneDNN with GPU support" ${EN
 
 # Set default GPU runtime to COMBINED (build ZE and OCL plugins side by side).
 # COMBINED needs shared libraries and OpenCL 3.0, so static and macOS builds default to OCL.
-if(BUILD_SHARED_LIBS AND NOT APPLE)
+if(BUILD_SHARED_LIBS AND NOT APPLE AND NOT ANDROID)
     set(OV_GPU_DEFAULT_RT "COMBINED")
 else()
     set(OV_GPU_DEFAULT_RT "OCL")
