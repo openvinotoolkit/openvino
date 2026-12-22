@@ -377,6 +377,10 @@ The plugin supports the following properties:
       - ``ov::hint::scheduling_core_type``
       - ``ov::hint::enable_hyper_threading``
       - ``ov::hint::enable_cpu_reservation``
+
+        Supported on Linux and Windows only; the reservation applies to models compiled
+        after it is enabled, within the same process.
+
       - ``ov::hint::enable_cpu_pinning``
       - ``ov::num_streams``
       - ``ov::inference_num_threads``
