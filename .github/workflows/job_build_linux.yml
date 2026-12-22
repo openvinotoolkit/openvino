@@ -109,7 +109,7 @@ env:
 jobs:
   Build:
     name: Build
-    timeout-minutes: 240
+    timeout-minutes: 400
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}

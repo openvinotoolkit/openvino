@@ -84,7 +84,7 @@ jobs:
   Build:
     needs: [Smart_CI, Docker]
     if: ${{ github.event_name != 'merge_group' && needs.Smart_CI.outputs.skip_workflow != 'True' }}
-    timeout-minutes: 150
+    timeout-minutes: 400
     defaults:
       run:
         shell: bash

@@ -119,7 +119,7 @@ jobs:
   Build:
     name: Build (RVV 1.0)
     needs: [Smart_CI, Docker]
-    timeout-minutes: 150
+    timeout-minutes: 400
     defaults:
       run:
         shell: bash
