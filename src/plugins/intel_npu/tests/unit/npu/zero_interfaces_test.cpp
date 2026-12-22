@@ -9,7 +9,6 @@
 #include <string>
 #include <type_traits>
 
-#include "fake_backend_utils.hpp"
 #include "intel_npu/common/npu.hpp"
 #include "intel_npu/utils/zero/icontext.hpp"
 #include "intel_npu/utils/zero/idevice.hpp"
@@ -17,6 +16,7 @@
 #include "intel_npu/utils/zero/zero_context.hpp"
 #include "intel_npu/utils/zero/zero_device.hpp"
 #include "intel_npu/utils/zero/zero_driver.hpp"
+#include "npu/utils/fake_backend_utils.hpp"
 #include "openvino/core/except.hpp"
 
 namespace {
