@@ -84,7 +84,7 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
             probe_so = load_plugin_library(lib);
         } catch (const ov::Exception& ex) {
             // An unloadable candidate (e.g. missing dependency) is treated as absent.
-            static_cast<void>(ex); // suppress unused variable warning
+            static_cast<void>(ex);  // suppress unused variable warning
             OPENVINO_DEBUG("Skipping dispatch candidate ", lib, ": ", ex.what());
             continue;
         }
