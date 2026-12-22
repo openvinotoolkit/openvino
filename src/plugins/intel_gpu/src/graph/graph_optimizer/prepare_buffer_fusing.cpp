@@ -157,6 +157,10 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
         if (!available_pred(*pred.first)) {
             return false;
         }
+        // propagate_constants replaces a computed constant by data, which keeps its own buffer: the concat would not read it
+        if (pred.first->is_constant()) {
+            return false;
+        }
         if (pred.first->is_output()) {
             return false;
         }
@@ -247,7 +251,7 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
             }
 
             for (const auto& fused_op : pred_params[idx].fused_desc) {
-                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(*pred.first, fused_op);
+                auto add_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(*pred.first, fused_op, onednn_eltwise_fusing_helpers::add_fusing_query::guard_superset);
                 if (add_type == add_fusing_type::sum) {
                     return false;
                 }

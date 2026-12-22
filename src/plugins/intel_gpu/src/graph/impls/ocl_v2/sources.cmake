@@ -42,6 +42,7 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_base.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_dyn_quan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_dyn_quan.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_expert_check.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemv.cpp
@@ -62,6 +63,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_ref.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_row_lut.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_row_lut.hpp
     ${CMAKE_CURRENT_LIST_DIR}/msda_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/msda_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder.cpp

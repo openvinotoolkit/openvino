@@ -159,15 +159,18 @@ public:
 
     // The DPAS kernel (sdpa_ocl). Its stages exist in every impl, because a loaded or cloned impl is default-constructed
     // and only gets _order (indices into _stages) back; the params ctor adds them where sdpa_ocl serves the op and
-    // everything after that reads has_stage(), never the environment. Indices 6/7.
+    // everything after that reads has_stage(), never the environment. Indices 6/7, and 8 for the finalization of the
+    // single-token stage's key partitions (SDPAOclGenerator::uses_decode_split()).
     // Created only with oneDNN; has_stage() of a null stage is false.
     Stage::Ptr ocl_single_token;
     Stage::Ptr ocl_multi_tokens;
+    Stage::Ptr ocl_finalization;
 
     SDPAOptImpl() : SDPAImplBase(SDPAOpt::get_type_info_static()) {
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         ocl_single_token = make_stage<SDPAOclGenerator>(!prefill);
         ocl_multi_tokens = make_stage<SDPAOclGenerator>(prefill);
+        ocl_finalization = make_stage<SDPAOptGeneratorFinalization>(!indirect, true);
 #endif
     }
     explicit SDPAOptImpl(const RuntimeParams& impl_param) : SDPAOptImpl() {
@@ -210,6 +213,9 @@ public:
                 // A rank-3 op keeps the opt single-token kernel for one query ("Rank-3 plain SDPA" in the docs).
                 if (ocl_single_token_ok && params.typed_desc<scaled_dot_product_attention>()->input_q_transpose_order.size() != 3) {
                     add_stage(ocl_single_token, params);
+                    if (has_stage(ocl_single_token) && SDPAOclGenerator::uses_decode_split(params)) {
+                        add_stage(ocl_finalization, params);
+                    }
                 }
             }
 #endif
@@ -255,6 +261,9 @@ public:
                                           !is_indirect && single_query_row(params);
                 if (use_sdpa_ocl) {
                     add_stage(ocl_single_token, params);
+                    if (has_stage(ocl_single_token) && SDPAOclGenerator::decode_partitions(params) > 1) {
+                        add_stage(ocl_finalization, params);
+                    }
                 }
 #endif
                 if (unaligned_kv_head(params) && !has_stage(ocl_single_token)) {
@@ -303,7 +312,7 @@ public:
                                 " stage (indirect = ",
                                 is_indirect,
                                 ")");
-                return execute_stage(events, instance, multi_token_rows ? ocl_multi_tokens : ocl_single_token);
+                return multi_token_rows ? execute_stage(events, instance, ocl_multi_tokens) : execute_ocl_single_token(events, instance);
             }
             OPENVINO_ASSERT(!is_indirect, "[GPU] SDPA with per-channel compressed KV has no beam-table reader");
         }
@@ -315,7 +324,7 @@ public:
                                     !unaligned_kv_head(new_params);
             auto& ocl_stage = multi_token_rows ? ocl_multi_tokens : ocl_single_token;
             if (!opt_decode && !is_indirect && has_stage(ocl_stage)) {
-                return execute_stage(events, instance, ocl_stage);
+                return multi_token_rows ? execute_stage(events, instance, ocl_stage) : execute_ocl_single_token(events, instance);
             }
             OPENVINO_ASSERT(!opt_decode || !is_indirect, "[GPU] SDPA with a transposed V has no beam-table reader");
         }
@@ -337,7 +346,7 @@ public:
         }
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         if (!is_indirect && !is_int4_kv && single_query_row(new_params) && has_stage(ocl_single_token)) {
-            return execute_stage(events, instance, ocl_single_token);
+            return execute_ocl_single_token(events, instance);
         }
 #endif
         const auto num_of_partitions = get_partitions_num(new_params, SDPAStage::SINGLE_TOKEN);
@@ -350,6 +359,20 @@ public:
         return ev;
     }
 
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
+    // The sdpa_ocl single-token stage, then the finalization of its key partitions when there is more than one (dim 0 of
+    // the stage's dispatch, SDPAOclGenerator::decode_partitions()).
+    event::ptr execute_ocl_single_token(const std::vector<event::ptr>& events, primitive_inst& instance) {
+        auto ev = execute_stage(events, instance, ocl_single_token);
+        const auto& wgs = ocl_single_token->kd.params.workGroups;
+        if (wgs.global[0] > wgs.local[0]) {
+            OPENVINO_ASSERT(has_stage(ocl_finalization), "[GPU] sdpa_ocl key partitions without the finalization stage");
+            ev = execute_stage({ev}, instance, ocl_finalization);
+        }
+        return ev;
+    }
+#endif
+
     [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
         std::vector<BufferDescriptor> internal_buffers;
         auto params_canonicalization = SDPABase::requires_shape_canonicalization(params) ? SDPABase::static_canonicalize_shapes(params) : params;
@@ -359,11 +382,24 @@ public:
         const auto num_of_partitions = get_partitions_num(params_canonicalization, SDPAStage::SINGLE_TOKEN);
         const auto multi_token_rows = use_multi_token_stage(params_canonicalization);
         const size_t buf_elements_count = (num_of_partitions == 1 || multi_token_rows) ? 1 : params.output_layouts[0].count() / v_head_size * num_of_partitions;
-        const size_t tmp_out_elements_count = (num_of_partitions == 1 || multi_token_rows) ? 2 : params.output_layouts[0].count() * num_of_partitions;
+        size_t tmp_out_elements_count = (num_of_partitions == 1 || multi_token_rows) ? 2 : params.output_layouts[0].count() * num_of_partitions;
+        ov::element::Type tmp_out_type = params.output_layouts[0].data_type;
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
+        // The key partitions of the sdpa_ocl single-token stage stay f32 up to its finalization stage (TMP_OUT_F32), which
+        // only exists for them. Enough bytes for them and for the opt single-token stage, which can share the buffer.
+        if (!multi_token_rows && has_stage(ocl_finalization)) {
+            const size_t ocl_partitions = SDPAOclGenerator::decode_partitions(params);
+            if (ocl_partitions > 1) {
+                const size_t opt_bytes = tmp_out_elements_count * tmp_out_type.size();
+                tmp_out_elements_count = std::max(params.output_layouts[0].count() * ocl_partitions, ceil_div(opt_bytes, sizeof(float)));
+                tmp_out_type = ov::element::f32;
+            }
+        }
+#endif
 
         internal_buffers.emplace_back(buf_elements_count, ov::element::f32);
         internal_buffers.emplace_back(buf_elements_count, ov::element::f32);
-        internal_buffers.emplace_back(tmp_out_elements_count, params.output_layouts[0].data_type);
+        internal_buffers.emplace_back(tmp_out_elements_count, tmp_out_type);
 
         return internal_buffers;
     }
