@@ -1846,10 +1846,12 @@ bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
 // Only f32 matmul-like nodes are affected: other primitives (e.g. convolution) and f16 data keep the default implementations,
 // as the deterministic ones can be slower. Inference precision dynamic keeps the model's precision, as ACCURACY mode does.
 static void set_onednn_deterministic_mode(dnnl::primitive_attr& attrs, const program_node& node) {
-    if (!node.is_type<fully_connected>() && !node.is_type<gemm>())
+    if (!node.is_type<fully_connected>() && !node.is_type<gemm>()) {
         return;
-    if (node.get_input_layout(0).data_type != ov::element::f32)
+    }
+    if (node.get_input_layout(0).data_type != ov::element::f32) {
         return;
+    }
     const auto& config = node.get_config();
     const auto precision = config.get_inference_precision();
     if (precision == ov::element::f32 || precision == ov::element::dynamic || config.get_execution_mode() == ov::hint::ExecutionMode::ACCURACY) {
