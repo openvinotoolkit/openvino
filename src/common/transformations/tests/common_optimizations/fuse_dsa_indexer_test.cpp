@@ -186,7 +186,6 @@ TEST_P(FuseDSAIndexerFusedTest, FusesToQSAIndexerInDsaKpoolMode) {
     manager.register_pass<pass::FuseDSAIndexer>(padding);
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     comparator.enable(FunctionsComparator::CONST_VALUES);
-    disable_result_friendly_names_check();
 }
 
 INSTANTIATE_TEST_SUITE_P(FuseDSAIndexer,
@@ -210,7 +209,6 @@ class FuseDSAIndexerNotFusedTest : public TransformationTestsF, public testing::
 
 TEST_P(FuseDSAIndexerNotFusedTest, KeepsSourceOps) {
     model = make_model(GetParam().options);
-    model_ref = make_model(GetParam().options);
     manager.register_pass<pass::FuseQSAIndexer>(true);
     manager.register_pass<pass::FuseDSAIndexer>(true);
 }
@@ -227,7 +225,6 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(TransformationTestsF, FuseDSAIndexerHonorsCallback) {
     model = make_model({});
-    model_ref = make_model({});
     manager.register_pass<pass::FuseDSAIndexer>(true);
     manager.get_pass_config()->set_callback<pass::FuseDSAIndexer>([](const std::shared_ptr<const Node>&) {
         return true;
