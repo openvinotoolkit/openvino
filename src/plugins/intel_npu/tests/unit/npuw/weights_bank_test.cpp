@@ -20,6 +20,7 @@
 
 #include "fake_npu_remote_context.hpp"
 #include "lazy_tensor.hpp"
+#include "moe/moe_infer_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
@@ -28,17 +29,24 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
+#include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "serialization.hpp"
 #include "shared_weights_producer.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "weight_sharing_context_adapter.hpp"
+#include "weight_sharing_tensor_view.hpp"
 
 namespace {
 
 using ov::npuw::weights::TransformationWeightContextIDMapper;
 using UID_Type = TransformationWeightContextIDMapper::UID_Type;
+using ov::npuw::weights::as_weight_sharing_tensor_view;
+using ov::npuw::weights::has_device_tensor;
+using ov::npuw::weights::select_tensor_for_device;
+using ov::npuw::weights::WeightSharingTensorView;
 using ov::test::npuw::FakeNpuRemoteContext;
 using ov::test::npuw::tensor_data_ptr;
 
@@ -167,18 +175,23 @@ private:
 // in_weights_file: the constants have a weightless cache attribute (their offset in the weights file), as the
 // constants of a model read from IR.
 struct SharedWeightsModel {
-    explicit SharedWeightsModel(size_t page_size, bool in_weights_file = true) : file(4 * page_size) {
+    // constant_size: the byte size of every constant (u8), a page by default; less than two pages
+    explicit SharedWeightsModel(size_t page_size, bool in_weights_file = true, size_t constant_size = 0)
+        : file(6 * page_size) {
+        if (constant_size == 0) {
+            constant_size = page_size;
+        }
         // 3D: the Concat transformation (util::concat) works on 3D tensors
-        const ov::Shape shape{1, 1, page_size};
+        const ov::Shape shape{1, 1, constant_size};
         auto aligned = file.make_constant(shape, page_size);
-        auto unaligned = file.make_constant(shape, 2 * page_size + 2);
-        auto heap = ov::op::v0::Constant::create(ov::element::u8, shape, std::vector<uint8_t>(page_size, 7));
+        auto unaligned = file.make_constant(shape, 3 * page_size + 2);
+        auto heap = ov::op::v0::Constant::create(ov::element::u8, shape, std::vector<uint8_t>(constant_size, 7));
         aligned->set_friendly_name("aligned");
         unaligned->set_friendly_name("unaligned");
         heap->set_friendly_name("heap");
         if (in_weights_file) {
             for (const auto& [constant, offset] : {std::make_pair(aligned, page_size),
-                                                   std::make_pair(unaligned, 2 * page_size + 2),
+                                                   std::make_pair(unaligned, 3 * page_size + 2),
                                                    std::make_pair(heap, size_t{0})}) {
                 constant->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
                     ov::WeightlessCacheAttribute(constant->get_byte_size(), offset, constant->get_element_type());
@@ -246,6 +259,46 @@ std::vector<uint8_t> read_u8(const ov::Tensor& tensor) {
     tensor.copy_to(host);
     return {host.data<uint8_t>(), host.data<uint8_t>() + host.get_size()};
 }
+
+// An NPU context whose device refuses to import memory (e.g. a driver without the import support)
+class ImportRefusingNpuRemoteContext : public FakeNpuRemoteContext {
+public:
+    ov::SoPtr<ov::IRemoteTensor> create_tensor(const ov::element::Type& type,
+                                               const ov::Shape& shape,
+                                               const ov::AnyMap& params) override {
+        if (params.count(ov::intel_npu::mem_handle.name())) {
+            ++refused_imports;
+            OPENVINO_THROW("Importing standard allocation is not supported with this driver version");
+        }
+        return FakeNpuRemoteContext::create_tensor(type, shape, params);
+    }
+    std::size_t refused_imports = 0;
+};
+
+// An NPU context importing memory as Level Zero does: only whole standard pages (page-aligned address and imported
+// size, the imported size being ov::intel_npu::import_size if given, the tensor size otherwise)
+class PageGranularImportNpuRemoteContext : public FakeNpuRemoteContext {
+public:
+    static constexpr std::size_t standard_page_size = 4096;
+
+    ov::SoPtr<ov::IRemoteTensor> create_tensor(const ov::element::Type& type,
+                                               const ov::Shape& shape,
+                                               const ov::AnyMap& params) override {
+        if (const auto handle = params.find(ov::intel_npu::mem_handle.name()); handle != params.end()) {
+            const auto byte_size = ov::shape_size(shape) * type.size();
+            const auto it = params.find(ov::intel_npu::import_size.name());
+            const auto size = it != params.end() ? it->second.as<std::size_t>() : byte_size;
+            import_sizes.push_back(size);
+            const auto address = reinterpret_cast<std::uintptr_t>(handle->second.as<void*>());
+            if (address % standard_page_size != 0 || size % standard_page_size != 0 || size < byte_size) {
+                OPENVINO_THROW("Importing standard allocation is not supported if memory is not aligned to standard "
+                               "page size");
+            }
+        }
+        return FakeNpuRemoteContext::create_tensor(type, shape, params);
+    }
+    std::vector<std::size_t> import_sizes;
+};
 
 class WeightsBankTest : public ::testing::TestWithParam<std::string> {
 protected:
@@ -607,6 +660,277 @@ TEST(SharedWeightLazyTensorTest, NotRegisteredConstAndTransformationsAreNotShare
     EXPECT_EQ(read_u8(concat.eval()), expected);
 }
 
+TEST(SharedWeightLazyTensorTest, SharedConstMetaCreatesTheSharedWeightInsteadOfAllocating) {
+    using ov::npuw::weights::LazyTensor;
+    using ov::npuw::weights::tensor_factory;
+
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    auto shared = std::make_unique<SharedWeightsModel>(page_size);
+    const auto expected_data = shared->expected_data;
+    const auto sources = observe_sources(*shared);
+    auto remote_context = std::make_shared<FakeNpuRemoteContext>();
+
+    std::map<std::string, ov::Tensor> created;
+    for (const auto& name : shared_constant_names) {
+        SCOPED_TRACE(name);
+        const auto constant = shared->constant(name);
+        LazyTensor lt(constant, shared->shared_weights.context);
+        const auto meta = lt.eval_meta();
+        EXPECT_EQ(meta.shape, constant->get_shape());
+        EXPECT_EQ(meta.type, constant->get_element_type());
+
+        // REQUIREMENT: the meta of a shared Const imports the shared weight into the device, no allocation, and the
+        // caller must not copy into it. The created tensor is a WeightSharingTensorView: the shared view (host) and
+        // the remote tensor (device) over the same memory.
+        const auto stat_before = remote_context->get_statistics_snapshot();
+        created[name] = tensor_factory(remote_context, meta);
+        const auto stat_after = remote_context->get_statistics_snapshot();
+        EXPECT_EQ(stat_after.imported_remote_tensors - stat_before.imported_remote_tensors, 1u);
+        EXPECT_EQ(stat_after.created_host_tensors, stat_before.created_host_tensors);
+        EXPECT_EQ(stat_after.allocated_remote_tensors, stat_before.allocated_remote_tensors);
+        const auto view = as_weight_sharing_tensor_view(ov::get_tensor_impl(created[name]));
+        ASSERT_NE(view, nullptr);
+        ASSERT_TRUE(view->has_remote_tensor());
+        EXPECT_FALSE(created[name].is<ov::RemoteTensor>());
+        EXPECT_TRUE(ov::make_tensor(view->get_remote_tensor()).is<ov::RemoteTensor>());
+        // data() is the shared view, the remote tensor imports the same memory
+        EXPECT_EQ(created[name].data(), constant->get_data_ptr());
+        EXPECT_EQ(tensor_data_ptr(ov::make_tensor(view->get_remote_tensor())), constant->get_data_ptr());
+        EXPECT_EQ(created[name].get_shape(), constant->get_shape());
+        // The parameters: the IDs of the shared weight for the shared view, the import parameters for the remote one
+        EXPECT_EQ(view->get_shared_view_params().at(ov::npuw::weights::shared_view_source_id_key).as<uint64_t>(),
+                  ov::weight_sharing::Extension::get_constant_source_id(*constant));
+        EXPECT_EQ(view->get_shared_view_params().at(ov::npuw::weights::shared_view_constant_id_key).as<uint64_t>(),
+                  ov::weight_sharing::Extension::get_constant_id(*constant));
+        EXPECT_EQ(view->get_remote_tensor_params().at(ov::intel_npu::mem_handle.name()).as<void*>(),
+                  constant->get_data_ptr());
+        EXPECT_EQ(view->get_remote_tensor_params().count(ov::intel_npu::import_size.name()), 1u);
+        // REQUIREMENT: set_tensor() gets the remote tensor
+        EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(created[name]))._ptr, view->get_remote_tensor()._ptr);
+        lt.detach();
+    }
+    shared.reset();
+
+    for (const auto& name : shared_constant_names) {
+        SCOPED_TRACE(name);
+        // REQUIREMENT: the imported tensor owns its source (the remote tensor itself does not own imported memory)
+        EXPECT_FALSE(sources.at(name).expired());
+        EXPECT_EQ(read_u8(created.at(name)), expected_data.at(name));
+    }
+    // REQUIREMENT: the remote tensor alone (e.g. kept by a device after set_tensor()) owns its source too
+    std::map<std::string, ov::SoPtr<ov::ITensor>> remote_tensors;
+    for (const auto& name : shared_constant_names) {
+        remote_tensors[name] = select_tensor_for_device(ov::get_tensor_impl(created.at(name)));
+    }
+    created.clear();
+    for (const auto& name : shared_constant_names) {
+        SCOPED_TRACE(name);
+        EXPECT_FALSE(sources.at(name).expired());
+        EXPECT_EQ(read_u8(ov::make_tensor(remote_tensors.at(name))), expected_data.at(name));
+    }
+    remote_tensors.clear();
+    for (const auto& name : shared_constant_names) {
+        SCOPED_TRACE(name);
+        EXPECT_TRUE(sources.at(name).expired());
+    }
+}
+
+TEST(WeightSharingTensorViewTest, DispatchesDataToSharedViewAndCopyToRemoteTensor) {
+    const ov::Shape shape{2, 8};
+    std::vector<uint8_t> host_memory(16, 1);
+    // A distinct "imported" memory to observe the dispatch (in reality both view the same memory)
+    std::vector<uint8_t> remote_memory(16, 2);
+    auto shared_view = ov::get_tensor_impl(ov::Tensor(ov::element::u8, shape, host_memory.data()));
+    auto remote_context = std::make_shared<FakeNpuRemoteContext>();
+    const ov::AnyMap remote_params = {{ov::intel_npu::mem_handle.name(), static_cast<void*>(remote_memory.data())}};
+    auto remote = remote_context->create_tensor(ov::element::u8, shape, remote_params);
+    const ov::AnyMap view_params = {{ov::npuw::weights::shared_view_source_id_key, uint64_t{7}}};
+
+    auto hybrid = std::make_shared<WeightSharingTensorView>(shared_view, view_params, remote, remote_params);
+    const ov::Tensor tensor = ov::make_tensor(ov::SoPtr<ov::ITensor>{hybrid, nullptr});
+    // REQUIREMENT: it is a host tensor for its consumers: data() and the metadata are the shared view
+    EXPECT_FALSE(tensor.is<ov::RemoteTensor>());
+    EXPECT_EQ(tensor.data(), host_memory.data());
+    EXPECT_EQ(tensor.get_shape(), shape);
+    EXPECT_EQ(tensor.get_element_type(), ov::element::u8);
+    EXPECT_EQ(tensor.get_strides(), shared_view->get_strides());
+    // REQUIREMENT: copy_to() is dispatched to the remote tensor
+    EXPECT_EQ(read_u8(tensor), remote_memory);
+    // REQUIREMENT: set_tensor() gets the remote tensor
+    EXPECT_TRUE(has_device_tensor(ov::get_tensor_impl(tensor)));
+    EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(tensor))._ptr, remote._ptr);
+    EXPECT_EQ(hybrid->get_shared_view_params().at(ov::npuw::weights::shared_view_source_id_key).as<uint64_t>(), 7u);
+    // REQUIREMENT: the shape of a weight is fixed
+    EXPECT_NO_THROW(hybrid->set_shape(shape));
+    EXPECT_THROW(hybrid->set_shape(ov::Shape{4, 4}), ov::Exception);
+
+    // Without a remote tensor: copy_to() and set_tensor() use the shared view
+    auto view_only = std::make_shared<WeightSharingTensorView>(shared_view, view_params);
+    const ov::Tensor view_only_tensor = ov::make_tensor(ov::SoPtr<ov::ITensor>{view_only, nullptr});
+    EXPECT_FALSE(view_only->has_remote_tensor());
+    EXPECT_FALSE(has_device_tensor(ov::get_tensor_impl(view_only_tensor)));
+    EXPECT_EQ(read_u8(view_only_tensor), host_memory);
+    EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(view_only_tensor))._ptr, view_only);
+
+    // Any other tensor is given to the device as it is
+    EXPECT_FALSE(has_device_tensor(shared_view));
+    EXPECT_FALSE(has_device_tensor(ov::SoPtr<ov::ITensor>{}));
+    EXPECT_EQ(select_tensor_for_device(shared_view)._ptr, shared_view._ptr);
+    EXPECT_EQ(as_weight_sharing_tensor_view(shared_view), nullptr);
+}
+
+TEST(WeightSharingTensorViewTest, RejectsRemoteTensorNotDescribingTheSharedView) {
+    std::vector<uint8_t> memory(16, 1);
+    auto shared_view = ov::get_tensor_impl(ov::Tensor(ov::element::u8, ov::Shape{2, 8}, memory.data()));
+    auto remote_context = std::make_shared<FakeNpuRemoteContext>();
+    auto remote =
+        remote_context->create_tensor(ov::element::u8,
+                                      ov::Shape{16},
+                                      {{ov::intel_npu::mem_handle.name(), static_cast<void*>(memory.data())}});
+    EXPECT_THROW(WeightSharingTensorView(shared_view, {}, remote, {}), ov::Exception);
+    EXPECT_THROW(WeightSharingTensorView(ov::SoPtr<ov::ITensor>{}, {}), ov::Exception);
+}
+
+TEST(WeightSharingTensorViewTest, MoEExpertSliceOfSharedWeightIsAWeightSharingTensorView) {
+    const size_t num_experts = 4;
+    const ov::Shape shape{num_experts, 2, 8};
+    std::vector<uint8_t> memory(ov::shape_size(shape));
+    for (size_t i = 0; i < memory.size(); ++i) {
+        memory[i] = static_cast<uint8_t>(i);
+    }
+    auto shared_view = ov::get_tensor_impl(ov::Tensor(ov::element::u8, shape, memory.data()));
+    auto remote_context = std::make_shared<FakeNpuRemoteContext>();
+    const ov::AnyMap remote_params = {{ov::intel_npu::mem_handle.name(), static_cast<void*>(memory.data())}};
+    auto remote = remote_context->create_tensor(ov::element::u8, shape, remote_params);
+    const ov::Tensor batched = ov::make_tensor(ov::SoPtr<ov::ITensor>{
+        std::make_shared<WeightSharingTensorView>(shared_view, ov::AnyMap{}, remote, remote_params),
+        nullptr});
+
+    const size_t expert_id = 2;
+    const auto expert = ov::npuw::moe::slice_expert_weight(batched, expert_id, num_experts);
+    // REQUIREMENT: the slice of a shared weight is a WeightSharingTensorView: the host readers get the slice of the
+    // shared view, set_tensor() the slice of the remote tensor (a zero-copy remote view)
+    const auto view = as_weight_sharing_tensor_view(ov::get_tensor_impl(expert));
+    ASSERT_NE(view, nullptr);
+    ASSERT_TRUE(view->has_remote_tensor());
+    const ov::Shape expert_shape{1, 2, 8};
+    const size_t expert_offset = expert_id * ov::shape_size(expert_shape);
+    EXPECT_EQ(expert.get_shape(), expert_shape);
+    EXPECT_EQ(expert.data(), memory.data() + expert_offset);
+    const auto device_tensor = select_tensor_for_device(ov::get_tensor_impl(expert));
+    EXPECT_NE(std::dynamic_pointer_cast<ov::IRemoteTensor>(device_tensor._ptr), nullptr);
+    EXPECT_EQ(device_tensor->get_shape(), expert_shape);
+    EXPECT_EQ(ov::get_tensor_data_offset(*device_tensor), expert_offset);
+}
+
+TEST(SharedWeightLazyTensorTest, SharedConstMetaImportsWeightsOfAnySize) {
+    using ov::npuw::weights::LazyTensor;
+    using ov::npuw::weights::tensor_factory;
+
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    constexpr auto standard_page_size = PageGranularImportNpuRemoteContext::standard_page_size;
+    // Constants smaller than a page are not shared (the assigner does not relocate them)
+    for (const size_t constant_size : {page_size, page_size + 100, 2 * page_size - 1}) {
+        SCOPED_TRACE(constant_size);
+        SharedWeightsModel shared(page_size, true, constant_size);
+        auto remote_context = std::make_shared<PageGranularImportNpuRemoteContext>();
+        for (const auto& name : shared_constant_names) {
+            SCOPED_TRACE(name);
+            const auto constant = shared.constant(name);
+            LazyTensor lt(constant, shared.shared_weights.context);
+            ASSERT_NE(lt.get_weight_sharing_ctx(), nullptr);
+
+            // REQUIREMENT: a shared weight of any size is imported: the imported size is the size of the weight
+            // rounded up to whole standard pages, as Level Zero requires
+            const auto stat_before = remote_context->get_statistics_snapshot();
+            const auto tensor = tensor_factory(remote_context, lt.eval_meta());
+            const auto stat_after = remote_context->get_statistics_snapshot();
+            EXPECT_EQ(stat_after.imported_remote_tensors - stat_before.imported_remote_tensors, 1u);
+            EXPECT_EQ(stat_after.created_host_tensors, stat_before.created_host_tensors);
+            const auto view = as_weight_sharing_tensor_view(ov::get_tensor_impl(tensor));
+            ASSERT_NE(view, nullptr);
+            EXPECT_TRUE(view->has_remote_tensor());
+            EXPECT_EQ(tensor.get_shape(), constant->get_shape());
+            EXPECT_EQ(tensor.data(), constant->get_data_ptr());
+            ASSERT_FALSE(remote_context->import_sizes.empty());
+            const auto import_size = remote_context->import_sizes.back();
+            EXPECT_EQ(import_size % standard_page_size, 0u);
+            EXPECT_GE(import_size, constant->get_byte_size());
+            EXPECT_LT(import_size - constant->get_byte_size(), standard_page_size);
+            EXPECT_EQ(read_u8(tensor), shared.expected_data.at(name));
+        }
+    }
+}
+
+TEST(SharedWeightLazyTensorTest, SharedConstMetaFallsBackToHostTensorAllocationWhenImportIsRefused) {
+    using ov::npuw::weights::LazyTensor;
+    using ov::npuw::weights::tensor_factory;
+
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    SharedWeightsModel shared(page_size);
+    auto remote_context = std::make_shared<ImportRefusingNpuRemoteContext>();
+
+    for (const auto& name : shared_constant_names) {
+        SCOPED_TRACE(name);
+        const auto constant = shared.constant(name);
+        LazyTensor lt(constant, shared.shared_weights.context);
+        const auto meta = lt.eval_meta();
+        const auto stat_before = remote_context->get_statistics_snapshot();
+        const auto tensor = tensor_factory(remote_context, meta);
+        const auto stat_after = remote_context->get_statistics_snapshot();
+        // REQUIREMENT: a refused import is not an error: the strategy falls back to HostTensorAllocation entirely,
+        // a new host tensor (not a WeightSharingTensorView, no device tensor). The strategy does not copy the weight:
+        // the caller handles it as any host allocation (the weights bank copies the evaluated weight into it).
+        EXPECT_EQ(stat_after.created_host_tensors - stat_before.created_host_tensors, 1u);
+        EXPECT_EQ(stat_after.imported_remote_tensors, stat_before.imported_remote_tensors);
+        EXPECT_FALSE(tensor.is<ov::RemoteTensor>());
+        EXPECT_EQ(as_weight_sharing_tensor_view(ov::get_tensor_impl(tensor)), nullptr);
+        EXPECT_FALSE(has_device_tensor(ov::get_tensor_impl(tensor)));
+        EXPECT_EQ(tensor.get_shape(), constant->get_shape());
+        EXPECT_EQ(tensor.get_element_type(), constant->get_element_type());
+        EXPECT_NE(tensor.data(), constant->get_data_ptr());
+    }
+    EXPECT_EQ(remote_context->refused_imports, shared_constant_names.size());
+}
+
+TEST(SharedWeightLazyTensorTest, MetaOfNotSharedTensorsAllocatesAHostTensor) {
+    using ov::npuw::weights::LazyTensor;
+    using ov::npuw::weights::tensor_factory;
+
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    SharedWeightsModel shared(page_size);
+    const auto& context = shared.shared_weights.context;
+    auto remote_context = std::make_shared<FakeNpuRemoteContext>();
+
+    const auto aligned = shared.constant("aligned");
+    const auto heap = shared.constant("heap");
+    // Not shared: a Const without a context, and a transformation of shared Consts
+    const std::vector<std::pair<std::string, LazyTensor>> not_shared = {
+        {"const without context", LazyTensor(aligned)},
+        {"transformation of shared consts", LazyTensor({LazyTensor(aligned, context), LazyTensor(heap, context)}, 0)}};
+    for (const auto& [name, lt] : not_shared) {
+        SCOPED_TRACE(name);
+        // REQUIREMENT: the meta of a not shared tensor uses the default strategy: a new host tensor, as before
+        const auto stat_before = remote_context->get_statistics_snapshot();
+        const auto tensor = tensor_factory(remote_context, lt.eval_meta());
+        const auto stat_after = remote_context->get_statistics_snapshot();
+        EXPECT_EQ(stat_after.created_host_tensors - stat_before.created_host_tensors, 1u);
+        EXPECT_EQ(tensor.get_shape(), lt.eval_meta().shape);
+        EXPECT_NE(tensor_data_ptr(tensor), aligned->get_data_ptr());
+        EXPECT_NE(tensor_data_ptr(tensor), heap->get_data_ptr());
+    }
+
+    // REQUIREMENT: the (type, shape) factory and a default Meta allocate a host tensor as before
+    const auto stat_before = remote_context->get_statistics_snapshot();
+    const auto by_type_and_shape = tensor_factory(remote_context, ov::element::f32, ov::Shape{2, 3});
+    const auto by_default_meta =
+        LazyTensor::Meta(ov::Shape{2, 3}, ov::element::f32).createTensor({remote_context, nullptr});
+    const auto stat_after = remote_context->get_statistics_snapshot();
+    EXPECT_EQ(stat_after.created_host_tensors - stat_before.created_host_tensors, 2u);
+    EXPECT_EQ(by_type_and_shape.get_shape(), (ov::Shape{2, 3}));
+    EXPECT_EQ(by_default_meta->get_shape(), (ov::Shape{2, 3}));
+}
+
 TEST_P(WeightsBankTest, SharedConstantsAreAdoptedWithoutAllocation) {
     using ov::npuw::weights::LazyTensor;
 
@@ -631,29 +955,34 @@ TEST_P(WeightsBankTest, SharedConstantsAreAdoptedWithoutAllocation) {
         SCOPED_TRACE(name);
         const auto stored = bank_instance.get(uids.at(name), device);
         EXPECT_EQ(read_u8(stored), shared.expected_data.at(name));
+        // REQUIREMENT: the bank stores the shared weight itself: same memory, no allocation. The device bank gets it
+        // imported into the device (a remote tensor) by the allocation strategy of the meta of the shared Const.
+        EXPECT_EQ(tensor_data_ptr(stored), shared.constant(name)->get_data_ptr());
+        // The device bank stores a WeightSharingTensorView: set_tensor() gets its remote tensor
+        const auto view = as_weight_sharing_tensor_view(ov::get_tensor_impl(stored));
         if (device == "CPU") {
-            // REQUIREMENT: the CPU bank stores the view of the shared weight: same memory, no allocation
-            EXPECT_EQ(stored.data(), shared.constant(name)->get_data_ptr());
+            EXPECT_EQ(view, nullptr);
         } else {
-            // TODO/REVIEW: the device bank still copies the shared weight until the IRemoteTensor import exists
-            EXPECT_NE(tensor_data_ptr(stored), shared.constant(name)->get_data_ptr());
+            ASSERT_NE(view, nullptr);
+            EXPECT_TRUE(view->has_remote_tensor());
+            EXPECT_TRUE(ov::make_tensor(select_tensor_for_device(ov::get_tensor_impl(stored))).is<ov::RemoteTensor>());
         }
     }
     // REQUIREMENT: the bank evaluation does not modify the context of the shared weights (read concurrently by the
     // shared Consts): the bank writes its own context only
     EXPECT_EQ(context_sizes(*context), shared_context_before);
-    if (device == "CPU") {
-        // REQUIREMENT: no bank source is allocated for a shared weight: the bank context only holds the merged sources
-        // of the shared weights (the two copied ones as runtime sources, the mapping as a cache source)
-        EXPECT_EQ(bank_context->m_runtime_sources.size(), 2u);
-        for (const auto& [source_id, source] : bank_context->m_runtime_sources) {
-            EXPECT_EQ(context->m_runtime_sources.count(source_id), 1u);
-        }
-        EXPECT_EQ(bank_context->m_cache_sources.size(), 1u);
-    } else {
-        // The device bank allocates its own copies, in addition to the merged sources
-        EXPECT_EQ(bank_context->m_runtime_sources.size(), 2u + uids.size());
-        EXPECT_EQ(stat_after.created_host_tensors - stat_before.created_host_tensors, uids.size());
+    // REQUIREMENT: no bank source is allocated for a shared weight: the bank context only holds the merged sources
+    // of the shared weights (the two copied ones as runtime sources, the mapping as a cache source)
+    EXPECT_EQ(bank_context->m_runtime_sources.size(), 2u);
+    for (const auto& [source_id, source] : bank_context->m_runtime_sources) {
+        EXPECT_EQ(context->m_runtime_sources.count(source_id), 1u);
+    }
+    EXPECT_EQ(bank_context->m_cache_sources.size(), 1u);
+    if (device != "CPU") {
+        // The device bank imports every shared weight and allocates nothing
+        EXPECT_EQ(stat_after.imported_remote_tensors - stat_before.imported_remote_tensors, uids.size());
+        EXPECT_EQ(stat_after.created_host_tensors, stat_before.created_host_tensors);
+        EXPECT_EQ(stat_after.allocated_remote_tensors, stat_before.allocated_remote_tensors);
     }
 }
 
@@ -686,13 +1015,8 @@ TEST_P(WeightsBankTest, CopiesAreReleasedWhenNoBankTensorViewsThem) {
     // REQUIREMENT: a shared source used only through a transformation is released once the transformation is evaluated
     EXPECT_TRUE(sources.at("aligned").expired());
     EXPECT_TRUE(sources.at("unaligned").expired());
-    if (device == "CPU") {
-        // REQUIREMENT: a shared source stored as it is lives as long as the bank keeps its view
-        EXPECT_FALSE(sources.at("heap").expired());
-    } else {
-        // The device bank stores a copy in the device memory: the shared source is released
-        EXPECT_TRUE(sources.at("heap").expired());
-    }
+    // REQUIREMENT: a shared source stored as it is lives as long as the bank keeps its view (CPU and device banks)
+    EXPECT_FALSE(sources.at("heap").expired());
 
     EXPECT_EQ(read_u8(bank_instance.get(heap_uid, device)), expected_data.at("heap"));
     auto expected_concat = expected_data.at("aligned");
@@ -826,6 +1150,64 @@ TEST_P(WeightsBankTest, ExportOfSharedWeightsMatchesLegacyFormat) {
     std::stringstream shared_stream;
     std::stringstream legacy_stream;
     write(shared_stream, shared_bank);
+    write(legacy_stream, legacy_bank);
+    EXPECT_EQ(shared_stream.str(), legacy_stream.str());
+}
+
+TEST(WeightsBankImportTest, RefusedImportOfSharedWeightsFallsBackToBankCopies) {
+    using ov::npuw::s11n::write;
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    auto remote_context = std::make_shared<ImportRefusingNpuRemoteContext>();
+    ON_CALL(*core, get_default_context(testing::_))
+        .WillByDefault(testing::Return(ov::SoPtr<ov::IRemoteContext>{remote_context, nullptr}));
+
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    auto shared = std::make_unique<SharedWeightsModel>(page_size);
+    const auto context = shared->shared_weights.context;
+    const auto expected_data = shared->expected_data;
+    const auto sources = observe_sources(*shared);
+    auto bank_context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank bank_instance(core, "NPU", "refused-import-bank", bank_context);
+    Bank legacy_bank(core, "NPU", "legacy-bank");
+
+    std::map<std::string, UID_Type> uids;
+    for (const auto& name : shared_constant_names) {
+        uids[name] = bank_instance.registerLT(LazyTensor(shared->constant(name), context), "NPU");
+        ASSERT_EQ(legacy_bank.registerLT(LazyTensor(shared->constant(name)), "NPU"), uids[name]);
+    }
+    const auto stat_before = remote_context->get_statistics_snapshot();
+    bank_instance.evaluate_and_allocate();
+    const auto stat_after = remote_context->get_statistics_snapshot();
+    legacy_bank.evaluate_and_allocate();
+    shared.reset();
+
+    EXPECT_EQ(remote_context->refused_imports, shared_constant_names.size());
+    // REQUIREMENT: a refused import is handled exactly as a HostTensorAllocation: one host tensor per weight
+    EXPECT_EQ(stat_after.created_host_tensors - stat_before.created_host_tensors, shared_constant_names.size());
+    for (const auto& name : shared_constant_names) {
+        SCOPED_TRACE(name);
+        const auto stored = bank_instance.get(uids.at(name), "NPU");
+        // REQUIREMENT: the bank copies the evaluated weight into the host tensor (as for any host allocation) and
+        // releases the shared source
+        EXPECT_FALSE(stored.is<ov::RemoteTensor>());
+        EXPECT_EQ(as_weight_sharing_tensor_view(ov::get_tensor_impl(stored)), nullptr);
+        EXPECT_EQ(read_u8(stored), expected_data.at(name));
+        EXPECT_TRUE(sources.at(name).expired());
+    }
+    // REQUIREMENT: the copies are bank tensors: registered as the bank's own sources, nothing merged
+    EXPECT_EQ(bank_context->m_runtime_sources.size(), shared_constant_names.size());
+    EXPECT_TRUE(bank_context->m_cache_sources.empty());
+    ASSERT_NO_FATAL_FAILURE(expect_runtime_weight_sources(bank_instance,
+                                                          {uids.at("aligned"), uids.at("unaligned"), uids.at("heap")},
+                                                          bank_context->m_runtime_sources,
+                                                          "NPU"));
+    // REQUIREMENT: the export writes the copies, as the legacy format does
+    std::stringstream shared_stream;
+    std::stringstream legacy_stream;
+    write(shared_stream, static_cast<Bank&>(bank_instance));
     write(legacy_stream, legacy_bank);
     EXPECT_EQ(shared_stream.str(), legacy_stream.str());
 }

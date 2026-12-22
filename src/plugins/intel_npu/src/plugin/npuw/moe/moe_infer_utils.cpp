@@ -12,6 +12,7 @@
 
 #include "../logging.hpp"
 #include "../util.hpp"
+#include "../weight_sharing_tensor_view.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 
@@ -94,6 +95,30 @@ ov::Tensor slice_expert_weight(const ov::Tensor& batched_weight, size_t expert_i
 
     // For >= 8-bit types, use util::view to create zero-copy strided view
     auto view_impl = ov::npuw::util::view(ov::get_tensor_impl(batched_weight), 0, expert_id, 1);
+
+    // A shared weight: the slice is a WeightSharingTensorView too, so that set_tensor() gets the slice of the remote
+    // tensor (a zero-copy RoiRemoteTensor over the imported memory) and the host readers the slice of the shared view
+    if (const auto shared = ov::npuw::weights::as_weight_sharing_tensor_view(ov::get_tensor_impl(batched_weight));
+        shared && shared->has_remote_tensor()) {
+        ov::Coordinate begin(shape.size(), 0);
+        ov::Coordinate end(shape.begin(), shape.end());
+        begin[0] = expert_id;
+        end[0] = expert_id + 1;
+        // The host slice does not own the memory: the shared weight does
+        ov::SoPtr<ov::ITensor> host_slice{view_impl._ptr, shared};
+        // The remote slice keeps the owner of the remote tensor (the source of the imported memory)
+        const auto& remote = shared->get_remote_tensor();
+        ov::SoPtr<ov::ITensor> remote_slice{ov::make_tensor(remote._ptr, begin, end), remote._so};
+        LOG_DEBUG("Sliced expert " << expert_id << " shared weight (host and remote views): " << shape << " -> "
+                                   << host_slice->get_shape());
+        return ov::make_tensor(ov::SoPtr<ov::ITensor>{
+            std::make_shared<ov::npuw::weights::WeightSharingTensorView>(host_slice,
+                                                                         shared->get_shared_view_params(),
+                                                                         remote_slice,
+                                                                         shared->get_remote_tensor_params()),
+            nullptr});
+    }
+
     ov::Tensor view_tensor = ov::make_tensor(view_impl);
 
     LOG_DEBUG("Sliced expert " << expert_id << " weight using util::view: " << shape << " -> "
@@ -203,8 +228,8 @@ void set_tensor_optimized(ov::SoPtr<ov::IAsyncInferRequest> request,
         tensor_impl->copy_to(clparam._ptr);
         LOG_DEBUG("Using copy for small tensor (" << tensor_bytes << " bytes)");
     } else {
-        // Large tensor: use set_tensor (zero-copy)
-        request->set_tensor(iport, tensor_impl);
+        // Large tensor: use set_tensor (zero-copy). A shared weight is given as its remote tensor
+        request->set_tensor(iport, ov::npuw::weights::select_tensor_for_device(tensor_impl));
     }
 }
 
