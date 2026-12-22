@@ -31,6 +31,14 @@ const std::vector<MoeTestShapeParams> moe_params_smoke = {
     },
 };
 
+std::vector<MoeTestShapeParams> with_masked_routing(std::vector<MoeTestShapeParams> moe_params) {
+    for (auto& params : moe_params) {
+        params.masked_routing = true;
+    }
+    return moe_params;
+}
+const std::vector<MoeTestShapeParams> moe_params_masked_routing = with_masked_routing(moe_params_smoke);
+
 std::vector<ov::AnyMap> generate_f32_config() {
     return {{{ov::hint::dynamic_quantization_group_size.name(), std::numeric_limits<uint64_t>::max()},
              {ov::hint::inference_precision.name(), ov::element::f32}}};
@@ -51,11 +59,13 @@ const std::vector<std::pair<ov::element::Type, int>> weights_precision_and_group
     {ov::element::i4, 64},
 };
 
-std::vector<MoeCompressedWeightsTestParams> compressed_weights_params(const std::vector<MoEType>& types,
-                                                                      MoEActivationType activation_type,
-                                                                      const std::vector<ov::AnyMap>& configs) {
+std::vector<MoeCompressedWeightsTestParams> compressed_weights_params(
+    const std::vector<MoEType>& types,
+    MoEActivationType activation_type,
+    const std::vector<ov::AnyMap>& configs,
+    const std::vector<MoeTestShapeParams>& moe_params = moe_params_smoke) {
     std::vector<MoeCompressedWeightsTestParams> params;
-    for (const auto& shape_params : moe_params_smoke) {
+    for (const auto& shape_params : moe_params) {
         for (const auto moe_type : types) {
             for (const auto& [weights_precision, group_size] : weights_precision_and_group_size) {
                 for (const auto& config : configs) {
@@ -95,6 +105,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_3gemm_gelu,
                                             ::testing::ValuesIn(generate_f32_config())),
                          MoESubgraphTest::getTestCaseName);
 
+INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_masked_routing,
+                         MoESubgraphTest,
+                         ::testing::Combine(::testing::ValuesIn(moe_params_masked_routing),
+                                            ::testing::ValuesIn(moe_types),
+                                            ::testing::Values(MoEActivationType::SWISH),
+                                            ::testing::ValuesIn(generate_f32_config())),
+                         MoESubgraphTest::getTestCaseName);
+
 INSTANTIATE_TEST_SUITE_P(
     smoke_MoeCompressedWeights,
     MoECompressedWeightsSubgraphTest,
@@ -106,6 +124,14 @@ INSTANTIATE_TEST_SUITE_P(
     MoECompressedWeightsSubgraphTest,
     ::testing::ValuesIn(compressed_weights_params({MoEType::MoE3GeMM}, MoEActivationType::GELU, generate_f32_config())),
     MoECompressedWeightsSubgraphTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_masked_routing,
+                         MoECompressedWeightsSubgraphTest,
+                         ::testing::ValuesIn(compressed_weights_params(moe_types,
+                                                                       MoEActivationType::SWISH,
+                                                                       generate_f32_config(),
+                                                                       moe_params_masked_routing)),
+                         MoECompressedWeightsSubgraphTest::getTestCaseName);
 
 #if !defined(_MSC_VER)
 INSTANTIATE_TEST_SUITE_P(
@@ -119,6 +145,14 @@ INSTANTIATE_TEST_SUITE_P(
     MoECompressedWeightsSubgraphTest,
     ::testing::ValuesIn(compressed_weights_params({MoEType::MoE3GeMM}, MoEActivationType::GELU, generate_f16_config())),
     MoECompressedWeightsSubgraphTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_masked_routing_f16,
+                         MoECompressedWeightsSubgraphTest,
+                         ::testing::ValuesIn(compressed_weights_params(moe_types,
+                                                                       MoEActivationType::SWISH,
+                                                                       generate_f16_config(),
+                                                                       moe_params_masked_routing)),
+                         MoECompressedWeightsSubgraphTest::getTestCaseName);
 #endif
 
 }  // namespace test

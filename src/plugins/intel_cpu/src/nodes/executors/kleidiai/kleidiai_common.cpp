@@ -23,6 +23,7 @@
 #include "nodes/executors/fullyconnected_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
@@ -297,7 +298,7 @@ public:
 
         const size_t groups_per_row = K / group_size;
         const size_t num_zero_points = N * groups_per_row;
-        const size_t weight_bytes = N * K / 2;
+        const size_t weight_bytes = weightsMemory->getSize();
 
         const auto* rhs_qau4_s1s0 = weightsMemory->getDataAs<uint8_t>();
 
@@ -504,13 +505,14 @@ public:
     }
 
     void packWeights(const MemoryArgs& memory, bool isTransposed) override {
+        MemoryCPtr weightsMemory = memory.at(ARG_WEI);
         std::vector<float> biasTemporaryMem, scaleTemporaryMem;
         float* biasPtr = getBiasAsFloat(biasTemporaryMem);
         float* scalePtr = getScalesAsFloat(scaleTemporaryMem, isTransposed);
 
         // (flip the sign bit of both nibbles), with the nibbles swapped from OpenVINO's s1s0 order to s0s1.
-        const auto* rhs_qsi4_s1s0 = memory.at(ARG_WEI)->getDataAs<const uint8_t>();
-        std::vector<uint8_t> rhs_qau4_s0s1(N * K / 2);
+        const auto* rhs_qsi4_s1s0 = weightsMemory->getDataAs<const uint8_t>();
+        std::vector<uint8_t> rhs_qau4_s0s1(weightsMemory->getSize());
         if (isTransposed) {
             // The packer takes N×K only: each output byte takes rows k and k + 1 of the K×N weights.
             const auto nibble = [&](size_t i) {
@@ -1773,7 +1775,7 @@ public:
         auto scale_stride = (K / group_size) * sizeof(uint16_t);
         auto* rhs_packed = rhsPackedMem->getData();
 
-        const size_t weightBytes = N * K / 2;
+        const size_t weightBytes = weightsMemory->getSize();
         std::vector<uint8_t> convertedRhs(weightBytes);
         for (size_t i = 0; i < weightBytes; i++) {
             convertedRhs[i] = rhs_native_qs4cx[i] ^ 0x88U;
@@ -1799,7 +1801,7 @@ public:
                                                       sr,
                                                       group_size,
                                                       convertedRhs.data(),
-                                                      N / 2,
+                                                      ov::util::get_memory_size(weightsMemory->getPrecision(), N),
                                                       biasPtr,
                                                       scalesBf16.data(),
                                                       scale_stride,
@@ -1819,7 +1821,7 @@ public:
                                                       sr,
                                                       group_size,
                                                       convertedRhs.data(),
-                                                      K / 2,
+                                                      ov::util::get_memory_size(weightsMemory->getPrecision(), K),
                                                       biasPtr,
                                                       scalesBf16.data(),
                                                       scale_stride,
@@ -2031,7 +2033,7 @@ public:
 
         const size_t groups_per_row = K / group_size;
         const size_t num_zero_points = N * groups_per_row;
-        const size_t weight_bytes = N * K / 2;
+        const size_t weight_bytes = weightsMemory->getSize();
 
         const auto* rhs_qau4_s1s0 = weightsMemory->getDataAs<uint8_t>();
 

@@ -121,7 +121,7 @@ GatherMatMulKleidiAIExecutor::GatherMatMulKleidiAIExecutor([[maybe_unused]] cons
             return std::make_shared<Memory>(engine, MemoryDescUtils::makeEmptyDesc());
         }
         const auto desc = dropFirstDim(mem->getDescPtr());
-        const size_t expertBytes = desc->getShape().getElementsCount() * desc->getPrecision().bitwidth() / 8;
+        const size_t expertBytes = desc->getCurrentMemSize();
         return std::make_shared<Memory>(engine, desc, mem->getDataAs<uint8_t>() + e * expertBytes);
     };
 

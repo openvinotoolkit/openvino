@@ -2,18 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "moe.hpp"
+
+#include <cstdint>
 #include <memory>
 #include <sstream>
 #include <vector>
 
 #include "common_test_utils/node_builders/moe_builders.hpp"
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/select.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "shared_test_classes/subgraph/weights_decompression_params.hpp"
 #include "u3_symmetric_zero_point.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
-#include "moe.hpp"
 
 using namespace CPUTestUtils;
 
@@ -41,6 +46,34 @@ inline std::ostream& operator<<(std::ostream& os, const MoEActivationType& type)
     }
 }
 
+// Masked routing: the GGUF frontend maps skipped expert ids to expert 0, so a token can select expert 0 several times
+// and expert 0 can get more rows than there are tokens. TopK never repeats an expert within a token, so this sends the
+// last two routes of every token to expert 0: expert 0 gets at least two rows per token. Every route keeps its routing
+// weight, so the output of every route contributes to the result. The router scatter sums the weights of a repeated
+// expert (Reduction::SUM): the GatherMatmul graph adds the weighted output of every route, and with the default
+// Reduction::NONE the reference model would keep only one of the weights.
+static void apply_masked_routing(const std::shared_ptr<ov::Model>& model, size_t topk) {
+    OPENVINO_ASSERT(topk >= 2, "Masked routing needs at least two routes per token");
+    std::shared_ptr<ov::op::v12::ScatterElementsUpdate> router_scatter;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto scatter = ov::as_type_ptr<ov::op::v12::ScatterElementsUpdate>(node)) {
+            OPENVINO_ASSERT(router_scatter == nullptr, "Expected one router ScatterElementsUpdate");
+            router_scatter = scatter;
+        }
+    }
+    OPENVINO_ASSERT(router_scatter != nullptr, "Router ScatterElementsUpdate not found");
+
+    std::vector<int32_t> masked_routes(topk, 0);
+    masked_routes[topk - 2] = 1;
+    masked_routes[topk - 1] = 1;
+    const auto route_mask = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{1, topk}, masked_routes);
+    const auto indices = router_scatter->input_value(1);
+    const auto expert_0 = ov::op::v0::Constant::create(indices.get_element_type(), ov::Shape{}, {0});
+    router_scatter->input(1).replace_source_output(std::make_shared<ov::op::v1::Select>(route_mask, expert_0, indices));
+    router_scatter->set_reduction(ov::op::v12::ScatterElementsUpdate::Reduction::SUM);
+    model->validate_nodes_and_infer_types();
+}
+
 std::string MoESubgraphTest::generateBaseMoeTestName(const MoeTestShapeParams& moe_params,
                                                const MoEType& moe_type,
                                                const ov::AnyMap& additional_config) {
@@ -53,6 +86,9 @@ std::string MoESubgraphTest::generateBaseMoeTestName(const MoeTestShapeParams& m
     result << "top_k_experts=" << moe_params.topk << "_";
     result << "total_experts=" << moe_params.number_of_experts << "_";
     result << "intermediate_size=" << moe_params.intermediate_size << "_";
+    if (moe_params.masked_routing) {
+        result << "masked_routing_";
+    }
     result << "moe_type=" << moe_type << "_";
 
     result << "config=(";
@@ -132,6 +168,9 @@ void MoESubgraphTest::SetUp() {
                                         activation_type);
     } else {
         OPENVINO_THROW("Unsupported MoEType");
+    }
+    if (moe_params.masked_routing) {
+        apply_masked_routing(function, moe_params.topk);
     }
 }
 
@@ -258,6 +297,9 @@ void MoECompressedWeightsSubgraphTest::SetUp() {
                                         activation_type);
     } else {
         OPENVINO_THROW("Unsupported MoEType");
+    }
+    if (moe_params.masked_routing) {
+        apply_masked_routing(function, moe_params.topk);
     }
 }
 
