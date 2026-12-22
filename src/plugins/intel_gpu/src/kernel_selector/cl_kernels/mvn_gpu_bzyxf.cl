@@ -3,15 +3,36 @@
 //
 
 #include "include/batch_headers/fetch_data.cl"
+#include "include/batch_headers/sub_group_shuffle.cl"
 
 // Within-channel MVN for dense channels-last (bzyxf) tensors, run as three kernels:
-//   stats:     per work-group partial sum / sum of squares, shifted by the first voxel for stability
+//   stats:     per work-group Welford (count, mean, M2), merged pairwise
 //   finalize:  per (b, f) mean and inverse std
 //   normalize: elementwise normalization + fused ops
 
 #define F_NUM      INPUT0_FEATURE_NUM
 #define S_SIZE     (INPUT0_SIZE_X * INPUT0_SIZE_Y * INPUT0_SIZE_Z)
 #define IN_BATCH   (INPUT0_OFFSET + b * INPUT0_BATCH_PITCH)
+
+#if MVN_KERNEL_STATS || MVN_KERNEL_FINALIZE
+
+// Stats and finalize kernels share one program, so guard against redefinition.
+#ifndef MVN_BZYXF_MERGE_STATS_DEFINED
+#define MVN_BZYXF_MERGE_STATS_DEFINED
+// Chan et al. merge of (count, mean, M2) accumulators.
+inline void merge_stats(float* n, float* mean, float* m2, float nb, float mb, float m2b) {
+    const float total = *n + nb;
+    if (total > 0.f) {
+        const float frac = nb / total;
+        const float d = mb - *mean;
+        *mean += d * frac;
+        *m2 += m2b + d * d * (*n) * frac;
+        *n = total;
+    }
+}
+#endif
+
+#endif
 
 #if MVN_KERNEL_STATS
 
@@ -26,41 +47,55 @@ KERNEL(mvn_bzyxf_stats)(const __global INPUT0_TYPE* input, __global float* parti
     const uint sglid = get_sub_group_local_id();
     const __global INPUT0_TYPE* in_b = input + IN_BATCH;
 
-    float shift[F_NUM];
-    float sum[F_NUM];
-    float sq[F_NUM];
+    float cnt = 0.f;
+    float mean[F_NUM];
+    float m2[F_NUM];
     unroll_for (uint f = 0; f < F_NUM; ++f) {
-        shift[f] = (float)in_b[f];
-        sum[f] = 0.f;
-        sq[f] = 0.f;
+        mean[f] = 0.f;
+        m2[f] = 0.f;
     }
 
+    // Per-work-item Welford update.
     for (uint s = get_global_id(0); s < S_SIZE; s += GWS) {
         const __global INPUT0_TYPE* p = in_b + s * F_NUM;
+        cnt += 1.f;
+        const float rcp = 1.f / cnt;
         unroll_for (uint f = 0; f < F_NUM; ++f) {
-            const float v = (float)p[f] - shift[f];
-            sum[f] += v;
-            sq[f] = fma(v, v, sq[f]);
+            const float v = (float)p[f];
+            const float d = v - mean[f];
+            mean[f] += d * rcp;
+            m2[f] = fma(d, v - mean[f], m2[f]);
         }
     }
 
-    __local float slm[SG_NUM * F_NUM * 2];
+    __local float slm[SG_NUM * F_NUM * 3];
     unroll_for (uint f = 0; f < F_NUM; ++f) {
-        const float s_sum = sub_group_reduce_add(sum[f]);
-        const float s_sq = sub_group_reduce_add(sq[f]);
+        float n = cnt;
+        float m = mean[f];
+        float q = m2[f];
+        for (uint off = SIMD / 2; off > 0; off >>= 1) {
+            merge_stats(&n, &m, &q, sub_group_shuffle(n, sglid ^ off), sub_group_shuffle(m, sglid ^ off),
+                        sub_group_shuffle(q, sglid ^ off));
+        }
         if (sglid == 0) {
-            slm[(sgid * F_NUM + f) * 2] = s_sum;
-            slm[(sgid * F_NUM + f) * 2 + 1] = s_sq;
+            slm[(sgid * F_NUM + f) * 3] = n;
+            slm[(sgid * F_NUM + f) * 3 + 1] = m;
+            slm[(sgid * F_NUM + f) * 3 + 2] = q;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     const uint lid = get_local_id(0);
-    if (lid < F_NUM * 2) {
-        float acc = 0.f;
-        for (uint i = 0; i < SG_NUM; ++i)
-            acc += slm[i * F_NUM * 2 + lid];
-        partial[(b * GROUPS + group) * F_NUM * 2 + lid] = acc;
+    if (lid < F_NUM) {
+        float n = 0.f, m = 0.f, q = 0.f;
+        for (uint i = 0; i < SG_NUM; ++i) {
+            const uint idx = (i * F_NUM + lid) * 3;
+            merge_stats(&n, &m, &q, slm[idx], slm[idx + 1], slm[idx + 2]);
+        }
+        const uint out = ((b * GROUPS + group) * F_NUM + lid) * 3;
+        partial[out] = n;
+        partial[out + 1] = m;
+        partial[out + 2] = q;
     }
 }
 
@@ -70,16 +105,14 @@ KERNEL(mvn_bzyxf_finalize)(const __global INPUT0_TYPE* input, const __global flo
     const uint f = get_global_id(0);
     const uint b = get_global_id(1);
 
-    float sum = 0.f;
-    float sq = 0.f;
+    float n = 0.f, mean = 0.f, m2 = 0.f;
     for (uint g = 0; g < GROUPS; ++g) {
-        sum += partial[((b * GROUPS + g) * F_NUM + f) * 2];
-        sq += partial[((b * GROUPS + g) * F_NUM + f) * 2 + 1];
+        const uint idx = ((b * GROUPS + g) * F_NUM + f) * 3;
+        merge_stats(&n, &mean, &m2, partial[idx], partial[idx + 1], partial[idx + 2]);
     }
-    const float shifted_mean = sum / S_SIZE;
-    const float var = fmax(sq / S_SIZE - shifted_mean * shifted_mean, 0.f);
+    const float var = fmax(m2 / S_SIZE, 0.f);
 
-    stats[(b * F_NUM + f) * 2] = shifted_mean + (float)input[IN_BATCH + f];
+    stats[(b * F_NUM + f) * 2] = mean;
 #if NORMALIZE_VARIANCE
 #   if defined EPS_OUTSIDE_SQRT
     stats[(b * F_NUM + f) * 2 + 1] = 1.f / (sqrt(var) + EPSILON);
