@@ -6,8 +6,8 @@ These instructions apply to changes in this repository. Follow more specific
 instructions and skills when they are available for the files being changed.
 Skills are available through `.agents/skills/`, a symlink to `.claude/skills/`;
 if the checkout has it as a plain file (Git `core.symlinks=false`), use
-`.claude/skills/` directly. Load a skill when its description matches the task;
-a matching skill comes first.
+`.claude/skills/` directly. Load a skill when its description matches the task,
+and read it before other documentation.
 For code reviews, start with `.agents/skills/code-review/SKILL.md` and then
 load the component references selected by its path-routing table. Always load
 and follow `.agents/skills/code-review/references/delivery.md` exactly: the review report

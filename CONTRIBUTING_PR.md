@@ -18,6 +18,9 @@ gh search issues --repo openvinotoolkit/openvino "<short area keywords>"
 git log --oneline -S "<function or class name>" upstream/master
 ```
 
+In the `git` commands in this file, `upstream` is the remote that points to
+`openvinotoolkit/openvino`; run `git fetch upstream` first.
+
 * If an open or draft PR already addresses the same problem, do not open
   another one. Review, test, or comment on the existing PR instead.
 * If someone in the issue already said they are working on it, coordinate with
@@ -26,8 +29,9 @@ git log --oneline -S "<function or class name>" upstream/master
   what your change adds.
 * Work tracked only in internal trackers is not visible to these searches.
 * AI agents: if these checks find overlapping work, stop and report it to the
-  user with the links instead of writing code. If the checks cannot be run,
-  for example without GitHub access, say that they were not done.
+  user with the links instead of writing code, unless the user confirms to
+  continue. If the checks cannot be run, for example without GitHub access, say
+  that they were not done.
 
 
 ## General Rules of a Good Pull Request
