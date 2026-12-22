@@ -28,6 +28,7 @@ audio branch. Built-in entries come from `projector_catalog` in
 | Vision | `lfm3vl` | temporal packed patches and streaming vision |
 | Vision | `gemma4v`, `gemma4uv` | two-axis positions, per-tensor clipping, pooling; unified patch normalization |
 | Vision | `muse-glimmer` | sparse/global windows, two-axis RoPE, pixel shuffle |
+| Vision | `muse-glimmer-1.5` | `muse-glimmer` with a patch embedding per frame of a pair and 2x2 pooled video tokens |
 | Vision | `inkling2v` | CLS token, resized learned positions, two-axis pair RoPE, layer scales, spatial merging |
 | Vision | `deepseekocr`, `deepseekocr2` | SAM local/global attention, tiles, queries, view separators |
 | Audio | `gemma4a` | causal convolution, 12-position relative attention with softcap |
@@ -69,6 +70,10 @@ supported; see [files with vision and audio encoders](#files-with-vision-and-aud
   `mmproj-model-f16-4x.gguf` (revision `0133ad8d`) was checked manually against
   `mmproj_oracle` at `604cc43` on CPU with f32 inference precision at 448×448 and 280×420:
   NMSE 8.1e-5 and 1.1e-4 on the BF16 file, 7.7e-7 and 6.7e-7 on its represented-F32 copy.
+- `muse-glimmer-1.5` needs llama.cpp `b4db4ebf` or later, so it is not in the model-hub lists
+  either. `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (revision `916bf4e6`) was checked manually
+  against `mmproj_oracle` at `b4db4ebf` on CPU with one 448x224 image: NMSE 2.9e-6 on its
+  represented-F32 copy; see [Q4_1 projector weights](#q4_1-projector-weights) for the file itself.
 - Encoder tests do not validate media preprocessing, media insertion or complete VLM/audio
   generation. A catalog entry is not a claim of coverage for every checkpoint, resolution,
   quantization or device.
@@ -143,6 +148,25 @@ and 80x80 pixels. Each reuses the request on the first grid after the second, th
 interfaces. `Layout::VISION_ENCODERS` and end-to-end image chat are not implemented for this
 projector.
 
+## Muse Glimmer 1.5 vision
+
+`muse-glimmer-1.5` is the `muse-glimmer` encoder with a patch embedding per frame of a pair
+(`v.patch_embd.weight` and `v.patch_embd.weight.1`) and pooled video tokens. A file of this
+type without `v.patch_embd.weight.1` is rejected. As in llama.cpp, `v.patch_embd.bias` is not
+applied to a frame pair.
+
+It adds two native inputs to those of `muse-glimmer`. `vision.pixel_values_1` (`[1,3,H,W]`) is
+the second frame of the pair; a still image is passed as both frames. A `muse-glimmer` file
+that carries `v.patch_embd.weight.1` gets this input too. `vision.pool_indices`
+(I32, `[1,1,1,4*M]`) lists four raster patch indices for each of the `M` cells that enter the
+pixel shuffle, and the cell is their mean: the 2x2 block of the cell for video, the same patch
+four times for an image. `vision.merge_indices` then address the grid of cells.
+[`muse_glimmer_indices`](../tests/mmproj_fixtures.py) builds both forms.
+
+F32 llama.cpp CPU fixtures at `b4db4ebf88c515e9d525c4065748741e0912e829` check an image on two
+rectangular grids and a pair of different frames with 2x2 pooling. See
+[Q4_1 projector weights](#q4_1-projector-weights) for the published INT4 file.
+
 ## Runtime metadata
 
 Model rt_info `gguf_mmproj` keeps every source `clip.*` key and adds derived values such as
@@ -186,7 +210,7 @@ separate clone for each modality:
 |---|---|
 | `image` | Native pixel inputs are kept |
 | `padded_patches` | Raster patches followed by padding, with per-patch (x, y) positions |
-| `windowed_patches` | Flattened patches and `image_grid_thw`; window, merge and position indices are derived in the graph |
+| `windowed_patches` | Flattened patches and `image_grid_thw`; window, merge and position indices are derived in the graph. For `muse-glimmer-1.5` this layout encodes still images only |
 | `split_merger` | Separate patch-embedding, position-table and merger models |
 | `packed_patches` | One packed pixel strip with positions, a patch grid and merge/window indices |
 | `temporal_packed_patches` | `[groups,rows,cols,patch features]` pixels; raster positions are derived in the graph and groups are encoded independently |
@@ -284,6 +308,18 @@ complete image groups.
 Close greedy choices can diverge between engines because of different quantized arithmetic.
 Q4_K_M conversion has a known accuracy loss relative to llama.cpp, so Q4_K_M differences alone
 do not indicate an mmproj integration regression.
+
+### Q4_1 projector weights
+
+The Q4_1 tensors of `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`meta-models/Muse-Glimmer-1.5-30B-GGUF`,
+revision `916bf4e6737f6e99751310a7d4c569f21da516aa`) store grids that are symmetric around zero,
+with zero points close to 7.5. The default integer zero point of
+[Q4_1 weights](quantization.md#q4_1) moves every weight of a block by half a step. For one
+448x224 image on CPU the embeddings then differ from a llama.cpp CPU run on an F32 copy of
+the file by NMSE `1.8e-1` (cosine 0.92). With `OV_GGUF_Q4_K_ZP_F16=1` the difference is NMSE
+`1.1e-3`, and `1.6e-5` with the strict settings of the
+[accuracy controls](quantization.md#accuracy-controls). The file converts either way; set the
+variable before the process starts to keep the fractional zero points.
 
 ### Legacy export layouts
 

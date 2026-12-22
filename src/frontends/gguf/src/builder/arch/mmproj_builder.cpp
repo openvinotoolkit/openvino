@@ -87,6 +87,7 @@ constexpr ProjectorTopology projector_catalog[] = {
     {"vision", "phi4", EncoderTopology::PHI4},
     {"vision", "lfm2", EncoderTopology::LFM2, 0, ProjectorLayout::Image},
     {"vision", "muse-glimmer", EncoderTopology::MUSE_GLIMMER, 0, ProjectorLayout::WindowedPatches},
+    {"vision", "muse-glimmer-1.5", EncoderTopology::MUSE_GLIMMER, 0, ProjectorLayout::WindowedPatches},
     {"vision", "inkling2v", EncoderTopology::INKLING2},
     {"vision", "gemma4v", EncoderTopology::GEMMA4, RMS_NORM, ProjectorLayout::PaddedPatches},
     {"vision", "gemma4uv", EncoderTopology::UNIFIED_VISION, 0, ProjectorLayout::PaddedPatches},
@@ -974,7 +975,15 @@ private:
     GgufValue muse_glimmer_vision(const EncoderConfig& c) {
         auto pixels = g.add_input("vision.pixel_values", ov::element::f32, {1, 3, -1, -1});
         auto spatial = convolution(pixels, "v.patch_embd.weight", c.patch);
-        auto x = patch_embeddings(spatial, c.width);
+        const bool pooled = c.projector == "muse-glimmer-1.5";
+        const bool temporal = pooled || g.tensors().has("v.patch_embd.weight.1");
+        if (temporal) {
+            // One kernel slab per frame of a pair; a still image is its own second frame.
+            auto second = g.add_input("vision.pixel_values_1", ov::element::f32, {1, 3, -1, -1});
+            spatial = add(spatial, convolution(second, "v.patch_embd.weight.1", c.patch));
+        }
+        // As in llama.cpp, the frame pair path has no patch bias.
+        auto x = patch_embeddings(spatial, c.width, !temporal);
         auto table = g.tensors().require("v.position_embd.weight");
         table = resize_square_table(table, spatial, c.width, 1, "Muse Glimmer");
         x = add(x, reshape(transpose(table, {0, 2, 3, 1}), {1, 1, -1, c.width}));
@@ -985,6 +994,11 @@ private:
         auto mask = g.add_input("vision.window_mask", ov::element::f32, {-1, 1, 1, muse_window * muse_window});
         x = vit(x, c, {}, pos_x, mask, pos_y);
         x = gather_rows(x, "output_indices");
+        if (pooled) {
+            // Mean of four source patches per cell: a 2x2 block for video, one patch four times for an image.
+            x = transpose(reshape(gather_rows(x, "pool_indices"), {1, -1, 4, c.width}));
+            x = reshape(g.node("GGML_OP_MEAN", {x}), {1, 1, -1, c.width});
+        }
         x = gather_rows(x, "merge_indices");
         // Channel-outer pixel shuffle: each channel's spatial neighbours stay together.
         x = reshape(x, {1, -1, c.merge * c.merge, c.width});

@@ -1592,6 +1592,9 @@ INSTANTIATE_TEST_SUITE_P(VisionEncoders,
                                            std::make_pair("muse-glimmer", "vision.patch_size"),
                                            std::make_pair("muse-glimmer", "vision.window_size"),
                                            std::make_pair("muse-glimmer", "vision.merge"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.patch_size"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.window_size"),
+                                           std::make_pair("muse-glimmer-1.5", "vision.merge"),
                                            std::make_pair("qwen3vl_merger", "clip.vision.embedding_length"),
                                            std::make_pair("qwen3vl_merger", "clip.vision.attention.head_count")));
 
@@ -1881,6 +1884,50 @@ TEST_F(GGUFMMProj, Qwen25OmniResolvesProjectorPerModality) {
             return input.get_names().count(name);
         })) << name;
     }
+}
+
+TEST_F(GGUFMMProj, MuseGlimmerFramePairFollowsSecondPatchSlab) {
+    const auto build = [&](const std::string& projector, bool second_slab) {
+        writer = ov_gguf_test::GgufWriter{};
+        writer.kv_str("general.architecture", "clip");
+        writer.kv_bool("clip.use_gelu", true);
+        encoder("vision", projector);
+        if (second_slab)
+            weight("v.patch_embd.weight.1", {2, 2, 3, 8});
+        weight("mm.0.weight", {32, 10});
+        weight("mm.1.weight", {10, 10});
+        weight("mm.2.weight", {10, 6});
+        return convert();
+    };
+    const auto has_input = [](const std::shared_ptr<ov::Model>& model, const std::string& name) {
+        const auto& inputs = model->inputs();
+        return std::any_of(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& input) {
+            return input.get_names().count(name) != 0;
+        });
+    };
+    const auto additions = [](const std::shared_ptr<ov::Model>& model) {
+        const auto ops = model->get_ops();
+        return std::count_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& node) {
+            return ov::is_type<ov::op::v1::Add>(node);
+        });
+    };
+
+    const auto folded = build("muse-glimmer", false);
+    EXPECT_FALSE(has_input(folded, "vision.pixel_values_1"));
+    EXPECT_FALSE(has_input(folded, "vision.pool_indices"));
+
+    // The frame pair replaces the patch bias: one Add for the second slab, none for the bias.
+    const auto pair = build("muse-glimmer", true);
+    EXPECT_TRUE(has_input(pair, "vision.pixel_values_1"));
+    EXPECT_FALSE(has_input(pair, "vision.pool_indices"));
+    EXPECT_EQ(additions(pair), additions(folded));
+
+    const auto pooled = build("muse-glimmer-1.5", true);
+    EXPECT_TRUE(has_input(pooled, "vision.pixel_values_1"));
+    EXPECT_TRUE(has_input(pooled, "vision.pool_indices"));
+    EXPECT_EQ(additions(pooled), additions(folded));
+
+    OV_EXPECT_THROW(build("muse-glimmer-1.5", false), ov::Exception, testing::HasSubstr("v.patch_embd.weight.1"));
 }
 
 TEST_F(GGUFMMProj, ResamplerRejectsUnknownVersion) {
@@ -2319,6 +2366,8 @@ TEST_P(GGUFMMProjDynamicAccuracy, ReusesCompiledModelAcrossGrids) {
 INSTANTIATE_TEST_SUITE_P(Reference,
                          GGUFMMProjDynamicAccuracy,
                          ::testing::Values("muse-glimmer",
+                                           "muse-glimmer-1.5",
+                                           "muse-glimmer-1.5_video",
                                            "inkling2v",
                                            "qwen2.5vl_merger_grids",
                                            "resampler_grids",
@@ -2491,7 +2540,7 @@ TEST_P(GGUFMMProjGenAIVisionLayout, MatchesSourceGraph) {
             }
             actual =
                 infer(models.at("vision_embeddings"), {{"pixel_values", values}, {"image_position_ids", positions}});
-        } else if (projector == "muse-glimmer") {
+        } else if (projector == "muse-glimmer" || projector == "muse-glimmer-1.5") {
             const size_t dim = 3 * patch * patch;
             ov::Tensor values(ov::element::f32, {count, dim});
             for (size_t i = 0; i < count; ++i)
@@ -2600,6 +2649,7 @@ INSTANTIATE_TEST_SUITE_P(Reference,
                                            "gemma4v_one_sided",
                                            "gemma4uv",
                                            "muse-glimmer",
+                                           "muse-glimmer-1.5",
                                            "qwen3vl_merger",
                                            "lfm2",
                                            "lfm2_no_norm"));

@@ -28,7 +28,7 @@ SINGLE_GRID = ("gemma3", "gemma3_fused", "gemma3_legacy", "idefics3", "janus_pro
 # Single-grid models rerun here on two grids with different token counts.
 REGRIDDED = ("qwen2.5vl_merger_grids", "resampler_grids")
 GEMMA3NV_FAMILIES = ("gemma3nv", "gemma3nv_uir", "gemma3nv_attention")
-TWO_GRID = ("inkling2v", "muse-glimmer", "pixtral", "pixtral_merge", "phi4", "lfm2", "lfm2_no_norm", "lfm2a", "gemma4v", "gemma4uv", "gemma4uv_low_contrast",
+TWO_GRID = ("inkling2v", "muse-glimmer", "muse-glimmer-1.5", "muse-glimmer-1.5_video", "pixtral", "pixtral_merge", "phi4", "lfm2", "lfm2_no_norm", "lfm2a", "gemma4v", "gemma4uv", "gemma4uv_low_contrast",
             "gemma4ua", "gemma4v_one_sided", "minicpmv4_6", "minicpmv4_7", "minicpmv4_7_4x", "minicpm_ocr_1_0_4x", "qwen3a", "qwen3tts_spkenc", "gemma3nv", "gemma4a", "deepseekocr", "deepseekocr2",
             "deepseekocr_resize", "deepseekocr_overview", "deepseekocr2_overview", "gemma3nv_attention",
             "gemma3nv_uir", *REGRIDDED)
@@ -337,14 +337,18 @@ def write_inkling_vision_model(path):
     return 12
 
 
-def write_muse_model(path):
-    """Muse Glimmer: sparse/global windows, two-axis RoPE and pixel-shuffle merging."""
+def write_muse_model(path, temporal=False):
+    """Muse Glimmer: sparse/global windows, two-axis RoPE and pixel-shuffle merging.
+    `temporal` writes the 1.5 layout: a patch embedding slab per frame of a pair, no patch bias."""
     w = gguf.GGUFWriter(path, "clip")
     t = TensorWriter(w, np.random.default_rng(20260922))
     tensor, linear = t.tensor, t.linear
     width, hidden, layers = 32, 48, 6
     w.add_bool("clip.has_vision_encoder", True)
-    w.add_string("clip.projector_type", "muse-glimmer")
+    if temporal:
+        w.add_string("clip.vision.projector_type", "muse-glimmer-1.5")
+    else:
+        w.add_string("clip.projector_type", "muse-glimmer")
     w.add_bool("clip.use_gelu", True)
     for name, value in {"embedding_length": width, "feed_forward_length": hidden,
                         "block_count": layers, "projection_dim": 12, "attention.head_count": 4,
@@ -359,7 +363,10 @@ def write_muse_model(path):
         t.norm(name, width)
 
     tensor("v.patch_embd.weight", (width, 3, 2, 2))
-    tensor("v.patch_embd.bias", (width,))
+    if temporal:
+        tensor("v.patch_embd.weight.1", (width, 3, 2, 2))
+    else:
+        tensor("v.patch_embd.bias", (width,))
     tensor("v.position_embd.weight", (9, width))  # 3x3 windows; the fixture grids leave partial ones
     norm("v.pre_ln")
     norm("v.post_ln")
@@ -422,8 +429,8 @@ def write_grid_model(path, family):
     lfm2_norm = family != "lfm2_no_norm"
     if family == "lfm2_no_norm":
         family = "lfm2"
-    if family == "muse-glimmer":
-        return write_muse_model(path)
+    if family.startswith("muse-glimmer"):
+        return write_muse_model(path, family != "muse-glimmer")
     if family == "qwen3tts_spkenc":
         return write_speaker_model(path)
     attention_fixture = family == "gemma3nv_attention"
@@ -713,6 +720,13 @@ def grid_inputs(family, width, height, seed=42):
     if family == "muse-glimmer":
         raw = np.random.default_rng(42).uniform(-1, 1, (height, width, 3)).astype(np.float32)
         return raw, {"pixel_values": raw.transpose(2, 0, 1)[None], **muse_glimmer_indices(height // 2, width // 2, 3)}
+    if family.startswith("muse-glimmer-1.5"):
+        # An image is its own second frame; a video pair has two frames and 2x2 pooled tokens.
+        video = family.endswith("_video")
+        raw = np.random.default_rng(42).uniform(-1, 1, (height, width, 3)).astype(np.float32)
+        second = np.random.default_rng(43).uniform(-1, 1, (height, width, 3)).astype(np.float32) if video else raw
+        return raw, {"pixel_values": raw.transpose(2, 0, 1)[None], "pixel_values_1": second.transpose(2, 0, 1)[None],
+                     **muse_glimmer_indices(height // 2, width // 2, 3, pool=2 if video else 1)}
     family, variants = split_variants(family, *VARIANTS)
     overview = "_overview" in variants
     raw = np.random.default_rng(seed).normal(.1, .4, (height, width) if family in {"gemma4ua", "gemma4a", "qwen3a", "qwen3tts_spkenc"} else (height, width, 3)).astype(np.float32)
@@ -819,8 +833,12 @@ def two_grid_fixture(oracle, family):
                 "gemma4ua": [(3, 640), (5, 640)],
                 "gemma4uv_low_contrast": [(96, 48), (48, 144)],
                 "muse-glimmer": [(12, 8), (4, 4)],
+                "muse-glimmer-1.5": [(12, 8), (4, 12)],
             }.get(family, [(16, 8), (8, 24)])
         environment = dict(os.environ, **({"GGUF_ORACLE_OVERVIEW": "1"} if family.endswith("_overview") else {}))
+        video = family == "muse-glimmer-1.5_video"
+        if video:
+            environment["GGUF_ORACLE_VIDEO"] = "1"
         fixtures = {"model": np.frombuffer(path.read_bytes(), np.uint8)}
         for step, (width, height) in enumerate(sizes):
             if family in REGRIDDED:
@@ -832,7 +850,8 @@ def two_grid_fixture(oracle, family):
                     raw, values = grid_inputs(family, width, height, seed=43)
                 else:
                     raw, values = grid_inputs(family, width, height)
-                embeddings = run_encoder_oracle(oracle, path, family, width, height, raw, env=environment)
+                second = np.ascontiguousarray(values["pixel_values_1"][0].transpose(1, 2, 0)) if video else None
+                embeddings = run_encoder_oracle(oracle, path, family, width, height, raw, second, env=environment)
             values["embeddings"] = embeddings.reshape(1, 1, -1, width_out)
             fixtures.update({f"{step}.{k}": np.ascontiguousarray(v) for k, v in values.items()})
         return fixtures

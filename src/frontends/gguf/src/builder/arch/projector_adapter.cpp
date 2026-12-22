@@ -210,7 +210,15 @@ void windowed_patch_layout(const std::shared_ptr<ov::Model>& model, int64_t patc
     auto thw = std::make_shared<v0::Squeeze>(grid, ints({0}));
     auto rows = gather_dims(thw, {1});
     auto cols = gather_dims(thw, {2});
-    replace_input(model, "pixel_values", image_from_patches(pixels, rows, cols, patch, false));
+    auto image = image_from_patches(pixels, rows, cols, patch, false);
+    // A still image is its own second frame, and every pooled cell holds one patch.
+    if (find_parameter(model, "pixel_values_1"))
+        replace_input(model, "pixel_values_1", image);
+    if (find_parameter(model, "pool_indices")) {
+        auto slot = range(multiply(multiply(rows, cols), scalar(4)));
+        replace_input(model, "pool_indices", flat_index(divide(slot, scalar(4))));
+    }
+    replace_input(model, "pixel_values", image);
 
     // Slots outside the image repeat the window's first patch and are masked out as keys.
     const int64_t slots = window * window;
