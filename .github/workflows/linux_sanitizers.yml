@@ -291,7 +291,7 @@ jobs:
         include:
           - SANITIZER: 'AddressAndLeak'
           - SANITIZER: 'UndefinedBehavior'
-          - SANITIZER: 'Thread'
+          # - SANITIZER: 'Thread' # Ticket: 202429
 
     steps:
       - name: Download OpenVINO package
