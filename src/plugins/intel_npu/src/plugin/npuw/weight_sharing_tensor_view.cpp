@@ -5,6 +5,8 @@
 #include "weight_sharing_tensor_view.hpp"
 
 #include "logging.hpp"
+#include "openvino/runtime/icompiled_model.hpp"
+#include "openvino/runtime/iremote_tensor.hpp"
 
 namespace ov {
 namespace npuw {
@@ -86,6 +88,37 @@ bool has_device_tensor(const ov::SoPtr<ov::ITensor>& tensor) {
 
 ov::SoPtr<ov::ITensor> select_tensor_for_device(const ov::SoPtr<ov::ITensor>& tensor) {
     return has_device_tensor(tensor) ? as_weight_sharing_tensor_view(tensor)->get_remote_tensor() : tensor;
+}
+
+namespace {
+// The device without its ID: "NPU.1" -> "NPU"
+std::string device_family(const std::string& device) {
+    return device.substr(0, device.find('.'));
+}
+}  // namespace
+
+ov::SoPtr<ov::ITensor> select_tensor_for_device(const ov::SoPtr<ov::ITensor>& tensor, const std::string& device) {
+    if (!has_device_tensor(tensor)) {
+        return tensor;
+    }
+    const auto& remote_tensor = as_weight_sharing_tensor_view(tensor)->get_remote_tensor();
+    const auto remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(remote_tensor._ptr);
+    if (remote && !device.empty() && device_family(remote->get_device_name()) == device_family(device)) {
+        return remote_tensor;
+    }
+    return tensor;
+}
+
+void set_weight_tensor(const ov::SoPtr<ov::IAsyncInferRequest>& request,
+                       const ov::Output<const ov::Node>& port,
+                       const ov::SoPtr<ov::ITensor>& tensor) {
+    if (!has_device_tensor(tensor)) {
+        request->set_tensor(port, tensor);
+        return;
+    }
+    const auto& compiled_model = request->get_compiled_model();
+    const bool selects_itself = dynamic_cast<const SelectsWeightSharingTensors*>(compiled_model.get()) != nullptr;
+    request->set_tensor(port, selects_itself ? tensor : select_tensor_for_device(tensor));
 }
 
 }  // namespace weights

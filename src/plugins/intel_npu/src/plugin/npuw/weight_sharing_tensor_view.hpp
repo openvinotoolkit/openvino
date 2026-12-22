@@ -5,8 +5,11 @@
 #pragma once
 
 #include <memory>
+#include <string>
 
 #include "openvino/core/any.hpp"
+#include "openvino/core/node_output.hpp"
+#include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/itensor.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 
@@ -20,7 +23,10 @@ namespace weights {
 // The consumers keep using it as an ordinary host tensor:
 // - data() and the metadata are served by the shared view (it must exist);
 // - copy_to() is dispatched to the remote tensor if it exists, to the shared view otherwise;
-// - set_tensor() must get the remote tensor if it exists: see select_tensor_for_device().
+// - set_tensor() must get the remote tensor only on the device it was imported into: see set_weight_tensor().
+// The remote tensor is never given back to the host readers: a request which got the remote tensor returns it from
+// get_tensor(), and IRemoteTensor::data() throws. The NPUW wrappers which can switch the device (failsafe, accuracy
+// check) keep the view instead: see SelectsWeightSharingTensors.
 // TODO/REVIEW: strangler-fig towards the remote tensors adoption: the host readers replace data() with copy_to()
 // one by one; once none reads data(), the shared view can be dropped and the remote tensor used alone.
 class WeightSharingTensorView : public ov::ITensor {
@@ -78,6 +84,27 @@ bool has_device_tensor(const ov::SoPtr<ov::ITensor>& tensor);
 // The tensor to give to a device (set_tensor()): the remote tensor of a WeightSharingTensorView takes precedence over
 // its shared view; any other tensor is returned as it is.
 ov::SoPtr<ov::ITensor> select_tensor_for_device(const ov::SoPtr<ov::ITensor>& tensor);
+
+// The tensor to give to a request running on `device`: the remote tensor of a WeightSharingTensorView if it was
+// imported into that device, the WeightSharingTensorView itself otherwise (any device can read its host memory).
+// Any other tensor is returned as it is.
+ov::SoPtr<ov::ITensor> select_tensor_for_device(const ov::SoPtr<ov::ITensor>& tensor, const std::string& device);
+
+// Marker of the NPUW compiled models whose infer requests take a WeightSharingTensorView in set_tensor() as it is:
+// they select the tensor for the device they run on themselves (select_tensor_for_device(tensor, device)), as their
+// device can change (e.g. the failsafe fallback NPU -> CPU), and return the WeightSharingTensorView from get_tensor().
+class SelectsWeightSharingTensors {
+public:
+    virtual ~SelectsWeightSharingTensors() = default;
+};
+
+// Binds a weight (a closure) to an infer request:
+// - a request of a SelectsWeightSharingTensors model gets the tensor as it is;
+// - any other request gets select_tensor_for_device(tensor): it is a plain device request, it never switches the
+//   device, and a shared weight has a remote tensor only if it was imported into the device of its request.
+void set_weight_tensor(const ov::SoPtr<ov::IAsyncInferRequest>& request,
+                       const ov::Output<const ov::Node>& port,
+                       const ov::SoPtr<ov::ITensor>& tensor);
 
 // The WeightSharingTensorView behind a tensor, nullptr if it is not one
 std::shared_ptr<WeightSharingTensorView> as_weight_sharing_tensor_view(const ov::SoPtr<ov::ITensor>& tensor);

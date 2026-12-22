@@ -4,11 +4,14 @@
 
 #include "accuracy_checked.hpp"
 
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "../../logging.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace ov::npuw::accuracy_checked {
 
@@ -44,7 +47,14 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     : ov::ICompiledModel(model, plugin),
       m_main_compiled(std::move(main_compiled)),
       m_ref_compiled(std::move(ref_compiled)),
-      m_checker(std::move(checker)) {}
+      m_checker(std::move(checker)) {
+    try {
+        const auto devices = m_ref_compiled->get_property(ov::execution_devices.name()).as<std::vector<std::string>>();
+        m_ref_device = devices.empty() ? std::string{} : devices.front();
+    } catch (...) {
+        // Unknown device: the reference request gets the views of the shared weights, never their remote tensors
+    }
+}
 
 ov::SoPtr<ov::ICompiledModel> CompiledModel::active_compiled_model_locked() const {
     return m_switched_to_reference ? m_ref_compiled : m_main_compiled;
@@ -115,6 +125,17 @@ void InferRequest::ensure_ref_request_locked() const {
     OPENVINO_ASSERT(m_ref_request, "AccuracyChecked: failed to create reference infer request");
 }
 
+void InferRequest::set_main_tensor_locked(const ov::Output<const ov::Node>& port,
+                                          const ov::SoPtr<ov::ITensor>& tensor) const {
+    ov::npuw::weights::set_weight_tensor({m_main_request, {}}, port, tensor);
+}
+
+void InferRequest::set_ref_tensor_locked(const ov::Output<const ov::Node>& port,
+                                         const ov::SoPtr<ov::ITensor>& tensor) const {
+    m_ref_request->set_tensor(port,
+                              ov::npuw::weights::select_tensor_for_device(tensor, m_acc_compiled_model->m_ref_device));
+}
+
 void InferRequest::infer() {
     std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -139,8 +160,11 @@ void InferRequest::infer() {
     main_input_tensors.reserve(main_cm->inputs().size());
     main_output_tensors.reserve(main_cm->outputs().size());
 
-    for (const auto& port : main_cm->inputs()) {
-        main_input_tensors.push_back(m_main_request->get_tensor(port));
+    for (std::size_t i = 0; i < main_cm->inputs().size(); i++) {
+        // A shared weight is taken as its view: the main request may hold its remote tensor
+        const auto view = m_weight_sharing_views.find(i);
+        main_input_tensors.push_back(
+            view != m_weight_sharing_views.end() ? view->second : m_main_request->get_tensor(main_cm->inputs()[i]));
     }
     for (const auto& port : main_cm->outputs()) {
         main_output_tensors.push_back(m_main_request->get_tensor(port));
@@ -151,7 +175,7 @@ void InferRequest::infer() {
     // Accuracy check: feed reference request with the same inputs and run it.
     ensure_ref_request_locked();
     for (size_t i = 0; i < ref_cm->inputs().size(); i++) {
-        m_ref_request->set_tensor(ref_cm->inputs()[i], main_input_tensors[i]);
+        set_ref_tensor_locked(ref_cm->inputs()[i], main_input_tensors[i]);
     }
     m_ref_request->infer();
 
@@ -179,7 +203,7 @@ void InferRequest::infer() {
         // writes results directly into those buffers, keeping downstream
         // tensor bindings valid without requiring update_subrequest_links().
         for (size_t i = 0; i < ref_cm->inputs().size(); i++) {
-            m_ref_request->set_tensor(ref_cm->inputs()[i], main_input_tensors[i]);
+            set_ref_tensor_locked(ref_cm->inputs()[i], main_input_tensors[i]);
         }
         for (size_t i = 0; i < ref_cm->outputs().size(); i++) {
             m_ref_request->set_tensor(ref_cm->outputs()[i], main_output_tensors[i]);
@@ -195,6 +219,17 @@ void InferRequest::infer() {
 
 ov::SoPtr<ov::ITensor> InferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {
     std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (!m_weight_sharing_views.empty()) {
+        auto found = find_port(port);
+        OPENVINO_ASSERT(found.found(), "AccuracyChecked: unknown port");
+        if (found.is_input()) {
+            const auto view = m_weight_sharing_views.find(found.idx);
+            if (view != m_weight_sharing_views.end()) {
+                return view->second;
+            }
+        }
+    }
 
     if (m_using_reference) {
         ensure_ref_request_locked();
@@ -212,21 +247,33 @@ ov::SoPtr<ov::ITensor> InferRequest::get_tensor(const ov::Output<const ov::Node>
 void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
+    auto found = find_port(port);
+    OPENVINO_ASSERT(found.found(), "AccuracyChecked: unknown port");
+    if (found.is_input()) {
+        if (ov::npuw::weights::has_device_tensor(tensor)) {
+            m_weight_sharing_views[found.idx] = tensor;
+        } else {
+            m_weight_sharing_views.erase(found.idx);
+        }
+    }
+
     if (m_using_reference) {
         ensure_ref_request_locked();
-        auto found = find_port(port);
-        OPENVINO_ASSERT(found.found(), "AccuracyChecked: unknown port");
         const auto& ref_cm = m_acc_compiled_model->m_ref_compiled;
         if (found.is_output()) {
             m_ref_request->set_tensor(ref_cm->outputs()[found.idx], tensor);
         } else {
-            m_ref_request->set_tensor(ref_cm->inputs()[found.idx], tensor);
+            set_ref_tensor_locked(ref_cm->inputs()[found.idx], tensor);
         }
         return;
     }
 
     ensure_main_request_locked();
-    m_main_request->set_tensor(port, tensor);
+    if (found.is_input()) {
+        set_main_tensor_locked(port, tensor);
+    } else {
+        m_main_request->set_tensor(port, tensor);
+    }
 }
 
 void InferRequest::check_tensors() const {}
