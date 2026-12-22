@@ -321,6 +321,20 @@ the file by NMSE `1.8e-1` (cosine 0.92). With `OV_GGUF_Q4_K_ZP_F16=1` the differ
 [accuracy controls](quantization.md#accuracy-controls). The file converts either way; set the
 variable before the process starts to keep the fractional zero points.
 
+### Muse Glimmer 1.5 with f16 inference precision
+
+The encoder of `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (same revision) does not fit the f16
+range. The feed-forward down projection of the last block (`v.blk.49.ffn_down.weight`)
+produces values up to about `2e5` in f32, above the f16 maximum of 65504, so with f16 inference
+they become infinite and the following normalization returns NaN. This is the default inference
+precision of the GPU plugin: on an integrated GPU (UHD 770) the embeddings of one 448x448 image
+are NaN, for the file and for its represented-F32 copy (a noise image; the copy also with a
+photo). Compile the projector with `INFERENCE_PRECISION_HINT=f32` on such a device. With it, and
+with `OV_GGUF_Q4_K_ZP_F16=1`, the embeddings of one 448x224 image on the same GPU differ from a
+llama.cpp CPU run on the same file by NMSE `3.6e-3`; with dynamic quantization off as well they
+differ from a llama.cpp CPU run on the F32 copy by `1.6e-5`. The `muse-glimmer` 1.0 projector
+(`mmproj-Muse-Glimmer-30B-Q4_K_M.gguf`) has no NaN on the same device with the default precision.
+
 ### Legacy export layouts
 
 - Older MiniCPM-V `resampler` and `minicpmv4_6` exports store the FFN up and down weights under
