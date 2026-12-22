@@ -26,15 +26,33 @@ namespace ov::Extensions::Cpu::XARCH {
 namespace {
 
 constexpr size_t kChannelBlock = 64;
+// The optimized kernel handles 3 and 4 taps.
+constexpr size_t kMaxFastTaps = 4;
 
-// A token flushes the state when it completes a cache interval or ends the sequence.
-inline bool is_flush_token(const int32_t prev_nums,
-                           const int32_t seq_interval,
-                           const int32_t t,
-                           const int32_t seq_tokens) {
+// The part of conv_state_table that token t flushes the state to, or nullptr if it does not flush: a token flushes
+// when it completes a cache interval or ends the sequence, and the sequence has a block for that slot.
+template <typename StateType>
+StateType* get_flush_dst(StateType* conv_state_table,
+                         const int32_t* block_indices,
+                         const int32_t blk_begin,
+                         const int32_t block_span,
+                         const int32_t prev_nums,
+                         const int32_t seq_interval,
+                         const int32_t t,
+                         const int32_t seq_tokens,
+                         const size_t state_stride,
+                         const size_t state_off) {
     const int32_t cached_tokens = prev_nums + (t + 1);
     const bool interval_hit = (seq_interval > 0) && ((cached_tokens % seq_interval) == 0);
-    return interval_hit || (t == seq_tokens - 1);
+    const bool is_last_token = (t == seq_tokens - 1);
+    if (!interval_hit && !is_last_token) {
+        return nullptr;
+    }
+    const int32_t slot = (seq_interval > 0) ? (1 + (cached_tokens - 1) / seq_interval) : 1;
+    if (slot >= block_span) {
+        return nullptr;
+    }
+    return conv_state_table + static_cast<size_t>(block_indices[blk_begin + slot]) * state_stride + state_off;
 }
 
 // Flush state to conv_state_table when interval or last-token condition is met.
@@ -53,19 +71,23 @@ void maybe_flush_state(StateType* conv_state_table,
                        const size_t state_off,
                        const size_t h_count,
                        const size_t window) {
-    if (is_flush_token(prev_nums, seq_interval, t, seq_tokens)) {
-        const int32_t cached_tokens = prev_nums + (t + 1);
-        const int32_t slot = (seq_interval > 0) ? (1 + (cached_tokens - 1) / seq_interval) : 1;
-        if (slot < block_span) {
-            const int32_t physical_block = block_indices[blk_begin + slot];
-            const size_t write_count = h_count * window;
-            cvt_copy(conv_state_table + static_cast<size_t>(physical_block) * state_stride + state_off,
-                     local_state + state_off,
-                     /*m=*/size_t{1},
-                     /*n=*/write_count,
-                     /*src_stride=*/write_count,
-                     /*dst_stride=*/write_count);
-        }
+    if (auto* dst = get_flush_dst(conv_state_table,
+                                  block_indices,
+                                  blk_begin,
+                                  block_span,
+                                  prev_nums,
+                                  seq_interval,
+                                  t,
+                                  seq_tokens,
+                                  state_stride,
+                                  state_off)) {
+        const size_t write_count = h_count * window;
+        cvt_copy(dst,
+                 local_state + state_off,
+                 /*m=*/size_t{1},
+                 /*n=*/write_count,
+                 /*src_stride=*/write_count,
+                 /*dst_stride=*/write_count);
     }
 }
 
@@ -257,7 +279,7 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
                             local_state,
                             cpu_parallel);
 #else
-    if (num_taps != 3 && num_taps != 4) {
+    if (num_taps != 3 && num_taps != kMaxFastTaps) {
         paged_causal_conv1d_ref(input_embeds,
                                 conv_state_table,
                                 conv_weight,
@@ -343,16 +365,16 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
                  /*dst_stride=*/h_count * window);
 
 #    if defined(HAVE_AVX512F)
-        constexpr size_t direct_step = vec_len_f32_avx512;
+        constexpr size_t simd_step = vec_len_f32_avx512;
 #    else
-        constexpr size_t direct_step = vec_len_f32_avx2;
+        constexpr size_t simd_step = vec_len_f32_avx2;
 #    endif
         // From the token that has window - 1 predecessors in this call, every tap is a row of input_embeds, so the
         // taps are read from there instead of from a state that is shifted per channel. The state is rebuilt from
         // those rows only when it is flushed. Weights and bias are converted once per task. Earlier tokens, and
         // channel blocks with a scalar tail, keep the state-based path below.
-        const bool direct_taps = (h_count % direct_step == 0) && seq_tokens >= static_cast<int32_t>(window);
-        float wt_direct[4][kChannelBlock];
+        const bool direct_taps = (h_count % simd_step == 0) && seq_tokens >= static_cast<int32_t>(window);
+        float wt_direct[kMaxFastTaps][kChannelBlock];
         float bias_direct[kChannelBlock];
         if (direct_taps) {
             for (size_t i = 0; i < h_count; i++) {
@@ -372,7 +394,7 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
             if (direct_taps && static_cast<size_t>(t) + 1 >= window) {
                 // Tap k reads the token (window - 1 - k * dilation) positions back.
                 const DataT* oldest_ptr = token_ptr - (window - 1) * hidden_size;
-                for (size_t i = 0; i < h_count; i += direct_step) {
+                for (size_t i = 0; i < h_count; i += simd_step) {
 #    if defined(HAVE_AVX512F)
                     auto acc = _mm512_loadu_ps(bias_direct + i);
                     for (size_t k = 0; k < num_taps; k++) {
@@ -392,43 +414,37 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
 #    endif
                 }
 
-                if (is_flush_token(prev_nums, seq_interval, t, seq_tokens)) {
-                    if constexpr (std::is_same_v<DataT, StateType>) {
-                        // The state is the window's input rows: copy them straight into the table slot. Later
-                        // tokens of this task take this path too, so the local state is not needed any more.
-                        const int32_t cached_tokens = prev_nums + (t + 1);
-                        const int32_t slot = (seq_interval > 0) ? (1 + (cached_tokens - 1) / seq_interval) : 1;
-                        if (slot < block_span) {
-                            StateType* dst = conv_state_table +
-                                             static_cast<size_t>(block_indices[blk_begin + slot]) * state_stride +
-                                             state_off;
-                            const DataT* src = oldest_ptr + h_begin;
-                            for (size_t i = 0; i < h_count; i++) {
-                                for (size_t w = 0; w < window; w++) {
-                                    dst[i * window + w] = src[w * hidden_size + i];
-                                }
-                            }
-                        }
-                    } else {
-                        for (size_t ch = h_begin; ch < h_end; ch++) {
-                            float* state_h = thread_local_state + ch * window;
+                if (auto* dst = get_flush_dst(conv_state_table,
+                                              block_indices,
+                                              blk_begin,
+                                              block_span,
+                                              prev_nums,
+                                              seq_interval,
+                                              t,
+                                              seq_tokens,
+                                              state_stride,
+                                              state_off)) {
+                    // The state is the window's input rows. Later tokens of this task take this path too, so the
+                    // local state is not needed any more: with the table's type the rows go straight into it.
+                    const DataT* src = oldest_ptr + h_begin;
+                    const auto copy_rows = [&](auto* state) {
+                        for (size_t i = 0; i < h_count; i++) {
                             for (size_t w = 0; w < window; w++) {
-                                state_h[w] = static_cast<float>(oldest_ptr[w * hidden_size + ch]);
+                                state[i * window + w] = src[w * hidden_size + i];
                             }
                         }
-                        maybe_flush_state(conv_state_table,
-                                          thread_local_state,
-                                          block_indices,
-                                          blk_begin,
-                                          block_span,
-                                          prev_nums,
-                                          seq_interval,
-                                          t,
-                                          seq_tokens,
-                                          state_stride,
-                                          state_off,
-                                          h_count,
-                                          window);
+                    };
+                    if constexpr (std::is_same_v<DataT, StateType>) {
+                        copy_rows(dst);
+                    } else {
+                        const size_t write_count = h_count * window;
+                        copy_rows(thread_local_state + state_off);
+                        cvt_copy(dst,
+                                 thread_local_state + state_off,
+                                 /*m=*/size_t{1},
+                                 /*n=*/write_count,
+                                 /*src_stride=*/write_count,
+                                 /*dst_stride=*/write_count);
                     }
                 }
                 continue;
@@ -439,7 +455,6 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
             size_t h = h_begin;
 
 #    if defined(HAVE_AVX512F)
-            constexpr size_t simd_step = vec_len_f32_avx512;
             const auto simd_loadu = [](const float* p) {
                 return mm512_uni_loadu_ps(p);
             };
@@ -447,7 +462,6 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
                 return _mm512_fmadd_ps(a, b, c);
             };
 #    else
-            constexpr size_t simd_step = vec_len_f32_avx2;
             const auto simd_loadu = [](const float* p) {
                 return mm256_uni_loadu_ps(p);
             };
@@ -456,8 +470,8 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
             };
 #    endif
             for (; h + simd_step <= h_end; h += simd_step) {
-                float st[4][simd_step];
-                float wt[4][simd_step];
+                float st[kMaxFastTaps][simd_step];
+                float wt[kMaxFastTaps][simd_step];
                 float bias_buf[simd_step];
                 for (size_t i = 0; i < simd_step; i++) {
                     const size_t ch = h + i;
