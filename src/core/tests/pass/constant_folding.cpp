@@ -4027,6 +4027,27 @@ TEST(constant_folding, parameter_with_unspecified_type_from_host_tensor) {
     EXPECT_NO_THROW(run_constant_folding(model));
 }
 
+class ParameterCountingFolds : public ov::op::v0::Parameter {
+public:
+    using ov::op::v0::Parameter::Parameter;
+    bool constant_fold(OutputVector& output_values, const OutputVector& input_values) override {
+        ++fold_calls;
+        return false;
+    }
+    size_t fold_calls = 0;
+};
+
+TEST(constant_folding, parameter_is_not_folded) {
+    auto param = std::make_shared<ParameterCountingFolds>(element::f32, Shape{2, 3});
+    auto res = std::make_shared<ov::op::v0::Result>(param);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{res}, ov::ParameterVector{param});
+
+    run_constant_folding(model);
+
+    EXPECT_EQ(param->fold_calls, 0);
+    EXPECT_EQ(res->get_input_node_shared_ptr(0), param);
+}
+
 TEST(constant_folding, sq_diff) {
     auto const_0 = std::make_shared<ov::op::v0::Constant>(element::f32, ov::Shape{1}, std::vector<float>{4});
     auto const_1 = std::make_shared<ov::op::v0::Constant>(element::f32, ov::Shape{1}, std::vector<float>{2});

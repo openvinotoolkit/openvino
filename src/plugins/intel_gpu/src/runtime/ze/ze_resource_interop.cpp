@@ -57,10 +57,10 @@ ze_usm_resource ze_import_usm(cl_mem ocl_buffer, ze_context_resource context, bo
     return resource;
 }
 
-ze_image_resource ze_import_image(cl_mem ocl_image, bool is_borrowed) {
+ze_image_resource ze_import_image(cl_mem ocl_image, ze_device_handle_t device, bool is_borrowed) {
     ocl_owner<ocl_resource_type::mem_object> ocl_owner(ocl_image, is_borrowed);
     ze_ocl_interop::get_instance();
-    auto* ze_handle = ze_ocl_interop::get_ze_image(ocl_image);
+    auto* ze_handle = ze_ocl_interop::get_ze_image(ocl_image, device);
     ze_image_resource resource(ze_handle, true);
     resource.attach_ocl_handle(std::move(ocl_owner));
     return resource;

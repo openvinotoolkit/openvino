@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <climits>
+#include <cmath>
 #include <intel_npu/config/config.hpp>
 #include <iomanip>
 #include <openvino/core/parallel.hpp>
@@ -21,11 +23,13 @@
 
 #include "llm_lora_states.hpp"
 #include "logging.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
@@ -309,6 +313,23 @@ std::optional<size_t> ov::npuw::util::find_single_dynamic_axis(const ov::Partial
 
 bool ov::npuw::util::is_supported_kv_cache_capacity_axis(size_t axis, size_t rank) {
     return rank == 4 && (axis == 2 || axis == 3);
+}
+
+bool ov::npuw::util::reset_gqa_present_kv_to_auto(const std::shared_ptr<ov::Model>& model) {
+    using ov::op::internal::GroupQueryAttention;
+    using ov::op::internal::GroupQueryAttentionPresentKV;
+    bool changed = false;
+    for (const auto& op : model->get_ops()) {
+        const auto gqa = ov::as_type_ptr<GroupQueryAttention>(op);
+        if (gqa && gqa->get_present_kv() != GroupQueryAttentionPresentKV::AUTO) {
+            gqa->set_present_kv(GroupQueryAttentionPresentKV::AUTO);
+            changed = true;
+        }
+    }
+    if (changed) {
+        model->validate_nodes_and_infer_types();
+    }
+    return changed;
 }
 
 bool ov::npuw::util::is_supported_position_ids_input(const ov::Output<const ov::Node>& p) {
@@ -727,9 +748,6 @@ ov::SoPtr<ov::ITensor> ov::npuw::util::view(const ov::SoPtr<ov::ITensor>& src,
     const auto type = src->get_element_type();
     NPUW_ASSERT(from.size() == to.size());
 
-    // Sub-byte views are not supported here
-    NPUW_ASSERT(type != ov::element::u4 && type != ov::element::i4);
-
     // Bounds guard: from[d] <= to[d] <= shape[d] (prevents OOB views and unsigned wrap below).
     const auto& shape = src->get_shape();
     NPUW_ASSERT(from.size() == shape.size());
@@ -746,9 +764,22 @@ ov::SoPtr<ov::ITensor> ov::npuw::util::view(const ov::SoPtr<ov::ITensor>& src,
     const auto& strides = src->get_strides();
     uint8_t* ptr = static_cast<uint8_t*>(src->data());
 
+    // Sub-byte innermost dim is packed: its offset/extent must be byte aligned and its stride is not a byte step.
+    const bool is_sub_byte = type.bitwidth() < CHAR_BIT;
+    if (is_sub_byte && num_dims > 0) {
+        NPUW_ASSERT(ov::util::can_compute_byte_strides(type, view_shape) &&
+                    "Sub-byte view must span whole bytes in the innermost dimension");
+        NPUW_ASSERT(ov::util::can_compute_byte_strides(type, ov::Shape{from.back()}) &&
+                    "Sub-byte view must start at a byte boundary in the innermost dimension");
+    }
+
     // Shift PTR according to the strides
     for (auto d = 0u; d < num_dims; d++) {
-        ptr += strides[d] * from[d];
+        if (is_sub_byte && d + 1 == num_dims) {
+            ptr += ov::util::get_memory_size(type, from[d]);
+        } else {
+            ptr += strides[d] * from[d];
+        }
     }
 
     ov::Tensor viewt(type, view_shape, ptr, strides);
@@ -1112,9 +1143,11 @@ void ov::npuw::util::permute_i4d(const ov::SoPtr<ov::ITensor>& src,
     NPUW_ASSERT(src_shape.size() == 4);
     NPUW_ASSERT(dst_shape.size() == 4);
 
+    NPUW_ASSERT(src->get_element_type().bitwidth() >= CHAR_BIT && "Sub-byte permute is not supported");
+
     const auto& src_s = src->get_strides();
     const auto& dst_s = dst->get_strides();
-    const auto elem_size = src->get_byte_size() / src->get_size();
+    const auto elem_size = src->get_element_type().size();
 
     const auto* src_p = static_cast<uint8_t*>(src->data());
     auto* dst_p = static_cast<uint8_t*>(dst->data());
@@ -1632,4 +1665,18 @@ std::shared_ptr<ov::op::v0::Parameter> ov::npuw::util::find_mask_parameter(const
         return std::static_pointer_cast<ov::op::v0::Parameter>(mask_in_node);
     }
     return nullptr;
+}
+
+bool ov::npuw::util::has_f16_subnormal(const std::shared_ptr<ov::op::v0::Constant>& constant) {
+    if (!constant || constant->get_element_type() != ov::element::f16) {
+        return false;
+    }
+    // The smallest positive normal f16 value, 2^-14.
+    // NB: std::numeric_limits<ov::float16>::min() is 2^-15, a subnormal.
+    const float f16_min_normal = ov::float16::from_bits(0x0400);
+    const auto values = constant->cast_vector<float>();
+    return std::any_of(values.begin(), values.end(), [f16_min_normal](float value) {
+        const float magnitude = std::fabs(value);
+        return magnitude != 0.0f && magnitude < f16_min_normal;
+    });
 }

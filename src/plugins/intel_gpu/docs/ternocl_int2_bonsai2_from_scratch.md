@@ -1,8 +1,10 @@
-# Bonsai 2 27B on the OpenVINO GPU plugin with the TernOCL int2 kernels — step by step
+# Bonsai 2 on the OpenVINO GPU plugin with the TernOCL int2 kernels — step by step
 
-From an empty directory to Bonsai 2 27B decoding on an Intel Xe2 GPU (discrete
-or integrated) through OpenVINO GenAI, with performance from `llm_bench` and
-accuracy from `who_what_bench`. How the int2 `FullyConnected` path works is described in
+From an empty directory to Ternary Bonsai 2 (2B, 4B, 9B, 27B) decoding on an Intel
+Xe2 GPU (discrete or integrated) through OpenVINO GenAI, with performance from
+`llm_bench` and accuracy from `who_what_bench`. GenAI loads the released GGUF files
+directly through the OpenVINO GGUF frontend, so there is no model conversion step.
+How the int2 `FullyConnected` path works is described in
 [ternocl_int2_architecture.md](ternocl_int2_architecture.md).
 
 ---
@@ -15,8 +17,7 @@ accuracy from `who_what_bench`. How the int2 `FullyConnected` path works is desc
 | GPU runtime | Intel compute runtime with OpenCL — the int2 path runs on the plugin's **OpenCL** runtime |
 | Compiler | GCC (tested with 14.3); Intel oneAPI `icx`/`icpx` also works, see the note in step 2 |
 | Tools | CMake ≥ 3.26, Ninja, git, Python 3.11+ |
-| Disk | ~160 GB: OpenVINO + GenAI build ~35 GB, Bonsai 1 27B checkpoint 51 GB + fp16 IR 51 GB (template, see step 3), Bonsai 2 GGUF 7.2 GB, final IR 7.2 GB |
-| RAM | ≥ 64 GB on the machine that runs the exports (step 3 loads the 27B in fp16) |
+| Disk | ~45 GB: OpenVINO + GenAI build ~35 GB, Bonsai 2 27B GGUF 7.2 GB |
 
 The environment every command needs (put it in a file and `source` it):
 
@@ -24,11 +25,10 @@ The environment every command needs (put it in a file and `source` it):
 # env.sh
 export WORK=$HOME/ov-bonsai2
 export OV_ROOT=$WORK/openvino
-export TOOLS=$OV_ROOT/tools/int2_bonsai
 export ZE_AFFINITY_MASK=0                    # multi-GPU hosts: which GPU to use
 ```
 
-and, for the GPU runs of step 5, the OpenVINO + GenAI build of step 2:
+and, from step 3 on, the OpenVINO + GenAI build of step 2:
 
 ```bash
 # genai.sh
@@ -46,9 +46,6 @@ mkdir -p $WORK && cd $WORK
 git clone https://github.com/openvinotoolkit/openvino.git openvino
 cd openvino && git submodule update --init --recursive && cd ..      # includes thirdparty/TernOCL
 git clone --recursive https://github.com/openvinotoolkit/openvino.genai.git openvino.genai   # includes openvino_tokenizers
-
-# gguf-py of the PrismML llama.cpp fork: stock gguf does not know the PQ2_0 tensor type
-git clone --depth 1 -b prism https://github.com/PrismML-Eng/llama.cpp llama.cpp-prism
 ```
 
 The OpenCL kernels come from [TernOCL](https://github.com/libxsmm/TernOCL),
@@ -71,6 +68,7 @@ for t in llm_bench who_what_benchmark; do
   bench-venv/bin/pip install -r openvino.genai/tools/$t/requirements.txt
 done
 bench-venv/bin/pip install --no-deps -e openvino.genai/tools/who_what_benchmark
+bench-venv/bin/pip install -U huggingface_hub                                  # the hf CLI for step 3
 bench-venv/bin/pip uninstall -y openvino openvino-tokenizers openvino-genai   # use this build's packages instead
 ```
 
@@ -110,106 +108,60 @@ source $WORK/genai.sh
 python -c "import openvino as ov, openvino_genai; print(ov.get_version(), ov.Core().available_devices)"   # ... ['CPU', 'GPU']
 ```
 
-Python side of the model preparation (steps 3-4; no GPU, no OpenVINO build
-needed — it uses the pip wheels in a separate venv):
+## 3. Download the models
+
+The checkpoints are released as PQ2_0 GGUF files: the ternary weights as 2-bit
+codes with one fp16 scale per 128 weights, the tokenizer and chat template, and
+the `prism.hadamard.*` metadata of the rotated basis. Bonsai 2 rotates the input
+of every ternary projection with a Hadamard transform whose block size depends on
+the model (512 for 2B and 4B, 1024 for 27B, 4096 for 9B), and the 2B and 4B tie
+the LM head to the embedding. The GGUF frontend reads all of this from the file:
+it emits `u2` compressed `FullyConnected` layers with the rotation in front, which
+the GPU plugin folds into the TernOCL kernels (section 7 of the architecture doc).
 
 ```bash
-cd $WORK
-python3 -m venv venv && ./venv/bin/pip install openvino openvino-tokenizers numpy pyyaml
-./venv/bin/pip install "optimum-intel[openvino]==2.1.0" "transformers==5.2.0"   # step 3 only
+source $WORK/genai.sh && cd $WORK
+hf download prism-ml/Ternary-Bonsai-2-27B-gguf Ternary-Bonsai-2-27B-PQ2_0.gguf --local-dir bonsai2-gguf   # 7.2 GB
 ```
 
-## 3. Get the graph template: Bonsai 27B (1st generation) IR
-
-Bonsai 2 27B ships only as GGUF and has *exactly* the Qwen3.5-27B architecture
-of Bonsai 27B. Instead of rebuilding a 54 GB dense checkpoint and re-exporting,
-the converter reuses the Bonsai 27B IR as the graph and swaps every weight in
-from the GGUF (step 4). So the Bonsai 27B IR is a one-time prerequisite; if you
-already have `bonsai27b-u2/` skip to step 4.
+For `<size>` = `2B`, `4B` or `9B`:
 
 ```bash
-cd $WORK
-./venv/bin/hf download prism-ml/Ternary-Bonsai-27B-unpacked --local-dir bonsai27b-hf      # 51 GB, 12 safetensors shards
-
-# fp16 export; the 27B is a VLM, so the task is image-text-to-text and it produces several models
-./venv/bin/optimum-cli export openvino --model bonsai27b-hf \
-    --task image-text-to-text --weight-format fp16 bonsai27b-fp16                # needs ~60 GB RAM
-
-# rewrite the 497 ternary MatMuls as u2 codes + fp16 group scales (exact: the weights already are ternary)
-./venv/bin/python $TOOLS/quantize_ir_ternary.py \
-    --in  bonsai27b-fp16/openvino_language_model.xml \
-    --out bonsai27b-u2/openvino_model.xml
-# expected: "rewriting 497 MatMul weights" ... "weights 47.72 GiB -> 6.34 GiB"
+hf download prism-ml/Ternary-Bonsai-2-<size>-gguf Ternary-Bonsai-2-<size>-PQ2_0.gguf --local-dir bonsai2-gguf
 ```
 
-The converter of step 4 uses `bonsai27b-u2/openvino_model.xml` (+`.bin`) as its
-graph; the GenAI model directory of step 4 takes the tokenizer, config and
-vision encoders of `bonsai27b-fp16` and the processor configs of `bonsai27b-hf`.
-Copy those (step 4) before deleting the fp16 language model
-(`bonsai27b-fp16/openvino_language_model.*`, 51 GB) and the `bonsai27b-hf` shards.
+The 4B and 9B are also released as `Ternary-Bonsai-2-<size>-PQ2_0-MTP-Q8_0.gguf`:
+the same ternary model plus one Qwen3.5 multi-token-prediction (NextN) block in
+Q8_0, the speculative-decoding draft of 4.5. Without speculative decoding they run
+like the plain files.
 
-## 4. Download Bonsai 2 27B and build its IR
+## 4. Run
 
 ```bash
-cd $WORK
-./venv/bin/hf download prism-ml/Ternary-Bonsai-2-27B-gguf Ternary-Bonsai-2-27B-PQ2_0.gguf --local-dir bonsai2-gguf   # 7.2 GB
-
-./venv/bin/python $TOOLS/bonsai2_gguf_to_ir.py \
-    --gguf           bonsai2-gguf/Ternary-Bonsai-2-27B-PQ2_0.gguf \
-    --template-dir   bonsai27b-u2 \
-    --gguf-py        llama.cpp-prism/gguf-py \
-    --out-dir        bonsai2-27b-u2
+source $WORK/genai.sh && cd $WORK
 ```
 
-Needs ~16 GB RAM. Expected log:
+Every pipeline below selects the OpenVINO GGUF frontend with
+`GGUF_READER="FRONTEND"`: the default legacy GGUF reader does not support the
+`qwen35` architecture of Bonsai 2.
 
-```
-[ir] ...PQ2_0.gguf: 851 tensors, GDN nv=48 nk=16 hd=128
-[ir] hadamard H1024: 401 folded weights, sign widths [5120, 6144, 17408]
-[ir] 497 linear MatMuls in template
-[ir] weights: 401 ternary, 96 dense, 64 up_proj row folds
-[ir] hadamard: 257 rotations inserted, 64 explicit sign multiplies, 129 norm folds
-[ir] embedding: ternary 248320x5120, inverse-rotated on the device
-[ir] wrote bonsai2-27b-u2
-```
+### 4.1 Generate
 
-Output: `bonsai2-27b-u2/openvino_model.xml` + `.bin` (6.9 GB; u2 weights, fp16
-scales, the H_1024 rotation in front of every folded projection) and
-`bonsai2-27b-u2/openvino_text_embeddings_model.xml` + `.bin` (0.34 GB: the
-ternary table as u8-packed codes + fp16 scales; the GPU gathers the rows,
-dequantises them and applies the inverse rotation). How the rotation is executed
-is described in section 7 of the architecture doc. Self-check of the mapping
-(optional): run the tool on the Bonsai 1 GGUF with `--verify --template-embed
-bonsai27b-fp16/openvino_text_embeddings_model.xml`; it must print `verify OK`
-(every ternary matrix bit-identical to the template).
+```python
+import openvino_genai as og
 
-For GenAI, Bonsai 2 27B is a Qwen3.5 vision-language model (`VLMPipeline`):
-its model directory holds the two Bonsai 2 models next to the Qwen3.5 tokenizer,
-config and vision encoders of the template export (Bonsai 2 uses the same
-vocabulary; the vision encoders are loaded but text-only prompts never run them):
-
-```bash
-mkdir -p bonsai2-27b-genai && cd bonsai2-27b-genai
-ln -s ../bonsai2-27b-u2/openvino_model.xml openvino_language_model.xml
-ln -s ../bonsai2-27b-u2/openvino_model.bin openvino_language_model.bin
-ln -s ../bonsai2-27b-u2/openvino_text_embeddings_model.xml ../bonsai2-27b-u2/openvino_text_embeddings_model.bin .
-ln -s ../bonsai27b-fp16/*.json ../bonsai27b-fp16/chat_template.jinja \
-      ../bonsai27b-fp16/openvino_*tokenizer.* ../bonsai27b-fp16/openvino_vision_embeddings_* .
-cp ../bonsai27b-hf/*processor_config.json .     # the processor configs WWB loads for a VLM
-cd ..
+pipe = og.LLMPipeline("bonsai2-gguf/Ternary-Bonsai-2-27B-PQ2_0.gguf", "GPU", GGUF_READER="FRONTEND")
+print(pipe.generate("Explain photosynthesis in two sentences.", max_new_tokens=128))
 ```
 
-## 5. Run
+The first run builds the OpenCL programs for the model's shapes.
 
-```bash
-source $WORK/genai.sh
-```
-
-### 5.1 Performance (`llm_bench`)
+### 4.2 Performance (`llm_bench`)
 
 ```bash
 cd $WORK/openvino.genai/tools/llm_bench
-python benchmark.py -m $WORK/bonsai2-27b-genai -d GPU \
+python benchmark.py -m $WORK/bonsai2-gguf/Ternary-Bonsai-2-27B-PQ2_0.gguf -d GPU --task text_gen \
+    --ov-config '{"GGUF_READER": "FRONTEND"}' \
     -p "Explain photosynthesis in two sentences." --disable_prompt_permutation -ic 256 -n 3
 ```
 
@@ -219,41 +171,64 @@ average is over the following iterations. Arc Pro B70 (GCC build): 1st token
 Xe2. Batch-1 decode is partly host-bound, so the host CPU moves these numbers;
 compare builds on one machine.
 
-### 5.2 Accuracy (`who_what_bench`)
+### 4.3 Accuracy (`who_what_bench`)
 
 There is no fp16 Bonsai 2, so the reference is the same model on the stock
-OpenVINO FC kernels; the score then measures what the TernOCL kernels change:
+OpenVINO FC kernels; the score then measures what the TernOCL kernels change.
+`--gguf-file` names the file inside the model directory, and `--tokenizer` is
+the Hugging Face tokenizer for the similarity metric (Bonsai 2 uses the Qwen3.5
+vocabulary):
 
 ```bash
 cd $WORK/openvino.genai/tools/who_what_benchmark
-OV_GPU_ENABLE_TERNOCL_INT2=0 wwb --base-model $WORK/bonsai2-27b-genai --gt-data gt_stock.csv \
-    --model-type visual-text-only --genai --device GPU          # reference; the stock kernels run at ~2 tokens/s
-wwb --target-model $WORK/bonsai2-27b-genai --gt-data gt_stock.csv \
-    --model-type visual-text-only --genai --device GPU
+OV_GPU_ENABLE_TERNOCL_INT2=0 wwb --base-model $WORK/bonsai2-gguf --gguf-file Ternary-Bonsai-2-27B-PQ2_0.gguf \
+    --tokenizer Qwen/Qwen3.5-27B --gt-data gt_stock.csv --model-type text --genai --device GPU \
+    --ov-config '{"GGUF_READER": "FRONTEND"}'          # reference; the stock kernels run at ~2 tokens/s
+wwb --target-model $WORK/bonsai2-gguf --gguf-file Ternary-Bonsai-2-27B-PQ2_0.gguf \
+    --tokenizer Qwen/Qwen3.5-27B --gt-data gt_stock.csv --model-type text --genai --device GPU \
+    --ov-config '{"GGUF_READER": "FRONTEND"}'
 ```
 
-### 5.3 Other ternary checkpoints (Bonsai 1.7B-8B, CAT-Q)
+### 4.4 Other ternary checkpoints
 
-The same impl serves any ternary checkpoint; nothing above is specific to the
-27B except the Hadamard rotation. A Qwen3-family checkpoint is a plain LLM for
-GenAI (`LLMPipeline`). Export the fp16 IR, rewrite its weights and copy the
-tokenizer and config files next to it:
+The same impl serves any ternary GGUF whose architecture the GGUF frontend
+supports (see its [supported models](../../../frontends/gguf/docs/supported_models.md)),
+for example the first-generation Ternary Bonsai 1.7B to 8B (`qwen3`). Nothing above
+is specific to Bonsai 2 except the Hadamard rotation. The ternary tensors must be
+PQ2_0, or Q2_0 with 128-weight blocks: the TernOCL kernels take one scale per 128
+weights, so other layouts run on the stock FC kernels. Load the file as in 4.1 and
+measure it as in 4.2 and 4.3.
 
-```bash
-cd $WORK
-./venv/bin/optimum-cli export openvino --model <hf-checkpoint> \
-    --task text-generation-with-past --weight-format fp16 <name>-fp16
-./venv/bin/python $TOOLS/quantize_ir_ternary.py --in <name>-fp16/openvino_model.xml \
-    --out <name>-u2/openvino_model.xml          # CAT-Q: add --skip-n 151936 (lm_head stays 16-bit)
-cp <name>-fp16/*.json <name>-fp16/openvino_*tokenizer.* <name>-u2/
+### 4.5 Speculative decoding
+
+Prompt lookup works on every size and needs no extra model:
+
+```python
+import openvino_genai as og
+
+pipe = og.LLMPipeline("bonsai2-gguf/Ternary-Bonsai-2-4B-PQ2_0.gguf", "GPU",
+                      GGUF_READER="FRONTEND", prompt_lookup=True)
+config = og.GenerationConfig(max_new_tokens=256, num_assistant_tokens=3, max_ngram_size=3)
+print(pipe.generate("Explain photosynthesis in two sentences.", config))
 ```
 
-Then `llm_bench` as in 5.1, and `wwb --model-type text` against `<name>-fp16`
-(or against the stock kernels as in 5.2). Bonsai 8B on an Arc Pro B70: 168
-tokens/s; WWB similarity 0.988 between TernOCL and the stock kernels, 0.77
-between the ternary and the fp16 model (the stock kernels score the same 0.77).
+The 4B and 9B `-MTP-Q8_0` files embed a NextN draft block. The GGUF frontend
+converts the target and its draft from the same file (see
+[MTP](../../../frontends/gguf/docs/runtime.md#multi-token-prediction-mtp) in the GGUF
+frontend docs), and GenAI runs the draft:
 
-## 6. Knobs that matter
+```python
+pipe = og.LLMPipeline("bonsai2-gguf/Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf", "GPU",
+                      GGUF_READER="FRONTEND", speculative_type="mtp")
+```
+
+The two modes cannot be combined. The verify steps are cheap for the TernOCL
+kernels (2 to 4 rows cost 5 to 15% more than one), so the rest of the cost per
+step is the host and the draft, which is why a slower host CPU loses more of the
+gain. Prompt lookup depends on how much of the answer repeats the prompt: it
+helps most on code rewrites and not at all on free text.
+
+## 5. Knobs that matter
 
 GPU plugin options (`options.inl`); each can be passed as a compile property or
 set through the environment as `OV_<NAME>`, e.g. `OV_GPU_TERNOCL_INT2_INT8_PREFILL=1`.
@@ -267,19 +242,16 @@ On/off values are `1`/`0`, `true`/`false`, `on`/`off` or `yes`/`no`.
 | `GPU_ENABLE_RMS_ROPE_FUSION` | 1 | `0` keeps the per-head Q/K RMSNorm as its own kernel instead of folding it into RoPE. No effect on Bonsai 2 27B, whose heads are only partly rotated |
 
 With `-DENABLE_DEBUG_CAPS=ON`, `OV_VERBOSE=3` logs which FCs the TernOCL impl
-accepts and how many rotations were fused ("fused 257 input rotations"), and
+accepts and how many rotations were fused ("fused N input rotations"), and
 `OV_VERBOSE=4` adds every rejection reason and every OpenCL program it builds.
 
-## 7. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
 | `Segmentation fault` when Python exits, after all results are printed | a teardown race outside this path: it also occurs with upstream OpenVINO master and with TernOCL disabled; the results are complete |
 | GenAI build: `CL_EXTERNAL_MEMORY_HANDLE_D3D11_TEXTURE_KHR` was not declared | system OpenCL C++ headers mixed with the bundled ones: configure with `-DENABLE_SYSTEM_OPENCL=OFF` |
-| `Check '!chat_template.empty()' failed` (`llm_bench --apply_chat_template`) | the checkpoint has no chat template; drop the option or add `chat_template.jinja` before converting the tokenizer |
+| loading the `.gguf` fails on the `qwen35` architecture | the default legacy GGUF reader is in use: pass `GGUF_READER="FRONTEND"` |
 | `TernOCL kernel ... not found` at configure | the submodule is not checked out: `git submodule update --init src/plugins/intel_gpu/thirdparty/TernOCL` (or pass `-DTERNOCL_ROOT=<dir>`) |
 | `ternocl int2: kernel build failed (...)` | the OpenCL compiler rejected the TernOCL source; the build log follows the message |
 | `... carries a Hadamard input transform but the TernOCL impl rejected it` | an FC of the rotated model fell outside the impl's rules; the reason is in the message |
-| `ModuleNotFoundError: yaml` from the converter | `pip install pyyaml` (gguf-py of the fork imports it) |
-| converter: `need the PrismML llama.cpp fork's gguf-py` | pass `--gguf-py <fork>/gguf-py`; stock gguf lacks type id 142 (PQ2_0) |
-| fluent nonsense output | wrong tokenizer for decoding (Bonsai 2 uses the Qwen3.5 vocabulary) — or a converter/mapping error: run `--verify` |

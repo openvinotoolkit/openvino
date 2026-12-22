@@ -53,6 +53,16 @@
 
 namespace ov::intel_gpu {
 
+namespace {
+
+std::shared_ptr<ov::Node> find_unique_cos_for_sin(const std::shared_ptr<ov::op::v0::Sin>& sin_node);
+bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
+                                     const std::shared_ptr<ov::Node>& cos,
+                                     std::unordered_set<const ov::Node*>* constants_to_collect = nullptr,
+                                     bool collect_only = false);
+
+}  // namespace
+
 CollectSinCosConstantsForPrecisionPreservation::CollectSinCosConstantsForPrecisionPreservation(
     const std::shared_ptr<ConstantSet>& constants)
     : m_constants(constants) {
@@ -61,38 +71,14 @@ CollectSinCosConstantsForPrecisionPreservation::CollectSinCosConstantsForPrecisi
 
 bool CollectSinCosConstantsForPrecisionPreservation::run_on_model(const std::shared_ptr<ov::Model>& model) {
     m_constants->clear();
-    std::unordered_set<const ov::Node*> visited;
-    ov::OutputVector pending;
     for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type_any_of<ov::op::v0::Sin, ov::op::v0::Cos>(node)) {
-            pending.push_back(node->input_value(0));
-        }
-    }
-
-    while (!pending.empty()) {
-        const auto output = pending.back();
-        pending.pop_back();
-        if (!output.get_element_type().is_real()) {
+        const auto sin = ov::as_type_ptr<ov::op::v0::Sin>(node);
+        if (!sin) {
             continue;
         }
-        const auto node = output.get_node_shared_ptr();
-        if (!visited.insert(node.get()).second) {
-            continue;
-        }
-        if (ov::is_type<ov::op::v0::Constant>(node)) {
-            if (output.get_element_type() == ov::element::f32) {
-                m_constants->insert(node.get());
-            }
-            continue;
-        }
-
-        // Follow floating-point dependencies without an op allowlist, including through MatMul.
-        // Integer/bool inputs (e.g. shapes, axes and indices) end the path even if derived from floats.
-        // Only outer-graph input edges are followed; subgraph bodies are not traversed.
-        for (const auto& input : node->input_values()) {
-            if (input.get_element_type().is_real()) {
-                pending.push_back(input);
-            }
+        const auto cos = find_unique_cos_for_sin(sin);
+        if (cos) {
+            increase_sincos_angle_precision(sin, cos, m_constants.get(), true);
         }
     }
 
@@ -138,7 +124,7 @@ IncreasePositionIdsPrecisionForRoPE::IncreasePositionIdsPrecisionForRoPE() {
 
     auto rope = wrap_type<ov::op::internal::RoPE>({any_input(), rope_cos_input, rope_sin_input});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto matmul_node = ov::as_type_ptr<ov::op::v0::MatMul>(pattern_map.at(gemm_or_matmul).get_node_shared_ptr());
@@ -207,7 +193,7 @@ IncreasePositionIdsPrecisionForQwen25VL::IncreasePositionIdsPrecisionForQwen25VL
     auto cos_unsqueeze = wrap_type<ov::op::v0::Unsqueeze>({cos_concat, wrap_type<ov::op::v0::Constant>()});
     auto rope = wrap_type<ov::op::internal::RoPE>({any_input(), cos_unsqueeze, sin_unsequeeze});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto convert_node = ov::as_type_ptr<ov::op::v0::Convert>(pattern_map.at(convert_to_f16).get_node_shared_ptr());
@@ -288,7 +274,7 @@ IncreasePositionIdsPrecisionForQwen3VL::IncreasePositionIdsPrecisionForQwen3VL()
     auto transpose = wrap_type<ov::op::v1::Transpose>({matmul, any_input()});
     auto reshape_or_transpose = std::make_shared<Or>(OutputVector{reshape, transpose});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto convert_node = ov::as_type_ptr<ov::op::v0::Convert>(pattern_map.at(convert_to_f16).get_node_shared_ptr());
@@ -384,6 +370,22 @@ namespace {
 // TODO: Reassess the depth limit across other models when generalizing precision handling.
 constexpr size_t max_sincos_angle_depth = 50;
 
+std::shared_ptr<ov::Node> find_unique_cos_for_sin(const std::shared_ptr<ov::op::v0::Sin>& sin_node) {
+    std::shared_ptr<ov::Node> cos_node;
+    size_t sin_count = 0;
+    size_t cos_count = 0;
+    for (const auto& input : sin_node->input_value(0).get_target_inputs()) {
+        const auto consumer = input.get_node()->shared_from_this();
+        if (ov::is_type<ov::op::v0::Sin>(consumer)) {
+            ++sin_count;
+        } else if (ov::is_type<ov::op::v0::Cos>(consumer)) {
+            ++cos_count;
+            cos_node = consumer;
+        }
+    }
+    return sin_count == 1 && cos_count == 1 ? cos_node : nullptr;
+}
+
 // Rebuild the floating-point angle path shared by Sin/Cos in FP32.
 // Promoting only Sin/Cos inputs cannot recover FP16 rounding that occurred upstream.
 //
@@ -393,7 +395,10 @@ constexpr size_t max_sincos_angle_depth = 50;
 // * Enter FP32 at integer-to-float Converts or FP16 Parameters; lost leaf precision cannot be recovered.
 // Phase 3: prepare both Sin/Cos replacements before reconnecting either output.
 // * Restore their original output types for downstream users.
-bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin, const std::shared_ptr<ov::Node>& cos) {
+bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
+                                     const std::shared_ptr<ov::Node>& cos,
+                                     std::unordered_set<const ov::Node*>* constants_to_collect,
+                                     bool collect_only) {
     // Phase 1: inspect the upstream floating-point paths and check rewrite eligibility.
     const ov::OutputVector angle_inputs{sin->input_value(0), cos->input_value(0)};
 
@@ -499,16 +504,27 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin, const
         return false;
     }
 
-    if (!has_fp16_in_angle_path) {
-        return false;
-    }
-
     const auto max_depth = std::max(depths.at(angle_inputs[0]), depths.at(angle_inputs[1]));
     if (max_depth > max_sincos_angle_depth) {
         GPU_DEBUG_INFO << "[Warning] Skipping Sin/Cos FP32 precision rewrite: sin=" << sin->get_friendly_name()
                        << ",cos=" << cos->get_friendly_name()
                        << ",max_depth=" << max_depth << ",limit=" << max_sincos_angle_depth
                        << ". Retaining the original precision may affect accuracy." << std::endl;
+        return false;
+    }
+
+    if (constants_to_collect) {
+        for (const auto& value : dependency_order) {
+            if (value.get_element_type() == ov::element::f32 &&
+                ov::is_type<ov::op::v0::Constant>(value.get_node_shared_ptr())) {
+                constants_to_collect->insert(value.get_node());
+            }
+        }
+    }
+    if (collect_only) {
+        return true;
+    }
+    if (!has_fp16_in_angle_path) {
         return false;
     }
 
@@ -649,23 +665,12 @@ IncreasePositionIdsPrecisionForLtxVideo::IncreasePositionIdsPrecisionForLtxVideo
 
     ov::matcher_pass_callback callback = [this](ov::pass::pattern::Matcher& m) {
         const auto sin_node = ov::as_type_ptr<ov::op::v0::Sin>(m.get_match_root());
-        std::shared_ptr<ov::Node> cos_node;
-        size_t sin_count = 0;
-        size_t cos_count = 0;
         // TODO: Consider Sin/Cos branches with intervening nodes when generalizing precision handling.
         // In the models checked so far, Sin and Cos directly share the same input.
         // However, future models may have nodes between the branch point and Sin/Cos.
         // Consider these cases when generalizing precision handling.
-        for (const auto& input : sin_node->input_value(0).get_target_inputs()) {
-            const auto consumer = input.get_node()->shared_from_this();
-            if (ov::is_type<ov::op::v0::Sin>(consumer)) {
-                ++sin_count;
-            } else if (ov::is_type<ov::op::v0::Cos>(consumer)) {
-                ++cos_count;
-                cos_node = consumer;
-            }
-        }
-        if (sin_count != 1 || cos_count != 1) {
+        const auto cos_node = find_unique_cos_for_sin(sin_node);
+        if (!cos_node) {
             GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: missing or ambiguous Sin/Cos pair at "
                           << sin_node->input_value(0) << "; leaving graph unchanged" << std::endl;
             return false;
@@ -729,7 +734,7 @@ IncreasePositionIdsPrecisionForGPTOSS::IncreasePositionIdsPrecisionForGPTOSS() {
 
     auto rope_qk = wrap_type<ov::op::internal::RoPE>({any_input(), reshape_mul_cos_scale, reshape_mul_sin_scale});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         if (transformation_callback(rope_qk)) {
@@ -769,7 +774,7 @@ IncreasePositionIdsPrecisionForDirectMatMulSinCos::IncreasePositionIdsPrecisionF
     auto matmul = wrap_type<ov::op::v0::MatMul>({any_input(), any_input()});
     auto sin = wrap_type<ov::op::v0::Sin>({matmul});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto matmul_node = ov::as_type_ptr<ov::op::v0::MatMul>(pattern_map.at(matmul).get_node_shared_ptr());
         auto sin_node = ov::as_type_ptr<ov::op::v0::Sin>(pattern_map.at(sin).get_node_shared_ptr());
@@ -909,7 +914,7 @@ DisableFP16ComForGPTOSSROPEPattern::DisableFP16ComForGPTOSSROPEPattern() {
     auto transpose = wrap_type<ov::op::v1::Transpose>({matmul_freq_pos_id, any_input()});
     auto sin = wrap_type<ov::op::v0::Sin>({transpose});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto sin_node = ov::as_type_ptr<ov::op::v0::Sin>(pattern_map.at(sin).get_node_shared_ptr());

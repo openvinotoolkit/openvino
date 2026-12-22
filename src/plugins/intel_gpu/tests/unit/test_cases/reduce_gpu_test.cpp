@@ -2425,6 +2425,120 @@ TEST(reduce_gpu, onednn_reduce_dynamic_node_static_fallback_selection) {
 TEST(reduce_gpu, onednn_reduce_dynamic_node_static_fallback_spatial_axis) {
     test_reduce_dynamic_node_static_fallback(3);
 }
+
+// Regression test for a keep_dims=false reduce on oneDNN. oneDNN needs src and dst of the same rank, with each dst dim
+// equal to 1 or to the src dim. When the primitive is created, the dst descriptor is adjusted to that form: with the new
+// shape inference the lower-rank output is widened back to the input rank, and with the legacy shape inference the
+// un-reduced spatial dims that clDNN moved (for example x into y when y is reduced) are put back. The same adjustment
+// is needed when the primitive is loaded from a cached blob, otherwise the import fails with "could not create a
+// primitive descriptor for the reduction primitive".
+static void test_onednn_reduce_keep_dims_false(const ov::Shape& in_shape,
+                                               reduce_mode mode,
+                                               const std::vector<int64_t>& axes,
+                                               bool new_shape_infer,
+                                               bool is_caching_test) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        return;
+
+    std::vector<float> input_data(ov::shape_size(in_shape));
+    for (size_t i = 0; i < input_data.size(); i++)
+        input_data[i] = static_cast<float>(i % 7) * 0.25f - 0.5f;
+
+    const auto in_format = format::get_default_format(in_shape.size());
+    auto input_mem = engine.allocate_memory(layout(ov::PartialShape(in_shape), data_types::f16, in_format));
+    {
+        cldnn::mem_lock<ov::float16> input_ptr(input_mem, get_test_stream());
+        for (size_t i = 0; i < input_data.size(); i++)
+            input_ptr[i] = ov::float16(input_data[i]);
+    }
+
+    auto is_reduced = [&axes](size_t dim) {
+        return std::find(axes.begin(), axes.end(), static_cast<int64_t>(dim)) != axes.end();
+    };
+    ov::Shape out_shape;
+    size_t reduced_count = 1;
+    for (size_t d = 0; d < in_shape.size(); d++) {
+        if (is_reduced(d))
+            reduced_count *= in_shape[d];
+        else
+            out_shape.push_back(in_shape[d]);
+    }
+
+    // Reference: accumulate every input element into the output element that keeps its un-reduced coordinates.
+    std::vector<float> expected(ov::shape_size(out_shape), 0.f);
+    for (size_t i = 0; i < input_data.size(); i++) {
+        size_t rest = i;
+        size_t out_idx = 0;
+        size_t out_stride = 1;
+        for (size_t d = in_shape.size(); d-- > 0;) {
+            const size_t coord = rest % in_shape[d];
+            rest /= in_shape[d];
+            if (!is_reduced(d)) {
+                out_idx += coord * out_stride;
+                out_stride *= in_shape[d];
+            }
+        }
+        expected[out_idx] += input_data[i];
+    }
+    if (mode == reduce_mode::mean) {
+        for (auto& value : expected)
+            value /= static_cast<float>(reduced_count);
+    }
+
+    topology topology;
+    topology.add(input_layout("input", input_mem->get_layout()));
+    topology.add(reduce("reduce", input_info("input"), mode, axes, false));
+    topology.add(reorder("output", input_info("reduce"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(new_shape_infer));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"reduce", {format::bfyx, "", impl_types::onednn}}}));
+
+    cldnn::network::ptr network;
+    ASSERT_NO_THROW(network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test));
+    network->set_input_data("input", input_mem);
+    auto outputs = network->execute();
+
+    auto impl = network->get_primitive("reduce")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_TRUE(impl->is_onednn());
+
+    auto out_mem = outputs.at("output").get_memory();
+    if (new_shape_infer) {
+        ASSERT_EQ(out_mem->get_layout().get_partial_shape(), ov::PartialShape(out_shape));
+    } else {
+        // The legacy shape inference keeps the input rank; the elements are in the same order as in the reference.
+        ASSERT_EQ(out_mem->get_layout().get_partial_shape().size(), in_shape.size());
+        ASSERT_EQ(out_mem->count(), expected.size());
+    }
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    for (size_t i = 0; i < expected.size(); i++) {
+        ASSERT_NEAR(out_ptr[i], expected[i], 1e-2f) << "i=" << i;
+    }
+}
+
+TEST(reduce_gpu, onednn_reduce_rank_reduction_5d_to_2d) {
+    test_onednn_reduce_keep_dims_false({1, 8, 4, 3, 3}, reduce_mode::sum, {2, 3, 4}, /*new_shape_infer=*/true, /*is_caching_test=*/false);
+}
+
+TEST(reduce_gpu, onednn_reduce_rank_reduction_5d_to_2d_cached) {
+    test_onednn_reduce_keep_dims_false({1, 8, 4, 3, 3}, reduce_mode::sum, {2, 3, 4}, /*new_shape_infer=*/true, /*is_caching_test=*/true);
+}
+
+TEST(reduce_gpu, onednn_reduce_rank_reduction_5d_to_4d_cached) {
+    test_onednn_reduce_keep_dims_false({1, 8, 4, 3, 3}, reduce_mode::mean, {2}, /*new_shape_infer=*/true, /*is_caching_test=*/true);
+}
+
+// Legacy shape inference: reducing y of a bfyx input moves the remaining x into y ([2, 3, 4, 1] instead of [2, 3, 1, 4]).
+TEST(reduce_gpu, onednn_reduce_keep_dims_false_legacy_shape_infer) {
+    test_onednn_reduce_keep_dims_false({2, 3, 5, 4}, reduce_mode::sum, {2}, /*new_shape_infer=*/false, /*is_caching_test=*/false);
+}
+
+TEST(reduce_gpu, onednn_reduce_keep_dims_false_legacy_shape_infer_cached) {
+    test_onednn_reduce_keep_dims_false({2, 3, 5, 4}, reduce_mode::sum, {2}, /*new_shape_infer=*/false, /*is_caching_test=*/true);
+}
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
 
