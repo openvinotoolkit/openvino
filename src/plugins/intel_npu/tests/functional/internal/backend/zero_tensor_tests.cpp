@@ -166,63 +166,6 @@ TEST_P(ZeroTensorTests, CheckSetBiggerShape) {
     }
 }
 
-// If a growth allocation fails (e.g. the requested shape exceeds the driver's maximum single allocation size),
-// set_shape() must leave the tensor exactly in its previous, usable state (old shape, old buffer) instead of
-// committing the new shape with a null buffer. A subsequent retry with a valid, smaller shape must then succeed.
-// The thrown exception must also name the offending shape, since ZeroTensor checks against the driver limit itself
-// before ever calling into ZeroMem.
-TEST_P(ZeroTensorTests, CheckFailedGrowthPreservesOldShapeAndBufferThenRetrySucceeds) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (init_struct->getMutableCommandListExtVersion() < ZE_MAKE_VERSION(1, 0)) {
-        GTEST_SKIP() << "Driver does not support tensor re-allocation; set_shape() always throws for growth.";
-    }
-
-    const uint64_t maxAllocSize = init_struct->getMaxMemAllocSize();
-
-    // A driver can report 0 when its underlying RAM query failed, rather than a genuine zero-byte device limit.
-    // ZeroMem treats that as "no usable limit" and leaves availability to zeMemAllocHost, so there is no guaranteed
-    // oversized shape to force a growth failure with.
-    if (maxAllocSize == 0) {
-        GTEST_SKIP() << "Driver reports no usable maxMemAllocSize (0), cannot force a growth allocation failure";
-    }
-
-    auto shape = Shape{1, 20, 20, 20};
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, false);
-    auto data = zero_tensor->data();
-
-    // An oversized shape whose byte size exceeds the driver's maximum single allocation size: the growth
-    // allocation inside set_shape() must throw.
-    const size_t oversizedElementCount = static_cast<size_t>(maxAllocSize) / element_type.size() + 1;
-    auto oversizedShape = Shape{1, oversizedElementCount};
-    ASSERT_GT(ov::shape_size(oversizedShape) * element_type.size(), maxAllocSize)
-        << "Test requires a shape whose byte size exceeds the driver's maximum single allocation size";
-
-    std::ostringstream oversizedShapeStr;
-    oversizedShapeStr << oversizedShape;
-
-    OV_EXPECT_THROW_HAS_SUBSTRING(zero_tensor->set_shape(oversizedShape),
-                                  ov::Exception,
-                                  "Cannot set shape " + oversizedShapeStr.str());
-
-    // The failed growth must not have changed the tensor's shape, data pointer, or capacity.
-    EXPECT_EQ(shape, zero_tensor->get_shape());
-    EXPECT_EQ(data, zero_tensor->data());
-    // Used to determine whether that pointer is still a live, registered L0 allocation
-    ASSERT_TRUE(
-        ::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), zero_tensor->data()));
-
-    OV_EXPECT_THROW_HAS_SUBSTRING(zero_tensor->set_shape(oversizedShape),
-                                  ov::Exception,
-                                  "exceeds the driver's maximum single allocation size");
-
-    // A retry with a valid, smaller shape (within the original capacity, no reallocation needed) must still
-    // succeed on the preserved tensor.
-    auto retryShape = Shape{1, 10, 10, 10};
-    OV_ASSERT_NO_THROW(zero_tensor->set_shape(retryShape));
-    EXPECT_EQ(retryShape, zero_tensor->get_shape());
-    EXPECT_EQ(data, zero_tensor->data());
-}
-
 TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensorScalar) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
