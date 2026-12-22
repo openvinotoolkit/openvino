@@ -865,16 +865,27 @@ TEST(PartitioningOptionsTest, DuplicateNameCollisionDoesNotMapConstantToParamete
 
     ov::npuw::Partitioning partitioning;
     ASSERT_NO_THROW(partitioning = ov::npuw::getPartitioning(model, cfg));
-    std::map<std::string, std::size_t> closure_calls;
+
+    // The folded subgraphs (function body and its calls) come in block order and each holds the
+    // Constant of its own block, whose value is block index + 1. A call that got another block's
+    // Constant (or none) breaks the consecutive sequence.
+    std::vector<float> closure_values;
     for (const auto& subgraph : partitioning.subgraphs) {
-        if (!subgraph._funcall.empty() && !subgraph._lazy_closure.empty()) {
-            ++closure_calls[subgraph._funcall];
+        if (subgraph._funcall.empty()) {
+            continue;
         }
+        ASSERT_EQ(subgraph._lazy_closure.size(), 1u);
+        ASSERT_TRUE(subgraph._lazy_closure.front());
+        closure_values.push_back(subgraph._lazy_closure.front().eval().data<float>()[0]);
     }
-    EXPECT_TRUE(std::any_of(closure_calls.begin(), closure_calls.end(), [](const auto& entry) {
-        return entry.second > 1;
-    }));
+    ASSERT_GT(closure_values.size(), 2u);
+    for (std::size_t i = 1; i < closure_values.size(); ++i) {
+        EXPECT_EQ(closure_values[i], closure_values[i - 1] + 1.f) << "Unexpected closure at folded subgraph " << i;
+    }
+    // Block 1 owns the colliding name and must be one of the folded subgraphs holding its own Constant.
+    EXPECT_NE(std::find(closure_values.begin(), closure_values.end(), 2.f), closure_values.end());
 }
+
 #ifdef NPU_PLUGIN_DEVELOPER_BUILD
 TEST(PartitioningOptionsTest, DumpFullWritesModelXmlIntoCurrentDirectory) {
     const auto temp_dir = make_unique_temp_path("npuw_dump_full_effect", "");

@@ -2720,11 +2720,6 @@ ov::npuw::Partitioning ov::npuw::getPartitioning(const std::shared_ptr<ov::Model
         for (auto& node : model->get_ordered_ops()) {
             name_count[node->get_friendly_name()]++;
         }
-        // Every existing name is reserved so a generated name never collides with another node.
-        std::unordered_set<std::string> used_names;
-        for (const auto& kv : name_count) {
-            used_names.insert(kv.first);
-        }
         std::unordered_map<std::string, size_t> name_seen;
         for (auto& node : model->get_ordered_ops()) {
             const std::string name = node->get_friendly_name();
@@ -2733,10 +2728,11 @@ ov::npuw::Partitioning ov::npuw::getPartitioning(const std::shared_ptr<ov::Model
                 if (idx > 0) {
                     // Keep the first occurrence as-is to avoid disturbing the
                     // prototype (funcall0) node names that everything else maps to.
+                    // name_count holds every original name, so emplace() also reserves the generated one.
                     std::string new_name;
                     do {
                         new_name = name + "_npuw_dedup_" + std::to_string(idx++);
-                    } while (!used_names.insert(new_name).second);
+                    } while (!name_count.emplace(new_name, 1u).second);
                     name_seen[name] = idx;
                     node->set_friendly_name(new_name);
                     LOG_WARN("NPUW: renamed duplicate node '" << name << "' to '" << new_name << "'");
