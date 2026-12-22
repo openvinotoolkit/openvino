@@ -6,7 +6,6 @@
 
 #include <string_view>
 
-#include "gated_delta_net_jit_utils.hpp"
 #include "intel_gpu/primitives/paged_gated_delta_net.hpp"
 #include "paged_gated_delta_net_jit_utils.hpp"
 #include "primitive_ocl_base.hpp"
@@ -54,8 +53,8 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
-// A call with few tokens per subsequence, decode included: up to
-// max_round_state_tokens (4) for one subsequence; for more, at most 8 tokens per subsequence on average for an
+// A call with few tokens per subsequence, decode included: up to 4 tokens for
+// one subsequence; for more, at most 8 tokens per subsequence on average for an
 // f32 query and at most 16 otherwise. The host sees only the totals, so the
 // average stands for the lengths.
 //
@@ -75,10 +74,7 @@ bool is_short_call(const RuntimeParams& params) {
     const auto tokens = q_shape[0].get_length();
     const auto sequences = seq_shape[0].get_length() - 1;
     const int64_t per_sequence = q_layout.data_type == ov::element::f32 ? 8 : 16;
-    // Only the short stage rounds an f16 or bf16 state between tokens, so one subsequence takes it up to the rounding
-    // limit. A longer call keeps the f32 accumulator to the cache write: correct, but not bitwise equal to single-token
-    // calls.
-    return sequences == 1 ? tokens <= gated_delta_net_jit::max_round_state_tokens : tokens <= per_sequence * sequences;
+    return sequences == 1 ? tokens <= 4 : tokens <= per_sequence * sequences;
 }
 
 // Xe cores: the slices times the sub-slices per slice, or 0 where the driver
@@ -175,9 +171,6 @@ protected:
         jit.make("Q_L2_NORM_EPS", desc->q_l2_norm_eps);
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
-        const auto state_type = params.get_input_layout(paged_gated_delta_net::RECURRENT_STATE_TABLE).data_type;
-        jit.make("MAX_ROUND_STATE_TOKENS", gated_delta_net_jit::max_round_state_tokens);
-        jit.make("ROUND_STATE", state_type == ov::element::f16 || state_type == ov::element::bf16);
         jit.make("PGDN_FUSED_GATE", desc->fused_gate ? 1 : 0);
 
         return jit;

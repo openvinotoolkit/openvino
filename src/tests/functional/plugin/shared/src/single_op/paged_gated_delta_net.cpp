@@ -18,7 +18,6 @@
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
-#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/remote_context.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -261,10 +260,6 @@ void PagedGatedDeltaNetLayerTest::SetUp() {
     targetDevice = device;
     this->data_type = data_type;
     configuration[ov::hint::inference_precision.name()] = data_type;
-    if (device.find("GPU") != std::string::npos) {
-        // The GPU plugin keeps the state in f32 by default. The test feeds the state in the inference precision.
-        configuration[ov::internal::gated_delta_state_precision.name()] = data_type;
-    }
     OPENVINO_ASSERT(!seq_lengths.empty());
     OPENVINO_ASSERT(seq_lengths.size() == cache_intervals.size());
 
@@ -435,7 +430,15 @@ void PagedGatedDeltaNetLayerTest::generate_inputs(const std::vector<ov::Shape>& 
         host_inputs[param] = tensor;
 
         if (use_remote_tensors && i <= 5) {
-            auto remote_tensor = remote_context.create_tensor(param->get_element_type(), shape);
+            // The plugin can keep the state in a wider type than the inference precision.
+            const auto type = i == 3 ? compiledModel.input(i).get_element_type() : param->get_element_type();
+            if (type != tensor.get_element_type()) {
+                OPENVINO_ASSERT(type == ov::element::f32 && tensor.get_element_type() == ov::element::f16);
+                ov::Tensor converted(type, shape);
+                std::copy_n(tensor.data<const ov::float16>(), tensor.get_size(), converted.data<float>());
+                tensor = converted;
+            }
+            auto remote_tensor = remote_context.create_tensor(type, shape);
             remote_tensor.copy_from(tensor);
             inputs[param] = remote_tensor;
         } else {
@@ -505,9 +508,9 @@ void PagedGatedDeltaNetLayerTest::compare(const std::vector<ov::Tensor>& expecte
         rel_threshold = 1e-5f;
     }
     ov::test::utils::compare(expected[0], actual[0], abs_threshold, rel_threshold);
-    // An f16 recurrent state is rounded to f16 after every token, while the reference keeps it in f32 within a call, so
-    // allow one f16 ulp relative to the value (2^-10) on the state
-    const float state_rel_threshold = data_type == ov::element::f16 ? 1e-3f : rel_threshold;
+    // The reference returns the state in the inference precision, so an f32 state can differ by the f16 rounding.
+    const bool rounded_reference = expected[1].get_element_type() == ov::element::f16;
+    const float state_rel_threshold = rounded_reference ? 1e-3f : rel_threshold;
     ov::test::utils::compare(expected[1], actual[1], abs_threshold, state_rel_threshold);
 }
 

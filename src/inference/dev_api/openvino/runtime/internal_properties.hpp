@@ -204,15 +204,6 @@ static constexpr Property<CacheQuantMode, PropertyMutability::RW> key_cache_quan
 static constexpr Property<CacheQuantMode, PropertyMutability::RW> value_cache_quant_mode{"VALUE_CACHE_QUANT_MODE"};
 
 /**
- * @brief Precision of the PagedGatedDeltaNet recurrent state tables.
- * The state is kept in f32 unless the plugin is told otherwise. An f16 or bf16 state halves the state memory and
- * traffic, and rounds the state each time it is stored. A device can then give different results for a call with
- * several tokens than for the same tokens run one at a time (see the GPU plugin for the limits).
- */
-static constexpr Property<element::Type, PropertyMutability::RW> gated_delta_state_precision{
-    "GATED_DELTA_STATE_PRECISION"};
-
-/**
  * @brief KV cache quantization algorithm.
  * Selects SCALAR vs TURBO for integer cache precision (u8/u4); defaults to SCALAR when unset.
  * No effect for floating-point cache precision.

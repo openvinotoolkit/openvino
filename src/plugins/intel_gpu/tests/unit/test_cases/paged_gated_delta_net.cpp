@@ -4,8 +4,6 @@
 
 #include <openvino/openvino.hpp>
 #include <openvino/op/paged_gated_delta_net.hpp>
-#include <openvino/runtime/internal_properties.hpp>
-#include <cstring>
 
 #include <algorithm>
 #include <cmath>
@@ -14,10 +12,8 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/paged_gated_delta_net.hpp>
 #include <numeric>
-#include <type_traits>
 #include <vector>
 
-#include "impls/ocl_v2/gated_delta_net_jit_utils.hpp"
 #include "paged_gated_delta_net_inst.h"
 #include "random_generator.hpp"
 #include "test_utils.h"
@@ -76,8 +72,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                               int32_t v_heads,
                               int32_t qk_head_size,
                               int32_t v_head_size,
-                              std::vector<T>& output,
-                              bool round_state) {
+                              std::vector<T>& output) {
         const int32_t tokens = static_cast<int32_t>(query.size()) / (qk_heads * qk_head_size);
 
         OPENVINO_ASSERT(static_cast<int32_t>(key.size()) == tokens * qk_heads * qk_head_size, "Key tensor size does not match inferred qk head size");
@@ -152,10 +147,6 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
 
                         output[(token * v_heads + h) * v_head_size + v_idx] = static_cast<T>(out_v);
                     }
-
-                    if (round_state && token_end - token_begin <= 4 && token + 1 < token_end)
-                        for (auto& value : state)
-                            value = static_cast<float>(static_cast<T>(value));
 
                     const int32_t processed_tokens = (token - token_begin) + 1;
                     const int32_t cached_tokens = prev_nums + processed_tokens;
@@ -377,14 +368,6 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
 
         std::vector<T> ref_output;
         auto ref_state = state;
-        // These test shapes select the optimized implementation; mirror its short-stage dispatch.
-        const auto& device_info = engine.get_device_info();
-        const auto sequences = subsequence_begins.size() - 1;
-        const bool round_state = device_info.num_slices * device_info.num_sub_slices_per_slice > 20 ||
-                                 (sequences == 1
-                                      ? tokens <= 4
-                                      : static_cast<size_t>(tokens) <=
-                                            (std::is_same<T, ov::float16>::value ? 16 : 8) * sequences);
         run_reference(query,
                       key,
                       value,
@@ -400,8 +383,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                       v_heads,
                       head_size,
                       head_size,
-                      ref_output,
-                      round_state);
+                      ref_output);
 
         // f16 rounds to a relative step of up to 2^-10, so one ulp of a value of 128 or more (0.125) is more than the 5e-4 relative
         // part alone: the tolerance allows two ulps there
@@ -545,10 +527,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
 
-template <typename State>
-void check_state_snapshots(const std::vector<int>& lengths) {
-    constexpr bool fp32 = std::is_same_v<State, float>;
-    const auto state_type = fp32 ? ov::element::f32 : ov::element::f16;
+// The plugin keeps the state in f32 for f16 inputs, so a call with several tokens matches the same tokens run one at a time.
+TEST(paged_gated_delta_net_gpu_test, f32_state_with_f16_inputs_preserves_cache_precision) {
+    const std::vector<int> lengths{2, 3, 4, 8};
+    const auto state_type = ov::element::f32;
     const auto max_tokens = *std::max_element(lengths.begin(), lengths.end());
     using F = ov::float16;
     constexpr size_t D = 128, S = D * D;
@@ -579,15 +561,11 @@ void check_state_snapshots(const std::vector<int>& lengths) {
         args.push_back(p);
     auto op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(args, true);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, params);
-    // The f32 state is the default. The f16 state, which rounds the state between tokens, is an explicit opt-in.
-    ov::AnyMap config;
-    if (!fp32)
-        config = {ov::internal::gated_delta_state_precision(ov::element::f16)};
-    auto compiled = core.compile_model(model, "GPU", config);
+    auto compiled = core.compile_model(model, "GPU");
     ASSERT_EQ(compiled.input(3).get_element_type(), state_type);
     auto context = compiled.get_context();
     std::vector<F> q(max_tokens * D), k(q.size()), v(q.size()), g(max_tokens, F(-.03f)), beta(max_tokens, F(.4f));
-    std::vector<State> initial(S);
+    std::vector<float> initial(S);
     for (size_t i = 0; i < q.size(); ++i) {
         q[i] = F(float(int(i % 31) - 15) * .01f);
         k[i] = F(float(int(i % 29) - 14) * .01f);
@@ -595,22 +573,20 @@ void check_state_snapshots(const std::vector<int>& lengths) {
     }
     for (size_t i = 0; i < S; ++i)
         initial[i] = F(float(int(i % 19) - 9) * .003f);
-    if constexpr (fp32) {
-        // Leave one key coordinate unchanged. Its low bits must survive every cache write.
-        initial[0] = 1.000244140625f;
-        for (int t = 0; t < max_tokens; ++t) {
-            k[t * D] = F(0);
-            g[t] = F(0);
-        }
+    // Leave one key coordinate unchanged. Its low bits must survive every cache write.
+    initial[0] = 1.000244140625f;
+    for (int t = 0; t < max_tokens; ++t) {
+        k[t * D] = F(0);
+        g[t] = F(0);
     }
-    auto run = [&](int first, int count, int interval, const std::vector<State>& state) {
+    auto run = [&](int first, int count, int interval, const std::vector<float>& state) {
         auto request = compiled.create_infer_request();
         for (int i = 0; i < 6; ++i) {
             ov::Shape shape = i < 3 ? ov::Shape{size_t(count), 1, D} : i == 3 ? ov::Shape{3, 1, D, D} : ov::Shape{size_t(count), 1};
             ov::Tensor host(i == 3 ? state_type : ov::element::f16, shape);
             if (i == 3) {
-                auto* dest = host.data<State>();
-                std::fill(dest, dest + host.get_size(), State(0));
+                auto* dest = host.data<float>();
+                std::fill(dest, dest + host.get_size(), 0.0F);
                 std::copy(state.begin(), state.end(), dest);
             } else {
                 const F* src = i == 0   ? q.data() + first * D
@@ -638,15 +614,12 @@ void check_state_snapshots(const std::vector<int>& lengths) {
         ov::Tensor states(state_type, {3, 1, D, D});
         request.get_input_tensor(3).copy_to(states);
         return std::make_pair(std::vector<F>(output.data<F>(), output.data<F>() + output.get_size()),
-                              std::vector<State>(states.data<State>(), states.data<State>() + states.get_size()));
+                              std::vector<float>(states.data<float>(), states.data<float>() + states.get_size()));
     };
 
     for (int n : lengths) {
         SCOPED_TRACE(n);
         const int interval = n == 8 ? 4 : 2;
-        // An f16 state is rounded between tokens only up to the rounding limit. A longer call, such as verification of 7
-        // draft tokens, must still match within the rounding.
-        const bool exact = !fp32 && n <= ov::intel_gpu::ocl::gated_delta_net_jit::max_round_state_tokens;
         auto multi = run(0, n, interval, initial);
         auto state = initial;
         std::vector<F> outputs;
@@ -657,39 +630,18 @@ void check_state_snapshots(const std::vector<int>& lengths) {
             if (t + 1 == interval || t + 1 == n) {
                 const size_t slot = t + 1 == interval ? 1 : 2;
                 const auto* snapshot = multi.second.data() + slot * S;
-                if constexpr (fp32) {
-                    EXPECT_EQ(snapshot[0], initial[0]);
-                    // The general stage can reduce in a different order at eight tokens.
-                    for (size_t j = 0; j < S; ++j) {
-                        ASSERT_NEAR(snapshot[j], state[j], 1e-6f) << "token " << t + 1 << " state " << j;
-                    }
-                } else if (exact) {
-                    EXPECT_EQ(0, std::memcmp(snapshot, state.data(), S * sizeof(State))) << "snapshot after token " << t + 1;
-                } else {
-                    // A few f16 steps: measured up to 6.1e-5 on the Arc B390 at eight tokens.
-                    for (size_t j = 0; j < S; ++j) {
-                        ASSERT_NEAR(float(snapshot[j]), float(state[j]), 2.5e-4f) << "token " << t + 1 << " state " << j;
-                    }
+                EXPECT_EQ(snapshot[0], initial[0]);
+                // The general stage can reduce in a different order at eight tokens.
+                for (size_t j = 0; j < S; ++j) {
+                    ASSERT_NEAR(snapshot[j], state[j], 1e-6f) << "token " << t + 1 << " state " << j;
                 }
             }
         }
         ASSERT_EQ(outputs.size(), multi.first.size());
-        if (!exact) {
-            for (size_t j = 0; j < outputs.size(); ++j) {
-                ASSERT_NEAR(float(outputs[j]), float(multi.first[j]), fp32 ? 1e-5f : 1e-4f) << "output " << j;
-            }
-        } else {
-            EXPECT_EQ(0, std::memcmp(outputs.data(), multi.first.data(), outputs.size() * sizeof(F)));
+        for (size_t j = 0; j < outputs.size(); ++j) {
+            ASSERT_NEAR(float(outputs[j]), float(multi.first[j]), 1e-5f) << "output " << j;
         }
     }
-}
-
-TEST(paged_gated_delta_net_gpu_test, f16_state_matches_single_token_calls_and_cache_snapshots) {
-    check_state_snapshots<ov::float16>({2, 3, 4, 8});
-}
-
-TEST(paged_gated_delta_net_gpu_test, f32_state_with_f16_inputs_preserves_cache_precision) {
-    check_state_snapshots<float>({2, 3, 4, 8});
 }
 
 }  // namespace

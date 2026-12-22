@@ -4,7 +4,6 @@
 
 #include "gated_delta_net_ref.hpp"
 
-#include "gated_delta_net_jit_utils.hpp"
 #include "intel_gpu/primitives/gated_delta_net.hpp"
 #include "primitive_ocl_base.hpp"
 #include "utils/kernel_generator.hpp"
@@ -13,6 +12,21 @@ namespace ov::intel_gpu::ocl {
 namespace {
 
 constexpr size_t v_block_size = 4;
+
+size_t get_subgroup_size(gpu_arch arch) {
+    switch (arch) {
+    case gpu_arch::gen9:
+    case gpu_arch::gen11:
+    case gpu_arch::xe_lp:
+    case gpu_arch::xe_hp:
+    case gpu_arch::xe_hpg:
+        return 8;
+    case gpu_arch::xe2:
+    case gpu_arch::xe3:
+    default:
+        return 16;
+    }
+}
 
 class GatedDeltaNetRefGenerator : public KernelGenerator {
 public:
@@ -35,16 +49,13 @@ protected:
         jit.make("V_HEAD_NUM", v_head_nums);
         jit.make("K_HEAD_DIM", k_head_dims);
         jit.make("V_HEAD_DIM", v_head_dims);
-        jit.make("SUBGROUP_SIZE", gated_delta_net_jit::get_subgroup_size(params.get_device_info().arch));
+        jit.make("SUBGROUP_SIZE", get_subgroup_size(params.get_device_info().arch));
         jit.make("V_BLOCK_SIZE", v_block_size);
         jit.make("FUSE_QK_L2NORM", desc->fuse_qk_l2norm ? 1 : 0);
         jit.make("Q_L2_NORM_EPS", desc->q_l2_norm_eps);
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
         jit.make("OUTPUT_STATE", output_state);
-        const auto state_type = output_state ? params.get_output_layout(1).data_type : params.get_input_layout(3).data_type;
-        jit.make("MAX_ROUND_STATE_TOKENS", gated_delta_net_jit::max_round_state_tokens);
-        jit.make("ROUND_STATE", state_type == ov::element::f16);
 
         return jit;
     }
@@ -82,7 +93,7 @@ protected:
             const size_t head_nums = v_shape[2].get_length();
             const size_t v_head_dims = v_shape[3].get_length();
             const size_t v_blocks = (v_head_dims + v_block_size - 1) / v_block_size;
-            const size_t subgroup_size = gated_delta_net_jit::get_subgroup_size(params.get_device_info().arch);
+            const size_t subgroup_size = get_subgroup_size(params.get_device_info().arch);
 
             auto get_head_offset = [](const cldnn::layout& layout) {
                 const auto& lower_pads = layout.data_padding._lower_size;

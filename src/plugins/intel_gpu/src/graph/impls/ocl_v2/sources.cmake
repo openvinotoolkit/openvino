@@ -7,7 +7,6 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/col2im.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ctc_loss.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ctc_loss.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_jit_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_ref.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_residual/gated_residual.cpp
