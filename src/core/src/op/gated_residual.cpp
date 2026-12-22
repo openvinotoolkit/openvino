@@ -81,12 +81,9 @@ bool GatedResidual::visit_attributes(ov::AttributeVisitor& visitor) {
     visitor.on_attribute("lowrank", m_config.lowrank);
     visitor.on_attribute("epsilon", m_config.epsilon);
     visitor.on_attribute("produce_write_gate", m_config.produce_write_gate);
-    // An IR without "kind" reads as GATED; the MANIFOLD attributes are only written for that kind.
     visitor.on_attribute("kind", m_config.kind);
-    if (m_config.kind == Kind::MANIFOLD) {
-        visitor.on_attribute("sinkhorn_iterations", m_config.sinkhorn_iterations);
-        visitor.on_attribute("mix_eps", m_config.mix_eps);
-    }
+    visitor.on_attribute("sinkhorn_iterations", m_config.sinkhorn_iterations);
+    visitor.on_attribute("manifold_mix_eps", m_config.mix_eps);
     return true;
 }
 
@@ -242,7 +239,10 @@ void GatedResidual::validate_manifold() {
 
     NODE_VALIDATION_CHECK(this,
                           std::isfinite(m_config.mix_eps) && m_config.mix_eps > 0,
-                          "GatedResidual (MANIFOLD READ) requires finite positive mix_eps.");
+                          "GatedResidual (MANIFOLD READ) requires finite positive manifold_mix_eps.");
+    NODE_VALIDATION_CHECK(this,
+                          std::isfinite(m_config.epsilon) && m_config.epsilon > 0,
+                          "GatedResidual (MANIFOLD READ) requires finite positive epsilon.");
     NODE_VALIDATION_CHECK(this,
                           input_size == 5,
                           "GatedResidual (MANIFOLD READ) expects 5 inputs (residual, norm, fn, scale, base), got ",

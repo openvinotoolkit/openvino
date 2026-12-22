@@ -357,7 +357,10 @@ TEST_F(ConvertGatedResidualToCompressedTests, PerTensorScaleIsKept) {
 }
 
 TEST(ConvertGatedResidualToCompressed, BothPatternsRequireGatedKind) {
+    // One probe per subpattern: 4 inputs (READ or FINAL_MIX; MANIFOLD WRITE also has 4) and 5 inputs (READ with
+    // W_inject; MANIFOLD READ also has 5).
     for (bool with_gate : {false, true}) {
+        SCOPED_TRACE(with_gate ? "with write gate" : "without write gate");
         ModelOptions opt;
         opt.with_gate = with_gate;
         const auto graph = getModel(opt);
@@ -391,11 +394,10 @@ TEST_F(ConvertGatedResidualToCompressedTests, ManifoldKindIsNotConverted) {
     Gr::Config config{Gr::Mode::READ, C, D, 0, EPS, true};
     config.kind = Gr::Kind::MANIFOLD;
     auto gr = std::make_shared<Gr>(inputs, config);
-    model = std::make_shared<Model>(
-        ResultVector{std::make_shared<op::v0::Result>(gr->output(0)),
-                     std::make_shared<op::v0::Result>(gr->output(1)),
-                     std::make_shared<op::v0::Result>(gr->output(2))},
-        ParameterVector{residual, gain});
+    model = std::make_shared<Model>(ResultVector{std::make_shared<op::v0::Result>(gr->output(0)),
+                                                 std::make_shared<op::v0::Result>(gr->output(1)),
+                                                 std::make_shared<op::v0::Result>(gr->output(2))},
+                                    ParameterVector{residual, gain});
 }
 
 class ConvertGatedResidualToCompressedUnsupportedTypeTests : public ConvertGatedResidualToCompressedTests {

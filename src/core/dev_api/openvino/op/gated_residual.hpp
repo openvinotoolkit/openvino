@@ -43,7 +43,8 @@ namespace ov::op::internal {
 ///     Inputs: residual [.., C*D], Y [.., D], post [.., C], comb [.., C, C].
 ///   FINAL_MIX is not defined for this kind.
 ///
-/// This internal operator is outside the public IR opsets and has no serialization compatibility guarantee.
+/// Internal operator: it is not part of any public opset, is not registered for IR deserialization and has no
+/// compatibility guarantee. Its attributes are visited only for plugin-internal uses such as the model cache.
 class OPENVINO_API GatedResidual : public ov::op::Op {
 public:
     OPENVINO_OP("GatedResidual");
@@ -115,7 +116,8 @@ public:
         bool produce_write_gate{false};  ///< READ also outputs the write gate S
         Kind kind{Kind::GATED};          ///< gating and mixing scheme
         size_t sinkhorn_iterations{20};  ///< MANIFOLD: Sinkhorn iterations of comb (the first column pass counts)
-        float mix_eps{1e-6F};            ///< MANIFOLD: epsilon of the pre weights and the Sinkhorn normalization
+        float mix_eps{1e-6F};            ///< MANIFOLD (attribute manifold_mix_eps): epsilon of the pre weights and the
+                                         ///< Sinkhorn normalization, separate from the RMSNorm epsilon
     };
 
     GatedResidual() = default;
