@@ -4,6 +4,7 @@
 #include <array>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -79,10 +80,11 @@ static inline void l2norm(float* a, size_t n, float eps) {
 #endif
 }
 
+namespace {
 // All value channels share the same per-key decays. Keep up to 2 KiB on the stack so short
 // requests need neither a tensor allocation nor a second parallel dispatch.
 struct PerKeyDecay {
-    std::array<float, 512> local;
+    std::array<float, 512> local{};
     ov::intel_cpu::PlainTensor buffer;
 
     template <typename T>
@@ -100,7 +102,7 @@ struct PerKeyDecay {
         buffer.resize<float>({rows, width});
         cpu_parallel->parallel_for(rows, [&](size_t row) {
             const T* g = src + row * width;
-            float* dst = buffer.ptr<float>(row);
+            auto* dst = buffer.ptr<float>(row);
             for (size_t j = 0; j < width; ++j) {
                 dst[j] = std::exp(static_cast<float>(g[j]));
             }
@@ -108,6 +110,7 @@ struct PerKeyDecay {
         return buffer.ptr<float>();
     }
 };
+}  // namespace
 
 template <typename T>
 static void recurrent_linear_attn_impl(const ov::intel_cpu::PlainTensor& query,
