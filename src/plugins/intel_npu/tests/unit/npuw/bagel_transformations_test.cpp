@@ -46,8 +46,8 @@ std::size_t count_ops(const std::shared_ptr<ov::Model>& model) {
 }
 
 std::shared_ptr<ov::Model> make_index_copy_model(
-    std::size_t index_len,
-    std::size_t update_rows,
+    int64_t index_len,
+    int64_t update_rows,
     int64_t axis_val = 0,
     ov::op::v12::ScatterElementsUpdate::Reduction reduction = ov::op::v12::ScatterElementsUpdate::Reduction::NONE) {
     auto data = make_param("data", ov::element::f32, {4, 8});
@@ -70,7 +70,7 @@ std::shared_ptr<ov::Model> make_index_copy_model(
 std::shared_ptr<ov::Model> make_sdpa_model(const ov::element::Type& qk_type,
                                            const std::string& mask_name = "attention_mask",
                                            bool causal = false,
-                                           std::size_t head_dim = 4) {
+                                           int64_t head_dim = 4) {
     auto q = make_param("q", qk_type, {1, 2, 4, head_dim});
     auto k = make_param("k", qk_type, {1, 2, 8, head_dim});
     auto v = make_param("v", qk_type, {1, 2, 8, head_dim});
