@@ -102,8 +102,10 @@ protected:
         const auto& input = instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::INPUT);
         auto& output = instance.output_memory(0);
         const size_t num_expert = instance.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::WEIGHT).get_shape()[0];
-        const size_t in_row = input.get_layout().get_shape()[1] * data_type_traits::size_of(input.get_layout().data_type);
-        const size_t out_row = output.get_layout().get_shape()[1] * data_type_traits::size_of(output.get_layout().data_type);
+        const auto in_layout = instance.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::INPUT);
+        const size_t in_row = in_layout.get_shape()[1] * data_type_traits::size_of(in_layout.data_type);
+        const auto out_layout = instance.get_output_layout();
+        const size_t out_row = out_layout.get_shape()[1] * data_type_traits::size_of(out_layout.data_type);
 
         // The end of the rows of each expert is on the device
         std::vector<int32_t> ends(num_expert);
