@@ -48,80 +48,18 @@ static bool is_dynamic_global_memory_kernel(size_t index) {
     return ((index == static_cast<size_t>(DynamicKernelStage::STAGE1_GLOBAL)) || (index == static_cast<size_t>(DynamicKernelStage::STAGE2_GLOBAL)));
 }
 
-// Reduction scratch buffers hold one int32 per output position and are indexed with GET_OUTPUT_INDEX, which
-// addresses block-aligned batch/feature extents in blocked layouts. PhysicalSize() of a tensor converted from a
-// cldnn layout excludes that alignment, so the extents are recomputed here. They are taken from the pitches
-// because dynamic pads are only reflected there.
-static size_t scratch_elements(const DataTensor& output) {
-    size_t batch_block = 1;
-    size_t feature_block = 1;
-    switch (output.GetLayout()) {
-    case DataLayout::b_fs_yx_fsv16:
-    case DataLayout::b_fs_zyx_fsv16:
-        feature_block = 16;
-        break;
-    case DataLayout::b_fs_yx_fsv32:
-    case DataLayout::b_fs_zyx_fsv32:
-        feature_block = 32;
-        break;
-    case DataLayout::bs_fs_yx_bsv16_fsv16:
-    case DataLayout::bs_fs_zyx_bsv16_fsv16:
-        batch_block = 16;
-        feature_block = 16;
-        break;
-    case DataLayout::bs_fs_yx_bsv32_fsv16:
-    case DataLayout::bs_fs_zyx_bsv32_fsv16:
-        batch_block = 32;
-        feature_block = 16;
-        break;
-    case DataLayout::bs_fs_yx_bsv16_fsv32:
-    case DataLayout::bs_fs_zyx_bsv16_fsv32:
-        batch_block = 16;
-        feature_block = 32;
-        break;
-    case DataLayout::bs_fs_yx_bsv32_fsv32:
-    case DataLayout::bs_fs_zyx_bsv32_fsv32:
-        batch_block = 32;
-        feature_block = 32;
-        break;
-    default:
-        return output.PhysicalSize();
-    }
-
-    const auto& dims = output.GetDims();
-    const auto layout = output.GetLayout();
-    const auto feature_idx = static_cast<size_t>(DataTensor::Channelndex(layout, Tensor::DataChannelName::FEATURE));
-    const auto batch_idx = static_cast<size_t>(DataTensor::Channelndex(layout, Tensor::DataChannelName::BATCH));
-    size_t elements = 1;
-    for (size_t i = 0; i < dims.size(); ++i) {
-        size_t extent = 0;
-        if (i + 1 < dims.size()) {
-            if (dims[i].pitch == 0) {
-                return output.PhysicalSize();
-            }
-            extent = dims[i + 1].pitch / dims[i].pitch;
-        } else {
-            extent = dims[i].v + dims[i].pad.Total();
-        }
-        if (i == feature_idx) {
-            extent = Align(extent, feature_block);
-        } else if (i == batch_idx) {
-            extent = Align(extent, batch_block);
-        }
-        elements *= extent;
-    }
-    return std::max(elements + output.GetViewOffset(), output.PhysicalSize());
-}
-
-static size_t scratch_bytes_per_buffer(const DataTensor& output) {
-    return scratch_elements(output) * BytesPerElement(Datatype::INT32);
+static size_t scratch_bytes_per_buffer(const scatter_elements_update_params& params) {
+    return params.scratch_elements * BytesPerElement(Datatype::INT32);
 }
 
 static bool is_global_memory(const scatter_elements_update_params& params) {
+    if (params.mode == ScatterUpdateReduction::NONE) {
+        return false;
+    }
     // The local-memory variant needs two scratch buffers. Keep the historical, more conservative threshold of
     // 4x the output element size for wide output types.
     const auto& output = params.outputs[0];
-    const size_t local_bytes = scratch_elements(output) * std::max<size_t>(2 * BytesPerElement(Datatype::INT32), 4 * output.ElementSize());
+    const size_t local_bytes = params.scratch_elements * std::max<size_t>(2 * BytesPerElement(Datatype::INT32), 4 * output.ElementSize());
     return local_bytes > params.engineInfo.maxLocalMemSize;
 }
 
@@ -334,16 +272,16 @@ void ScatterElementsUpdateKernelRef::GetUpdateDispatchDataFunc(KernelData& kd) c
         }
 
         const bool use_local_memory = !is_global_memory(prim_params);
-        const auto& output = prim_params.outputs[0];
         if (prim_params.mode != ScatterUpdateReduction::NONE) {
+            const auto buffer_size = scratch_bytes_per_buffer(prim_params);
             kd.internalBuffers.clear();
-            kd.internalBuffers.push_back(scratch_bytes_per_buffer(output));
+            kd.internalBuffers.push_back(buffer_size);
             if (prim_params.mode == ScatterUpdateReduction::MEAN) {
-                kd.internalBuffers.push_back(scratch_bytes_per_buffer(output));
+                kd.internalBuffers.push_back(buffer_size);
             }
 
             if (!use_local_memory) {
-                kd.internalBuffers.push_back(scratch_bytes_per_buffer(output));
+                kd.internalBuffers.push_back(buffer_size);
             }
             kd.internalBufferDataType = Datatype::INT32;
         }
@@ -361,8 +299,7 @@ void ScatterElementsUpdateKernelRef::GetUpdateDispatchDataFunc(KernelData& kd) c
             kd.kernels[i].skip_execution = is_skip || SkipKernelExecution(prim_params, i);
 
             if (i >= 1 && prim_params.mode != ScatterUpdateReduction::NONE && use_local_memory) {
-                const auto& output = prim_params.outputs[0];
-                const auto buffer_size = scratch_bytes_per_buffer(output);
+                const auto buffer_size = scratch_bytes_per_buffer(prim_params);
                 kd.kernels[i].params.local_memory_args.clear();
                 kd.kernels[i].params.local_memory_args.push_back(buffer_size);
             }
@@ -388,19 +325,19 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
 
     GetUpdateDispatchDataFunc(kd);
 
-    const bool use_local_memory_for_static_shape = !is_global_memory(newParams);
-    const auto& output = newParams.outputs[0];
+    const bool use_local_memory_for_static_shape = !params.is_shape_agnostic && !is_global_memory(newParams);
+    const auto buffer_size = scratch_bytes_per_buffer(newParams);
 
     if (!params.is_shape_agnostic && newParams.mode != ScatterUpdateReduction::NONE) {
         kd.internalBuffers.clear();
-        kd.internalBuffers.push_back(scratch_bytes_per_buffer(output));  // fixed point output
+        kd.internalBuffers.push_back(buffer_size);  // fixed point output
         if (newParams.mode == ScatterUpdateReduction::MEAN) {
-            kd.internalBuffers.push_back(scratch_bytes_per_buffer(output));  // count for mean
+            kd.internalBuffers.push_back(buffer_size);  // count for mean
         }
 
         if (!use_local_memory_for_static_shape) {
-            kd.internalBuffers.push_back(scratch_bytes_per_buffer(output));  // reduction value output
-            kd.internalBuffers.push_back(scratch_bytes_per_buffer(output));  // reduction_thread_count output
+            kd.internalBuffers.push_back(buffer_size);  // reduction value output
+            kd.internalBuffers.push_back(buffer_size);  // reduction_thread_count output
         }
         kd.internalBufferDataType = Datatype::INT32;
     }
@@ -433,7 +370,6 @@ KernelsData ScatterElementsUpdateKernelRef::GetKernelsData(const Params& params)
             }
         } else {
             if (i >= 1 && newParams.mode != ScatterUpdateReduction::NONE && use_local_memory_for_static_shape) {
-                const auto buffer_size = scratch_bytes_per_buffer(output);
                 kd.kernels[i].params.local_memory_args.clear();
                 kd.kernels[i].params.local_memory_args.push_back(buffer_size);
             }

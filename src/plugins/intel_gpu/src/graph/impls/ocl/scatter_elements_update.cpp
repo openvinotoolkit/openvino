@@ -80,6 +80,13 @@ struct scatter_elements_update_impl : typed_primitive_impl_ocl<scatter_elements_
         }
     }
 
+    static void update_scratch_size(kernel_params_t& params, const layout& output) {
+        // The layout retains resolved padding and block alignment that DataTensor's physical size can omit.
+        params.scratch_elements = params.mode != kernel_selector::ScatterUpdateReduction::NONE && !output.is_dynamic()
+                                      ? output.get_linear_size()
+                                      : 0;
+    }
+
     static kernel_params_t get_kernel_params(const kernel_impl_params& impl_param, bool is_shape_agnostic = false) {
         const auto& primitive = impl_param.typed_desc<scatter_elements_update>();
         auto params = get_default_params<kernel_selector::scatter_elements_update_params>(impl_param, is_shape_agnostic);
@@ -88,6 +95,7 @@ struct scatter_elements_update_impl : typed_primitive_impl_ocl<scatter_elements_
         params.mode = convert_reduction_mode(primitive->mode);
         params.use_init_val = primitive->use_init_val;
         params.indices_uniform_along_non_scatter_axis = primitive->indices_uniform_along_non_scatter_axis;
+        update_scratch_size(params, impl_param.get_output_layout());
 
         params.inputs.push_back(convert_data_tensor(impl_param.get_input_layout(1)));
         params.inputs.push_back(convert_data_tensor(impl_param.get_input_layout(2)));
@@ -101,6 +109,7 @@ struct scatter_elements_update_impl : typed_primitive_impl_ocl<scatter_elements_
         }
 
         update_shapes(*_kernel_data.params, impl_param);
+        update_scratch_size(static_cast<kernel_params_t&>(*_kernel_data.params), impl_param.get_output_layout());
         (_kernel_data.update_dispatch_data_func)(*_kernel_data.params, _kernel_data);
     }
 };

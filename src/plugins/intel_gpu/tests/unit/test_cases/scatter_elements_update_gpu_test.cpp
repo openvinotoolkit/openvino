@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "openvino/reference/scatter_elements_update.hpp"
+#include "primitive_inst.h"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -1229,6 +1230,62 @@ TEST(scatter_elements_update_gpu_fp32, smoke_reduction_blocked_feature_tail) {
         mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
         for (size_t i = 0; i < n; ++i) {
             ASSERT_NEAR(result[i], expected[i], 1e-3f) << "format=" << c.fmt.to_string() << " i=" << i;
+        }
+    }
+}
+
+TEST(scatter_elements_update_gpu_fp32, smoke_dynamic_blocked_output_batch_padding) {
+    auto& engine = get_test_engine();
+    const ov::Shape shape{1, 1, 1, 4};
+    const ov::PartialShape dynamic_shape{-1, 1, 1, 4};
+    const ov::PartialShape updates_shape{1, 1, 1, 3};
+    const auto blocked = format::b_fs_yx_fsv16;
+    padding::DynamicDimsMask batch_padding;
+    batch_padding.set(0);
+    auto data = engine.allocate_memory({ov::PartialShape(shape), data_types::f32, format::bfyx});
+    auto indices = engine.allocate_memory({updates_shape, data_types::i32, format::bfyx});
+    auto updates = engine.allocate_memory({updates_shape, data_types::f32, format::bfyx});
+    set_values<float>(data, {1, 2, 3, 4});
+    set_values<int32_t>(indices, {3, 0, 1});
+    set_values<float>(updates, {10, 20, 30});
+
+    for (const auto reduction : {ScatterReduction::NONE, ScatterReduction::SUM}) {
+        SCOPED_TRACE(static_cast<int>(reduction));
+        auto scatter = scatter_elements_update("scatter", input_info("blocked_data"), input_info("indices"), input_info("updates"), 3, reduction);
+        // The batch padding moves all writes beyond the unpadded scratch extent.
+        scatter.output_paddings = {padding({16, 0, 0, 0}, {0, 0, 0, 0}, batch_padding)};
+        topology topo(input_layout("data", layout{dynamic_shape, data_types::f32, format::bfyx}),
+                      input_layout("indices", indices->get_layout()),
+                      input_layout("updates", updates->get_layout()),
+                      reorder("blocked_data", input_info("data"), blocked, data_types::f32),
+                      scatter);
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network net(engine, topo, config);
+        net.set_input_data("data", data);
+        net.set_input_data("indices", indices);
+        net.set_input_data("updates", updates);
+
+        const auto output = net.execute().at("scatter");
+        const auto output_layout = output.get_layout();
+        ASSERT_EQ(output_layout.get_shape(), shape);
+        ASSERT_EQ(output_layout.format, blocked);
+        ASSERT_EQ(output_layout.data_padding, scatter.output_paddings[0]);
+        const auto inst = net.get_primitive("scatter");
+        const auto scratch = inst->get_impl()->get_internal_buffer_descs(*inst->get_impl_params());
+        if (reduction == ScatterReduction::NONE) {
+            EXPECT_TRUE(scratch.empty());
+        } else {
+            ASSERT_FALSE(scratch.empty());
+            EXPECT_EQ(scratch.front().m_layout.bytes_count(), output_layout.get_linear_size() * sizeof(int32_t));
+        }
+        const std::vector<float> expected =
+            reduction == ScatterReduction::NONE ? std::vector<float>{20, 30, 3, 10} : std::vector<float>{21, 32, 3, 14};
+        mem_lock<float, mem_lock_type::read> result(output.get_memory(), get_test_stream());
+        for (size_t x = 0; x < expected.size(); ++x) {
+            const auto idx = output_layout.get_linear_offset(tensor{batch(0), feature(0), spatial(x, 0, 0, 0)});
+            ASSERT_LT(idx, result.size());
+            EXPECT_EQ(result[idx], expected[x]) << "x=" << x;
         }
     }
 }
