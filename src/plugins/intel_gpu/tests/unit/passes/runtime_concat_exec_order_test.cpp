@@ -831,3 +831,142 @@ TEST(runtime_concat_exec_order, first_poolable_node_with_user_between_predecesso
     program_wrapper::apply_opt_pass<order_runtime_concat_predecessors>(*prog);
     EXPECT_EQ(po_ids(*prog), po_before);
 }
+
+// ==============================================================================================================================
+// Unsafe dynamic concat predecessors are rejected by the in-place decision itself, so that the late cancel never has to act.
+// ==============================================================================================================================
+
+namespace {
+
+topology multi_user_topology() {
+    topology t;
+    for (const auto* in : {"in1", "in2", "in3"}) {
+        t.add(input_layout(in, dyn_layout()));
+    }
+    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(reorder("W", input_info("in3"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(eltwise("Y", {input_info("P1"), input_info("W")}, eltwise_mode::sum));
+    t.add(reorder("output", input_info("C"), format::bfyx, data_types::f32));
+    return t;
+}
+
+topology duplicate_pred_topology() {
+    topology t;
+    t.add(input_layout("in1", dyn_layout()));
+    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("P1"), input_info("P1")}, 1));
+    t.add(reorder("output", input_info("C"), format::bfyx, data_types::f32));
+    return t;
+}
+
+topology cascade_topology() {
+    topology t;
+    for (const auto* in : {"in1", "in2", "in3"}) {
+        t.add(input_layout(in, dyn_layout()));
+    }
+    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(reorder("P3", input_info("in3"), format::bfyx, data_types::f16));
+    t.add(concatenation("C1", {input_info("P1"), input_info("P2")}, 1));
+    t.add(concatenation("C", {input_info("C1"), input_info("P3")}, 1));
+    t.add(reorder("output", input_info("C"), format::bfyx, data_types::f32));
+    return t;
+}
+
+// Runs only prepare_buffer_fusing on the unoptimized program, i.e. before the late ordering pass could possibly act.
+bool concat_optimized_by_buffer_fusing_alone(engine& eng, const topology& t, const std::vector<std::string>& outputs, const primitive_id& concat_id) {
+    auto prog = program::build_program(eng, t, make_cfg(eng, QueueTypes::in_order, outputs), /*is_internal=*/false, /*no_optimizations=*/true);
+    program_wrapper::apply_opt_pass<prepare_buffer_fusing>(*prog);
+    return prog->get_node(concat_id).can_be_optimized();
+}
+
+}  // namespace
+
+// Control for the observable used below: a safe dynamic concat is made in-place by prepare_buffer_fusing alone.
+TEST(runtime_concat_exec_order, safe_dynamic_concat_is_accepted_by_buffer_fusing_alone) {
+    auto& eng = get_test_engine();
+    EXPECT_TRUE(concat_optimized_by_buffer_fusing_alone(eng, basic_topology(), {}, "C"));
+}
+
+class dynamic_concat_unsafe_predecessors : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(dynamic_concat_unsafe_predecessors, are_rejected_at_decision_time) {
+    auto& eng = get_test_engine();
+    const auto name = GetParam();
+
+    std::vector<std::string> outputs;
+    topology t;
+    size_t n_inputs = 1;
+    std::vector<size_t> concat_inputs;
+    if (name == "multi_user") {
+        t = multi_user_topology();
+        outputs = {"output", "Y"};
+        n_inputs = 3;
+        concat_inputs = {0, 1};
+    } else if (name == "duplicate_pred") {
+        t = duplicate_pred_topology();
+        n_inputs = 1;
+        concat_inputs = {0, 0};
+    } else if (name == "cascade") {
+        t = cascade_topology();
+        n_inputs = 3;
+        concat_inputs = {0, 1, 2};
+    } else {
+        GTEST_SKIP() << "mutable_data predecessor of a dynamic concat cannot be built naturally (a mutable_data node has a static layout and "
+                        "is rejected by the dynamic-predecessor requirement instead of the predecessor whitelist): NOT covered";
+    }
+
+    // Rejected by the decision itself, before the late ordering pass exists in the pipeline.
+    EXPECT_FALSE(concat_optimized_by_buffer_fusing_alone(eng, t, outputs, "C"));
+
+    // Full pipeline.
+    auto prog = program::build_program(eng, t, make_cfg(eng, QueueTypes::in_order, outputs), false, false);
+    auto& c = prog->get_node("C");
+    EXPECT_FALSE(c.can_be_optimized());
+    EXPECT_FALSE(c.is_runtime_skippable());
+    for (const auto& dep : c.get_dependencies()) {
+        const auto* p = dep.first;
+        EXPECT_TRUE(p->can_share_buffer()) << p->id();
+        EXPECT_FALSE(p->get_output_layout().data_padding.is_dynamic()) << p->id();
+        EXPECT_FALSE(p->get_output_layout().data_padding._dynamic_dims_mask.any()) << p->id();
+    }
+
+    network net(prog, 0);
+    const auto ids = net.get_executed_primitive_ids();
+    EXPECT_EQ(count_id(ids, "P1"), 1u) << join(ids);
+
+    for (int round = 0; round < 2; round++) {
+        const ov::Shape s{1, static_cast<size_t>(8 * (round + 1)), 4, 4};
+        std::vector<std::vector<float>> data;
+        for (size_t i = 0; i < n_inputs; i++) {
+            data.push_back(make_ints(ov::shape_size(s), round * 10 + static_cast<int>(i)));
+            net.set_input_data("in" + std::to_string(i + 1), make_input(eng, s, data.back()));
+        }
+        auto outs = net.execute();
+        auto out = read_out_f32(net, outs, "output");
+        std::vector<float> ref;
+        for (auto idx : concat_inputs) {
+            ref.insert(ref.end(), data[idx].begin(), data[idx].end());
+        }
+        ASSERT_EQ(out.size(), ref.size());
+        for (size_t i = 0; i < ref.size(); i++) {
+            ASSERT_EQ(out[i], ref[i]) << "output[" << i << "] round " << round;
+        }
+        if (name == "multi_user") {
+            auto y = read_out_f16(net, outs, "Y");
+            ASSERT_EQ(y.size(), data[0].size());
+            for (size_t i = 0; i < y.size(); i++) {
+                ASSERT_EQ(y[i], data[0][i] + data[2][i]) << "Y[" << i << "] round " << round;
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(runtime_concat_exec_order,
+                         dynamic_concat_unsafe_predecessors,
+                         ::testing::Values("multi_user", "duplicate_pred", "mutable_data_pred", "cascade"),
+                         [](const ::testing::TestParamInfo<std::string>& info) {
+                             return info.param;
+                         });
