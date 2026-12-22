@@ -6,31 +6,52 @@ import torch
 
 from pytorch_layer_test_class import PytorchLayerTest
 
+COMPLEX_PART_COUNT = 2
+REAL_PART_INDEX = 0
+IMAG_PART_INDEX = 1
+DEFAULT_DIM1 = 0
+DEFAULT_DIM2 = 1
+OFFSET_BOUNDS_SHAPE = (4, 5)
+INT64_MAX = 2**63 - 1
+INT64_MIN = -(2**63)
+
 
 class TestDiagonal(PytorchLayerTest):
-    def _prepare_input(self, shape, dtype):
-        if dtype == "complex64":
-            return (self.random.randn(*shape, 2, dtype="float32"),)
+    def _prepare_input(self, shape, dtype, complex_source=""):
+        if complex_source:
+            # Trailing axis holds the two parts the complex input is built from.
+            shape = (*shape, COMPLEX_PART_COUNT)
         return (self.random.randn(*shape, dtype=dtype),)
 
-    def create_model(self, offset, dim1, dim2, complex_type=False):
+    def _export_shapes(self, shape, complex_source=""):
+        trailing_part_axes = 1 if complex_source else 0
+        rank = len(shape) + trailing_part_axes
+        return {"x": (torch.export.Dim.AUTO,) * rank}
+
+    def create_model(self, offset, dim1, dim2, complex_source=""):
         class aten_diagonal(torch.nn.Module):
-            def __init__(self, offset, dim1, dim2, complex_type):
+            def __init__(self, offset, dim1, dim2, complex_source):
                 super().__init__()
                 self.offset = offset
                 self.dim1 = dim1
                 self.dim2 = dim2
-                self.complex_type = complex_type
+                self.complex_source = complex_source
+                self.real_part_index = REAL_PART_INDEX
+                self.imag_part_index = IMAG_PART_INDEX
 
             def forward(self, x):
-                if self.complex_type:
+                if self.complex_source == "view_as_complex":
                     x = torch.view_as_complex(x)
+                elif self.complex_source == "complex":
+                    x = torch.complex(x[..., self.real_part_index], x[..., self.imag_part_index])
+                elif self.complex_source == "polar":
+                    x = torch.polar(x[..., self.real_part_index], x[..., self.imag_part_index])
                 res = torch.diagonal(x, offset=self.offset, dim1=self.dim1, dim2=self.dim2)
-                if self.complex_type:
+                if self.complex_source:
                     res = torch.view_as_real(res)
                 return res
 
-        return aten_diagonal(offset, dim1, dim2, complex_type), "aten::diagonal"
+        return aten_diagonal(offset, dim1, dim2, complex_source), "aten::diagonal"
 
     @pytest.mark.parametrize("shape,dim1,dim2", [
         ((5, 5), 0, 1),
@@ -44,7 +65,7 @@ class TestDiagonal(PytorchLayerTest):
         ((2, 0, 4), 1, 2),
     ])
     @pytest.mark.parametrize("offset", [0, 1, -1, 3, -3])
-    @pytest.mark.parametrize("dtype", ["float32", "int64", "bool", "complex64"])
+    @pytest.mark.parametrize("dtype", ["float32", "int64", "bool"])
     @pytest.mark.parametrize("dynamic_shapes", [True, False])
     @pytest.mark.parametrize("trace_model", [False, True])
     @pytest.mark.nightly
@@ -53,20 +74,43 @@ class TestDiagonal(PytorchLayerTest):
     @pytest.mark.precommit_torch_export
     def test_diagonal(self, shape, dim1, dim2, offset, dtype, dynamic_shapes, trace_model,
                       ie_device, precision, ir_version):
-        complex_type = dtype == "complex64"
-        if complex_type and 0 in shape:
-            pytest.skip("view_as_complex rejects the zero strides of an empty numpy input")
-        input_rank = len(shape) + complex_type
-        self._test(*self.create_model(offset, dim1, dim2, complex_type), ie_device, precision, ir_version,
+        self._test(*self.create_model(offset, dim1, dim2), ie_device, precision, ir_version,
                    dynamic_shapes=dynamic_shapes, trace_model=trace_model,
-                   dynamic_shapes_for_export={"x": (torch.export.Dim.AUTO,) * input_rank}
+                   dynamic_shapes_for_export=self._export_shapes(shape)
                    if dynamic_shapes else {},
                    kwargs_to_prepare_input={"shape": shape, "dtype": dtype})
 
+    # view_as_complex keeps one data input; torch.complex and torch.polar build it from separate parts.
+    @pytest.mark.parametrize("shape,dim1,dim2", [
+        ((5, 5), 0, 1),
+        ((3, 4, 6), -1, -2),
+        ((2, 3, 4, 5), 3, 1),
+        # empty input
+        ((2, 0, 4), 1, 2),
+    ])
+    @pytest.mark.parametrize("offset", [0, 1, -3])
+    @pytest.mark.parametrize("complex_source", ["view_as_complex", "complex", "polar"])
+    @pytest.mark.parametrize("dtype", ["float32", "float64"])
+    @pytest.mark.parametrize("dynamic_shapes", [True, False])
+    @pytest.mark.parametrize("trace_model", [False, True])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_fx_backend
+    @pytest.mark.precommit_torch_export
+    def test_diagonal_complex(self, shape, dim1, dim2, offset, complex_source, dtype, dynamic_shapes, trace_model,
+                              ie_device, precision, ir_version):
+        if complex_source == "view_as_complex" and 0 in shape:
+            pytest.skip("view_as_complex rejects the zero strides of an empty numpy input")
+        self._test(*self.create_model(offset, dim1, dim2, complex_source), ie_device, precision, ir_version,
+                   dynamic_shapes=dynamic_shapes, trace_model=trace_model,
+                   dynamic_shapes_for_export=self._export_shapes(shape, complex_source)
+                   if dynamic_shapes else {},
+                   kwargs_to_prepare_input={"shape": shape, "dtype": dtype, "complex_source": complex_source})
+
     # Shape (4, 5): offsets -3 and 4 give one element, offsets <= -4 or >= 5 give an empty diagonal.
     @pytest.mark.parametrize("offset", [
-        -3, 4, -4, 5, -5, 6, 2**63 - 1,
-        pytest.param(-2**63, marks=pytest.mark.skipif(
+        -3, 4, -4, 5, -5, 6, INT64_MAX,
+        pytest.param(INT64_MIN, marks=pytest.mark.skipif(
             PytorchLayerTest.use_torch_export() or PytorchLayerTest.use_torch_compile_backend(),
             reason="PyTorch fake tensor overflows on INT64_MIN offset")),
     ])
@@ -77,8 +121,8 @@ class TestDiagonal(PytorchLayerTest):
     @pytest.mark.precommit_fx_backend
     @pytest.mark.precommit_torch_export
     def test_diagonal_offset_bounds(self, offset, dynamic_shapes, trace_model, ie_device, precision, ir_version):
-        self._test(*self.create_model(offset, 0, 1), ie_device, precision, ir_version,
+        self._test(*self.create_model(offset, DEFAULT_DIM1, DEFAULT_DIM2), ie_device, precision, ir_version,
                    dynamic_shapes=dynamic_shapes, trace_model=trace_model,
-                   dynamic_shapes_for_export={"x": (torch.export.Dim.AUTO, torch.export.Dim.AUTO)}
+                   dynamic_shapes_for_export=self._export_shapes(OFFSET_BOUNDS_SHAPE)
                    if dynamic_shapes else {},
-                   kwargs_to_prepare_input={"shape": (4, 5), "dtype": "float32"})
+                   kwargs_to_prepare_input={"shape": OFFSET_BOUNDS_SHAPE, "dtype": "float32"})

@@ -37,7 +37,6 @@ def _disable_suppress_errors():
 def test_compile_openvino_backend_does_not_break_dynamo(model_fn):
     input_data = torch.randn(4, 5, 6)
     expected = model_fn(input_data)
-    # ARM64 CPU defaults to f16 inference, which rounds beyond assert_close tolerance.
     options = {"config": {"INFERENCE_PRECISION_HINT": "f32"}}
     actual = torch.compile(model_fn, backend="openvino", options=options)(input_data)
     torch.testing.assert_close(actual, expected)
