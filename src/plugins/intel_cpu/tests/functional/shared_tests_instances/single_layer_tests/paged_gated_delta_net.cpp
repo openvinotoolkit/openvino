@@ -46,7 +46,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_PagedGatedDeltaNet,
 std::vector<PagedGatedDeltaNetLayerParams> paged_gdn_per_key_gate_test_cases = {
     {2, 4, 8, 8, {3, 3}, {2, 3}, ov::element::f32, "CPU"},
     {2, 4, 8, 8, {3, 2}, {0, 0}, ov::element::f32, "CPU"},
+    // 512 and 576 per-key values exercise the local buffer limit and the parallel path.
     {1, 4, 16, 8, {2, 5, 1}, {1, 4, 2}, ov::element::f32, "CPU"},
+    {1, 4, 16, 8, {2, 5, 2}, {1, 4, 2}, ov::element::f32, "CPU"},
     {4, 8, 32, 64, {15, 32, 33}, {16, 16, 16}, ov::element::f32, "CPU"},
     {8, 8, 128, 128, {15, 32, 33}, {16, 16, 16}, ov::element::f32, "CPU"},
     {2, 4, 8, 8, {3, 3}, {2, 3}, ov::element::f16, "CPU"},

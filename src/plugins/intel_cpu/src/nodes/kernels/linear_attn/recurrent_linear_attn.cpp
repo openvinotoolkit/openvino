@@ -1,8 +1,10 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <array>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -78,24 +80,37 @@ static inline void l2norm(float* a, size_t n, float eps) {
 #endif
 }
 
-// The decays exp(gate) of a per-key gate [..., K] with `rows` rows. Every value channel of a head uses the same row, so
-// the rows are computed once, before the loop over the value channels.
-template <typename T>
-static void per_key_decay(const ov::intel_cpu::PlainTensor& gate,
-                          size_t rows,
-                          size_t k_head_dims,
-                          ov::intel_cpu::PlainTensor& decay,
-                          const ov::intel_cpu::CpuParallelPtr& cpu_parallel) {
-    decay.resize<float>({rows, k_head_dims});
-    const T* src = gate.ptr<T>();
-    cpu_parallel->parallel_for(rows, [&](size_t row) {
-        const T* g = src + row * k_head_dims;
-        float* dst = decay.ptr<float>(row);
-        for (size_t j = 0; j < k_head_dims; j++) {
-            dst[j] = std::exp(static_cast<float>(g[j]));
+namespace {
+// All value channels share the same per-key decays. Keep up to 2 KiB on the stack so short
+// requests need neither a tensor allocation nor a second parallel dispatch.
+struct PerKeyDecay {
+    std::array<float, 512> local{};
+    ov::intel_cpu::PlainTensor buffer;
+
+    template <typename T>
+    const float* compute(const ov::intel_cpu::PlainTensor& gate,
+                         size_t rows,
+                         size_t width,
+                         const ov::intel_cpu::CpuParallelPtr& cpu_parallel) {
+        const T* src = gate.ptr<T>();
+        if (width == 0 || rows <= local.size() / width) {
+            for (size_t i = 0; i < rows * width; ++i) {
+                local[i] = std::exp(static_cast<float>(src[i]));
+            }
+            return local.data();
         }
-    });
-}
+        buffer.resize<float>({rows, width});
+        cpu_parallel->parallel_for(rows, [&](size_t row) {
+            const T* g = src + row * width;
+            auto* dst = buffer.ptr<float>(row);
+            for (size_t j = 0; j < width; ++j) {
+                dst[j] = std::exp(static_cast<float>(g[j]));
+            }
+        });
+        return buffer.ptr<float>();
+    }
+};
+}  // namespace
 
 template <typename T>
 static void recurrent_linear_attn_impl(const ov::intel_cpu::PlainTensor& query,
@@ -123,10 +138,9 @@ static void recurrent_linear_attn_impl(const ov::intel_cpu::PlainTensor& query,
     const size_t group_size = v_heads / qk_heads;
     // gate is [B, T, v_heads] (one decay per head) or [B, T, v_heads, K] (per-key decay, KDA).
     const bool per_key_gate = gate.m_rank == 4;
-    ov::intel_cpu::PlainTensor decay;
-    if (per_key_gate) {
-        per_key_decay<T>(gate, B * timesteps * v_heads, K_HEAD_DIMS, decay, cpu_parallel);
-    }
+    PerKeyDecay storage;
+    const float* decay =
+        per_key_gate ? storage.compute<T>(gate, B * timesteps * v_heads, K_HEAD_DIMS, cpu_parallel) : nullptr;
     cpu_parallel->parallel_for3d(B, v_heads, V, [&](size_t i_b, size_t i_h, size_t i_v) {
         size_t tid = parallel_get_thread_num();
         float* init_state = temp_buffer + tid * 3 * K_HEAD_DIMS;
@@ -158,7 +172,7 @@ static void recurrent_linear_attn_impl(const ov::intel_cpu::PlainTensor& query,
             multiply_scalar(b_q, b_q, q_scale, K_HEAD_DIMS);
             // h0 * gate: row j of the [K, V] head state decays by exp(g) or exp(g[j])
             if (per_key_gate) {
-                const float* row = decay.ptr<float>((i_b * timesteps + i) * v_heads + i_h);
+                const float* row = decay + ((i_b * timesteps + i) * v_heads + i_h) * K_HEAD_DIMS;
                 for (size_t j = 0; j < K_HEAD_DIMS; j++) {
                     init_state[j] *= row[j];
                 }
@@ -289,10 +303,8 @@ static void recurrent_linear_attn_paged_impl(const ov::intel_cpu::PlainTensor& q
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_head_dims));
     // gate: [tokens, v_heads] (scalar) or [tokens, v_heads, k_head_dims] (per key, KDA)
     const bool per_key_gate = gate.m_rank == 3;
-    ov::intel_cpu::PlainTensor decay;
-    if (per_key_gate) {
-        per_key_decay<T>(gate, tokens * v_heads, k_head_dims, decay, cpu_parallel);
-    }
+    PerKeyDecay storage;
+    const float* decay = per_key_gate ? storage.compute<T>(gate, tokens * v_heads, k_head_dims, cpu_parallel) : nullptr;
 
     cpu_parallel->parallel_for3d(num_sequences, v_heads, v_head_dims, [&](size_t seq, size_t i_h, size_t i_v) {
         size_t tid = parallel_get_thread_num();
@@ -332,7 +344,7 @@ static void recurrent_linear_attn_paged_impl(const ov::intel_cpu::PlainTensor& q
 
             float b_beta = static_cast<float>(beta.at<T>({token_u, i_h}));
             if (per_key_gate) {
-                const float* row = decay.ptr<float>(token_u * v_heads + i_h);
+                const float* row = decay + (token_u * v_heads + i_h) * k_head_dims;
                 for (size_t j = 0; j < k_head_dims; j++) {
                     init_state[j] *= row[j];
                 }
