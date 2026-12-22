@@ -178,7 +178,7 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, TimeEmbeddingAndLayoutVariantsWit
 
 TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUnchanged) {
     for (const std::string mode : {"different", "different_port", "missing", "ambiguous", "ambiguous_sin",
-                                   "no_arithmetic", "fp32", "fp32_convert", "disabled", "cos_disabled", "bf16",
+                                   "no_arithmetic", "fp32", "fp32_convert", "disabled", "cos_disabled",
                                    "fixed_gemm"}) {
         SCOPED_TRACE(mode);
         auto type = mode == "fp32" || mode == "fp32_convert" ? ov::element::f32 : ov::element::f16;
@@ -189,9 +189,6 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUn
             angle = input;
         } else if (mode == "fp32_convert") {
             angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::f32);
-        } else if (mode == "bf16") {
-            angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::bf16);
-            angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::f16);
         } else if (mode == "fixed_gemm") {
             angle = std::make_shared<ov::intel_gpu::op::Gemm>(
                 input, constant, std::vector<int64_t>{0}, std::vector<int64_t>{0}, std::vector<int64_t>{},
@@ -276,6 +273,74 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, PreservesInputBoundariesAndIsIdem
 
 using namespace testing;
 using namespace ov::intel_gpu;
+
+namespace {
+
+std::shared_ptr<ov::Model> get_bf16_angle_model() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, ov::Shape{2});
+    auto coefficient = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{2}, {2});
+    auto angle = std::make_shared<ov::op::v1::Add>(input, coefficient);
+    return make_pair(angle, {input});
+}
+
+std::shared_ptr<ov::Model> get_bf16_angle_model_ref() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, ov::Shape{2});
+    auto coefficient = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{2}, {2});
+    auto angle = std::make_shared<ov::op::v1::Add>(input, coefficient);
+
+    auto input_f32 = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
+    auto coefficient_f32 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2}, {2});
+    auto angle_f32 = std::make_shared<ov::op::v1::Add>(input_f32, coefficient_f32);
+    auto sin = std::make_shared<ov::op::v0::Sin>(angle_f32);
+    auto cos = std::make_shared<ov::op::v0::Cos>(angle_f32);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::Convert>(sin, ov::element::bf16),
+                                                       std::make_shared<ov::op::v0::Convert>(cos, ov::element::bf16),
+                                                       angle},
+                                       ov::ParameterVector{input});
+}
+
+std::shared_ptr<ov::Model> get_bf16_integer_angle_model() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2});
+    auto converted = std::make_shared<ov::op::v0::Convert>(input, ov::element::bf16);
+    auto coefficient = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{2}, {2});
+    auto angle = std::make_shared<ov::op::v1::Multiply>(converted, coefficient);
+    return make_pair(angle, {input});
+}
+
+std::shared_ptr<ov::Model> get_bf16_integer_angle_model_ref() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2});
+    auto converted = std::make_shared<ov::op::v0::Convert>(input, ov::element::bf16);
+    auto coefficient = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{2}, {2});
+    auto angle = std::make_shared<ov::op::v1::Multiply>(converted, coefficient);
+
+    auto input_f32 = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
+    auto coefficient_f32 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2}, {2});
+    auto angle_f32 = std::make_shared<ov::op::v1::Multiply>(input_f32, coefficient_f32);
+    auto sin = std::make_shared<ov::op::v0::Sin>(angle_f32);
+    auto cos = std::make_shared<ov::op::v0::Cos>(angle_f32);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::Convert>(sin, ov::element::bf16),
+                                                       std::make_shared<ov::op::v0::Convert>(cos, ov::element::bf16),
+                                                       angle},
+                                       ov::ParameterVector{input});
+}
+
+}  // namespace
+
+TEST_F(TransformationTestsF, IncreaseLtxSinCosAnglePrecisionFromBf16Parameter) {
+    model = get_bf16_angle_model();
+    model_ref = get_bf16_angle_model_ref();
+    manager.register_pass<IncreasePositionIdsPrecisionForLtxVideo>();
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, IncreaseLtxSinCosAnglePrecisionFromIntegerToBf16) {
+    model = get_bf16_integer_angle_model();
+    model_ref = get_bf16_integer_angle_model_ref();
+    manager.register_pass<IncreasePositionIdsPrecisionForLtxVideo>();
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
 
 TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithoutUnsqueeze) {
     {
