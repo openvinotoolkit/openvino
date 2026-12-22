@@ -1843,10 +1843,11 @@ bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
 
 // By default oneDNN may select implementations that accumulate with atomics (e.g. k-parallel GEMM of an f32 FullyConnected
 // with few rows), so the result changes from run to run. When accuracy is prioritized, request deterministic ones.
-// Only f32 matmul-like nodes are affected: other primitives (e.g. convolution) and f16 data keep the default implementations,
-// as the deterministic ones can be slower. Inference precision dynamic keeps the model's precision, as ACCURACY mode does.
+// Only f32 FullyConnected is affected: other primitives (e.g. convolution) and f16 data keep the default implementations,
+// as the deterministic ones can be slower; oneDNN gemm is never selected for f32 inputs (GemmImplementationManager::validate_impl).
+// Inference precision dynamic keeps the model's precision, as ACCURACY mode does.
 static void set_onednn_deterministic_mode(dnnl::primitive_attr& attrs, const program_node& node) {
-    if (!node.is_type<fully_connected>() && !node.is_type<gemm>()) {
+    if (!node.is_type<fully_connected>()) {
         return;
     }
     if (node.get_input_layout(0).data_type != ov::element::f32) {
