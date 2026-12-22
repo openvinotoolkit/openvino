@@ -473,8 +473,10 @@ Almost always `zeMemFree` or `zeCommandListReset` on resources still in flight.
 These places guard it; if you add a path that frees or resets L0 resources,
 put the same guard at the top of it:
 
-- `TPRecording::~TPRecording` waits for its in-flight splices before
-  destroying its lists and events, and leaks them if they never finish.
+- `TPRecording::~TPRecording` waits for its in-flight splices, and for the
+  rank's own queue after a synchronous collective that timed out, before
+  destroying its lists and events; it leaks them if they never finish, and the
+  group then keeps its events, staging and queues.
 - `TPRecording::reset` drains the rank's fallback queue before
   `zeCommandListReset`.
 - On the spliced path the model queue is not ours to drain, so a recorder

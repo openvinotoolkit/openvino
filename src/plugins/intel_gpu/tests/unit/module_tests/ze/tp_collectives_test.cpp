@@ -321,6 +321,7 @@ struct RankScratch {
         if (immediate == nullptr) {
             ze_command_queue_desc_t qd{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr};
             qd.ordinal = ord;
+            qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
             qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
             qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
             EXPECT_ZE(ov::zeCommandListCreateImmediate(ctx, dev, &qd, &immediate));
@@ -975,16 +976,28 @@ TEST_F(TPCollectivesTest, AbortReleasesWaitingRank) {
     auto shared = make_shared_ctx(2);
     // No timeout: the only thing that can release the waiter is the abort.
     auto coord = std::make_shared<Collectives>(shared, 2, 1, std::chrono::milliseconds{0});
+    // A valid call: invalid arguments fail before the rendezvous.
+    CollectiveBuffers buffers(shared, 2, elements * sizeof(float));
+    auto kernel = reduce_kernel(*coord, 1, ov::element::f32);
 
+    std::atomic<bool> returned{false};
+    std::string error;
     std::thread waiter([&] {
-        EXPECT_THROW(coord->allreduce(0, 1, nullptr, nullptr, elements, ov::element::f32, nullptr), ov::Exception);
+        try {
+            coord->allreduce(0, 1, buffers.ins[1], buffers.outs[1], elements, ov::element::f32, kernel);
+        } catch (const ov::Exception& e) {
+            error = e.what();
+        }
+        returned = true;
     });
 
-    // Give the waiter time to park on the enter barrier before aborting.
+    // Rank 0 never calls, so the waiter parks at the call rendezvous.
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    EXPECT_FALSE(returned) << "the waiter left before the abort: " << error;
     coord->abort_all("test-initiated abort");
 
     waiter.join();
+    EXPECT_NE(error.find("test-initiated abort"), std::string::npos) << error;
     EXPECT_TRUE(coord->is_aborted());
 }
 
@@ -1919,6 +1932,79 @@ TEST_F(TPCollectivesTest, AbortEndsASpliceWaitWithoutFinishingTheSplice) {
     group->untrack(0, &splice);
     group.reset();
     ov::zeEventDestroy(splice.done);
+    ov::zeEventPoolDestroy(pool);
+}
+
+// A host timeout does not stop the device: a synchronous collective that timed out may still be queued. Its
+// recording must not destroy its lists under the queue, and the group keeps the events and staging they use.
+TEST_F(TPCollectivesTest, TimedOutSynchronousCollectiveKeepsWhatItsQueueStillRuns) {
+    Watchdog watchdog(30);
+    auto shared = make_shared_ctx(2);
+    auto group = std::make_shared<GroupState>(shared, 2, 1, std::chrono::milliseconds{300});
+
+    constexpr size_t n = 1024;
+    CollectiveBuffers buffers(shared, 2, n * sizeof(float));
+    ze_event_pool_handle_t pool = nullptr;
+    ze_event_handle_t blocker = nullptr;
+    ze_command_list_handle_t stall = nullptr;
+    std::vector<std::string> errors(2);
+    {
+        const Channel channels[2] = {Channel(group, 0), Channel(group, 1)};
+        TPAllReduceRecorder recorders[2];
+        auto call = [&] {
+            std::vector<std::thread> threads;
+            for (uint32_t r = 0; r < 2; ++r) {
+                threads.emplace_back([&, r] {
+                    try {
+                        recorders[r].run(channels[r],
+                                         7,
+                                         "collective",
+                                         buffers.ins[r],
+                                         buffers.outs[r],
+                                         n,
+                                         ov::element::f32,
+                                         ReduceKernels::get(shared, r, ov::element::f32),
+                                         nullptr);
+                    } catch (const ov::Exception& e) {
+                        errors[r] = e.what();
+                    }
+                });
+            }
+            for (auto& t : threads)
+                t.join();
+        };
+        // Both parities recorded and the staging sized: neither drains the queue again.
+        call();
+        call();
+        ASSERT_TRUE(errors[0].empty() && errors[1].empty()) << errors[0] << "\n" << errors[1];
+
+        // Rank 0's own queue stalls in front of the collective until the test lets it go.
+        ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
+        ze_device_handle_t dev0 = shared->devices[0];
+        ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventPoolCreate(shared->context, &epd, 1, &dev0, &pool));
+        ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
+        ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventCreate(pool, &ed, &blocker));
+        ze_command_list_desc_t ld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr};
+        ld.commandQueueGroupOrdinal = group->compute_ordinal(0);
+        ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeCommandListCreate(shared->context, dev0, &ld, &stall));
+        EXPECT_ZE(ov::zeCommandListAppendWaitOnEvents(stall, 1, &blocker));
+        EXPECT_ZE(ov::zeCommandListClose(stall));
+        EXPECT_ZE(ov::zeCommandQueueExecuteCommandLists(group->queue(0), 1, &stall, nullptr));
+
+        call();
+        EXPECT_NE(errors[0].find("did not complete within"), std::string::npos) << errors[0];
+        EXPECT_FALSE(errors[1].empty());
+        EXPECT_TRUE(group->is_aborted());
+    }  // the recordings go while rank 0's list is still queued
+    EXPECT_TRUE(group->keeps_device_state());
+
+    // The kept list still runs once its queue moves on.
+    EXPECT_ZE(ov::zeEventHostSignal(blocker));
+    EXPECT_ZE(ov::zeCommandQueueSynchronize(group->queue(0), 5'000'000'000ull));
+
+    group.reset();
+    ov::zeCommandListDestroy(stall);
+    ov::zeEventDestroy(blocker);
     ov::zeEventPoolDestroy(pool);
 }
 

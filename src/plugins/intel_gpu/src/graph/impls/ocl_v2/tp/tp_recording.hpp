@@ -45,11 +45,15 @@ public:
     /// Appends list(parity) to the model queue, signalling its splice on completion.
     void splice_into(ze_command_list_handle_t model_queue, uint32_t parity);
 
+    /// Runs list(parity) on the rank's own queue and waits for it: the synchronous fallback.
+    void execute(uint32_t parity, const char* what);
+
 private:
     cldnn::ze::mp::GroupStatePtr m_group;  // null until bound
     uint32_t m_rank{0};
     cldnn::ze::mp::GroupState::RecordingResources m_res;
     std::unique_ptr<cldnn::ze::mp::Splice[]> m_splices;
+    bool m_queued{false};  // the rank's own queue may still run a list of this recording
 };
 
 }  // namespace ov::intel_gpu::ocl

@@ -22,7 +22,7 @@ RemoteContextImpl (MP context)
   │           ├── EventSet[2], GatherEvents[2] peer events, one set per call parity
   │           ├── Staging[N]                 device-USM staging, owned per rank
   │           ├── queue per rank             the synchronous fallback
-  │           └── watchdog thread            started on the first splice; polls the
+  │           └── watchdog thread            started on the first collective; polls the
   │                                          splices the recordings register, and
   │                                          after an abort keeps releasing the waits
   └── network (per compiled model)     holds a Channel: group state + rank
@@ -223,7 +223,7 @@ marker (`enqueue_marker`) that completes with the collective.
 
 Because nothing on the host waits for the device any more, a rank that dies
 would hang the group with no deadline to catch it. A watchdog thread, started
-on the first spliced collective, polls the completion events the recordings
+on the first collective, polls the completion events the recordings
 registered and aborts the group if nothing advances within
 `MP_COMMUNICATION_TIMEOUT_MS`. Every abort, whoever declares it, signals from
 the host every event a device waits for -- peer events and gather ready events
@@ -233,6 +233,10 @@ it entered before the abort, and every recording resets the events it has waited
 on. With a timeout of 0 the watchdog only does the latter. Completion events
 are left to the devices: a recording reuses or destroys its lists only once
 they have finished, and a host waiting for one gives up when the group aborts.
+Lists that do not finish within the timeout -- a splice, or a synchronous
+collective whose queue is still running after it timed out -- are leaked, and
+the group then keeps its events, staging, queues and the shared context until
+the process ends.
 What the queues produced is garbage, so the inference that ran into it throws
 once its stream has drained (`Graph::throw_if_collectives_failed()` in
 `SyncInferRequest::wait()`), every later collective throws at once, and binding
@@ -422,7 +426,8 @@ without knowing the GPU's layout.
   the rank's `RankCommunicator`, and the communicators share the group's
   `GroupState` and the `MPL0SharedContext` through `std::shared_ptr`. Every
   recorder holds the group too, so the staging and events its lists name
-  outlive it; a recorder waits for its last splice before destroying its lists.
+  outlive it; a recorder waits for its last splice, and for its rank's own queue
+  after a synchronous collective that timed out, before destroying its lists.
   The shared context outlives the group, and every rank's device and
   engine, because each of them holds it. The MP `CompiledModel` holds no Level
   Zero state of its own.

@@ -188,7 +188,7 @@ void TPGatherRecorder::run(const cldnn::ze::mp::Channel& channel,
         }
     } else {
         record_if_stale();
-        group.execute_and_wait(rank, m_rec.list(parity), "gather: own queue");
+        m_rec.execute(parity, "gather: own queue");
     }
     abort_guard.armed = false;
     group.note_collective_done(rank);

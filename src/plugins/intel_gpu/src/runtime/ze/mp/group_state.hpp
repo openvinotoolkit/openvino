@@ -230,6 +230,10 @@ public:
     uint32_t compute_ordinal(uint32_t rank) const {
         return m_ranks[rank].compute_ordinal;
     }
+    /// The rank's own queue, which runs the synchronous fallback.
+    ze_command_queue_handle_t queue(uint32_t rank) const {
+        return m_ranks[rank].compute_queue;
+    }
 
     /// Whether the driver has the splice extension at all.
     bool async_supported() const;
@@ -362,6 +366,17 @@ public:
     void execute_and_wait(uint32_t rank, ze_command_list_handle_t list, const char* what);
     /// Waits for the rank's own queue to drain.
     void drain(uint32_t rank, const char* what);
+    /// Waits up to the timeout for the rank's own queue; false if it still runs.
+    bool wait_queue(uint32_t rank) const;
+
+    /// A recording leaves lists the device may still run: the group then never frees the events, staging, queues
+    /// and shared context they use.
+    void keep_device_state() {
+        m_keep_device_state.store(true, std::memory_order_release);
+    }
+    bool keeps_device_state() const {
+        return m_keep_device_state.load(std::memory_order_acquire);
+    }
 
     // ---------------------------------------------------------------
     // Failure
@@ -533,6 +548,7 @@ private:
     std::atomic<bool> m_aborted{false};
     mutable std::mutex m_abort_mutex;
     std::string m_abort_reason;
+    std::atomic<bool> m_keep_device_state{false};
 
     // How many collectives each rank has handed to the model's queue: the
     // watchdog's sign that the hosts are still moving.

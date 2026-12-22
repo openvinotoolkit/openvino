@@ -736,7 +736,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
         record_if_stale();
         const std::string what = "allreduce: queue rank " + std::to_string(rank) + " (n=" + std::to_string(n) + (m_world_size > 2 ? ", ring" : "") + ")";
         OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_execute_sync");
-        group.execute_and_wait(rank, m_rec.list(parity), what.c_str());
+        m_rec.execute(parity, what.c_str());
         te1 = stamp();
     }
     abort_guard.armed = false;

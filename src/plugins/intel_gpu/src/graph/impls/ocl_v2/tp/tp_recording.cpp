@@ -32,7 +32,7 @@ TPRecording::~TPRecording() {
     }
     // A list or event the device may still touch must not be destroyed; one
     // that does not finish within the timeout is leaked instead.
-    bool idle = true;
+    bool idle = !m_queued || m_group->wait_queue(m_rank);
     for (uint32_t p = 0; p < 2; ++p) {
         auto& s = m_splices[p];
         if (s.in_flight.load(std::memory_order_acquire) && ze_api()->zeEventHostSynchronize(s.done, m_group->timeout_ns()) != ZE_RESULT_SUCCESS) {
@@ -42,6 +42,8 @@ TPRecording::~TPRecording() {
     }
     if (idle) {
         cldnn::ze::mp::GroupState::destroy_recording_resources(m_res);
+    } else {
+        m_group->keep_device_state();
     }
 }
 
@@ -83,6 +85,13 @@ void TPRecording::splice_into(ze_command_list_handle_t model_queue, uint32_t par
         throw;
     }
     m_group->handed_over(m_rank, &m_splices[parity]);
+}
+
+void TPRecording::execute(uint32_t parity, const char* what) {
+    // A host timeout does not stop the device: until the queue is seen drained, teardown waits for it.
+    m_queued = true;
+    m_group->execute_and_wait(m_rank, m_res.lists[parity], what);
+    m_queued = false;
 }
 
 }  // namespace ov::intel_gpu::ocl

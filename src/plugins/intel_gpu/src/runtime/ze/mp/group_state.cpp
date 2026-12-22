@@ -91,6 +91,14 @@ uint64_t elapsed_ns(std::chrono::steady_clock::time_point a, std::chrono::steady
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
 }
 
+/// Holds `held` until the process ends, without ever releasing it.
+void keep_forever(std::shared_ptr<void> held) {
+    static std::mutex mutex;
+    static auto* const kept = new std::vector<std::shared_ptr<void>>();
+    std::lock_guard<std::mutex> lock(mutex);
+    kept->push_back(std::move(held));
+}
+
 }  // namespace
 
 CollectiveStats::CollectiveStats(uint32_t world_size) {
@@ -232,6 +240,17 @@ GroupState::~GroupState() {
         for (auto& res : rank_res) {
             destroy_recording_resources(res);
         }
+    }
+    if (keeps_device_state()) {
+        GPU_MP_WARN_ALWAYS << "[GPU][MP][L0] a device did not finish a collective's command lists; the group's "
+                              "events, staging and queues are kept until the process ends";
+        keep_forever(m_shared);
+        for (const auto& s : m_staging) {
+            if (s.fixed) {
+                keep_forever(s.fixed);
+            }
+        }
+        return;
     }
     destroy_staging();
     destroy_event_sets();
@@ -800,9 +819,17 @@ void GroupState::handed_over(uint32_t rank, Splice* splice) {
 }
 
 void GroupState::execute_and_wait(uint32_t rank, ze_command_list_handle_t list, const char* what) {
+    // After an abort it keeps releasing what the list may wait for.
+    std::call_once(m_watchdog_once, [this] {
+        start_watchdog();
+    });
+    // A peer that failed after the rendezvous will not run its part of the list.
+    throw_if_aborted();
     auto& rs = m_ranks[rank];
     OV_ZE_EXPECT(ze_api()->zeCommandQueueExecuteCommandLists(rs.compute_queue, 1, &list, nullptr));
     sync_queue(rs.compute_queue, what);
+    // A list the abort released ran without its peers' data.
+    throw_if_aborted();
 }
 
 void GroupState::drain(uint32_t rank, const char* what) {
@@ -810,6 +837,11 @@ void GroupState::drain(uint32_t rank, const char* what) {
     if (rs.compute_queue) {
         sync_queue(rs.compute_queue, what);
     }
+}
+
+bool GroupState::wait_queue(uint32_t rank) const {
+    const auto queue = m_ranks[rank].compute_queue;
+    return queue == nullptr || ze_api()->zeCommandQueueSynchronize(queue, timeout_ns()) == ZE_RESULT_SUCCESS;
 }
 
 uint64_t GroupState::timeout_ns() const {
