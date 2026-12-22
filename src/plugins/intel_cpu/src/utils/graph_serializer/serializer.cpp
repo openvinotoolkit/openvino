@@ -15,10 +15,12 @@
 #include <optional>
 #include <ostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include "cpu/platform.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -245,7 +247,9 @@ bool is_openvino_version_compatible(std::string_view version) {
         // change.
         return parsed.major == static_cast<size_t>(OPENVINO_VERSION_MAJOR) &&
                parsed.minor == static_cast<size_t>(OPENVINO_VERSION_MINOR);
-    } catch (...) {
+    } catch (const ov::Exception&) {
+        return false;
+    } catch (const std::out_of_range&) {
         return false;
     }
 }
