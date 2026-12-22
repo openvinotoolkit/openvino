@@ -1021,7 +1021,9 @@ TEST(scatter_elements_update_gpu_fp32, smoke_reduction_no_init_val_duplicates_ac
         std::vector<int32_t> index_values(data_values.size());
         for (size_t i = 0; i < data_values.size(); ++i) {
             data_values[i] = static_cast<float>(static_cast<int>(i % 7) - 3);
-            update_values[i] = static_cast<float>(static_cast<int>(i % 5) - 2);
+            // Contributors to one target are size_x / 5 apart; i % 7 keeps their values distinct so that
+            // MIN/MAX also detect a lost contribution.
+            update_values[i] = static_cast<float>(i % 7 + 1);
             // Every fifth x position receives five updates from x positions far apart.
             index_values[i] = static_cast<int32_t>((i % size_x) * 5 % size_x);
         }
