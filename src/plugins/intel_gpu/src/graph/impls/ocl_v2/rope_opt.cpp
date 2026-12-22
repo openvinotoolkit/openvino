@@ -51,18 +51,32 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
-// RotateHalf and RotateInterleaved take the head width from the data: fusions such as RoPEFusionGPTNEOX set
-// config.head_size to rotary_ndims, and RoPEFusionIOSlicing keeps it while widening the input to the whole head.
-size_t get_head_size(const RuntimeParams& params) {
+// RotateHalf and RotateInterleaved take the head width from the data: fusions such as RoPEFusionGPTNEOX leave
+// config.head_size unset, and RoPEFusionIOSlicing keeps it while widening the input to the whole head.
+void add_head_size_jit(const RuntimeParams& params, JitConstants& jit) {
     const auto& config = params.typed_desc<rope>()->config;
+    bool has_tail = config.head_size > config.rotary_ndims;
     if (config.is_qwen || config.is_chatglm || config.is_ltx_video) {
-        return config.head_size;
+        jit.make("HEAD_SIZE", config.head_size);
+    } else {
+        const auto& out_shape = params.get_output_layout(0).get_partial_shape();
+        const auto& head_dim = out_shape[out_shape.size() - 1];
+        if (head_dim.is_static()) {
+            jit.make("HEAD_SIZE", head_dim.get_length());
+            has_tail = static_cast<size_t>(head_dim.get_length()) > config.rotary_ndims;
+        } else {
+            // The shape-agnostic kernel serves every head width, so it copies whatever tail the runtime shape has.
+            // The last axis of a rank-3 RoPE (support_3d_rope) is Y in bfyx.
+            jit.make("HEAD_SIZE", out_shape.size() == 3 ? "OUTPUT_SIZE_Y" : "OUTPUT_SIZE_X");
+            has_tail = true;
+        }
     }
-    const auto& out_shape = params.get_output_layout(0).get_partial_shape();
-    if (out_shape.rank().is_static() && out_shape.size() > 0 && out_shape[out_shape.size() - 1].is_static()) {
-        return static_cast<size_t>(out_shape[out_shape.size() - 1].get_length());
+    if (has_tail) {
+        jit.make("ENABLE_IO_COPY", true);
+        if (params.get_input_layout(0).data_type != params.get_output_layout(0).data_type) {
+            jit.make("IO_COPY_CONVERT", true);
+        }
     }
-    return config.head_size;
 }
 
 // Heads of at most this many work items reduce the fused RMSNorm with sub-group shuffles and can share a workgroup;
@@ -88,19 +102,11 @@ protected:
         auto desc = params.typed_desc<rope>();
 
         auto in_l = params.input_layouts[0];
-        const auto head_size = get_head_size(params);
-        jit.make("HEAD_SIZE", head_size);
+        add_head_size_jit(params, jit);
         jit.make("ROTARY_NDIMS", desc->config.rotary_ndims);
         jit.make("HALF_ROTARY_NDIMS", desc->config.rotary_ndims / 2);
         jit.make("COS_SIN_TABLE_OFFSET", (desc->config.cos_sin_ndims == (desc->config.rotary_ndims / 2)) ? 0 : desc->config.rotary_ndims / 2);
         jit.make("HEAD_COUNT", desc->config.head_cnt);
-
-        if (head_size > desc->config.rotary_ndims) {
-            jit.make("ENABLE_IO_COPY", true);
-            if (params.get_input_layout(0).data_type != params.get_output_layout(0).data_type) {
-                jit.make("IO_COPY_CONVERT", true);
-            }
-        }
 
         if (desc->gather_rank > 0) {
             jit.make("ENABLE_GATHER", true);

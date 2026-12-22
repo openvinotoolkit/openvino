@@ -1141,6 +1141,13 @@ const std::vector<PartialRoPECase> partial_rope_cases = [] {
     o.split_rope = true;
     o.split_rope_type = SplitRoPEType::StridedSlice;
     cases.push_back({o, true});
+    o = QueryOptions{"positive_concat_axis"};
+    o.split_rope = true;
+    o.concat_axis = 3;
+    cases.push_back({o, true});
+    o.name = "slices_positive_concat_axis";
+    o.split_rope_type = SplitRoPEType::Slice;
+    cases.push_back({o, true});
     // GPU form: TransposeToReshape turns the single-token transposes into Reshapes.
     o = QueryOptions{"single_token_head_first"};
     o.split_rope = true;

@@ -156,7 +156,8 @@
 #ifdef ENABLE_IO_COPY
 // Copies the unrotated tail channels [ROTARY_NDIMS, HEAD_SIZE) of one head. The ROPE_TAIL_WORKERS work items that share
 // the same (b, h, p) take VEC_SIZE-wide chunks of the tail round-robin; a trailing partial chunk is copied element-wise.
-#define ROPE_TAIL_LEN     (HEAD_SIZE - ROTARY_NDIMS)
+// HEAD_SIZE is read from shape_info when the head width is dynamic, so a fully rotated head can reach this code.
+#define ROPE_TAIL_LEN     ((uint)(HEAD_SIZE > ROTARY_NDIMS ? HEAD_SIZE - ROTARY_NDIMS : 0))
 #define ROPE_TAIL_WORKERS (HALF_ROTARY_NDIMS / VEC_SIZE)
 #if VEC_SIZE > 1 && !defined(IO_COPY_CONVERT)
 #define ROPE_COPY_TAIL(lane, in_base, out_base)                                                                      \
@@ -449,9 +450,9 @@ KERNEL(rope_opt)
     uint input_idx = INPUT0_GET_INDEX(b, p, h, 0);
 #else
     uint input_idx = INPUT0_GET_INDEX(b, h, p, 0);
-    #ifdef ENABLE_SLICE
-        input_idx += SLICED_FROM_START;
-    #endif
+#endif
+#ifdef ENABLE_SLICE
+    input_idx += SLICED_FROM_START;
 #endif
 uint cos_sin_p = p;
 #ifdef ENABLE_GATHER
@@ -657,6 +658,9 @@ KERNEL(rope_opt)(
     uint input_idx = INPUT0_GET_INDEX(b, p, h, 0);
 #else
     uint input_idx = INPUT0_GET_INDEX(b, h, p, 0);
+#endif
+#ifdef ENABLE_SLICE
+    input_idx += SLICED_FROM_START;
 #endif
 
     uint cos_sin_b = b < INPUT1_BATCH_NUM ? b : 0;

@@ -568,6 +568,122 @@ static void run_rope(data_types dt,
     }
 }
 
+// A RotateHalf / RotateInterleaved RoPE as the fusions leave it: config.head_size is unset (RoPEFusionGPTNEOX), and
+// with qkv_size > head_size RoPEFusionPreprocess has folded the packed-QKV slice [slice_start, slice_start + head_size)
+// of each [batch, seq, head, qkv_size] row together with the 0213 input transpose.
+static void run_rope_from_fusion(data_types dt,
+                                 bool interleaved,
+                                 bool input_trans0213,
+                                 bool dynamic,
+                                 size_t head_size,
+                                 size_t rotary_ndims,
+                                 size_t qkv_size,
+                                 size_t slice_start) {
+    auto& engine = get_test_engine();
+    const size_t batch = 2, heads = 3, seq = 5, half = rotary_ndims / 2;
+    const auto dim = [](size_t v) {
+        return static_cast<int64_t>(v);
+    };
+    const ov::PartialShape in_shape = input_trans0213 ? ov::PartialShape{dim(batch), dim(seq), dim(heads), dim(qkv_size)}
+                                                      : ov::PartialShape{dim(batch), dim(heads), dim(seq), dim(qkv_size)};
+    const ov::PartialShape cos_shape{1, 1, dim(seq), dim(rotary_ndims)};
+    const ov::Shape out_shape{batch, heads, seq, head_size};
+
+    auto input = engine.allocate_memory({in_shape, dt, format::bfyx});
+    auto cos = engine.allocate_memory({cos_shape, dt, format::bfyx});
+    auto sin = engine.allocate_memory({cos_shape, dt, format::bfyx});
+
+    std::mt19937 gen(7);
+    const auto upload = [&](const memory::ptr& mem, float range) {
+        std::uniform_real_distribution<float> dist(-range, range);
+        std::vector<float> values(mem->count());
+        if (dt == data_types::bf16) {
+            std::vector<ov::bfloat16> data(values.size());
+            for (size_t i = 0; i < values.size(); ++i) {
+                data[i] = ov::bfloat16(dist(gen));
+                values[i] = static_cast<float>(data[i]);
+            }
+            set_values(mem, data);
+        } else {
+            std::vector<ov::float16> data(values.size());
+            for (size_t i = 0; i < values.size(); ++i) {
+                data[i] = ov::float16(dist(gen));
+                values[i] = static_cast<float>(data[i]);
+            }
+            set_values(mem, data);
+        }
+        return values;
+    };
+    const auto x = upload(input, 2.0f);
+    const auto c = upload(cos, 1.0f);
+    const auto s = upload(sin, 1.0f);
+
+    std::vector<float> expected(ov::shape_size(out_shape));
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t h = 0; h < heads; ++h) {
+            for (size_t p = 0; p < seq; ++p) {
+                const size_t row = input_trans0213 ? (b * seq + p) * heads + h : (b * heads + h) * seq + p;
+                const float* in = x.data() + row * qkv_size + slice_start;
+                const float* cp = c.data() + p * rotary_ndims;
+                const float* sp = s.data() + p * rotary_ndims;
+                float* out = expected.data() + ((b * heads + h) * seq + p) * head_size;
+                for (size_t i = 0; i < half; ++i) {
+                    if (interleaved) {
+                        out[2 * i] = cp[2 * i] * in[2 * i] - sp[2 * i] * in[2 * i + 1];
+                        out[2 * i + 1] = cp[2 * i + 1] * in[2 * i + 1] + sp[2 * i + 1] * in[2 * i];
+                    } else {
+                        out[i] = cp[i] * in[i] - sp[i] * in[i + half];
+                        out[i + half] = cp[i + half] * in[i + half] + sp[i + half] * in[i];
+                    }
+                }
+                std::copy(in + rotary_ndims, in + head_size, out + rotary_ndims);
+            }
+        }
+    }
+
+    ov::op::internal::RoPE::Config config;
+    config.head_cnt = heads;
+    config.rotary_ndims = rotary_ndims;
+    config.is_interleaved = interleaved;
+    config.input_trans0213 = input_trans0213;
+    if (qkv_size != head_size) {
+        config.slice_start = slice_start;
+        config.slice_stop = slice_start + head_size;
+    }
+
+    topology topology;
+    topology.add(input_layout("input", dynamic ? layout{ov::PartialShape::dynamic(4), dt, format::bfyx} : input->get_layout()));
+    topology.add(input_layout("cos", cos->get_layout()));
+    topology.add(input_layout("sin", sin->get_layout()));
+    topology.add(rope("rope", {input_info("input"), input_info("cos"), input_info("sin")}, config));
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    if (dynamic) {
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    }
+    auto net = get_network(engine, topology, cfg, get_test_stream_ptr(), false);
+    net->set_input_data("input", input);
+    net->set_input_data("cos", cos);
+    net->set_input_data("sin", sin);
+    auto output = net->execute().at("rope").get_memory();
+    ASSERT_EQ(output->get_layout().get_shape(), out_shape);
+
+    const auto check = [&](const auto& got) {
+        const float abs_floor = 0.02f;
+        const float rel_tol = dt == data_types::bf16 ? 0.02f : 0.04f;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const float value = static_cast<float>(got[i]);
+            ASSERT_LE(std::abs(value - expected[i]), std::max(abs_floor, std::abs(expected[i]) * rel_tol))
+                << "i=" << i << " (channel " << i % head_size << ") gpu=" << value << " ref=" << expected[i];
+        }
+    };
+    if (dt == data_types::bf16) {
+        check(cldnn::mem_lock<ov::bfloat16, mem_lock_type::read>(output, get_test_stream()));
+    } else {
+        check(cldnn::mem_lock<ov::float16, mem_lock_type::read>(output, get_test_stream()));
+    }
+}
+
 class rope_gpu_test : public ::testing::TestWithParam<data_types> {};
 
 static std::string rope_test_name(testing::TestParamInfo<data_types> info) {
@@ -683,6 +799,48 @@ TEST_P(rope_gpu_test, rope_partial_interleaved_input) {
 
 TEST_P(rope_gpu_test, rope_partial_interleaved_input_bshd) {
     run_rope(GetParam(), ov::PartialShape{1, 16, 8, 128}, 8, 128, false, false, rope_variant::interleaved_input_bshd, false, false, false, 64);
+}
+
+// The K slice of a packed [batch, seq, head, 3 * head_size] QKV row read through the 0213 input transpose.
+TEST_P(rope_gpu_test, rope_half_packed_qkv_transposed) {
+    run_rope_from_fusion(GetParam(), false, true, false, 64, 64, 192, 64);
+}
+
+TEST_P(rope_gpu_test, rope_partial_half_packed_qkv_transposed) {
+    run_rope_from_fusion(GetParam(), false, true, false, 128, 64, 384, 128);
+}
+
+TEST_P(rope_gpu_test, rope_partial_half_packed_qkv_transposed_scalar) {
+    run_rope_from_fusion(GetParam(), false, true, false, 24, 8, 72, 24);
+}
+
+TEST_P(rope_gpu_test, rope_partial_half_packed_qkv_transposed_dynamic) {
+    run_rope_from_fusion(GetParam(), false, true, true, 128, 64, 384, 128);
+}
+
+TEST_P(rope_gpu_test, rope_partial_interleaved_packed_qkv_transposed) {
+    run_rope_from_fusion(GetParam(), true, true, false, 128, 64, 384, 128);
+}
+
+TEST_P(rope_gpu_test, rope_partial_interleaved_packed_qkv_transposed_scalar) {
+    run_rope_from_fusion(GetParam(), true, true, false, 24, 8, 72, 24);
+}
+
+// The shape-agnostic kernel only learns the head width at runtime: config.head_size is unset after RoPEFusionGPTNEOX.
+TEST_P(rope_gpu_test, rope_half_dynamic_head_size) {
+    run_rope_from_fusion(GetParam(), false, false, true, 64, 64, 64, 0);
+}
+
+TEST_P(rope_gpu_test, rope_partial_half_dynamic_head_size) {
+    run_rope_from_fusion(GetParam(), false, false, true, 128, 64, 128, 0);
+}
+
+TEST_P(rope_gpu_test, rope_partial_half_dynamic_head_size_scalar) {
+    run_rope_from_fusion(GetParam(), false, false, true, 24, 8, 24, 0);
+}
+
+TEST_P(rope_gpu_test, rope_partial_interleaved_dynamic_head_size) {
+    run_rope_from_fusion(GetParam(), true, false, true, 128, 64, 128, 0);
 }
 
 TEST(rope_gpu_test_config, rejects_input_interleaved_with_incompatible_mode) {
