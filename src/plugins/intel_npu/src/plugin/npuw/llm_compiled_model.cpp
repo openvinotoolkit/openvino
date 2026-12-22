@@ -297,7 +297,8 @@ void convert_prefill_inputs_to_f16(std::shared_ptr<ov::Model>& model, const ov::
 
 void split_llm_properties(const ov::AnyMap& properties, ov::AnyMap& llm_properties, ov::AnyMap& other_properties) {
     for (auto it = properties.begin(); it != properties.end(); ++it) {
-        if (it->first.find("NPUW_LLM") != it->first.npos || it->first.find("NPUW_WHISPER") != it->first.npos) {
+        if (it->first.find("NPUW_LLM") != it->first.npos || it->first.find("NPUW_WHISPER") != it->first.npos ||
+            it->first.find("NPUW_TEXT_RERANK") != it->first.npos) {
             llm_properties.insert(*it);
         } else {
             other_properties.insert(*it);
@@ -747,6 +748,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         m_eos_token_id = m_cfg.get<::intel_npu::NPUW_WHISPER_EOS_TOKEN>();
     }
 
+    m_is_text_rerank = m_cfg.get<::intel_npu::NPUW_TEXT_RERANK>();
+
     m_is_eagle = use_eagle_key.value_or(false).as<bool>() == true;
     if (m_is_eagle) {
         LOG_INFO("Eagle3 speculative decoding mode enabled");
@@ -842,13 +845,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     auto use_text_embed_key = pop_option(other_props, std::string("NPUW_TEXT_EMBED"));
     m_is_embedding = use_text_embed_key.value_or(false).as<bool>() == true;
-
-    // The rerank tag stays out of the submodel configs, like the embed tag above. It is
-    // kept in m_cfg, which travels with the blob.
-    m_is_text_rerank = pop_option(other_props, std::string("NPUW_TEXT_RERANK")).value_or(false).as<bool>();
-    if (m_is_text_rerank) {
-        m_cfg.update({{"NPUW_TEXT_RERANK", "YES"}});
-    }
 
     if (m_is_embedding) {
         if (m_attention_mask_is_4d_float) {
