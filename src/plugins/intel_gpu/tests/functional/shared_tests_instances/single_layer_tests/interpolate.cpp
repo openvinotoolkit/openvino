@@ -20,10 +20,10 @@ protected:
         // Some rounding float to integer types on GPU may differ from CPU, and as result,
         // the actual values may differ from reference ones on 1 when the float is very close to an integer,
         // e.g 6,0000023 calculated on CPU may be cast to 5 by OpenCL convert_uchar function.
-        // That is why the threshold is set 1.f for integer types.
+        // That is why the absolute threshold is set 1.f for integer types.
         if (targetDevice == "GPU" &&
                 (model_type == ov::element::u8 || model_type == ov::element::i8)) {
-            rel_threshold = 1.f;
+            abs_threshold = 1.f;
         }
     }
 };
@@ -282,6 +282,26 @@ INSTANTIATE_TEST_SUITE_P(smoke_Interpolate_11_Pillow, Interpolate11LayerTest, ::
         ::testing::ValuesIn(pillowModePrecisions),
         ::testing::Values(ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{{1, 1, 23, 23}})),
         ::testing::Values(ov::Shape{1, 1, 50, 50}),
+        ::testing::Values(ov::test::utils::DEVICE_GPU),
+        ::testing::Values(additional_config)),
+    Interpolate11LayerTest::getTestCaseName);
+
+
+INSTANTIATE_TEST_SUITE_P(smoke_Interpolate_11_Pillow_Downscale, Interpolate11LayerTest, ::testing::Combine(
+    ::testing::Combine(
+            ::testing::ValuesIn(modesPillow),
+            ::testing::Values(ov::op::util::InterpolateBase::ShapeCalcMode::SCALES),
+            ::testing::Values(ov::op::util::InterpolateBase::CoordinateTransformMode::TF_HALF_PIXEL_FOR_NN),
+            ::testing::Values(ov::op::util::InterpolateBase::NearestMode::SIMPLE),
+            ::testing::Values(false),
+            ::testing::Values(std::vector<size_t>{0, 0, 0, 0}),
+            ::testing::Values(std::vector<size_t>{0, 0, 0, 0}),
+            ::testing::ValuesIn(cubeCoefs),
+            ::testing::Values(std::vector<int64_t>{2, 3}),
+            ::testing::Values(std::vector<float>{0.5f, 0.25f})),
+        ::testing::ValuesIn(pillowModePrecisions),
+        ::testing::Values(ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{{1, 1, 32, 32}})),
+        ::testing::Values(ov::Shape{1, 1, 16, 8}),
         ::testing::Values(ov::test::utils::DEVICE_GPU),
         ::testing::Values(additional_config)),
     Interpolate11LayerTest::getTestCaseName);

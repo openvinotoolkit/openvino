@@ -4,14 +4,19 @@
 
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 
+#include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <variant>
 
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -22,6 +27,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_nd_update.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sin.hpp"
@@ -29,6 +35,7 @@
 #include "openvino/op/split.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/strided_slice.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/shape_of_base.hpp"
@@ -36,6 +43,7 @@
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset6_decl.hpp"
 #include "openvino/opsets/opset8_decl.hpp"
+#include "openvino/pass/node_registry.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -45,6 +53,7 @@
 #include "ov_ops/rotary_positional_embeddings.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
+#include "transformations/symbolic_transformations/utils.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::pass {
@@ -52,7 +61,9 @@ namespace ov::pass {
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace v3 = ov::op::v3;
+namespace v7 = ov::op::v7;
 namespace v8 = ov::op::v8;
+namespace v15 = ov::op::v15;
 namespace op_util = ov::op::util;
 
 RoPEFusion::RoPEFusion(bool support_2d_rope) : m_support_2d_rope(support_2d_rope) {}
@@ -83,6 +94,9 @@ bool RoPEFusion::run_on_model(const std::shared_ptr<ov::Model>& model) {
     }
     symbolic_ctx_manager->register_pass<ov::pass::RoPEFusionQwen>();
     symbolic_ctx_manager->register_pass<ov::pass::RoPEFusionLtxVideo>();
+    symbolic_ctx_manager->register_pass<ov::pass::RoPEFusionSliceAssign>();
+    // after the model-specific matchers, which may cover the same subgraph
+    symbolic_ctx_manager->register_pass<ov::pass::RoPEFusionInterleavedGather>();
     symbolic_ctx_manager->register_pass<ov::pass::RoPEShareCosSin>();
     return symbolic_optimizations.run_on_model(model);
 }
@@ -130,7 +144,7 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
 
     auto result = pattern::wrap_type<opset1::Add>({y1, y2}, {{"auto_broadcast", "numpy"}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -199,7 +213,10 @@ RoPEFusionGPTNEOX::RoPEFusionGPTNEOX(int rank) {
     auto int32_max = std::numeric_limits<std::int32_t>::max();
 
     auto x2 = op_util::NewGenSlice(x, "half_ndims", int32_max, 1, rank - 1);
-    auto x2neg = pattern::wrap_type<v1::Multiply>({x2 | varsplit->output(1), -1.0f}, {{"auto_broadcast", "numpy"}});
+    auto minus_one = pattern::wrap_type<v0::Constant>(pattern::value_matches("-1"));
+    auto minus_one_convert = pattern::optional<v0::Convert>({minus_one});
+    auto x2neg =
+        pattern::wrap_type<v1::Multiply>({x2 | varsplit->output(1), minus_one_convert}, {{"auto_broadcast", "numpy"}});
     auto x1 = op_util::NewGenSlice(x, 0, "half_ndims", 1, rank - 1);
     auto x_rotate_half = pattern::wrap_type<v0::Concat>({x2neg, x1 | varsplit->output(0)}, {{"axis", -1}});
 
@@ -208,7 +225,7 @@ RoPEFusionGPTNEOX::RoPEFusionGPTNEOX(int rank) {
 
     auto result = pattern::wrap_type<v1::Add>({mul_cos, mul_sin}, {{"auto_broadcast", "numpy"}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -309,7 +326,7 @@ RoPEFusionCosSinPreprocess::RoPEFusionCosSinPreprocess() {
     auto x = pattern::any_input(pattern::rank_equals(4));
     auto rope = pattern::wrap_type<ov::op::internal::RoPE>({x, cos_tab, sin_tab});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
         auto rope_node = as_type_ptr<ov::op::internal::RoPE>(pattern_map.at(rope).get_node_shared_ptr());
@@ -357,7 +374,7 @@ RoPEFusionIOSlicing::RoPEFusionIOSlicing() {
                      {x | varsplit->output(0), pattern::any_input(), pattern::any_input(), pattern::any_input()});
     auto result = pattern::wrap_type<v0::Concat>({x_emb, y | varsplit->output(1)}, {{"axis", -1}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -392,8 +409,9 @@ RoPEFusionIOSlicing::RoPEFusionIOSlicing() {
 RoPEFusionPreprocess::RoPEFusionPreprocess() {
     MATCHER_SCOPE(RoPEFusionPreprocess);
 
-    // Pattern for input to be sliced (for models with combined QKV projection)
-    auto input_to_slice = pattern::any_input(pattern::rank_equals(4));
+    // Pattern for input to be sliced (for models with combined QKV projection). Axis 3 must
+    // be static so a negative Slice/StridedSlice bound can be resolved against its extent.
+    auto input_to_slice = pattern::any_input(pattern::rank_equals(4) && pattern::has_static_dim(3));
     // Pattern for input to be transposed (for models that transpose before RoPE)
     auto input_to_trans = pattern::any_input(pattern::rank_equals(4));
 
@@ -408,7 +426,7 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
                   pattern::wrap_type<ov::op::internal::RoPE>(
                       {x, pattern::any_input(), pattern::any_input(), pattern::any_input()});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
         auto rope_node = as_type_ptr<ov::op::internal::RoPE>(root);
@@ -421,13 +439,21 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
 
         auto config = rope_node->get_config();
         if (pattern_map.count(input_to_slice) && slice_start.is_integer() && slice_stop.is_integer()) {
-            config.slice_start = static_cast<size_t>(slice_start.i());
-            config.slice_stop = static_cast<size_t>(slice_stop.i());
+            // Axis 3 is static (guaranteed by input_to_slice's predicate); resolve the
+            // negative bounds against its real extent before storing as size_t offsets.
+            const auto& sliced_input = pattern_map.at(input_to_slice);
+            const auto extent = sliced_input.get_partial_shape()[3].get_length();
+            auto start = ov::util::normalize(slice_start.i(), extent);
+            auto stop = ov::util::normalize(slice_stop.i(), extent);
+            if (start < 0 || stop <= start || stop > extent)
+                return false;
+            config.slice_start = static_cast<size_t>(start);
+            config.slice_stop = static_cast<size_t>(stop);
             config.input_trans0213 = true;
-            rope_node->set_argument(0, pattern_map.at(input_to_slice));
+            rope_node->input(0).replace_source_output(sliced_input);
         } else if (pattern_map.count(input_to_trans)) {
             config.input_trans0213 = true;
-            rope_node->set_argument(0, pattern_map.at(input_to_trans));
+            rope_node->input(0).replace_source_output(pattern_map.at(input_to_trans));
         } else {
             return false;
         }
@@ -1062,7 +1088,7 @@ RoPEShareCosSin::RoPEShareCosSin() {
     // Unsqueeze result pattern (cos or sin)
     auto result = pattern::wrap_type<v0::Unsqueeze>({cos | sin, {1}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -1162,7 +1188,7 @@ RoPEFusionGPTOSS::RoPEFusionGPTOSS() {
 
     auto result = concat_result;
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
         const auto& x_val = pattern_map.at(x);
@@ -1275,7 +1301,7 @@ RoPEFusionLtxVideo::RoPEFusionLtxVideo() {
     // Final result: x * cos + rotated(x) * sin
     auto result = pattern::wrap_type<v1::Add>({real_mul_cos, imag_mul_sin});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -1371,7 +1397,7 @@ RoPEFusionCohere::RoPEFusionCohere() {
     auto mul_sin = pattern::wrap_type<v1::Multiply>({x_rotate, sin_input}, {{"auto_broadcast", "numpy"}});
     auto result = pattern::wrap_type<v1::Add>({mul_cos, mul_sin}, {{"auto_broadcast", "numpy"}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         // Cohere RoPE is a full rotation: the Add node is the final RoPE output.
@@ -1416,6 +1442,344 @@ RoPEFusionCohere::RoPEFusionCohere() {
     };
     auto m = std::make_shared<pattern::Matcher>(result, matcher_name);
     this->register_matcher(m, callback);
+}
+
+RoPEFusionSliceAssign::RoPEFusionSliceAssign() {
+    MATCHER_SCOPE(RoPEFusionSliceAssign);
+    using namespace pattern;
+
+    //   x [B,S,H,D] -> VariadicSplit(-1, [D/2, D/2]) -> x1, x2
+    //   out1 = x1*cos - x2*sin      (first half; Subtract, or Add of negated x2*sin)
+    //   out2 = x2*cos + x1*sin      (second half)
+    //   scatter1 = ScatterNDUpdate(any,     idx1, reshape(out1))
+    //   scatter2 = ScatterNDUpdate(scatter1, idx2, reshape(out2))
+    //   result   = reshape(scatter2)
+    //
+    // When idx1/idx2 are provably sequential and together cover the whole
+    // buffer, the scatters equal concat(out1, out2) and the subgraph collapses
+    // to a single RoPE op.
+    auto x = any_input(rank_equals(4));
+
+    auto cos = any_input(shape_matches("[..., half_ndims]"));
+    auto sin = any_input(shape_matches("[..., half_ndims]"));
+
+    auto split = wrap_type_strict_index<v1::VariadicSplit>({x, any_input(), {"half_ndims", "?"}},
+                                                           shape_matches("[?, ?, ?, half_ndims]"));
+    auto x1 = split->output(0);
+    auto x2 = split->output(1);
+
+    // out1 = x1*cos - x2*sin. Multiply/Add operand order is handled by the matcher's
+    // commutativity; the negated x2*sin form appears as Add(x1*cos, (x2*sin)*(-1)).
+    auto mul_x1_cos = wrap_type<v1::Multiply>({x1, cos}, {{"auto_broadcast", "numpy"}});
+    auto mul_x2_sin = wrap_type<v1::Multiply>({x2, sin}, {{"auto_broadcast", "numpy"}});
+    auto neg_const = wrap_type<v0::Constant>(value_matches("-1"));
+    auto neg_x2_sin = wrap_type<v1::Multiply>({mul_x2_sin, neg_const});
+    auto out1 = wrap_type<v1::Subtract>({mul_x1_cos, mul_x2_sin}) | wrap_type<v1::Add>({mul_x1_cos, neg_x2_sin});
+
+    // out2 = x2*cos + x1*sin
+    auto mul_x2_cos = wrap_type<v1::Multiply>({x2, cos}, {{"auto_broadcast", "numpy"}});
+    auto mul_x1_sin = wrap_type<v1::Multiply>({x1, sin}, {{"auto_broadcast", "numpy"}});
+    auto out2 = wrap_type<v1::Add>({mul_x2_cos, mul_x1_sin});
+
+    const auto scatter_overwrites = [](const Output<Node>& output) {
+        const auto scatter = ov::as_type_ptr<v15::ScatterNDUpdate>(output.get_node_shared_ptr());
+        return !scatter || scatter->get_reduction() == v15::ScatterNDUpdate::Reduction::NONE;
+    };
+    const auto target_has_no_zero = [](const Output<Node>& output) {
+        const auto reshape = ov::as_type_ptr<v1::Reshape>(output.get_node_shared_ptr());
+        if (!reshape->get_special_zero())
+            return true;
+        const auto target = ov::as_type_ptr<v0::Constant>(reshape->input_value(1).get_node_shared_ptr());
+        if (!target)
+            return false;
+        for (const auto& dim : target->cast_vector<int64_t>()) {
+            if (dim == 0)
+                return false;
+        }
+        return true;
+    };
+
+    auto data1 = any_input();
+    auto updates1 = wrap_type<v1::Reshape>({out1, any_input()});
+    auto idx1 = wrap_type<v0::Constant>();
+    auto scatter1 = wrap_type<op_util::ScatterNDBase>({data1, idx1, updates1}, scatter_overwrites);
+
+    auto updates2 = wrap_type<v1::Reshape>({out2, any_input()});
+    auto idx2 = wrap_type<v0::Constant>();
+    auto scatter2 = wrap_type<op_util::ScatterNDBase>({scatter1, idx2, updates2}, scatter_overwrites);
+    auto result = wrap_type<v1::Reshape>({scatter2, any_input()}, target_has_no_zero);
+
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
+        const auto& pattern_map = m.get_pattern_value_map();
+        auto root = m.get_match_root();
+
+        const auto& x_val = pattern_map.at(x);
+        const auto& cos_val = pattern_map.at(cos);
+        const auto& sin_val = pattern_map.at(sin);
+        const auto& idx1_val = pattern_map.at(idx1);
+        const auto& idx2_val = pattern_map.at(idx2);
+
+        auto symbols = m.get_symbols();
+        const auto& half_ndims = symbols["half_ndims"];
+        if (!half_ndims.is_integer())
+            return false;
+        const size_t half = static_cast<size_t>(half_ndims.i());
+        if (half == 0)
+            return false;
+        const size_t head_size = 2 * half;  // D = 2 * (D/2): evenness is implied by the equal halves
+
+        // Verify the scatter indices are sequential: idx1 = [0..N/2), idx2 = [N/2..N).
+        // N/2 (half_elems) is read from the index constant's shape, so x itself needn't be static.
+        auto idx1_const = ov::as_type_ptr<v0::Constant>(idx1_val.get_node_shared_ptr());
+        auto idx2_const = ov::as_type_ptr<v0::Constant>(idx2_val.get_node_shared_ptr());
+        if (!idx1_const || !idx2_const)
+            return false;
+
+        const auto idx1_shape = idx1_const->get_shape();
+        const auto idx2_shape = idx2_const->get_shape();
+        if (idx1_shape.size() != 2 || idx1_shape[1] != 1 || idx2_shape.size() != 2 || idx2_shape[1] != 1)
+            return false;
+        if (idx1_shape[0] != idx2_shape[0])
+            return false;
+        const size_t half_elems = idx1_shape[0];
+        if (half_elems == 0)
+            return false;
+
+        const auto idx1_data = idx1_const->cast_vector<int64_t>();
+        const auto idx2_data = idx2_const->cast_vector<int64_t>();
+        for (size_t i = 0; i < half_elems; ++i) {
+            const int64_t expected1 = static_cast<int64_t>((i / half) * head_size + (i % half));
+            if (idx1_data[i] != expected1 || idx2_data[i] != expected1 + static_cast<int64_t>(half))
+                return false;
+        }
+
+        ov::op::internal::RoPE::Config config;
+        config.rotary_ndims = head_size;
+        config.cos_sin_ndims = half;
+        config.is_interleaved = false;
+
+        // The final reshape already outputs the rope shape iff its shape matches x's shape; if it
+        // flattens (e.g. [1,S,H,D] -> [1,S,H*D]) we keep the Reshape and feed it the fused RoPE.
+        const bool replace_root = root->get_output_partial_shape(0) == x_val.get_partial_shape();
+
+        auto rope = std::make_shared<ov::op::internal::RoPE>(OutputVector{x_val, cos_val, sin_val}, config);
+
+        NodeVector matched_nodes;
+        for (const auto& kv : pattern_map) {
+            const auto node = kv.second.get_node_shared_ptr();
+            if (ov::is_type<v0::Constant>(node) || node == x_val.get_node_shared_ptr() ||
+                node == cos_val.get_node_shared_ptr() || node == sin_val.get_node_shared_ptr())
+                continue;
+            matched_nodes.push_back(node);
+        }
+
+        if (replace_root) {
+            // The final reshape outputs the rope shape -> replace it directly.
+            rope->set_friendly_name(root->get_friendly_name());
+            ov::copy_runtime_info(matched_nodes, rope);
+            ov::replace_node(root, rope);
+            register_new_node(rope);
+        } else {
+            // The final reshape flattens the rope output (e.g. [1,S,H,D] -> [1,S,H*D]).
+            // Reuse the existing root Reshape (keeping its name/RT info) and just feed it
+            // the fused RoPE in place of the scatter chain.
+            ov::copy_runtime_info(matched_nodes, rope);
+            root->input(0).replace_source_output(rope);
+            register_new_node(rope);
+        }
+        return true;
+    };
+
+    auto m = std::make_shared<pattern::Matcher>(result, matcher_name);
+    this->register_matcher(m, callback);
+}
+
+namespace {
+
+// One coefficient of an interleaved RoPE half: table [* scale] [* output_scale] [* -1]
+struct InterleavedCoefficient {
+    Output<Node> table;
+    Output<Node> scale;
+    Output<Node> output_scale;
+    bool negative = false;
+
+    Output<Node> build(NodeRegistry& rg) const {
+        Output<Node> result = table;
+        for (const auto& factor : {scale, output_scale}) {
+            if (factor.get_node()) {
+                // a single-element factor of any rank, e.g. [1,1,1,1,1], must not change the table rank
+                auto scalar_shape = rg.add(v0::Constant::create(element::i64, Shape{0}, {}));
+                auto scalar = rg.add(op_util::make_try_fold<v1::Reshape>(factor, scalar_shape, false));
+                result = rg.add(op_util::make_try_fold<v1::Multiply>(result, scalar));
+            }
+        }
+        if (negative) {
+            auto minus_one = rg.add(v0::Constant::create(result.get_element_type(), {}, {-1}));
+            result = rg.add(op_util::make_try_fold<v1::Multiply>(result, minus_one));
+        }
+        return result;
+    }
+
+    // the optional factors are kept as node pointers: an empty Output can't be ordered
+    auto key() const {
+        return std::make_tuple(table, scale.get_node_shared_ptr(), output_scale.get_node_shared_ptr(), negative);
+    }
+};
+
+// [..., N] tables `even` and `odd` -> [..., 2N] table with their elements interleaved
+Output<Node> interleave_tables(NodeRegistry& rg, const Output<Node>& even, const Output<Node>& odd) {
+    auto axis = rg.add(v0::Constant::create(element::i64, Shape{1}, {-1}));
+    auto even_pairs = rg.add(op_util::make_try_fold<v0::Unsqueeze>(even, axis));
+    auto odd_pairs = rg.add(op_util::make_try_fold<v0::Unsqueeze>(odd, axis));
+    auto pairs = rg.add(op_util::make_try_fold<v0::Concat>(OutputVector{even_pairs, odd_pairs}, -1));
+    auto target_shape = rg.add(v0::Constant::create(element::i64, Shape{4}, {0, 0, 0, -1}));
+    return rg.add(op_util::make_try_fold<v1::Reshape>(pairs, target_shape, true));
+}
+
+// RoPE broadcasts cos/sin only along dimensions of size 1
+bool broadcastable_to(const PartialShape& table_shape, const PartialShape& x_shape) {
+    for (size_t i = 0; i < 3; ++i) {
+        const bool is_one = table_shape[i].is_static() && table_shape[i].get_length() == 1;
+        if (!is_one && !ov::symbol::util::dims_are_equal(table_shape[i], x_shape[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool RoPEFusionInterleavedGather::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(RoPEFusionInterleavedGather);
+    using namespace pattern;
+
+    auto x = any_input(has_static_dims({1, 3}) && shape_matches("[batch, num_heads, seq_len, head_size]"));
+    auto pairs = wrap_type<v1::Reshape>({x, any_input()}, shape_matches("[batch, num_heads, seq_len, half_size, 2]"));
+    auto pair_element = [&](int index) {
+        auto axis = wrap_type<v0::Constant>(value_matches("-1") || value_matches("4"));
+        return wrap_type<v1::Gather, v7::Gather, v8::Gather>({pairs, index, axis},
+                                                             shape_matches("[batch, num_heads, seq_len, half_size]"));
+    };
+    auto is_scalar = [](const Output<Node>& output) {
+        return output.get_partial_shape().is_static() && shape_size(output.get_shape()) == 1;
+    };
+
+    // half = x0 * c0 + x1 * c1, written with Add or Subtract, each product with an optional scalar factor
+    struct Half {
+        std::shared_ptr<Node> table0, table1, scale0, scale1, x1_minus_x0, x0_minus_x1, root;
+    };
+    auto make_half = [&]() {
+        Half half;
+        half.table0 = any_input(shape_matches("[?, ?, ?, half_size]"));
+        half.table1 = any_input(shape_matches("[?, ?, ?, half_size]"));
+        half.scale0 = wrap_type<v0::Constant>(is_scalar);
+        half.scale1 = wrap_type<v0::Constant>(is_scalar);
+        auto product0 = wrap_type<v1::Multiply>({pair_element(0), half.table0});
+        auto product1 = wrap_type<v1::Multiply>({pair_element(1), half.table1});
+        auto term0 = optional<v1::Multiply>({product0, half.scale0});
+        auto term1 = optional<v1::Multiply>({product1, half.scale1});
+        half.x0_minus_x1 = wrap_type<v1::Subtract>({term0, term1});
+        half.x1_minus_x0 = wrap_type<v1::Subtract>({term1, term0});
+        half.root = half.x0_minus_x1 | half.x1_minus_x0 | wrap_type<v1::Add>({term0, term1});
+        return half;
+    };
+    auto y0 = make_half();
+    auto y1 = make_half();
+
+    const auto unsqueezed = shape_matches("[batch, num_heads, seq_len, half_size, 1]");
+    auto y0_unsqueezed = wrap_type<v0::Unsqueeze, v1::Reshape>({y0.root, any_input()}, unsqueezed);
+    auto y1_unsqueezed = wrap_type<v0::Unsqueeze, v1::Reshape>({y1.root, any_input()}, unsqueezed);
+    auto concat = wrap_type<v0::Concat>({y0_unsqueezed, y1_unsqueezed},
+                                        shape_matches("[batch, num_heads, seq_len, half_size, 2]"));
+    // scalar factor on the output, folded into the tables
+    auto output_scale = wrap_type<v0::Constant>(is_scalar);
+    auto scaled = optional<v1::Multiply>({concat, output_scale});
+    auto result =
+        wrap_type<v1::Reshape>({scaled, any_input()}, shape_matches("[batch, num_heads, seq_len, head_size]"));
+    const auto matcher = std::make_shared<Matcher>(result, "RoPEFusionInterleavedGather");
+
+    // RoPEs sharing the source tables share the new tables as well
+    using CoefficientKey = decltype(std::declval<InterleavedCoefficient>().key());
+    std::map<std::array<CoefficientKey, 4>, std::pair<Output<Node>, Output<Node>>> tables_cache;
+
+    bool fused = false;
+    for (const auto& root : model->get_ordered_ops()) {
+        if (!ov::is_type<v1::Reshape>(root) || !matcher->match(root->output(0))) {
+            continue;
+        }
+        const auto& pattern_map = matcher->get_pattern_value_map();
+        const auto& x_val = pattern_map.at(x);
+
+        // {coefficient of x0, coefficient of x1} of a half
+        auto coefficients = [&](const Half& half) {
+            auto coefficient =
+                [&](const std::shared_ptr<Node>& table, const std::shared_ptr<Node>& scale, bool negative) {
+                    InterleavedCoefficient c;
+                    c.table = pattern_map.at(table);
+                    if (pattern_map.count(scale)) {
+                        c.scale = pattern_map.at(scale);
+                    }
+                    if (pattern_map.count(output_scale)) {
+                        c.output_scale = pattern_map.at(output_scale);
+                    }
+                    c.negative = negative;
+                    return c;
+                };
+            return std::make_pair(coefficient(half.table0, half.scale0, pattern_map.count(half.x1_minus_x0) > 0),
+                                  coefficient(half.table1, half.scale1, pattern_map.count(half.x0_minus_x1) > 0));
+        };
+        auto [a0, a1] = coefficients(y0);
+        auto [b0, b1] = coefficients(y1);
+        // cos = interleave(A0, B1), sin = interleave(-A1, B0)
+        a1.negative = !a1.negative;
+
+        // tables are broadcast to x, and the interleaved ones are concatenated. RoPE kernels index cos and sin
+        // with the same offsets, so all four tables must have the same shape.
+        const auto& table_shape = a0.table.get_partial_shape();
+        if (!broadcastable_to(table_shape, x_val.get_partial_shape()) || a1.table.get_partial_shape() != table_shape ||
+            b0.table.get_partial_shape() != table_shape || b1.table.get_partial_shape() != table_shape) {
+            continue;
+        }
+
+        const std::array<CoefficientKey, 4> key{a0.key(), b1.key(), a1.key(), b0.key()};
+        auto cached = tables_cache.find(key);
+        if (cached == tables_cache.end()) {
+            NodeRegistry rg;
+            auto cos = interleave_tables(rg, a0.build(rg), b1.build(rg));
+            auto sin = interleave_tables(rg, a1.build(rg), b0.build(rg));
+            NodeVector sources;
+            for (const auto* c : {&a0, &b1, &a1, &b0}) {
+                sources.push_back(c->table.get_node_shared_ptr());
+            }
+            ov::copy_runtime_info(sources, rg.get());
+            cached = tables_cache.emplace(key, std::make_pair(cos, sin)).first;
+        }
+        const auto& [cos, sin] = cached->second;
+
+        const auto& symbols = matcher->get_symbols();
+        ov::op::internal::RoPE::Config config;
+        config.head_cnt = static_cast<size_t>(symbols.at("num_heads").i());
+        config.head_size = static_cast<size_t>(symbols.at("head_size").i());
+        config.rotary_ndims = config.head_size;
+        config.cos_sin_ndims = config.head_size;
+        config.is_interleaved = true;
+        config.output_trans0213 = false;
+        auto rope = std::make_shared<ov::op::internal::RoPE>(OutputVector{x_val, cos, sin}, config);
+
+        const std::array<std::shared_ptr<Node>, 5> inputs{x, y0.table0, y0.table1, y1.table0, y1.table1};
+        NodeVector matched_nodes;
+        for (const auto& [label, value] : pattern_map) {
+            const auto node = value.get_node_shared_ptr();
+            if (!ov::is_type<v0::Constant>(node) && std::find(inputs.begin(), inputs.end(), label) == inputs.end()) {
+                matched_nodes.push_back(node);
+            }
+        }
+        rope->set_friendly_name(root->get_friendly_name());
+        ov::copy_runtime_info(matched_nodes, rope);
+        ov::replace_node(root, rope);
+        fused = true;
+    }
+    return fused;
 }
 
 }  // namespace ov::pass

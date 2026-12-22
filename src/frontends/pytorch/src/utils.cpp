@@ -4,6 +4,8 @@
 
 #include "utils.hpp"
 
+#include <numeric>
+
 #include "op_table.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
@@ -12,12 +14,17 @@
 #include "openvino/frontend/sequence_mark.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/ceiling.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert_promote_types.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/floor.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gather_nd.hpp"
+#include "openvino/op/greater_eq.hpp"
+#include "openvino/op/less.hpp"
+#include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_not.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
@@ -25,6 +32,8 @@
 #include "openvino/op/mod.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/non_zero.hpp"
+#include "openvino/op/pad.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_prod.hpp"
@@ -44,9 +53,7 @@
 #include "pt_framework_node.hpp"
 #include "translate_session.hpp"
 
-namespace ov {
-namespace frontend {
-namespace pytorch {
+namespace ov::frontend::pytorch {
 
 using namespace ov::op;
 
@@ -258,8 +265,8 @@ Output<Node> normalize_axis(const NodeContext& context, const Output<Node>& axis
             Output<Node> res = axis_const;
             if (axis_const->get_shape() == Shape({}) && rank.get_partial_shape() == PartialShape({1})) {
                 // Unsqueeze scalar const if rank is 1d
-                auto zero = v0::Constant::create(element::i32, Shape{}, {0});
-                res = std::make_shared<v0::Unsqueeze>(res, zero);
+                auto zero = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+                res = context.mark_node(std::make_shared<v0::Unsqueeze>(res, zero));
             }
             return res;
         }
@@ -330,10 +337,91 @@ Output<Node> apply_dtype(const NodeContext& context, size_t dtype_port, const Ou
     return input_tensor;
 };
 
+Output<Node> apply_optional_dtype(const NodeContext& context, size_t dtype_port, const Output<Node>& input_tensor) {
+    if (!context.input_is_none(dtype_port)) {
+        return apply_dtype(context, dtype_port, input_tensor);
+    }
+    if (context.has_attribute("dtype")) {
+        // Export passes the keyword-only dtype as an attribute already resolved to an OpenVINO type.
+        return context.mark_node(
+            std::make_shared<v0::Convert>(input_tensor, context.get_attribute<element::Type>("dtype")));
+    }
+    return input_tensor;
+};
+
 PadType convert_pad(const std::string& pt_pad) {
     FRONT_END_OP_CONVERSION_CHECK(TORCH_AUTO_PAD_TO_OV.count(pt_pad), "Unknown pad: ", pt_pad);
     return TORCH_AUTO_PAD_TO_OV.at(pt_pad);
 };
+
+Output<Node> flatten_list_element_for_concat(const Output<Node>& elem) {
+    // Shape-list elements mix ranks 0 and 1; reshape to 1-D, since Unsqueeze would make Concat reject them.
+    const auto minus_one = v0::Constant::create(element::i32, Shape{1}, {-1});
+    return std::make_shared<v1::Reshape>(elem, minus_one, false);
+}
+
+ConvPadConfig convert_conv_pad(const std::string& pt_pad,
+                               const Output<Node>& weight,
+                               const Strides& strides,
+                               const Strides& dilations) {
+    const auto pad_type = convert_pad(pt_pad);
+    const auto num_spatial = strides.size();
+    CoordinateDiff pads_begin(num_spatial, 0), pads_end(num_spatial, 0);
+    if (pad_type != PadType::SAME_UPPER) {
+        return {pad_type, pads_begin, pads_end};
+    }
+    const auto& kernel = weight.get_partial_shape();
+    if (kernel.rank().is_dynamic() || kernel.size() != num_spatial + 2 || dilations.size() != num_spatial ||
+        std::any_of(strides.begin(), strides.end(), [](size_t s) {
+            return s != 1;
+        })) {
+        return {pad_type, pads_begin, pads_end};
+    }
+    for (size_t i = 0; i < num_spatial; ++i) {
+        const auto& dim = kernel[i + 2];
+        if (dim.is_dynamic()) {
+            return {PadType::VALID, pads_begin, pads_end, true};
+        }
+        // Torch places the extra padding at the end, same as SAME_UPPER.
+        const auto total = static_cast<std::ptrdiff_t>(dilations[i] * (dim.get_length() - 1));
+        pads_begin[i] = total / 2;
+        pads_end[i] = total - pads_begin[i];
+    }
+    return {PadType::EXPLICIT, pads_begin, pads_end};
+}
+
+Output<Node> apply_dynamic_same_padding(const NodeContext& context,
+                                        const Output<Node>& input,
+                                        const Output<Node>& weight,
+                                        const Strides& dilations) {
+    const auto spatial_dims = dilations.size();
+    const auto weight_shape = context.mark_node(std::make_shared<v3::ShapeOf>(weight, element::i64));
+    const auto starts = v0::Constant::create(element::i64, Shape{1}, {2});
+    const auto stops = v0::Constant::create(element::i64, Shape{1}, {static_cast<int64_t>(2 + spatial_dims)});
+    const auto steps = v0::Constant::create(element::i64, Shape{1}, {1});
+    const auto kernel = context.mark_node(std::make_shared<v8::Slice>(weight_shape, starts, stops, steps));
+
+    std::vector<int64_t> ones(spatial_dims, 1);
+    std::vector<int64_t> divisors(spatial_dims, 2);
+    std::vector<int64_t> dilation_values(dilations.begin(), dilations.end());
+    const auto one = context.mark_node(v0::Constant::create(element::i64, Shape{spatial_dims}, ones));
+    const auto dilation = context.mark_node(v0::Constant::create(element::i64, Shape{spatial_dims}, dilation_values));
+    const auto kernel_minus_one = context.mark_node(std::make_shared<v1::Subtract>(kernel, one));
+    const auto effective_padding = context.mark_node(std::make_shared<v1::Multiply>(kernel_minus_one, dilation));
+    const auto divisor = context.mark_node(v0::Constant::create(element::i64, Shape{spatial_dims}, divisors));
+    const auto pads_begin_spatial = context.mark_node(std::make_shared<v1::Divide>(effective_padding, divisor, false));
+    const auto pads_end_spatial =
+        context.mark_node(std::make_shared<v1::Subtract>(effective_padding, pads_begin_spatial));
+
+    const auto no_padding = context.mark_node(v0::Constant::create(element::i64, Shape{2}, {0, 0}));
+    const auto pads_begin =
+        context.mark_node(std::make_shared<v0::Concat>(OutputVector{no_padding, pads_begin_spatial}, 0));
+    const auto pads_end =
+        context.mark_node(std::make_shared<v0::Concat>(OutputVector{no_padding, pads_end_spatial}, 0));
+    const auto pad_value =
+        context.mark_node(std::make_shared<v1::ConvertLike>(v0::Constant::create(element::f32, Shape{}, {0}), input));
+    return context.mark_node(std::make_shared<v12::Pad>(input, pads_begin, pads_end, pad_value, PadMode::CONSTANT));
+}
 
 Output<Node> concat_list_construct(const Output<Node>& input) {
     if (auto seq_mark = ov::as_type_ptr<SequenceMark>(input.get_node_shared_ptr())) {
@@ -572,6 +660,18 @@ bool is_python_scalar_input(const NodeContext& context, size_t index) {
     return context.get_input_type(index).is<type::PyScalar>();
 }
 
+std::string normalize_op_type(const std::string& op_type) {
+    constexpr std::string_view fx_prefix = "aten.";
+    if (op_type.compare(0, fx_prefix.size(), fx_prefix) != 0) {
+        return op_type;
+    }
+    const auto overload = op_type.find('.', fx_prefix.size());
+    if (overload == std::string::npos) {
+        return op_type;
+    }
+    return "aten::" + op_type.substr(fx_prefix.size(), overload - fx_prefix.size());
+}
+
 void align_eltwise_input_types(const NodeContext& context,
                                Output<Node>& lhs,
                                Output<Node>& rhs,
@@ -637,7 +737,7 @@ void align_output_types(const NodeContext& context, OutputVector& outputs) {
         if (dtype_any.is<element::Type>()) {
             auto dtype = dtype_any.as<element::Type>();
             if (dtype.is_static() && dtype != outputs[i].get_element_type()) {
-                outputs[i] = std::make_shared<v0::Convert>(outputs[i], dtype);
+                outputs[i] = context.mark_node(std::make_shared<v0::Convert>(outputs[i], dtype));
             }
         }
     }
@@ -657,6 +757,32 @@ Output<Node> get_input_with_floating_type(const NodeContext& context, size_t idx
     auto dummy_const = context.mark_node(v0::Constant::create(element::f32, Shape({}), {0.5}))->output(0);
     align_eltwise_input_types(context, x, dummy_const, false, true);
     return x;
+}
+
+element::Type get_input_element_type(const NodeContext& context, size_t idx) {
+    auto type = context.get_input(static_cast<int>(idx)).get_element_type();
+    if (type.is_dynamic()) {
+        type = context.get_input_from_visible_context(idx).get_element_type();
+    }
+    if (type.is_dynamic()) {
+        const auto decoded = simplified_type_interpret(context.get_input_type(idx));
+        if (decoded.is<element::Type>()) {
+            type = decoded.as<element::Type>();
+        }
+    }
+    return type;
+}
+
+Output<Node> trunc_toward_zero(const NodeContext& context, const Output<Node>& x) {
+    if (x.get_element_type().is_static() && x.get_element_type().is_integral_number()) {
+        return x;
+    }
+    auto zero = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+    zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero, x));
+    auto is_negative = context.mark_node(std::make_shared<v1::Less>(x, zero));
+    auto ceil = context.mark_node(std::make_shared<v0::Ceiling>(x));
+    auto floor = context.mark_node(std::make_shared<v0::Floor>(x));
+    return context.mark_node(std::make_shared<v1::Select>(is_negative, ceil, floor));
 }
 
 Output<Node> get_input_as_i32(const NodeContext& context, size_t idx) {
@@ -719,7 +845,6 @@ std::tuple<Output<Node>, Output<Node>> get_inputs_with_promoted_types(const Node
 std::deque<Output<Node>> get_list_as_outputs(const Output<Node>& start, bool unsqueeze_for_concat) {
     std::deque<Output<Node>> res;
     auto current_output = start;
-    const auto zero = v0::Constant::create(element::i32, Shape{}, {0});
 
     FRONT_END_OP_CONVERSION_CHECK(
         !ov::as_type_ptr<v5::Loop>(current_output.get_node_shared_ptr()),
@@ -729,7 +854,7 @@ std::deque<Output<Node>> get_list_as_outputs(const Output<Node>& start, bool uns
     if (auto seq_mark = ov::as_type_ptr<SequenceMark>(current_output.get_node_shared_ptr())) {
         for (auto& elem : seq_mark->get_sequence()) {
             if (unsqueeze_for_concat) {
-                elem = std::make_shared<v0::Unsqueeze>(elem, zero);
+                elem = flatten_list_element_for_concat(elem);
             }
             res.push_back(elem);
         }
@@ -748,7 +873,7 @@ std::deque<Output<Node>> get_list_as_outputs(const Output<Node>& start, bool uns
         if (op_type == "aten::append") {
             auto elem = fw_node->get_input_source_output(1);
             if (unsqueeze_for_concat) {
-                elem = std::make_shared<v0::Unsqueeze>(elem, zero);
+                elem = flatten_list_element_for_concat(elem);
             }
             res.push_front(elem);
         } else if (op_type == "aten::add") {
@@ -768,7 +893,7 @@ std::deque<Output<Node>> get_list_as_outputs(const Output<Node>& start, bool uns
         for (auto it = inputs.rbegin(); it != inputs.rend(); ++it) {
             auto elem = it->get_source_output();
             if (unsqueeze_for_concat) {
-                elem = std::make_shared<v0::Unsqueeze>(elem, zero);
+                elem = flatten_list_element_for_concat(elem);
             }
             res.push_front(elem);
         }
@@ -1011,6 +1136,35 @@ OutputVector build_static_max_pool(ov::pass::NodeRegistry& rg,
     }
 }
 
+OutputVector build_meshgrid(ov::pass::NodeRegistry& rg, OutputVector inputs, const std::string& indexing) {
+    const bool xy = indexing == "xy" && inputs.size() >= 2;
+    if (xy) {
+        std::swap(inputs[0], inputs[1]);
+    }
+    NodeVector cat_shapes;
+    NodeVector reshapes;
+    auto const_neg_1 = v0::Constant::create(element::i32, Shape{1}, {-1});
+    auto const_1 = v0::Constant::create(element::i32, Shape{1}, {1});
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        auto reshaped_input = rg.make<v1::Reshape>(inputs[i], const_neg_1, false);
+        auto shape = rg.make<v3::ShapeOf>(reshaped_input, element::i32);
+        cat_shapes.push_back(shape);
+        NodeVector cat_inputs(inputs.size(), const_1);
+        cat_inputs[i] = shape;
+        auto input_cat = rg.make<v0::Concat>(cat_inputs, 0);
+        reshapes.push_back(rg.make<v1::Reshape>(reshaped_input, input_cat, false));
+    }
+    auto cat = rg.make<v0::Concat>(cat_shapes, 0);
+    OutputVector outputs;
+    for (const auto& reshape : reshapes) {
+        outputs.push_back(rg.make<v3::Broadcast>(reshape, cat, ov::op::BroadcastType::BIDIRECTIONAL));
+    }
+    if (xy) {
+        std::swap(outputs[0], outputs[1]);
+    }
+    return outputs;
+}
+
 Output<Node> flatten(ov::pass::NodeRegistry& rg, const Output<Node>& value, size_t axis) {
     // First dimension of output tensor is the product of [d_0, ... d_{axis-1}] dimensions of
     // input tensor. The last dimension is the product of the rest of input tensor dimensions:
@@ -1132,6 +1286,47 @@ bool index_tensor_on_list(ov::pass::NodeRegistry& rg,
     auto input_shape = rg.make<v3::ShapeOf>(data, element::i32);
     auto zero = rg.make<v0::Constant>(element::i32, Shape{}, 0);
     auto input_dims = rg.make<v1::Split>(input_shape, zero, rank.get_length());
+    const auto first_advanced_axis = advanced_ids.front();
+    const bool trailing_integer_indices = advanced_ids.back() == static_cast<size_t>(rank.get_length() - 1) &&
+                                          advanced_ids.size() == rank.get_length() - first_advanced_axis &&
+                                          std::none_of(is_masked_bool.begin(), is_masked_bool.end(), [](bool masked) {
+                                              return masked;
+                                          });
+    if (trailing_integer_indices) {
+        // Gather selected spatial positions before materializing a dense transpose.
+        Output<Node> linear_index = zero;
+        Output<Node> valid_indices = rg.make<v0::Constant>(element::boolean, Shape{}, true);
+        for (auto axis : advanced_ids) {
+            auto index = rg.make<v0::Convert>(masked_indices[axis], element::i32);
+            const auto dimension = rg.make<v0::Squeeze>(input_dims->output(axis), zero);
+            const auto negative = rg.make<v1::Less>(index, zero);
+            const auto normalized = rg.make<v1::Select>(negative, rg.make<v1::Add>(index, dimension), index);
+            const auto valid_axis = rg.make<v1::LogicalAnd>(rg.make<v1::GreaterEqual>(normalized, zero),
+                                                            rg.make<v1::Less>(normalized, dimension));
+            valid_indices = rg.make<v1::LogicalAnd>(valid_indices, valid_axis);
+            linear_index = rg.make<v1::Add>(rg.make<v1::Multiply>(linear_index, dimension), normalized);
+        }
+        linear_index = rg.make<v1::Select>(valid_indices, linear_index, zero);
+        auto first_axis = rg.make<v0::Constant>(element::i32, Shape{1}, first_advanced_axis);
+        auto start = rg.make<v0::Constant>(element::i32, Shape{1}, 0);
+        auto step = rg.make<v0::Constant>(element::i32, Shape{1}, 1);
+        auto prefix_shape = rg.make<v8::Slice>(input_shape, start, first_axis, step);
+        auto minus_one = rg.make<v0::Constant>(element::i32, Shape{1}, -1);
+        auto flat_shape = rg.make<v0::Concat>(OutputVector{prefix_shape, minus_one}, 0);
+        auto flattened = rg.make<v1::Reshape>(data, flat_shape, false);
+        auto gather_axis = rg.make<v0::Constant>(element::i32, Shape{}, first_advanced_axis);
+        const auto gathered = rg.make<v8::Gather>(flattened, linear_index, gather_axis);
+        if (first_advanced_axis > 0) {
+            std::vector<int32_t> axes(first_advanced_axis);
+            std::iota(axes.begin(), axes.end(), 0);
+            const auto prefix_axes = rg.make<v0::Constant>(element::i32, Shape{axes.size()}, axes);
+            valid_indices = rg.make<v0::Unsqueeze>(valid_indices, prefix_axes);
+        }
+        const auto output_zero = rg.make<v1::ConvertLike>(zero, data);
+        new_output = rg.make<v1::Select>(valid_indices, gathered, output_zero);
+        use_input_as_output = false;
+        return true;
+    }
     std::vector<size_t> non_used_dims;
     for (auto i = 0; i < rank.get_length(); i++) {
         if (std::find(advanced_ids.begin(), advanced_ids.end(), i) == advanced_ids.end()) {
@@ -1153,6 +1348,11 @@ bool index_tensor_on_list(ov::pass::NodeRegistry& rg,
         auto adv_index = rg.make<v1::Multiply>(m_idx, multiplier);
         cum_adv_index = rg.make<v1::Add>(cum_adv_index, adv_index);
         multiplier = rg.make<v1::Multiply>(multiplier, input_dims->output(input_id));
+    }
+    if (adv_idx_count > 1 && std::all_of(advanced_ids.begin(), advanced_ids.end(), [&](size_t id) {
+            return masked_indices[id].get_partial_shape().rank() == 0;
+        })) {
+        cum_adv_index = rg.make<v0::Squeeze>(cum_adv_index, zero);
     }
     std::shared_ptr<Node> gather = rg.make<v8::Gather>(flatten_input, cum_adv_index, zero);
     OutputVector concat_dims;
@@ -1250,6 +1450,35 @@ OutputVector wrap_complex(const NodeContext& context,
     return results;
 }
 
-}  // namespace pytorch
-}  // namespace frontend
-}  // namespace ov
+std::shared_ptr<ov::op::v0::Parameter> make_tagged_parameter(const NodeContext& context,
+                                                             const std::string& tag,
+                                                             const element::Type& et,
+                                                             const PartialShape& ps) {
+    auto param = std::make_shared<v0::Parameter>(et, ps);
+    param->set_friendly_name(tag);
+    param->output(0).set_names({tag});
+    // Register so the final Model::check_all_parameters_registered passes.
+    context.add_external_parameter(param);
+    return param;
+}
+
+std::shared_ptr<ov::op::v0::Parameter> get_or_make_shared_pa_param(const NodeContext& context,
+                                                                   const std::string& tag,
+                                                                   const element::Type& et,
+                                                                   const PartialShape& ps) {
+    auto* session = context.get_session();
+    if (session) {
+        const auto& shared_params = session->get_vllm_paged_attention_state().shared_params;
+        auto it = shared_params.find(tag);
+        if (it != shared_params.end()) {
+            return it->second;
+        }
+    }
+    auto param = make_tagged_parameter(context, tag, et, ps);
+    if (session) {
+        session->get_vllm_paged_attention_state().shared_params[tag] = param;
+    }
+    return param;
+}
+
+}  // namespace ov::frontend::pytorch

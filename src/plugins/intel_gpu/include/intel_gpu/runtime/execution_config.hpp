@@ -34,6 +34,10 @@ struct ExecutionConfig : public ov::PluginConfig {
     using ov::PluginConfig::finalize;
 
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
+    void apply_weightless_options();
+
+    // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.
+    bool visit_attributes(ov::AttributeVisitor& visitor);
 
 protected:
     void finalize_impl(const IRemoteContext* context) override;

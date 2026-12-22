@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "openvino/openvino.hpp"
@@ -19,6 +20,9 @@ namespace npuw {
 namespace patterns {
 namespace opt {
 
+// Embeddings narrower than this are not worth moving to the host gather
+constexpr std::size_t MIN_HOST_GATHER_HIDDEN_SIZE = 2048;
+
 struct Context {
     std::string pmm_dims;
     bool is_spatial = false;
@@ -29,12 +33,22 @@ struct Context {
     using NPtr = std::shared_ptr<ov::Node>;
     using CPtr = std::shared_ptr<ov::op::v0::Constant>;
 
+    // Parameters [0, param_base_idx) of model are function inputs, not closures.
+    // Passes must not change them.
+    const std::shared_ptr<const ov::Model> model;
+    const std::size_t param_base_idx;
+    Context(std::shared_ptr<const ov::Model> model, std::size_t param_base_idx);
+    bool is_closure(const PPtr& param) const;
+
     using Axes = std::vector<std::size_t>;
     std::map<PPtr, Axes> closures_to_permute;
     void permute(const PPtr& orig_param, const Axes& order);
 
     std::set<PPtr> closures_to_f16;
     void to_f16(const PPtr& orig_param);
+
+    std::map<PPtr, PPtr> closures_to_subtract_128;
+    PPtr subtract_128(const PPtr& orig_param);
 
     using O = ov::Output<ov::Node>;
     struct DQParMM {
@@ -198,6 +212,12 @@ public:
 
 // Tail vocab unpacks
 
+class ConvertDQVocab : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("npuw::patterns::opt::ConvertDQVocab");
+    explicit ConvertDQVocab(Context::Ref ctx);
+};
+
 class DQUnpackDictMatMulCWu : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("npuw::patterns::opt::DQUnpackDictMatMulCWu");
@@ -222,7 +242,6 @@ public:
     CompressDictMatMulf32(Context::Ref ctx);
 };
 
-// Tail vocab transformations
 class PreserveConstDictMatMulAsymm : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("npuw::patterns::opt::PreserveConstDictMatMulAsymm");
@@ -277,6 +296,7 @@ public:
 
 // UntangleConst
 void untangleConst(std::shared_ptr<ov::Model> model);
+void untangleWeightConverts(const std::shared_ptr<ov::Model>& model);
 
 }  // namespace opt
 }  // namespace patterns

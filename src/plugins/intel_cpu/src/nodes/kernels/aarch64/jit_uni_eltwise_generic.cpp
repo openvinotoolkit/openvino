@@ -414,6 +414,21 @@ void jit_uni_eltwise_generic<isa>::load_vector(const TReg& data,
 
     if (dst_prc != src_prc) {
         switch (dst_prc) {
+        case ov::element::i32:
+            switch (src_prc) {
+            case ov::element::f16:
+                fcvtl(data.s4, data.h4);
+                fcvtzs(data.s, data.s);
+                break;
+            case ov::element::i8:
+            case ov::element::u8:
+                // Byte inputs have already been widened to i32 above.
+                break;
+            default:
+                OPENVINO_THROW("src_prc " + src_prc.to_string() + " is not supported, dst_prc is " +
+                               dst_prc.to_string());
+            }
+            break;
         case ov::element::f32:
             switch (src_prc) {
             case ov::element::f16: {
@@ -489,6 +504,21 @@ void jit_uni_eltwise_generic<isa>::load_scalar(const SReg& data,
 
     if (dst_prc != src_prc) {
         switch (dst_prc) {
+        case ov::element::i32:
+            switch (src_prc) {
+            case ov::element::f16:
+                fcvt(Xbyak_aarch64::SReg(data.getIdx()), Xbyak_aarch64::HReg(data.getIdx()));
+                fcvtzs(data, data);
+                break;
+            case ov::element::i8:
+            case ov::element::u8:
+                // Byte inputs have already been widened to i32 above.
+                break;
+            default:
+                OPENVINO_THROW("src_prc " + src_prc.to_string() + " is not supported, dst_prc is " +
+                               dst_prc.to_string());
+            }
+            break;
         case ov::element::f32:
             switch (src_prc) {
             case ov::element::f16: {
@@ -522,8 +552,7 @@ void jit_uni_eltwise_generic<isa>::store_vector(const XReg& ptr,
                                                 const ov::element::Type& dst_prc,
                                                 const int32_t ptr_offset) {
     if (src_prc != dst_prc) {
-        switch (src_prc) {
-        case ov::element::f32: {
+        auto convert_from_f32_to_dst = [&]() {
             switch (dst_prc) {
             case ov::element::f16: {
                 fcvtn(data.h4, data.s4);
@@ -550,6 +579,18 @@ void jit_uni_eltwise_generic<isa>::store_vector(const XReg& ptr,
                                src_prc.to_string());
             }
             }
+        };
+
+        switch (src_prc) {
+        case ov::element::i32: {
+            scvtf(data.s, data.s);
+            if (dst_prc != ov::element::f32) {
+                convert_from_f32_to_dst();
+            }
+            break;
+        }
+        case ov::element::f32: {
+            convert_from_f32_to_dst();
             break;
         }
         default: {
@@ -597,8 +638,7 @@ void jit_uni_eltwise_generic<isa>::store_scalar(const XReg& ptr,
                                                 const ov::element::Type& dst_prc,
                                                 const int32_t ptr_offset) {
     if (src_prc != dst_prc) {
-        switch (src_prc) {
-        case ov::element::f32: {
+        auto convert_from_f32_to_dst = [&]() {
             switch (dst_prc) {
             case ov::element::f16: {
                 fcvt(Xbyak_aarch64::HReg(data.getIdx()), data);
@@ -627,6 +667,18 @@ void jit_uni_eltwise_generic<isa>::store_scalar(const XReg& ptr,
                                src_prc.to_string());
             }
             }
+        };
+
+        switch (src_prc) {
+        case ov::element::i32: {
+            scvtf(data, data);
+            if (dst_prc != ov::element::f32) {
+                convert_from_f32_to_dst();
+            }
+            break;
+        }
+        case ov::element::f32: {
+            convert_from_f32_to_dst();
             break;
         }
         default: {

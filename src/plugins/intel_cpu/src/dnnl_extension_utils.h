@@ -118,17 +118,20 @@ public:
 
     static bool find_implementation(dnnl::primitive_desc& desc, impl_desc_type impl_type);
     static dnnl_primitive_desc_t clone_primitive_desc(const_dnnl_primitive_desc_t cprim_desc);
+    static dnnl_primitive_attr_t clone_primitive_attr(const_dnnl_primitive_attr_t cattr);
     static dnnl_memory_desc_t clone_desc(const_dnnl_memory_desc_t cdesc);
     static const char* query_pd_info(const_dnnl_primitive_desc_t pd);
     static bool isUnarySupportedAsPostOp(Algorithm alg);
 
     /**
-     * @brief Computes weights string hash based on weights memory and requested descriptor
+     * @brief Computes a cache key for weights reordered between the given descriptors
      * @param memory Weights memory pointer
+     * @param srcDesc Effective descriptor used to interpret the source weights buffer
      * @param dstDesc descriptor defining weights representation after repacking
      * @return string hash
      */
     static std::string computeWeightsStringHash(const std::shared_ptr<const IMemory>& memory,
+                                                const std::shared_ptr<DnnlMemoryDesc>& srcDesc,
                                                 const std::shared_ptr<DnnlMemoryDesc>& dstDesc);
 };
 

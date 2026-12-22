@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include "common_test_utils/ov_test_utils.hpp"
+#include "npuw_transformations/detect_causal_mask.hpp"
 #include "openvino/op/ops.hpp"
 
 using namespace ov;
@@ -1189,6 +1191,108 @@ TEST(PropagateSliceTest, PropagateSliceThroughSDPA) {
     EXPECT_TRUE(is_type<v0::Parameter>(sdpa_node->input_value(1).get_node_shared_ptr()));
     EXPECT_TRUE(is_type<v0::Parameter>(sdpa_node->input_value(2).get_node_shared_ptr()));
 }
+
+class PropagateSliceDetectedMaskTest : public TransformationTestsF, public ::testing::WithParamInterface<int64_t> {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+        manager.register_pass<npuw::PropagateSliceUp>();
+        // Slice propagation creates nodes without fused names. Keep the fixture's rt_info check enabled.
+        manager.register_pass<ov::pass::InitNodeInfo>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        auto sliced =
+            as_type_ptr<v13::ScaledDotProductAttention>(model->get_results()[0]->get_input_node_shared_ptr(0));
+        ASSERT_NE(sliced, nullptr);
+        EXPECT_NE(sliced, original_sdpa);
+        EXPECT_EQ(sliced->get_friendly_name(), "sliced_attention");
+        EXPECT_EQ(sliced->get_input_shape(0), (Shape{1, 2, 1, 4}));
+        EXPECT_EQ(sliced->input_value(1), original_sdpa->input_value(1));
+        EXPECT_EQ(sliced->input_value(2), original_sdpa->input_value(2));
+        EXPECT_EQ(sliced->get_input_shape(3), (Shape{1, 1, 1, 24}));
+        EXPECT_EQ(npuw::find_propagated_original_query_length(sliced), std::optional<size_t>{8});
+        const auto annotation = sliced->get_rt_info().find(npuw::NPUW_SDPA_MASK_RT_KEY);
+        ASSERT_NE(annotation, sliced->get_rt_info().end());
+        EXPECT_EQ(annotation->second.as<int64_t>(), GetParam());
+    }
+
+    std::shared_ptr<v13::ScaledDotProductAttention> original_sdpa;
+};
+
+TEST_P(PropagateSliceDetectedMaskTest, PropagateSliceThroughSDPA_PreservesDetectedMask) {
+    const int64_t window = GetParam();
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 8, 4});
+        auto k = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 24, 4});
+        auto v = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 24, 4});
+        auto zero = v0::Constant::create(element::i64, Shape{}, {0});
+        auto one = v0::Constant::create(element::i64, Shape{}, {1});
+        auto end = v0::Constant::create(element::i64, Shape{}, {24});
+        auto columns = std::make_shared<v0::Unsqueeze>(std::make_shared<v4::Range>(zero, end, one, element::i64),
+                                                       v0::Constant::create(element::i64, Shape{3}, {0, 1, 2}));
+        auto rows = std::make_shared<v0::Unsqueeze>(
+            std::make_shared<v4::Range>(v0::Constant::create(element::i64, Shape{}, {16}), end, one, element::i64),
+            v0::Constant::create(element::i64, Shape{3}, {0, 1, 3}));
+        Output<Node> visible = std::make_shared<v1::LessEqual>(columns, rows);
+        if (window > 0) {
+            auto lower = std::make_shared<v1::Add>(rows, v0::Constant::create(element::i64, Shape{}, {-window}));
+            auto in_window = std::make_shared<v13::BitwiseAnd>(v0::Constant::create(element::boolean, Shape{}, {true}),
+                                                               std::make_shared<v1::Greater>(columns, lower));
+            visible = std::make_shared<v13::BitwiseAnd>(in_window, visible);
+        }
+        original_sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, visible, false);
+        original_sdpa->set_friendly_name("sliced_attention");
+        auto slice = make_slice(original_sdpa, 2, 7, 8);
+        slice->set_friendly_name("sliced_attention");
+        auto result = std::make_shared<v0::Result>(slice);
+        model = std::make_shared<Model>(ResultVector{result}, ParameterVector{q, k, v});
+        npuw::DetectAttentionMask().run_on_model(model);
+        ASSERT_EQ(original_sdpa->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), window);
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 8, 4});
+        auto k = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 24, 4});
+        auto v = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 24, 4});
+        auto sliced_q = make_slice(q, 2, 7, 8);
+        auto zero = v0::Constant::create(element::i64, Shape{}, {0});
+        auto one = v0::Constant::create(element::i64, Shape{}, {1});
+        auto end = v0::Constant::create(element::i64, Shape{}, {24});
+        auto columns = std::make_shared<v0::Unsqueeze>(std::make_shared<v4::Range>(zero, end, one, element::i64),
+                                                       v0::Constant::create(element::i64, Shape{3}, {0, 1, 2}));
+        auto rows = std::make_shared<v0::Unsqueeze>(
+            std::make_shared<v4::Range>(v0::Constant::create(element::i64, Shape{}, {16}), end, one, element::i64),
+            v0::Constant::create(element::i64, Shape{3}, {0, 1, 3}));
+        Output<Node> sliced_mask;
+        if (window > 0) {
+            auto lower = std::make_shared<v1::Add>(rows, v0::Constant::create(element::i64, Shape{}, {-window}));
+            auto in_window = std::make_shared<v13::BitwiseAnd>(v0::Constant::create(element::boolean, Shape{}, {true}),
+                                                               std::make_shared<v1::Greater>(columns, lower));
+            auto visible = std::make_shared<v13::BitwiseAnd>(in_window, std::make_shared<v1::LessEqual>(columns, rows));
+            // BitwiseAnd stops propagation; slice the complete sliding-window mask.
+            sliced_mask = make_slice(visible, 2, 7, 8);
+        } else {
+            // LessEqual propagates the slice to rows; columns broadcast on the query axis.
+            sliced_mask = std::make_shared<v1::LessEqual>(columns, make_slice(rows, 2, 7, 8));
+        }
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(sliced_q, k, v, sliced_mask, false);
+        sdpa->set_friendly_name("sliced_attention");
+        sdpa->get_rt_info()[npuw::NPUW_SDPA_MASK_RT_KEY] = window;
+        sdpa->get_rt_info()[npuw::NPUW_ORIGINAL_QUERY_LENGTH_RT_KEY] = size_t{8};
+        model_ref = std::make_shared<Model>(ResultVector{std::make_shared<v0::Result>(sdpa)}, ParameterVector{q, k, v});
+        ov::pass::InitNodeInfo().run_on_model(model_ref);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(PropagateSlice,
+                         PropagateSliceDetectedMaskTest,
+                         ::testing::Values(int64_t{-1}, int64_t{4}),
+                         [](const ::testing::TestParamInfo<int64_t>& info) {
+                             return info.param < 0 ? "Causal" : "SlidingWindow4";
+                         });
 
 // Regression test: a mask with a DIFFERENT rank than the SDPA output (e.g. [B,Sq,Sk] vs a
 // 4-D [B,H,Sq,D] output) must block propagation entirely rather than mapping the sequence

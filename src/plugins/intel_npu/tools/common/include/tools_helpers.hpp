@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#pragma once
+
 #include <algorithm>
 #include <cstdlib>
+#include <iostream>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "openvino/openvino.hpp"
@@ -18,7 +22,9 @@ struct InputInfo {
 };
 using InputsInfo = std::map<std::string, InputInfo>;
 
-std::string parameterNameToTensorName(std::string& name, std::vector<ov::Output<ov::Node>>& inputs_info) {
+// NodeType is either ov::Node (ov::Model::inputs()) or const ov::Node (ov::CompiledModel::inputs()).
+template <typename NodeType>
+std::string parameterNameToTensorName(const std::string& name, const std::vector<ov::Output<NodeType>>& inputs_info) {
     // Looking for a tensor name match
     for (const auto& port : inputs_info) {
         if (port.get_names().count(name) > 0) {
@@ -35,8 +41,9 @@ std::string parameterNameToTensorName(std::string& name, std::vector<ov::Output<
                              "\" is not found neither in tensor names nor in nodes names.");
 }
 
-std::map<std::string, std::vector<std::string>> parseInputParameters(std::string& parameter_string,
-                                                                     std::vector<ov::Output<ov::Node>>& input_info) {
+template <typename NodeType>
+std::map<std::string, std::vector<std::string>> parseInputParameters(const std::string& parameter_string,
+                                                                     const std::vector<ov::Output<NodeType>>& input_info) {
     // Parse parameter string like "input0[value0],input1[value1]" or "[value]" (applied to all
     // inputs)
     std::map<std::string, std::vector<std::string>> return_value;
@@ -52,7 +59,7 @@ std::map<std::string, std::vector<std::string>> parseInputParameters(std::string
         if (!input_name.empty()) {
             return_value[parameterNameToTensorName(input_name, input_info)].push_back(std::move(input_value));
         } else {
-            for (auto& item : input_info) {
+            for (const auto& item : input_info) {
                 return_value[item.get_any_name()].push_back(input_value);
             }
         }
@@ -73,7 +80,7 @@ std::map<std::string, std::vector<std::string>> parseInputParameters(std::string
     return return_value;
 }
 
-bool hasOtherDynamicDims(const ov::PartialShape& shape, const ov::Layout& layout) {
+inline bool hasOtherDynamicDims(const ov::PartialShape& shape, const ov::Layout& layout) {
     auto batch_idx = ov::layout::batch_idx(layout);
 
     for (size_t dim_idx = 0; dim_idx < shape.size(); dim_idx++) {
@@ -103,7 +110,7 @@ bool hasOtherDynamicDims(const ov::PartialShape& shape, const ov::Layout& layout
  *
  * @throws std::logic_error If the model's rank or shape is dynamic and not supported by NPU.
  */
-void boundDynamicShape(std::shared_ptr<ov::Model>& model, bool shapeOrBatchGiven = true) {
+inline void boundDynamicShape(std::shared_ptr<ov::Model>& model, bool shapeOrBatchGiven = true) {
     std::cout << "Checking model for dynamism..." << std::endl;
     for (auto&& item : model->get_parameters()) {
         auto shape = item->get_partial_shape();
@@ -164,12 +171,12 @@ void boundDynamicShape(std::shared_ptr<ov::Model>& model, bool shapeOrBatchGiven
  *                          the shape string contains multiple shapes for one input, or if the
  *                          model's shape is dynamic and not supported by the device.
  */
-void reshape(ov::OutputVector inputsInfo,
-             InputsInfo& infoMap,
-             std::shared_ptr<ov::Model>& model,
-             std::string& shapeString,
-             int overrideModelBatchSize,
-             std::string_view device) {
+inline void reshape(ov::OutputVector inputsInfo,
+                    InputsInfo& infoMap,
+                    std::shared_ptr<ov::Model>& model,
+                    std::string& shapeString,
+                    int overrideModelBatchSize,
+                    std::string_view device) {
     std::vector<InputsInfo> infoMaps;
 
     // shape and override_model_batch_size cannot be specificed together
@@ -241,7 +248,21 @@ void reshape(ov::OutputVector inputsInfo,
     }
 }
 
-void printInputAndOutputsInfoShort(const ov::Model& network) {
+/**
+ * @brief Builds the pre-/post-processing and then reshapes the resulting model, so that shapeString is interpreted
+ * in the user (tensor) layout rather than in the original model layout.
+ */
+inline std::shared_ptr<ov::Model> buildPreprocessingAndReshape(ov::preprocess::PrePostProcessor& ppp,
+                                                               std::string& shapeString,
+                                                               int overrideModelBatchSize,
+                                                               std::string_view device) {
+    auto model = ppp.build();
+    InputsInfo infoMap;
+    reshape(model->inputs(), infoMap, model, shapeString, overrideModelBatchSize, device);
+    return model;
+}
+
+inline void printInputAndOutputsInfoShort(const ov::Model& network) {
     std::cout << "Network inputs:" << std::endl;
     for (auto&& param : network.get_parameters()) {
         auto l = param->get_layout();

@@ -24,11 +24,17 @@ inline size_t get_target_seq_len_block_size() {
     return block_size;
 }
 
+// The finalization stage keeps one value per key partition in local memory
+inline size_t get_max_partitions_num() {
+    constexpr size_t max_partitions_num = 128;
+    return max_partitions_num;
+}
+
 inline size_t get_sg_number_scale_factor(const device_info& info, size_t head_size, size_t kernel_type) {
     constexpr size_t subgroup_size = 16;
     const size_t optimal_scale_factor = 2;
     if (kernel_type == SDPAStage::MULTI_TOKENS) {
-        if (head_size % subgroup_size == 0 && head_size * optimal_scale_factor <= info.max_work_group_size) {
+        if ((head_size % subgroup_size == 0) && (head_size * optimal_scale_factor <= info.max_work_group_size)) {
             return optimal_scale_factor;
         }
     } else if (kernel_type == SDPAStage::SINGLE_TOKEN) {
@@ -95,10 +101,16 @@ public:
 
 class SDPAOptGeneratorFinalization : public SDPAOptGeneratorBase {
 public:
-    explicit SDPAOptGeneratorFinalization(bool indirect) : SDPAOptGeneratorBase("sdpa_opt", "_finalization", false) {}
+    // ocl_decode_split: combines the key partitions of the sdpa_ocl single-token stage (SDPAOclGenerator::decode_partitions()).
+    explicit SDPAOptGeneratorFinalization(bool indirect, bool ocl_decode_split = false)
+        : SDPAOptGeneratorBase("sdpa_opt", "_finalization", false),
+          m_ocl_decode_split(ocl_decode_split) {}
     [[nodiscard]] Arguments get_arguments_desc(const kernel_impl_params& params) const override;
     [[nodiscard]] JitConstants get_jit_constants(const kernel_impl_params& params) const override;
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override;
+
+private:
+    bool m_ocl_decode_split;
 };
 
 }  // namespace ov::intel_gpu::ocl

@@ -11,10 +11,7 @@
 #include "translate_session.hpp"
 #include "utils.hpp"
 
-namespace ov {
-namespace frontend {
-namespace pytorch {
-namespace op {
+namespace ov::frontend::pytorch::op {
 
 using namespace ov::op;
 
@@ -31,19 +28,19 @@ void align_result_types(const NodeContext& context, std::shared_ptr<v0::Result> 
     element::Type merged_type;
     if (element::Type::merge(merged_type, r1_type, r2_type)) {
         if (r1_type != merged_type) {
-            auto convert1 = std::make_shared<v0::Convert>(r1_tensor, merged_type);
+            auto convert1 = context.mark_node(std::make_shared<v0::Convert>(r1_tensor, merged_type));
             r1->set_argument(0, convert1);
         }
         if (r2_type != merged_type) {
-            auto convert2 = std::make_shared<v0::Convert>(r2_tensor, merged_type);
+            auto convert2 = context.mark_node(std::make_shared<v0::Convert>(r2_tensor, merged_type));
             r2->set_argument(0, convert2);
         }
     } else {
         if (r1_type.bitwidth() >= r2_type.bitwidth()) {
-            auto convert = std::make_shared<v0::Convert>(r2_tensor, r1_type);
+            auto convert = context.mark_node(std::make_shared<v0::Convert>(r2_tensor, r1_type));
             r2->set_argument(0, convert);
         } else {
-            auto convert = std::make_shared<v0::Convert>(r1_tensor, r2_type);
+            auto convert = context.mark_node(std::make_shared<v0::Convert>(r1_tensor, r2_type));
             r1->set_argument(0, convert);
         }
     }
@@ -311,7 +308,4 @@ OutputVector translate_cond_fx(const NodeContext& context) {
     return {make_list_construct(res)};
 }
 
-}  // namespace op
-}  // namespace pytorch
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::pytorch::op
