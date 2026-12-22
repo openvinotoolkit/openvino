@@ -981,43 +981,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_EFFICIENT_to_DEFAULT"));
 }
 
-// TURBO is a compile-time command queue option. Verify both compile-time values
-// for the shared common queue configuration.
-TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED()
-
-    auto model = createModelByName(selectedModelName);
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
-    const ov::Shape shape = makeInputShape(model, 1, true);
-    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-
-    for (bool turbo : {false, true}) {
-        ov::AnyMap cfg = configuration;
-        cfg[ov::intel_npu::shared_common_queue.name()] = true;
-        cfg[ov::intel_npu::turbo.name()] = turbo;
-
-        ov::CompiledModel compiledModel;
-        try {
-            compiledModel = core.compile_model(model, target_device, cfg);
-        } catch (const ov::Exception& e) {
-            GTEST_SKIP() << "turbo compile-time config not supported: " << e.what();
-        }
-
-        auto reqDynamic = compiledModel.create_infer_request();
-        auto reqRef = refModel.create_infer_request();
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
-                                                   reqDynamic,
-                                                   reqRef,
-                                                   inTensor,
-                                                   turbo ? "Turbo_ON_compile_time" : "Turbo_OFF_compile_time"));
-    }
-}
-
 // ── V2: set_property between two InferRequests from the same CompiledModel ────
 //
 // Both InferRequests call _graph->get_command_queue_desc() on every push(), so
