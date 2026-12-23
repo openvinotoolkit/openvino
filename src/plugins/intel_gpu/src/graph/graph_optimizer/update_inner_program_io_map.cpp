@@ -10,7 +10,7 @@
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/condition.hpp"
 #include "intel_gpu/primitives/loop.hpp"
-#include "intel_gpu/runtime/engine.hpp"
+#include "intel_gpu/primitives/primitive.hpp"
 #include "loop_inst.h"
 #include "pass_manager.h"
 #include "program_node.h"

@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
-#include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/utils.hpp"
 #include "ov_ops/vl_sdpa.hpp"
 #include "primitive.hpp"
