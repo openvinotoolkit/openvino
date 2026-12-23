@@ -21,12 +21,6 @@
 #include "vcl_profiling_decoder.hpp"
 
 namespace intel_npu {
-CompilerAdapterFactory::CompilerAdapterFactory(const ov::SoPtr<IEngineBackend>& engineBackend,
-                                               const VCLFunctionTableProvider& vclFunctionsProvider,
-                                               const std::shared_ptr<OptionSupportCache>& optionSupportCache)
-    : _engineBackend(engineBackend),
-      _vclFunctionsProvider(vclFunctionsProvider),
-      _optionSupportCache(optionSupportCache) {}
 
 namespace {
 
@@ -50,6 +44,13 @@ bool isSupportedByPluginCompiler(const IDevice::DeviceProperties& deviceProperti
 }
 
 }  // namespace
+
+CompilerAdapterFactory::CompilerAdapterFactory(const ov::SoPtr<IEngineBackend>& engineBackend,
+                                               const VCLFunctionTableProvider& vclFunctionsProvider,
+                                               const std::shared_ptr<OptionSupportCache>& optionSupportCache)
+    : _engineBackend(engineBackend),
+      _vclFunctionsProvider(vclFunctionsProvider),
+      _optionSupportCache(optionSupportCache) {}
 
 std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(
     ov::intel_npu::CompilerType& compilerType,
