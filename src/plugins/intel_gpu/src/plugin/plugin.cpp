@@ -267,6 +267,7 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
         candidate = model->clone();
         ov::pass::Manager manager;
         manager.register_pass<FuseGGUFMoEShared>();
+        manager.register_pass<FuseGGUFMoERouted>();
         manager.run_passes(candidate);
         eligible = can_execute_native_gguf_weights(*candidate, true, true);
         trace_weights("after fusion", *candidate, eligible);

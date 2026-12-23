@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "openvino/core/parallel.hpp"
@@ -357,7 +358,8 @@ int moe_sg_decode_code(const ov::element::Type& t) {
 // N-grouped byte-transpose of one Q4_K/Q5_K/Q6_K GGUF weight Constant (routed [E, N, K] or shared
 // [N, K]) into the SG layout. Returns nullptr if the Constant cannot be packed (N not a multiple of
 // kSgOPG, or K not a whole number of 256-element blocks).
-std::shared_ptr<ov::op::v0::Constant> pack_moe_weight_sg(const std::shared_ptr<ov::op::v0::Constant>& w_const) {
+std::shared_ptr<ov::op::v0::Constant> pack_moe_weight_sg(const std::shared_ptr<ov::op::v0::Constant>& w_const,
+                                                        std::optional<size_t> half = std::nullopt) {
     if (w_const->get_rt_info().count(kPackedMoEWeights)) {
         return nullptr;
     }
@@ -366,7 +368,12 @@ std::shared_ptr<ov::op::v0::Constant> pack_moe_weight_sg(const std::shared_ptr<o
     if (code == 0) {
         return nullptr;
     }
-    const auto& shape = w_const->get_shape();
+    auto shape = w_const->get_shape();
+    if (half) {
+        if (*half > 1 || shape.size() != 3 || shape[1] % 2 != 0)
+            return nullptr;
+        shape[1] /= 2;
+    }
     size_t E, N, K;
     if (shape.size() == 3) {
         E = shape[0];
@@ -381,26 +388,30 @@ std::shared_ptr<ov::op::v0::Constant> pack_moe_weight_sg(const std::shared_ptr<o
     }
 
     constexpr size_t kBlockElem = 256;  // Q4_K/Q5_K/Q6_K all use a 256-element super-block.
-    if (K % kBlockElem != 0 || N % kSgOPG != 0) {
+    if (!E || !N || !K || K % kBlockElem != 0 || N % kSgOPG != 0) {
         return nullptr;
     }
     const size_t nprow = K / kBlockElem;
-    const size_t expert_bytes = w_const->get_byte_size() / std::max<size_t>(E, 1);
-    const size_t total_bytes = w_const->get_byte_size();
-    if (total_bytes != E * expert_bytes) {
+    const size_t source_bytes = w_const->get_byte_size();
+    const size_t parts = half ? 2 : 1;
+    if (source_bytes % E != 0 || (source_bytes / E) % parts != 0) {
         return nullptr;
     }
+    const size_t source_stride = source_bytes / E;
+    const size_t expert_bytes = source_stride / parts;
+    const size_t source_offset = half.value_or(0) * expert_bytes;
+    const size_t total_bytes = E * expert_bytes;
 
     const auto* src = static_cast<const uint8_t*>(w_const->get_data_ptr());
     auto dst_buf = std::make_shared<ov::AlignedBuffer>(total_bytes, 64);
     auto* dst = reinterpret_cast<uint8_t*>(dst_buf->data());
 
     ov::parallel_for(E, [&](size_t e) {
-        pack_expert_sg(code, src + e * expert_bytes, dst + e * expert_bytes, N, nprow);
+        pack_expert_sg(code, src + e * source_stride + source_offset, dst + e * expert_bytes, N, nprow);
     });
 
     auto packed = std::make_shared<ov::op::v0::Constant>(wt, shape, dst_buf);
-    packed->set_friendly_name(w_const->get_friendly_name());
+    packed->set_friendly_name(w_const->get_friendly_name() + (half ? (*half ? "/up" : "/gate") : ""));
     copy_packed_weight_info(w_const, packed);
     return packed;
 }
@@ -536,10 +547,27 @@ std::shared_ptr<GatherMM> routed_projection(const NodePtr& consumer, size_t inde
     return literals(transpose, 1, {1, 0, 2}) ? input_op<GatherMM>(transpose) : nullptr;
 }
 
-bool fuse_gguf_shared(const NodePtr& root) {
+std::shared_ptr<Constant> pack_shared_weight(const std::shared_ptr<Constant>& weight) {
+    const auto& shape = weight->get_shape();
+    auto buffer = std::make_shared<ov::AlignedBuffer>(weight->get_byte_size(), 64);
+    pack_shared_q8_0_sg(static_cast<const uint8_t*>(weight->get_data_ptr()),
+                       reinterpret_cast<uint8_t*>(buffer->data()), shape[0], shape[1]);
+    auto packed = std::make_shared<Constant>(weight->get_element_type(), shape, buffer);
+    packed->set_friendly_name(weight->get_friendly_name());
+    copy_packed_weight_info(weight, packed);
+    return packed;
+}
+
+bool fuse_gguf_moe(const NodePtr& root, bool has_shared) {
     if (!moe_sg_enabled())
         return false;
-    auto out_view = input_op<Reshape>(root);
+    auto out_view = has_shared ? input_op<Reshape>(root) : ov::as_type_ptr<Reshape>(root);
+    if (!has_shared) {
+        for (const auto& target : root->output(0).get_target_inputs()) {
+            if (ov::is_type<ov::opset13::Add>(target.get_node()))
+                return false;
+        }
+    }
     auto sum = input_op<ReduceSum>(out_view);
     const bool expert_major = sum && !sum->get_keep_dims() && literals(sum, 1, {0});
     auto perm = input_op<Transpose>(sum);
@@ -551,8 +579,14 @@ bool fuse_gguf_shared(const NodePtr& root) {
     auto silu = input_op<Swish>(activation);
     auto gate = expert_major ? input_op<GatherMM>(silu) : routed_projection(silu, 0);
     auto up = expert_major ? input_op<GatherMM>(activation, 1) : routed_projection(activation, 1);
-    auto shared_squeeze = input_op<ov::op::v0::Squeeze>(root, 1);
-    auto shared = shared_squeeze ? input_op<Multiply>(shared_squeeze) : input_op<Multiply>(root, 1);
+    const auto split = expert_major ? input_op<VariadicSplit>(silu) : nullptr;
+    const auto joint = input_op<GatherMM>(split);
+    const bool fused_gate_up = joint && split->get_output_size() == 2 &&
+                               silu->input_value(0) == split->output(0) && activation->input_value(1) == split->output(1);
+    if (fused_gate_up)
+        gate = up = joint;
+    auto shared_squeeze = has_shared ? input_op<ov::op::v0::Squeeze>(root, 1) : nullptr;
+    auto shared = shared_squeeze ? input_op<Multiply>(shared_squeeze) : (has_shared ? input_op<Multiply>(root, 1) : nullptr);
     auto shared_down = shared_projection(shared);
     auto sigmoid = input_op<Sigmoid>(shared, 1);
     const bool flat = layout_is(root, {1,-1,-1});
@@ -569,7 +603,7 @@ bool fuse_gguf_shared(const NodePtr& root) {
         if (!flat || !leading_axis(shared_squeeze) || !layout_is(shared, {1,1,-1,-1}) ||
             !layout_is(sigmoid, {1,1,-1,1}))
             return false;
-    } else if (flat) {
+    } else if (has_shared && flat) {
         if (!shared)
             return false;
         auto down_sq = shared->get_input_node_shared_ptr(0);
@@ -590,27 +624,42 @@ bool fuse_gguf_shared(const NodePtr& root) {
     auto scalar_mm = input_op<MatMul>(sigmoid);
     auto scalar_view = input_op<Reshape>(scalar_mm, 1);
     auto scalar = input_op<Constant>(scalar_view);
-    if (!gate || !up || !down || !shared_gate || !shared_up || !shared_down || !scalar ||
+    if (!gate || !up || !down ||
         (!expert_major && (!sum->get_keep_dims() || !literals(sum, 1, {-1}) || !literals(perm, 1, {0, 1, 3, 2}) ||
                            !literals(down_perm, 1, {1, 0, 2}))) ||
-        silu->get_input_size() != 1 || shared_silu->get_input_size() != 1 || scalar_mm->get_transpose_a() || !scalar_mm->get_transpose_b())
+        silu->get_input_size() != 1 ||
+        (has_shared && (!shared_gate || !shared_up || !shared_down || !scalar || shared_silu->get_input_size() != 1 ||
+                        scalar_mm->get_transpose_a() || !scalar_mm->get_transpose_b())))
         return false;
 
     std::vector<std::shared_ptr<Constant>> weights;
-    for (const auto& proj : std::vector<NodePtr>{gate, up, down, shared_gate, shared_up, shared_down}) {
+    std::vector<NodePtr> projections{gate, up, down};
+    if (has_shared)
+        projections.insert(projections.end(), {shared_gate, shared_up, shared_down});
+    for (const auto& proj : projections) {
         auto weight = projection_weight(proj);
         if (!weight || weight->get_rt_info().count(kPackedMoEWeights))
             return false;
         weights.push_back(weight);
     }
-    const auto& shape = weights[0]->get_shape();
+    auto shape = weights[0]->get_shape();
+    if (fused_gate_up) {
+        const auto axis = input_op<Constant>(split, 1);
+        if (shape.size() != 3 || shape[1] % 2 != 0 || !axis || axis->get_shape() != ov::Shape{} ||
+            axis->cast_vector<int64_t>() != std::vector<int64_t>{2})
+            return false;
+        shape[1] /= 2;
+        const auto width = static_cast<int64_t>(shape[1]);
+        if (!literals(split, 2, {width, width}))
+            return false;
+    }
     if (shape.size() != 3 || !shape[0] || !shape[1] || !shape[2] || shape[1] % 256 || shape[2] % 256 ||
         !moe_sg_decode_code(weights[0]->get_element_type()) || weights[1]->get_element_type() != weights[0]->get_element_type() ||
-        !moe_sg_decode_code(weights[2]->get_element_type()) || weights[1]->get_shape() != shape ||
+        !moe_sg_decode_code(weights[2]->get_element_type()) || (!fused_gate_up && weights[1]->get_shape() != shape) ||
         weights[2]->get_shape() != ov::Shape{shape[0], shape[2], shape[1]})
         return false;
-    for (size_t idx = 3; idx < 6; ++idx) {
-        const auto& routed = weights[idx - 3]->get_shape();
+    for (size_t idx = 3; idx < weights.size(); ++idx) {
+        const auto& routed = idx < 5 ? shape : weights[2]->get_shape();
         if (weights[idx]->get_element_type() != ov::element::ggufq80 || weights[idx]->get_shape() != ov::Shape{routed[1], routed[2]})
             return false;
     }
@@ -619,15 +668,18 @@ bool fuse_gguf_shared(const NodePtr& root) {
     auto gate_in = expert_major ? input_op<Reshape>(gate_expand) : input_op<Reshape>(gate);
     auto up_in = expert_major ? input_op<Reshape>(input_op<Unsqueeze>(up)) : input_op<Reshape>(up);
     auto shared_in = input_op<Reshape>(shared_gate);
-    if (!gate_in || !up_in || !shared_in || shared_gate->input_value(0) != shared_up->input_value(0) ||
-        gate_in->input_value(0) != up_in->input_value(0) || gate_in->input_value(0) != shared_in->input_value(0) ||
-        gate_in->input_value(0) != scalar_mm->input_value(0) || !layout_is(scalar_mm->get_input_node_shared_ptr(0), {1,1,-1,hidden}) ||
-        !layout_is(shared_in, {1,-1,hidden}) || !layout_is(shared_view, {1,1,-1,intermediate}) ||
+    if (!gate_in || !up_in || gate_in->input_value(0) != up_in->input_value(0) ||
         (expert_major ? (!literals(gate_expand, 1, {0}) || !literals(input_op<Unsqueeze>(up), 1, {0}) ||
                  !literals(gate_in, 1, {-1,hidden}) || !literals(up_in, 1, {-1,hidden}))
                   : (!literals(gate_in, 1, {1,-1,hidden}) || !literals(up_in, 1, {1,-1,hidden}))) ||
-        !(flat ? layout_is(out_view, {1,-1,hidden}) : literals(out_view, 1, {1,1,-1,hidden})) ||
-        !literals(scalar_view, 1, {1,1,1,hidden}) || scalar->get_shape() != ov::Shape{shape[2]} || scalar->get_element_type() != ov::element::f32)
+        !(flat ? layout_is(out_view, {1,-1,hidden}) : literals(out_view, 1, {1,1,-1,hidden})))
+        return false;
+    if (has_shared && (!shared_in || shared_gate->input_value(0) != shared_up->input_value(0) ||
+                       gate_in->input_value(0) != shared_in->input_value(0) || gate_in->input_value(0) != scalar_mm->input_value(0) ||
+                       !layout_is(scalar_mm->get_input_node_shared_ptr(0), {1,1,-1,hidden}) ||
+                       !layout_is(shared_in, {1,-1,hidden}) || !layout_is(shared_view, {1,1,-1,intermediate}) ||
+                       !literals(scalar_view, 1, {1,1,1,hidden}) || scalar->get_shape() != ov::Shape{shape[2]} ||
+                       scalar->get_element_type() != ov::element::f32))
         return false;
     auto indices = input_op<Reshape>(gate, 2);
     if (!indices || indices->get_output_element_type(0) != ov::element::i32 || indices->get_output_partial_shape(0).rank() != 2 ||
@@ -666,9 +718,20 @@ bool fuse_gguf_shared(const NodePtr& root) {
     ov::OutputVector inputs{half(reshape(gate_in->input_value(0), {1,-1,hidden})), half(reshape(routing, {1,-1,slots})),
                             reshape(indices, {1,-1,slots})};
     auto absent = Constant::create(ov::element::f16, ov::Shape{shape[0],0,1}, {});
+    if (fused_gate_up) {
+        for (size_t index = 0; index < weights.size(); ++index) {
+            auto packed = index < 3 ? pack_moe_weight_sg(weights[index], index < 2 ? std::optional<size_t>{index}
+                                                                                 : std::nullopt)
+                                    : pack_shared_weight(weights[index]);
+            if (!packed)
+                return false;
+            weights[index] = std::move(packed);
+        }
+    }
     for (auto weight : weights)
         inputs.insert(inputs.end(), {weight, absent, absent});
-    inputs.push_back(reshape(half(scalar), {1,hidden}));
+    if (has_shared)
+        inputs.push_back(reshape(half(scalar), {1,hidden}));
     using MoE = ov::op::internal::MOECompressed;
     MoE::Config config{};
     config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
@@ -677,12 +740,12 @@ bool fuse_gguf_shared(const NodePtr& root) {
     config.inter_size = intermediate;
     config.num_expert = shape[0];
     config.top_k = slots;
-    config.num_shared_expert = 1;
+    config.num_shared_expert = has_shared ? 1 : 0;
     config.group_size = std::numeric_limits<size_t>::max();
     config.has_zp = true;
     config.out_type = ov::element::f16;
     auto fused = std::make_shared<MoE>(inputs, config);
-    if (!RepackGGUFMoEWeights().apply(fused))
+    if (!fused_gate_up && !RepackGGUFMoEWeights().apply(fused))
         return false;
     NodePtr output = fused;
     if (!flat)
@@ -698,7 +761,13 @@ bool fuse_gguf_shared(const NodePtr& root) {
 FuseGGUFMoEShared::FuseGGUFMoEShared() {
     auto root = ov::pass::pattern::wrap_type<ov::opset13::Add>();
     register_matcher(std::make_shared<ov::pass::pattern::Matcher>(root, "FuseGGUFMoEShared"),
-                     [](ov::pass::pattern::Matcher& matcher) { return fuse_gguf_shared(matcher.get_match_root()); });
+                     [](ov::pass::pattern::Matcher& matcher) { return fuse_gguf_moe(matcher.get_match_root(), true); });
+}
+
+FuseGGUFMoERouted::FuseGGUFMoERouted() {
+    auto root = ov::pass::pattern::wrap_type<Reshape>();
+    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(root, "FuseGGUFMoERouted"),
+                     [](ov::pass::pattern::Matcher& matcher) { return fuse_gguf_moe(matcher.get_match_root(), false); });
 }
 
 RepackGGUFMoEWeights::RepackGGUFMoEWeights() {
@@ -776,14 +845,7 @@ RepackGGUFMoEWeights::RepackGGUFMoEWeights() {
                 }
                 packed_weights.push_back(packed);
             } else {
-                const auto& shape = weight->get_shape();
-                auto buffer = std::make_shared<ov::AlignedBuffer>(weight->get_byte_size(), 64);
-                pack_shared_q8_0_sg(static_cast<const uint8_t*>(weight->get_data_ptr()),
-                                   reinterpret_cast<uint8_t*>(buffer->data()), shape[0], shape[1]);
-                auto packed = std::make_shared<ov::op::v0::Constant>(weight->get_element_type(), shape, buffer);
-                packed->set_friendly_name(weight->get_friendly_name());
-                copy_packed_weight_info(weight, packed);
-                packed_weights.push_back(packed);
+                packed_weights.push_back(pack_shared_weight(weight));
             }
         }
         for (size_t weight_index = 0; weight_index < weight_indices.size(); ++weight_index) {

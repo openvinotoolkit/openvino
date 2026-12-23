@@ -80,7 +80,7 @@ std::shared_ptr<Model> make_model(int64_t gather_axis = 0,
     return std::make_shared<Model>(OutputVector{projection, gather}, ParameterVector{activation});
 }
 
-TEST(PrepareGGUFWeights, FuseExpertMajorSharedExpertLayouts) {
+TEST(PrepareGGUFWeights, FuseExpertMajorLayouts) {
     namespace ops = ov::opset13;
     const auto dims = [](std::initializer_list<int64_t> values) {
         return Constant::create(element::i64, Shape{values.size()}, values);
@@ -94,12 +94,15 @@ TEST(PrepareGGUFWeights, FuseExpertMajorSharedExpertLayouts) {
         return std::make_shared<GGUFFileWeight>(packed, shape, type, "expert.weight");
     };
     enum class Layout { FourDimensional, SplitSqueeze, ProductSqueeze, TokenSqueeze, MixedGateUp, UnsharedInput, WrongHidden,
-                        MissingSharedProjection, UnsupportedRemainingWeight };
+                        MissingSharedProjection, UnsupportedRemainingWeight, RoutedOnly, RoutedMixedGateUp };
     for (const auto layout : {Layout::FourDimensional, Layout::SplitSqueeze, Layout::ProductSqueeze,
                               Layout::TokenSqueeze, Layout::MixedGateUp, Layout::UnsharedInput, Layout::WrongHidden,
-                              Layout::MissingSharedProjection, Layout::UnsupportedRemainingWeight}) {
+                              Layout::MissingSharedProjection, Layout::UnsupportedRemainingWeight, Layout::RoutedOnly,
+                              Layout::RoutedMixedGateUp}) {
         SCOPED_TRACE(static_cast<int>(layout));
-        const bool flat = layout != Layout::FourDimensional;
+        const bool routed_only = layout == Layout::RoutedOnly || layout == Layout::RoutedMixedGateUp;
+        const bool mixed_gate_up = layout == Layout::MixedGateUp || layout == Layout::RoutedMixedGateUp;
+        const bool flat = layout != Layout::FourDimensional && !routed_only;
         const auto tokens = layout == Layout::TokenSqueeze ? Dimension(1) : Dimension::dynamic();
         auto hidden = std::make_shared<ops::Parameter>(element::f32, PartialShape{1, 1, tokens, 256});
         auto other_hidden = std::make_shared<ops::Parameter>(element::f32, PartialShape{1, 1, tokens, layout == Layout::WrongHidden ? 512 : 256});
@@ -110,7 +113,7 @@ TEST(PrepareGGUFWeights, FuseExpertMajorSharedExpertLayouts) {
         using GatherMM = ov::op::internal::GatherMatmul;
         auto gate = std::make_shared<GatherMM>(routed_input, weight(gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
         auto up = std::make_shared<GatherMM>(
-            routed_input, weight(layout == Layout::MixedGateUp ? gguf::GGUF_TYPE_Q5_K : gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
+            routed_input, weight(mixed_gate_up ? gguf::GGUF_TYPE_Q5_K : gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
         auto activation = std::make_shared<ops::Multiply>(std::make_shared<ops::Swish>(gate), up);
         auto down = std::make_shared<GatherMM>(activation, weight(gguf::GGUF_TYPE_Q6_K, {2, 256, 256}), routed_ids);
         auto routing = std::make_shared<ops::Transpose>(view(probabilities, {-1, 2}), dims({1, 0}));
@@ -144,7 +147,9 @@ TEST(PrepareGGUFWeights, FuseExpertMajorSharedExpertLayouts) {
         if (flat && layout != Layout::SplitSqueeze) {
             shared = squeeze(shared, layout == Layout::TokenSqueeze ? 2 : 0);
         }
-        OutputVector outputs{std::make_shared<ops::Add>(routed, shared)};
+        OutputVector outputs{routed};
+        if (!routed_only)
+            outputs[0] = std::make_shared<ops::Add>(routed, shared);
         if (layout == Layout::UnsupportedRemainingWeight) {
             outputs.push_back(std::make_shared<ops::Add>(weight(gguf::GGUF_TYPE_Q8_0, {256, 256}),
                                                         Constant::create(element::f32, Shape{}, {1.f})));
@@ -156,6 +161,7 @@ TEST(PrepareGGUFWeights, FuseExpertMajorSharedExpertLayouts) {
             auto candidate = model->clone();
             ov::pass::Manager manager;
             manager.register_pass<FuseGGUFMoEShared>();
+            manager.register_pass<FuseGGUFMoERouted>();
             manager.run_passes(candidate);
             EXPECT_EQ(get_gguf_weight_eligibility(*candidate), GgufWeightEligibility::Compatibility);
             EXPECT_FALSE(can_execute_native_gguf_weights(*candidate, true, true));
@@ -166,23 +172,25 @@ TEST(PrepareGGUFWeights, FuseExpertMajorSharedExpertLayouts) {
         }
         ov::pass::Manager manager;
         manager.register_pass<FuseGGUFMoEShared>();
+        manager.register_pass<FuseGGUFMoERouted>();
         manager.run_passes(model);
         const auto graph = model->get_ordered_ops();
         const bool expect_fused = layout == Layout::FourDimensional || layout == Layout::SplitSqueeze ||
-                                  layout == Layout::ProductSqueeze;
+                                  layout == Layout::ProductSqueeze || layout == Layout::RoutedOnly;
         ASSERT_EQ(std::count_if(graph.begin(), graph.end(), [](const auto& node) {
                       return ov::is_type<ov::op::internal::MOECompressed>(node);
                   }), expect_fused ? 1 : 0);
         const auto num_file_weights = std::count_if(graph.begin(), graph.end(), [](const auto& node) {
                       return ov::is_type<GGUFFileWeight>(node);
                   });
-        EXPECT_EQ(num_file_weights, expect_fused ? 0 : layout == Layout::MissingSharedProjection ? 3 : 6);
+        EXPECT_EQ(num_file_weights, expect_fused ? 0 : (routed_only || layout == Layout::MissingSharedProjection ? 3 : 6));
         EXPECT_EQ(model->get_output_partial_shape(0), shape_before);
         if (expect_fused) {
             const auto fused = *std::find_if(graph.begin(), graph.end(), [](const auto& node) {
                 return ov::is_type<ov::op::internal::MOECompressed>(node);
             });
-            for (const auto index : {3, 6, 9, 12, 15, 18}) {
+            EXPECT_EQ(fused->get_input_size(), routed_only ? 12 : 22);
+            for (size_t index = 3; index < (routed_only ? 12 : 21); index += 3) {
                 auto packed = as_type_ptr<Constant>(fused->get_input_node_shared_ptr(index));
                 ASSERT_TRUE(packed);
                 EXPECT_EQ(packed->get_rt_info().count("intel_gpu_gguf_moe_weights_sg"), 1);
