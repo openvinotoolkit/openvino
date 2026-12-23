@@ -136,9 +136,7 @@ protected:
 
 class MoE3GemmSwigluPrefillMaskGen : public KernelGenerator {
 public:
-    // experts_info_start_idx holds cumulative end-offsets for all experts (OneDNN grouped memory descriptor),
-    // and an extra row_lut output (inverse of tokens_per_expert) is written. int3_tiles: also writes the row tiles
-    // of the u3 expert GEMMs (MoE3GemmInt3Gemm).
+    // int3_tiles: also writes the row tiles of the u3 expert GEMMs (MoE3GemmInt3Gemm).
     explicit MoE3GemmSwigluPrefillMaskGen(bool int3_tiles = false)
         : KernelGenerator("moe_mask_gen", int3_tiles ? "grouped_mask_gen_int3" : "grouped_mask_gen"),
           m_int3_tiles(int3_tiles) {}
@@ -154,13 +152,9 @@ protected:
         }
         jit.make("INPUT0_TYPE", "int");   // topk_id
         jit.make("OUTPUT_TYPE", "int");   // tokens_per_expert
-        jit.make("OUTPUT1_TYPE", "int");  // experts_info_start_idx
-        jit.make("OUTPUT2_TYPE", "int");  // experts_id
-        jit.make("OUTPUT3_TYPE", "int");  // tokens_lens_per_expert
-        jit.make("OUTPUT4_TYPE", "int");  // num_actual_used_experts
-        jit.make("ONEDNN_GROUPED_GEMM_USED", 1);
-        jit.make("ROW_LUT_ENABLE", 1);
-        jit.make("OUTPUT5_TYPE", "int");  // row_lut
+        jit.make("OUTPUT1_TYPE", "int");  // expert end offsets
+        jit.make("OUTPUT2_TYPE", "int");  // row_lut
+        jit.make("MOE_3GEMM", 1);
         if (m_int3_tiles) {
             jit.make("INT3_TILES_ENABLE", 1);
             jit.make("TILE_ROWS", MoE3GemmInt3Gemm::TILE_ROWS);
@@ -499,16 +493,21 @@ bool is_8bit(ov::element::Type dt) {
     return dt == ov::element::u8 || dt == ov::element::i8;
 }
 
+bool routed_weights_are_4bit(const RuntimeParams& params) {
+    constexpr std::array routed_weights = {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2};
+    return std::all_of(routed_weights.begin(), routed_weights.end(), [&](MOE3GemmInputIndex idx) {
+        return is_4bit(params.get_input_layout(static_cast<size_t>(idx)).data_type);
+    });
+}
+
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
 // in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree.
 bool use_moe_wide(const RuntimeParams& params) {
+    if (!routed_weights_are_4bit(params)) {
+        return false;
+    }
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const size_t sg = get_gemv_subgroup_size(params);
-    for (const auto idx : {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2}) {
-        if (!is_4bit(params.get_input_layout(static_cast<size_t>(idx)).data_type)) {
-            return false;
-        }
-    }
     const size_t ks = 8 * sg;
     return sg == 32 && config.hidden_size % ks == 0 && config.inter_size % ks == 0 && get_group_size(config, config.hidden_size) % 8 == 0 &&
            get_group_size(config, config.inter_size) % 8 == 0;
@@ -1328,15 +1327,28 @@ public:
 
     // has_shared_expert() of the primitive's params, which the JIT constants of the GEMV stages use too
     bool _has_shared_expert = false;
-    // Shared expert primitives
-    std::shared_ptr<onednn_linear> _shared_gate_proj;
-    std::shared_ptr<onednn_linear> _shared_up_proj;
-    std::shared_ptr<onednn_linear> _shared_down_proj;
-    std::shared_ptr<onednn_linear> _shared_gate_gate_proj;  // The scalar gate for shared expert
+    struct SharedExpertCached {
+        onednn_linear gate_proj;
+        onednn_linear up_proj;
+        onednn_linear down_proj;
+        onednn_linear gate_gate_proj;
+        std::array<const void*, 5> mem_key{};
+        dnnl::memory input_dnnl;
+        dnnl::memory output_dnnl;
+        dnnl::memory up_dnnl;
+        dnnl::memory gate_dnnl;
+        dnnl::memory scalar_gate_dnnl;
+    };
+    LruCache<int, std::shared_ptr<SharedExpertCached>> _shared_kernels{32};
+
+    static constexpr size_t kGroupedGpuMaskGenMaxTokens = 16;
 
     // Instance-specific flags (not static to avoid race conditions)
     // Set by config: build the routing masks on the GPU for prefill, overriding the per-impl heuristic
     bool force_gpu_mask_gen_prefill = false;
+    // Max token_num for which GPU mask gen is used by default (0 when OTD or num_expert > max_work_group_size,
+    // kGroupedGpuMaskGenMaxTokens for OneDNN grouped_gemm on Xe2+ XMX, 1 otherwise).
+    size_t gpu_mask_gen_max_tokens = 0;
     // Weights without a batched GEMV OCL kernel run decode through OneDNN grouped GEMM instead
     MoeGemmImpl decode_impl = MoeGemmImpl::batched_gemv;  // token_num <= batched_gemv_threshold
     MoeGemmImpl prefill_impl = MoeGemmImpl::per_expert_onednn;
@@ -1398,26 +1410,29 @@ public:
     }
 
     // Whether the routing masks are built on the GPU (no host wait on topk) or on the host.
+    // Up to gpu_mask_gen_max_tokens (16 on Xe2+ XMX OneDNN grouped_gemm, 1 on u3 int3_grouped_gemm / older arches),
+    // passing token_num as DNNL_ARG_HINT_MAX_GROUP_SIZE avoids per-layer host sync; larger prefills compute the exact max on CPU.
     bool should_use_gpu_mask_gen(MoeGemmImpl impl, size_t token_num) const {
-        switch (impl) {
-        case MoeGemmImpl::grouped_gemm:
-        case MoeGemmImpl::int3_grouped_gemm:
-            // OTD computes the expert lease on the host
-            if (_weight_provider->is_offloaded()) {
-                return false;
-            }
-            // GPU mask gen avoids the host sync on topk, but the host never sees the real max rows per expert, which the
-            // grouped GEMM needs as a dispatch hint, so token_num is used instead. That is exact for one token
-            // but oversizes the dispatch for more (25-token prefill: 452 vs 290 ms on Qwen3.6-35B-A3B int3).
-            return force_gpu_mask_gen_prefill || token_num == 1;
-        default:
+        if (gpu_mask_gen_max_tokens == 0 || !is_grouped_gemm(impl)) {
             return false;
         }
+        return force_gpu_mask_gen_prefill || token_num <= gpu_mask_gen_max_tokens;
     }
 
     // Whether the grouped GEMM GPU mask gen stage and its per-expert buffers are needed
     bool needs_grouped_gpu_mask_gen() const {
-        return is_grouped_gemm(decode_impl) || (is_grouped_gemm(prefill_impl) && force_gpu_mask_gen_prefill);
+        if (gpu_mask_gen_max_tokens == 0) {
+            return false;
+        }
+        return is_grouped_gemm(decode_impl) ||
+               (is_grouped_gemm(prefill_impl) && (force_gpu_mask_gen_prefill || batched_gemv_threshold < gpu_mask_gen_max_tokens));
+    }
+
+    size_t compute_gpu_mask_gen_max_tokens(const cldnn::device_info& dev_info, size_t num_expert) const {
+        if (_weight_provider->is_offloaded() || num_expert > dev_info.max_work_group_size) {
+            return 0;
+        }
+        return (!uses_int3_gemm() && dev_info.arch >= gpu_arch::xe2) ? kGroupedGpuMaskGenMaxTokens : 1;
     }
 
     // Resident single-token decode on the batched GEMV path uses none of the gather/scatter scratch buffers
@@ -1525,12 +1540,6 @@ public:
                 int3_gemv_has_zp[matrix] = get_int3_matrix_desc(params, matrix).has_zp();
             }
         }
-        batched_gemv_threshold = config.get_moe_batched_gemv_threshold();
-        if (batched_gemv_threshold == 0) {
-            // The u3 GEMV loses to the grouped GEMM much earlier than the other GEMVs
-            batched_gemv_threshold = decode_impl == MoeGemmImpl::int3_batched_gemv ? MoE3GemmInt3Gemv::get_default_threshold(params) : 32;
-        }
-        GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt_impl(): batched_gemv_threshold=" << batched_gemv_threshold << std::endl;
 
         // Weight provider: select based on OTD configuration.
         auto cur_moe = node.as<moe_3gemm_fused_compressed>().get_primitive();
@@ -1542,6 +1551,23 @@ public:
         } else {
             _weight_provider = std::make_shared<ResidentExpertWeightProvider>();
         }
+        gpu_mask_gen_max_tokens = compute_gpu_mask_gen_max_tokens(params.get_device_info(), static_cast<size_t>(cur_moe->_config.num_expert));
+
+        batched_gemv_threshold = config.get_moe_batched_gemv_threshold();
+        if (batched_gemv_threshold == 0) {
+            if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
+                // The u3 GEMV loses to the grouped GEMM much earlier than the other GEMVs
+                batched_gemv_threshold = MoE3GemmInt3Gemv::get_default_threshold(params);
+            } else if (prefill_impl == MoeGemmImpl::grouped_gemm && gpu_mask_gen_max_tokens == kGroupedGpuMaskGenMaxTokens && routed_weights_are_4bit(params)) {
+                // For 4-bit routed weights from 6 tokens onward, XMX grouped GEMM with GPU mask gen outperforms per-(token, expert)
+                // SIMT batched GEMV across discrete and integrated Xe2/Xe3 GPUs while keeping 1..5-token steps on GEMV.
+                // 8-bit weights stay on the 32-token default because OneDNN grouped GEMM falls back to heuristic strategies there.
+                batched_gemv_threshold = 5;
+            } else {
+                batched_gemv_threshold = 32;
+            }
+        }
+        GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt_impl(): batched_gemv_threshold=" << batched_gemv_threshold << std::endl;
         // The slot buffers of a dynamic model are laid out at the first inference: check their layouts at compilation
         if (_weight_provider->is_offloaded()) {
             const auto num_expert = static_cast<size_t>(cur_moe->_config.num_expert);
@@ -1770,9 +1796,9 @@ public:
         }
     }
 
-    void init_shared_primitives(cldnn::engine& engine, const struct moe_fusion_weights_base_addr& addr, int batch, bool config_has_zp) {
-        if (_shared_gate_proj && _shared_gate_proj->m_batch == batch) {
-            return;
+    SharedExpertCached& get_shared_primitives(cldnn::engine& engine, const struct moe_fusion_weights_base_addr& addr, int batch, bool config_has_zp) {
+        if (auto cached = _shared_kernels.get(batch)) {
+            return *cached;
         }
 
         OPENVINO_ASSERT(addr.shared_weight[0], "MoE shared expert enabled (num_shared_expert > 0) but shared weight buffers are not bound");
@@ -1789,6 +1815,8 @@ public:
             return gemm_has_zp(config_has_zp, m);
         };
 
+        auto entry = std::make_shared<SharedExpertCached>();
+
         // 1. Up (Standard Linear)
         auto up_w_dt = convert_data_type(addr.shared_weight[1]->get_layout().data_type);
         auto up_w = convert2dnnl(addr.shared_weight[1], {_hidden_size, _shared_intermediate_size}, dnnl::memory::format_tag::ba);
@@ -1798,17 +1826,17 @@ public:
                 : dnnl::memory();
         auto up_z = is_valid_zp(addr.shared_zp[1]) ? convert_zp2dnnl(addr.shared_zp[1], _hidden_size / _shared_gate_up_group_size, _shared_intermediate_size, 0)
                                                    : dnnl::memory();
-        _shared_up_proj = std::make_shared<onednn_linear>(onednn_linear::create(eng,
-                                                                                dnnl::memory::data_type::f16,
-                                                                                up_w_dt,
-                                                                                batch,
-                                                                                _hidden_size,
-                                                                                _shared_intermediate_size,
-                                                                                _shared_gate_up_group_size,
-                                                                                t::none,
-                                                                                up_w,
-                                                                                up_s,
-                                                                                up_z));
+        entry->up_proj = onednn_linear::create(eng,
+                                               dnnl::memory::data_type::f16,
+                                               up_w_dt,
+                                               batch,
+                                               _hidden_size,
+                                               _shared_intermediate_size,
+                                               _shared_gate_up_group_size,
+                                               t::none,
+                                               up_w,
+                                               up_s,
+                                               up_z);
 
         // 2. Gate (SiLU + BinMul)
         auto gate_w_dt = convert_data_type(addr.shared_weight[0]->get_layout().data_type);
@@ -1820,18 +1848,18 @@ public:
         auto gate_z = is_valid_zp(addr.shared_zp[0])
                           ? convert_zp2dnnl(addr.shared_zp[0], _hidden_size / _shared_gate_up_group_size, _shared_intermediate_size, 0)
                           : dnnl::memory();
-        _shared_gate_proj = std::make_shared<onednn_linear>(onednn_linear::create(eng,
-                                                                                  dnnl::memory::data_type::f16,
-                                                                                  gate_w_dt,
-                                                                                  batch,
-                                                                                  _hidden_size,
-                                                                                  _shared_intermediate_size,
-                                                                                  _shared_gate_up_group_size,
-                                                                                  t::with_gate_act_bin_mul,
-                                                                                  gate_w,
-                                                                                  gate_s,
-                                                                                  gate_z,
-                                                                                  moe_activation_to_dnnl_algo(_activation_type)));
+        entry->gate_proj = onednn_linear::create(eng,
+                                                 dnnl::memory::data_type::f16,
+                                                 gate_w_dt,
+                                                 batch,
+                                                 _hidden_size,
+                                                 _shared_intermediate_size,
+                                                 _shared_gate_up_group_size,
+                                                 t::with_gate_act_bin_mul,
+                                                 gate_w,
+                                                 gate_s,
+                                                 gate_z,
+                                                 moe_activation_to_dnnl_algo(_activation_type));
 
         // 3. Scalar Gate (Sigmoid)
         // It is very small weight with shape of [Hidden, 1], and not need to keep compressed, so KeepMOE3GemmConstPrecision will not keep its precision and
@@ -1844,9 +1872,17 @@ public:
         }
 
         if (sg_w) {
-            _shared_gate_gate_proj = std::make_shared<onednn_linear>(
-                onednn_linear::
-                    create(eng, dnnl::memory::data_type::f16, sg_w_dt, batch, _hidden_size, 1, -1, t::with_sigmoid, sg_w, dnnl::memory(), dnnl::memory()));
+            entry->gate_gate_proj = onednn_linear::create(eng,
+                                                          dnnl::memory::data_type::f16,
+                                                          sg_w_dt,
+                                                          batch,
+                                                          _hidden_size,
+                                                          1,
+                                                          -1,
+                                                          t::with_sigmoid,
+                                                          sg_w,
+                                                          dnnl::memory(),
+                                                          dnnl::memory());
         }
 
         // 4. Down (BinMul + Sum)
@@ -1858,17 +1894,20 @@ public:
                 : dnnl::memory();
         auto down_z = is_valid_zp(addr.shared_zp[2]) ? convert_zp2dnnl(addr.shared_zp[2], _shared_intermediate_size / _shared_down_group_size, _hidden_size, 0)
                                                      : dnnl::memory();
-        _shared_down_proj = std::make_shared<onednn_linear>(onednn_linear::create(eng,
-                                                                                  dnnl::memory::data_type::f16,
-                                                                                  down_w_dt,
-                                                                                  batch,
-                                                                                  _shared_intermediate_size,
-                                                                                  _hidden_size,
-                                                                                  _shared_down_group_size,
-                                                                                  t::with_bin_mul_sum,
-                                                                                  down_w,
-                                                                                  down_s,
-                                                                                  down_z));
+        entry->down_proj = onednn_linear::create(eng,
+                                                 dnnl::memory::data_type::f16,
+                                                 down_w_dt,
+                                                 batch,
+                                                 _shared_intermediate_size,
+                                                 _hidden_size,
+                                                 _shared_down_group_size,
+                                                 t::with_bin_mul_sum,
+                                                 down_w,
+                                                 down_s,
+                                                 down_z);
+
+        _shared_kernels.add(batch, entry);
+        return *entry;
     }
 
     cldnn::event::ptr execute_shared_expert(cldnn::stream& stream,
@@ -1877,38 +1916,38 @@ public:
                                             size_t token_num,
                                             cldnn::event::ptr ret_event) {
         const int batch = static_cast<int>(token_num);
-        init_shared_primitives(instance.get_network().get_engine(),
-                               scratch.moe_fusion_wei_addr,
-                               batch,
-                               instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.has_zp);
-        if (!_shared_gate_proj || !_shared_up_proj || !_shared_down_proj || !_shared_gate_gate_proj) {
+        auto& sh = get_shared_primitives(instance.get_network().get_engine(),
+                                         scratch.moe_fusion_wei_addr,
+                                         batch,
+                                         instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.has_zp);
+        if (!sh.gate_proj.mm || !sh.up_proj.mm || !sh.down_proj.mm || !sh.gate_gate_proj.mm) {
             on_after_exec_sync(stream);
             return ret_event;
         }
 
         auto& dnn_stream = stream.get_onednn_stream();
-        auto input_dnnl = convert2dnnl(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
-                                       {batch, _hidden_size},
-                                       dnnl::memory::format_tag::ab);
-        auto output_dnnl = convert2dnnl(instance.output_memory_ptr(0), {batch, _hidden_size}, dnnl::memory::format_tag::ab);
-
-        auto up_mem_dnnl = convert2dnnl(scratch.up, {batch, _shared_intermediate_size}, dnnl::memory::format_tag::ab);
-        auto gate_mem_dnnl = convert2dnnl(scratch.gate, {batch, _shared_intermediate_size}, dnnl::memory::format_tag::ab);
+        auto input_mem = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
+        auto output_mem = instance.output_memory_ptr(0);
         // Routed computation is complete; reuse its scratch without modifying the routing input.
         auto scalar_gate_mem = scratch.routing_weights;
-        auto scalar_gate_dnnl = convert2dnnl(scalar_gate_mem, {batch, 1}, dnnl::memory::format_tag::ab);
+        const std::array<const void*, 5> key{input_mem->buffer_ptr(),
+                                             output_mem->buffer_ptr(),
+                                             scratch.up->buffer_ptr(),
+                                             scratch.gate->buffer_ptr(),
+                                             scalar_gate_mem->buffer_ptr()};
+        if (!sh.input_dnnl || sh.mem_key != key) {
+            sh.input_dnnl = convert2dnnl(input_mem, {batch, _hidden_size}, dnnl::memory::format_tag::ab);
+            sh.output_dnnl = convert2dnnl(output_mem, {batch, _hidden_size}, dnnl::memory::format_tag::ab);
+            sh.up_dnnl = convert2dnnl(scratch.up, {batch, _shared_intermediate_size}, dnnl::memory::format_tag::ab);
+            sh.gate_dnnl = convert2dnnl(scratch.gate, {batch, _shared_intermediate_size}, dnnl::memory::format_tag::ab);
+            sh.scalar_gate_dnnl = convert2dnnl(scalar_gate_mem, {batch, 1}, dnnl::memory::format_tag::ab);
+            sh.mem_key = key;
+        }
 
-        // 1. Up Proj
-        _shared_up_proj->forward(dnn_stream, batch, input_dnnl, up_mem_dnnl, dnnl::memory());
-
-        // 2. Gate Proj (Fused with SiLU and BinMul(up))
-        _shared_gate_proj->forward(dnn_stream, batch, input_dnnl, gate_mem_dnnl, up_mem_dnnl);
-
-        // 3. Scalar Gate Proj (Fused with Sigmoid)
-        _shared_gate_gate_proj->forward(dnn_stream, batch, input_dnnl, scalar_gate_dnnl, dnnl::memory());
-
-        // 4. Down Proj (Fused with BinMul(Scalar) and Sum)
-        _shared_down_proj->forward(dnn_stream, batch, gate_mem_dnnl, output_dnnl, scalar_gate_dnnl);
+        sh.up_proj.forward(dnn_stream, batch, sh.input_dnnl, sh.up_dnnl, dnnl::memory());
+        sh.gate_proj.forward(dnn_stream, batch, sh.input_dnnl, sh.gate_dnnl, sh.up_dnnl);
+        sh.gate_gate_proj.forward(dnn_stream, batch, sh.input_dnnl, sh.scalar_gate_dnnl, dnnl::memory());
+        sh.down_proj.forward(dnn_stream, batch, sh.gate_dnnl, sh.output_dnnl, sh.scalar_gate_dnnl);
 
         // Include the shared expert's OneDNN work in OTD sync and in the returned completion event.
         on_after_exec_sync(stream);
@@ -1981,6 +2020,11 @@ public:
         } else {
             _weight_provider = std::make_shared<ResidentExpertWeightProvider>();
         }
+        // Derive gpu_mask_gen_max_tokens without changing the serialized blob layout;
+        // gate on has_stage() so pre-change blobs that omitted the mask-gen stage stay on CPU mask gen.
+        const auto& mask_stage = uses_int3_gemm() ? int3_grouped_gemm_mask_gen : grouped_gemm_mask_gen;
+        gpu_mask_gen_max_tokens =
+            has_stage(mask_stage) ? compute_gpu_mask_gen_max_tokens(ib.get_engine().get_device_info(), static_cast<size_t>(cur_moe->_config.num_expert)) : 0;
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
@@ -1992,6 +2036,7 @@ public:
         cur_moe->_down_group_size = _down_group_size;
         cur_moe->_weight_provider = _weight_provider;  // shared across clones within the same network
         cur_moe->force_gpu_mask_gen_prefill = force_gpu_mask_gen_prefill;
+        cur_moe->gpu_mask_gen_max_tokens = gpu_mask_gen_max_tokens;
         cur_moe->prefill_impl = prefill_impl;
         cur_moe->decode_impl = decode_impl;
         cur_moe->int3_gemv_nbs = int3_gemv_nbs;
@@ -2055,36 +2100,30 @@ public:
                                << ", decode_impl=" << static_cast<int>(decode_impl) << std::endl;
         // for grouped_gemm: scatter_reduce via moe_scatter_reduction_row_lut; gather uses the token idx buffer, OneDNN desc uses the grouped offsets
         if ((is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) && needs_gather_scratch(token_num)) {
-            // Only the grouped GPU mask gen writes the per-expert buffers (one entry per activated expert).
             layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
-            layout layout_per_expert(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            const bool grouped_decode = needs_grouped_gpu_mask_gen();
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 7: activated expert ids
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 8: token len per activated expert
             layout layout_token_idx(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_token_idx, false);  // 9: flat token idx per expert (for gather)
-            internal_buffers.emplace_back(layout_unused, false);     // 10: actual_used_expert_num (written by the mask gen, not read back)
+            internal_buffers.emplace_back(layout_token_idx, false);  // 7: flat token idx per expert (for gather)
             // int32_t end-offsets per expert for OneDNN grouped memory descriptor
             // offsets[e] = sum(n_0..n_e), the exclusive end index of expert e in the flat buffer
             layout layout_grouped_offsets(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_grouped_offsets, false);  // 11: grouped end-offsets
-            internal_buffers.emplace_back(layout_token_idx, false);        // 12: row_lut
+            internal_buffers.emplace_back(layout_grouped_offsets, false);  // 8: grouped end-offsets
+            internal_buffers.emplace_back(layout_token_idx, false);        // 9: row_lut
             if (dyn_quan) {
                 // Shared by the gate/up input and the down input, which is quantized after gate and up are done
                 const size_t gate_up_groups = dyn_quan_groups(MoE3GemmDynQuan::Projection::GATE_UP);
                 const size_t rows = token_num * max_topk;
                 const size_t row_groups = std::max(gate_up_groups, dyn_quan_groups(MoE3GemmDynQuan::Projection::DOWN));
-                internal_buffers.emplace_back(layout(ov::Shape{rows, row_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 13
-                // The scales of the hidden states quantized once per token, gathered into 13
-                internal_buffers.emplace_back(layout(ov::Shape{token_num, gate_up_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 14
+                internal_buffers.emplace_back(layout(ov::Shape{rows, row_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 10
+                // The scales of the hidden states quantized once per token, gathered into 10
+                internal_buffers.emplace_back(layout(ov::Shape{token_num, gate_up_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 11
             } else {
-                internal_buffers.emplace_back(layout_unused, false);  // 13: no quantized GEMM input in this call
-                internal_buffers.emplace_back(layout_unused, false);  // 14: no quantized hidden states in this call
+                internal_buffers.emplace_back(layout_unused, false);  // 10: no quantized GEMM input in this call
+                internal_buffers.emplace_back(layout_unused, false);  // 11: no quantized hidden states in this call
             }
             if (uses_int3_gemm()) {
                 const size_t rows = token_num * max_topk;
                 const size_t max_tiles = MoE3GemmInt3Gemm::get_max_tiles(expert_num, rows);
-                internal_buffers.emplace_back(layout(ov::Shape{max_tiles * 2}, ov::element::i32, cldnn::format::bfyx), false);  // 15
+                internal_buffers.emplace_back(layout(ov::Shape{max_tiles * 2}, ov::element::i32, cldnn::format::bfyx), false);  // 12
             }
         }
 
@@ -2104,10 +2143,10 @@ public:
                 return BufferDescriptor(get_slot_layout(input_layout, _weight_provider->resident_capacity(), expert_num), false, false);
             };
             for (size_t i = 0; i < 3; i++) {
-                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i));  // 16-18: scales
+                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i));  // 13-15: scales
             }
             for (size_t i = 0; i < 3; i++) {
-                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::ZP_0) + 3 * i));  // 19-21: zero points
+                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::ZP_0) + 3 * i));  // 16-18: zero points
             }
         }
         return internal_buffers;
@@ -2226,6 +2265,9 @@ public:
         cldnn::stream& stream = instance.get_network().get_stream();
         cldnn::kernel_arguments_data args;
         cldnn::kernel_arguments_desc desc;
+        desc.arguments.reserve(inputs.size() + outputs.size() + scalar_inputs.size());
+        args.inputs.reserve(inputs.size());
+        args.outputs.reserve(outputs.size());
 
         GPU_DEBUG_TRACE_DETAIL << "moe::execute_stage: " << stage.kernel->get_id() << std::endl;
         for (uint32_t i = 0; i < inputs.size(); i++) {
@@ -3176,7 +3218,14 @@ public:
             int3_tile_count = upload_int3_tiles(stream, instance, grouped_offsets_cpu);
         }
 
-        return exec_grouped_gemm_core(ret_event, stream, instance, scratch, impl, max_tokens_per_expert, int3_tile_count);
+        return exec_grouped_gemm_core(ret_event,
+                                      stream,
+                                      instance,
+                                      scratch,
+                                      impl,
+                                      max_tokens_per_expert,
+                                      _has_shared_expert || instance.needs_completion_event(),
+                                      int3_tile_count);
     }
 
     // Tile list of the u3 expert GEMMs: {expert, first row} of every MoE3GemmInt3Gemm::TILE_ROWS-row tile that holds
@@ -3331,6 +3380,7 @@ public:
                                              scratch_buffers& scratch,
                                              MoeGemmImpl impl,
                                              int max_tokens_per_expert,
+                                             bool need_completion_event,
                                              size_t int3_tile_count = 0) {
         const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
 
@@ -3361,7 +3411,7 @@ public:
                 {instance.output_memory_ptr(0)},
                 {token_num * local_threads_count, 1, 1},
                 {local_threads_count, 1, 1},
-                true /*needs_completion_event*/);
+                need_completion_event);
         }
 
         return ret_event;
@@ -3498,9 +3548,9 @@ public:
         return ret_event;
     }
 
-    // Grouped GEMM with GPU mask gen, used for single-token decode. The GPU mask gen writes the gather token list,
-    // the grouped end-offsets, row_lut and, for the u3 GEMMs, the row tiles straight into the internal buffers, so
-    // unlike the host mask gen of exec_grouped_gemm_cpu_mask_gen there is no host round-trip.
+    // Grouped GEMM with GPU mask gen, used for decode and small multi-token steps up to gpu_mask_gen_max_tokens.
+    // The GPU mask gen writes the gather token list, the grouped end-offsets, row_lut and, for the u3 GEMMs, the
+    // row tiles straight into the internal buffers, avoiding the host round-trip of exec_grouped_gemm_cpu_mask_gen.
     cldnn::event::ptr exec_grouped_gemm_gpu_mask_gen(const std::vector<cldnn::event::ptr>& events,
                                                      cldnn::stream& stream,
                                                      typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
@@ -3522,9 +3572,6 @@ public:
                         max_wgs);
         std::vector<memory::ptr> outputs{intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT],
                                          intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_ACTIVATED_EXPERT_IDS],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_LEN_PER_ACTIVATED_EXPERT],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM],
                                          intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]};
         if (uses_int3_gemm()) {
             outputs.push_back(intermediates_memories[MOE_INTERNAL_BUFFER_INT3_TILES]);
@@ -3541,7 +3588,14 @@ public:
         // The tile list is padded to its upper bound, which is exact for one token: one tile per selected expert
         const size_t int3_tile_count =
             impl == MoeGemmImpl::int3_grouped_gemm ? MoE3GemmInt3Gemm::get_max_tiles(num_total_experts, token_num * static_cast<size_t>(config.top_k)) : 0;
-        return exec_grouped_gemm_core(ret_event, stream, instance, scratch, impl, static_cast<int>(token_num), int3_tile_count);
+        return exec_grouped_gemm_core(ret_event,
+                                      stream,
+                                      instance,
+                                      scratch,
+                                      impl,
+                                      static_cast<int>(token_num),
+                                      !_has_shared_expert && instance.needs_completion_event(),
+                                      int3_tile_count);
     }
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& ins) override {
@@ -3616,20 +3670,14 @@ public:
         }
 
         if (_has_shared_expert) {
-            // Shared expert's down_proj uses sum post-op (output += result), so the
-            // scatter_reduce must have written the MoE output first.  Both are on the
-            // same in-order OCL queue, so submission order guarantees execution order.
-            // No explicit wait() is needed — the in-order queue serializes all GPU work,
-            // and any subsequent primitive on the same queue will see the completed output.
-            if (is_grouped_gemm(impl) && ret_env) {
-                // ensure grouped GEMM fully completes before executing shared expert, which relies on its output being ready;
-                // For grouped_gemm path, scatter_reduce (OCL) is preceded by multiple OCL <--> OneDNN
-                // transitions inside exec_grouped_gemm_cpu_mask_gen. The implicit ordering between
-                // the OCL queue and OneDNN's stream cannot be relied upon across this many
-                // back-and-forth submissions, so the shared expert's down_proj sum post-op
-                // (which reads+writes final_hidden_states) can race with scatter_reduce.
-                // Force the scatter_reduce write to be visible before submitting the shared expert.
-                ret_env->wait();
+            if (is_grouped_gemm(impl)) {
+                if (use_gpu_mask_gen) {
+                    // GPU mask gen stays on the in-order device queue: enforce ordering between OCL scatter_reduce
+                    // and OneDNN shared-expert down_proj (sum post-op) on the device without stalling the host thread.
+                    stream.enqueue_barrier();
+                } else if (ret_env) {
+                    ret_env->wait();
+                }
             }
             return execute_shared_expert(stream, instance, scratch, token_num, ret_env);
         }
