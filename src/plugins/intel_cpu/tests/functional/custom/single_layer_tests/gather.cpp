@@ -289,12 +289,12 @@ protected:
     void SetUp() override {
         const auto& [dataShape, indicesShape, axis, isIndicesConst, isDynamic] = this->GetParam();
         targetDevice = ov::test::utils::DEVICE_CPU;
-        auto toInputShape = [&](const ov::Shape& shape) -> InputShape {
-            return {isDynamic ? ov::PartialShape::dynamic(shape.size()) : ov::PartialShape{}, {shape}};
+        auto toInputShape = [](const ov::Shape& shape, bool dynamic) -> InputShape {
+            return {dynamic ? ov::PartialShape::dynamic(shape.size()) : ov::PartialShape{}, {shape}};
         };
-        std::vector<InputShape> inputShapes{toInputShape(dataShape)};
+        std::vector<InputShape> inputShapes{toInputShape(dataShape, isDynamic)};
         if (!isIndicesConst) {
-            inputShapes.push_back(toInputShape(indicesShape));
+            inputShapes.push_back(toInputShape(indicesShape, isDynamic));
         }
         init_input_shapes(inputShapes);
 
