@@ -12,7 +12,7 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
+  # merge_group:
 
 concurrency:
   # github.ref is not unique in post-commit

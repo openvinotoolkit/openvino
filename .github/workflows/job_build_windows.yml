@@ -84,7 +84,7 @@ on:
         description: 'Build job timeout in minutes'
         type: number
         required: false
-        default: 180
+        default: 240
 
 permissions: read-all
 
@@ -94,7 +94,7 @@ env:
 
 jobs:
   Build:
-    timeout-minutes: ${{ inputs.target-arch == 'arm64' && 300 || 180 }}
+    timeout-minutes: ${{ inputs.target-arch == 'arm64' && 300 || 240 }}
     defaults:
       run:
         shell: pwsh

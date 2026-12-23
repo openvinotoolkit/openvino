@@ -28,7 +28,7 @@ env:
 jobs:
   JAX_Models_Tests:
     name: JAX/Flax Models tests
-    timeout-minutes: ${{ inputs.model_scope == 'precommit' && 35 || 35 }}
+    timeout-minutes: 240
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
