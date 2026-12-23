@@ -88,7 +88,7 @@ jobs:
     name: Build ${{ matrix.arch }}
     needs: [Smart_CI, Docker]
     if: "!needs.smart_ci.outputs.skip_workflow"
-    timeout-minutes: 150
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash
@@ -116,8 +116,6 @@ jobs:
       BUILD_TYPE: Release
       INSTALL_DIR: android_package
       INSTALL_TEST_DIR: android_tests
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      CMAKE_C_COMPILER_LAUNCHER: sccache
       SCCACHE_IGNORE_SERVER_IO_ERROR: 1
       SCCACHE_SERVER_PORT: 35555
       SCCACHE_ERROR_LOG: /__w/openvino/sccache_log.txt

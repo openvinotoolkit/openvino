@@ -109,7 +109,7 @@ env:
 jobs:
   Build:
     name: Build
-    timeout-minutes: 150
+    timeout-minutes: 240
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
@@ -125,8 +125,6 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive # to prevent apt-get from waiting user input
       CMAKE_BUILD_TYPE: 'Release'
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      CMAKE_C_COMPILER_LAUNCHER: sccache
       SCCACHE_IGNORE_SERVER_IO_ERROR: 1
       SCCACHE_SERVER_PORT: 35555
       SCCACHE_ERROR_LOG: ${{ github.workspace }}/sccache_log.txt
@@ -144,6 +142,7 @@ jobs:
       MANIFEST_PATH: '${{ github.workspace }}/openvino/manifest.yml'
       PRODUCT_TYPE: public_linux_${{ inputs.os }}_${{ inputs.arch }}${{ inputs.build-variant && format('_{0}', inputs.build-variant) || '' }}_release
       COVERAGE_NOTES_DIR: ${{ github.workspace }}/coverage_build_notes
+      BUILD_PROFILE_DIR: ${{ github.workspace }}/build_profile
       PIP_INDEX_URL: ${{ contains(inputs.runner, 'aks') && 'http://pip-proxy.pip-proxy.svc.cluster.local/simple/' || '' }}
       PIP_TRUSTED_HOST: ${{ contains(inputs.runner, 'aks') && 'pip-proxy.pip-proxy.svc.cluster.local' || '' }}
       # Hard-coded at workflow call site; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
@@ -258,7 +257,26 @@ jobs:
 
       - name: Cmake build - OpenVINO
         id: cmake_build_openvino
-        run: cmake --build ${BUILD_DIR} --parallel ${CMAKE_BUILD_PARALLEL_LEVEL} --config ${{ env.CMAKE_BUILD_TYPE }} -- --quiet
+        run: |
+          rm -rf "${BUILD_PROFILE_DIR}" && mkdir -p "${BUILD_PROFILE_DIR}"
+          bash "${OPENVINO_REPO}/.github/scripts/monitor_build_resources.sh" "${BUILD_PROFILE_DIR}/resources.log" 10 &
+          MONITOR_PID=$!
+          trap 'kill ${MONITOR_PID} 2>/dev/null || true' EXIT
+          cmake --build ${BUILD_DIR} --parallel ${CMAKE_BUILD_PARALLEL_LEVEL} --config ${{ env.CMAKE_BUILD_TYPE }}
+
+      - name: Collect build profile - OpenVINO
+        if: ${{ always() && steps.cmake_build_openvino.outcome != 'skipped' }}
+        run: |
+          bash "${OPENVINO_REPO}/.github/scripts/collect_ninja_logs_snapshot.sh" "${BUILD_PROFILE_DIR}" cmake_build_openvino "${BUILD_DIR}"
+          tar -czf "${{ github.workspace }}/ninja_logs.tar.gz" -C "${BUILD_PROFILE_DIR}" .
+
+      - name: Upload build profile - OpenVINO
+        if: ${{ always() && steps.cmake_build_openvino.outcome != 'skipped' }}
+        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        with:
+          name: ninja_log_${{ inputs.os }}_${{ inputs.arch }}${{ inputs.build-variant && format('_{0}', inputs.build-variant) || '' }}
+          path: ${{ github.workspace }}/ninja_logs.tar.gz
+          if-no-files-found: 'warn'
 
       - name: Show sccache stats
         run: ${SCCACHE_PATH} --show-stats
