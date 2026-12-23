@@ -503,11 +503,14 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
         auto slice_start = symbols["slice_start"];
         auto slice_stop = symbols["slice_stop"];
 
+        const auto transpose = pattern_map.at(x).get_node_shared_ptr();
+        ov::NodeVector fused_nodes{rope_node, transpose};
+
         auto config = rope_node->get_config();
         if (config.is_interleaved) {
             // The plugins do not support slicing in the interleaved mode, so Slice stays in the graph.
             config.input_trans0213 = true;
-            rope_node->input(0).replace_source_output(pattern_map.at(x).get_node()->input_value(0));
+            rope_node->input(0).replace_source_output(transpose->input_value(0));
         } else if (pattern_map.count(input_to_slice) && slice_start.is_integer() && slice_stop.is_integer()) {
             // Axis 3 is static (guaranteed by input_to_slice's predicate); resolve the
             // negative bounds against its real extent before storing as size_t offsets.
@@ -520,6 +523,7 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
             config.slice_start = static_cast<size_t>(start);
             config.slice_stop = static_cast<size_t>(stop);
             config.input_trans0213 = true;
+            fused_nodes.push_back(transpose->get_input_node_shared_ptr(0));
             rope_node->input(0).replace_source_output(sliced_input);
         } else if (pattern_map.count(input_to_trans)) {
             config.input_trans0213 = true;
@@ -527,6 +531,7 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
         } else {
             return false;
         }
+        ov::copy_runtime_info(fused_nodes, rope_node);
         rope_node->set_config(config);
         rope_node->validate_and_infer_types();
         register_new_node(rope_node);

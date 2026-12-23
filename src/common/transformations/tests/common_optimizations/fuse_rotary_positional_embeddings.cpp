@@ -39,6 +39,7 @@
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/common_optimizations/move_eltwise_up_data_movement.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
+#include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/utils/gen_pattern.hpp"
 
 using namespace testing;
@@ -499,7 +500,8 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_with_gather) {
 
 static std::shared_ptr<ov::Model> make_rope_preprocess_model(int64_t slice_start,
                                                              int64_t slice_stop,
-                                                             bool dynamic_ndims = false) {
+                                                             bool dynamic_ndims = false,
+                                                             bool is_interleaved = false) {
     const int batch = 2, seq_len = 16, num_heads = 32, ndims = 80, rotary_ndims = 20;
 
     ov::Dimension ndims_dim = dynamic_ndims ? ov::Dimension::dynamic() : ov::Dimension(ndims);
@@ -514,6 +516,7 @@ static std::shared_ptr<ov::Model> make_rope_preprocess_model(int64_t slice_start
 
     ov::op::internal::RoPE::Config config;
     config.rotary_ndims = rotary_ndims;
+    config.is_interleaved = is_interleaved;
     auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{transpose, param_cos, param_sin}, config);
     return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
 }
@@ -539,13 +542,17 @@ static std::shared_ptr<ov::Model> make_rope_fused_model(size_t slice_start, size
     return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
 }
 
-// Dynamic sliced-axis reference graph: the real Slice can't be folded (its bounds can't be
-// resolved against an unknown extent), but Transpose still folds into RoPE's config.
-static std::shared_ptr<ov::Model> make_rope_transpose_folded_model(int64_t slice_start, int64_t slice_stop) {
-    const int batch = 2, seq_len = 16, num_heads = 32, rotary_ndims = 20;
+// Reference graph where only Transpose folds into RoPE's config: the real Slice can't be folded if the
+// sliced axis is dynamic (its bounds can't be resolved against an unknown extent) or RoPE is interleaved.
+static std::shared_ptr<ov::Model> make_rope_transpose_folded_model(int64_t slice_start,
+                                                                   int64_t slice_stop,
+                                                                   bool dynamic_ndims = true,
+                                                                   bool is_interleaved = false) {
+    const int batch = 2, seq_len = 16, num_heads = 32, ndims = 80, rotary_ndims = 20;
 
-    auto input = std::make_shared<v0::Parameter>(ov::element::f32,
-                                                 ov::PartialShape{batch, seq_len, num_heads, ov::Dimension::dynamic()});
+    ov::Dimension ndims_dim = dynamic_ndims ? ov::Dimension::dynamic() : ov::Dimension(ndims);
+    auto input =
+        std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{batch, seq_len, num_heads, ndims_dim});
     auto param_cos =
         std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 1, (size_t)seq_len, (size_t)rotary_ndims});
     auto param_sin =
@@ -555,6 +562,7 @@ static std::shared_ptr<ov::Model> make_rope_transpose_folded_model(int64_t slice
     ov::op::internal::RoPE::Config config;
     config.rotary_ndims = rotary_ndims;
     config.input_trans0213 = true;
+    config.is_interleaved = is_interleaved;
     auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{slice, param_cos, param_sin}, config);
     return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
 }
@@ -607,6 +615,56 @@ TEST_F(TransformationTestsF, ConvertToROPE_Preprocess_NegativeSliceBoundsOutOfRa
     manager.register_pass<ov::pass::RoPEFusionPreprocess>();
     model_ref = make_rope_preprocess_model(-1000, -8);
 }
+
+struct RoPEPreprocessFusedNamesParams {
+    std::string name;
+    bool dynamic_ndims;
+    bool is_interleaved;
+    std::vector<std::string> fused_names;
+};
+
+void PrintTo(const RoPEPreprocessFusedNamesParams& params, std::ostream* os) {
+    *os << params.name;
+}
+
+class RoPEFusionPreprocessFusedNamesTest : public TransformationTestsF,
+                                           public WithParamInterface<RoPEPreprocessFusedNamesParams> {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& params = GetParam();
+        model = make_rope_preprocess_model(0, 20, params.dynamic_ndims, params.is_interleaved);
+        const auto rope = model->get_result()->get_input_node_shared_ptr(0);
+        const auto transpose = rope->get_input_node_shared_ptr(0);
+        rope->set_friendly_name("rope");
+        transpose->set_friendly_name("transpose");
+        transpose->get_input_node_shared_ptr(0)->set_friendly_name("slice");
+        manager.register_pass<ov::pass::RoPEFusionPreprocess>();
+
+        const bool slice_is_fused = !params.dynamic_ndims && !params.is_interleaved;
+        model_ref = slice_is_fused
+                        ? make_rope_fused_model(0, 20)
+                        : make_rope_transpose_folded_model(0, 20, params.dynamic_ndims, params.is_interleaved);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        const auto rope = model->get_result()->get_input_node_shared_ptr(0);
+        EXPECT_EQ(ov::getFusedNamesVector(rope), GetParam().fused_names);
+    }
+};
+
+TEST_P(RoPEFusionPreprocessFusedNamesTest, AbsorbedNodesAreListed) {}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTestsF,
+                         RoPEFusionPreprocessFusedNamesTest,
+                         Values(RoPEPreprocessFusedNamesParams{"slice", false, false, {"rope", "slice", "transpose"}},
+                                RoPEPreprocessFusedNamesParams{"dynamic_slice", true, false, {"rope", "transpose"}},
+                                RoPEPreprocessFusedNamesParams{"interleaved", false, true, {"rope", "transpose"}}),
+                         [](const TestParamInfo<RoPEPreprocessFusedNamesParams>& info) {
+                             return info.param.name;
+                         });
 
 TEST_F(TransformationTestsF, ConvertToROPE_GPTJ) {
     disable_rt_info_check();
