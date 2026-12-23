@@ -126,6 +126,19 @@ void PagedQSAIndexer::validate_and_infer_types() {
             " is ",
             in_et);
     }
+    if (m_config.dsa_kpool) {
+        // The kernels read pool_ape and head_weights at the activation precision.
+        for (const auto idx : {InputIdx::POOL_APE, InputIdx::HEAD_WEIGHTS}) {
+            const auto& in_et = get_input_element_type(idx);
+            NODE_VALIDATION_CHECK(
+                this,
+                element::Type::merge(activation_et, activation_et, in_et),
+                "PagedQSAIndexer expects all floating-point activation inputs to share one element type; input ",
+                idx,
+                " is ",
+                in_et);
+        }
+    }
     NODE_VALIDATION_CHECK(this,
                           activation_et.is_dynamic() || activation_et.is_real(),
                           "PagedQSAIndexer expects floating-point activation inputs, got ",

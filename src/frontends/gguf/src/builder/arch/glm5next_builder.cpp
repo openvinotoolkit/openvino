@@ -17,6 +17,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <map>
+#include <optional>
 
 #include "builder/api/metadata_store.hpp"
 #include "builder/blocks/common.hpp"
@@ -31,7 +33,6 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
-#include "openvino/op/gated_residual.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/greater_eq.hpp"
@@ -45,21 +46,15 @@
 #include "openvino/op/one_hot.hpp"
 #include "openvino/op/pad.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/op/qsa_prepare.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_mean.hpp"
-#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sigmoid.hpp"
-#include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
-#include "openvino/op/sparse_attention.hpp"
-#include "openvino/op/sparse_attention_indexer.hpp"
-#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/topk.hpp"
@@ -122,10 +117,10 @@ public:
         }
         m_cfg.configure_graph(m_emit, context.metadata);
         auto& graph = *m_emit.graph();
-        graph.component = context.component;
         // Stream mixing folds the batch into tokens and the indexer uses a single cache length.
         // Keep one sequence until both the recurrent states and sparse lengths are per sequence.
         graph.model_contract.batchable_recurrent = false;
+        graph.component = context.component;
         if (m_export_hidden)
             graph.model_contract.sequence_outputs.push_back("last_hidden_state");
         if (m_draft)
@@ -136,15 +131,15 @@ public:
         auto shexp = m_meta.get_float_array(m_arch + ".swiglu_clamp_shexp");
         if (shexp.empty())
             shexp = exp;
-        float limit = 0.0f;
+        std::optional<float> limit;
         for (const auto* arr : {&exp, &shexp})
             for (size_t il = 0; il < arr->size() && il < static_cast<size_t>(m_cfg.n_layer); ++il) {
                 const auto v = static_cast<float>((*arr)[il]);
-                OPENVINO_ASSERT(limit == 0.0f || v == limit,
+                OPENVINO_ASSERT(!limit || v == *limit,
                                 "[GGUF] glm5next: per-layer or per-kind SwiGLU clamp limits are not supported");
                 limit = v;
             }
-        m_cfg.swiglu_clamp = limit > 1e-6f ? limit : 0.0f;
+        m_cfg.swiglu_clamp = limit && *limit > 1e-6f ? *limit : 0.0f;
     }
 
     std::shared_ptr<GgufGraph> build() override {
@@ -225,9 +220,9 @@ public:
 
 private:
     struct Mix {
-        std::string y;  // [1, 1, T, E] pre-weighted sum of the streams
-        Out post;       // [1, T, hc]
-        Out comb;       // [1, T, hc(src), hc(dst)]
+        std::string y;     // [1, 1, T, E] pre-weighted sum of the streams
+        std::string post;  // [1, T, hc]
+        std::string comb;  // [1, T, hc(src), hc(dst)]
     };
 
     void read_hparams() {
@@ -320,42 +315,42 @@ private:
     }
 
     // ---- mHC ------------------------------------------------------------------------------------------------
-    using GatedResidual = ov::op::internal::GatedResidual;
-
-    GatedResidual::Config manifold_config(GatedResidual::Mode mode) const {
-        GatedResidual::Config config;
-        config.kind = GatedResidual::Kind::MANIFOLD;
-        config.mode = mode;
-        config.hc_count = m_hc;
-        config.hidden_size = m_cfg.n_embd;
-        config.produce_write_gate = mode == GatedResidual::Mode::READ;
-        config.epsilon = m_cfg.rms_eps;
-        config.sinkhorn_iterations = m_sk_iters;
-        config.mix_eps = m_hc_eps;
-        return config;
+    std::map<std::string, ov::Any> manifold_attributes() const {
+        return {{"hidden_size", static_cast<int64_t>(m_cfg.n_embd)},
+                {"streams", m_hc},
+                {"eps", m_cfg.rms_eps},
+                {"mix_eps", m_hc_eps},
+                {"sinkhorn_iterations", m_sk_iters}};
     }
 
     Mix hc_pre(const Out& h, const std::string& p, const std::string& kind) {
         const auto tag = p + "hc_" + kind;
-        // GLM normalizes the flattened streams without a learned gain.
-        const auto gain = ov::op::v0::Constant::create(f32, {static_cast<size_t>(m_hc * m_cfg.n_embd)}, {1.f});
-        const auto read = std::make_shared<GatedResidual>(
-            ov::OutputVector{h,
-                             gain,
-                             weight(tag + "_fn.weight"),
-                             reshape(weight(tag + "_scale.weight"), {3}),
-                             reshape(weight(tag + "_base.weight"), {(2 + m_hc) * m_hc})},
-            manifold_config(GatedResidual::Mode::READ));
-        return {reg(tag + "_pre", reshape(read->output(0), {1, 1, -1, m_cfg.n_embd})),
-                read->output(1),
-                read->output(2)};
+        const auto fn = tag + "_fn.weight";
+        m_emit.add_weight(fn);
+        const auto scale = reg(tag + "_scale", reshape(weight(tag + "_scale.weight"), {3}));
+        const auto base = reg(tag + "_base", reshape(weight(tag + "_base.weight"), {(2 + m_hc) * m_hc}));
+        const auto post = tag + "_post";
+        const auto comb = tag + "_comb";
+        const auto mixed = m_emit.add_op("GGML_OP_DSV4_HC_PRE",
+                                         tag + "_mixed",
+                                         {reg(tag + "_streams", h), fn, scale, base},
+                                         106,
+                                         manifold_attributes(),
+                                         {post, comb});
+        return {blocks::reshape(m_emit, mixed, {1, 1, -1, m_cfg.n_embd}, tag + "_pre"), post, comb};
     }
 
     Out hc_post(const Out& y, const Out& h, const Mix& mix) {
-        // READ and WRITE both use comb[src][dst].
-        return std::make_shared<GatedResidual>(
-            ov::OutputVector{h, reshape(y, {1, -1, m_cfg.n_embd}), mix.post, mix.comb},
-            manifold_config(GatedResidual::Mode::WRITE));
+        // Paged prefill changes the residual prefix from [1, T] to [T, 1].
+        const auto shape = std::make_shared<ov::op::v3::ShapeOf>(h, ov::element::i64);
+        const auto prefix = std::make_shared<ov::op::v8::Gather>(shape, ci64({0, 1}), ci64({0}));
+        const auto target = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{prefix, ci64({m_cfg.n_embd})}, 0);
+        const auto update = reg(mix.y + "_update", std::make_shared<ov::op::v1::Reshape>(y, target, false));
+        return val(m_emit.add_op("GGML_OP_DSV4_HC_POST",
+                                 mix.y + "_out",
+                                 {reg(mix.y + "_residual", h), update, mix.post, mix.comb},
+                                 106,
+                                 manifold_attributes()));
     }
 
     // ---- KDA (Kimi Delta Attention) ---------------------------------------------------------------------------
@@ -397,21 +392,22 @@ private:
         const auto v = conv("v");
 
         // decay gate: g = lb * sigmoid(-(f_b f_a x + dt_bias) * A), per key dimension; ssm_a holds -exp(A_log)
-        auto f = val(mm(p + "ssm_f_b.weight", mm(p + "ssm_f_a.weight", x, p + "kda_f_a"), p + "kda_f_b"));
-        Out g1 = std::make_shared<ov::op::v1::Add>(f, reshape(weight(p + "ssm_dt.bias"), {d_inner}));
-        g1 = std::make_shared<ov::op::v1::Multiply>(reshape(g1, {1, -1, H, Dh}),
-                                                    reshape(weight(p + "ssm_a"), {1, 1, H, 1}));
-        Out g;
-        if (std::isfinite(m_kda_lb)) {
-            g = std::make_shared<ov::op::v1::Multiply>(
-                std::make_shared<ov::op::v0::Sigmoid>(std::make_shared<ov::op::v1::Multiply>(g1, cf32(-1.0f))),
-                cf32(m_kda_lb));
-        } else {
-            OPENVINO_THROW("[GGUF] glm5next: KDA without a gate lower bound is not supported");
-        }
-        const auto gate = reg(p + "kda_gate", g);
+        // f_a, g_a and beta read the same x
+        mm(p + "ssm_f_a.weight", x, p + "kda_f_a");
+        mm(p + "ssm_g_a.weight", x, p + "kda_g_a");
+        mm(p + "ssm_beta.weight", x, p + "kda_beta_lin");
+        OPENVINO_ASSERT(std::isfinite(m_kda_lb), "[GGUF] glm5next: KDA without a gate lower bound is not supported");
+        const auto f = mm(p + "ssm_f_b.weight", p + "kda_f_a", p + "kda_f_b");
+        const auto bias = reg(p + "kda_bias", reshape(weight(p + "ssm_dt.bias"), {d_inner}));
+        const auto biased = m_emit.add_op("GGML_OP_ADD", p + "kda_biased", {f, bias});
+        const auto heads = blocks::reshape(m_emit, biased, {1, -1, H, Dh}, p + "kda_f_heads");
+        const auto a = reg(p + "kda_a", reshape(weight(p + "ssm_a"), {1, 1, H, 1}));
+        const auto decay = m_emit.add_op("GGML_OP_MUL", p + "kda_decay", {heads, a});
+        const auto neg = blocks::scale(m_emit, decay, -1.f, p + "kda_negative");
+        const auto sig = m_emit.add_op("GGML_UNARY_OP_SIGMOID", p + "kda_sigmoid", {neg});
+        const auto gate = blocks::scale(m_emit, sig, m_kda_lb, p + "kda_gate");
 
-        auto beta = mm(p + "ssm_beta.weight", x, p + "kda_beta_lin");
+        std::string beta = p + "kda_beta_lin";
         beta = m_emit.add_op("GGML_UNARY_OP_SIGMOID", p + "kda_beta_sig", {beta});
         beta = m_emit.add_op("GGML_OP_RESHAPE",
                              p + "kda_beta",
@@ -436,16 +432,17 @@ private:
 
         // RMSNorm(o) * sigmoid(g_b g_a x), per head
         auto normed = blocks::rms_norm(m_emit, attn, p + "ssm_norm.weight", p + "kda_normed", m_cfg.rms_eps);
-        auto g2 = val(mm(p + "ssm_g_b.weight", mm(p + "ssm_g_a.weight", x, p + "kda_g_a"), p + "kda_g_b"));
+        auto g2 = val(mm(p + "ssm_g_b.weight", p + "kda_g_a", p + "kda_g_b"));
         // the gate takes the scan output's own [B, T, H, Dh] shape: [1, T, ...] as built, [tokens, 1, ...] after
         // SDPAToPagedAttention (a fixed {1, -1, H, Dh} would broadcast to [T, T, H, Dh] there)
         auto g2_like =
             std::make_shared<ov::op::v1::Reshape>(g2,
                                                   std::make_shared<ov::op::v3::ShapeOf>(val(normed), ov::element::i64),
                                                   false);
-        auto gated =
-            std::make_shared<ov::op::v1::Multiply>(val(normed), std::make_shared<ov::op::v0::Sigmoid>(g2_like));
-        const auto merged = reg(p + "kda_gated", reshape(gated, {1, 1, -1, d_inner}));
+        const auto output_gate =
+            m_emit.add_op("GGML_UNARY_OP_SIGMOID", p + "kda_output_gate", {reg(p + "kda_like", g2_like)});
+        const auto gated = m_emit.add_op("GGML_OP_MUL", p + "kda_product", {normed, output_gate});
+        const auto merged = blocks::reshape(m_emit, gated, {1, 1, -1, d_inner}, p + "kda_gated");
         return mm(p + "attn_output.weight", merged, p + "kda_out");
     }
 
@@ -463,11 +460,11 @@ private:
         return val(written);
     }
 
-    // MLA + k-pool DSA through the public sparse-attention ops: QSAPrepare(softmax_gate) builds the pooled block
-    // keys and carries them (and the incomplete block's rows) as recurrent state, SparseAttentionIndexer picks the
-    // top blocks, SparseAttention attends to them plus the incomplete tail over the latent cache (k = v = latent).
-    // CB conversion turns these into PagedQSAIndexer + PagedSparseAttention (FuseQSAIndexer,
-    // PagedSparseAttentionFusion).
+    // MLA + k-pool DSA: the internal DSAPrepare builds the gated pooled block keys and carries them (and the
+    // incomplete block's rows) as recurrent state, SparseAttentionIndexer picks the top blocks, SparseAttention
+    // attends to them plus the incomplete tail over the latent cache (k = v = latent). FuseDSAIndexer fuses the first
+    // two into QSAIndexer, and CB conversion turns that into PagedQSAIndexer + PagedSparseAttention
+    // (PagedDSAIndexerFusion, PagedSparseAttentionFusion).
     // (B, T) of this call, from the positions: [1, 1, 1, T] as built, [B, 1, 1, T] after adapt_to_genai, and
     // [tokens, 1, 1, 1] after SDPAToPagedAttention. The builder's activations fold B * T into one row axis; the
     // attention ops need B and T apart so that the paged fusions see tokens on the batch axis.
@@ -512,17 +509,16 @@ private:
 
         auto iq = to_bt(val(mm(p + "indexer.attn_q_b.weight", qr, p + "indexer_q")), {Hi, Di});  // [B, T, Hi, Di]
         auto q_idx = transpose(iq, {0, 2, 1, 3});                                                // [B, Hi, T, Di]
-        auto ik = m_emit.add_op("GGML_OP_NORM",
-                                p + "indexer_k_ln",
-                                {mm(p + "indexer.attn_k.weight", x, p + "indexer_k_lin")},
-                                0,
-                                {{"eps", m_ln_eps}});
+        mm(p + "indexer.attn_k.weight", x, p + "indexer_k_lin");
+        mm(p + "indexer_compressor_gate.weight", x, p + "indexer_gate");
+        mm(p + "indexer.proj.weight", x, p + "indexer_w");
+        auto ik = m_emit.add_op("GGML_OP_NORM", p + "indexer_k_ln", {p + "indexer_k_lin"}, 0, {{"eps", m_ln_eps}});
         Out ikn = std::make_shared<ov::op::v1::Add>(
             std::make_shared<ov::op::v1::Multiply>(val(ik), reshape(weight(p + "indexer.k_norm.weight"), {Di})),
             reshape(weight(p + "indexer.k_norm.bias"), {Di}));
-        auto ig = val(mm(p + "indexer_compressor_gate.weight", x, p + "indexer_gate"));
+        auto ig = val(p + "indexer_gate");
         auto raw = to_bt(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ikn, ig}, -1), {2 * Di});  // [B, T, 2Di]
-        auto wts = to_bt(std::make_shared<ov::op::v1::Multiply>(val(mm(p + "indexer.proj.weight", x, p + "indexer_w")),
+        auto wts = to_bt(std::make_shared<ov::op::v1::Multiply>(val(p + "indexer_w"),
                                                                 cf32(1.0f / std::sqrt(static_cast<float>(Di * Hi)))),
                          {Hi});  // [B, T, Hi]
         // key_length: tokens in the cache after this call = max position + 1
@@ -533,38 +529,35 @@ private:
         const std::string sb = "idx_blocks_l" + std::to_string(il), si = "idx_incomplete_l" + std::to_string(il);
         m_emit.add_input(sb, f32, ps({1, D, Di}));
         m_emit.add_input(si, f32, ps({1, R - 1, 2 * Di}));
-        auto empty3 = ov::op::v0::Constant::create(f32, {1, 0, 0}, std::vector<float>{});
-        auto empty1 = ov::op::v0::Constant::create(f32, {0}, std::vector<float>{});
-        auto empty_rope = ov::op::v0::Constant::create(f32, {1, 0}, std::vector<float>{});
-        // GGUF ape is ne [Di, R], i.e. an OV [R, Di] tensor; QSAPrepare takes pool_bias [Di, R]
+        // GGUF ape is ne [Di, R], i.e. an OV [R, Di] tensor; DSAPrepare takes pool_bias [Di, R]
         auto bias = transpose(reshape(weight(p + "indexer_compressor_ape.weight"), {R, Di}), {1, 0});
-        auto prep = std::make_shared<ov::op::v17::QSAPrepare>(
-            ov::OutputVector{raw, val(sb), key_length, empty3, empty3, empty1, val(si), empty_rope, bias},
-            R,
-            1e-6f,
-            "softmax_gate");
-        reg(sb + "_out", prep->output(0));
-        reg(si + "_out", prep->output(1));
+        const auto lengths = reg(p + "key_length", key_length);
+        const auto count = p + "block_count";
+        const auto indices = m_emit.add_op("GGUF_OP_QSA_INDEXER",
+                                           p + "block_indices",
+                                           {reg(p + "index_query", q_idx),
+                                            reg(p + "index_raw", raw),
+                                            lengths,
+                                            sb,
+                                            si,
+                                            reg(p + "pool_bias", bias),
+                                            reg(p + "index_weights", wts)},
+                                           106,
+                                           {{"key_block_size", R}, {"token_budget", m_idx_topk}},
+                                           {count, sb + "_out", si + "_out"});
         for (const auto& st : {sb, si}) {
             graph.model_output_names.push_back(st + "_out");
             graph.recurrent_states.emplace_back(st, st + "_out");
         }
-
-        auto sai = std::make_shared<ov::op::v17::SparseAttentionIndexer>(
-            ov::OutputVector{q_idx, prep->output(0), key_length, wts},
-            R,
-            m_idx_topk,
-            1);
-        // q_abs [H, B*T, L] -> [B, H, T, L]
-        auto q4 = transpose(to_bt_heads(q_abs, H, L), {1, 0, 2, 3});
-        const auto& kv = C;  // [B, 1, Tc, L], k = v = latent
-        auto scale = cf32(1.0f / std::sqrt(static_cast<float>(Dh)));
-        auto att = std::make_shared<ov::op::v17::SparseAttention>(
-            ov::OutputVector{q4, kv, kv, sai->output(0), sai->output(1), key_length, reshape(scale, {1})},
-            R,
-            1,
-            true);
-        auto o_lat = reshape(transpose(att, {1, 0, 2, 3}), {H, -1, L});  // [B, H, T, L] -> [H, B*T, L]
+        // The sparse attention converter consumes and returns token-major activations.
+        const auto query = reg(p + "mla_query", transpose(to_bt_heads(q_abs, H, L), {1, 2, 0, 3}));
+        const auto kv = reg(p + "latent_cache", C);
+        const auto att = m_emit.add_op("GGUF_OP_SPARSE_ATTENTION",
+                                       p + "mla_attention",
+                                       {query, kv, kv, indices, count, lengths},
+                                       0,
+                                       {{"key_block_size", R}, {"scale", 1.0f / std::sqrt(static_cast<float>(Dh))}});
+        auto o_lat = reshape(transpose(val(att), {2, 0, 1, 3}), {H, -1, L});
         auto wv_b = reshape(weight(p + "attn_v_b.weight"), {H, Dv, L});
         auto o = std::make_shared<ov::op::v0::MatMul>(o_lat, wv_b, false, true);  // [H, T, Dv]
         const auto merged = reg(p + "kqv_out", reshape(transpose(o, {1, 0, 2}), {1, 1, -1, H * Dv}));

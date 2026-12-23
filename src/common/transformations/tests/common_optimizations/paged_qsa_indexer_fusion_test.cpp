@@ -25,8 +25,10 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/dsa_prepare.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/paged_qsa_indexer.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/qsa_prepare.hpp"
 #include "openvino/op/read_value.hpp"
@@ -43,6 +45,7 @@
 #include "openvino/op/util/variable.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
@@ -151,7 +154,9 @@ std::shared_ptr<Model> make_model(const GraphOptions& o, bool paged, element::Ty
     };
     const auto past_block_keys = read_state("block_keys", PartialShape{-1, -1, head_size});
     const auto incomplete_raw_keys = read_state("incomplete_raw_keys", PartialShape{-1, key_block_size - 1, raw_width});
-    const auto incomplete_rope = read_state("incomplete_rope", PartialShape{-1, 2 * rot});
+    // DSA k-pool mode has no RoPE: FuseDSAIndexer connects an empty row, which is not a state.
+    const Output<Node> incomplete_rope = o.dsa ? Output<Node>(param(data_type, PartialShape{-1, 0}))
+                                               : read_state("incomplete_rope", PartialShape{-1, 2 * rot});
     Output<Node> block_keys_cache = std::make_shared<v0::Unsqueeze>(past_block_keys, i64({1}));
     if (o.padding) {
         const auto cache_padding = param(data_type, PartialShape{-1, key_heads, -1, head_size});
@@ -282,7 +287,8 @@ std::shared_ptr<Model> make_model(const GraphOptions& o, bool paged, element::Ty
     const OutputVector states{std::make_shared<v0::Squeeze>(block_keys_state, i64({1})),
                               std::make_shared<v0::Squeeze>(raw_keys_state, i64({1})),
                               rope_state};
-    for (size_t i = 0; i < states.size(); ++i) {
+    // DSA k-pool mode has no RoPE state: as after FuseDSAIndexer, nothing reads the empty incomplete RoPE row.
+    for (size_t i = 0; i < (o.dsa ? states.size() - 1 : states.size()); ++i) {
         if (o.variable_states) {
             sinks.push_back(std::make_shared<v6::Assign>(states[i], variables[i]));
         } else {
@@ -354,6 +360,7 @@ std::unordered_set<std::string> run_paged_qsa_indexer_fusion(const std::shared_p
     pass::Manager manager;
     manager.set_per_pass_validation(false);
     manager.register_pass<pass::PagedQSAIndexerFusion>(pa_params, var_ids_to_remove);
+    manager.register_pass<pass::PagedDSAIndexerFusion>(pa_params, var_ids_to_remove);
     manager.run_passes(model);
     model->add_parameters(pa_params.items());
     model->validate_nodes_and_infer_types();
@@ -362,16 +369,68 @@ std::unordered_set<std::string> run_paged_qsa_indexer_fusion(const std::shared_p
 
 class PagedQSAIndexerFusionTest : public TransformationTestsF, public testing::WithParamInterface<GraphOptions> {};
 
-class PagedQSAIndexerFusionConvertedTest : public PagedQSAIndexerFusionTest {};
+}  // namespace
+
+// Not in an anonymous namespace: GCC rejects the hidden visibility that the RTTI macro gives to an internal type.
+namespace paged_qsa_indexer_fusion_test {
+// Adds the parameters that the fusions created to the model, as SDPAToPagedAttention does after them.
+class AddPaParams : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("AddPaParams");
+    explicit AddPaParams(ov::pass::paged_attention::PaParams& pa_params) : m_pa_params(pa_params) {}
+
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
+        model->add_parameters(m_pa_params.items());
+        model->validate_nodes_and_infer_types();
+        return true;
+    }
+
+private:
+    ov::pass::paged_attention::PaParams& m_pa_params;
+};
+}  // namespace paged_qsa_indexer_fusion_test
+
+namespace {
+
+// Runs the fusions on the fixture's manager and checks the retired variables after TearDown has run it.
+class PagedQSAIndexerFusionConvertedTest : public PagedQSAIndexerFusionTest {
+protected:
+    void TearDown() override {
+        PagedQSAIndexerFusionTest::TearDown();
+        EXPECT_EQ(var_ids_to_remove, expected_var_ids);
+        // The fixture's rt_info check is disabled for the new parameters and constants, so check the operations here.
+        for (const auto& op : model->get_ops()) {
+            if (!ov::is_type<op::v0::Parameter>(op) && !ov::is_type<op::v0::Constant>(op)) {
+                EXPECT_TRUE(op->get_rt_info().count("fused_names_0"))
+                    << op->get_type_name() << " " << op->get_friendly_name();
+            }
+        }
+    }
+
+    pass::paged_attention::PaParams pa_params;
+    std::unordered_set<std::string> var_ids_to_remove;
+    std::unordered_set<std::string> expected_var_ids;
+};
 
 TEST_P(PagedQSAIndexerFusionConvertedTest, ConvertsToPagedQSAIndexer) {
     model = make_model(GetParam(), false);
     model_ref = make_model(GetParam(), true);
+    pa_params = pass::paged_attention::PaParams{model->get_parameters()};
+    // The paged indexer uses the new parameters before AddPaParams adds them to the model.
+    manager.set_per_pass_validation(false);
+    manager.register_pass<pass::PagedQSAIndexerFusion>(pa_params, var_ids_to_remove);
+    manager.register_pass<pass::PagedDSAIndexerFusion>(pa_params, var_ids_to_remove);
+    manager.register_pass<paged_qsa_indexer_fusion_test::AddPaParams>(pa_params);
     comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    // The selections are restored by new Transposes and the states bypass the indexer, so Result inputs are renamed.
+    disable_result_friendly_names_check();
+    // The new PagedAttention parameters and constants have no fused names; TearDown checks the operations.
     disable_rt_info_check();
-    const auto var_ids_to_remove = run_paged_qsa_indexer_fusion(model);
-    EXPECT_EQ(var_ids_to_remove,
-              (std::unordered_set<std::string>{"block_keys", "incomplete_raw_keys", "incomplete_rope"}));
+    expected_var_ids = {"block_keys", "incomplete_raw_keys"};
+    if (!GetParam().dsa) {
+        expected_var_ids.insert("incomplete_rope");
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(PagedQSAIndexerFusion,
@@ -514,6 +573,89 @@ TEST(PagedQSAIndexerFusion, SDPAToPagedAttentionConvertsStatefulQSAPrepareAndInd
         paged_indexers += ov::is_type<op_internal::PagedQSAIndexer>(node);
     }
     EXPECT_EQ(paged_indexers, 1);
+    EXPECT_TRUE(model->get_sinks().empty());
+    const auto& model_params = model->get_parameters();
+    for (const auto& name : {"index_key_cache.0", "index_block_rope_cache.0", "block_index_keys_cache.0"}) {
+        EXPECT_TRUE(std::any_of(model_params.begin(), model_params.end(), [&name](const auto& p) {
+            return p->get_output_tensor(0).get_names().count(name) > 0;
+        })) << name;
+    }
+}
+
+// The DSA form: the internal DSAPrepare, SparseAttentionIndexer with index weights, and no RoPE state.
+TEST(PagedQSAIndexerFusion, SDPAToPagedAttentionConvertsStatefulDSAPrepareAndIndexer) {
+    ParameterVector params{make_named_param("input_ids", element::i64, PartialShape{-1, -1}),
+                           make_named_param("beam_idx", element::i32, PartialShape{-1})};
+    const auto param = [&params](element::Type type, const PartialShape& shape) {
+        params.push_back(std::make_shared<v0::Parameter>(type, shape));
+        return params.back();
+    };
+    // SDPAToPagedAttention requires an SDPA in the model.
+    const auto sdpa_input = param(element::f32, PartialShape{-1, query_heads, -1, head_size});
+    const auto sdpa =
+        std::make_shared<ov::op::v13::ScaledDotProductAttention>(sdpa_input, sdpa_input, sdpa_input, false);
+
+    const auto query = param(element::f32, PartialShape{-1, query_heads, -1, head_size});
+    const auto raw_keys = param(element::f32, PartialShape{-1, -1, 2 * head_size});
+    const auto key_length = param(element::i32, PartialShape{-1});
+    const auto index_weights = param(element::f32, PartialShape{-1, -1, query_heads});
+    const auto pool_bias = v0::Constant::create(element::f32, Shape{head_size, key_block_size}, {0.25f});
+
+    std::vector<std::shared_ptr<op::util::Variable>> variables;
+    const auto read_state = [&](const std::string& id, const PartialShape& shape) {
+        variables.push_back(std::make_shared<op::util::Variable>(op::util::VariableInfo{shape, element::f32, id}));
+        return std::make_shared<v8::Gather>(std::make_shared<v6::ReadValue>(variables.back()),
+                                            params[1],
+                                            v0::Constant::create(element::i64, Shape{}, {0}));
+    };
+    const auto past_block_keys = read_state("block_keys", PartialShape{-1, -1, head_size});
+    const auto incomplete_raw_keys = read_state("incomplete_raw_keys", {-1, key_block_size - 1, 2 * head_size});
+    const auto prepare = std::make_shared<op_internal::DSAPrepare>(
+        OutputVector{raw_keys, past_block_keys, key_length, incomplete_raw_keys, pool_bias},
+        key_block_size);
+    const auto indexer = std::make_shared<ov::op::v17::SparseAttentionIndexer>(
+        OutputVector{query, prepare->output(0), key_length, index_weights},
+        key_block_size,
+        block_topk * key_block_size,
+        selection_heads);
+    SinkVector sinks;
+    for (size_t i = 0; i < variables.size(); ++i) {
+        sinks.push_back(std::make_shared<v6::Assign>(prepare->output(i), variables[i]));
+    }
+    const auto model = std::make_shared<Model>(ResultVector{std::make_shared<v0::Result>(sdpa),
+                                                            std::make_shared<v0::Result>(indexer->output(0)),
+                                                            std::make_shared<v0::Result>(indexer->output(1))},
+                                               sinks,
+                                               params);
+
+    pass::Manager manager;
+    manager.register_pass<pass::SDPAToPagedAttention>();
+    manager.run_passes(model);
+
+    std::shared_ptr<op_internal::PagedQSAIndexer> paged;
+    for (const auto& node : model->get_ops()) {
+        EXPECT_FALSE(
+            (ov::is_type_any_of<op_internal::DSAPrepare, ov::op::v17::SparseAttentionIndexer, op_internal::QSAIndexer>(
+                node)))
+            << node;
+        if (const auto paged_node = ov::as_type_ptr<op_internal::PagedQSAIndexer>(node)) {
+            EXPECT_EQ(paged, nullptr);
+            paged = paged_node;
+        }
+    }
+    ASSERT_NE(paged, nullptr);
+    EXPECT_TRUE(paged->get_config().dsa_kpool);
+    EXPECT_EQ(paged->get_config().indexer_rotary_dim, 0u);
+    EXPECT_EQ(paged->get_config().scale, 1.0f);
+    ASSERT_EQ(paged->get_input_size(), PagedQSAIndexerInputIdx::COUNT_DSA);
+    // A raw key row is [key | gate]; cos / sin are zero-width; the head weights are token-major.
+    EXPECT_EQ(paged->get_input_partial_shape(PagedQSAIndexerInputIdx::RAW_INDEX_KEYS),
+              (PartialShape{-1, 2 * head_size}));
+    EXPECT_EQ(paged->get_input_partial_shape(PagedQSAIndexerInputIdx::ROPE_COS), (PartialShape{-1, 0}));
+    EXPECT_EQ(paged->get_input_partial_shape(PagedQSAIndexerInputIdx::INDEX_KEY_CACHE),
+              (PartialShape{-1, key_heads, -1, 2 * head_size}));
+    EXPECT_EQ(paged->get_input_partial_shape(PagedQSAIndexerInputIdx::HEAD_WEIGHTS), (PartialShape{-1, query_heads}));
+    EXPECT_EQ(paged->input_value(PagedQSAIndexerInputIdx::POOL_APE), pool_bias->output(0));
     EXPECT_TRUE(model->get_sinks().empty());
     const auto& model_params = model->get_parameters();
     for (const auto& name : {"index_key_cache.0", "index_block_rope_cache.0", "block_index_keys_cache.0"}) {

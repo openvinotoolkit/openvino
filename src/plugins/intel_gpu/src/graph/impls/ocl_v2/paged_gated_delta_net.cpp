@@ -100,8 +100,9 @@ bool has_per_key_gate(const RuntimeParams& params) {
 
 bool uses_short_stage(const RuntimeParams& params) {
     // The short kernel has no per-key gate path.
-    if (has_per_key_gate(params))
+    if (has_per_key_gate(params)) {
         return false;
+    }
     return get_xe_core_count(params.get_device_info()) > 20 || is_short_call(params);
 }
 
@@ -110,10 +111,11 @@ int32_t layout_pitch(const cldnn::layout& layout, size_t idx) {
     return idx < pitches.size() ? static_cast<int32_t>(pitches[idx]) : 1;
 }
 
-constexpr size_t pgdn_scalar_count = 14;
+constexpr size_t pgdn_scalar_count = 15;
 
 // The scalar arguments of the kernels: the sequence count; the head offset of query, key and value; their token and head
-// strides; then the token stride and first element of gate and beta, which are crops of a fused projection with fused_gate
+// strides; the token stride, head stride and first element of gate; then the token stride and first element of beta. Gate
+// and beta are crops of a fused projection with fused_gate.
 void set_kernel_scalars(const RuntimeParams& params, size_t sequences, KernelData& kd) {
     const auto head_offset = [](const cldnn::layout& layout) {
         const auto& lower_pads = layout.data_padding._lower_size;
@@ -135,6 +137,10 @@ void set_kernel_scalars(const RuntimeParams& params, size_t sequences, KernelDat
     for (const auto idx : {paged_gated_delta_net::GATE, paged_gated_delta_net::BETA}) {
         const auto& layout = params.input_layouts[idx];
         scalars.push_back(layout_pitch(layout, 0));
+        if (idx == paged_gated_delta_net::GATE) {
+            // A per-key gate [tokens, H, K] can be padded along K. A gate [tokens, H] keeps the step of one element.
+            scalars.push_back(has_per_key_gate(params) ? layout_pitch(layout, 1) : 1);
+        }
         scalars.push_back(static_cast<int32_t>(layout.get_linear_offset()));
     }
     OPENVINO_ASSERT(scalars.size() == pgdn_scalar_count, "[GPU] paged_gated_delta_net: ", scalars.size(), " scalars for ", pgdn_scalar_count, " arguments");
@@ -180,6 +186,9 @@ protected:
         jit.make("SCALE_FACTOR", scale_factor);
         // gate [tokens, H] (one decay per head) or [tokens, H, K] (per-key decay, KDA)
         jit.make("PER_KEY_GATE", params.get_input_layout(4).get_partial_shape().size() == 3 ? 1 : 0);
+        // Padding along K can break the row alignment that subgroup block reads need.
+        const auto& gate_padding = params.get_input_layout(paged_gated_delta_net::GATE).data_padding;
+        jit.make("GATE_BLOCK_READ", !gate_padding && !gate_padding.is_dynamic() ? 1 : 0);
         jit.make("PGDN_FUSED_GATE", desc->fused_gate ? 1 : 0);
 
         return jit;

@@ -110,6 +110,9 @@ const std::vector<std::vector<ov::Shape>> static_shapes = {
     {{2, 1, 8, 64}, {2, 1, 8, 64}, {2, 1, 8, 64}, {2, 8, 64, 64}, {2, 1, 8}, {2, 1, 8}},
     // B=1, S=4, qk_H=2, v_H=8, D=16, Dv=16 (GQA: v_H is multiple of qk_H)
     {{1, 4, 2, 16}, {1, 4, 2, 16}, {1, 4, 8, 16}, {1, 8, 16, 16}, {1, 4, 8}, {1, 4, 8}},
+    // Per-key gate [B, S, v_H, D] (Kimi Delta Attention): each key row of the state decays by its own factor
+    {{1, 4, 2, 16}, {1, 4, 2, 16}, {1, 4, 8, 16}, {1, 8, 16, 16}, {1, 4, 8, 16}, {1, 4, 8}},
+    {{2, 1, 2, 64}, {2, 1, 2, 64}, {2, 1, 2, 32}, {2, 2, 64, 32}, {2, 1, 2, 64}, {2, 1, 2}},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_GatedDeltaNetStatic,

@@ -76,6 +76,7 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/is_inf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/is_nan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/istft.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/lrn.cpp
@@ -120,6 +121,7 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/sign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/slice_scatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/softsign.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/dsa_prepare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_attention_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_fill_empty_rows.cpp

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numeric>
 
 #include "builder/api/metadata_store.hpp"
@@ -14,6 +15,7 @@
 #include "builder/gguf_graph.hpp"
 #include "gtest/gtest.h"
 #include "model_contract.hpp"
+#include "op_table.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
 #include "openvino/frontend/gguf/builder/graph_context.hpp"
@@ -22,6 +24,7 @@
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/runtime/core.hpp"
 #include "projector.hpp"
 
@@ -572,10 +575,28 @@ TEST(GGUFBuilderAPI, Glm5NextKeepsOneSequenceThroughStatefulAdaptation) {
         weight("blk.1.ssm_dt.bias", {32});
         weight("blk.1.ssm_norm.weight", {8});
 
+        auto translators = get_supported_ops();
+        std::map<std::string, size_t> calls;
+        for (const std::string op : {"GGML_OP_DSV4_HC_PRE",
+                                     "GGML_OP_DSV4_HC_POST",
+                                     "GGML_OP_GATED_DELTA_NET",
+                                     "GGUF_OP_QSA_INDEXER",
+                                     "GGUF_OP_SPARSE_ATTENTION"}) {
+            translators.at(op) = [&, op, translate = translators.at(op)](const NodeContext& ctx) {
+                ++calls[op];
+                return translate(ctx);
+            };
+        }
+        env.tensors.translators = &translators;
         ArchRegistry registry;
         const auto definition = registry.find(env.context.metadata);
         ASSERT_TRUE(definition);
         const auto model = convert(definition->factory(env.context)->build());
+        EXPECT_EQ(calls["GGML_OP_DSV4_HC_PRE"], 4u);
+        EXPECT_EQ(calls["GGML_OP_DSV4_HC_POST"], 4u);
+        EXPECT_EQ(calls["GGML_OP_GATED_DELTA_NET"], 1u);
+        EXPECT_EQ(calls["GGUF_OP_QSA_INDEXER"], 1u);
+        EXPECT_EQ(calls["GGUF_OP_SPARSE_ATTENTION"], 1u);
         EXPECT_EQ(read_model_contract(model).batchable_recurrent, std::optional<bool>{false});
         ov::pass::Manager passes;
         passes.register_pass<pass::GGUFMakeStateful>();
@@ -583,6 +604,8 @@ TEST(GGUFBuilderAPI, Glm5NextKeepsOneSequenceThroughStatefulAdaptation) {
         ASSERT_TRUE(pass::AdaptToGenAI().run_on_model(model));
         EXPECT_EQ(model->input("input_ids").get_partial_shape(), (ov::PartialShape{1, -1}));
         EXPECT_EQ(model->input("beam_idx").get_element_type(), ov::element::i32);
+        ASSERT_TRUE(ov::pass::SDPAToPagedAttention().run_on_model(model));
+        ASSERT_NO_THROW(model->reshape({{"input_ids", {7}}, {"position_ids", {7}}}));
     }
 }
 

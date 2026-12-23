@@ -4,6 +4,7 @@
 
 #pragma once
 #include "evaluate_node.hpp"
+#include "openvino/op/dsa_prepare.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gated_residual.hpp"
 #include "openvino/op/multi_head_latent_attention.hpp"
@@ -604,6 +605,10 @@ extern template bool evaluate_node<ov::op::v17::Histc>(std::shared_ptr<ov::Node>
                                                        ov::TensorVector& outputs,
                                                        const ov::TensorVector& inputs);
 
+extern template bool evaluate_node<ov::op::v17::LinearAttention>(std::shared_ptr<ov::Node> node,
+                                                                 ov::TensorVector& outputs,
+                                                                 const ov::TensorVector& inputs);
+
 extern template bool evaluate_node<ov::op::v16::Identity>(std::shared_ptr<ov::Node> node,
                                                           ov::TensorVector& outputs,
                                                           const ov::TensorVector& inputs);
@@ -635,3 +640,7 @@ extern template bool evaluate_node<ov::op::v17::SparseAttention>(std::shared_ptr
 extern template bool evaluate_node<ov::op::v17::SparseAttentionIndexer>(std::shared_ptr<ov::Node> node,
                                                                         ov::TensorVector& outputs,
                                                                         const ov::TensorVector& inputs);
+
+extern template bool evaluate_node<ov::op::internal::DSAPrepare>(std::shared_ptr<ov::Node> node,
+                                                                 ov::TensorVector& outputs,
+                                                                 const ov::TensorVector& inputs);

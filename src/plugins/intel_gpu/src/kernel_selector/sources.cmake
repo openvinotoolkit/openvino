@@ -654,6 +654,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/roll/roll_kernel_selector.hpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_ref.h
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_row_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_row_reduce.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_selector.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_elements_update_kernel_selector.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/scatter_update/scatter_update_kernel_ref.cpp
@@ -911,6 +913,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/mmad.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/resample_utils.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/reshape_dims.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/scatter_elements_update_common.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/sub_group.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/include/unit_type.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/istft_ref.cl
@@ -1000,6 +1003,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/roi_pooling_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/roll_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/scatter_elements_update_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/scatter_elements_update_row_reduce.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/scatter_update_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/search_sorted_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/select_gpu_ref.cl

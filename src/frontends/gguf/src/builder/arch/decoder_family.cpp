@@ -100,7 +100,7 @@ DecoderParameters decoder_family_defaults(const std::string& arch, int layers, i
                                              "mellum",
                                              "gemma4"});
     p.experts.rescale_down_input = arch == "flint";
-    if (is_one_of(arch, {"afmoe", "glm4moe"}))
+    if (is_one_of(arch, {"afmoe", "glm4moe", "glm5next", "glm5-next"}))
         p.experts.routing = ExpertRouting::Sigmoid;
     if (is_one_of(arch, {"qwen35", "qwen35moe", "qwen3next", "qwen4exp"})) {
         p.hybrid.kind = RecurrentKind::GatedDeltaNet;
