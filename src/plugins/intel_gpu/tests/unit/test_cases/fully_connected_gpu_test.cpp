@@ -1422,7 +1422,7 @@ TEST(fully_connected_gpu, bf_tiled_with_pad) {
         tile("tile", input_info("input"), std::vector<int64_t>{1, 2, 1, 1}),
         eltwise("eltw", { input_info("tile"), input_info("eltw_input") }, eltwise_mode::sum),
         crop("crop", input_info("eltw"), tensor{batch_num, feature_num, input_x, input_y}, tensor{0, feature_num, 0, 0}),
-        fully_connected("fc_prim", input_info("crop"), "weights", "", 3, 3)
+        fully_connected("fc_prim", input_info("crop"), "weights", "", 3, 2)
     );
 
     // Set data optimization to allow weights reordering to optimal format
@@ -1568,7 +1568,7 @@ TEST(fully_connected_gpu, bf_tiled_3d_crop_feature_pad_cross_batch) {
                       data("eltw_input", eltw_mem),
                       eltwise("eltw", {input_info("input"), input_info("eltw_input")}, eltwise_mode::sum),
                       crop("crop", input_info("eltw"), tensor{batch_num, feature_num, input_x, input_y}, tensor{0, feature_offset, 0, 0}),
-                      fully_connected("fc_prim", input_info("crop"), "weights", "", 3, 3));
+                      fully_connected("fc_prim", input_info("crop"), "weights", "", 3, 2));
 
     network network(engine, topology, make_forced_fc_config(engine, "fully_connected_gpu_bf_tiled", true));
     ASSERT_TRUE(network.get_primitive("crop")->can_be_optimized());
@@ -1646,7 +1646,7 @@ TEST(fully_connected_gpu, bf_tiled_fp16_large_k_accumulation_accuracy) {
 
         topology topology(input_layout("input", input_mem->get_layout()),
                           data("weights", weights_mem),
-                          fully_connected("fc_prim", input_info("input"), "weights", "", 3, 3));
+                          fully_connected("fc_prim", input_info("input"), "weights", "", 3, 2));
 
         network network(engine, topology, make_forced_fc_config(engine, "fully_connected_gpu_bf_tiled", true));
         network.set_input_data("input", input_mem);
@@ -1691,7 +1691,7 @@ TEST(fully_connected_gpu, bf_tiled_fp16_large_k_accumulation_accuracy) {
 
         topology topo(input_layout("input", input_mem->get_layout()),
                       data("weights", weights_mem),
-                      fully_connected("fc_prim", input_info("input"), "weights", "", 3, 3));
+                      fully_connected("fc_prim", input_info("input"), "weights", "", 3, 2));
         network net(engine, topo, make_forced_fc_config(engine, "fully_connected_gpu_bf_tiled", true));
         net.set_input_data("input", input_mem);
         auto out_mem = net.execute().at("fc_prim").get_memory();
@@ -1728,7 +1728,7 @@ TEST(fully_connected_gpu, bf_tiled_fp32_tile_partial_sum_cancellation) {
 
     topology topology(input_layout("input", input_mem->get_layout()),
                       data("weights", weights_mem),
-                      fully_connected("fc_prim", input_info("input"), "weights", "", 3, 3));
+                      fully_connected("fc_prim", input_info("input"), "weights", "", 3, 2));
 
     network network(engine, topology, make_forced_fc_config(engine, "fully_connected_gpu_bf_tiled", true));
     network.set_input_data("input", input_mem);
@@ -2229,7 +2229,7 @@ TEST(fully_connected_gpu, bf_tiled_with_unaligned_batch) {
         dynamic_fully_connected_reference_calc<ov::float16>(batch_num * feature_num, input_y, output_y, input_data_bfyx, weights_data_bfyx, empty_bias);
     topology topology(input_layout("input", input_mem->get_layout()),
                       data("weights", weights_mem),
-                      fully_connected("fc_prim", input_info("input"), "weights", "", 3, 3));
+                      fully_connected("fc_prim", input_info("input"), "weights", "", 3, 2));
 
     // Set data optimization to allow weights reordering to optimal format
     ExecutionConfig config = get_test_default_config(engine);
@@ -6221,15 +6221,31 @@ INSTANTIATE_TEST_SUITE_P(
     fully_connected_i8_i8_test::PrintToStringParamName
 );
 
+// Only combinations that are not already covered by the 'basic' and 'imad' instantiations
+// (those cover input features {16, 64} x output features {16, 32} and {64} x {64} for bfyx and b_fs_yx_fsv32).
 INSTANTIATE_TEST_SUITE_P(
     mmad,
     fully_connected_i8_i8_test,
     testing::Combine(
         testing::Values(1),
-        testing::Values(16, 43, 64),
+        testing::Values(43),
         testing::Values(1),
         testing::Values(1),
         testing::Values(16, 32, 64),
+        testing::Values(format::bfyx, format::b_fs_yx_fsv32)
+    ),
+    fully_connected_i8_i8_test::PrintToStringParamName
+);
+
+INSTANTIATE_TEST_SUITE_P(
+    mmad_ifm16_ofm64,
+    fully_connected_i8_i8_test,
+    testing::Combine(
+        testing::Values(1),
+        testing::Values(16),
+        testing::Values(1),
+        testing::Values(1),
+        testing::Values(64),
         testing::Values(format::bfyx, format::b_fs_yx_fsv32)
     ),
     fully_connected_i8_i8_test::PrintToStringParamName
@@ -9625,8 +9641,6 @@ using dynamic_fully_connected_gpu_i8_3d = dynamic_fully_connected_gpu<int8_t, in
 
 static const std::vector<ov::Dimension::value_type>
     dyn_batches_full = {1, 2, 4, 7, 8, 9, 15, 16, 31, 32, 33, 47, 48, 49, 58, 63, 64};
-static const std::vector<ov::Dimension::value_type>
-    dyn_batches_smoke = {1, 2, 7, 8, 9, 16, 32, 33, 47, 48, 58};
 
 TEST_P(dynamic_fully_connected_gpu_f32_3d, basic) {
     run_test();
@@ -9639,36 +9653,6 @@ TEST_P(dynamic_fully_connected_gpu_f16_3d, basic) {
 TEST_P(dynamic_fully_connected_gpu_i8_3d, basic) {
     run_test();
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    smoke,
-    dynamic_fully_connected_gpu_f32_3d,
-    ::testing::Combine(
-        ::testing::Values(dyn_batches_smoke),
-        ::testing::Values(10, 32, 42, 53, 64, 128),
-        ::testing::Values(2, 9, 128),
-        ::testing::Values(false, true))
-);
-
-INSTANTIATE_TEST_SUITE_P(
-    smoke,
-    dynamic_fully_connected_gpu_f16_3d,
-    ::testing::Combine(
-        ::testing::Values(dyn_batches_smoke),
-        ::testing::Values(10, 32, 42, 53, 64, 128),
-        ::testing::Values(2, 9, 128),
-        ::testing::Values(false, true))
-);
-
-INSTANTIATE_TEST_SUITE_P(
-    smoke,
-    dynamic_fully_connected_gpu_i8_3d,
-    ::testing::Combine(
-        ::testing::Values(dyn_batches_smoke),
-        ::testing::Values(10, 32, 42, 53, 64, 128),
-        ::testing::Values(2, 9, 128),
-        ::testing::Values(false, true))
-);
 
 INSTANTIATE_TEST_SUITE_P(
     full,
