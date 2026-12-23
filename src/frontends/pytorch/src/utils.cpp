@@ -1339,12 +1339,31 @@ bool index_tensor_on_list(ov::pass::NodeRegistry& rg,
     auto transpose_dims = rg.make<v0::Constant>(element::i32, Shape{permutation_dims.size()}, permutation_dims);
     auto transposed_input = rg.make<v1::Transpose>(data, transpose_dims);
     auto flatten_input = flatten(rg, transposed_input, adv_idx_count);
-    auto cum_adv_index = masked_indices[advanced_ids[adv_idx_count - 1]];
-    cum_adv_index = rg.make<v0::Convert>(cum_adv_index, element::i32);
+    // The indexed axes are flattened into one axis, so a negative index of an inner axis would move to another position
+    // of the outer axes. A negative index of the outermost axis stays correct, because Gather wraps it.
+    const auto get_non_negative_index = [&](size_t axis) -> Output<Node> {
+        const auto index = rg.make<v0::Convert>(masked_indices[axis], element::i32);
+        if (axis == first_advanced_axis || is_masked_bool[axis]) {
+            return index;
+        }
+        if (const auto constant = ov::as_type_ptr<v0::Constant>(masked_indices[axis].get_node_shared_ptr())) {
+            const auto values = constant->cast_vector<int64_t>();
+            if (std::all_of(values.begin(), values.end(), [](int64_t value) {
+                    return value >= 0;
+                })) {
+                return index;
+            }
+        }
+        const auto dimension = rg.make<v0::Squeeze>(input_dims->output(axis), zero);
+        const auto is_negative = rg.make<v1::Less>(index, zero);
+        const auto wrapped_index = rg.make<v1::Add>(index, dimension);
+        return rg.make<v1::Select>(is_negative, wrapped_index, index);
+    };
+    auto cum_adv_index = get_non_negative_index(advanced_ids[adv_idx_count - 1]);
     auto multiplier = input_dims->output(advanced_ids[adv_idx_count - 1]);
     for (int i = static_cast<int>(adv_idx_count) - 2; i > -1; i--) {
         auto input_id = advanced_ids[i];
-        auto m_idx = rg.make<v0::Convert>(masked_indices[input_id], element::i32);
+        auto m_idx = get_non_negative_index(input_id);
         auto adv_index = rg.make<v1::Multiply>(m_idx, multiplier);
         cum_adv_index = rg.make<v1::Add>(cum_adv_index, adv_index);
         multiplier = rg.make<v1::Multiply>(multiplier, input_dims->output(input_id));
