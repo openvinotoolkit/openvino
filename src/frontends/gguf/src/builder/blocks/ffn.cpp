@@ -101,8 +101,7 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                                                   const std::string& weights) {
     // A clamped SwiGLU (DecoderConfig::swiglu_clamp) has no Optimum form; MUL_MAT_ID keeps the clamp.
     if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || cfg.swiglu_clamp > 0.0f ||
-        !e.has_weight(p + "ffn_gate_exps.weight") ||
-        !e.has_weight(p + "ffn_up_exps.weight"))
+        !e.has_weight(p + "ffn_gate_exps.weight") || !e.has_weight(p + "ffn_up_exps.weight"))
         return std::nullopt;
     using namespace ov::op;
     const auto ints = [](std::vector<int64_t> values) {

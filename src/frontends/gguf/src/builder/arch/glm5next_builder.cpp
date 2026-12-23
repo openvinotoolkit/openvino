@@ -95,7 +95,9 @@ Out to_f32(const Out& x) {
 class Glm5NextBuilder : public ModelBuilder {
 public:
     // `target` is null for the main model; the MTP draft passes the target's emitter to reuse its weight leaves.
-    Glm5NextBuilder(const BuildContext& context, const DecoderParameters& parameters, const GraphEmitter* target = nullptr)
+    Glm5NextBuilder(const BuildContext& context,
+                    const DecoderParameters& parameters,
+                    const GraphEmitter* target = nullptr)
         : m_context(context),
           m_parameters(parameters),
           m_meta(context.metadata),
