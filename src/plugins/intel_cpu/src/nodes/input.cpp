@@ -654,14 +654,14 @@ Input::Input(const MemoryPtr& mem, const std::string& name, const std::string& t
 Input::Input(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context, const InputConfig& config)
     : Input(op, context) {
     extMemDesc = config.desc;
-    m_isInPlace = config.inPlace;
+    m_inPlaceMode = config.inPlace;
 }
 
 Input::Input(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context, const OutputConfig& config)
     : Input(op, context) {
     extMemDesc = config.desc;
     m_useParentMemoryDescForOutput = config.useParentMemoryDescForOutput;
-    m_isInPlace = config.inPlace;
+    m_inPlaceMode = config.inPlace;
 }
 
 MemoryCPtr Input::getMemoryPtr() const {
@@ -707,7 +707,7 @@ void Input::selectOptimalPrimitiveDescriptor() {
     // ignore previous configuration
     supportedPrimitiveDescriptors.clear();
 
-    const int inPlacePort = m_isInPlace ? 0 : -1;
+    const int inPlacePort = m_inPlaceMode != InPlaceMode::None ? 0 : -1;
     // and just use parent memory descriptor for Output node to avoid reorders insertion
     std::vector<PortConfig> inConfs;
     for (size_t i = 0; i < getParentEdges().size(); i++) {
@@ -773,7 +773,8 @@ void Input::initSupportedPdDefault() {
 void Input::initSupportedPdFromMemDesc() {
     NodeConfig config;
     CPU_NODE_ASSERT(extMemDesc, "has invalid extMemDesc in initSupportedPdFromMemDesc");
-    PortConfig portConfig(extMemDesc, BlockedMemoryDesc::FULL_MASK, m_isInPlace ? 0 : -1, false);
+    const int inPlacePort = m_inPlaceMode != InPlaceMode::None ? 0 : -1;
+    PortConfig portConfig(extMemDesc, BlockedMemoryDesc::FULL_MASK, inPlacePort, false);
 
     if (any_of(getType(), Type::Input, Type::MemoryInput)) {
         config.outConfs.push_back(portConfig);
@@ -785,34 +786,42 @@ void Input::initSupportedPdFromMemDesc() {
 }
 
 void Input::resolveInPlaceEdges(Edge::LOOK look) {
-    if (!m_isInPlace) {
+    if (m_inPlaceMode == InPlaceMode::None) {
         Node::resolveInPlaceEdges(look);
         return;
     }
 
+    // allocated edges drop their sharing link, so the walk stops at the outer edge
+    auto outerMemory = [](const EdgePtr& edge) {
+        EdgePtr sharedEdge = edge;
+        while (auto next = sharedEdge->getSharedEdge(std::nothrow)) {
+            sharedEdge = next;
+        }
+        return sharedEdge->getMemoryPtr();
+    };
+
+    auto resolve = [&](const EdgePtr& edge, const MemoryDescPtr& desc, MemoryPtr& portMemory) {
+        if (m_inPlaceMode == InPlaceMode::MemoryObject) {
+            edge->reuse(outerMemory(edge));
+            return;
+        }
+        if (!portMemory) {
+            portMemory = std::make_shared<Memory>(getEngine(), desc, outerMemory(edge)->getMemoryBlock());
+        }
+        edge->reuse(portMemory);
+    };
+
     if (look & Edge::LOOK_UP) {
-        auto edges = getChildEdgesAtPort(0);
-        for (const auto& edge : edges) {
-            EdgePtr sharedEdge = edge;
-
-            while (sharedEdge->getSharedEdge(std::nothrow)) {
-                sharedEdge = sharedEdge->getSharedEdge(std::nothrow);
-            }
-
-            edge->reuse(sharedEdge->getMemoryPtr());
+        MemoryPtr portMemory;  // shared by all consumers of the port
+        for (const auto& edge : getChildEdgesAtPort(0)) {
+            resolve(edge, getBaseMemDescAtOutputPort(0), portMemory);
         }
     }
 
     if (look & Edge::LOOK_DOWN) {
         for (size_t i = 0; i < getParentEdges().size(); i++) {
-            auto edge = getParentEdgeAt(i);
-            EdgePtr sharedEdge = edge;
-
-            while (sharedEdge->getSharedEdge(std::nothrow)) {
-                sharedEdge = sharedEdge->getSharedEdge(std::nothrow);
-            }
-
-            edge->reuse(sharedEdge->getMemoryPtr());
+            MemoryPtr portMemory;
+            resolve(getParentEdgeAt(i), getBaseMemDescAtInputPort(i), portMemory);
         }
     }
 }

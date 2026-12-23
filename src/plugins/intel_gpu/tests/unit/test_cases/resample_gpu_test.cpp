@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <set>
+#include <tuple>
 #include "test_utils.h"
 #include "random_generator.hpp"
 
@@ -13,7 +15,12 @@
 #include "resample_inst.h"
 #include "intel_gpu/runtime/compilation_context.hpp"
 
+#include "openvino/reference/interpolate.hpp"
 #include "openvino/reference/interpolate_pil.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -530,21 +537,18 @@ struct resample_random_test_param_generator : std::vector<resample_random_test_p
 
 };
 
-INSTANTIATE_TEST_SUITE_P(smoke_resample,
-                        resample_random_test,
-                        testing::ValuesIn(
-                            resample_random_test_param_generator()
+static const std::vector<resample_random_test_params> smoke_resample_params = resample_random_test_param_generator()
                             .smoke_params(data_types::i8, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                             .smoke_params(data_types::u8, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
-                            .smoke_params(data_types::i8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
-                            .smoke_params(data_types::u8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
 
                             .smoke_params(data_types::f32, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .smoke_params(data_types::f16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .smoke_params(data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .smoke_params(data_types::i8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
-                            .smoke_params(data_types::u8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
-                        ));
+                            .smoke_params(data_types::u8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16);
+INSTANTIATE_TEST_SUITE_P(smoke_resample,
+                        resample_random_test,
+                        testing::ValuesIn(smoke_resample_params));
 
 
 /////////////////////////////////////////////////////////////////////////
@@ -735,22 +739,20 @@ TEST_P(caffe_resample_random_test, random) {
     execute_compare(param, true, false);
 }
 
-INSTANTIATE_TEST_SUITE_P(caffe_smoke_caffe_fsv16,
-                        caffe_resample_random_test,
-                        testing::ValuesIn(
-                            caffe_resample_random_test_param_generator()
+static const std::vector<caffe_resample_random_test_params> caffe_smoke_caffe_fsv16_params = caffe_resample_random_test_param_generator()
                             .smoke_params(data_types::f32, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .smoke_params(data_types::f16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
-                            .smoke_params(data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
-                        ));
+                            .smoke_params(data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16);
+INSTANTIATE_TEST_SUITE_P(caffe_smoke_caffe_fsv16,
+                        caffe_resample_random_test,
+                        testing::ValuesIn(caffe_smoke_caffe_fsv16_params));
 
+static const std::vector<caffe_resample_random_test_params> caffe_smoke_caffe_fsv32_params = caffe_resample_random_test_param_generator()
+                            .smoke_params(data_types::f16, format::fs_b_yx_fsv32, format::fs_b_yx_fsv32)
+                            .smoke_params(data_types::bf16, format::fs_b_yx_fsv32, format::fs_b_yx_fsv32);
 INSTANTIATE_TEST_SUITE_P(caffe_smoke_caffe_fsv32,
                         caffe_resample_random_test,
-                        testing::ValuesIn(
-                            caffe_resample_random_test_param_generator()
-                            .smoke_params(data_types::f16, format::fs_b_yx_fsv32, format::fs_b_yx_fsv32)
-                            .smoke_params(data_types::bf16, format::fs_b_yx_fsv32, format::fs_b_yx_fsv32)
-                        ));
+                        testing::ValuesIn(caffe_smoke_caffe_fsv32_params));
 
 TEST(resample_gpu, interpolate_in2x2x3x2_nearest1) {
     //  Input  : 2x2x3x2
@@ -2375,10 +2377,7 @@ INSTANTIATE_TEST_SUITE_P(resample_onnx_smoke_not_aligned,
                             }
                         ));
 
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_nearest,
-                         resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_nearest_params{
                                 { data_types::i8,  {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {}, {}},
                                 { data_types::i8,  {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32, {}, {}},
                                 { data_types::i8,  {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16, {}, {}},
@@ -2401,13 +2400,12 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_nearest,
                                 { data_types::bf16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16, {}, {}},
                                 { data_types::bf16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32, {}, {}},
                                 { data_types::bf16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::bs_fs_yx_bsv16_fsv16, format::bs_fs_yx_bsv16_fsv16, {}, {}},
-                            }
-                        ));
-
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_nearest_modes,
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_nearest,
                          resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+                         testing::ValuesIn(resample_opt_smoke_nearest_params));
+
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_nearest_modes_params{
                                 // upsampling, 13 -> 26
                                 { data_types::i8,  {1, 128, 13, 13}, {1, 128, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {}, {},
                                   resample::InterpolateOp::CoordinateTransformMode::HALF_PIXEL, resample::InterpolateOp::NearestMode::ROUND_PREFER_FLOOR },
@@ -2468,37 +2466,34 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_nearest_modes,
                                   resample::InterpolateOp::CoordinateTransformMode::ALIGN_CORNERS, resample::InterpolateOp::NearestMode::ROUND_PREFER_FLOOR },
                                 { data_types::f16, {1, 128, 26, 26}, {1, 128, 13, 13}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::bs_fs_yx_bsv16_fsv16, format::bs_fs_yx_bsv16_fsv16, {}, {},
                                   resample::InterpolateOp::CoordinateTransformMode::ALIGN_CORNERS, resample::InterpolateOp::NearestMode::ROUND_PREFER_FLOOR },
-                            }
-                        ));
-
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_5d_nearest_modes,
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_nearest_modes,
                          resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+                         testing::ValuesIn(resample_opt_smoke_nearest_modes_params));
+
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_5d_nearest_modes_params{
                                 { data_types::i8, {1, 16, 13, 13, 13}, {1, 16, 26, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {}, {},
                                   resample::InterpolateOp::CoordinateTransformMode::ALIGN_CORNERS, resample::InterpolateOp::NearestMode::ROUND_PREFER_FLOOR },
                                 { data_types::f16, {1, 16, 13, 13, 13}, {1, 16, 26, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_zyx_fsv32, format::b_fs_zyx_fsv32, {}, {},
                                   resample::InterpolateOp::CoordinateTransformMode::HALF_PIXEL, resample::InterpolateOp::NearestMode::ROUND_PREFER_FLOOR },
-                            }
-                        ));
-
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_padding,
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_5d_nearest_modes,
                          resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+                         testing::ValuesIn(resample_opt_smoke_5d_nearest_modes_params));
+
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_linear_onnx_4d_padding_params{
                                 { data_types::f16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32, {0, 0, 1, 1}, {0, 0, 1, 1}},
                                 { data_types::bf16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32, {0, 0, 1, 1}, {0, 0, 1, 1}},
                                 { data_types::f16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16, {0, 0, 0, 0}, {0, 0, 1, 1}},
                                 { data_types::bf16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16, {0, 0, 0, 0}, {0, 0, 1, 1}},
                                 { data_types::f16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32, {0, 0, 1, 1}, {0, 0, 0, 0}},
                                 { data_types::bf16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32, {0, 0, 1, 1}, {0, 0, 0, 0}},
-                            }
-                        ));
-
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_simple,
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_padding,
                          resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+                         testing::ValuesIn(resample_opt_smoke_linear_onnx_4d_padding_params));
+
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_linear_onnx_4d_simple_params{
                                 { data_types::f16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32, {}, {}},
                                 { data_types::bf16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32, {}, {}},
                                 { data_types::f16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16, {}, {}},
@@ -2511,17 +2506,16 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_simple,
                                 { data_types::bf16, {1, 128, 13, 13},  {1, 128, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv32, {}, {}},
                                 { data_types::f16, {2, 32, 14, 14},  {2, 32, 28, 28},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::fs_b_yx_fsv32, format::fs_b_yx_fsv32, {}, {}},
                                 { data_types::bf16, {2, 32, 14, 14},  {2, 32, 28, 28},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::fs_b_yx_fsv32, format::fs_b_yx_fsv32, {}, {}},
-                            }
-                        ));
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_simple,
+                         resample_opt_random_test,
+                         testing::ValuesIn(resample_opt_smoke_linear_onnx_4d_simple_params));
 
 // resample_opt (blocked layouts, picked for static shapes) must compute ALIGN_CORNERS source coordinates bit-exactly
 // like resample_ref (planar layouts, picked for dynamic shapes). For non-trivial ratios a plain fp32 division differs
 // from ref_divide() by an ULP, which at coordinates in the hundreds shifts the interpolation weights by ~1e-5..1e-4
 // (static vs dynamic shape mismatch). Shapes follow the DPT head of Depth-Anything-V2 (x, y order).
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_align_corners,
-                         resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_linear_onnx_4d_align_corners_params{
                                 { data_types::f32, {1, 16, 19, 19},  {1, 16, 37, 37},   1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {}, {},
                                   resample::InterpolateOp::CoordinateTransformMode::ALIGN_CORNERS },
                                 { data_types::f32, {1, 16, 37, 37},  {1, 16, 74, 74},   1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {}, {},
@@ -2541,14 +2535,13 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_align_corners,
                                   resample::InterpolateOp::CoordinateTransformMode::ALIGN_CORNERS },
                                 { data_types::f32, {1, 16, 26, 5},   {1, 16, 51, 9},    1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {}, {},
                                   resample::InterpolateOp::CoordinateTransformMode::ALIGN_CORNERS },
-                            }
-                        ));
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_align_corners,
+                         resample_opt_random_test,
+                         testing::ValuesIn(resample_opt_smoke_linear_onnx_4d_align_corners_params));
 
 // Covers the x block sizes of resample_opt (1, 2, 16 and 17 columns per work-item) with the other coordinate modes.
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_coord_modes,
-                         resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_linear_onnx_4d_coord_modes_params{
                                 { data_types::f16, {1, 16, 26, 5},   {1, 16, 51, 9},    1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {}, {},
                                   resample::InterpolateOp::CoordinateTransformMode::HALF_PIXEL },
                                 { data_types::f16, {1, 16, 50, 9},   {1, 16, 96, 17},   1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {}, {},
@@ -2559,13 +2552,12 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_coord_modes,
                                   resample::InterpolateOp::CoordinateTransformMode::ASYMMETRIC },
                                 { data_types::f16, {1, 16, 296, 8},  {1, 16, 518, 15},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16, {}, {},
                                   resample::InterpolateOp::CoordinateTransformMode::ALIGN_CORNERS },
-                            }
-                        ));
-
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_5d_nearest,
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_4d_coord_modes,
                          resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+                         testing::ValuesIn(resample_opt_smoke_linear_onnx_4d_coord_modes_params));
+
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_5d_nearest_params{
                                 { data_types::i8, {1, 16, 13, 13, 13}, {1, 16, 26, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {}, {}},
                                 { data_types::i8, {1, 16, 13, 13, 13}, {1, 16, 26, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_zyx_fsv32, format::b_fs_zyx_fsv32, {}, {}},
                                 { data_types::i8, {1, 16, 13, 13, 13}, {1, 16, 26, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::bs_fs_zyx_bsv16_fsv32, format::bs_fs_zyx_bsv16_fsv32, {}, {}},
@@ -2585,13 +2577,12 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_5d_nearest,
                                 { data_types::bf16, {1, 16, 13, 13, 13}, {1, 16, 26, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_zyx_fsv32, format::b_fs_zyx_fsv32, {}, {}},
                                 { data_types::bf16, {1, 16, 13, 13, 13}, {1, 16, 26, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::bs_fs_zyx_bsv16_fsv32, format::bs_fs_zyx_bsv16_fsv32, {}, {}},
                                 { data_types::bf16, {1, 16, 13, 13, 13}, {1, 16, 26, 26, 26}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32, {}, {}},
-                            }
-                        ));
-
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_5d_onnx,
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_5d_nearest,
                          resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+                         testing::ValuesIn(resample_opt_smoke_5d_nearest_params));
+
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_5d_onnx_params{
                                  { data_types::f16, {1, 16, 13, 13, 5}, {1, 16, 26, 26, 5}, 1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {}, {}},
                                  { data_types::bf16, {1, 16, 13, 13, 5}, {1, 16, 26, 26, 5}, 1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {}, {}},
                                  { data_types::f32, {1, 16, 13, 13, 5}, {1, 16, 26, 26, 5}, 1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {}, {}},
@@ -2608,8 +2599,10 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_5d_onnx,
                                  { data_types::u8, {16, 16, 7, 7, 5}, {16, 16, 14, 14, 5}, 1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_zyx_bsv16_fsv32, format::bs_fs_zyx_bsv16_fsv32, {}, {}},
                                  { data_types::i8, {32, 16, 7, 7, 5}, {32, 16, 14, 14, 5}, 1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32, {}, {}},
                                  { data_types::u8, {32, 16, 7, 7, 5}, {32, 16, 14, 14, 5}, 1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32, {}, {}},
-                            }
-                        ));
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_5d_onnx,
+                         resample_opt_random_test,
+                         testing::ValuesIn(resample_opt_smoke_5d_onnx_params));
 
 // those tests should be disabled or deleted
 INSTANTIATE_TEST_SUITE_P(resample_opt_perf_linear_5_onnx,
@@ -2644,23 +2637,19 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_perf_linear_5_nearest,
                                 { data_types::f16, {1, 128, 64, 64, 64}, {1, 128, 128, 128, 128}, 1, resample::InterpolateOp::InterpolateMode::NEAREST, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {}, {}},
                             }
                         ));
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_5d_3axes_padding,
-                         resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_linear_onnx_5d_3axes_padding_params{
                                 { data_types::f16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}},
                                 { data_types::bf16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}},
                                 { data_types::f16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32, {0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}},
                                 { data_types::bf16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32, {0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}},
                                 { data_types::f16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16, {0, 0, 1, 1, 1}, {0, 0, 0, 0, 0}},
                                 { data_types::bf16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16, {0, 0, 1, 1, 1}, {0, 0, 0, 0, 0}},
-                            }
-                        ));
-
-INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_5d_3axes_simple,
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_5d_3axes_padding,
                          resample_opt_random_test,
-                         testing::ValuesIn(
-                            std::vector<resample_opt_random_test_params>{
+                         testing::ValuesIn(resample_opt_smoke_linear_onnx_5d_3axes_padding_params));
+
+static const std::vector<resample_opt_random_test_params> resample_opt_smoke_linear_onnx_5d_3axes_simple_params{
                                 { data_types::f16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {}, {}},
                                 { data_types::bf16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16, {}, {}},
                                 { data_types::f16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32, {}, {}},
@@ -2671,23 +2660,87 @@ INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_5d_3axes_simple,
                                 { data_types::bf16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32, {}, {}},
                                 { data_types::f16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv32, {}, {}},
                                 { data_types::bf16, {1, 16, 13, 13, 13},  {1, 16, 26, 26, 26},  1, resample::InterpolateOp::InterpolateMode::LINEAR_ONNX, 1, format::b_fs_yx_fsv16, format::b_fs_yx_fsv32, {}, {}},
-                            }
-                        ));
+                            };
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_linear_onnx_5d_3axes_simple,
+                         resample_opt_random_test,
+                         testing::ValuesIn(resample_opt_smoke_linear_onnx_5d_3axes_simple_params));
 
 #ifdef RUN_ALL_MODEL_CACHING_TESTS
-TEST_P(resample_random_test, random_cached) {
+// Export/import of a compiled network depends on the data type, the formats and the interpolation mode (they select the kernel),
+// but not on the particular shape. The cached suites therefore keep one case per such combination.
+template <typename Params>
+std::vector<Params> pick_first_per_config(const std::vector<Params>& all) {
+    std::set<std::tuple<int, int, int, int, bool>> seen;
+    std::vector<Params> result;
+    for (const auto& p : all) {
+        auto key = std::make_tuple(static_cast<int>(p.input_type),
+                                   static_cast<int>(p.operation_type),
+                                   static_cast<int>(p.in_format),
+                                   static_cast<int>(p.out_format),
+                                   !p.pads_begin.empty() || !p.pads_end.empty());
+        if (seen.insert(key).second)
+            result.push_back(p);
+    }
+    return result;
+}
+
+template <>
+std::vector<resample_random_test_params> pick_first_per_config(const std::vector<resample_random_test_params>& all) {
+    std::set<std::tuple<int, int, int, int>> seen;
+    std::vector<resample_random_test_params> result;
+    for (const auto& p : all) {
+        auto key = std::make_tuple(static_cast<int>(p.input_type),
+                                   static_cast<int>(p.operation_type),
+                                   static_cast<int>(p.in_format),
+                                   static_cast<int>(p.out_format));
+        if (seen.insert(key).second)
+            result.push_back(p);
+    }
+    return result;
+}
+
+struct resample_random_test_cached : resample_random_test {};
+struct caffe_resample_random_test_cached : caffe_resample_random_test {};
+struct resample_opt_random_test_cached : resample_opt_random_test {};
+
+TEST_P(resample_random_test_cached, random_cached) {
     execute(GetParam(), true);
 }
 
-TEST_P(caffe_resample_random_test, random_cached) {
+TEST_P(caffe_resample_random_test_cached, random_cached) {
     auto param = GetParam();
     execute_compare(param, true, true);
 }
 
-TEST_P(resample_opt_random_test, random_cached) {
+TEST_P(resample_opt_random_test_cached, random_cached) {
     auto param = GetParam();
     execute_compare(param, true, true);
 }
+
+static std::vector<resample_opt_random_test_params> resample_opt_all_params() {
+    std::vector<resample_opt_random_test_params> all;
+    for (const auto* v : std::vector<const std::vector<resample_opt_random_test_params>*>{&resample_opt_smoke_nearest_params, &resample_opt_smoke_nearest_modes_params, &resample_opt_smoke_5d_nearest_modes_params, &resample_opt_smoke_linear_onnx_4d_padding_params, &resample_opt_smoke_linear_onnx_4d_simple_params, &resample_opt_smoke_linear_onnx_4d_align_corners_params, &resample_opt_smoke_linear_onnx_4d_coord_modes_params, &resample_opt_smoke_5d_nearest_params, &resample_opt_smoke_5d_onnx_params, &resample_opt_smoke_linear_onnx_5d_3axes_padding_params, &resample_opt_smoke_linear_onnx_5d_3axes_simple_params})
+        all.insert(all.end(), v->begin(), v->end());
+    return all;
+}
+
+static std::vector<caffe_resample_random_test_params> caffe_resample_all_params() {
+    std::vector<caffe_resample_random_test_params> all(caffe_smoke_caffe_fsv16_params);
+    all.insert(all.end(), caffe_smoke_caffe_fsv32_params.begin(), caffe_smoke_caffe_fsv32_params.end());
+    return all;
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_resample_cached,
+                         resample_random_test_cached,
+                         testing::ValuesIn(pick_first_per_config(smoke_resample_params)));
+
+INSTANTIATE_TEST_SUITE_P(caffe_smoke_cached,
+                         caffe_resample_random_test_cached,
+                         testing::ValuesIn(pick_first_per_config(caffe_resample_all_params())));
+
+INSTANTIATE_TEST_SUITE_P(resample_opt_smoke_cached,
+                         resample_opt_random_test_cached,
+                         testing::ValuesIn(pick_first_per_config(resample_opt_all_params())));
 #endif
 
 TEST(resample_gpu, interpolate_in2x2x3x2_cubic_opt) {
@@ -2992,6 +3045,163 @@ INSTANTIATE_TEST_SUITE_P(resample_cubic_bfyx_smoke,
                             }
                         ));
 
+namespace {
+// Interpolate mixes the input only along its axes: an output keeps its own coordinate on every other dim and reads 4
+// cubic taps only along the axes. resample_ref used to read 4 taps on all 5 dims, also on the dims that are not
+// interpolated (with the cubic weight 0 for the neighbors), so a NaN or Inf next to an output along such a dim reached
+// it through 0 * NaN or 0 * Inf.
+// The input is finite except where the sum of its coordinates along the dims that are not in axes is odd: there it is
+// NaN for an even batch index and +Inf for an odd one. The taps of an output share its coordinates along those dims,
+// so they are either all finite or all NaN / Inf: the reference keeps the outputs of the finite elements (and of the
+// zero pads) finite, while a kernel that also reads a neighbor along a dim that is not interpolated makes them
+// non-finite. Every output must be finite where the reference is, and then match it, and non-finite where it is not.
+// pads_begin and pads_end are the zero pads of Interpolate, applied before the resize (none by default).
+void test_cubic_ref_reads_only_reference_taps(const ov::Shape& in_shape,
+                                              const std::vector<int64_t>& axes,
+                                              const std::vector<int64_t>& sizes,
+                                              format fmt,
+                                              std::vector<size_t> pads_begin = {},
+                                              std::vector<size_t> pads_end = {}) {
+    auto& engine = get_test_engine();
+    const size_t rank = in_shape.size();
+    pads_begin.resize(rank, 0);
+    pads_end.resize(rank, 0);
+    const auto ctm = resample::InterpolateOp::CoordinateTransformMode::PYTORCH_HALF_PIXEL;
+    const float cube_coeff = -0.75f;
+
+    std::vector<bool> is_axis(rank, false);
+    for (const auto axis : axes) {
+        is_axis[axis] = true;
+    }
+    std::vector<float> in_vals(ov::shape_size(in_shape));
+    const size_t batch_pitch = in_vals.size() / in_shape[0];
+    for (size_t i = 0; i < in_vals.size(); ++i) {
+        size_t other_dims_coord_sum = 0;
+        size_t rest = i;
+        for (size_t d = rank; d-- > 0;) {
+            if (!is_axis[d]) {
+                other_dims_coord_sum += rest % in_shape[d];
+            }
+            rest /= in_shape[d];
+        }
+        if (other_dims_coord_sum % 2 == 0) {
+            in_vals[i] = 0.25f * static_cast<float>((i * 7) % 29) - 3.f;
+        } else if ((i / batch_pitch) % 2 == 0) {
+            in_vals[i] = std::numeric_limits<float>::quiet_NaN();
+        } else {
+            in_vals[i] = std::numeric_limits<float>::infinity();
+        }
+    }
+
+    const layout in_layout{ov::PartialShape(in_shape), data_types::f32, fmt};
+    auto input = engine.allocate_memory(in_layout);
+    set_values(input, in_vals);
+
+    topology topology;
+    topology.add(input_layout("input", in_layout));
+    topology.add(resample("interpolate", input_info("input"), sizes, std::vector<float>{}, axes,
+                          pads_begin, pads_end, 0, cube_coeff,
+                          resample::InterpolateOp::InterpolateMode::CUBIC,
+                          resample::InterpolateOp::ShapeCalcMode::SIZES, ctm));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    // resample_ref is the kernel under test; f32 bfyx would otherwise select resample_bfyx_cubic_opt for some cases
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"interpolate", {fmt, "resample_ref"}}}));
+    network net(engine, topology, config);
+    net.set_input_data("input", input);
+    auto output = net.execute().at("interpolate").get_memory();
+
+    const auto primitives_info = net.get_primitives_info();
+    const auto info = std::find_if(primitives_info.begin(), primitives_info.end(), [](const primitive_info& pi) {
+        return pi.original_id == "interpolate";
+    });
+    ASSERT_NE(info, primitives_info.end());
+    ASSERT_EQ(info->kernel_id.rfind("resample_ref", 0), 0u) << info->kernel_id;
+
+    // The reference resizes the zero-padded input, as Interpolate's evaluate does
+    ov::Shape padded_shape = in_shape;
+    for (size_t d = 0; d < rank; ++d) {
+        padded_shape[d] += pads_begin[d] + pads_end[d];
+    }
+    std::vector<float> padded_vals(ov::shape_size(padded_shape), 0.f);
+    ov::reference::pad_input_data(reinterpret_cast<const uint8_t*>(in_vals.data()),
+                                  reinterpret_cast<uint8_t*>(padded_vals.data()),
+                                  sizeof(float),
+                                  in_shape,
+                                  padded_shape,
+                                  pads_begin);
+    ov::Shape out_shape = padded_shape;
+    std::vector<float> scales;
+    for (size_t i = 0; i < axes.size(); ++i) {
+        out_shape[axes[i]] = static_cast<size_t>(sizes[i]);
+        scales.push_back(static_cast<float>(sizes[i]) / static_cast<float>(padded_shape[axes[i]]));
+    }
+    const ov::op::v4::Interpolate::InterpolateAttrs attrs(ov::op::v4::Interpolate::InterpolateMode::CUBIC,
+                                                          ov::op::v4::Interpolate::ShapeCalcMode::SIZES,
+                                                          pads_begin,
+                                                          pads_end,
+                                                          ctm,
+                                                          ov::op::v4::Interpolate::NearestMode::ROUND_PREFER_FLOOR,
+                                                          false,
+                                                          cube_coeff);
+    std::vector<float> ref(ov::shape_size(out_shape));
+    ov::reference::interpolate<float>(padded_vals.data(), padded_shape, scales, axes, ref.data(), out_shape, attrs);
+
+    ASSERT_EQ(output->get_layout().get_shape(), out_shape);
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), ref.size());
+    const auto out_coord = [&out_shape](size_t i) {
+        std::vector<size_t> coord(out_shape.size());
+        for (size_t d = out_shape.size(); d-- > 0;) {
+            coord[d] = i % out_shape[d];
+            i /= out_shape[d];
+        }
+        return ov::Shape(coord).to_string();
+    };
+    size_t finite_outputs = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (std::isfinite(ref[i])) {
+            ++finite_outputs;
+            ASSERT_TRUE(std::isfinite(output_ptr[i])) << "output " << out_coord(i) << ": " << output_ptr[i];
+            ASSERT_NEAR(ref[i], output_ptr[i], 1e-4f * std::max(1.f, std::abs(ref[i]))) << "output " << out_coord(i);
+        } else {
+            // The outputs of the NaN and Inf elements stay non-finite, as in the reference
+            ASSERT_FALSE(std::isfinite(output_ptr[i])) << "output " << out_coord(i) << ": " << output_ptr[i];
+        }
+    }
+    // Both kinds of outputs exist, so the case tells a kernel that reads only the reference taps from one that does not
+    ASSERT_GT(finite_outputs, 0u);
+    ASSERT_LT(finite_outputs, ref.size());
+}
+}  // namespace
+
+// Batch and feature are not interpolated: (b0, f1) is NaN and (b1, f0) is +Inf
+TEST(resample_gpu, interpolate_cubic_ref_4d_other_batch_feature_not_read) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 4, 5}, {2, 3}, {3, 8}, format::bfyx);
+}
+
+TEST(resample_gpu, interpolate_cubic_ref_5d_other_batch_feature_not_read) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 3, 4, 3}, {2, 3, 4}, {5, 3, 4}, format::bfzyx);
+}
+
+// Only X is interpolated, Y keeps its coordinate like batch and feature
+TEST(resample_gpu, interpolate_cubic_ref_4d_x_axis_only) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 4, 5}, {3}, {8}, format::bfyx);
+}
+
+// As above, with zero pads on Y and X: Y is padded to 1 + 4 + 2 but not interpolated, and its pad rows read no input,
+// while X is padded to 1 + 5 + 2 and resized to 10
+TEST(resample_gpu, interpolate_cubic_ref_4d_x_axis_only_padded) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 4, 5}, {3}, {10}, format::bfyx, {0, 0, 1, 1}, {0, 0, 2, 2});
+}
+
+// The feature axis is interpolated with its 4 taps, batch and Y are not
+TEST(resample_gpu, interpolate_cubic_ref_4d_feature_and_x_axes) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 4, 5}, {1, 3}, {3, 8}, format::bfyx);
+}
+
 // Test bugfix for identity resample with BILINEAR_PILLOW / BICUBIC_PILLOW. When input spatial size
 // equals output spatial size on both axes, the pil_ref kernel previously emitted zero passes and crashed.
 TEST(resample_gpu, pillow_identity_resample_no_crash) {
@@ -3212,6 +3422,33 @@ TEST(resample_gpu, pillow_output_size_not_multiple_of_max_work_group_size) {
         EXPECT_LE(pillow_resample_max_error(engine, c.resample_mode, c.in_y, c.in_x, c.out_y, c.out_x), tolerance)
             << "mode " << static_cast<int>(c.resample_mode) << ", " << c.in_y << "x" << c.in_x << " -> " << c.out_y
             << "x" << c.out_x;
+    }
+}
+
+// On downscale the filter gets wider with the scale factor, so that every input pixel contributes to the output
+// (antialiasing).
+TEST(resample_gpu, pillow_downscale) {
+    using mode = resample::InterpolateOp::InterpolateMode;
+    auto& engine = get_test_engine();
+
+    struct test_case {
+        int32_t in_y, in_x, out_y, out_x;
+    };
+    const std::vector<test_case> cases = {
+        {32, 32, 16, 16},
+        {32, 32, 8, 8},
+        {45, 61, 13, 7},
+        {32, 32, 32, 8},  // horizontal pass only
+        {32, 32, 8, 32},  // vertical pass only
+        {16, 32, 32, 8},  // upscale on Y, downscale on X
+    };
+
+    for (const auto resample_mode : {mode::BILINEAR_PILLOW, mode::BICUBIC_PILLOW}) {
+        for (const auto& c : cases) {
+            EXPECT_LE(pillow_resample_max_error(engine, resample_mode, c.in_y, c.in_x, c.out_y, c.out_x), 0.01f)
+                << "mode " << static_cast<int>(resample_mode) << ", " << c.in_y << "x" << c.in_x << " -> " << c.out_y
+                << "x" << c.out_x;
+        }
     }
 }
 
