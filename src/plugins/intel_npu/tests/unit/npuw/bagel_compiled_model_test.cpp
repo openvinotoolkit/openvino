@@ -869,6 +869,48 @@ TEST_F(BagelCompiledModelTest, PerShapeVariantDisablesTheOnlinePipelineAndFixesT
     EXPECT_EQ(recorder.calls().size(), 2u);
 }
 
+TEST_F(BagelCompiledModelTest, PerShapeVariantCacheEvictsLeastRecentlyUsedAndReleasesUnusedModels) {
+    std::vector<std::weak_ptr<ov::ICompiledModel>> created;
+    const auto compiled = std::make_unique<ov::npuw::BagelCompiledModel>(
+        make_plain_model(),
+        m_plugin,
+        ov::AnyMap{{"NPUW_BAGEL_MAX_LM_VARIANTS", "2"}},
+        [&created](const std::shared_ptr<ov::Model>& model,
+                   const std::shared_ptr<const ov::IPlugin>& plugin,
+                   const ov::AnyMap& props) -> std::shared_ptr<ov::ICompiledModel> {
+            auto sub = std::make_shared<MockSubCompiledModel>(model, plugin, props);
+            created.emplace_back(sub);
+            return sub;
+        });
+    ASSERT_EQ(compiled->max_shape_variants(), 2u);
+
+    const ov::npuw::BagelCompiledModel::ShapeKey k1{ov::Shape{1, 3, 16, 16}};
+    const ov::npuw::BagelCompiledModel::ShapeKey k2{ov::Shape{1, 3, 32, 32}};
+    const ov::npuw::BagelCompiledModel::ShapeKey k3{ov::Shape{1, 3, 48, 48}};
+
+    {
+        auto m1 = compiled->shape_variant(k1);
+        auto m2 = compiled->shape_variant(k2);
+        EXPECT_EQ(created.size(), 2u);
+        // Touch k1 so k2 becomes the least recently used variant
+        EXPECT_EQ(compiled->shape_variant(k1)._ptr, m1._ptr);
+        EXPECT_EQ(created.size(), 2u);
+        (void)m2;
+    }
+
+    // Compiling k3 evicts k2; with no external handle held, k2's compiled child is destroyed
+    auto m3 = compiled->shape_variant(k3);
+    EXPECT_EQ(created.size(), 3u);
+    EXPECT_TRUE(compiled->has_shape_variant(k1));
+    EXPECT_FALSE(compiled->has_shape_variant(k2));
+    EXPECT_TRUE(compiled->has_shape_variant(k3));
+    EXPECT_FALSE(created[0].expired());
+    EXPECT_TRUE(created[1].expired());
+    EXPECT_FALSE(created[2].expired());
+    EXPECT_EQ(compiled->shape_variant(k3)._ptr, m3._ptr);
+    EXPECT_EQ(created.size(), 3u);
+}
+
 // --- Dispatch ---------------------------------------------------------------
 
 // The regular dispatch asks each submodel for its execution devices.

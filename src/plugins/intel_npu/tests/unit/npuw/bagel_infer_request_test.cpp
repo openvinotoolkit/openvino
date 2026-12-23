@@ -657,4 +657,85 @@ TEST(BagelPerShapeInferRequestTest, ReusesSwitchesVariantsAndPopulatesPreboundOu
     EXPECT_EQ(read<float>(bound), ramp<float>(12, 2000.f));
 }
 
+TEST(BagelPerShapeInferRequestTest, ResolutionSweepReleasesUnusedVariants) {
+    const auto dyn = ov::Dimension::dynamic();
+    auto param = make_param("pixels", ov::element::f32, {1, 3, dyn, dyn});
+    auto out_op = std::make_shared<ov::op::v1::Add>(param, make_constant<float>(ov::element::f32, {1}, {0.0f}));
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{make_result(out_op, "features")},
+                                             ov::ParameterVector{param},
+                                             "bagel_vision");
+
+    auto record = std::make_shared<VariantCalls>();
+    std::vector<std::weak_ptr<ov::ICompiledModel>> created;
+    auto compiled = std::make_shared<ov::npuw::BagelCompiledModel>(
+        model,
+        std::make_shared<NullPlugin>(),
+        ov::AnyMap{},
+        [record, &created](const std::shared_ptr<ov::Model>& m,
+                           const std::shared_ptr<const ov::IPlugin>& plugin,
+                           const ov::AnyMap&) -> std::shared_ptr<ov::ICompiledModel> {
+            auto sub = std::make_shared<FakeSubCompiledModel>(m, plugin, record);
+            created.emplace_back(sub);
+            return sub;
+        });
+    ASSERT_EQ(compiled->mode(), ov::npuw::BagelCompiledModel::Mode::PER_SHAPE);
+    const auto max_retained = compiled->max_shape_variants();
+    ASSERT_GT(max_retained, 0u);
+
+    auto request = compiled->create_infer_request();
+    const auto in_port = compiled->inputs().front();
+    const auto out_port = compiled->outputs().front();
+
+    const std::vector<std::pair<std::size_t, std::size_t>> resolutions{
+        {8, 8},
+        {8, 12},
+        {12, 8},
+        {12, 12},
+        {16, 16},
+        {16, 24},
+        {24, 16},
+        {24, 24},
+    };
+    ASSERT_GT(resolutions.size(), max_retained);
+
+    const auto live_count = [&]() {
+        return static_cast<std::size_t>(std::count_if(created.begin(), created.end(), [](const auto& wp) {
+            return !wp.expired();
+        }));
+    };
+
+    for (std::size_t i = 0; i < resolutions.size(); ++i) {
+        const auto [h, w] = resolutions[i];
+        const ov::Shape shape{1, 3, h, w};
+        request->set_tensor(in_port, make_tensor_of<float>(shape, ramp<float>(3 * h * w, 1.f)));
+        request->infer();
+        EXPECT_EQ(request->get_tensor(out_port)->get_shape(), shape);
+        EXPECT_LE(live_count(), max_retained) << "after resolution index " << i;
+    }
+
+    EXPECT_EQ(created.size(), resolutions.size());
+    EXPECT_EQ(live_count(), max_retained);
+
+    // Earlier resolutions outside the retention window must be evicted and destroyed
+    const auto evicted_count = resolutions.size() - max_retained;
+    for (std::size_t i = 0; i < evicted_count; ++i) {
+        const auto [h, w] = resolutions[i];
+        EXPECT_FALSE(compiled->has_shape_variant({ov::Shape{1, 3, h, w}})) << "index " << i;
+        EXPECT_TRUE(created[i].expired()) << "evicted variant " << i << " still alive";
+    }
+    for (std::size_t i = evicted_count; i < resolutions.size(); ++i) {
+        const auto [h, w] = resolutions[i];
+        EXPECT_TRUE(compiled->has_shape_variant({ov::Shape{1, 3, h, w}})) << "index " << i;
+        EXPECT_FALSE(created[i].expired()) << "retained variant " << i << " unexpectedly expired";
+    }
+
+    // Re-running a retained resolution reuses its cached compiled child without recompiling
+    const auto [retained_h, retained_w] = resolutions[evicted_count];
+    const ov::Shape retained_shape{1, 3, retained_h, retained_w};
+    request->set_tensor(in_port, make_tensor_of<float>(retained_shape, ramp<float>(3 * retained_h * retained_w, 1.f)));
+    request->infer();
+    EXPECT_EQ(created.size(), resolutions.size());
+    EXPECT_EQ(live_count(), max_retained);
+}
+
 }  // namespace

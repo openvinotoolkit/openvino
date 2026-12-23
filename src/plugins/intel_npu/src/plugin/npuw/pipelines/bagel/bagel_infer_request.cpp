@@ -111,7 +111,9 @@ ov::npuw::BagelInferRequest::BagelInferRequest(std::shared_ptr<const BagelCompil
 
 std::size_t ov::npuw::BagelInferRequest::max_live_requests() const noexcept {
     constexpr std::size_t kMaxLiveRequests = 2;
-    const auto cap = m_compiled_model->max_lm_variants();
+    const auto cap = m_compiled_model->mode() == BagelCompiledModel::Mode::LANGUAGE_MODEL
+                         ? m_compiled_model->max_lm_variants()
+                         : m_compiled_model->max_shape_variants();
     return cap > 0 ? std::min<std::size_t>(kMaxLiveRequests, cap) : kMaxLiveRequests;
 }
 
@@ -210,6 +212,11 @@ void ov::npuw::BagelInferRequest::infer_per_shape() {
                         " has incompatible shape ",
                         tensor->get_shape());
         key.push_back(tensor->get_shape());
+    }
+    // Release the oldest live request before compiling a new variant so an evicted compiled model
+    // is not kept alive during compilation
+    if (!m_compiled_model->has_shape_variant(key) && m_variants.size() >= max_live_requests()) {
+        evict_oldest_variant();
     }
     auto& variant = variant_for(m_compiled_model->shape_variant(key));
     const auto& inputs = m_compiled_model->inputs();

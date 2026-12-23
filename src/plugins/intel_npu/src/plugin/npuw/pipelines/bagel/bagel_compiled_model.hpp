@@ -71,16 +71,22 @@ public:
     bool folds_mask(std::size_t n_gen) const noexcept {
         return m_fold_mask && n_gen > 1;
     }
+    static constexpr std::size_t kDefaultMaxShapeVariants = 4;
+
     std::size_t max_lm_variants() const noexcept {
         return m_max_lm_variants;
     }
+    std::size_t max_shape_variants() const noexcept {
+        return m_max_shape_variants;
+    }
     bool has_lm_variant(const LMKey& key) const;
+    bool has_shape_variant(const ShapeKey& key) const;
 
     ov::SoPtr<ov::ICompiledModel> lm_variant(const LMKey& key) const;
     ov::SoPtr<ov::ICompiledModel> shape_variant(const ShapeKey& key) const;
 
 private:
-    struct CachedLMVariant {
+    struct CachedVariant {
         ov::SoPtr<ov::ICompiledModel> model;
         std::uint64_t last_use = 0;
     };
@@ -104,14 +110,16 @@ private:
     std::vector<std::size_t> m_kv_buckets;
     bool m_fold_mask = false;
     std::size_t m_max_lm_variants = 0;
+    std::size_t m_max_shape_variants = kDefaultMaxShapeVariants;
 
     std::shared_ptr<::intel_npu::OptionsDesc> m_options_desc;
     ::intel_npu::Config m_cfg;
 
     mutable std::mutex m_mutex;
-    mutable std::map<LMKey, CachedLMVariant> m_lm_variants;
+    mutable std::map<LMKey, CachedVariant> m_lm_variants;
     mutable std::uint64_t m_lm_use_count = 0;
-    mutable std::map<ShapeKey, ov::SoPtr<ov::ICompiledModel>> m_shape_variants;
+    mutable std::map<ShapeKey, CachedVariant> m_shape_variants;
+    mutable std::uint64_t m_shape_use_count = 0;
 };
 
 }  // namespace npuw
