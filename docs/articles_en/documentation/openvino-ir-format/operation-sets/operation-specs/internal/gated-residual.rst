@@ -161,6 +161,7 @@ already unpacked to one value per element (signed types sign-extended) or ``None
 * *epsilon*
 
   * **Description**: RMS normalization epsilon for both kinds. MANIFOLD READ normalizes all C*D channels together.
+    The mixing epsilon of the ``manifold`` kind is the separate *manifold_mix_eps* attribute.
   * **Range of values**: a positive floating-point number
   * **Type**: ``float``
   * **Default value**: ``1e-6``
@@ -191,11 +192,11 @@ already unpacked to one value per element (signed types sign-extended) or ``None
   * **Default value**: ``20``
   * **Required**: *no*
 
-* *mix_eps*
+* *manifold_mix_eps*
 
-  * **Description**: ``manifold`` only. Mixing epsilon added to the ``pre`` weights, initial softmax entries and every Sinkhorn
-    normalization denominator. A positive value prevents division by zero when all entries in a
-    column underflow during the initial softmax.
+  * **Description**: ``manifold`` only. Mixing epsilon, separate from *epsilon*, added to the ``pre``
+    weights, the initial softmax entries and every Sinkhorn normalization denominator. A positive value
+    prevents division by zero when all entries in a column underflow during the initial softmax.
   * **Range of values**: a finite, strictly positive floating-point number
   * **Type**: ``float``
   * **Default value**: ``1e-6``
@@ -368,6 +369,7 @@ stochastic matrix with Sinkhorn iterations.
    R'_d = \mathrm{post}_d\, Y + \sum_{s=0}^{C-1} \mathrm{comb}_{s,d}\, R_s
 
 The mean is over all ``C*D`` channels, and ``M`` merges the branches as they are, not normalized.
+:math:`\epsilon` is *epsilon* and :math:`\epsilon_{mix}` is *manifold_mix_eps*.
 
 .. code-block:: py
 
@@ -380,14 +382,14 @@ The mean is over all ``C*D`` channels, and ``M`` merges the branches as they are
            c = c / (c.sum(dim=-2, keepdim=True) + eps)
        return c
 
-   def manifold_read(residual, norm_weight, fn, scale, base, C, D, epsilon, sinkhorn_iterations, mix_eps):
+   def manifold_read(residual, norm_weight, fn, scale, base, C, D, epsilon, sinkhorn_iterations, manifold_mix_eps):
        # residual: [..., C*D], norm_weight: [C*D], fn: [(2+C)*C, C*D], scale: [3], base: [(2+C)*C]
        x = residual.float()
        x_bar = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + epsilon) * norm_weight.float()
        z = F.linear(x_bar, fn.float())                                   # [..., (2+C)*C]
-       pre = torch.sigmoid(z[..., :C] * scale[0] + base[:C]) + mix_eps
+       pre = torch.sigmoid(z[..., :C] * scale[0] + base[:C]) + manifold_mix_eps
        post = 2.0 * torch.sigmoid(z[..., C:2 * C] * scale[1] + base[C:2 * C])
-       comb = sinkhorn((z[..., 2 * C:] * scale[2] + base[2 * C:]).unflatten(-1, (C, C)), sinkhorn_iterations, mix_eps)
+       comb = sinkhorn((z[..., 2 * C:] * scale[2] + base[2 * C:]).unflatten(-1, (C, C)), sinkhorn_iterations, manifold_mix_eps)
        mixed = (pre.unsqueeze(-1) * x.unflatten(-1, (C, D))).sum(dim=-2)  # [..., D]
        return mixed.to(residual.dtype), post.to(residual.dtype), comb.to(residual.dtype)
 

@@ -1429,6 +1429,13 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
             _record_replay_session->end_recording();
             _record_replay_session->invalidate();
         }
+        // The caller can release the input and output memory once it gets the exception, so complete the kernels that
+        // are already enqueued. An out-of-order queue may not even have submitted them yet.
+        try {
+            get_stream().finish();
+        } catch (const std::exception& e) {
+            GPU_DEBUG_LOG << "Failed to finish the stream after an execution error: " << e.what() << std::endl;
+        }
         throw;
     }
     if (is_recording) {
@@ -1646,7 +1653,9 @@ void network::allocate_primitive_instance(const program_node& node) {
         const auto& dependencies = node.get_dependencies();
         return std::any_of(dependencies.begin(), dependencies.end(), [&is_mutable_input](const auto& dep) {
             auto* const dep_node = dep.first;
+            // stateless_kv outputs the user's KV buffer, which may be reallocated at the same address.
             if (dep_node->template is_type<input_layout>() || dep_node->template is_type<mutable_data>() ||
+                dep_node->template is_type<stateless_kv>() ||
                 (dep_node->template is_type<read_value>() && !dep_node->can_be_optimized())) {
                 return true;
             }

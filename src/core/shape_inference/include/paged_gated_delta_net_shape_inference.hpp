@@ -65,6 +65,18 @@ std::vector<TRShape> shape_infer(const PagedGatedDeltaNet* op, const std::vector
                                "The number of heads in gate, beta, and value inputs must be equal.");
     }
 
+    if (gate_rank_is_static && gate_ps.size() == 3) {
+        for (const auto* other : {&query_ps, &key_ps, &value_ps, &beta_ps}) {
+            NODE_SHAPE_INFER_CHECK(op,
+                                   input_shapes,
+                                   other->rank().is_dynamic() || gate_ps[0].compatible((*other)[0]),
+                                   "A per-key gate must have one row per token, but got ",
+                                   gate_ps,
+                                   " and ",
+                                   *other);
+        }
+    }
+
     if (gate_rank_is_static && gate_ps.size() == 3 && key_rank_is_static) {
         NODE_SHAPE_INFER_CHECK(op,
                                input_shapes,

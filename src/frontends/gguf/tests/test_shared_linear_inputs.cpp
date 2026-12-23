@@ -605,6 +605,31 @@ TEST(GGUFSharedLinearInputs, GroupedProjectionsRespectConvertersAndOutputOrder) 
     check({256, 64}, ov::bfloat16{});
 }
 
+TEST(GGUFSharedLinearInputs, ProjectionsWithDifferentConvertedTypesStaySeparate) {
+    const std::vector<std::string> weights{"a.weight", "b.weight"};
+    for (const bool different : {false, true}) {
+        SCOPED_TRACE(different);
+        GgufWeightTable table;
+        for (const auto& name : weights)
+            table[name] = ov::Tensor(ov::element::f32, {4, 8});
+        auto translators = get_supported_ops();
+        const auto convert_weight = translators.at("GGML_OP_NONE");
+        translators["GGML_OP_NONE"] = [&](const NodeContext& context) -> ov::OutputVector {
+            auto outputs = convert_weight(context);
+            if (different && context.get_name() == weights[1])
+                outputs[0] = std::make_shared<ov::op::v0::Convert>(outputs[0], ov::element::f16);
+            return outputs;
+        };
+        GraphEmitter emitter(table, "glm5-next", &translators);
+        emitter.add_input("x", ov::element::f32, {1, 1, -1, 8});
+        blocks::grouped_projections(emitter, weights, "x", {"a", "b"});
+        size_t projections = 0;
+        for (const auto& node : emitter.graph()->nodes)
+            projections += node.op_type == "GGML_OP_MUL_MAT";
+        EXPECT_EQ(projections, different ? 2u : 1u);
+    }
+}
+
 TEST(GGUFSharedLinearInputs, IncompatibleProjectionsUseSeparateConverters) {
     const std::vector<std::string> weights{"a.weight", "b.weight"};
     for (const std::string mode : {"quantized", "mixed", "width", "hadamard"}) {

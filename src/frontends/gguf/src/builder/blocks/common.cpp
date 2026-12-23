@@ -5,6 +5,7 @@
 #include "builder/blocks/common.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -117,6 +118,21 @@ void grouped_projections(GraphEmitter& e,
             return e.weight_qtype(name) == type && other.size() == 2 && other[0] > 0 && other[1] == shape[1];
         });
     if (!compatible || weights.size() == 1) {
+        for (size_t i = 0; i < weights.size(); ++i)
+            project(i);
+        return;
+    }
+    // A registered weight converter can return different element types for one storage type. The concatenation would
+    // round them to the first type, so keep such weights separate.
+    std::optional<ov::element::Type> element_type;
+    bool one_type = true;
+    for (const auto& weight : weights) {
+        e.add_weight(weight);
+        const auto current = e.value(weight).get_element_type();
+        one_type = one_type && current.is_static() && current == element_type.value_or(current);
+        element_type = current;
+    }
+    if (!one_type) {
         for (size_t i = 0; i < weights.size(); ++i)
             project(i);
         return;

@@ -54,6 +54,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gated_delta_net.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/moe.hpp"
 #include "openvino/op/multiply.hpp"
@@ -65,6 +66,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/sparse_attention.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
@@ -3245,12 +3247,33 @@ TEST_P(GGUFDecoderPagedAttentionParity, MatchesStatefulSDPAFullLogits) {
 
 INSTANTIATE_TEST_SUITE_P(Architectures, GGUFDecoderPagedAttentionParity, ::testing::Values("cohere2", "gemma3n"));
 
+// The TEMPLATE plugin has no GatherMatmul reference. Replace [K, T, rows] = a[K or 1, T, cols] * weights[ids[T, K]]^T
+// with public operations.
+size_t expand_gather_matmul(const std::shared_ptr<ov::Model>& model) {
+    const auto axis = [](std::vector<int64_t> values) {
+        return ov::op::v0::Constant::create(ov::element::i64, {values.size()}, values);
+    };
+    size_t count = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::internal::GatherMatmul>(node))
+            continue;
+        const auto slots = std::make_shared<ov::op::v1::Transpose>(node->input_value(2), axis({1, 0}));
+        const auto weights = std::make_shared<ov::op::v8::Gather>(node->input_value(1), slots, axis({0}));
+        const auto column = std::make_shared<ov::op::v0::Unsqueeze>(node->input_value(0), axis({3}));
+        const auto product = std::make_shared<ov::op::v0::MatMul>(weights, column);
+        node->output(0).replace(std::make_shared<ov::op::v0::Squeeze>(product, axis({3})));
+        ++count;
+    }
+    model->validate_nodes_and_infer_types();
+    return count;
+}
+
 TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const char* override_dir = std::getenv("OV_GGUF_ACCURACY_DATA");
     const bool legacy_hadamard = std::string(GetParam()) == "qwen3next-legacy-hadamard";
     // Keeps the exact llama.cpp attention soft cap, which the default adaptation drops.
     const bool exact_soft_cap = std::string(GetParam()) == "gemma2-exact-softcap";
-    const bool glm5_next = std::string(GetParam()) == "glm5-next" || std::string(GetParam()) == "glm5next";
+    const bool glm5_next = std::string(GetParam()).find("glm5") == 0;
     const bool bundled_only = legacy_hadamard || exact_soft_cap || glm5_next;
     const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : exact_soft_cap ? "gemma2" : GetParam();
     const bool inkling = std::string(GetParam()).find("inkling2") == 0;
@@ -3434,8 +3457,12 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         config.insert(ov::hint::inference_precision(ov::element::f32));
         config.insert(ov::inference_num_threads(4));
     }
-    if (glm5_next)
+    if (glm5_next) {
         config.clear();
+        const bool moe = fixture_family.find("moe") != std::string::npos;
+        // Three routed projections in the one MoE layer.
+        ASSERT_EQ(expand_gather_matmul(model), moe ? 3u : 0u);
+    }
     auto compiled = core.compile_model(model, device, config);
     auto request = compiled.create_infer_request();
     ov::InferRequest lookup;
@@ -3572,6 +3599,8 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                          GGUFArchitectureAccuracy,
                          ::testing::Values("glm5-next",
                                            "glm5next",
+                                           "glm5-next-moe",
+                                           "glm5next-moe",
                                            "inkling2",
                                            "inkling2-loop",
                                            "inkling2-loop-varying",
