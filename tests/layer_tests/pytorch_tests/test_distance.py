@@ -29,7 +29,7 @@ class TestCdist(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
-    @pytest.mark.parametrize("p", [2., 4., 6., 8.,])
+    @pytest.mark.parametrize("p", [0., 0.5, 1., 1.5, 2., 3., 4., float("inf")])
     @pytest.mark.xfail(condition=platform.system() == 'Darwin' and platform.machine() == 'arm64',
                        reason='Ticket - 122715')
     def test_cdist(self, p, ie_device, precision, ir_version):
@@ -60,7 +60,7 @@ class TestPairwiseDistance(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
-    @pytest.mark.parametrize("p", [2., 4., 6., 8.,])
+    @pytest.mark.parametrize("p", [0., 0.5, 1., 1.5, 2., 3., 4., float("inf")])
     @pytest.mark.parametrize("eps", [1e-06, 0.00001, 1e-07])
     @pytest.mark.parametrize("keepdim", [True, False])
     @pytest.mark.xfail(condition=platform.system() == 'Darwin' and platform.machine() == 'arm64',
