@@ -3014,4 +3014,7 @@ INSTANTIATE_TEST_SUITE_P(concat_5d_forced_kernel, concat_5d_forced_kernel_test,
     ::testing::Values(
         concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {32, 24}, {6, 10, 8}, 1},
         concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 8}, {5, 7, 9}, 2},
-        concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {16, 5, 19}, {3, 4, 6}, 1}));
+        concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {16, 5, 19}, {3, 4, 6}, 1},
+        // Misaligned full_write path (>= 32 channels after offset 8); TILE_XY=2 tiles cross Y/Z boundaries
+        concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 32}, {6, 3, 3}, 2},
+        concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 32}, {6, 3, 3}, 2}));
