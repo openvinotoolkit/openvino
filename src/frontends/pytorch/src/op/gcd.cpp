@@ -3,10 +3,14 @@
 //
 
 #include "openvino/frontend/pytorch/node_context.hpp"
+#include "openvino/op/abs.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/mod.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/not_equal.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_logical_or.hpp"
@@ -18,11 +22,8 @@ namespace ov::frontend::pytorch::op {
 
 using namespace ov::op;
 
-OutputVector translate_gcd(const NodeContext& context) {
-    num_inputs_check(context, 2, 2);
-    Output<Node> x;
-    Output<Node> y;
-    std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
+namespace {
+Output<Node> compute_gcd(const NodeContext& context, const Output<Node>& x, const Output<Node>& y) {
     auto zero_i32 = ov::op::v0::Constant::create(element::i32, Shape{}, {0});
 
     auto trip_count = std::make_shared<v0::Constant>(element::i32, Shape{}, 1000);
@@ -53,10 +54,38 @@ OutputVector translate_gcd(const NodeContext& context) {
     loop->set_merged_input(y_input, y, new_y);
 
     auto gcd_output = loop->get_iter_value(new_x, -1);
-    auto gcd_node = gcd_output.get_node_shared_ptr();
+    return context.mark_node(gcd_output.get_node_shared_ptr());
+}
+}  // namespace
 
-    auto marked_gcd_node = context.mark_node(gcd_node);
-    return {marked_gcd_node};
+OutputVector translate_gcd(const NodeContext& context) {
+    num_inputs_check(context, 2, 2);
+    Output<Node> x;
+    Output<Node> y;
+    std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
+    return {compute_gcd(context, x, y)};
+}
+
+OutputVector translate_lcm(const NodeContext& context) {
+    num_inputs_check(context, 2, 3);
+    Output<Node> x;
+    Output<Node> y;
+    std::tie(x, y) = get_inputs_with_promoted_types(context, 0, 1);
+    if (x.get_element_type().is_signed()) {
+        x = context.mark_node(std::make_shared<v0::Abs>(x));
+        y = context.mark_node(std::make_shared<v0::Abs>(y));
+    }
+    auto g = compute_gcd(context, x, y);
+    auto zero = context.mark_node(std::make_shared<v1::ConvertLike>(v0::Constant::create(element::i32, Shape{}, {0}), x));
+    auto one = context.mark_node(std::make_shared<v1::ConvertLike>(v0::Constant::create(element::i32, Shape{}, {1}), x));
+    auto g_is_zero = context.mark_node(std::make_shared<v1::Equal>(g, zero));
+    auto safe_g = context.mark_node(std::make_shared<v1::Select>(g_is_zero, one, g));
+    auto div = context.mark_node(std::make_shared<v1::Divide>(x, safe_g));
+    auto res = context.mark_node(std::make_shared<v1::Multiply>(div, y));
+    if (!context.input_is_none(2)) {
+        context.mutate_input(2, res);
+    }
+    return {res};
 }
 
 }  // namespace ov::frontend::pytorch::op
