@@ -1162,18 +1162,20 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Also gated on inference precision: GatherMatmul and fused MoE kernels support only f16 activations.
         const bool f16_activations_possible = infer_precision == ov::element::f16 || infer_precision == ov::element::dynamic;
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
-            // Unlike GatherMatmul, oneDNN grouped_gemm does not accept compressed u3 weights.
-            const ov::element::TypeVector grouped_weight_types{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8};
-            // oneDNN grouped_gemm requires more than one zero point. Keep the original decompression
-            // for scalar zero points. The 3Dx3D form uses batched FullyConnected, which supports them.
-            auto supports_grouped_compression = [](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>& op, size_t, size_t, size_t) {
-                constexpr size_t zp_idx = 4;
-                return !op->has_offsets() || op->get_input_size() <= zp_idx || ov::shape_size(op->get_input_shape(zp_idx)) > 1;
-            };
-            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(grouped_weight_types, supports_grouped_compression);
-
             // The weight types the fused MoE primitive takes
             const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
+
+            // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights. Keep the original decompression
+            // for other scalar zero points. The 3Dx3D form uses batched FullyConnected, which supports them.
+            // oneDNN has no u3 zero points, so the pass converts them to u8.
+            auto supports_grouped_compression = [](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>& op, size_t, size_t, size_t) {
+                constexpr size_t zp_idx = 4;
+                return !op->has_offsets() || op->get_input_size() <= zp_idx || ov::shape_size(op->get_input_shape(zp_idx)) > 1 ||
+                       op->get_input_element_type(1) == ov::element::u3;
+            };
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(supported_compressed_weights_types,
+                                                                                           supports_grouped_compression,
+                                                                                           ov::element::TypeVector{ov::element::u3});
 
             // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
             // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.

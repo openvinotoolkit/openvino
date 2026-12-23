@@ -34,6 +34,8 @@ struct grouped_gemm_onednn : typed_primitive_onednn_impl<grouped_matmul> {
     static constexpr int WEI_MASK_N       = 1 << 2;
     static constexpr int WEI_MASK_PER_OC  = WEI_MASK_G | WEI_MASK_N;              // mask 5
     static constexpr int WEI_MASK_GROUPED = WEI_MASK_G | WEI_MASK_K | WEI_MASK_N; // mask 7
+    // One zero point for the whole weights tensor. oneDNN accepts it only for u3 weights.
+    static constexpr int WEI_MASK_PER_TENSOR = 0;
 
 protected:
     std::unique_ptr<primitive_impl> clone() const override {
@@ -91,12 +93,12 @@ protected:
                 auto zp_mem = instance.dep_memory_ptr(idx++);
                 const auto& zp_layout = zp_mem->get_layout();
                 const auto zp_dt = convert_data_type(zp_layout.data_type);
-                OPENVINO_ASSERT(zp_layout.count() > 1, "[GPU] grouped_matmul zero-point must be rank > 0");
                 const auto& zp_shape = zp_layout.get_shape();
-                OPENVINO_ASSERT(zp_shape == scale_shape,
+                const bool scalar_zp = zp_layout.count() == 1;
+                OPENVINO_ASSERT(scalar_zp || zp_shape == scale_shape,
                                 "[GPU] OneDNN requires that grouped_matmul zero-point shape ", zp_shape,
                                 " must match scale shape ", scale_shape);
-                dnnl::memory::desc zp_md(scale_dims, zp_dt, scale_fmt);
+                const auto zp_md = scalar_zp ? dnnl::memory::desc({1}, zp_dt, dnnl::memory::format_tag::a) : dnnl::memory::desc(scale_dims, zp_dt, scale_fmt);
                 args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp_mem->get_onednn_memory(zp_md, 0)});
             }
         }
@@ -166,7 +168,7 @@ public:
             const auto input_dt = impl_params.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::INPUT).data_type;
             const auto weights_dt = impl_params.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::WEIGHT).data_type;
             const bool src_is_integral = cldnn::one_of(input_dt, {data_types::i8, data_types::u8});
-            const bool weights_is_integral = cldnn::one_of(weights_dt, {data_types::i8, data_types::u8, data_types::i4, data_types::u4});
+            const bool weights_is_integral = cldnn::one_of(weights_dt, {data_types::i8, data_types::u8, data_types::i4, data_types::u4, data_types::u3});
             if (!src_is_integral && weights_is_integral) {
                 attr->set_fpmath_mode(dnnl::fpmath_mode::f16, true);
             }
@@ -198,8 +200,12 @@ public:
                 const auto& zp_layout = arg.get_dependency(idx++).get_output_layout();
                 const auto zp_dt = convert_data_type(zp_layout.data_type);
                 const auto& zp_shape = zp_layout.get_shape();
-                OPENVINO_ASSERT(zp_layout.count() > 1, "[GPU] grouped_matmul zero-point must be rank > 0");
-                if (zp_shape.size() == 2) {
+                OPENVINO_ASSERT(zp_layout.count() > 1 || weights_dt == data_types::u3,
+                                "[GPU] grouped_matmul supports a per-tensor zero point only for u3 weights, got ",
+                                weights_dt);
+                if (zp_layout.count() == 1) {
+                    attr->set_zero_points(DNNL_ARG_WEIGHTS, WEI_MASK_PER_TENSOR, {}, zp_dt);
+                } else if (zp_shape.size() == 2) {
                     attr->set_zero_points(DNNL_ARG_WEIGHTS, WEI_MASK_PER_OC, {}, zp_dt);
                 } else if (zp_shape.size() == 3) {
                     const int64_t num_groups = static_cast<int64_t>(zp_shape[2]);
