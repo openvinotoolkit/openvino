@@ -24,6 +24,8 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "transformations/rt_info/decompression.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -1312,54 +1314,77 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_LargeBF16_NonTranspos
     }
 }
 
-// Thin f16 matmul M<=512, K<=4096 on XMX: non-transposed path (transpose_b=false), even when N>4096.
-TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_ThinF16_SmallK_NonTransposed) {
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{1, 128, 4096});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{4096, 10240}, {1});
-        auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, false);
+// Thin f16/bf16 matmul layout selection for the thin_m_small_k region on XMX.
+struct ThinMatMulNonTransposedTestParams {
+    std::string name;
+    ov::element::Type prec;
+    ov::Shape input_shape;
+    ov::Shape weights_shape;
+    bool expected_transpose_b;
+};
 
-        model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
+class ThinMatMulNonTransposedTest : public TransformationTestsF,
+                                    public testing::WithParamInterface<ThinMatMulNonTransposedTestParams> {
+public:
+    ThinMatMulNonTransposedTest() {
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+
+    static std::string getTestCaseName(const testing::TestParamInfo<ThinMatMulNonTransposedTestParams>& obj) {
+        return obj.param.name;
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& params = GetParam();
+        model = getModel(params);
+        model_ref = getModelRef(params);
         manager.register_pass<ConvertMatMulToFullyConnected>(true);
     }
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{1, 128, 4096});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{4096, 10240}, {1});
+
+    static std::shared_ptr<ov::Model> getModel(const ThinMatMulNonTransposedTestParams& params) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(params.prec, params.input_shape);
+        auto weights = ov::op::v0::Constant::create(params.prec, params.weights_shape, {1});
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, false, false);
+        return std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
+    }
+
+    static std::shared_ptr<ov::Model> getModelRef(const ThinMatMulNonTransposedTestParams& params) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(params.prec, params.input_shape);
+        auto weights = ov::op::v0::Constant::create(params.prec, params.weights_shape, {1});
+        std::shared_ptr<ov::Node> fc_weights = weights;
+        if (params.expected_transpose_b) {
+            auto transpose_constant = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
+            fc_weights = std::make_shared<ov::op::v1::Transpose>(weights, transpose_constant);
+        }
         auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-        auto fc = std::make_shared<op::FullyConnected>(input, weights, no_bias, ov::element::f16, false);
-
-        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+        auto fc = std::make_shared<op::FullyConnected>(input, fc_weights, no_bias, params.prec, params.expected_transpose_b);
+        return std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
     }
-}
+};
 
-// Thin bf16 matmul M<=512, K<=4096 on XMX: non-transposed path (transpose_b=false).
-TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_ThinBF16_SmallK_NonTransposed) {
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::bf16, ov::Shape{1, 128, 4096});
-        auto weights = ov::opset1::Constant::create(ov::element::bf16, ov::Shape{4096, 4096}, {1});
-        auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, false);
+TEST_P(ThinMatMulNonTransposedTest, CompareWithRef) {}
 
-        model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
-        manager.register_pass<ConvertMatMulToFullyConnected>(true);
-    }
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::bf16, ov::Shape{1, 128, 4096});
-        auto weights = ov::opset1::Constant::create(ov::element::bf16, ov::Shape{4096, 4096}, {1});
-        auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-        auto fc = std::make_shared<op::FullyConnected>(input, weights, no_bias, ov::element::bf16, false);
-
-        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
-    }
-}
+INSTANTIATE_TEST_SUITE_P(
+    ConvertMatMulToFullyConnectedThinM,
+    ThinMatMulNonTransposedTest,
+    ::testing::Values(
+        ThinMatMulNonTransposedTestParams{"f16_Expansion_N10240_NonTransposed", ov::element::f16, {1, 128, 4096}, {4096, 10240}, false},
+        ThinMatMulNonTransposedTestParams{"f16_Contracting_N768_Transposed", ov::element::f16, {1, 128, 3072}, {3072, 768}, true},
+        ThinMatMulNonTransposedTestParams{"f16_Narrow_N1024_Transposed", ov::element::f16, {1, 128, 768}, {768, 1024}, true},
+        ThinMatMulNonTransposedTestParams{"f16_Square_K4096_N4096_NonTransposed", ov::element::f16, {1, 128, 4096}, {4096, 4096}, false},
+        ThinMatMulNonTransposedTestParams{"bf16_Expansion_N10240_NonTransposed", ov::element::bf16, {1, 128, 4096}, {4096, 10240}, false},
+        ThinMatMulNonTransposedTestParams{"f16_Boundary_N2047_Transposed", ov::element::f16, {1, 128, 768}, {768, 2047}, true},
+        ThinMatMulNonTransposedTestParams{"f16_Boundary_N2048_NonTransposed", ov::element::f16, {1, 128, 768}, {768, 2048}, false}),
+    ThinMatMulNonTransposedTest::getTestCaseName);
 
 // Medium K (4096 < K < 8192) f16 matmul on XMX: stays on the transposed path (transpose_b=true).
 TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_MediumK_F16_Transposed) {
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{128, 6144});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{6144, 1024}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{6144, 2048}, {1});
         auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, false);
 
         model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
@@ -1367,7 +1392,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_MediumK_F16_Transpose
     }
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{128, 6144});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{6144, 1024}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{6144, 2048}, {1});
         auto transpose_constant = ov::opset1::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
         auto transpose = std::make_shared<ov::opset1::Transpose>(weights, transpose_constant);
         auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
@@ -1382,7 +1407,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_LargeM_SmallK_F16_Tra
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{1024, 4096});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{4096, 1024}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{4096, 2048}, {1});
         auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, false);
 
         model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
@@ -1390,7 +1415,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_LargeM_SmallK_F16_Tra
     }
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{1024, 4096});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{4096, 1024}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{4096, 2048}, {1});
         auto transpose_constant = ov::opset1::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
         auto transpose = std::make_shared<ov::opset1::Transpose>(weights, transpose_constant);
         auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
@@ -1429,11 +1454,11 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_ThinF16_SmallK_WideN_
 TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_ThinF16_CompressedWeights_Transposed) {
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     auto make_decompressed_weights = []() {
-        auto weights = ov::opset1::Constant::create(ov::element::u8, ov::Shape{4096, 1024}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::u8, ov::Shape{4096, 2048}, {1});
         auto convert = std::make_shared<ov::opset1::Convert>(weights, ov::element::f16);
-        auto sub_const = ov::opset1::Constant::create(ov::element::f16, ov::Shape{1, 1024}, {1});
+        auto sub_const = ov::opset1::Constant::create(ov::element::f16, ov::Shape{1, 2048}, {1});
         auto sub = std::make_shared<ov::opset1::Subtract>(convert, sub_const);
-        auto mul_const = ov::opset1::Constant::create(ov::element::f16, ov::Shape{1, 1024}, {1});
+        auto mul_const = ov::opset1::Constant::create(ov::element::f16, ov::Shape{1, 2048}, {1});
         return std::make_shared<ov::opset1::Multiply>(sub, mul_const);
     };
     {
@@ -1495,7 +1520,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_Rank4ConstantWeights_
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{1, 1, 32, 512});
         input->set_friendly_name("input");
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{1, 1, 256, 512}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{1, 1, 2048, 512}, {1});
         weights->set_friendly_name("folded_weights");
         auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, true);
         matmul->set_friendly_name("matmul");
@@ -1506,7 +1531,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_Rank4ConstantWeights_
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{1, 1, 32, 512});
         input->set_friendly_name("input");
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{256, 512}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{2048, 512}, {1});
         weights->set_friendly_name("folded_weights");
         auto transpose_constant = ov::opset1::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
         auto transpose = std::make_shared<ov::opset1::Transpose>(weights, transpose_constant);
@@ -1527,7 +1552,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_Rank3ConstantWeightsW
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::bf16, ov::Shape{1, 32, 512});
         input->set_friendly_name("input");
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{1, 256, 512}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{1, 2048, 512}, {1});
         weights->set_friendly_name("folded_weights");
         auto convert = std::make_shared<ov::opset1::Convert>(weights, ov::element::bf16);
         convert->set_friendly_name("weights_convert");
@@ -1540,7 +1565,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnected_Rank3ConstantWeightsW
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::bf16, ov::Shape{1, 32, 512});
         input->set_friendly_name("input");
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{256, 512}, {1});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{2048, 512}, {1});
         weights->set_friendly_name("folded_weights");
         auto transpose_constant = ov::opset1::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
         auto transpose = std::make_shared<ov::opset1::Transpose>(weights, transpose_constant);

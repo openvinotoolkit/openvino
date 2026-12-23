@@ -1028,7 +1028,7 @@ static void test_thin_matmul_non_transposed_weights_accuracy(size_t rank, bool w
         GTEST_SKIP() << "Non-transposed FC weight path requires XMX (supports_immad)";
     }
 
-    constexpr size_t M = 32, K = 512, N = 256;
+    constexpr size_t M = 32, K = 512, N = 2048;
     std::vector<float> x_data(M * K);
     std::vector<float> w_data(N * K);
     std::vector<float> s_data(N, 1.0f);
@@ -1072,6 +1072,19 @@ static void test_thin_matmul_non_transposed_weights_accuracy(size_t rank, bool w
     ov::Core core;
     const auto device_name = get_engine_gpu_device_name();
     auto compiled = core.compile_model(model, device_name, ov::hint::inference_precision(ov::element::f16));
+    bool fc_seen = false;
+    bool fc_is_kn_onednn = false;
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt = node->get_rt_info();
+        auto lt = rt.find("layerType");
+        if (lt != rt.end() && lt->second.as<std::string>() == "FullyConnected") {
+            fc_seen = true;
+            auto pt = rt.find("primitiveType");
+            fc_is_kn_onednn = pt != rt.end() && pt->second.as<std::string>().find("gemm") != std::string::npos;
+        }
+    }
+    ASSERT_TRUE(fc_seen) << "Expected a FullyConnected in the compiled graph";
+    ASSERT_TRUE(fc_is_kn_onednn) << "Expected the KN (oneDNN gemm) FullyConnected path";
     auto req = compiled.create_infer_request();
     std::vector<ov::float16> x_f16(x_data.begin(), x_data.end());
     req.set_input_tensor(0, ov::Tensor(ov::element::f16, x_shape, x_f16.data()));
@@ -1101,13 +1114,13 @@ TEST(prepare_primitive_fusing, fuse_constant_transposes_thin_matmul_non_transpos
 // ("No layout format available for fullyconnected ... data_type: u8"). The fusion must be declined,
 // keeping a float FC + a separate u8 quantize primitive. Values are chosen so the u8 result is exact and
 // device-independent: the dot product is `expected_sum`, FQ [-r,r]->[0,255] gives round(191.25) = 191.
-static void test_kn_fc_with_u8_output_quantize(size_t K, float x_val, float fq_range, ov::element::Type infer_prec) {
+static void test_kn_fc_with_u8_output_quantize(size_t K, size_t N, float x_val, float fq_range, ov::element::Type infer_prec) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "Non-transposed FC weight path requires XMX (supports_immad)";
     }
 
-    constexpr size_t M = 4, N = 16;
+    constexpr size_t M = 4;
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{M, K});
     std::vector<ov::float16> w_data(N * K, ov::float16(0.25f));
     // [N, K] weights + transpose_b=true => MatMul takes the [K, N] non-transposed path after conversion.
@@ -1157,18 +1170,19 @@ static void test_kn_fc_with_u8_output_quantize(size_t K, float x_val, float fq_r
     }
 }
 
-// K=64: 64 taps of 0.25*0.25 => 4.0, FQ [-8,8].
+// K=64, N=2048: stays in the thin-M/wide-N KN region.
+// 64 taps of 0.25*0.25 => 4.0, FQ [-8,8].
 TEST(prepare_primitive_fusing, thin_matmul_kn_fc_with_u8_output_quantize_is_executable) {
-    test_kn_fc_with_u8_output_quantize(64, 0.25f, 8.f, ov::element::f16);
+    test_kn_fc_with_u8_output_quantize(64, 2048, 0.25f, 8.f, ov::element::f16);
 }
 
 // K=8192 takes the large-K KN rule that predates the thin-M region: 8192 taps of 0.25/64 => 32.0, FQ [-64,64].
 TEST(prepare_primitive_fusing, large_k_matmul_kn_fc_with_u8_output_quantize_is_executable) {
-    test_kn_fc_with_u8_output_quantize(8192, 1.f / 64.f, 64.f, ov::element::f16);
+    test_kn_fc_with_u8_output_quantize(8192, 16, 1.f / 64.f, 64.f, ov::element::f16);
 }
 
 TEST(prepare_primitive_fusing, thin_matmul_kn_fc_bf16_with_u8_output_quantize_is_executable) {
-    test_kn_fc_with_u8_output_quantize(64, 0.25f, 8.f, ov::element::bf16);
+    test_kn_fc_with_u8_output_quantize(64, 2048, 0.25f, 8.f, ov::element::bf16);
 }
 
 TEST(prepare_primitive_fusing, can_profiling_data_when_fuse_illegal) {
