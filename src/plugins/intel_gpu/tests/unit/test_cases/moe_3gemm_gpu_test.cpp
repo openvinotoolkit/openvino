@@ -301,6 +301,7 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false, size_t
         ASSERT_EQ(gate_bytes.num_vals, 4 * ov::element::gguf_block_byte_size(gate_type));
         ASSERT_EQ(gate_decoded.num_vals, 4 * 256);
         std::vector<std::vector<float>> reference_weights;
+        std::vector<std::vector<float>> transcoded_reference_weights;
         std::vector<std::shared_ptr<ov::op::v0::Constant>> raw_weights;
         for (size_t projection = 0; projection < (shared ? 6 : 3); ++projection) {
             const bool shared_projection = projection >= 3;
@@ -342,6 +343,22 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false, size_t
             }
             const auto shape = shared_projection ? ov::Shape{rows, columns} : ov::Shape{experts, rows, columns};
             raw_weights.push_back(std::make_shared<ov::op::v0::Constant>(type, shape, payload.data()));
+            auto transcoded = values;
+            const float quant_max = type == ov::element::ggufq4k ? 7.f : 127.f;
+            for (size_t offset = 0; offset < transcoded.size(); offset += 32) {
+                float max_abs = 0.f;
+                for (size_t col = offset; col < offset + 32; ++col) {
+                    transcoded[col] = static_cast<float>(ov::float16(transcoded[col]));
+                    max_abs = std::max(max_abs, std::abs(transcoded[col]));
+                }
+                if (max_abs > 0.f) {
+                    const float scale = static_cast<float>(ov::float16(max_abs / quant_max));
+                    for (size_t col = offset; col < offset + 32; ++col) {
+                        transcoded[col] = std::round(transcoded[col] * (quant_max / max_abs)) * scale;
+                    }
+                }
+            }
+            transcoded_reference_weights.push_back(std::move(transcoded));
             reference_weights.push_back(std::move(values));
         }
         for (size_t scenario = 0; scenario < 6; ++scenario) {
@@ -479,9 +496,12 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false, size_t
                 mem_lock<ov::float16, mem_lock_type::read> actual(result, get_test_stream());
                 const auto primitive = net.get_primitive("moe");
                 const auto executed = primitive->get_impl()->get_kernels_dump_info(*primitive->get_impl_params()).get_entries();
-                EXPECT_NE(executed.find("gate_up_sg"), std::string::npos);
-                EXPECT_NE(executed.find("down_merge_sg"), std::string::npos);
-                if (shared) {
+                const auto* transcode_env = std::getenv("OV_GPU_GGUF_MOE_PREFILL_TRANSCODE");
+                const bool transcode = tokens > 32 && (transcode_env == nullptr || std::atol(transcode_env) != 0);
+                EXPECT_EQ(executed.find("gate_up_sg") == std::string::npos, transcode);
+                EXPECT_EQ(executed.find("down_merge_sg") == std::string::npos, transcode);
+                EXPECT_EQ(executed.find("moe_gguf_transcode") != std::string::npos, transcode);
+                if (shared && !transcode) {
                     EXPECT_NE(executed.find("shared_gate_scalar_q8_0"), std::string::npos);
                     EXPECT_NE(executed.find("shared_gate_up_q8_0"), std::string::npos);
                     EXPECT_NE(executed.find("shared_down_merge_q8_0"), std::string::npos);
@@ -493,6 +513,7 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false, size_t
                 double max_abs_error = 0;
                 double public_error_energy = 0;
                 double shared_energy = 0;
+                const auto& expected_weights = transcode ? transcoded_reference_weights : reference_weights;
                 for (size_t token = 0; token < tokens; ++token) {
                     std::vector<float> expected(hidden, 0.f);
                     for (size_t slot = 0; slot < top_k; ++slot) {
@@ -503,15 +524,15 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false, size_t
                             float up = 0;
                             for (size_t column = 0; column < hidden; ++column) {
                                 const float input = static_cast<float>(activation_values[token * hidden + column]);
-                                gate += input * reference_weights[0][(expert * intermediate + row) * hidden + column];
-                                up += input * reference_weights[1][(expert * intermediate + row) * hidden + column];
+                                gate += input * expected_weights[0][(expert * intermediate + row) * hidden + column];
+                                up += input * expected_weights[1][(expert * intermediate + row) * hidden + column];
                             }
                             intermediate_values[row] = up * gate / (1.f + std::exp(-gate));
                         }
                         for (size_t row = 0; row < hidden; ++row) {
                             float down = 0;
                             for (size_t column = 0; column < intermediate; ++column)
-                                down += intermediate_values[column] * reference_weights[2][(expert * hidden + row) * intermediate + column];
+                                down += intermediate_values[column] * expected_weights[2][(expert * hidden + row) * intermediate + column];
                             expected[row] += down * static_cast<float>(routing_values[token * top_k + slot]);
                         }
                     }
@@ -526,15 +547,15 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false, size_t
                             float up = 0;
                             for (size_t column = 0; column < hidden; ++column) {
                                 const float input = static_cast<float>(activation_values[token * hidden + column]);
-                                gate += input * reference_weights[3][row * hidden + column];
-                                up += input * reference_weights[4][row * hidden + column];
+                                gate += input * expected_weights[3][row * hidden + column];
+                                up += input * expected_weights[4][row * hidden + column];
                             }
                             shared_values[row] = up * gate / (1.f + std::exp(-gate));
                         }
                         for (size_t row = 0; row < hidden; ++row) {
                             float down = 0;
                             for (size_t column = 0; column < intermediate; ++column)
-                                down += shared_values[column] * reference_weights[5][row * intermediate + column];
+                                down += shared_values[column] * expected_weights[5][row * intermediate + column];
                             const float contribution = down * scalar;
                             expected[row] += contribution;
                             shared_energy += contribution * contribution;
