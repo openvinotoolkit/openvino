@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "Build job cmake build step has no recorded conclusion and job ends as failure with no retrievable error text|Infrastructure",
+  "signature_hash": "9ae654063d58f229",
+  "title": "Linux Static CC COLLECT-mode build job fails with no recorded build step conclusion (build log unavailable)",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-23T12:38:34Z",
+  "last_seen": "2026-12-23T12:38:34Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51327866095"
+  ],
+  "affected_commits": [
+    "82ab8294ef35f60287499302a28be3d4b0922c4e"
+  ],
+  "recent_timestamps": [
+    "2026-12-23T12:38:34Z"
+  ]
+}

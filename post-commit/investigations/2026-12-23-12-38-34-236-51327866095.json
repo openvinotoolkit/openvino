@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-12-38-34-236-51327866095",
+  "timestamp": "2026-12-23T12:38:34Z",
+  "run_id": "51327866095",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51327866095",
+  "workflow_name": "Linux Static CC (Ubuntu 22.04, Python 3.11, Clang)",
+  "commit_sha": "82ab8294ef35f60287499302a28be3d4b0922c4e",
+  "pr_number": "41374",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41374",
+  "author": "byungilm",
+  "category": "Infrastructure",
+  "title": "Linux Static CC COLLECT-mode build job fails with no recorded build step conclusion (build log unavailable)",
+  "signature": "Build job cmake build step has no recorded conclusion and job ends as failure with no retrievable error text|Infrastructure",
+  "signature_hash": "9ae654063d58f229",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "Build_And_Run_Collect_Mode",
+      "conclusion": "failure",
+      "symptom": "Job completed as failure at 12:32:48Z; step 8 'Cmake build - CC COLLECT' started 12:16:43Z never recorded a conclusion and all later steps (9-18, 34-36) stayed pending"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_cc",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because Build_And_Run_Collect_Mode failed (secondary, not a root cause)"
+    }
+  ],
+  "key_errors": [
+    "Build_And_Run_Collect_Mode steps 1-7 succeeded (CMake configure at 12:16:43Z); step 8 'Cmake build - CC COLLECT' status in_progress with no conclusion; steps 9-18 pending",
+    "ci/gha_overall_status_linux_cc: Check status of all jobs\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The build log for Build_And_Run_Collect_Mode could not be retrieved: the get_job_logs MCP call was filtered by the integrity policy and the pre-downloaded log file is a 'log download failed' stub. Job metadata shows the job was marked failure about 16 minutes after step 8 'Cmake build - CC COLLECT' started, and that step never recorded a conclusion, so no later step ran. The job ran well below its 150-minute timeout, so this is not a timeout. The most likely explanations are a build error in the nested build step or the runner being lost mid-step. The triggering commit 82ab829 (PR #41374) only bumps the oneDNN GPU submodule (src/plugins/intel_gpu/thirdparty/onednn_gpu from e9da9c648e to 1b565e561f). The COLLECT build compiles intel_gpu and nests cmake --build for the onednn_gpu ExternalProject, so the bumped oneDNN code is a candidate cause, but this is unverified. The previous master run of this workflow (1fcd57a, 09:42Z) passed.",
+  "reproduction_steps": "N/A from CI data alone. Local approximation: configure with -DSELECTIVE_BUILD=COLLECT and run the top-level and nested cmake --build at --parallel 15 on commit 82ab8294ef35f60287499302a28be3d4b0922c4e, once the full job log is available.",
+  "recommended_actions": [
+    "Obtain the full log for job 158572181399 (run 51327866095) via the Actions UI or gh run view --log-failed; the MCP log read was blocked by the integrity policy.",
+    "Check the log for the last compiler or linker output before the job ended. If it shows a build error in onednn_gpu, reproduce it at submodule commit 1b565e561f.",
+    "If the log shows the runner was lost (for example aks-linux-16-cores-32gb-xk5x7-runner-v9qtb terminated mid-build), treat the failure as Infrastructure and rerun the job manually. This doctor does not rerun jobs.",
+    "Compare with the similar, but Windows-specific, pattern 73496f939a352d74 before merging a pattern."
+  ],
+  "prevention_strategies": "Keep submodule bumps in src/plugins/intel_gpu/thirdparty/onednn_gpu gated by the CC COLLECT job before merge. When a job fails with a build step that has no recorded conclusion, read that step's log first instead of relying on the job-level conclusion.",
+  "historical_context": "Pattern 73496f939a352d74 (Windows CC build step cancelled mid-compilation with no compiler/linker error, 2026-11-18) is the closest prior signature, but it is Windows-specific and its log text differs. No prior investigation records a Linux Static CC COLLECT build failure. Recent master runs of this workflow passed, for example 1fcd57a (09:42Z) and b0d9dd8 (00:03Z) on 2026-12-23."
+}
