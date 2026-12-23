@@ -5,7 +5,8 @@
 // PagedAttention PREFILL and MIXED on an e4m3 KV cache (docs/sdpa_ocl.md, "FP8 KV cache"). Every key, old or new, is read
 // from the cache pages kv_cache_update has just written, and both matmuls run on e4m3 DPAS:
 //   Q  e4m3 hi + lo per query with one multiplier m = f16(min(448 / amax, 65504)): hi = e4m3(f16(q m)), lo = e4m3(fma(q, m,
-//      -hi)); S takes one DPAS on each. Dequant 1 / m (0 for an all-zero row). Staged once per workgroup.
+//      -hi)); S takes one DPAS on each (Q_LO 0, a debug switch, keeps hi only). Dequant 1 / m (0 for an all-zero row). Staged
+//      once per workgroup.
 //   K  e4m3 page rows, one f32 dequant scale per token in the comp array after the 16 rows.
 //   P  exp2(s - max + 8) in [0, 256] -> f16 -> e4m3. The row sum carries the same 2^8, so O / l cancels it.
 //   V  e4m3, static scale 1, VNNI-blocked pages (pa_kv_cache_update_ref.cl).
@@ -42,10 +43,10 @@ float __builtin_IB_atomic_max_local_f32(__local float *, float);
 #define K_PAGE_BYTES (ADJUSTED_K_HEAD_SIZE * PAGE)
 #define V_PAGE_BYTES (ADJUSTED_V_HEAD_SIZE * PAGE)
 #define Q_IN_REGS (K_HEAD_SIZE <= 128)  // the subgroup's Q operands (NWIN * QB blocks of 8 GRF) stay in registers
-#define Q_AHEAD 1                       // otherwise the hi operands are read from local memory this many windows ahead of their DPAS
+#define Q_AHEAD (Q_LO ? 1 : 2)          // otherwise the hi operands are read from local memory this many windows ahead of their DPAS
 #define QLO_AHEAD (K_HEAD_SIZE > 256 ? 2 : 1)  // and the lo operands this many (docs/sdpa_ocl.md, "FP8 KV cache")
 #define P_AHEAD 2                       // P operands are read this many key blocks ahead of their DPAS
-#define K_AHEAD (Q_IN_REGS ? 2 : NWIN <= 8 ? NWIN : 8)  // K windows read ahead of their DPAS (docs/sdpa_ocl.md, "FP8 KV cache")
+#define K_AHEAD (Q_LO && Q_IN_REGS ? 2 : NWIN <= 8 ? NWIN : 8)  // K windows read ahead of their DPAS (docs/sdpa_ocl.md, "FP8 KV cache")
 #define LONGEST_FIRST (K_HEAD_SIZE > 128)  // workgroups with the most keys first (docs/sdpa_ocl.md, "FP8 KV cache")
 #define Q_PARTS (FP8_NSG / WG_QB)       // the Q staging splits the head dims into this many parts, one subgroup each
 #define Q_PART_DIMS (K_HEAD_SIZE / Q_PARTS)
@@ -194,7 +195,9 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
 #endif
 
     local uint Q_slm[K_HEAD_SIZE / 4 * WG_TQ];
+#if Q_LO
     local uint Qlo_slm[K_HEAD_SIZE / 4 * WG_TQ];
+#endif
     local uint S_slm[WG_TK * WG_TQ / 4];
     local float Sq_slm[WG_TQ];
     local half qamax_slm[Q_PARTS][WG_TQ];
@@ -248,14 +251,21 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
         // fma keeps lo independent of whether the compiler contracts f16(q m) - hi.
         #pragma unroll
         for (int w = 0; w < Q_PART_DIMS / FP8_DEPTH; ++w) {
+#if Q_LO
             const half8 x0 = h[2 * w].lo * m, x1 = h[2 * w].hi * m, x2 = h[2 * w + 1].lo * m, x3 = h[2 * w + 1].hi * m;
             const uchar8 c0 = CVT8(x0), c1 = CVT8(x1), c2 = CVT8(x2), c3 = CVT8(x3);
             const uchar16 a = (uchar16)(c0, c1);
             const uchar16 b = (uchar16)(c2, c3);
+#else  // the hi-only form of the kernel before Q hi + lo (IGC schedules the key loop differently with the form above)
+            const uchar16 a = (uchar16)(CVT8(h[2 * w].lo * m), CVT8(h[2 * w].hi * m));
+            const uchar16 b = (uchar16)(CVT8(h[2 * w + 1].lo * m), CVT8(h[2 * w + 1].hi * m));
+#endif
             intel_sub_group_block_write8(&Q_slm[((hh * (Q_PART_DIMS / FP8_DEPTH) + w) * WG_QB + qb) * 8 * FP8_SG], (uint8)(as_uint4(a), as_uint4(b)));
+#if Q_LO
             const uchar16 al = (uchar16)(CVT8(fma(h[2 * w].lo, (half8)m, -BACK8(c0))), CVT8(fma(h[2 * w].hi, (half8)m, -BACK8(c1))));
             const uchar16 bl = (uchar16)(CVT8(fma(h[2 * w + 1].lo, (half8)m, -BACK8(c2))), CVT8(fma(h[2 * w + 1].hi, (half8)m, -BACK8(c3))));
             intel_sub_group_block_write8(&Qlo_slm[((hh * (Q_PART_DIMS / FP8_DEPTH) + w) * WG_QB + qb) * 8 * FP8_SG], (uint8)(as_uint4(al), as_uint4(bl)));
+#endif
         }
     }
 
@@ -338,6 +348,7 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
         #pragma unroll
         for (int qb = 0; qb < QB; ++qb)
             qB[w][qb] = as_int8(intel_sub_group_block_read8(&Q_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+#if Q_LO
     // The lo operands too, used by the clear pass. Keeping them through the masked pass as well makes IGC allocate registers
     // for the whole kernel in a slower mode, so that pass reads them from local memory per tile.
     int8 qL[NWIN][QB];
@@ -346,6 +357,7 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
         #pragma unroll
         for (int qb = 0; qb < QB; ++qb)
             qL[w][qb] = as_int8(intel_sub_group_block_read8(&Qlo_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+#endif
 #endif
 
     // Two passes over the key tiles: first those where no key is masked for any query of the workgroup (every key real and
@@ -384,7 +396,7 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
             #pragma unroll
             for (int qb = 0; qb < QB; ++qb)
                 S_tile[mb][qb] = 0.0f;
-#if Q_IN_REGS
+#if Q_IN_REGS && Q_LO
         int8 qLt[NWIN][QB];  // this tile's lo operands
         #pragma unroll
         for (int w = 0; w < NWIN; ++w)
@@ -423,12 +435,14 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
             #pragma unroll
             for (int qb = 0; qb < QB; ++qb)
                 qB[w][qb] = as_int8(intel_sub_group_block_read8(&Q_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+#if Q_LO
         int8 qL[NWIN][QB];
         #pragma unroll
         for (int w = 0; w < QLO_AHEAD; ++w)
             #pragma unroll
             for (int qb = 0; qb < QB; ++qb)
                 qL[w][qb] = as_int8(intel_sub_group_block_read8(&Qlo_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+#endif
 #endif
         #pragma unroll
         for (int w = 0; w < NWIN; ++w) {
@@ -448,17 +462,19 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
                 #pragma unroll
                 for (int qb = 0; qb < QB; ++qb)
                     qB[w + Q_AHEAD][qb] = as_int8(intel_sub_group_block_read8(&Q_slm[((w + Q_AHEAD) * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+#if Q_LO
             if (w + QLO_AHEAD < NWIN)
                 #pragma unroll
                 for (int qb = 0; qb < QB; ++qb)
                     qL[w + QLO_AHEAD][qb] = as_int8(intel_sub_group_block_read8(&Qlo_slm[((w + QLO_AHEAD) * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+#endif
 #endif
             #pragma unroll
             for (int mb = 0; mb < KB; ++mb)
                 #pragma unroll
                 for (int qb = 0; qb < QB; ++qb)
                     S_tile[mb][qb] = DPAS_E4M3(as_short8(a_all[w][mb]), qB[w][qb], S_tile[mb][qb]);
-#if !Q_IN_REGS
+#if !Q_IN_REGS && Q_LO
             #pragma unroll
             for (int mb = 0; mb < KB; ++mb)
                 #pragma unroll
@@ -466,7 +482,7 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
                     S_tile[mb][qb] = DPAS_E4M3(as_short8(a_all[w][mb]), qL[w][qb], S_tile[mb][qb]);
 #endif
         }
-#if Q_IN_REGS
+#if Q_IN_REGS && Q_LO
         // The lo DPAS after all hi ones: IGC chains each accumulator's DPAS, and this order is faster than hi and lo by window.
         #pragma unroll
         for (int w = 0; w < NWIN; ++w)

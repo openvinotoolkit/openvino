@@ -606,6 +606,9 @@ Q:
     the same way, so it does not average out over the keys, and it grows with the context. With `lo` the error of an
     element drops from about `2^-4` of it to about `2^-8`.
   - Cost: twice the KQ DPAS, and the `lo` operands take a second local-memory array of the size of `Q_slm`.
+  - `SDPA_OCL_FP8_Q_LO=0` ("Debug and bisection switches") builds the `hi`-only kernel of before, with its read-ahead
+    depths and its staging code. The staging code is kept as it was because IGC scheduled the key loop differently with
+    the `hi` + `lo` form, even with `lo` compiled out.
 - All subgroups stage it: query block `sg % WG_QB`, head-dim part `sg / WG_QB` (halves up to head 256, quarters at head
   512, `Q_PARTS`). The parts' amax meet in local memory.
 - Q is read with 2D transposed block reads when `Q_BLOCK2D` holds (`block2d_layout_ok()`), and per lane otherwise.
@@ -917,6 +920,7 @@ called. Build with `-DSDPA_OCL_NO_GETENV=OFF` to use them.
 | `SDPA_OCL_K_PA_2D`, `_V_PA_2D`, `_K_PA_I8_2D`, `_V_PA_I8_2D`, `_K_PA_1D`, `_V_PA_1D` | Cache page read paths (`0` = scalar gather, same dequant) |
 | `SDPA_OCL_PA_K_WIDE`, `_PA_K_WIDE_TILES` | MIXED f16 page K read: depth tiles per message (default 2), tiles issued together (default 4) |
 | `SDPA_OCL_PA_CUR_F16` | MIXED new tokens from Kc / Vc (`0` = from the cache, lossy) |
+| `SDPA_OCL_FP8_Q_LO` | `0`: `sdpa_ocl_fp8` with Q `hi` only, the kernel before Q `hi` + `lo` ("FP8 KV cache"); the PREFILL / MIXED cases of `smoke_paged_attention_fp8_kv` then fail |
 | `SDPA_OCL_MIXED_PREFETCH_V`, `_K` | MIXED page prefetches |
 | `SDPA_OCL_HPG_PA_PREFILL`, `_HPG_PA_MIXED`, `_HPG_PLAIN_PREFILL` | `0`: the xe_hpg stage takes the generic SG8 kernel instead of `sdpa_ocl_hpg_pa_prefill.cl` |
 | `SDPA_OCL_HPG_PA_V_LEAD`, `_HPG_PA_KQ_UNROLL`, `_HPG_PA_COMP_Q32`, `_HPG_PA_TILE_*`, `_HPG_PA_PER_WG_*` | xe_hpg PA PREFILL kernel: V lead, KQ unroll, compressed-MIXED tile shape, tiling |
