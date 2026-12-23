@@ -596,26 +596,47 @@ Workgroup and tiling (`fp8_tiling_for()` in `sdpa_gen_ocl.cpp`), compiled at 512
 
 Q:
 
-- Q is quantized per query, with the writer's K formula.
+- Q is quantized per query with the writer's K multiplier `m`, in two parts: `hi = e4m3(f16(q * m))` and
+  `lo = e4m3(fma(q, m, -hi))`, the remainder of the unrounded product. S takes one DPAS on each part, into the same
+  accumulator.
+  - The `fma` is explicit: written as `f16(q * m) - hi`, IGC contracts it into the same fused multiply-add, so the
+    result would depend on the compiler. Keep `m` inline in the `fma`: a named `half8` copy of it changed the register
+    assignment of the key loop and made it slower.
+  - Why: with `hi` alone, the rounding of Q was the largest error source of the kernel. It moves all scores of a query
+    the same way, so it does not average out over the keys, and it grows with the context. With `lo` the error of an
+    element drops from about `2^-4` of it to about `2^-8`.
+  - Cost: twice the KQ DPAS, and the `lo` operands take a second local-memory array of the size of `Q_slm`.
 - All subgroups stage it: query block `sg % WG_QB`, head-dim part `sg / WG_QB` (halves up to head 256, quarters at head
   512, `Q_PARTS`). The parts' amax meet in local memory.
 - Q is read with 2D transposed block reads when `Q_BLOCK2D` holds (`block2d_layout_ok()`), and per lane otherwise.
-- The B operands stay in registers for head <= 128 (`Q_IN_REGS`). For head 256 and 512 they do not fit next to the O
-  accumulator and the V reads, so each tile reads them from local memory, `Q_AHEAD` (2) windows ahead of their DPAS.
+- Head <= 128 (`Q_IN_REGS`): the `hi` operands stay in registers for the whole kernel, the `lo` operands for the clear
+  pass. The masked pass reads the `lo` operands from local memory at the top of each tile.
+  - Why: with the `lo` operands kept through the masked pass too, they are live across both loops, and IGC fell back from
+    its hybrid register allocation to the graph-coloring mode for the whole kernel, which cost more than the reads.
+    Reading them in every tile of both passes was slower than keeping them for the clear pass.
+  - Each accumulator gets its `hi` DPAS for all windows, then its `lo` DPAS. That was faster than `hi` and `lo` by
+    window; the two orders differ only in the f32 rounding of the sums.
+- Head 256 and 512: the operands do not fit next to the O accumulator and the V reads, so each tile reads them from local
+  memory: the `hi` operands `Q_AHEAD` (1) window ahead of their DPAS, the `lo` operands `QLO_AHEAD` (1 at head 256, 2 at
+  head 512). Each window's `lo` DPAS follows its `hi` DPAS.
+  - These depths were the fastest with the `lo` reads (`hi` alone was read 2 ahead). The response is not monotonic, and
+    it depends on the source order: the `hi` reads before the `lo` reads, not interleaved per window.
 
-Read-ahead of the local-memory operands (Q for head 256, P for all heads, `P_AHEAD` = 2 key blocks):
+Read-ahead of the local-memory operands (Q for head 256 and 512, P for all heads, `P_AHEAD` = 2 key blocks):
 
 - Without it, IGC issued each read just before the DPAS that needs it, and the DPAS waited for the local-memory latency
   in every window.
 - With the reads written ahead, IGC issues most of them before the first DPAS and runs the DPAS in long bursts.
-- The depth 2 is what was fastest. Deeper read-ahead raises the register pressure, and IGC then picks a slower order.
+- Deeper read-ahead raises the register pressure, and IGC then picks a slower order. For P the depth 2 was the fastest.
 - The order is a scheduling effect, so check the `.asm` dump after a change (the loads before the DPAS bursts).
 
 K:
 
-- Two 32-dim windows per 2D message (`8b_16r32x2c`). Up to head 256 all reads of a tile are issued up front; at head 512
-  (16 windows, 256 GRF) the first `K_AHEAD` (8) are, and the rest `K_AHEAD` windows ahead of their DPAS. Other depths
-  measured the same.
+- Two 32-dim windows per 2D message (`8b_16r32x2c`). The first `K_AHEAD` windows of a tile are read up front, the rest
+  `K_AHEAD` windows ahead of their DPAS:
+  - 2 with Q in registers (head <= 128): all of them up front was slower once the `lo` DPAS were added;
+  - all of them at head 256;
+  - 8 at head 512 (16 windows, 256 GRF), where other depths measured the same.
 - The per-key scales are loaded uniformly, one `vload8` per 8 keys.
 
 Softmax:
@@ -659,9 +680,9 @@ Masking and output:
 - The output uses 2D block writes when `A_BLOCK2D` holds; rows past the workgroup's queries fall outside the surface.
 
 Tests: `smoke_paged_attention_fp8_kv` checks the written rows against the writer formula. It compares PREFILL / MIXED with
-an exact emulation (128-key tiles in key order, the e4m3 P, windows and image groups), and GENERATE with an f32 reference
-on the dequantized cache. The `shared_kv_cache` cases hand the kernel a cache that already holds the new tokens, with
-zero K / V inputs, so a cache write would show in the row check.
+an exact emulation (Q `hi` + `lo`, 128-key tiles in key order, the e4m3 P, windows and image groups), and GENERATE with an
+f32 reference on the dequantized cache. The `shared_kv_cache` cases hand the kernel a cache that already holds the new
+tokens, with zero K / V inputs, so a cache write would show in the row check.
 
 ## Dequantisation
 

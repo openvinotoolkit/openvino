@@ -4,7 +4,8 @@
 
 // PagedAttention PREFILL and MIXED on an e4m3 KV cache (docs/sdpa_ocl.md, "FP8 KV cache"). Every key, old or new, is read
 // from the cache pages kv_cache_update has just written, and both matmuls run on e4m3 DPAS:
-//   Q  e4m3 per query: m = f16(min(448 / amax, 65504)), dequant 1 / m (0 for an all-zero row), staged once per workgroup.
+//   Q  e4m3 hi + lo per query with one multiplier m = f16(min(448 / amax, 65504)): hi = e4m3(f16(q m)), lo = e4m3(fma(q, m,
+//      -hi)); S takes one DPAS on each. Dequant 1 / m (0 for an all-zero row). Staged once per workgroup.
 //   K  e4m3 page rows, one f32 dequant scale per token in the comp array after the 16 rows.
 //   P  exp2(s - max + 8) in [0, 256] -> f16 -> e4m3. The row sum carries the same 2^8, so O / l cancels it.
 //   V  e4m3, static scale 1, VNNI-blocked pages (pa_kv_cache_update_ref.cl).
@@ -20,6 +21,7 @@
 #include "include/batch_headers/common.cl"
 
 char8 __attribute__((overloadable)) __builtin_spirv_ConvertFP16ToE4M3EXT(half8);
+half8 __attribute__((overloadable)) __builtin_spirv_ConvertE4M3ToFP16EXT(char8);
 float8 __attribute__((overloadable)) __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int k, short8 a, int8 b, float8 c, int operands);
 float __builtin_IB_atomic_max_local_f32(__local float *, float);
 
@@ -40,9 +42,10 @@ float __builtin_IB_atomic_max_local_f32(__local float *, float);
 #define K_PAGE_BYTES (ADJUSTED_K_HEAD_SIZE * PAGE)
 #define V_PAGE_BYTES (ADJUSTED_V_HEAD_SIZE * PAGE)
 #define Q_IN_REGS (K_HEAD_SIZE <= 128)  // the subgroup's Q operands (NWIN * QB blocks of 8 GRF) stay in registers
-#define Q_AHEAD 2                       // otherwise they are read from local memory this many windows ahead of their DPAS
+#define Q_AHEAD 1                       // otherwise the hi operands are read from local memory this many windows ahead of their DPAS
+#define QLO_AHEAD (K_HEAD_SIZE > 256 ? 2 : 1)  // and the lo operands this many (docs/sdpa_ocl.md, "FP8 KV cache")
 #define P_AHEAD 2                       // P operands are read this many key blocks ahead of their DPAS
-#define K_AHEAD (NWIN <= 8 ? NWIN : 8)  // K windows read ahead of their DPAS: all of them up to head 256
+#define K_AHEAD (Q_IN_REGS ? 2 : NWIN <= 8 ? NWIN : 8)  // K windows read ahead of their DPAS (docs/sdpa_ocl.md, "FP8 KV cache")
 #define LONGEST_FIRST (K_HEAD_SIZE > 128)  // workgroups with the most keys first (docs/sdpa_ocl.md, "FP8 KV cache")
 #define Q_PARTS (FP8_NSG / WG_QB)       // the Q staging splits the head dims into this many parts, one subgroup each
 #define Q_PART_DIMS (K_HEAD_SIZE / Q_PARTS)
@@ -52,13 +55,14 @@ float __builtin_IB_atomic_max_local_f32(__local float *, float);
 #endif
 #if PAGE != 16 || TK % PAGE || TK % 16 || TQ % FP8_SG || K_HEAD_SIZE % FP8_DEPTH || SVV % FP8_SG || SVS % FP8_ROWS ||      \
     SVV * PSV != V_HEAD_SIZE || SVS * (FP8_NSG / PSV) != WG_TQ || WG_TK % FP8_DEPTH || (SV_VB > 1 && SV_VB % 2) || NWIN % 2 || \
-    FP8_NSG % WG_QB || Q_PART_DIMS % FP8_DEPTH || SVS % FP8_SG || Q_AHEAD > NWIN || P_AHEAD > WG_TK / FP8_DEPTH ||            \
-    K_AHEAD % 2 || K_AHEAD > NWIN
+    FP8_NSG % WG_QB || Q_PART_DIMS % FP8_DEPTH || SVS % FP8_SG || Q_AHEAD > NWIN || QLO_AHEAD > NWIN ||                    \
+    P_AHEAD > WG_TK / FP8_DEPTH || K_AHEAD % 2 || K_AHEAD > NWIN
 #error "sdpa_ocl_fp8.cl: unsupported tiling"
 #endif
 
 #define DPAS_E4M3(a, b, c) __spirv_SubgroupMatrixMultiplyAccumulateINTEL(FP8_DEPTH, a, b, c, 0x4000 | 0x8000)
 #define CVT8(h) as_uchar8(__builtin_spirv_ConvertFP16ToE4M3EXT(h))
+#define BACK8(c) __builtin_spirv_ConvertE4M3ToFP16EXT(as_char8(c))
 
 // P (f32) -> f16 -> e4m3, keys 0..3 / 4..7 of each lane packed into the two dwords of the result (the S_slm store layout).
 // The e4m3 conversions write their bytes at stride 4 straight into place; from OpenCL C, IGC converts element-major and
@@ -190,6 +194,7 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
 #endif
 
     local uint Q_slm[K_HEAD_SIZE / 4 * WG_TQ];
+    local uint Qlo_slm[K_HEAD_SIZE / 4 * WG_TQ];
     local uint S_slm[WG_TK * WG_TQ / 4];
     local float Sq_slm[WG_TQ];
     local half qamax_slm[Q_PARTS][WG_TQ];
@@ -239,12 +244,18 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
         const half m = amaxf > 0.0f ? (half)fmin(448.0f / amaxf, 65504.0f) : (half)1.0f;
         if (hh == 0)
             Sq_slm[qb * FP8_SG + lane] = amaxf > 0.0f ? 1.0f / (float)m : 0.0f;
-        // VNNI-4 B operands, one 8-dword block per 32-dim window.
+        // VNNI-4 B operands, one 8-dword block per 32-dim window: hi, and lo from the unrounded product q m - hi. The explicit
+        // fma keeps lo independent of whether the compiler contracts f16(q m) - hi.
         #pragma unroll
         for (int w = 0; w < Q_PART_DIMS / FP8_DEPTH; ++w) {
-            const uchar16 a = (uchar16)(CVT8(h[2 * w].lo * m), CVT8(h[2 * w].hi * m));
-            const uchar16 b = (uchar16)(CVT8(h[2 * w + 1].lo * m), CVT8(h[2 * w + 1].hi * m));
+            const half8 x0 = h[2 * w].lo * m, x1 = h[2 * w].hi * m, x2 = h[2 * w + 1].lo * m, x3 = h[2 * w + 1].hi * m;
+            const uchar8 c0 = CVT8(x0), c1 = CVT8(x1), c2 = CVT8(x2), c3 = CVT8(x3);
+            const uchar16 a = (uchar16)(c0, c1);
+            const uchar16 b = (uchar16)(c2, c3);
             intel_sub_group_block_write8(&Q_slm[((hh * (Q_PART_DIMS / FP8_DEPTH) + w) * WG_QB + qb) * 8 * FP8_SG], (uint8)(as_uint4(a), as_uint4(b)));
+            const uchar16 al = (uchar16)(CVT8(fma(h[2 * w].lo, (half8)m, -BACK8(c0))), CVT8(fma(h[2 * w].hi, (half8)m, -BACK8(c1))));
+            const uchar16 bl = (uchar16)(CVT8(fma(h[2 * w + 1].lo, (half8)m, -BACK8(c2))), CVT8(fma(h[2 * w + 1].hi, (half8)m, -BACK8(c3))));
+            intel_sub_group_block_write8(&Qlo_slm[((hh * (Q_PART_DIMS / FP8_DEPTH) + w) * WG_QB + qb) * 8 * FP8_SG], (uint8)(as_uint4(al), as_uint4(bl)));
         }
     }
 
@@ -327,6 +338,14 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
         #pragma unroll
         for (int qb = 0; qb < QB; ++qb)
             qB[w][qb] = as_int8(intel_sub_group_block_read8(&Q_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+    // The lo operands too, used by the clear pass. Keeping them through the masked pass as well makes IGC allocate registers
+    // for the whole kernel in a slower mode, so that pass reads them from local memory per tile.
+    int8 qL[NWIN][QB];
+    #pragma unroll
+    for (int w = 0; w < NWIN; ++w)
+        #pragma unroll
+        for (int qb = 0; qb < QB; ++qb)
+            qL[w][qb] = as_int8(intel_sub_group_block_read8(&Qlo_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
 #endif
 
     // Two passes over the key tiles: first those where no key is masked for any query of the workgroup (every key real and
@@ -365,6 +384,14 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
             #pragma unroll
             for (int qb = 0; qb < QB; ++qb)
                 S_tile[mb][qb] = 0.0f;
+#if Q_IN_REGS
+        int8 qLt[NWIN][QB];  // this tile's lo operands
+        #pragma unroll
+        for (int w = 0; w < NWIN; ++w)
+            #pragma unroll
+            for (int qb = 0; qb < QB; ++qb)
+                qLt[w][qb] = pass == 0 ? qL[w][qb] : as_int8(intel_sub_group_block_read8(&Qlo_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+#endif
         size_t k_page[TK / PAGE];
         #pragma unroll
         for (int p = 0; p < TK / PAGE; ++p)
@@ -389,12 +416,19 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
         for (int mb = 0; mb < KB; ++mb)
             sk[mb] = vload8(0, (const global float *)(key_cache + k_page[mb / 2] + K_HEAD_SIZE * PAGE) + (mb % 2) * 8);
 #if !Q_IN_REGS
+        // The hi reads, then the lo ones: interleaved per window, they gave IGC a slower schedule (docs/sdpa_ocl.md).
         int8 qB[NWIN][QB];
         #pragma unroll
         for (int w = 0; w < Q_AHEAD; ++w)
             #pragma unroll
             for (int qb = 0; qb < QB; ++qb)
                 qB[w][qb] = as_int8(intel_sub_group_block_read8(&Q_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+        int8 qL[NWIN][QB];
+        #pragma unroll
+        for (int w = 0; w < QLO_AHEAD; ++w)
+            #pragma unroll
+            for (int qb = 0; qb < QB; ++qb)
+                qL[w][qb] = as_int8(intel_sub_group_block_read8(&Qlo_slm[(w * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
 #endif
         #pragma unroll
         for (int w = 0; w < NWIN; ++w) {
@@ -414,13 +448,34 @@ KERNEL(sdpa_ocl_fp8)(OPTIONAL_SHAPE_INFO_ARG
                 #pragma unroll
                 for (int qb = 0; qb < QB; ++qb)
                     qB[w + Q_AHEAD][qb] = as_int8(intel_sub_group_block_read8(&Q_slm[((w + Q_AHEAD) * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
+            if (w + QLO_AHEAD < NWIN)
+                #pragma unroll
+                for (int qb = 0; qb < QB; ++qb)
+                    qL[w + QLO_AHEAD][qb] = as_int8(intel_sub_group_block_read8(&Qlo_slm[((w + QLO_AHEAD) * WG_QB + sg_q * QB + qb) * 8 * FP8_SG]));
 #endif
             #pragma unroll
             for (int mb = 0; mb < KB; ++mb)
                 #pragma unroll
                 for (int qb = 0; qb < QB; ++qb)
                     S_tile[mb][qb] = DPAS_E4M3(as_short8(a_all[w][mb]), qB[w][qb], S_tile[mb][qb]);
+#if !Q_IN_REGS
+            #pragma unroll
+            for (int mb = 0; mb < KB; ++mb)
+                #pragma unroll
+                for (int qb = 0; qb < QB; ++qb)
+                    S_tile[mb][qb] = DPAS_E4M3(as_short8(a_all[w][mb]), qL[w][qb], S_tile[mb][qb]);
+#endif
         }
+#if Q_IN_REGS
+        // The lo DPAS after all hi ones: IGC chains each accumulator's DPAS, and this order is faster than hi and lo by window.
+        #pragma unroll
+        for (int w = 0; w < NWIN; ++w)
+            #pragma unroll
+            for (int mb = 0; mb < KB; ++mb)
+                #pragma unroll
+                for (int qb = 0; qb < QB; ++qb)
+                    S_tile[mb][qb] = DPAS_E4M3(as_short8(a_all[w][mb]), qLt[w][qb], S_tile[mb][qb]);
+#endif
 
         // ---- This subgroup's V reads of the tile, issued now so that they arrive during the softmax. A V page is VNNI-blocked
         // (pa_kv_cache_update_ref.cl): the 16 columns of block cb take 256 contiguous bytes, dword u of lane c holding keys
