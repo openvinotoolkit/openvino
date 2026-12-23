@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -462,14 +463,22 @@ struct CPUStreamsExecutor::Impl {
         stream._taskQueue.push(std::move(task));
         if (!stream._execute) {
             stream._execute = true;
-            try {
-                while (!stream._taskQueue.empty()) {
+            std::exception_ptr first_error;
+            while (!stream._taskQueue.empty()) {
+                try {
                     Execute(stream._taskQueue.front(), stream);
-                    stream._taskQueue.pop();
+                } catch (...) {
+                    if (!first_error) {
+                        first_error = std::current_exception();
+                    }
                 }
-            } catch (...) {
+                // A failed task must not stay queued, otherwise the next Defer() on this thread would re-run it.
+                stream._taskQueue.pop();
             }
             stream._execute = false;
+            if (first_error) {
+                std::rethrow_exception(first_error);
+            }
         }
     }
 
