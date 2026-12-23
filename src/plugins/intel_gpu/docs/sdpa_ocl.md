@@ -13,9 +13,9 @@ short "why" at each site and point to the sections here.
 
 | Primitive / stage | Generator (stage) | Kernel | Gate |
 |---|---|---|---|
-| SDPA, several queries | `SDPAOclGenerator(prefill)` (`ocl_multi_tokens`) | `sdpa_ocl.cl` (`sdpa_ocl_prefill`) | `SDPAOpt::sdpa_ocl_serves_op()` in `sdpa_opt.cpp`: `dpas_lane_op_supported()` (lane, knob, `dpas_sdpa_op_supported()`), then `SDPAOclGenerator::supported()` |
-| SDPA, one query | `SDPAOclGenerator(!prefill)` (`ocl_single_token`) | `sdpa_ocl.cl` (`sdpa_ocl_mixed`) | the same |
-| PA PREFILL / MIXED | `SDPAOclGenerator(true)` / `(false)` | `sdpa_ocl.cl` | `paged_attention_opt.cpp`: `choose_sdpa_ocl()` at construction, `can_use_sdpa_ocl_for()` per dispatch |
+| SDPA, several queries | `SDPAOclGenerator` / `Mode::prefill` (`ocl_multi_tokens`) | `sdpa_ocl.cl` (`sdpa_ocl_prefill`) | `SDPAOpt::sdpa_ocl_serves_op()` in `sdpa_opt.cpp`: `dpas_lane_op_supported()` (lane, knob, `dpas_sdpa_op_supported()`), then `SDPAOclGenerator::supported()` |
+| SDPA, one query | `SDPAOclGenerator` / `Mode::mixed` (`ocl_single_token`) | `sdpa_ocl.cl` (`sdpa_ocl_mixed`) | the same |
+| PA PREFILL / MIXED | `SDPAOclGenerator` / `Mode::prefill` or `Mode::mixed` | `sdpa_ocl.cl` | `paged_attention_opt.cpp`: `choose_sdpa_ocl()` at construction, `can_use_sdpa_ocl_for()` per dispatch |
 | PA GENERATE | `SDPAOclDecodeGenerator` | `sdpa_ocl_decode.cl` | `SDPAOclDecodeGenerator::supported()` |
 
 Which kernel serves each stage on each device. The device predicates are in
@@ -391,6 +391,24 @@ checks the alignment at run time and falls back to a per-lane gather. On SG16, K
   `pa_k_tile_b2d16_pair` reads two depth tiles per message, and the reads of `PA_K_WIDE_TILES` (4) depth tiles are
   issued together, so two messages are in flight per key group (`SDPA_OCL_PA_K_WIDE`, `SDPA_OCL_PA_K_WIDE_TILES`).
 
+### VLSDPA (Qwen-VL vision attention)
+
+`ocl::VLSDPAOcl` (`ocl_v2/sdpa/vl_sdpa_ocl.cpp`) runs the packed `vl_sdpa` primitive on the paged-attention PREFILL
+kernel. `make_vl_sdpa_pa_view()` presents its parameters as a non-causal PA PREFILL: Q / K / V are `[L, heads, head
+size]` token rows, `cu_seqlens` is the subsequence begins, and an internal buffer maps each query block
+(`SDPAOclGenerator::get_query_block_size()`) to its subsequence. Padding before the data is scaled by
+`PA_{Q,K,V}_PAD_UNIT`, so a QKV split in place is read without a copy.
+
+- It is registered ahead of CM, so CM runs only what `VLSDPAOcl::supported()` refuses: lane, f16 or bf16, the fused
+  `{1, 0, 2}` orders, a static head count, and a head size of at most 256 that is a multiple of 8.
+- `SDPAToVLSDPA` rewrites for it with `enable_sdpa_micro` on every lane, whether CM is enabled or not, when every SDPA
+  reading the mask parameter meets these conditions with the `{1, 0, 2}` Transposes the pass fuses. Otherwise the CM
+  conditions decide, and without CM the masked SDPA stays.
+- On Xe2, head sizes up to 128 also compile a small-window stage (16x16 subgroup tiles, 4x4 subgroups per workgroup).
+  Dispatch selects it when the maximum `cu_seqlens` interval is at most 128 tokens; the block mapping uses the selected
+  stage's query-block size. Larger intervals keep the regular PREFILL tiling.
+- On xe_hpg the view runs the generic SG8 PREFILL kernel, because the xe_hpg PA PREFILL kernel is causal only.
+
 ## Paged-attention cache layouts
 
 The OpenCL PA path can keep BF16 Q/K/V and BF16 output with an explicitly
@@ -513,6 +531,9 @@ The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch 
   - `block2d_layout_fixup_ok()` (`row_bytes % 16 == 0`) relies on `BLOCK2D_KV_BASE_FIXUP` /
     `BLOCK2D_KV_CUR_BASE_FIXUP`. That repair rounds the base down to 64 B and shifts x / widens the surface by the same
     bytes, as `sdpa_micro`'s `block2d_load` did. It lets a crop view of a fused QKV tensor use block IO.
+  - VLSDPA's small-window Q reads and output writes use the same repair with `BLOCK2D_Q_BASE_FIXUP` /
+    `BLOCK2D_A_BASE_FIXUP`. Their gate also requires 48 B of pitch headroom beyond the row width, the maximum repair
+    offset for a 16 B-aligned base.
 - A rank-4 tensor qualifies only while its innermost axis is unpadded.
 - A PA Q/K/V is a rank-2 token matrix `[tokens, heads * head_size]`, so feature padding moves both the base and the token
   stride:
@@ -988,6 +1009,9 @@ Each one needs its own measured change.
   remove most of it.
 - Plain-SDPA `d_max` 128 PREFILL: a second shape-agnostic stage with the 256 x 128 tile, chosen at dispatch, would give
   dynamic shapes the long-shape gain.
+- VLSDPA on xe_hpg ("VLSDPA"): the generic SG8 kernel was 2.7-5.5x the masked `sdpa_opt` per full-attention call on
+  the A770 (L 4096, head 80: 61.6 ms against 22.3 ms) and 12-25x faster on 64-token windows. A non-causal mode in the
+  xe_hpg PA PREFILL kernel would close the gap; heads 72 and 80 need the fixes of "xe_hpg follow-ups" first.
 - Plain-SDPA decode at head 256 with few heads, and per-channel i8 decode at head 256, trail `sdpa_micro` (1.05-1.68x).
   Running plain decode on `sdpa_ocl_decode` was designed and not started.
 - Xe3's masked plain PREFILL at `d_max` 64 takes Xe2's tile (llama-3.2-1b 1.03x the bare table tile, gemma-4-e2b 0.74x).

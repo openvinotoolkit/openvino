@@ -1750,8 +1750,8 @@ public:
     // default-constructed and only gets _order (indices into _stages) back; the params ctor adds compatible stages
     // (choose_sdpa_ocl) and everything after that reads has_stage() (sdpa_ocl_staged), never the environment.
     // Indices 13/14.
-    Stage::Ptr pa_sdpa_ocl = make_stage<SDPAOclGenerator>(true);
-    Stage::Ptr pa_sdpa_ocl_mixed = make_stage<SDPAOclGenerator>(false);
+    Stage::Ptr pa_sdpa_ocl = make_stage<SDPAOclGenerator>(SDPAOclGenerator::Mode::prefill);
+    Stage::Ptr pa_sdpa_ocl_mixed = make_stage<SDPAOclGenerator>(SDPAOclGenerator::Mode::mixed);
 #endif
 
     PagedAttentionOptImpl() : SDPAImplBase(PagedAttentionOpt::get_type_info_static()) {}

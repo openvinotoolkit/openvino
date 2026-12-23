@@ -10,6 +10,8 @@
 #include "../utils/kernel_generator.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
+#include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/primitives/vl_sdpa.hpp"
 #include "kv_cache_inst.h"
 #include "openvino/core/type.hpp"
 #include "scaled_dot_product_attention_inst.h"
@@ -144,14 +146,36 @@ public:
     }
 };
 
-// The params of a rank-3 SDPA seen as the canonical 4D problem (SDPABase::static_canonicalize_shapes), which is what the
-// sdpa_ocl kernels' orders and layouts are written against. Any other op, the 4D hot path included, is referenced as it
-// is: no copy of the params.
+// The descriptor of a packed VLSDPA seen as a non-causal paged-attention PREFILL (make_vl_sdpa_pa_view()). It only marks
+// the view: a paged_attention with this dynamic type is never part of a graph.
+struct vl_sdpa_pa_view_desc : public paged_attention {
+    size_t hash() const override {
+        return hash_combine(paged_attention::hash(), std::string_view("vl_sdpa_pa_view"));
+    }
+};
+
+[[nodiscard]] inline bool is_vl_sdpa_pa_view(const kernel_impl_params& params) {
+    return dynamic_cast<const vl_sdpa_pa_view_desc*>(params.desc.get()) != nullptr;
+}
+
+// A packed VLSDPA (Q/K/V/output [tokens, heads, head_size] with the {1, 0, 2} orders, subsequences delimited by
+// cu_seqlens) as a non-causal PA PREFILL: the same token matrices [tokens, heads * head_size], cu_seqlens as
+// SUBSEQUENCE_BEGINS and the default 1/sqrt(head_size) scale. nullopt when the op cannot be described so: other orders, a
+// dynamic head count or head size, or a padding outside the head axis or a dynamic one.
+std::optional<kernel_impl_params> make_vl_sdpa_pa_view(const kernel_impl_params& params);
+
+// The params of a rank-3 SDPA seen as the canonical 4D problem (SDPABase::static_canonicalize_shapes), and those of a
+// packed VLSDPA seen as a PA PREFILL (make_vl_sdpa_pa_view()), which is what the sdpa_ocl kernels' orders and layouts are
+// written against. Any other op, the 4D hot path included, is referenced as it is: no copy of the params.
 class SDPACanonicalParams {
 public:
     explicit SDPACanonicalParams(const kernel_impl_params& params) : m_params(&params) {
         if (params.is_type<scaled_dot_product_attention>() && SDPABase::requires_shape_canonicalization(params)) {
             m_canonical.emplace(SDPABase::static_canonicalize_shapes(params));
+            m_params = &*m_canonical;
+        } else if (params.is_type<vl_sdpa>()) {
+            m_canonical = make_vl_sdpa_pa_view(params);
+            OPENVINO_ASSERT(m_canonical.has_value(), "[GPU] vl_sdpa ", params.desc->id, " cannot be described as a paged-attention PREFILL");
             m_params = &*m_canonical;
         }
     }

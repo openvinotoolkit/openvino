@@ -65,6 +65,31 @@ TEST(SdpaOclTiling, Xe2TableRowsAreValid) {
     }
 }
 
+TEST(SdpaOclTiling, Xe2SmallWindowPrefillUsesNarrowWorkgroups) {
+    for (const size_t h : {64, 80, 128}) {
+        SCOPED_TRACE("head " + std::to_string(h));
+        SDPAOclTilingRequest request;
+        request.stage = SDPAOclTilingStage::pa_prefill_small_window;
+        request.k_head_size = h;
+        request.v_head_size = h;
+        SDPAOclTilingInfo tiling;
+        ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe2, request, tiling));
+        EXPECT_EQ(tiling.kq_sg_tile_queries, 16);
+        EXPECT_EQ(tiling.kq_sg_per_wg_queries, 4);
+        EXPECT_EQ(tiling.kq_sg_tile_keys, 16);
+        EXPECT_EQ(tiling.kq_sg_per_wg_keys, 4);
+        EXPECT_EQ(tiling.kq_wg_tile_queries, 64);
+        expect_valid_tiling(tiling, pow2_ceil(h), 128u * 1024);
+    }
+
+    SDPAOclTilingRequest unsupported;
+    unsupported.stage = SDPAOclTilingStage::pa_prefill_small_window;
+    unsupported.k_head_size = 256;
+    unsupported.v_head_size = 256;
+    SDPAOclTilingInfo tiling;
+    EXPECT_FALSE(sdpa_ocl_describe_tiling(gpu_arch::xe2, unsupported, tiling));
+}
+
 // xe_hpg (SG8, 64 KiB local memory): every head with k == v has a tiling, so supported() does not refuse it, and every
 // pair that has one is valid.
 TEST(SdpaOclTiling, XeHpgCoversEveryHead) {

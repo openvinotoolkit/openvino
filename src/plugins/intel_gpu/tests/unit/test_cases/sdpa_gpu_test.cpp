@@ -8953,3 +8953,10 @@ TEST(sdpa_block2d_gate, padded_layouts) {
     EXPECT_FALSE(block2d_layout_ok(rank3, 128)) << "strict tier";
     EXPECT_FALSE(block2d_layout_fixup_ok(rank3, 128)) << "fixup tier";
 }
+
+TEST(sdpa_block2d_gate, fixup_requires_pitch_headroom) {
+    const auto h80 = rank2_input(0, 0, false, data_types::f16, ov::Dimension(16 * 80));
+    EXPECT_TRUE(block2d_layout_fixup_ok(h80, 80 * 2, 16 * 80 * 2));
+    EXPECT_TRUE(block2d_layout_fixup_ok(h80, 80 * 2, 80 * 2 + 48));
+    EXPECT_FALSE(block2d_layout_fixup_ok(h80, 80 * 2, 80 * 2 + 47));
+}

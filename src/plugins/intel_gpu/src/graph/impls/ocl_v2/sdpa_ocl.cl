@@ -246,9 +246,14 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #if IS_PAGED_ATTENTION
     // Paged attention tensors are 2D [total_tokens, heads * head_size] with no Y dimension, so the
     // token stride comes from the head layout (the generic *_S2 pitches do not apply).
-    const uint ldq = K_HEAD_SIZE * HEADS_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM;
-    const uint ldk = K_HEAD_SIZE * KV_HEADS_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM + INPUT1_PAD_AFTER_FEATURE_NUM;
-    const uint ldv = V_HEAD_SIZE * KV_HEADS_NUM + INPUT2_PAD_BEFORE_FEATURE_NUM + INPUT2_PAD_AFTER_FEATURE_NUM;
+    // The feature padding is in elements, or in heads (PA_*_PAD_UNIT = the head size) for a packed VLSDPA whose
+    // [tokens, heads, head_size] input pads the head axis at run time (make_vl_sdpa_pa_view()).
+    const uint q_pad_before = INPUT0_PAD_BEFORE_FEATURE_NUM * PA_Q_PAD_UNIT;
+    const uint k_pad_before = INPUT1_PAD_BEFORE_FEATURE_NUM * PA_K_PAD_UNIT;
+    const uint v_pad_before = INPUT2_PAD_BEFORE_FEATURE_NUM * PA_V_PAD_UNIT;
+    const uint ldq = K_HEAD_SIZE * HEADS_NUM + (INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM) * PA_Q_PAD_UNIT;
+    const uint ldk = K_HEAD_SIZE * KV_HEADS_NUM + (INPUT1_PAD_BEFORE_FEATURE_NUM + INPUT1_PAD_AFTER_FEATURE_NUM) * PA_K_PAD_UNIT;
+    const uint ldv = V_HEAD_SIZE * KV_HEADS_NUM + (INPUT2_PAD_BEFORE_FEATURE_NUM + INPUT2_PAD_AFTER_FEATURE_NUM) * PA_V_PAD_UNIT;
     const uint lda = V_HEAD_SIZE * HEADS_NUM;
 #else
   #if GQA_DECODE
@@ -270,18 +275,18 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #if IS_PAGED_ATTENTION
     // Tokens of all subsequences are packed into one matrix, so a batch index does not exist:
     // seek to the first token of this workgroup's subsequence and to this head's column slice.
-    Q += (size_t)subsequence_begin * ldq + b0 * K_HEAD_SIZE + INPUT0_PAD_BEFORE_FEATURE_NUM;
+    Q += (size_t)subsequence_begin * ldq + b0 * K_HEAD_SIZE + q_pad_before;
     A += (size_t)subsequence_begin * lda + b0 * V_HEAD_SIZE;
     #if IS_PREFILL
-        K += (size_t)subsequence_begin * ldk + b0_kv * K_HEAD_SIZE + INPUT1_PAD_BEFORE_FEATURE_NUM;
-        V += (size_t)subsequence_begin * ldv + b0_kv * V_HEAD_SIZE + INPUT2_PAD_BEFORE_FEATURE_NUM;
+        K += (size_t)subsequence_begin * ldk + b0_kv * K_HEAD_SIZE + k_pad_before;
+        V += (size_t)subsequence_begin * ldv + b0_kv * V_HEAD_SIZE + v_pad_before;
     #else
         const uint base_block_index = block_indices_begins[gws_mapping];
         #if PA_CUR_KV_F16
             // Kc/Vc are this iteration's raw f16 K/V, so they take the same bump. They hold only the q NEW
             // tokens, hence the (key - past_len) row index below.
-            Kc += (size_t)subsequence_begin * ldk + b0_kv * K_HEAD_SIZE + INPUT1_PAD_BEFORE_FEATURE_NUM;
-            Vc += (size_t)subsequence_begin * ldv + b0_kv * V_HEAD_SIZE + INPUT2_PAD_BEFORE_FEATURE_NUM;
+            Kc += (size_t)subsequence_begin * ldk + b0_kv * K_HEAD_SIZE + k_pad_before;
+            Vc += (size_t)subsequence_begin * ldv + b0_kv * V_HEAD_SIZE + v_pad_before;
         #endif
     #endif
     #if BIDIR_MASK
@@ -345,6 +350,16 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #endif
 
     const int QD_w = d * (int)sizeof(QRY_DATA_T), QD_h = rows, QD_p = (int)ldq * (int)sizeof(QRY_DATA_T);
+    const global QRY_DATA_T *Q_b2d = Q;
+    int QD_w_b2d = QD_w, QD_x0 = 0;
+    #if BLOCK2D_Q_BASE_FIXUP
+    {
+        const uint q_prem = (uint)(as_long(Q_b2d) & 63);
+        Q_b2d = (const global QRY_DATA_T *)((const global char *)Q_b2d - q_prem);
+        QD_w_b2d += (int)q_prem;
+        QD_x0 = (int)(q_prem / 4);
+    }
+    #endif
 #if !IS_PA_MIXED
     // Input K/V surfaces. MIXED has none: its K/V are the cache pages (plus Kc/Vc). A packed 4-bit row is half a byte
     // per channel.
@@ -357,6 +372,16 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
   #endif
 #endif
     const int AD_w = dv * (int)sizeof(OUTPUT_TYPE), AD_h = rows, AD_p = (int)lda * (int)sizeof(OUTPUT_TYPE);
+    global OUTPUT_TYPE *A_b2d = A;
+    int AD_w_b2d = AD_w, AD_x0 = 0;
+    #if BLOCK2D_A_BASE_FIXUP
+    {
+        const uint a_prem = (uint)(as_long(A_b2d) & 63);
+        A_b2d = (global OUTPUT_TYPE *)((global char *)A_b2d - a_prem);
+        AD_w_b2d += (int)a_prem;
+        AD_x0 = (int)(a_prem / sizeof(OUTPUT_TYPE));
+    }
+    #endif
 
 #if PA_CUR_KV_F16 && SG8 && PA_K_PERMUTED
     // kc_tile_u4_gather() reads Kc by ushort, at any pitch or base.
@@ -466,9 +491,9 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         const int query_base = wg_j0 + q_block * SUBGROUP_SIZE;
         uint8 q_pack;
 #if PA_K_PERMUTED
-        FUNC_CALL(q_chunk_u4)(&q_pack, Q, QD_w, QD_h, QD_p, ldq, rows, d, query_base, db, lane);
+        FUNC_CALL(q_chunk_u4)(&q_pack, Q, Q_b2d, QD_w_b2d, QD_h, QD_p, QD_x0, ldq, rows, d, query_base, db, lane);
 #else
-        FUNC_CALL(q_chunk)(&q_pack, Q, QD_w, QD_h, QD_p, ldq, rows, d, query_base, db, lane);
+        FUNC_CALL(q_chunk)(&q_pack, Q, Q_b2d, QD_w_b2d, QD_h, QD_p, QD_x0, ldq, rows, d, query_base, db, lane);
 #endif
 #if KV_COMP_PER_CHANNEL && !SG8
         FUNC_CALL(q_fold_k_scale)(OPTIONAL_SHAPE_INFO_TENSOR &q_pack, K_scales, k_ch_base, d, db, (int)lane);
@@ -1499,8 +1524,8 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #if USE_2D_BLOCK_IO_A
             if (row + 7 < rows && col + SUBGROUP_SIZE <= dv) {
                 intel_sub_group_2d_block_write_16b_8r16x1c(
-                    (global void *)A, AD_w, AD_h, AD_p,
-                    (int2)(col, row),
+                    (global void *)A_b2d, AD_w_b2d, AD_h, AD_p,
+                    (int2)(AD_x0 + col, row),
                     (private ushort *)&out);
             } else {
 #endif

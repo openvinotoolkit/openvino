@@ -36,7 +36,7 @@ struct SDPAOclTilingInfo {
 };
 
 // The stage a tiling is chosen for. base: the one supported() admits head sizes with (no stage-specific tiling).
-enum class SDPAOclTilingStage { base, pa_prefill, pa_mixed, plain_prefill, plain_decode };
+enum class SDPAOclTilingStage { base, pa_prefill, pa_prefill_small_window, pa_mixed, plain_prefill, plain_decode };
 
 // A tiling request without kernel_impl_params: what make_problem() derives from the op. The cache, mask and V fields
 // are the plain-SDPA ones; q_len / n_keys are read only when shape_agnostic is false.

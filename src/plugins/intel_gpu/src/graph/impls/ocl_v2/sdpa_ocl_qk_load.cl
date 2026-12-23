@@ -12,8 +12,9 @@
 // PA_K_U4_CHANNEL), paid here once per workgroup instead of per k0 tile. A chunk spans its 32-channel
 // window, read as two halves w0/w1, and q_pack dword j takes half `par` of dwords 2j and 2j+1, i.e.
 // channels (win+4j+par, win+4j+2+par).
-SDPA_OCL_INLINE void FUNC(q_chunk_u4)(__private uint8 *q_pack, const __global QRY_DATA_T *Q, const int QD_w,
-                                      const int QD_h, const int QD_p, const uint ldq, const int q, const int d,
+SDPA_OCL_INLINE void FUNC(q_chunk_u4)(__private uint8 *q_pack, const __global QRY_DATA_T *Q,
+                                      const __global QRY_DATA_T *Q_b2d, const int QD_w, const int QD_h, const int QD_p,
+                                      const int QD_x0, const uint ldq, const int q, const int d,
                                       const int query_base, const int db, const size_t lane) {
     const int u4_win = PA_K_U4_WIN(db);
     const int u4_par = PA_K_U4_PAR(db);
@@ -21,11 +22,11 @@ SDPA_OCL_INLINE void FUNC(q_chunk_u4)(__private uint8 *q_pack, const __global QR
 #if USE_2D_BLOCK_IO_Q
     if (query_base + SUBGROUP_SIZE <= q && u4_win + 2 * DPAS_K <= d) {
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (global void *)Q, QD_w, QD_h, QD_p,
-            (int2)(u4_win / 2, query_base), (private uint *)&w0);
+            (global void *)Q_b2d, QD_w, QD_h, QD_p,
+            (int2)(QD_x0 + u4_win / 2, query_base), (private uint *)&w0);
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (global void *)Q, QD_w, QD_h, QD_p,
-            (int2)(u4_win / 2 + DPAS_K / 2, query_base), (private uint *)&w1);
+            (global void *)Q_b2d, QD_w, QD_h, QD_p,
+            (int2)(QD_x0 + u4_win / 2 + DPAS_K / 2, query_base), (private uint *)&w1);
     } else
 #endif
     {
@@ -58,15 +59,16 @@ SDPA_OCL_INLINE void FUNC(q_chunk_u4)(__private uint8 *q_pack, const __global QR
     }
 }
 #else
-SDPA_OCL_INLINE void FUNC(q_chunk)(__private uint8 *q_pack, const __global QRY_DATA_T *Q, const int QD_w,
-                                   const int QD_h, const int QD_p, const uint ldq, const int q, const int d,
+SDPA_OCL_INLINE void FUNC(q_chunk)(__private uint8 *q_pack, const __global QRY_DATA_T *Q,
+                                   const __global QRY_DATA_T *Q_b2d, const int QD_w, const int QD_h, const int QD_p,
+                                   const int QD_x0, const uint ldq, const int q, const int d,
                                    const int query_base, const int db, const size_t lane) {
     const int head_base = db * DPAS_K;
 #if USE_2D_BLOCK_IO_Q
     if (query_base + SUBGROUP_SIZE <= q && head_base + DPAS_K <= d) {
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (global void *)Q, QD_w, QD_h, QD_p,
-            (int2)(head_base / 2, query_base), (private uint *)q_pack);
+            (global void *)Q_b2d, QD_w, QD_h, QD_p,
+            (int2)(QD_x0 + head_base / 2, query_base), (private uint *)q_pack);
     } else
 #endif
     {

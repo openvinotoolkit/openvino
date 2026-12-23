@@ -25,7 +25,9 @@ namespace ov::intel_gpu::ocl {
 #ifdef ENABLE_ONEDNN_FOR_GPU
 class SDPAOclGenerator : public SDPABase {
 public:
-    explicit SDPAOclGenerator(bool prefill) : SDPABase("sdpa_ocl", prefill ? "prefill" : "mixed", false), m_is_prefill(prefill) {}
+    enum class Mode { mixed, prefill, prefill_small };
+
+    explicit SDPAOclGenerator(Mode mode);
 
     [[nodiscard]] std::string get_build_options(const kernel_impl_params& params) const override;
 
@@ -33,6 +35,10 @@ public:
     // must use exactly this as the blocked_indexes_start_and_gws_mapping stride, or part of every subsequence is left
     // uncomputed.
     static size_t get_query_block_size(const kernel_impl_params& params, bool is_prefill);
+    static size_t get_query_block_size(const kernel_impl_params& params, bool is_prefill, bool small_window);
+
+    // Whether the Xe2 VLSDPA implementation can compile its small-window PREFILL stage for these head sizes.
+    static bool supports_small_window(const kernel_impl_params& params);
 
     // Whether a tiling exists for this (k_head_size, v_head_size) pair: KQ is tiled by k_head_size and the
     // S*V split by v_head_size, so the two need not be equal. Decidable from the descriptor and the arch,
@@ -56,6 +62,7 @@ private:
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override;
 
     bool m_is_prefill;
+    bool m_small_window;
 };
 #endif
 }  // namespace ov::intel_gpu::ocl

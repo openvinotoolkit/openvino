@@ -619,8 +619,8 @@ void primitive_inst::update_shape() {
         input_shape_changed = true;
     }
 
-    if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() && !input_shape_changed &&
-        output_layouts_are_static) {
+    if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() &&
+        !input_shape_changed && output_layouts_are_static) {
         if (get_node().is_type<assign>()) {
             // A reset restores the initial layout of the variable even when the assigned shape does not change.
             get_network().get_variable(get_node().as<assign>().get_primitive()->variable_id).set_layout(_impl_params->get_output_layout());
@@ -760,11 +760,14 @@ void primitive_inst::update_shape() {
 
     if (get_node().is_type<dynamic_quantize>() && get_flag(ExecutionFlags::SHAPE_CHANGED)) {
         auto& layout = _impl_params->get_output_layout(0);
-        const bool passthrough = one_of(layout.data_type, {data_types::f16, data_types::bf16});
-        OPENVINO_ASSERT(passthrough || one_of(layout.data_type, {data_types::i8, data_types::u8, data_types::f4e2m1, data_types::f8e4m3, data_types::f8e5m2}),
+        OPENVINO_ASSERT(one_of(layout.data_type, {data_types::f16, data_types::i8, data_types::u8, data_types::f4e2m1, data_types::f8e4m3, data_types::f8e5m2}),
                         "[GPU] Unsupported data type of dynamic_quantize: ",
                         layout.data_type);
-        set_can_be_optimized(passthrough);
+        if (layout.data_type == data_types::f16) {
+            set_can_be_optimized(true);
+        } else {
+            set_can_be_optimized(false);
+        }
     }
 
     // required to zero out the number of valid boxes (third output) when NMS is not executed

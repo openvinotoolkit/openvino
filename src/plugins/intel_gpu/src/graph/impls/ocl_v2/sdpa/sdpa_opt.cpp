@@ -146,7 +146,6 @@ public:
     }
 
     static constexpr bool indirect = true;
-    static constexpr bool prefill = true;
 
     Stage::Ptr indirect_single_token = make_stage<SDPAOptGeneratorSingleToken>(indirect);
     Stage::Ptr regular_single_token = make_stage<SDPAOptGeneratorSingleToken>(!indirect);
@@ -168,8 +167,8 @@ public:
 
     SDPAOptImpl() : SDPAImplBase(SDPAOpt::get_type_info_static()) {
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
-        ocl_single_token = make_stage<SDPAOclGenerator>(!prefill);
-        ocl_multi_tokens = make_stage<SDPAOclGenerator>(prefill);
+        ocl_single_token = make_stage<SDPAOclGenerator>(SDPAOclGenerator::Mode::mixed);
+        ocl_multi_tokens = make_stage<SDPAOclGenerator>(SDPAOclGenerator::Mode::prefill);
         ocl_finalization = make_stage<SDPAOptGeneratorFinalization>(!indirect, true);
 #endif
     }

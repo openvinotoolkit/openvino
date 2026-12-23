@@ -2,23 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/node_builders/constant.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
-#include "openvino/core/coordinate_diff.hpp"
-#include "openvino/core/strides.hpp"
-#include "openvino/pass/manager.hpp"
-#include "openvino/runtime/exec_model_info.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/engine_configuration.hpp"
-
-#include "openvino/opsets/opset13.hpp"
-#include "ov_ops/vl_sdpa.hpp"
-
-#include "openvino/util/log.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
-// #include "../src/graph/impls/ocl/kernel_selector_helper.h"
+#include "openvino/core/coordinate_diff.hpp"
+#include "openvino/core/strides.hpp"
+#include "openvino/opsets/opset13.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/util/log.hpp"
+#include "ov_ops/vl_sdpa.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <iostream>
 
 //=================================================================================
 // Transpose + SDPA + Transpose pattern fusion (TransposeVLSDPAMatcher)
@@ -81,8 +83,9 @@ protected:
         targetDevice = test::utils::DEVICE_GPU;
         rel_threshold = 0.02f;
         abs_threshold = 0.02f;
-        if (inType == ov::element::f32)
-            configuration[ov::hint::inference_precision.name()] = ov::element::f32.get_type_name();
+        // bf16 runs an f32 model in bf16, as a BF16 Qwen-VL vision encoder does.
+        m_model_type = inType == ov::element::bf16 ? ov::element::Type(ov::element::f32) : ov::element::Type(inType);
+        configuration[ov::hint::inference_precision.name()] = ov::element::Type(inType).get_type_name();
 
         assert(cu_seqlens.front() == 0);
         const auto cumsum = cu_seqlens.back();
@@ -101,7 +104,7 @@ protected:
         };
         init_input_shapes(inputShapes);
 
-        function = get_function(inType, num_head, head_size);
+        function = get_function(m_model_type, num_head, head_size);
         functionRefs = function->clone();
 
         m_cu_seqlens = cu_seqlens;
@@ -144,11 +147,14 @@ protected:
 
             // function: q,k,v,cu_seqlens v.s. functionRef: q,k,v,attn_mask
             if (i < 3) { // q, k, v
-                auto tensor = utils::create_and_fill_tensor(funcInput.get_element_type(), targetInputStaticShapes[i]);
+                auto tensor = utils::create_and_fill_tensor(funcInput.get_element_type(),
+                                                            targetInputStaticShapes[i],
+                                                            utils::InputGenerateData(-1, 2, 1000, static_cast<int32_t>(i + 1)));
                 inputs.insert({std::const_pointer_cast<Node>(funcInput.get_node_shared_ptr()), tensor});
                 inputs_ref.emplace_back(tensor);
             } else { // cu_seqlens
-                auto attn_mask = get_attention_mask<ov::float16>(m_cu_seqlens, ov::element::f16);
+                auto attn_mask = m_model_type == ov::element::f16 ? get_attention_mask<ov::float16>(m_cu_seqlens, ov::element::f16)
+                                                                  : get_attention_mask<float>(m_cu_seqlens, ov::element::f32);
                 auto cu_seqlens = get_cu_seqlens(m_cu_seqlens);
                 if (check_vl_sdpa_transformations(compiledModel)) {
                     inputs.insert({std::const_pointer_cast<Node>(funcInput.get_node_shared_ptr()), cu_seqlens});
@@ -262,10 +268,20 @@ private:
     const std::vector<int64_t> order_o = {1, 0, 2};
 
     std::vector<int32_t> m_cu_seqlens;
+    ov::element::Type m_model_type;
 
     ov::TensorVector inputs_ref;
 };
 
+// Mirrors cldnn::paged_attention::sdpa_ocl_selected(): an XMX device in a build with oneDNN for GPU.
+static bool sdpa_ocl_lane_available() {
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    const auto caps = ov::test::utils::PluginCache::get().core()->get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+    return std::find(caps.begin(), caps.end(), ov::intel_gpu::capability::HW_MATMUL) != caps.end();
+#else
+    return false;
+#endif
+}
 
 TEST_P(TransposeVLSDPATestOnGPU, CompareWithRefs) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
@@ -273,10 +289,15 @@ TEST_P(TransposeVLSDPATestOnGPU, CompareWithRefs) {
     ov::Dimension::value_type num_head, head_size;
     std::vector<int32_t> cu_seqlens;
     std::tie(inType, num_head, head_size, cu_seqlens) = GetParam();
-    if (inType != ElementType::f16) // VLSDPA CM kernel supports half precision only
+    if (inType == ElementType::f16 || inType == ElementType::bf16) {
+        run();
+        // The sdpa_ocl lane serves both precisions at these head sizes, so the mask SDPA must not survive there.
+        if (head_size >= 64 && sdpa_ocl_lane_available()) {
+            EXPECT_TRUE(check_vl_sdpa_transformations(compiledModel));
+        }
+    } else {
         GTEST_SKIP();
-
-    run();
+    }
 }
 
 namespace {
@@ -294,6 +315,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_TransposeVLSDPATest,
                                             ::testing::Values(1, 2),   // num_heads
                                             ::testing::Values(16, 64, 128),       // head_size
                                             ::testing::ValuesIn(input_cu_seqlens)),
+                         TransposeVLSDPATestOnGPU::getTestCaseName);
+
+// Qwen-VL vision attention heads in bf16, with unaligned subsequences.
+INSTANTIATE_TEST_SUITE_P(smoke_TransposeVLSDPATest_bf16,
+                         TransposeVLSDPATestOnGPU,
+                         ::testing::Combine(::testing::Values(ov::element::bf16),
+                                            ::testing::Values(16),
+                                            ::testing::Values(64, 72, 80),
+                                            ::testing::ValuesIn(std::vector<std::vector<int32_t>>{{0, 16, 32}, {0, 3, 14, 31}})),
                          TransposeVLSDPATestOnGPU::getTestCaseName);
 
 }  // namespace

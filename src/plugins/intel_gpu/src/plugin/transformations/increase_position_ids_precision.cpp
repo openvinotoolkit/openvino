@@ -55,10 +55,6 @@ namespace ov::intel_gpu {
 
 namespace {
 
-bool is_low_precision_float(ov::element::Type type) {
-    return type == ov::element::f16 || type == ov::element::bf16;
-}
-
 std::shared_ptr<ov::Node> find_unique_cos_for_sin(const std::shared_ptr<ov::op::v0::Sin>& sin_node);
 bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
                                      const std::shared_ptr<ov::Node>& cos,
@@ -67,7 +63,8 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
 
 }  // namespace
 
-CollectSinCosConstantsForPrecisionPreservation::CollectSinCosConstantsForPrecisionPreservation(const std::shared_ptr<ConstantSet>& constants)
+CollectSinCosConstantsForPrecisionPreservation::CollectSinCosConstantsForPrecisionPreservation(
+    const std::shared_ptr<ConstantSet>& constants)
     : m_constants(constants) {
     OPENVINO_ASSERT(m_constants, "CollectSinCosConstantsForPrecisionPreservation requires a shared Constant set");
 }
@@ -390,12 +387,12 @@ std::shared_ptr<ov::Node> find_unique_cos_for_sin(const std::shared_ptr<ov::op::
 }
 
 // Rebuild the floating-point angle path shared by Sin/Cos in FP32.
-// Promoting only Sin/Cos inputs cannot recover FP16/BF16 rounding that occurred upstream.
+// Promoting only Sin/Cos inputs cannot recover FP16 rounding that occurred upstream.
 //
 // Phase 1: inspect floating-point dependencies, leaving integer/bool paths unchanged.
 // * Check rewrite eligibility and the depth limit before reconstruction.
 // Phase 2: prepare the FP32 path, reusing preserved FP32 Constants and bypassing floating downcasts.
-// * Enter FP32 at integer-to-float Converts or FP16/BF16 Parameters; lost leaf precision cannot be recovered.
+// * Enter FP32 at integer-to-float Converts or FP16 Parameters; lost leaf precision cannot be recovered.
 // Phase 3: prepare both Sin/Cos replacements before reconnecting either output.
 // * Restore their original output types for downstream users.
 bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
@@ -408,7 +405,7 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
     // Output keys preserve ports and deduplicate shared paths; only floating-point input ports are recorded.
     std::map<ov::Output<ov::Node>, std::vector<size_t>> floating_input_ports;
     bool has_required_arithmetic = false;
-    bool has_low_precision_in_angle_path = false;
+    bool has_fp16_in_angle_path = false;
 
     // Stack entry: (value, dependencies_processed); record each value after its dependencies.
     std::vector<std::pair<ov::Output<ov::Node>, bool>> traversal_stack;
@@ -458,15 +455,21 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
         const auto node = input_value.get_node_shared_ptr();
 
         // This eligibility check is not a traversal allowlist or proof that the path only computes angles.
-        has_required_arithmetic |= ov::is_type_any_of<ov::op::v1::Add, ov::op::v1::Multiply, ov::op::v0::MatMul, ov::intel_gpu::op::Gemm>(node);
+        has_required_arithmetic |= ov::is_type_any_of<ov::op::v1::Add,
+                                                    ov::op::v1::Multiply,
+                                                    ov::op::v0::MatMul,
+                                                    ov::intel_gpu::op::Gemm>(node);
 
         const auto type = input_value.get_element_type();
-        has_low_precision_in_angle_path |= is_low_precision_float(type);
+        has_fp16_in_angle_path |= type == ov::element::f16;
 
         // Changing outer inputs alone cannot safely rebuild bodies or state/control dependencies.
-        if ((!is_low_precision_float(type) && type != ov::element::f32) || ov::is_type<ov::op::util::MultiSubGraphOp>(node) ||
-            std::dynamic_pointer_cast<ov::op::util::VariableExtension>(node) || !node->get_control_dependencies().empty()) {
-            GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: unsupported angle output " << input_value << "; leaving Sin/Cos unchanged" << std::endl;
+        if ((type != ov::element::f16 && type != ov::element::f32) ||
+            ov::is_type<ov::op::util::MultiSubGraphOp>(node) ||
+            std::dynamic_pointer_cast<ov::op::util::VariableExtension>(node) ||
+            !node->get_control_dependencies().empty()) {
+            GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: unsupported angle output " << input_value
+                          << "; leaving Sin/Cos unchanged" << std::endl;
             return false;
         }
 
@@ -481,8 +484,10 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
         const bool is_convert = ov::is_type<ov::op::v0::Convert>(node);
 
         // Only an existing integer-to-float Convert may enter from an integer value path.
-        if ((!is_leaf && !is_convert && ports.empty()) || (is_convert && ports.empty() && !node->get_input_element_type(0).is_integral_number())) {
-            GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: unsupported angle source " << input_value << "; leaving Sin/Cos unchanged" << std::endl;
+        if ((!is_leaf && !is_convert && ports.empty()) ||
+            (is_convert && ports.empty() && !node->get_input_element_type(0).is_integral_number())) {
+            GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: unsupported angle source " << input_value
+                          << "; leaving Sin/Cos unchanged" << std::endl;
             return false;
         }
 
@@ -494,21 +499,24 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
     }
 
     if (!has_required_arithmetic) {
-        GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: no angle arithmetic; leaving Sin/Cos unchanged" << std::endl;
+        GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: no angle arithmetic; leaving Sin/Cos unchanged"
+                      << std::endl;
         return false;
     }
 
     const auto max_depth = std::max(depths.at(angle_inputs[0]), depths.at(angle_inputs[1]));
     if (max_depth > max_sincos_angle_depth) {
-        GPU_DEBUG_INFO << "[Warning] Skipping Sin/Cos FP32 precision rewrite: sin=" << sin->get_friendly_name() << ",cos=" << cos->get_friendly_name()
-                       << ",max_depth=" << max_depth << ",limit=" << max_sincos_angle_depth << ". Retaining the original precision may affect accuracy."
-                       << std::endl;
+        GPU_DEBUG_INFO << "[Warning] Skipping Sin/Cos FP32 precision rewrite: sin=" << sin->get_friendly_name()
+                       << ",cos=" << cos->get_friendly_name()
+                       << ",max_depth=" << max_depth << ",limit=" << max_sincos_angle_depth
+                       << ". Retaining the original precision may affect accuracy." << std::endl;
         return false;
     }
 
     if (constants_to_collect) {
         for (const auto& value : dependency_order) {
-            if (value.get_element_type() == ov::element::f32 && ov::is_type<ov::op::v0::Constant>(value.get_node_shared_ptr())) {
+            if (value.get_element_type() == ov::element::f32 &&
+                ov::is_type<ov::op::v0::Constant>(value.get_node_shared_ptr())) {
                 constants_to_collect->insert(value.get_node());
             }
         }
@@ -516,7 +524,7 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
     if (collect_only) {
         return true;
     }
-    if (!has_low_precision_in_angle_path) {
+    if (!has_fp16_in_angle_path) {
         return false;
     }
 
@@ -548,12 +556,12 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
         // Producer / condition               | FP32 counterpart
         // -----------------------------------|--------------------------
         // Constant/Parameter (f32)           | Reuse
-        // Constant (f16/bf16)                | Fold its Convert(f32)
-        // Parameter (f16/bf16)               | Convert(f32)
-        // Convert (Parameter(f16/bf16)->f32) | Reuse
+        // Constant (f16)                     | Fold its Convert(f32)
+        // Parameter (f16)                    | Convert(f32)
+        // Convert (Parameter(f16) -> f32)    | Reuse
         // Convert (other floating input)     | Input's FP32 counterpart
         // Convert (integer -> f32)           | Reuse
-        // Convert (integer -> f16/bf16)      | Convert integer to f32
+        // Convert (integer -> f16)           | Convert integer to f32
         if (ov::is_type_any_of<ov::op::v0::Constant, ov::op::v0::Parameter>(original_node)) {
             if (original_value.get_element_type() == ov::element::f32) {
                 fp32_path_map.emplace(original_value, original_value);
@@ -570,7 +578,7 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
         } else if (ov::is_type<ov::op::v0::Convert>(original_node)) {
             if (!original_floating_input_ports.empty()) {
                 const auto input = original_node->input_value(0);
-                if (original_value.get_element_type() == ov::element::f32 && is_low_precision_float(input.get_element_type()) &&
+                if (original_value.get_element_type() == ov::element::f32 && input.get_element_type() == ov::element::f16 &&
                     ov::is_type<ov::op::v0::Parameter>(input.get_node())) {
                     // This is an irreducible input boundary, not recoverable FP16 arithmetic.
                     fp32_path_map.emplace(original_value, original_value);
@@ -603,10 +611,12 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
 
                 // Verify every sibling before recording any output of this shared clone.
                 for (size_t i = 0; i < original_node->get_output_size(); ++i) {
-                    const auto expected = original_node->get_output_element_type(i).is_real() ? ov::element::f32 : original_node->get_output_element_type(i);
+                    const auto expected = original_node->get_output_element_type(i).is_real()
+                                              ? ov::element::f32
+                                              : original_node->get_output_element_type(i);
                     if (rebuilt->get_output_element_type(i) != expected) {
-                        GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: incompatible rebuilt output " << rebuilt->output(i)
-                                      << "; leaving Sin/Cos unchanged" << std::endl;
+                        GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: incompatible rebuilt output "
+                                      << rebuilt->output(i) << "; leaving Sin/Cos unchanged" << std::endl;
                         return false;
                     }
                 }
@@ -618,7 +628,8 @@ bool increase_sincos_angle_precision(const std::shared_ptr<ov::Node>& sin,
         }
     }
 
-    if (fp32_path_map.at(angle_inputs[0]) == angle_inputs[0] && fp32_path_map.at(angle_inputs[1]) == angle_inputs[1]) {
+    if (fp32_path_map.at(angle_inputs[0]) == angle_inputs[0] &&
+        fp32_path_map.at(angle_inputs[1]) == angle_inputs[1]) {
         return false;
     }
 
@@ -660,8 +671,8 @@ IncreasePositionIdsPrecisionForLtxVideo::IncreasePositionIdsPrecisionForLtxVideo
         // Consider these cases when generalizing precision handling.
         const auto cos_node = find_unique_cos_for_sin(sin_node);
         if (!cos_node) {
-            GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: missing or ambiguous Sin/Cos pair at " << sin_node->input_value(0)
-                          << "; leaving graph unchanged" << std::endl;
+            GPU_DEBUG_LOG << "IncreasePositionIdsPrecisionForLtxVideo: missing or ambiguous Sin/Cos pair at "
+                          << sin_node->input_value(0) << "; leaving graph unchanged" << std::endl;
             return false;
         }
         // With no RoPE requirement, opt-out is evaluated on both actual trigonometric roots.

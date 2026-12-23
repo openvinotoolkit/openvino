@@ -1115,9 +1115,66 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Transformation of SDPA to VLSDPA for QWen2.x-VL,
         // Note: this should be applied before TransposeFusion.
         manager.register_pass<ov::pass::SDPAToVLSDPA>();
-        // Disable SDPAToVLSDPA if XMX architectures is unavaiable or IGC incompatible.
+        // sdpa_ocl serves the VLSDPA ops the pass would create (ocl::VLSDPAOcl::supported()): its lane with enable_sdpa_micro,
+        // f16 or bf16, and on every SDPA reading a mask parameter the pass replaces: the {1, 0, 2} Transposes the pass fuses
+        // around it, a static head count shared by Q/K/V, and a static head size of at most 256 (as for a fused SDPA below)
+        // and a multiple of 8 (16 B heads, for a QKV split in place).
+        const auto sdpa_ocl_serves_vlsdpa = [&]() {
+            const auto& info = m_context->get_engine().get_device_info();
+            if (!cldnn::paged_attention::sdpa_ocl_selected(info) || !config.get_enable_sdpa_micro() ||
+                (infer_precision != ov::element::f16 && infer_precision != ov::element::bf16)) {
+                return false;
+            }
+            // The order SDPAToVLSDPA fuses; without it the VLSDPA keeps empty orders, which sdpa_ocl does not serve.
+            const auto is_fused_transpose = [](const ov::Node* node) {
+                const auto* transpose = ov::as_type<const ov::op::v1::Transpose>(node);
+                if (!transpose || transpose->get_output_target_inputs(0).size() != 1) {
+                    return false;
+                }
+                const auto* order = ov::as_type<const ov::op::v0::Constant>(transpose->get_input_node_ptr(1));
+                return order && order->cast_vector<int64_t>() == std::vector<int64_t>{1, 0, 2};
+            };
+            bool has_sdpa = false;
+            for (const auto& param : func->get_parameters()) {
+                const auto& names = param->get_output_tensor(0).get_names();
+                if (!names.count("attention_mask") && !names.count("window_attention_mask")) {
+                    continue;
+                }
+                for (const auto& target : param->get_output_target_inputs(0)) {
+                    const auto* sdpa = ov::as_type<ov::op::v13::ScaledDotProductAttention>(target.get_node());
+                    if (!sdpa) {
+                        continue;
+                    }
+                    const auto& query_ps = sdpa->get_input_partial_shape(0);
+                    if (query_ps.rank().is_dynamic() || query_ps.size() != 3 || query_ps[0].is_dynamic() || query_ps[2].is_dynamic()) {
+                        return false;
+                    }
+                    const auto head_size = query_ps[2].get_length();
+                    if (head_size > 256 || head_size % 8 != 0) {
+                        return false;
+                    }
+                    for (size_t i = 0; i < 3; i++) {
+                        const auto& ps = sdpa->get_input_partial_shape(i);
+                        if (ps.rank().is_dynamic() || ps.size() != 3 || ps[0] != query_ps[0] || ps[2] != query_ps[2] ||
+                            !is_fused_transpose(sdpa->get_input_node_ptr(i))) {
+                            return false;
+                        }
+                    }
+                    const auto consumers = sdpa->get_output_target_inputs(0);
+                    if (consumers.size() != 1 || !is_fused_transpose(consumers.begin()->get_node())) {
+                        return false;
+                    }
+                    has_sdpa = true;
+                }
+            }
+            return has_sdpa;
+        };
+        // Otherwise the CM kernel serves it; disable SDPAToVLSDPA if XMX architectures is unavaiable or IGC incompatible.
         pass_config->set_callback<ov::pass::SDPAToVLSDPA>(
                 [&](const_node_ptr &) -> bool {
+                    if (sdpa_ocl_serves_vlsdpa()) {
+                        return false;
+                    }
                     auto& engine = m_context->get_engine();
                     const auto& info = engine.get_device_info();
                     if (!info.supports_immad) { // CM optimized for systolic-array architectures

@@ -344,6 +344,18 @@ bool solve_xe2_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdp
     return true;
 }
 
+bool solve_xe2_pa_prefill_small_window_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
+    if (d_max > 128 || vd_max > 128 || !solve_xe2_pa_prefill_tiling(arch, d_max, vd_max, config)) {
+        return false;
+    }
+
+    config.kq_sg_tile_keys = 16;
+    config.kq_sg_tile_queries = 16;
+    config.kq_sg_per_wg_keys = 4;
+    config.kq_sg_per_wg_queries = 4;
+    return solve_sv_split(config, vd_max) && tiling_fits_device(arch, d_max, config);
+}
+
 // Xe2 PA MIXED at d_max 128 / 256 / 512: 16-key x 32-query subgroup tiles with 256 GRF, so each K / V cache tile a
 // subgroup dequantizes serves 32 queries. 8 x 2 subgroups, or 16 x 1 at d_max 512 and at d_max 256 with few_heads
 // ("Paged-attention MIXED tiling" in the docs).
@@ -661,6 +673,8 @@ bool solve_xe2_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t&
     switch (r.stage) {
     case tiling_stage::pa_prefill:
         return solve_xe2_pa_prefill_tiling(arch, r.d_max, r.vd_max, config);
+    case tiling_stage::pa_prefill_small_window:
+        return solve_xe2_pa_prefill_small_window_tiling(arch, r.d_max, r.vd_max, config);
     case tiling_stage::pa_mixed:
         return solve_xe2_pa_mixed_tiling(arch, r.d_max, r.vd_max, r.few_heads, config);
     case tiling_stage::plain_prefill:
@@ -796,6 +810,9 @@ bool solve_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& con
     const size_t vd_max = r.vd_max;
     if (solve_tuned_tiling(arch, r, config)) {
         return true;
+    }
+    if (r.stage == tiling_stage::pa_prefill_small_window) {
+        return false;
     }
     config = choose_config_kq_only(arch, d_max);
     // A tuned table row has its S*V split filled in; the xe_hpg seed leaves it zero when it found none.
@@ -1115,7 +1132,8 @@ sdpa_configuration make_sdpa_configuration(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<paged_attention>();
     config.heads_num = desc->heads_num;
     config.kv_heads_num = desc->kv_heads_num;
-    config.is_causal = true;
+    // A packed VLSDPA attends over its whole subsequence (make_vl_sdpa_pa_view()).
+    config.is_causal = !is_vl_sdpa_pa_view(params);
     config.is_paged_attention = true;
     config.paged_attention_block_size = static_cast<int64_t>(paged_attention::block_size);
     config.paged_attention_sliding_window = desc->sliding_window;
@@ -1189,7 +1207,8 @@ bool hpg_plain_head_ok(size_t head_size) {
 bool hpg_pa_prefill_ok(const kernel_impl_params& params, bool is_prefill, size_t k_head_size, size_t v_head_size) {
     const bool head_ok =
         k_head_size == v_head_size && (k_head_size == 64 || k_head_size == 96 || k_head_size == 128 || k_head_size == 256 || k_head_size == 512);
-    if (params.get_device_info().arch != gpu_arch::xe_hpg || !params.is_type<paged_attention>() || !head_ok) {
+    // The xe_hpg PA PREFILL kernel is causal only.
+    if (params.get_device_info().arch != gpu_arch::xe_hpg || !params.is_type<paged_attention>() || !head_ok || is_vl_sdpa_pa_view(params)) {
         return false;
     }
     if (env_int("SDPA_OCL_HPG_PA_PREFILL", 1) == 0 || kq_override_requested()) {
@@ -1338,7 +1357,7 @@ sdpa_ocl_config_t hpg_pa_prefill_tiling(size_t head_size, bool comp_mixed) {
 // is_prefill: the generator's stage (true for PA PREFILL and plain-SDPA multi-token). shape_agnostic: the stage
 // was (compile time: is being) built for dynamic shapes, i.e. has the SHAPE_INFO argument; the dispatch passes
 // what the compiled stage was, not what its runtime params are, so both see the same tiling.
-sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill, bool shape_agnostic) {
+sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill, bool shape_agnostic, bool small_window = false) {
     sdpa_ocl_problem p;
     p.k_head_size = qkv_head_size(params, 1);
     p.v_head_size = qkv_head_size(params, 2);
@@ -1382,7 +1401,7 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
     r.d_max = p.d_max;
     r.vd_max = p.vd_max;
     if (is_pa) {
-        r.stage = is_prefill ? tiling_stage::pa_prefill : tiling_stage::pa_mixed;
+        r.stage = is_prefill ? (small_window ? tiling_stage::pa_prefill_small_window : tiling_stage::pa_prefill) : tiling_stage::pa_mixed;
     } else {
         r.stage = is_prefill ? tiling_stage::plain_prefill : tiling_stage::plain_decode;
     }
@@ -1498,6 +1517,7 @@ struct jit_inputs {
     const kernel_impl_params& params;
     bool is_prefill;
     bool is_pa;
+    bool small_window_stage;
     sdpa_configuration config;
     sdpa_ocl_problem problem;
     const layout& q;
@@ -1512,14 +1532,14 @@ struct jit_inputs {
     pa_cache_desc cache;
 };
 
-jit_inputs make_jit_inputs(const kernel_impl_params& params, bool is_prefill) {
+jit_inputs make_jit_inputs(const kernel_impl_params& params, bool is_prefill, bool small_window = false) {
     auto config = make_sdpa_configuration(params);
     const bool is_pa = config.is_paged_attention;
     const auto& q = params.input_layouts[0];
     const auto& k = (is_pa && !is_prefill) ? params.input_layouts[3] : params.input_layouts[1];
     const auto& v = (is_pa && !is_prefill) ? params.input_layouts[4] : params.input_layouts[2];
     const auto& out = params.output_layouts[0];
-    const auto problem = make_problem(params, is_prefill, params.is_dynamic());
+    const auto problem = make_problem(params, is_prefill, params.is_dynamic(), small_window);
     const auto precision = pa_kv_cache_precision(params);
     const auto cache = classify_pa_cache(params, is_prefill, k, precision, problem);
     // A packed 4-bit row is head_size / 2 bytes.
@@ -1527,6 +1547,7 @@ jit_inputs make_jit_inputs(const kernel_impl_params& params, bool is_prefill) {
     return {params,
             is_prefill,
             is_pa,
+            small_window,
             config,
             problem,
             q,
@@ -1604,7 +1625,7 @@ void add_prefill_pipeline_jit(JitConstants& jit, const jit_inputs& in) {
     // divides the key tile and no other mask reaches back (bidirectional image groups). PA only: the kernel's #error
     // rejects lower-right causal and an attention mask.
     const bool has_token_type_ids = in.is_pa && in.params.typed_desc<paged_attention>()->has_token_type_ids;
-    const bool mask_last_ok = in.is_pa && !has_token_type_ids && t.kq_wg_tile_keys() % t.kq_wg_tile_queries() == 0;
+    const bool mask_last_ok = in.is_pa && in.config.is_causal && !has_token_type_ids && t.kq_wg_tile_keys() % t.kq_wg_tile_queries() == 0;
     jit.make("CAUSAL_MASK_LAST_ONLY", mask_last_ok ? env_int("SDPA_OCL_MASK_LAST", dflt) : 0);
     // Skip the KQ / S*V work the causal triangle of the diagonal tile masks out, per subgroup (not at d_max 64). Plain SDPA
     // takes it with is_causal: the kernel bounds the subgroup by the same lower-right offset as its causal predicate. A
@@ -1695,8 +1716,19 @@ inline int block2d_env_int(const char* name, int dflt, bool allowed) {
 void add_tensor_block_io_jit(JitConstants& jit, const jit_inputs& in) {
     const bool allowed = block2d_io_allowed(static_cast<size_t>(in.problem.tiling.subgroup_size));
     // The transpose read's 16-row geometry needs a subgroup of 16; the head tail is guarded in the kernel.
-    const bool q_2d = in.problem.tiling.subgroup_size == 16 && ov::element::Type(in.q.data_type).size() == 2 && block2d_layout_ok(in.q, in.ldq);
-    jit.make("USE_2D_BLOCK_IO_Q", block2d_env_int("SDPA_OCL_Q_2D", q_2d ? 1 : 0, allowed));
+    const auto q_element_size = ov::element::Type(in.q.data_type).size();
+    const bool vl_sdpa = is_vl_sdpa_pa_view(in.params);
+    // The logical feature width of a VLSDPA token matrix is static even when the token count or head padding is dynamic.
+    const auto min_token_pitch = [](const layout& l) {
+        return static_cast<size_t>(l.get_partial_shape()[1].get_length()) * ov::element::Type(l.data_type).size();
+    };
+    const bool q_strict = block2d_layout_ok(in.q, in.ldq);
+    // Repaired Q/A surfaces are only used by VLSDPA's small-window stage; regular PREFILL keeps its safe fallback.
+    const bool q_fixup = vl_sdpa && in.small_window_stage && block2d_layout_fixup_ok(in.q, in.ldq, min_token_pitch(in.q));
+    const bool q_2d_ok = in.problem.tiling.subgroup_size == 16 && q_element_size == 2 && (q_strict || q_fixup);
+    const bool q_2d = block2d_env_int("SDPA_OCL_Q_2D", q_2d_ok ? 1 : 0, allowed) && q_2d_ok;
+    jit.make("USE_2D_BLOCK_IO_Q", q_2d ? 1 : 0);
+    jit.make("BLOCK2D_Q_BASE_FIXUP", q_2d && !q_strict ? 1 : 0);
 
     // f16 K/V only: the i8 cache takes the 8-bit paths below. A transposed V has its own reader (v_tile_t), so only K
     // decides; the V prefetches and wide V reads stay off for it (they read the [key][value] surface).
@@ -1725,7 +1757,12 @@ void add_tensor_block_io_jit(JitConstants& jit, const jit_inputs& in) {
     jit.make("V_T_2D", (v_t && allowed) ? 1 : 0);
 
     // The output is f16 whatever the KV precision, so KV compression must not disable it.
-    jit.make("USE_2D_BLOCK_IO_A", block2d_env_int("SDPA_OCL_A_2D", block2d_layout_ok(in.out, in.lda) ? 1 : 0, allowed));
+    const bool a_strict = block2d_layout_ok(in.out, in.lda);
+    const bool a_fixup = vl_sdpa && in.small_window_stage && block2d_layout_fixup_ok(in.out, in.lda, min_token_pitch(in.out));
+    const bool a_2d_ok = a_strict || a_fixup;
+    const bool a_2d = block2d_env_int("SDPA_OCL_A_2D", a_2d_ok ? 1 : 0, allowed) && a_2d_ok;
+    jit.make("USE_2D_BLOCK_IO_A", a_2d ? 1 : 0);
+    jit.make("BLOCK2D_A_BASE_FIXUP", a_2d && !a_strict ? 1 : 0);
 }
 
 // Page geometry of the cache MIXED reads ("Paged-attention cache layouts" in the docs).
@@ -2147,6 +2184,11 @@ void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTili
 
 }  // namespace
 
+SDPAOclGenerator::SDPAOclGenerator(Mode mode)
+    : SDPABase("sdpa_ocl", mode == Mode::prefill_small ? "prefill_small" : mode == Mode::prefill ? "prefill" : "mixed", false),
+      m_is_prefill(mode != Mode::mixed),
+      m_small_window(mode == Mode::prefill_small) {}
+
 std::string SDPAOclGenerator::get_build_options(const kernel_impl_params& params_in) const {
     const SDPACanonicalParams canonical(params_in);
     const auto& params = canonical.get();
@@ -2158,7 +2200,7 @@ std::string SDPAOclGenerator::get_build_options(const kernel_impl_params& params
     // 256 GRF halves the threads per EU, so only the tilings that ask for it take it ("Tiling" in the docs). xe_hpg always
     // takes it: its tiles spill at 128 GRF. A grf512 tiling (Xe3p) takes 512 GRF instead. The tiling carries the
     // SDPA_OCL_256GRF / SDPA_OCL_512GRF overrides (apply_grf_override()).
-    const auto tiling = make_problem(params, m_is_prefill, params.is_dynamic()).tiling;
+    const auto tiling = make_problem(params, m_is_prefill, params.is_dynamic(), m_small_window).tiling;
     if (tiling.grf512) {
         extra_options += " -cl-intel-512-GRF-per-thread";
     } else if (tiling.large_grf || params.get_device_info().arch == gpu_arch::xe_hpg) {
@@ -2169,7 +2211,26 @@ std::string SDPAOclGenerator::get_build_options(const kernel_impl_params& params
 }
 
 size_t SDPAOclGenerator::get_query_block_size(const kernel_impl_params& params, bool is_prefill) {
-    return static_cast<size_t>(make_problem(params, is_prefill, params.is_dynamic()).tiling.kq_wg_tile_queries());
+    return get_query_block_size(params, is_prefill, false);
+}
+
+size_t SDPAOclGenerator::get_query_block_size(const kernel_impl_params& params, bool is_prefill, bool small_window) {
+    return static_cast<size_t>(make_problem(params, is_prefill, params.is_dynamic(), small_window).tiling.kq_wg_tile_queries());
+}
+
+bool SDPAOclGenerator::supports_small_window(const kernel_impl_params& params) {
+    const SDPACanonicalParams canonical(params);
+    const auto& canonical_params = canonical.get();
+    if (!is_vl_sdpa_pa_view(canonical_params) || canonical_params.get_device_info().arch != gpu_arch::xe2) {
+        return false;
+    }
+
+    SDPAOclTilingRequest request;
+    request.stage = SDPAOclTilingStage::pa_prefill_small_window;
+    request.k_head_size = static_cast<size_t>(qkv_head_size(canonical_params, 1));
+    request.v_head_size = static_cast<size_t>(qkv_head_size(canonical_params, 2));
+    SDPAOclTilingInfo info;
+    return sdpa_ocl_describe_tiling(canonical_params.get_device_info().arch, request, info);
 }
 
 bool SDPAOclGenerator::supports_head_sizes(gpu_arch arch, size_t k_head_size, size_t v_head_size) {
@@ -2379,14 +2440,23 @@ bool SDPAOclGenerator::supported(const kernel_impl_params& params_in) {
 JitConstants SDPAOclGenerator::get_jit_constants(const kernel_impl_params& params_in) const {
     const SDPACanonicalParams canonical(params_in);
     const auto& params = canonical.get();
-    const auto in = make_jit_inputs(params, m_is_prefill);
-    auto jit = make_base_jit_constants(params);
+    const auto in = make_jit_inputs(params, m_is_prefill, m_small_window);
+    // The entry point comes from the op's own params, as get_kernel_data() names the kernel from them.
+    auto jit = make_base_jit_constants(params_in);
     if (in.is_pa) {
         // The kernel's own input order: INPUT3 is subsequence_begins. Scale and alibi need no layout.
         add_io_layouts_jit(
             jit,
             params,
             {PagedAttentionInputIdx::QUERY, PagedAttentionInputIdx::KEY, PagedAttentionInputIdx::VALUE, PagedAttentionInputIdx::SUBSEQUENCE_BEGINS});
+        // A VLSDPA view keeps a dynamic head-axis padding in heads, as the shape info carries it (make_vl_sdpa_pa_view()).
+        const auto pad_unit = [&](size_t idx, size_t head_size) {
+            const bool in_heads = is_vl_sdpa_pa_view(params) && params.input_layouts[idx].data_padding._dynamic_dims_mask[1];
+            return in_heads ? head_size : size_t{1};
+        };
+        jit.make("PA_Q_PAD_UNIT", pad_unit(PagedAttentionInputIdx::QUERY, in.problem.k_head_size));
+        jit.make("PA_K_PAD_UNIT", pad_unit(PagedAttentionInputIdx::KEY, in.problem.k_head_size));
+        jit.make("PA_V_PAD_UNIT", pad_unit(PagedAttentionInputIdx::VALUE, in.problem.v_head_size));
     } else {
         jit.add(make_tensors_jit_constants(params));
     }
@@ -2434,7 +2504,11 @@ Arguments SDPAOclGenerator::get_arguments_desc(const kernel_impl_params& params_
         }
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});  // A
 
-        args.push_back({ArgumentDescriptor::Types::INPUT, PagedAttentionInputIdx::SUBSEQUENCE_BEGINS});  // subsequence_begins
+        // The arguments index the op's own inputs: a VLSDPA view's subsequence begins are its cu_seqlens (input 3), and its
+        // block mapping is its only internal buffer.
+        const bool vl_sdpa_view = is_vl_sdpa_pa_view(params);
+        args.push_back(
+            {ArgumentDescriptor::Types::INPUT, vl_sdpa_view ? 3u : static_cast<uint32_t>(PagedAttentionInputIdx::SUBSEQUENCE_BEGINS)});  // subsequence_begins
         if (!m_is_prefill) {
             args.push_back({ArgumentDescriptor::Types::INPUT, 5});  // past_lens
             args.push_back({ArgumentDescriptor::Types::INPUT, 7});  // block_indices
@@ -2459,7 +2533,7 @@ Arguments SDPAOclGenerator::get_arguments_desc(const kernel_impl_params& params_
             args.push_back({ArgumentDescriptor::Types::SCALAR, 3});  // token_type_ids_count
         }
 
-        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 3});  // blocked_indexes_start_and_gws_mapping
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, vl_sdpa_view ? 0u : 3u});  // blocked_indexes_start_and_gws_mapping
     } else {
         args.push_back({ArgumentDescriptor::Types::INPUT, ScaledDotProductAttentionInputIdx::KEY});    // K
         args.push_back({ArgumentDescriptor::Types::INPUT, ScaledDotProductAttentionInputIdx::QUERY});  // Q
@@ -2509,7 +2583,9 @@ Arguments SDPAOclGenerator::get_arguments_desc(const kernel_impl_params& params_
 }
 
 DispatchDataFunc SDPAOclGenerator::get_dispatch_data_func() const {
-    return DispatchDataFunc{[is_prefill = m_is_prefill](const RuntimeParams& params_in, KernelData& kd, ImplRuntimeParams*) {
+    return DispatchDataFunc{[is_prefill = m_is_prefill, small_window = m_small_window](const RuntimeParams& params_in,
+                                                                                      KernelData& kd,
+                                                                                      ImplRuntimeParams*) {
         const SDPACanonicalParams canonical(params_in);
         const auto& params = canonical.get();
         auto& wgs = kd.params.workGroups;
@@ -2521,7 +2597,7 @@ DispatchDataFunc SDPAOclGenerator::get_dispatch_data_func() const {
             return;
         }
         const auto& out_ps = params.output_layouts[0].get_partial_shape();
-        const auto p = make_problem(params, is_prefill, compiled_shape_agnostic(kd));
+        const auto p = make_problem(params, is_prefill, compiled_shape_agnostic(kd), small_window);
         const auto& t = p.tiling;
 
         const bool is_pa = params.is_type<paged_attention>();

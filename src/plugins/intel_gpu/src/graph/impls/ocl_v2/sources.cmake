@@ -110,6 +110,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ref.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_utils.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/vl_sdpa_ocl.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/vl_sdpa_ocl.hpp
     ${CMAKE_CURRENT_LIST_DIR}/segment_max.cpp
     ${CMAKE_CURRENT_LIST_DIR}/segment_max.hpp
     ${CMAKE_CURRENT_LIST_DIR}/selective_ssm.cpp

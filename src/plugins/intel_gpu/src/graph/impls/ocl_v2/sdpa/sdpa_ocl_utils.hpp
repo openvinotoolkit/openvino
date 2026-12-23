@@ -164,7 +164,7 @@ inline bool block2d_layout_ok(const cldnn::layout& l, size_t row_bytes) {
     return l.get_partial_shape().size() == 4 && cldnn::format::is_simple_data_format(l.format) && axis_unpadded(l, ChannelName::X);
 }
 
-// A tensor whose base the kernel repairs (BLOCK2D_KV_BASE_FIXUP), by rounding it down by up to 60 bytes (base & 63).
+// A tensor whose base a block2d path repairs by rounding it down by up to 60 bytes (base & 63).
 // The pitch must still be a multiple of 16 and the base a multiple of 4 (the widened surface stays a multiple of 4
 // wide). A padded rank-4 tensor keeps that as long as its innermost axis is unpadded. A padded token matrix with
 // static padding is checked, at 16 bytes for both the start of the first head and the stride (stricter than the
@@ -188,6 +188,11 @@ inline bool block2d_layout_fixup_ok(const cldnn::layout& l, size_t row_bytes) {
         return token_matrix_bytes(l, first_head, token_stride) && first_head % 16 == 0 && token_stride % 16 == 0;
     }
     return l.get_partial_shape().size() == 4 && cldnn::format::is_simple_data_format(l.format) && axis_unpadded(l, ChannelName::X);
+}
+
+inline bool block2d_layout_fixup_ok(const cldnn::layout& l, size_t row_bytes, size_t pitch_bytes) {
+    constexpr size_t max_fixup_bytes = 48;
+    return block2d_layout_fixup_ok(l, row_bytes) && pitch_bytes >= row_bytes && pitch_bytes - row_bytes >= max_fixup_bytes;
 }
 
 // The configured kv-cache precision. A u4 cache is materialized as a u8 tensor (and an i4 one as i8), so

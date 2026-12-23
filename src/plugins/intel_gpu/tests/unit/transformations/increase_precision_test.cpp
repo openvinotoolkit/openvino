@@ -7,61 +7,64 @@
 #include <cmath>
 #include <limits>
 #include <map>
-#include <memory>
-#include <openvino/core/model.hpp>
-#include <openvino/pass/constant_folding.hpp>
-#include <openvino/pass/manager.hpp>
-#include <plugin/transformations/increase_position_ids_precision.hpp>
-#include <plugin/transformations/increase_rms_input_precision.hpp>
 #include <string>
-#include <transformations/convert_precision.hpp>
-#include <transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp>
-#include <transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp>
-#include <transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp>
-#include <transformations/init_node_info.hpp>
-#include <transformations/utils/utils.hpp>
+#include <memory>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "common_test_utils/ov_test_utils.hpp"
 #include "intel_gpu/op/gemm.hpp"
+#include "ov_ops/rotary_positional_embeddings.hpp"
+
+#include <openvino/pass/manager.hpp>
+#include <openvino/pass/constant_folding.hpp>
+#include <openvino/core/model.hpp>
 #include "openvino/core/coordinate_diff.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
-#include "openvino/core/validation_util.hpp"
-#include "openvino/op/add.hpp"
-#include "openvino/op/broadcast.hpp"
-#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/cos.hpp"
 #include "openvino/op/divide.hpp"
-#include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/sin.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gather_nd.hpp"
+#include "openvino/op/strided_slice.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/variadic_split.hpp"
+#include "openvino/op/swish.hpp"
 #include "openvino/op/gelu.hpp"
 #include "openvino/op/matmul.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/result.hpp"
+#include "ov_ops/rms.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/scatter_nd_update.hpp"
-#include "openvino/op/shape_of.hpp"
-#include "openvino/op/sin.hpp"
 #include "openvino/op/slice.hpp"
-#include "openvino/op/split.hpp"
-#include "openvino/op/squeeze.hpp"
-#include "openvino/op/strided_slice.hpp"
-#include "openvino/op/swish.hpp"
-#include "openvino/op/transpose.hpp"
-#include "openvino/op/unsqueeze.hpp"
-#include "openvino/op/variadic_split.hpp"
-#include "openvino/pass/visualize_tree.hpp"
 #include "openvino/runtime/tensor.hpp"
-#include "ov_ops/rms.hpp"
-#include "ov_ops/rotary_positional_embeddings.hpp"
+
+#include <plugin/transformations/increase_position_ids_precision.hpp>
+#include <plugin/transformations/increase_rms_input_precision.hpp>
+#include <transformations/init_node_info.hpp>
+#include <transformations/convert_precision.hpp>
+#include <transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp>
+#include <transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp>
+#include <transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp>
+#include <transformations/utils/utils.hpp>
+#include "openvino/pass/visualize_tree.hpp"
+
+#include "common_test_utils/ov_test_utils.hpp"
 
 // Sin/Cos discovery helpers and regression tests.
 namespace {
@@ -70,20 +73,19 @@ void run_discovery(const std::shared_ptr<ov::Model>& model, bool disabled = fals
     ov::pass::Manager manager;
     manager.register_pass<ov::intel_gpu::IncreasePositionIdsPrecisionForLtxVideo>();
     if (disabled) {
-        manager.get_pass_config()->set_callback<ov::intel_gpu::IncreasePositionIdsPrecisionForLtxVideo>([](const std::shared_ptr<const ov::Node>&) {
-            return true;
-        });
+        manager.get_pass_config()->set_callback<ov::intel_gpu::IncreasePositionIdsPrecisionForLtxVideo>(
+            [](const std::shared_ptr<const ov::Node>&) { return true; });
     }
     manager.run_passes(model);
 }
 
-void expect_fp32_pair(const std::shared_ptr<ov::Model>& model, ov::element::Type low_precision = ov::element::f16) {
+void expect_fp32_pair(const std::shared_ptr<ov::Model>& model) {
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
     ov::OutputVector angles;
     for (size_t i = 0; i < 2; ++i) {
         auto boundary = model->get_results()[i]->input_value(0).get_node_shared_ptr();
         ASSERT_TRUE(ov::is_type<ov::op::v0::Convert>(boundary));
-        EXPECT_EQ(boundary->get_output_element_type(0), low_precision);
+        EXPECT_EQ(boundary->get_output_element_type(0), ov::element::f16);
         const auto trig = boundary->input_value(0).get_node_shared_ptr();
         if (i == 0) {
             ASSERT_TRUE(ov::is_type<ov::op::v0::Sin>(trig));
@@ -125,7 +127,8 @@ void expect_fp32_pair(const std::shared_ptr<ov::Model>& model, ov::element::Type
         }
         for (const auto& input : output.get_node()->input_values()) {
             if (input.get_element_type().is_real()) {
-                if (input.get_element_type() == low_precision && ov::is_type<ov::op::v0::Parameter>(input.get_node())) {
+                if (input.get_element_type() == ov::element::f16 &&
+                    ov::is_type<ov::op::v0::Parameter>(input.get_node())) {
                     EXPECT_TRUE(ov::is_type<ov::op::v0::Convert>(output.get_node()));
                     continue;
                 }
@@ -135,7 +138,8 @@ void expect_fp32_pair(const std::shared_ptr<ov::Model>& model, ov::element::Type
     }
 }
 
-std::shared_ptr<ov::Model> make_pair(const ov::Output<ov::Node>& angle, const ov::ParameterVector& parameters) {
+std::shared_ptr<ov::Model> make_pair(const ov::Output<ov::Node>& angle,
+                                    const ov::ParameterVector& parameters) {
     auto sin = std::make_shared<ov::op::v0::Sin>(angle);
     auto cos = std::make_shared<ov::op::v0::Cos>(angle);
     return std::make_shared<ov::Model>(ov::OutputVector{sin, cos, angle}, parameters);
@@ -157,8 +161,9 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, TimeEmbeddingAndLayoutVariantsWit
             angle = std::make_shared<ov::op::v1::Reshape>(angle, shape, false);
         }
         auto model = make_pair(angle, {coordinates});
-        auto table =
-            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{model->get_results()[0]->input_value(0), model->get_results()[1]->input_value(0)}, -1);
+        auto table = std::make_shared<ov::op::v0::Concat>(
+            ov::OutputVector{model->get_results()[0]->input_value(0), model->get_results()[1]->input_value(0)},
+            -1);
         model->add_results({std::make_shared<ov::op::v0::Result>(table)});
         run_discovery(model);
         expect_fp32_pair(model);
@@ -172,16 +177,8 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, TimeEmbeddingAndLayoutVariantsWit
 }
 
 TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUnchanged) {
-    for (const std::string mode : {"different",
-                                   "different_port",
-                                   "missing",
-                                   "ambiguous",
-                                   "ambiguous_sin",
-                                   "no_arithmetic",
-                                   "fp32",
-                                   "fp32_convert",
-                                   "disabled",
-                                   "cos_disabled",
+    for (const std::string mode : {"different", "different_port", "missing", "ambiguous", "ambiguous_sin",
+                                   "no_arithmetic", "fp32", "fp32_convert", "disabled", "cos_disabled", "bf16",
                                    "fixed_gemm"}) {
         SCOPED_TRACE(mode);
         auto type = mode == "fp32" || mode == "fp32_convert" ? ov::element::f32 : ov::element::f16;
@@ -192,13 +189,13 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUn
             angle = input;
         } else if (mode == "fp32_convert") {
             angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::f32);
+        } else if (mode == "bf16") {
+            angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::bf16);
+            angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::f16);
         } else if (mode == "fixed_gemm") {
-            angle = std::make_shared<ov::intel_gpu::op::Gemm>(input,
-                                                              constant,
-                                                              std::vector<int64_t>{0},
-                                                              std::vector<int64_t>{0},
-                                                              std::vector<int64_t>{},
-                                                              ov::element::f16);
+            angle = std::make_shared<ov::intel_gpu::op::Gemm>(
+                input, constant, std::vector<int64_t>{0}, std::vector<int64_t>{0}, std::vector<int64_t>{},
+                ov::element::f16);
         }
         auto model = make_pair(angle, {input});
         if (mode == "different") {
@@ -208,7 +205,8 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUn
         } else if (mode == "ambiguous_sin") {
             model->add_results({std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v0::Sin>(angle))});
         } else if (mode == "missing") {
-            model = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::Sin>(angle)}, ov::ParameterVector{input});
+            model = std::make_shared<ov::Model>(
+                ov::OutputVector{std::make_shared<ov::op::v0::Sin>(angle)}, ov::ParameterVector{input});
         } else if (mode == "different_port") {
             auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
             auto split = std::make_shared<ov::op::v1::Split>(angle, axis, 2);
@@ -219,9 +217,8 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUn
         if (mode == "cos_disabled") {
             ov::pass::Manager manager;
             manager.register_pass<ov::intel_gpu::IncreasePositionIdsPrecisionForLtxVideo>();
-            manager.get_pass_config()->set_callback<ov::intel_gpu::IncreasePositionIdsPrecisionForLtxVideo>([](const std::shared_ptr<const ov::Node>& node) {
-                return ov::is_type<ov::op::v0::Cos>(node);
-            });
+            manager.get_pass_config()->set_callback<ov::intel_gpu::IncreasePositionIdsPrecisionForLtxVideo>(
+                [](const std::shared_ptr<const ov::Node>& node) { return ov::is_type<ov::op::v0::Cos>(node); });
             manager.run_passes(model);
         } else {
             run_discovery(model, mode == "disabled");
@@ -235,22 +232,21 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUn
 TEST(IncreasePositionIdsLTXVideoDiscoveryTest, PreservesInputBoundariesAndIsIdempotent) {
     struct Case {
         ov::element::Type angle_type;
-        bool float_parameter;
+        bool fp16_parameter;
         bool enclosing;
     };
     for (const auto& config : {Case{ov::element::f16, false, true},
                                Case{ov::element::f32, false, true},
                                Case{ov::element::f16, true, false},
-                               Case{ov::element::f16, true, true},
-                               Case{ov::element::bf16, false, true},
-                               Case{ov::element::bf16, true, true}}) {
-        SCOPED_TRACE(::testing::Message() << "angle_type=" << config.angle_type << ", float_parameter=" << config.float_parameter
-                                          << ", enclosing=" << config.enclosing);
-        const auto input_type = config.float_parameter ? config.angle_type : ov::element::i64;
+                               Case{ov::element::f16, true, true}}) {
+        SCOPED_TRACE(::testing::Message() << "angle_type=" << config.angle_type
+                                        << ", fp16_parameter=" << config.fp16_parameter
+                                        << ", enclosing=" << config.enclosing);
+        const auto input_type = config.fp16_parameter ? ov::element::f16 : ov::element::i64;
         auto input = std::make_shared<ov::op::v0::Parameter>(input_type, ov::Shape{2});
         auto coefficient = ov::op::v0::Constant::create(config.angle_type, ov::Shape{2}, {2});
         std::shared_ptr<ov::Node> angle;
-        if (config.float_parameter) {
+        if (config.fp16_parameter) {
             angle = std::make_shared<ov::op::v1::Add>(input, coefficient);
         } else {
             auto converted = std::make_shared<ov::op::v0::Convert>(input, config.angle_type);
@@ -265,8 +261,8 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, PreservesInputBoundariesAndIsIdem
             manager.register_pass<ov::intel_gpu::IncreasePositionIdsPrecisionForLtxVideo>();
         }
         manager.run_passes(model);
-        if (config.angle_type != ov::element::f32) {
-            expect_fp32_pair(model, config.angle_type);
+        if (config.angle_type == ov::element::f16) {
+            expect_fp32_pair(model);
         } else {
             EXPECT_EQ(original, model->get_ordered_ops());
         }
@@ -283,19 +279,13 @@ using namespace ov::intel_gpu;
 
 TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithoutUnsqueeze) {
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
         auto input_convert_fp = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
         auto rotary_embd_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 64, 1});
 
-        auto gemm = std::make_shared<ov::intel_gpu::op::Gemm>(input_convert_fp,
-                                                              rotary_embd_const,
-                                                              std::vector<int64_t>{},
-                                                              std::vector<int64_t>{},
-                                                              std::vector<int64_t>{});
+        auto gemm = std::make_shared<ov::intel_gpu::op::Gemm>(input_convert_fp, rotary_embd_const, std::vector<int64_t>{}, std::vector<int64_t>{}, std::vector<int64_t>{});
         auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gemm, gemm}, 2);
 
         auto cos = std::make_shared<ov::op::v0::Cos>(concat);
@@ -308,21 +298,15 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithoutUnsqueeze) {
         manager.register_pass<IncreasePositionIdsPrecision>();
     }
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
         auto rotary_embd_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 64, 1});
 
         auto input_convert_f32 = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f32);
         auto rotary_embd_const_convert_f32 = std::make_shared<ov::op::v0::Convert>(rotary_embd_const, ov::element::f32);
 
-        auto gemm = std::make_shared<ov::intel_gpu::op::Gemm>(input_convert_f32,
-                                                              rotary_embd_const_convert_f32,
-                                                              std::vector<int64_t>{},
-                                                              std::vector<int64_t>{},
-                                                              std::vector<int64_t>{});
+        auto gemm = std::make_shared<ov::intel_gpu::op::Gemm>(input_convert_f32, rotary_embd_const_convert_f32, std::vector<int64_t>{}, std::vector<int64_t>{}, std::vector<int64_t>{});
         auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gemm, gemm}, 2);
 
         auto cos = std::make_shared<ov::op::v0::Cos>(concat);
@@ -341,28 +325,20 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithoutUnsqueeze) {
 
 TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithUnsqueeze) {
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
         auto input_convert_fp = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
         auto rotary_embd_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 64, 1});
 
-        auto gemm = std::make_shared<ov::intel_gpu::op::Gemm>(input_convert_fp,
-                                                              rotary_embd_const,
-                                                              std::vector<int64_t>{},
-                                                              std::vector<int64_t>{},
-                                                              std::vector<int64_t>{});
+        auto gemm = std::make_shared<ov::intel_gpu::op::Gemm>(input_convert_fp, rotary_embd_const, std::vector<int64_t>{}, std::vector<int64_t>{}, std::vector<int64_t>{});
         auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gemm, gemm}, 2);
 
         auto cos = std::make_shared<ov::op::v0::Cos>(concat);
         auto sin = std::make_shared<ov::op::v0::Sin>(concat);
 
-        auto cos_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(cos, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
-        auto sin_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(sin, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto cos_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(cos, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto sin_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(sin, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
 
         auto rope_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape::dynamic(4));
         auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{rope_input, cos_unsqueeze, sin_unsqueeze}, ov::op::internal::RoPE::Config());
@@ -371,21 +347,15 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithUnsqueeze) {
         manager.register_pass<IncreasePositionIdsPrecision>();
     }
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
         auto rotary_embd_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 64, 1});
 
         auto input_convert_f32 = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f32);
         auto rotary_embd_const_convert_f32 = std::make_shared<ov::op::v0::Convert>(rotary_embd_const, ov::element::f32);
 
-        auto gemm = std::make_shared<ov::intel_gpu::op::Gemm>(input_convert_f32,
-                                                              rotary_embd_const_convert_f32,
-                                                              std::vector<int64_t>{},
-                                                              std::vector<int64_t>{},
-                                                              std::vector<int64_t>{});
+        auto gemm = std::make_shared<ov::intel_gpu::op::Gemm>(input_convert_f32, rotary_embd_const_convert_f32, std::vector<int64_t>{}, std::vector<int64_t>{}, std::vector<int64_t>{});
         auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gemm, gemm}, 2);
 
         auto cos = std::make_shared<ov::op::v0::Cos>(concat);
@@ -394,12 +364,8 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithUnsqueeze) {
         auto cos_convert = std::make_shared<ov::op::v0::Convert>(cos, ov::element::f16);
         auto sin_convert = std::make_shared<ov::op::v0::Convert>(sin, ov::element::f16);
 
-        auto cos_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(cos_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
-        auto sin_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(sin_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto cos_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(cos_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto sin_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(sin_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
 
         auto rope_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape::dynamic(4));
         auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{rope_input, cos_unsqueeze, sin_unsqueeze}, ov::op::internal::RoPE::Config());
@@ -411,11 +377,9 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionWithUnsqueeze) {
 
 TEST_F(TransformationTestsF, IncreasePositionIdsMatmulWithoutUnsqueeze) {
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
         auto input_convert_fp = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
         auto rotary_embd_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 64, 1});
 
@@ -432,11 +396,9 @@ TEST_F(TransformationTestsF, IncreasePositionIdsMatmulWithoutUnsqueeze) {
         manager.register_pass<IncreasePositionIdsPrecision>();
     }
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
         auto rotary_embd_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 64, 1});
 
         auto input_convert_f32 = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f32);
@@ -461,11 +423,9 @@ TEST_F(TransformationTestsF, IncreasePositionIdsMatmulWithoutUnsqueeze) {
 
 TEST_F(TransformationTestsF, IncreasePositionIdsReshapeAfterMatmul) {
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
         auto input_convert_fp = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
         auto rotary_embd_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 64, 1});
         auto reshape_dims = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{3});
@@ -484,11 +444,9 @@ TEST_F(TransformationTestsF, IncreasePositionIdsReshapeAfterMatmul) {
         manager.register_pass<IncreasePositionIdsPrecision>();
     }
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
         auto rotary_embd_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 64, 1});
         auto reshape_dims = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{3});
 
@@ -515,37 +473,26 @@ TEST_F(TransformationTestsF, IncreasePositionIdsReshapeAfterMatmul) {
 
 TEST_F(TransformationTestsF, IncreasePositionIdsLongRoPE) {
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, 1, 1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, 1, 1}));
         auto input_convert_fp = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
         auto rotary_embd = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 48, 1});
 
         auto matmul = std::make_shared<ov::op::v0::MatMul>(rotary_embd, input_convert_fp);
-        auto reshape =
-            std::make_shared<ov::op::v1::Reshape>(matmul,
-                                                  std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 1, 48}),
-                                                  true);
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(matmul, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 1, 48}), true);
         auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{reshape, reshape}, 2);
 
         auto cos = std::make_shared<ov::op::v0::Cos>(concat);
         auto sin = std::make_shared<ov::op::v0::Sin>(concat);
 
-        auto const_scale_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 1}, {1.19043});
+        auto const_scale_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{ 1, 1, 1 }, { 1.19043 });
         auto const_scale = std::make_shared<ov::op::v1::Multiply>(cos, const_scale_const);
-        auto sin_scale_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 1}, {1.19043});
+        auto sin_scale_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{ 1, 1, 1 }, { 1.19043 });
         auto sin_scale = std::make_shared<ov::op::v1::Multiply>(sin, sin_scale_const);
 
-        auto cos_unsqueeze =
-            std::make_shared<ov::op::v1::Reshape>(const_scale,
-                                                  std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 1, 1, 96}),
-                                                  true);
-        auto sin_unsqueeze =
-            std::make_shared<ov::op::v1::Reshape>(sin_scale,
-                                                  std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 1, 1, 96}),
-                                                  true);
+        auto cos_unsqueeze = std::make_shared<ov::op::v1::Reshape>(const_scale, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 1, 1, 96}), true);
+        auto sin_unsqueeze = std::make_shared<ov::op::v1::Reshape>(sin_scale, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 1, 1, 96}), true);
 
         auto rope_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape::dynamic(4));
         auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{rope_input, cos_unsqueeze, sin_unsqueeze}, ov::op::internal::RoPE::Config());
@@ -554,11 +501,9 @@ TEST_F(TransformationTestsF, IncreasePositionIdsLongRoPE) {
         manager.register_pass<IncreasePositionIdsPrecision>();
     }
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, 1, 1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, 1, 1}));
         auto input_convert_fp = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
         auto rotary_embd = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 48, 1});
 
@@ -566,10 +511,7 @@ TEST_F(TransformationTestsF, IncreasePositionIdsLongRoPE) {
         auto rotary_embd_convert_f32 = std::make_shared<ov::op::v0::Convert>(rotary_embd, ov::element::f32);
 
         auto matmul = std::make_shared<ov::op::v0::MatMul>(rotary_embd_convert_f32, input_convert_f32);
-        auto reshape =
-            std::make_shared<ov::op::v1::Reshape>(matmul,
-                                                  std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 1, 48}),
-                                                  true);
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(matmul, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 1, 48}), true);
         auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{reshape, reshape}, 2);
 
         auto cos = std::make_shared<ov::op::v0::Cos>(concat);
@@ -578,19 +520,13 @@ TEST_F(TransformationTestsF, IncreasePositionIdsLongRoPE) {
         auto cos_convert = std::make_shared<ov::op::v0::Convert>(cos, ov::element::f16);
         auto sin_convert = std::make_shared<ov::op::v0::Convert>(sin, ov::element::f16);
 
-        auto const_scale_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 1}, {1.19043});
+        auto const_scale_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{ 1, 1, 1 }, { 1.19043 });
         auto const_scale = std::make_shared<ov::op::v1::Multiply>(cos_convert, const_scale_const);
-        auto sin_scale_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 1}, {1.19043});
+        auto sin_scale_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{ 1, 1, 1 }, { 1.19043 });
         auto sin_scale = std::make_shared<ov::op::v1::Multiply>(sin_convert, sin_scale_const);
 
-        auto cos_unsqueeze =
-            std::make_shared<ov::op::v1::Reshape>(const_scale,
-                                                  std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 1, 1, 96}),
-                                                  true);
-        auto sin_unsqueeze =
-            std::make_shared<ov::op::v1::Reshape>(sin_scale,
-                                                  std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 1, 1, 96}),
-                                                  true);
+        auto cos_unsqueeze = std::make_shared<ov::op::v1::Reshape>(const_scale, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 1, 1, 96}), true);
+        auto sin_unsqueeze = std::make_shared<ov::op::v1::Reshape>(sin_scale, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 1, 1, 96}), true);
 
         auto rope_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape::dynamic(4));
         auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{rope_input, cos_unsqueeze, sin_unsqueeze}, ov::op::internal::RoPE::Config());
@@ -602,11 +538,9 @@ TEST_F(TransformationTestsF, IncreasePositionIdsLongRoPE) {
 
 TEST_F(TransformationTestsF, IncreasePositionIdsSliceGatherUnsqueezeRoPE) {
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, 1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, 1}));
         auto input_convert_fp = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
         auto rotary_embd = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{32, 1});
 
@@ -616,9 +550,9 @@ TEST_F(TransformationTestsF, IncreasePositionIdsSliceGatherUnsqueezeRoPE) {
         auto cos = std::make_shared<ov::op::v0::Cos>(concat);
         auto sin = std::make_shared<ov::op::v0::Sin>(concat);
 
-        auto constant_11 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
-        auto constant_12 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {0});
-        auto constant_13 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
+        auto constant_11 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{ 1 }, { 1 });
+        auto constant_12 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{ 1 }, { 0 });
+        auto constant_13 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{ 1 }, { 1 });
         auto sin_slice = std::make_shared<ov::op::v1::StridedSlice>(sin, constant_11, constant_12, constant_13, std::vector<int64_t>{}, std::vector<int64_t>{});
         auto sin_gather = std::make_shared<ov::op::v8::Gather>(sin_slice, constant_11, constant_12);
         auto sin_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(sin_gather, constant_13);
@@ -634,11 +568,9 @@ TEST_F(TransformationTestsF, IncreasePositionIdsSliceGatherUnsqueezeRoPE) {
         manager.register_pass<IncreasePositionIdsPrecision>();
     }
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, 1}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert, std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, 1}));
         auto input_convert_fp = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
         auto rotary_embd = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{32, 1});
 
@@ -654,16 +586,14 @@ TEST_F(TransformationTestsF, IncreasePositionIdsSliceGatherUnsqueezeRoPE) {
         auto cos_convert = std::make_shared<ov::op::v0::Convert>(cos, ov::element::f16);
         auto sin_convert = std::make_shared<ov::op::v0::Convert>(sin, ov::element::f16);
 
-        auto constant_11 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
-        auto constant_12 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {0});
-        auto constant_13 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
-        auto sin_slice =
-            std::make_shared<ov::op::v1::StridedSlice>(sin_convert, constant_11, constant_12, constant_13, std::vector<int64_t>{}, std::vector<int64_t>{});
+        auto constant_11 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{ 1 }, { 1 });
+        auto constant_12 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{ 1 }, { 0 });
+        auto constant_13 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{ 1 }, { 1 });
+        auto sin_slice = std::make_shared<ov::op::v1::StridedSlice>(sin_convert, constant_11, constant_12, constant_13, std::vector<int64_t>{}, std::vector<int64_t>{});
         auto sin_gather = std::make_shared<ov::op::v8::Gather>(sin_slice, constant_11, constant_12);
         auto sin_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(sin_gather, constant_13);
 
-        auto cos_slice =
-            std::make_shared<ov::op::v1::StridedSlice>(cos_convert, constant_11, constant_12, constant_13, std::vector<int64_t>{}, std::vector<int64_t>{});
+        auto cos_slice = std::make_shared<ov::op::v1::StridedSlice>(cos_convert, constant_11, constant_12, constant_13, std::vector<int64_t>{}, std::vector<int64_t>{});
         auto cos_gather = std::make_shared<ov::op::v8::Gather>(cos_slice, constant_11, constant_12);
         auto cos_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(cos_gather, constant_13);
 
@@ -744,11 +674,13 @@ static void test_IncreasePositionIdsLTXVideo(std::shared_ptr<ov::Model>& model,
         // Upstream with converts: Convert(f16→f32) before Multiply inputs, Convert on Add constant
         auto convert_mul_in = std::make_shared<ov::op::v0::Convert>(param_mul_in, ov::element::f32);
         auto mul_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 64}, {3.14f});
-        auto convert_mul_const = ov::util::get_constant_from_source(std::make_shared<ov::op::v0::Convert>(mul_const, ov::element::f32));
+        auto convert_mul_const = ov::util::get_constant_from_source(
+            std::make_shared<ov::op::v0::Convert>(mul_const, ov::element::f32));
         auto multiply = std::make_shared<ov::op::v1::Multiply>(convert_mul_in, convert_mul_const);
 
         auto add_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 64}, {1e-6f});
-        auto convert_add_const = ov::util::get_constant_from_source(std::make_shared<ov::op::v0::Convert>(add_const, ov::element::f32));
+        auto convert_add_const = ov::util::get_constant_from_source(
+            std::make_shared<ov::op::v0::Convert>(add_const, ov::element::f32));
         auto add = std::make_shared<ov::op::v1::Add>(multiply, convert_add_const);
 
         auto transpose_order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3}, {0, 2, 1});
@@ -804,9 +736,8 @@ TEST_F(TransformationTestsF, IncreasePositionIdsLTXVideo_T) {
 }
 
 TEST_F(TransformationTestsF, IncreasePositionIdsLTXVideo_F) {
-    manager.get_pass_config()->set_callback<IncreasePositionIdsPrecisionForLtxVideo>([](const std::shared_ptr<const ov::Node>&) {
-        return true;
-    });
+    manager.get_pass_config()->set_callback<IncreasePositionIdsPrecisionForLtxVideo>(
+        [](const std::shared_ptr<const ov::Node>&) { return true; });
     test_IncreasePositionIdsLTXVideo(model, model_ref, manager, comparator, false);
 }
 
@@ -862,10 +793,12 @@ static void test_IncreasePositionIdsLTXVideoGather(std::shared_ptr<ov::Model>& m
         // Upstream with f32 converts inserted by the pass
         auto convert_mul_in = std::make_shared<ov::op::v0::Convert>(param_mul_in, ov::element::f32);
         auto mul_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 64}, {3.14f});
-        auto convert_mul_const = ov::util::get_constant_from_source(std::make_shared<ov::op::v0::Convert>(mul_const, ov::element::f32));
+        auto convert_mul_const = ov::util::get_constant_from_source(
+            std::make_shared<ov::op::v0::Convert>(mul_const, ov::element::f32));
         auto multiply = std::make_shared<ov::op::v1::Multiply>(convert_mul_in, convert_mul_const);
         auto add_const = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 64}, {1e-6f});
-        auto convert_add_const = ov::util::get_constant_from_source(std::make_shared<ov::op::v0::Convert>(add_const, ov::element::f32));
+        auto convert_add_const = ov::util::get_constant_from_source(
+            std::make_shared<ov::op::v0::Convert>(add_const, ov::element::f32));
         auto add = std::make_shared<ov::op::v1::Add>(multiply, convert_add_const);
         auto transpose_order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3}, {0, 2, 1});
         auto transpose_up = std::make_shared<ov::op::v1::Transpose>(add, transpose_order);
@@ -905,9 +838,8 @@ TEST_F(TransformationTestsF, IncreasePositionIdsLTXVideoGather_T) {
 }
 
 TEST_F(TransformationTestsF, IncreasePositionIdsLTXVideoGather_F) {
-    manager.get_pass_config()->set_callback<IncreasePositionIdsPrecisionForLtxVideo>([](const std::shared_ptr<const ov::Node>&) {
-        return true;
-    });
+    manager.get_pass_config()->set_callback<IncreasePositionIdsPrecisionForLtxVideo>(
+        [](const std::shared_ptr<const ov::Node>&) { return true; });
     test_IncreasePositionIdsLTXVideoGather(model, model_ref, manager, comparator, false);
 }
 
@@ -926,7 +858,9 @@ struct LtxAngleTestModel {
     std::shared_ptr<ov::Node> rope;
 };
 
-LtxAngleTestModel make_ltx_angle_test_model(bool fp32_trig = false, bool gather_nd = false, bool original_fp32 = false) {
+LtxAngleTestModel make_ltx_angle_test_model(bool fp32_trig = false,
+                                          bool gather_nd = false,
+                                          bool original_fp32 = false) {
     LtxAngleTestModel graph;
     auto coordinates = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2});
     auto scale = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2});
@@ -976,7 +910,8 @@ LtxAngleTestModel make_ltx_angle_test_model(bool fp32_trig = false, bool gather_
     auto reshape = std::make_shared<ov::op::v1::Reshape>(transpose, shape, false);
     auto sin = std::make_shared<ov::op::v0::Sin>(reshape);
     auto cos = std::make_shared<ov::op::v0::Cos>(reshape);
-    const auto make_table_path = [&](const std::shared_ptr<ov::Node>& trig, std::shared_ptr<ov::Node>& consumer) -> std::shared_ptr<ov::Node> {
+    const auto make_table_path = [&](const std::shared_ptr<ov::Node>& trig,
+                                     std::shared_ptr<ov::Node>& consumer) -> std::shared_ptr<ov::Node> {
         if (!gather_nd) {
             auto indices = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1});
             auto table_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
@@ -1017,8 +952,9 @@ std::shared_ptr<ov::Node> find_ltx_fp32_node(const std::shared_ptr<ov::Model>& m
     return nullptr;
 }
 
-bool skip_ltx_test_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
-                                                   const CollectSinCosConstantsForPrecisionPreservation::ConstantSet& constants) {
+bool skip_ltx_test_constant_precision_preservation(
+    const std::shared_ptr<const ov::Node>& node,
+    const CollectSinCosConstantsForPrecisionPreservation::ConstantSet& constants) {
     const auto targets = node->get_output_target_inputs(0);
     const ov::Node* next_node = node.get();
     if (!targets.empty()) {
@@ -1033,20 +969,23 @@ bool skip_ltx_test_constant_precision_preservation(const std::shared_ptr<const o
     return !ov::is_type<ov::op::v0::MatMul>(next_node) && constants.count(node.get()) == 0;
 }
 
-std::shared_ptr<CollectSinCosConstantsForPrecisionPreservation::ConstantSet> run_ltx_constant_precision_passes(const std::shared_ptr<ov::Model>& model,
-                                                                                                               bool collect_constants = true) {
+std::shared_ptr<CollectSinCosConstantsForPrecisionPreservation::ConstantSet> run_ltx_constant_precision_passes(
+    const std::shared_ptr<ov::Model>& model,
+    bool collect_constants = true) {
     auto constants = std::make_shared<CollectSinCosConstantsForPrecisionPreservation::ConstantSet>();
     ov::pass::Manager manager;
     if (collect_constants) {
         manager.register_pass<CollectSinCosConstantsForPrecisionPreservation>(constants);
     }
     manager.register_pass<ov::pass::KeepConstantsPrecisionAndAddConverts>();
-    manager.get_pass_config()->set_callback<ov::pass::KeepConstantsPrecisionAndAddConverts>([constants](const std::shared_ptr<const ov::Node>& node) {
-        return skip_ltx_test_constant_precision_preservation(node, *constants);
-    });
+    manager.get_pass_config()->set_callback<ov::pass::KeepConstantsPrecisionAndAddConverts>(
+        [constants](const std::shared_ptr<const ov::Node>& node) {
+            return skip_ltx_test_constant_precision_preservation(node, *constants);
+        });
     manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
     manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
-    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}}, type_to_fuse_map{}, true, false, true);
+    manager.register_pass<ov::pass::ConvertPrecision>(
+        precisions_map{{ov::element::f32, ov::element::f16}}, type_to_fuse_map{}, true, false, true);
     manager.register_pass<ov::pass::ConstantFolding>();
     manager.run_passes(model);
     return constants;
@@ -1084,7 +1023,8 @@ void expect_ltx_angle_region_fp32(const LtxAngleTestModel& graph) {
 }
 
 ov::Tensor evaluate_ltx_angle(const LtxAngleTestModel& graph) {
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{get_ltx_angle(graph.sin_consumer)}, ov::ParameterVector{graph.coordinates, graph.scale});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{get_ltx_angle(graph.sin_consumer)},
+                                           ov::ParameterVector{graph.coordinates, graph.scale});
     ov::Tensor coordinates(ov::element::i64, ov::Shape{2});
     coordinates.data<int64_t>()[0] = 0;
     coordinates.data<int64_t>()[1] = 1;
@@ -1156,7 +1096,8 @@ TEST(IncreasePositionIdsLTXVideoCallbackTest, RemovesFP16RoundTripsFromAnglePath
         EXPECT_EQ(graph.model->get_results()[2]->input_value(0), graph.scatter->output(0));
         EXPECT_EQ(graph.model->get_results()[3]->input_value(0), graph.coefficient_downcast->output(0));
         EXPECT_EQ(graph.scatter->get_output_element_type(0), ov::element::f16);
-        EXPECT_EQ(graph.coefficient_downcast->get_output_element_type(0), config.fp32_trig ? ov::element::f32 : ov::element::f16);
+        EXPECT_EQ(graph.coefficient_downcast->get_output_element_type(0),
+                  config.fp32_trig ? ov::element::f32 : ov::element::f16);
         EXPECT_EQ(graph.model->get_results()[0]->input_value(0), graph.rope->output(0));
         EXPECT_TRUE(ov::is_type<ov::op::internal::RoPE>(graph.model->get_results()[1]->input_value(0).get_node()));
 
@@ -1191,7 +1132,8 @@ TEST(IncreasePositionIdsLTXVideoCallbackTest, CollectsAndPreservesOriginalConsta
         ASSERT_TRUE(ov::is_type<ov::op::v1::Add>(add));
         const auto multiply = add->input_value(0).get_node_shared_ptr();
         ASSERT_TRUE(ov::is_type<ov::op::v1::Multiply>(multiply));
-        for (const auto& entry : {std::make_pair(multiply->input_value(1), graph.coefficient), std::make_pair(add->input_value(1), graph.offset)}) {
+        for (const auto& entry : {std::make_pair(multiply->input_value(1), graph.coefficient),
+                                  std::make_pair(add->input_value(1), graph.offset)}) {
             const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(entry.first.get_node_shared_ptr());
             ASSERT_NE(convert, nullptr);
             EXPECT_EQ(convert->get_output_element_type(0), ov::element::f16);
@@ -1220,9 +1162,19 @@ TEST(IncreasePositionIdsLTXVideoCallbackTest, DoesNotCollectUnpairedSinCosUpstre
     auto input_high = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
     auto output_low = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {-1.0f});
     auto output_high = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
-    auto fake_quantize = std::make_shared<ov::op::v0::FakeQuantize>(input_f32, input_low, input_high, output_low, output_high, 256);
-    auto sin_input = std::make_shared<ov::op::v1::Add>(fake_quantize, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.25f}));
-    auto cos_input = std::make_shared<ov::op::v1::Multiply>(fake_quantize, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0f}));
+    auto fake_quantize = std::make_shared<ov::op::v0::FakeQuantize>(
+        input_f32,
+        input_low,
+        input_high,
+        output_low,
+        output_high,
+        256);
+    auto sin_input = std::make_shared<ov::op::v1::Add>(
+        fake_quantize,
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.25f}));
+    auto cos_input = std::make_shared<ov::op::v1::Multiply>(
+        fake_quantize,
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0f}));
     auto sin = std::make_shared<ov::op::v0::Sin>(sin_input);
     auto cos = std::make_shared<ov::op::v0::Cos>(cos_input);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{sin, cos}, ov::ParameterVector{input});
@@ -1290,202 +1242,172 @@ TEST(IncreasePositionIdsLTXVideoCallbackTest, RestoresOriginalFP32Angles) {
 
 TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionForQwen25VL) {
     {
-        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{3, -1, -1});
+        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ 3, -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(position_ids, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
         auto convert_2 = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
 
         auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(input_convert, ov::element::i32);
         auto gather_0 = std::make_shared<ov::op::v8::Gather>(shape_of,
-                                                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                                                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto concat = std::make_shared<ov::op::v0::Concat>(
-            ov::OutputVector{std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                             gather_0,
-                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
-                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})},
-            0);
-        auto broadcast = std::make_shared<ov::op::v3::Broadcast>(std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+                gather_0,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})}, 0);
+        auto broadcast = std::make_shared<ov::op::v3::Broadcast>(
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
         auto matmul = std::make_shared<ov::op::v0::MatMul>(broadcast, convert_2);
-        auto transpose =
-            std::make_shared<ov::op::v1::Transpose>(matmul,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int64_t>{0, 1, 3, 2}));
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(matmul,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int64_t>{0, 1, 3, 2}));
         auto concat_2 = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{transpose, transpose}, 3);
 
         auto cos = std::make_shared<ov::op::v0::Cos>(concat_2);
-        auto variadic_split_cos = std::make_shared<ov::op::v1::VariadicSplit>(
-            cos,
+        auto variadic_split_cos = std::make_shared<ov::op::v1::VariadicSplit>(cos,
             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{3}),
-            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{6}, std::vector<int64_t>{16, 24, 24, 16, 24, 24}));
-        auto gather_cos_0 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(0),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_1 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(1),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_2 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(2),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_3 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(3),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_4 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(4),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_5 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(5),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto concat_cos =
-            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gather_cos_0, gather_cos_1, gather_cos_2, gather_cos_3, gather_cos_4, gather_cos_5}, 2);
-        auto unsqueeze_cos =
-            std::make_shared<ov::op::v0::Unsqueeze>(concat_cos, std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{6}, std::vector<int64_t>{16,24,24,16,24,24}));
+        auto gather_cos_0 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(0),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_1 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(1),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_2 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(2),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_3 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(3),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_4 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(4),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_5 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(5),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto concat_cos = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            gather_cos_0, gather_cos_1, gather_cos_2, gather_cos_3, gather_cos_4, gather_cos_5}, 2);
+        auto unsqueeze_cos = std::make_shared<ov::op::v0::Unsqueeze>(concat_cos,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
 
         auto sin = std::make_shared<ov::op::v0::Sin>(concat_2);
-        auto variadic_split_sin = std::make_shared<ov::op::v1::VariadicSplit>(
-            sin,
+        auto variadic_split_sin = std::make_shared<ov::op::v1::VariadicSplit>(sin,
             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{3}),
-            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{6}, std::vector<int64_t>{16, 24, 24, 16, 24, 24}));
-        auto gather_sin_0 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(0),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_1 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(1),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_2 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(2),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_3 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(3),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_4 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(4),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_5 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(5),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto concat_sin =
-            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gather_sin_0, gather_sin_1, gather_sin_2, gather_sin_3, gather_sin_4, gather_sin_5}, 2);
-        auto unsqueeze_sin =
-            std::make_shared<ov::op::v0::Unsqueeze>(concat_sin, std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{6}, std::vector<int64_t>{16,24,24,16,24,24}));
+        auto gather_sin_0 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(0),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_1 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(1),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_2 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(2),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_3 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(3),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_4 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(4),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_5 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(5),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto concat_sin = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            gather_sin_0, gather_sin_1, gather_sin_2, gather_sin_3, gather_sin_4, gather_sin_5}, 2);
+        auto unsqueeze_sin = std::make_shared<ov::op::v0::Unsqueeze>(concat_sin,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
 
-        auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1, 28, 128});
-        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, unsqueeze_cos, unsqueeze_sin}, ov::op::internal::RoPE::Config());
+        auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1, 28, 128});
+        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, unsqueeze_cos, unsqueeze_sin},
+                ov::op::internal::RoPE::Config());
 
         model = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{position_ids, input_2});
         manager.register_pass<IncreasePositionIdsPrecision>();
     }
     {
-        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{3, -1, -1});
+        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ 3, -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(position_ids, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
         auto convert_2 = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f32);
 
         auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(input_convert, ov::element::i32);
         auto gather_0 = std::make_shared<ov::op::v8::Gather>(shape_of,
-                                                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                                                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto concat = std::make_shared<ov::op::v0::Concat>(
-            ov::OutputVector{std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                             gather_0,
-                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
-                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})},
-            0);
-        auto broadcast = std::make_shared<ov::op::v3::Broadcast>(std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+                gather_0,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})}, 0);
+        auto broadcast = std::make_shared<ov::op::v3::Broadcast>(
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
         auto broadcast_to_f32 = std::make_shared<ov::op::v0::Convert>(broadcast, ov::element::f32);
         auto matmul = std::make_shared<ov::op::v0::MatMul>(broadcast_to_f32, convert_2);
-        auto transpose =
-            std::make_shared<ov::op::v1::Transpose>(matmul,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int64_t>{0, 1, 3, 2}));
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(matmul,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int64_t>{0, 1, 3, 2}));
         auto concat_2 = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{transpose, transpose}, 3);
 
         auto cos = std::make_shared<ov::op::v0::Cos>(concat_2);
         auto cos_to_f16 = std::make_shared<ov::op::v0::Convert>(cos, ov::element::f16);
-        auto variadic_split_cos = std::make_shared<ov::op::v1::VariadicSplit>(
-            cos_to_f16,
+        auto variadic_split_cos = std::make_shared<ov::op::v1::VariadicSplit>(cos_to_f16,
             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{3}),
-            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{6}, std::vector<int64_t>{16, 24, 24, 16, 24, 24}));
-        auto gather_cos_0 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(0),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_1 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(1),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_2 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(2),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_3 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(3),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_4 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(4),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_cos_5 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(5),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto concat_cos =
-            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gather_cos_0, gather_cos_1, gather_cos_2, gather_cos_3, gather_cos_4, gather_cos_5}, 2);
-        auto unsqueeze_cos =
-            std::make_shared<ov::op::v0::Unsqueeze>(concat_cos, std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{6}, std::vector<int64_t>{16,24,24,16,24,24}));
+        auto gather_cos_0 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(0),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_1 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(1),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_2 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(2),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_3 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(3),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_4 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(4),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_cos_5 = std::make_shared<ov::op::v8::Gather>(variadic_split_cos->output(5),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto concat_cos = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            gather_cos_0, gather_cos_1, gather_cos_2, gather_cos_3, gather_cos_4, gather_cos_5}, 2);
+        auto unsqueeze_cos = std::make_shared<ov::op::v0::Unsqueeze>(concat_cos,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
 
         auto sin = std::make_shared<ov::op::v0::Sin>(concat_2);
         auto sin_to_f16 = std::make_shared<ov::op::v0::Convert>(sin, ov::element::f16);
-        auto variadic_split_sin = std::make_shared<ov::op::v1::VariadicSplit>(
-            sin_to_f16,
+        auto variadic_split_sin = std::make_shared<ov::op::v1::VariadicSplit>(sin_to_f16,
             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{3}),
-            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{6}, std::vector<int64_t>{16, 24, 24, 16, 24, 24}));
-        auto gather_sin_0 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(0),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_1 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(1),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_2 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(2),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_3 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(3),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_4 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(4),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto gather_sin_5 =
-            std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(5),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                 std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto concat_sin =
-            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gather_sin_0, gather_sin_1, gather_sin_2, gather_sin_3, gather_sin_4, gather_sin_5}, 2);
-        auto unsqueeze_sin =
-            std::make_shared<ov::op::v0::Unsqueeze>(concat_sin, std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{6}, std::vector<int64_t>{16,24,24,16,24,24}));
+        auto gather_sin_0 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(0),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_1 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(1),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_2 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(2),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_3 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(3),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_4 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(4),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto gather_sin_5 = std::make_shared<ov::op::v8::Gather>(variadic_split_sin->output(5),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto concat_sin = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            gather_sin_0, gather_sin_1, gather_sin_2, gather_sin_3, gather_sin_4, gather_sin_5}, 2);
+        auto unsqueeze_sin = std::make_shared<ov::op::v0::Unsqueeze>(concat_sin,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
 
-        auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1, 28, 128});
-        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, unsqueeze_cos, unsqueeze_sin}, ov::op::internal::RoPE::Config());
+        auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ -1, -1, 28, 128});
+        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, unsqueeze_cos, unsqueeze_sin},
+                    ov::op::internal::RoPE::Config());
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{position_ids, input_2});
     }
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
@@ -1503,19 +1425,20 @@ std::shared_ptr<ov::Model> build_qwen3vl_rope_model(InsertPreConvert&& insert_pr
     auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{3, -1});
     auto input_convert = std::make_shared<ov::op::v0::Convert>(position_ids, ov::element::i32);
     auto input_reshape = insert_pre_convert(input_convert);
-    auto convert_2 = std::make_shared<ov::op::v0::Convert>(input_reshape, is_ref ? ov::element::f32 : ov::element::f16);
+    auto convert_2 = std::make_shared<ov::op::v0::Convert>(input_reshape,
+                                                           is_ref ? ov::element::f32 : ov::element::f16);
 
     auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(input_convert, ov::element::i32);
     auto gather_0 = std::make_shared<ov::op::v8::Gather>(shape_of,
-                                                         std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                                                         std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-    auto concat =
-        std::make_shared<ov::op::v0::Concat>(ov::OutputVector{std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                                                              gather_0,
-                                                              std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
-                                                              std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})},
-                                             0);
-    auto broadcast = std::make_shared<ov::op::v3::Broadcast>(std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
+        std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+        std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+    auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+            gather_0,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})}, 0);
+    auto broadcast = std::make_shared<ov::op::v3::Broadcast>(
+        std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
 
     std::shared_ptr<ov::Node> matmul_lhs = broadcast;
     if (is_ref) {
@@ -1523,13 +1446,11 @@ std::shared_ptr<ov::Model> build_qwen3vl_rope_model(InsertPreConvert&& insert_pr
     }
     auto matmul = std::make_shared<ov::op::v0::MatMul>(matmul_lhs, convert_2);
 
-    auto reshape_transpose =
-        std::make_shared<ov::op::v1::Reshape>(matmul,
-                                              std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{3, -1, 1, 64}),
-                                              true);
+    auto reshape_transpose = std::make_shared<ov::op::v1::Reshape>(matmul,
+        std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{3, -1, 1, 64}), true);
     auto gather_ch0 = std::make_shared<ov::op::v8::Gather>(reshape_transpose,
-                                                           std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
-                                                           std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}),
+        std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
 
     auto concat_2 = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{gather_ch0, gather_ch0}, 2);
 
@@ -1539,17 +1460,14 @@ std::shared_ptr<ov::Model> build_qwen3vl_rope_model(InsertPreConvert&& insert_pr
         cos = std::make_shared<ov::op::v0::Convert>(cos, ov::element::f16);
         sin = std::make_shared<ov::op::v0::Convert>(sin, ov::element::f16);
     }
-    auto cos_unsqueeze =
-        std::make_shared<ov::op::v1::Reshape>(cos,
-                                              std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{-1, 1, 1, 128}),
-                                              true);
-    auto sin_unsqueeze =
-        std::make_shared<ov::op::v1::Reshape>(sin,
-                                              std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{-1, 1, 1, 128}),
-                                              true);
+    auto cos_unsqueeze = std::make_shared<ov::op::v1::Reshape>(cos,
+        std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{-1, 1, 1, 128}), true);
+    auto sin_unsqueeze = std::make_shared<ov::op::v1::Reshape>(sin,
+        std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{-1, 1, 1, 128}), true);
 
     auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 8, -1, 128});
-    auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, cos_unsqueeze, sin_unsqueeze}, ov::op::internal::RoPE::Config());
+    auto rope = std::make_shared<ov::op::internal::RoPE>(
+        ov::OutputVector{input_2, cos_unsqueeze, sin_unsqueeze}, ov::op::internal::RoPE::Config());
 
     return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{position_ids, input_2});
 }
@@ -1563,8 +1481,7 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionForQwen3VL) {
     auto insert_pre_convert = [](const std::shared_ptr<ov::Node>& input_convert) -> std::shared_ptr<ov::Node> {
         // Qwen3-VL uses Reshape instead of Unsqueeze
         return std::make_shared<ov::op::v1::Reshape>(input_convert,
-                                                     std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{3, -1, 1, 1}),
-                                                     true);
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{3, -1, 1, 1}), true);
     };
     model = build_qwen3vl_rope_model(insert_pre_convert, /*is_ref=*/false);
     manager.register_pass<IncreasePositionIdsPrecision>();
@@ -1576,17 +1493,15 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionForQwen35) {
     // Qwen3.5 pattern: identical to Qwen3-VL but with an extra Reshape + StridedSlice inserted
     // between Convert(i64->i32) and the pre-Convert(f16) Reshape.
     auto insert_pre_convert = [](const std::shared_ptr<ov::Node>& input_convert) -> std::shared_ptr<ov::Node> {
-        auto input_reshape_0 =
-            std::make_shared<ov::op::v1::Reshape>(input_convert,
-                                                  std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{3}, std::vector<int32_t>{4, -1, 1}),
-                                                  true);
+        auto input_reshape_0 = std::make_shared<ov::op::v1::Reshape>(input_convert,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{3}, std::vector<int32_t>{4, -1, 1}), true);
         auto begin = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
         auto end = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {0});
         auto stride = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1});
-        auto input_slice_0 = std::make_shared<ov::op::v1::StridedSlice>(input_reshape_0, begin, end, stride, std::vector<int64_t>{}, std::vector<int64_t>{});
+        auto input_slice_0 = std::make_shared<ov::op::v1::StridedSlice>(input_reshape_0, begin, end, stride,
+                                                                       std::vector<int64_t>{}, std::vector<int64_t>{});
         return std::make_shared<ov::op::v1::Reshape>(input_slice_0,
-                                                     std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{3, -1, 1, 1}),
-                                                     true);
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{3, -1, 1, 1}), true);
     };
     model = build_qwen3vl_rope_model(insert_pre_convert, /*is_ref=*/false);
     manager.register_pass<IncreasePositionIdsPrecision>();
@@ -1599,18 +1514,21 @@ TEST(IncreasePositionIdsPrecisionTest, DirectMatMulSinCos) {
     auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{1, 4});
     position_ids->set_friendly_name("position_ids");
     auto position_ids_i32 = std::make_shared<ov::op::v0::Convert>(position_ids, ov::element::i32);
-    auto position_ids_gather = std::make_shared<ov::op::v8::Gather>(position_ids_i32,
-                                                                    ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}),
-                                                                    ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}));
-    auto position_ids_unsqueeze =
-        std::make_shared<ov::op::v0::Unsqueeze>(position_ids_gather, ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {0}));
+    auto position_ids_gather = std::make_shared<ov::op::v8::Gather>(
+        position_ids_i32,
+        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}),
+        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}));
+    auto position_ids_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(
+        position_ids_gather,
+        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {0}));
     auto position_ids_f16 = std::make_shared<ov::op::v0::Convert>(position_ids_unsqueeze, ov::element::f16);
     auto frequencies = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{4, 4});
     auto matmul = std::make_shared<ov::op::v0::MatMul>(position_ids_f16, frequencies);
     auto sin = std::make_shared<ov::op::v0::Sin>(matmul);
     auto cos = std::make_shared<ov::op::v0::Cos>(matmul);
     auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(matmul, ov::element::i32);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{sin, cos, shape_of}, ov::ParameterVector{position_ids});
+    auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{sin, cos, shape_of}, ov::ParameterVector{position_ids});
 
     ov::pass::Manager manager;
     manager.register_pass<IncreasePositionIdsPrecisionForDirectMatMulSinCos>();
@@ -1623,9 +1541,11 @@ TEST(IncreasePositionIdsPrecisionTest, DirectMatMulSinCos) {
     EXPECT_EQ(cos->get_output_element_type(0), ov::element::f32);
     EXPECT_EQ(shape_of->get_output_element_type(0), ov::element::i32);
 
-    for (const auto& trig_node : {std::static_pointer_cast<ov::Node>(sin), std::static_pointer_cast<ov::Node>(cos)}) {
+    for (const auto& trig_node : {std::static_pointer_cast<ov::Node>(sin),
+                                  std::static_pointer_cast<ov::Node>(cos)}) {
         ASSERT_EQ(trig_node->get_users().size(), 1);
-        const auto restore_precision = ov::as_type_ptr<ov::op::v0::Convert>(trig_node->get_users().front());
+        const auto restore_precision =
+            ov::as_type_ptr<ov::op::v0::Convert>(trig_node->get_users().front());
         ASSERT_NE(restore_precision, nullptr);
         EXPECT_EQ(restore_precision->get_output_element_type(0), ov::element::f16);
     }
@@ -1685,7 +1605,8 @@ TEST(IncreasePositionIdsPrecisionTest, DirectMatMulSinCosPreservesSharedConvertC
     auto sin = std::make_shared<ov::op::v0::Sin>(matmul);
     auto cos = std::make_shared<ov::op::v0::Cos>(matmul);
     auto unrelated = std::make_shared<ov::op::v0::Result>(position_ids_f16);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{sin, cos, unrelated}, ov::ParameterVector{position_ids});
+    auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{sin, cos, unrelated}, ov::ParameterVector{position_ids});
 
     ov::pass::Manager manager;
     manager.register_pass<IncreasePositionIdsPrecisionForDirectMatMulSinCos>();
@@ -1706,7 +1627,8 @@ TEST(IncreasePositionIdsPrecisionTest, DirectMatMulSinCosIgnoresExtraMatMulConsu
     auto sin = std::make_shared<ov::op::v0::Sin>(matmul);
     auto cos = std::make_shared<ov::op::v0::Cos>(matmul);
     auto unrelated = std::make_shared<ov::op::v0::Result>(matmul);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{sin, cos, unrelated}, ov::ParameterVector{position_ids});
+    auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{sin, cos, unrelated}, ov::ParameterVector{position_ids});
 
     ov::pass::Manager manager;
     manager.register_pass<IncreasePositionIdsPrecisionForDirectMatMulSinCos>();
@@ -1720,72 +1642,69 @@ TEST(IncreasePositionIdsPrecisionTest, DirectMatMulSinCosIgnoresExtraMatMulConsu
 
 TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionForGPTOSS) {
     {
-        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{3, -1, -1});
+        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ 3, -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(position_ids, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
         auto convert_2 = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f16);
 
         auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(input_convert, ov::element::i32);
         auto gather_0 = std::make_shared<ov::op::v8::Gather>(shape_of,
-                                                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                                                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto concat = std::make_shared<ov::op::v0::Concat>(
-            ov::OutputVector{std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                             gather_0,
-                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
-                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})},
-            0);
-        auto broadcast = std::make_shared<ov::op::v3::Broadcast>(std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+                gather_0,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})}, 0);
+        auto broadcast = std::make_shared<ov::op::v3::Broadcast>(
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
         auto matmul = std::make_shared<ov::op::v0::MatMul>(broadcast, convert_2);
-        auto transpose =
-            std::make_shared<ov::op::v1::Transpose>(matmul,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int64_t>{0, 1, 3, 2}));
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(matmul,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int64_t>{0, 1, 3, 2}));
 
         auto cos = std::make_shared<ov::op::v0::Cos>(transpose);
         auto sin = std::make_shared<ov::op::v0::Sin>(transpose);
 
-        auto mul_cos_scale = std::make_shared<ov::op::v1::Multiply>(cos, std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1}));
-        auto unsqueeze_cos =
-            std::make_shared<ov::op::v0::Unsqueeze>(mul_cos_scale,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<int64_t>{0}));
+        auto mul_cos_scale = std::make_shared<ov::op::v1::Multiply>(cos,
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1}));
+        auto unsqueeze_cos = std::make_shared<ov::op::v0::Unsqueeze>(mul_cos_scale,
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<int64_t>{0}));
 
-        auto mul_sin_scale = std::make_shared<ov::op::v1::Multiply>(sin, std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1}));
-        auto unsqueeze_sin =
-            std::make_shared<ov::op::v0::Unsqueeze>(mul_sin_scale,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<int64_t>{0}));
+        auto mul_sin_scale = std::make_shared<ov::op::v1::Multiply>(sin,
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1}));
+        auto unsqueeze_sin = std::make_shared<ov::op::v0::Unsqueeze>(mul_sin_scale,
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<int64_t>{0}));
 
-        auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 28, 128});
-        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, unsqueeze_cos, unsqueeze_sin}, ov::op::internal::RoPE::Config());
+        auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{ -1, -1, 28, 128});
+        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, unsqueeze_cos, unsqueeze_sin},
+                ov::op::internal::RoPE::Config());
 
         model = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{position_ids, input_2});
         manager.register_pass<IncreasePositionIdsPrecisionForGPTOSS>();
     }
     {
-        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{3, -1, -1});
+        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{ 3, -1, -1 });
         auto input_convert = std::make_shared<ov::op::v0::Convert>(position_ids, ov::element::i32);
-        auto input_unsqueeze =
-            std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto input_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(input_convert,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
         auto convert_2 = std::make_shared<ov::op::v0::Convert>(input_unsqueeze, ov::element::f32);
 
         auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(input_convert, ov::element::i32);
         auto gather_0 = std::make_shared<ov::op::v8::Gather>(shape_of,
-                                                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                                                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
-        auto concat = std::make_shared<ov::op::v0::Concat>(
-            ov::OutputVector{std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
-                             gather_0,
-                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
-                             std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})},
-            0);
-        auto broadcast = std::make_shared<ov::op::v3::Broadcast>(std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{}, std::vector<int64_t>{0}));
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1}),
+                gather_0,
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{64}),
+                std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int64_t>{1})}, 0);
+        auto broadcast = std::make_shared<ov::op::v3::Broadcast>(
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, 64, 1}), concat);
         auto convert_broadcast = std::make_shared<ov::op::v0::Convert>(broadcast, ov::element::f32);
         auto matmul = std::make_shared<ov::op::v0::MatMul>(convert_broadcast, convert_2);
-        auto transpose =
-            std::make_shared<ov::op::v1::Transpose>(matmul,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int64_t>{0, 1, 3, 2}));
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(matmul,
+            std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int64_t>{0, 1, 3, 2}));
 
         auto cos = std::make_shared<ov::op::v0::Cos>(transpose);
         auto sin = std::make_shared<ov::op::v0::Sin>(transpose);
@@ -1793,19 +1712,18 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionForGPTOSS) {
         auto mul_cos_scale = std::make_shared<ov::op::v1::Multiply>(
             std::make_shared<ov::op::v0::Convert>(cos, ov::element::f32),
             std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1}), ov::element::f32));
-        auto unsqueeze_cos =
-            std::make_shared<ov::op::v0::Unsqueeze>(mul_cos_scale,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<int64_t>{0}));
+        auto unsqueeze_cos = std::make_shared<ov::op::v0::Unsqueeze>(mul_cos_scale,
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<int64_t>{0}));
 
         auto mul_sin_scale = std::make_shared<ov::op::v1::Multiply>(
             std::make_shared<ov::op::v0::Convert>(sin, ov::element::f32),
             std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1}), ov::element::f32));
-        auto unsqueeze_sin =
-            std::make_shared<ov::op::v0::Unsqueeze>(mul_sin_scale,
-                                                    std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<int64_t>{0}));
+        auto unsqueeze_sin = std::make_shared<ov::op::v0::Unsqueeze>(mul_sin_scale,
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<int64_t>{0}));
 
-        auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 28, 128});
-        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, unsqueeze_cos, unsqueeze_sin}, ov::op::internal::RoPE::Config());
+        auto input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{ -1, -1, 28, 128});
+        auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{input_2, unsqueeze_cos, unsqueeze_sin},
+                ov::op::internal::RoPE::Config());
 
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{position_ids, input_2});
     }
@@ -1905,22 +1823,28 @@ TEST(IncreasePrecisionTest, IncreaseRMSInputPrecisionForQwenVLMerger) {
     manager.run_passes(test_model);
 
     // Verify: after transformation, down_proj inputs should be f32 (via Convert nodes)
-    EXPECT_EQ(down_proj->get_input_element_type(0), ov::element::f32) << "down_proj input 0 should be f32 after transformation";
-    EXPECT_EQ(down_proj->get_input_element_type(1), ov::element::f32) << "down_proj input 1 should be f32 after transformation";
+    EXPECT_EQ(down_proj->get_input_element_type(0), ov::element::f32)
+        << "down_proj input 0 should be f32 after transformation";
+    EXPECT_EQ(down_proj->get_input_element_type(1), ov::element::f32)
+        << "down_proj input 1 should be f32 after transformation";
 
     // Verify: rms_m output should be f32 (Convert f32->f16 is added after)
-    EXPECT_EQ(rms_m->get_output_element_type(0), ov::element::f32) << "rms_m output should be f32 after transformation";
+    EXPECT_EQ(rms_m->get_output_element_type(0), ov::element::f32)
+        << "rms_m output should be f32 after transformation";
 
     // Verify: Convert nodes are inserted before down_proj inputs
     auto down_proj_input0 = down_proj->get_input_node_shared_ptr(0);
     auto down_proj_input1 = down_proj->get_input_node_shared_ptr(1);
-    EXPECT_TRUE(ov::as_type_ptr<ov::op::v0::Convert>(down_proj_input0) != nullptr) << "down_proj input 0 should come from Convert node";
-    EXPECT_TRUE(ov::as_type_ptr<ov::op::v0::Convert>(down_proj_input1) != nullptr) << "down_proj input 1 should come from Convert node";
+    EXPECT_TRUE(ov::as_type_ptr<ov::op::v0::Convert>(down_proj_input0) != nullptr)
+        << "down_proj input 0 should come from Convert node";
+    EXPECT_TRUE(ov::as_type_ptr<ov::op::v0::Convert>(down_proj_input1) != nullptr)
+        << "down_proj input 1 should come from Convert node";
 
     // Verify: Convert node is inserted after rms_m output
     EXPECT_EQ(rms_m->get_users().size(), 1u);
     auto rms_user = rms_m->get_users()[0];
-    EXPECT_TRUE(ov::as_type_ptr<ov::op::v0::Convert>(rms_user) != nullptr) << "rms_m output should feed into Convert node";
+    EXPECT_TRUE(ov::as_type_ptr<ov::op::v0::Convert>(rms_user) != nullptr)
+        << "rms_m output should feed into Convert node";
 }
 
 // Gemma4 pattern (latest): MatMul(f16) -> Reshape(transpose) -> Concat -> Sin/Cos -> Reshape(unsqueeze) -> RoPE(f16 cos/sin)
@@ -1928,9 +1852,12 @@ TEST(IncreasePrecisionTest, IncreaseRMSInputPrecisionForQwenVLMerger) {
 TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionForGemma4) {
     // Builds one RoPE branch on top of the shared position_ids Convert.
     // theta_idx only makes the frequency constants of the two branches distinct.
-    auto make_rope_branch = [](const ov::Output<ov::Node>& pos_ids_fp, const ov::Output<ov::Node>& rope_input, int theta_idx, bool promoted) {
-        auto freq_const =
-            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 128, 1}, std::vector<float>(128, static_cast<float>(theta_idx + 1)));
+    auto make_rope_branch = [](const ov::Output<ov::Node>& pos_ids_fp,
+                               const ov::Output<ov::Node>& rope_input,
+                               int theta_idx,
+                               bool promoted) {
+        auto freq_const = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 128, 1},
+                                                                 std::vector<float>(128, static_cast<float>(theta_idx + 1)));
         auto shape_const = std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{3}, std::vector<int32_t>{1, 128, 1});
         ov::Output<ov::Node> matmul_lhs = std::make_shared<ov::op::v3::Broadcast>(freq_const, shape_const);
         if (promoted)
@@ -1957,7 +1884,8 @@ TEST_F(TransformationTestsF, IncreasePositionIdsPrecisionForGemma4) {
         auto reshape_sin_const = std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{-1, 1, 1, 256});
         auto sin_reshape = std::make_shared<ov::op::v1::Reshape>(sin, reshape_sin_const, false);
 
-        return std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{rope_input, cos_reshape, sin_reshape}, ov::op::internal::RoPE::Config());
+        return std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{rope_input, cos_reshape, sin_reshape},
+                                                        ov::op::internal::RoPE::Config());
     };
 
     {
