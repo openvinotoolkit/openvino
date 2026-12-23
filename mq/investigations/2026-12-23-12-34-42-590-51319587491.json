@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-12-34-42-590-51319587491",
+  "timestamp": "2026-12-23T12:34:42Z",
+  "run_id": "51319587491",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51319587491",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41371",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41371",
+  "author": "tiger100256-hu",
+  "category": "Network",
+  "title": "GGUF Hugging Face model download times out at hf-proxy (requests ReadTimeout, read timeout=10)",
+  "signature": "requests exceptions readtimeout read timed out read timeout 10|Network",
+  "signature_hash": "fc3032f119de8ed6",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "GGUF Models tests / GGUF Models tests",
+      "conclusion": "failure",
+      "symptom": "Step GGUF Models Tests from Hugging Face failed: 1 failed, 27 passed; Spark-X2.5-1.7B-Q4_K_M.gguf download hit a 10 s read timeout at hf-proxy"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregator step Check status of all jobs exits 1 because the GGUF job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/model_hub_tests/gguf/test_gguf.py::TestGGUF::test_gguf_precommit[CPU-spark2_5-XHToken/Spark-X2.5-1.7B-GGUF-Spark-X2.5-1.7B-Q4_K_M.gguf-None-None] FAILED [ 60%]",
+    "E           urllib3.exceptions.ReadTimeoutError: HTTPConnectionPool(host='hf-proxy.hf-proxy.svc.cluster.local', port=80): Read timed out. (read timeout=10)",
+    "E           requests.exceptions.ReadTimeout: (ReadTimeoutError(\"HTTPConnectionPool(host='hf-proxy.hf-proxy.svc.cluster.local', port=80): Read timed out. (read timeout=10)\"), '(Request ID: 44bc4590-c502-4b99-98ae-d4686841c9c7)')",
+    "retries = Retry(total=0, connect=None, read=False, redirect=None, status=None)",
+    "=========== 1 failed, 27 passed, 71 deselected in 495.47s (0:08:15) ============",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The test test_gguf_precommit for Spark-X2.5-1.7B-Q4_K_M.gguf downloads the model through the Hugging Face proxy hf-proxy.hf-proxy.svc.cluster.local. The HEAD request succeeded, but the following GET did not receive response data within the 10 s read timeout. urllib3 raised ReadTimeoutError and requests re-raised it as ReadTimeout. The client was configured with Retry total=0 and read=False, so the transient read timeout was not retried and failed the test. Only this one test failed; the other 27 GGUF tests, including other Hugging Face downloads through the same proxy, passed. The ci/gha_overall_status failure is only the aggregator reporting the GGUF job. The PR changes only src/plugins/intel_cpu/src/nodes/transpose.cpp, which the GGUF model-hub download path does not exercise, so the PR is not the cause.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Rerun the failed jobs (remediation requested through remediate_transient_failure; PR 41371 is in the merge queue).",
+    "Infrastructure: check hf-proxy latency and timeouts in namespace hf-proxy (hf-proxy.hf-proxy.svc.cluster.local) for aks-linux-8-cores-32gb runners around 11:59 to 12:08 UTC on 2026-12-23.",
+    "Test fixture: add bounded retries with backoff to the Hugging Face download path used by install/tests/model_hub_tests/gguf, or raise the download timeout for that fixture. Confirm the exact helper before editing.",
+    "After review, consider proposing Read timed out. (read timeout=10) as a rerun pattern for transient network failures."
+  ],
+  "prevention_strategies": "Retry Hugging Face downloads with backoff in the model-hub test fixtures so a single read timeout does not fail a precommit test. Monitor hf-proxy health and latency for the aks runners.",
+  "historical_context": "No prior record has this exact signature, so this is occurrence 1. Related but distinct signatures: c9dd49d940f173b2 (httpx ReadTimeout downloading TinyLlama from Hugging Face, 2026-12-14, count 1); d42d9f4384f2b5a0 (hf-proxy LocalEntryNotFoundError, count 2); 77096fab85d0c146 (Hugging Face 429 Too Many Requests, count 3); 197368415f8ae13d (JS API tests request timed out downloading from raw.githubusercontent.com, count 4)."
+}

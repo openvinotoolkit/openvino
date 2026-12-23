@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "requests exceptions readtimeout read timed out read timeout 10|Network",
+  "signature_hash": "fc3032f119de8ed6",
+  "title": "GGUF Hugging Face model download times out at hf-proxy (requests ReadTimeout, read timeout=10)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-23T12:34:42Z",
+  "last_seen": "2026-12-23T12:34:42Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51319587491"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41371"
+  ],
+  "recent_timestamps": [
+    "2026-12-23T12:34:42Z"
+  ],
+  "rerun_search_string": "Read timed out. (read timeout=10)"
+}

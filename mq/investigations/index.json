@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 715,
+  "total": 716,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7740,6 +7740,17 @@
       "category": "Flaky Test",
       "signature_hash": "888e75100389da06",
       "pr_number": "41374"
+    },
+    {
+      "investigation_id": "2026-12-23-12-34-42-590-51319587491",
+      "run_id": "51319587491",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51319587491",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-23T12:34:42Z",
+      "title": "GGUF Hugging Face model download times out at hf-proxy (requests ReadTimeout, read timeout=10)",
+      "category": "Network",
+      "signature_hash": "fc3032f119de8ed6",
+      "pr_number": "41371"
     }
   ]
 }
