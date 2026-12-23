@@ -12,6 +12,7 @@
 
 #include <string>
 #include <map>
+#include <unordered_set>
 #include <vector>
 #include <memory>
 #include <atomic>
@@ -138,6 +139,18 @@ private:
     std::unordered_map<size_t, TensorWrapper> m_plugin_inputs;
     std::unordered_map<size_t, TensorWrapper> m_plugin_outputs;
 
+    // Remote inputs bound by the previous enqueue: prepare_input() is skipped while the user tensor, its shape, its
+    // buffer (set_shape() may reallocate it) and the network's input memory stay the same. The memories are held weakly, so
+    // a buffer the tensor or the network gave up is released
+    struct BoundRemoteInput {
+        std::shared_ptr<RemoteTensorImpl> user_tensor;
+        std::weak_ptr<cldnn::memory> user_memory;
+        std::weak_ptr<cldnn::memory> memory;
+        // A smaller set_shape() keeps the buffer, so only the shape tells a reshaped tensor of a dynamic port
+        ov::Shape shape;
+    };
+    std::unordered_map<size_t, BoundRemoteInput> m_bound_remote_inputs;
+
     std::unordered_map<size_t, ov::Output<const ov::Node>> m_input_ports_map;
     std::unordered_map<size_t, ov::Output<const ov::Node>> m_output_ports_map;
 
@@ -145,6 +158,8 @@ private:
 
     std::map<cldnn::primitive_id, cldnn::network_output> m_internal_outputs;
     VariablesMap m_variables;
+    /// beam_idx inputs that must be the identity (KV caches read without their beam table), checked on enqueue
+    std::unordered_set<cldnn::primitive_id> m_identity_beam_idx_inputs;
 
     std::shared_ptr<Graph> m_graph;
     RemoteContextImpl::Ptr m_context = nullptr;

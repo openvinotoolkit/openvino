@@ -217,6 +217,20 @@ TEST(layout_test, to_short_string_contains_padding_details) {
     EXPECT_NE(str.find(":pad_u[5,6,7,8]"), std::string::npos);
 }
 
+TEST(layout_test, get_tensor_of_dynamic_rank_is_all_ones) {
+    const auto l = layout{ov::PartialShape::dynamic(), data_types::f32, format::bfyx};
+    const auto expected = layout{ov::PartialShape{1, 1, 1, 1}, data_types::f32, format::bfyx}.get_tensor();
+
+    EXPECT_EQ(l.get_tensor(), expected);
+}
+
+TEST(layout_test, get_tensor_of_bounded_dynamic_shape_uses_upper_bounds) {
+    const auto l = layout{ov::PartialShape{{1, 8}, 2, {3, 5}}, data_types::f32, format::bfyx};
+    const auto expected = layout{ov::PartialShape{8, 2, 5, 1}, data_types::f32, format::bfyx}.get_tensor();
+
+    EXPECT_EQ(l.get_tensor(), expected);
+}
+
 TEST_P(layout_cmp_test, basic) {
     auto p = GetParam();
 
@@ -397,6 +411,18 @@ INSTANTIATE_TEST_SUITE_P(smoke, layout_convert_test,
         {format::g_os_zyx_is_osv32_isv32, ov::PartialShape{1, 2, 3, 4, 5, 6}, false},
         {format::g_is_os_zyx_isv16_osv16, ov::PartialShape{1, 2, 3, 4, 5, 6}, false},
     }));
+
+TEST(weights_tensor_transform_test, ungrouped_5d_to_4d_folds_z_into_ifm) {
+    auto src = convert_weights_tensor(layout(ov::PartialShape{32, 4, 3, 2, 2}, data_types::f16, format::oizyx), false);
+    auto dst = src.TransformIgnorePadding(kernel_selector::weights_layout::os_iyx_osv16, src.GetDType(), 1, false);
+
+    EXPECT_EQ(dst.GetLayout(), kernel_selector::weights_layout::os_iyx_osv16);
+    EXPECT_EQ(dst.OFM().v, 32u);
+    EXPECT_EQ(dst.IFM().v, 4u * 3u);
+    EXPECT_EQ(dst.Y().v, 2u);
+    EXPECT_EQ(dst.X().v, 2u);
+    EXPECT_EQ(dst.LogicalSize(), src.LogicalSize());
+}
 
 struct custom_layout_test_params {
     ov::PartialShape shape;

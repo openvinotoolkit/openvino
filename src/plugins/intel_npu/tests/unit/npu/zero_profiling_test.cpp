@@ -16,7 +16,7 @@
 namespace {
 
 ov::ProfilingInfo makeProfilingInfo(const std::string& name) {
-    ov::ProfilingInfo info;
+    ov::ProfilingInfo info{};
     info.node_name = name;
     return info;
 }
@@ -40,6 +40,10 @@ public:
             OPENVINO_THROW("synthetic graph decoder failure");
         }
         return graphStatistics;
+    }
+
+    uint64_t export_main_blob(const ov::runtime::hsm::SectionSink& sink) const override {
+        OPENVINO_NOT_IMPLEMENTED;
     }
 
     bool decoderAvailable = true;

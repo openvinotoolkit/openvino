@@ -17,6 +17,9 @@ namespace {
 
 constexpr size_t cSimpleMemCopyOpDivider = 4UL;
 constexpr size_t c3DTransposeBufHeight = 4UL;
+// The shape-agnostic kernel does not know F and Y at compile time. With x == 1 it uses this tile and handles F and Y
+// that are not multiples of it; with x > 1 (memory copy along X) only X, which must be static, sets the block size.
+constexpr size_t cShapeAgnosticTileSize = 16UL;
 
 size_t GetDivisor(const size_t input_size) {
     for (size_t d : {16, 8, 4, 2}) {
@@ -41,6 +44,9 @@ size_t GetFeatureBlockSize(const permute_params& params) {
 }
 
 size_t GetTileHeight(const permute_params& params) {
+    if (params.is_shape_agnostic) {
+        return params.inputs[0].X().v == 1 ? cShapeAgnosticTileSize : GetDivisor(params.inputs[0].X().v);
+    }
     size_t min_divisor{};
     if (params.inputs[0].X().v == 1) {
         min_divisor = std::min(GetDivisor(params.inputs[0].Feature().v), GetDivisor(params.inputs[0].Y().v));
@@ -81,13 +87,41 @@ size_t GetTileWidth(const permute_params& params) {
     }
 
     if (params.inputs[0].X().v == 1) {
-        return std::min(params.inputs[0].Y().v, min_divisor);
+        return params.is_shape_agnostic ? min_divisor : std::min(params.inputs[0].Y().v, min_divisor);
     }
     return std::min(GetDivisor(params.inputs[0].X().v), min_divisor);
 }
 
 size_t GetTileSize(const permute_params& params) {
     return std::min(GetTileHeight(params), GetTileWidth(params));
+}
+
+// Condition, in terms of the output indices b, f, y and x of one vector, under which FUSED_OPS_VEC may load the fused
+// inputs. It loads VEC_SIZE elements of every input along the vector axis through a vector pointer, so they have to be
+// contiguous and the first one has to be aligned to the vector. Which input is padded or offset (for example the output
+// of an in-place crop) is known only at run time, so the kernel checks the addresses of the first and the last element
+// and loads element by element when they do not fit. An input with extent 1 along the vector axis is read as a scalar.
+std::string GetFusedVecLoadCondition(const permute_params& params, Tensor::DataChannelName vec_axis) {
+    const bool is_y = vec_axis == Tensor::DataChannelName::Y;
+    std::string condition = "1";
+    for (const auto& fused_op : params.fused_ops) {
+        const FusedOpsCodeGenerator generator(fused_op);
+        for (size_t input_id = 0; input_id < fused_op.tensors.size(); ++input_id) {
+            const auto& tensor = fused_op.tensors[input_id];
+            if ((is_y ? tensor.Y() : tensor.X()).v == 1) {
+                continue;
+            }
+            std::vector<std::string> first_idx = {"(b)", "(f)", "(y)", "(x)"};
+            std::vector<std::string> last_idx = first_idx;
+            auto& vec_idx = last_idx[is_y ? 2 : 3];
+            vec_idx = "((" + vec_idx + ") + VEC_SIZE - 1)";
+            const auto first = generator.GetIdx(input_id, FusedOpsCodeGenerator::idx_desc(first_idx, tensor), true);
+            const auto last = generator.GetIdx(input_id, FusedOpsCodeGenerator::idx_desc(last_idx, tensor), true);
+            // The index macros expand to an unparenthesized sum, so the operands of % and - need parentheses.
+            condition += " && ((" + first + ") % VEC_SIZE == 0) && ((" + last + ") - (" + first + ") == VEC_SIZE - 1)";
+        }
+    }
+    return "(" + condition + ")";
 }
 
 }  // namespace
@@ -120,6 +154,7 @@ ParamsKey PermuteKernel_f_y_axes::GetSupportedKey() const {
     k.EnableTensorOffset();
     k.EnableTensorPitches();
     k.EnableBatching();
+    k.EnableDynamicShapesSupport();
     return k;
 }
 
@@ -163,6 +198,9 @@ JitConstants PermuteKernel_f_y_axes::GetJitConstants(const permute_params& param
         const FusedOpsConfiguration conf_vec = {"_VEC", original_output_order, "res", params.inputs[0].GetDType(), vector_size, LoadType::LT_UNALIGNED, \
                                                 BoundaryCheck::ENABLED, IndexType::TENSOR_COORD, channel};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf_scalar, conf_vec}));
+        if (params.is_shape_agnostic) {
+            jit.AddConstant(MakeJitConstant("CAN_LOAD_FUSED_VEC(b, f, y, x)", GetFusedVecLoadCondition(params, channel)));
+        }
     }
     return jit;
 }
@@ -172,7 +210,11 @@ static inline std::vector<size_t> GetGWS(const permute_params& params) {
     std::vector<size_t> gws;
     auto block_size = IsSimpleMemCopyOperation(params) ? GetTileWidth(params) : GetTileSize(params);
     if (params.inputs[0].X().v == 1) {
-        gws = {in.X().v, in.Y().v / block_size, (in.Batch().v * in.Feature().v)};
+        if (params.is_shape_agnostic) {
+            gws = {in.X().v, CeilDiv(in.Y().v, block_size), in.Batch().v * Align(in.Feature().v, block_size)};
+        } else {
+            gws = {in.X().v, in.Y().v / block_size, (in.Batch().v * in.Feature().v)};
+        }
     } else {
         if (Is3DTranspose(params)) {
             gws = {in.X().v / block_size, in.Y().v / GetFeatureBlockSize(params), (in.Batch().v * in.Feature().v)};
@@ -185,6 +227,10 @@ static inline std::vector<size_t> GetGWS(const permute_params& params) {
 
 CommonDispatchData PermuteKernel_f_y_axes::SetDefault(const permute_params& params) const {
     CommonDispatchData dispatchData;
+    if (params.has_dynamic_tensors()) {
+        // The shape-agnostic kernel gets its dispatch data from the runtime shapes (update_dispatch_data_func).
+        return dispatchData;
+    }
     dispatchData.gws = GetGWS(params);
     if (IsSimpleMemCopyOperation(params)) {
         auto in_layout = params.inputs[0].GetLayout();
@@ -223,6 +269,40 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
     const auto in_layout = in.GetLayout();
     const auto& out = params.outputs[0];
     const auto& out_layout = out.GetLayout();
+
+    if (params.is_shape_agnostic) {
+        // Planar layout only. X must be static: it selects the tile transpose (x == 1) or the copy along X (x > 1).
+        if (in_layout != DataLayout::bfyx || out_layout != DataLayout::bfyx || in.X().is_dynamic) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        if (in.X().v > 1 && GetDivisor(in.X().v) == 1) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        if (!is_swapping_f_with_y(params.order)) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        // With x == 1 the tile reads and writes VEC_SIZE contiguous Y elements, which X padding would break.
+        const auto has_x_padding = [](const DataTensor& t) {
+            return t.X().pad.is_dynamic || t.X().pad.Total() != 0;
+        };
+        if (in.X().v == 1 && (has_x_padding(in) || has_x_padding(out))) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        // FUSED_OPS_VEC loads VEC_SIZE elements of every fused input along the vector axis (Y with x == 1, X
+        // otherwise). An input that is dynamic along it can have extent 1 at run time and has to broadcast, so
+        // another kernel must serve it. Padding of an input is not checked here: the kernel looks at the actual
+        // addresses at run time (CAN_LOAD_FUSED_VEC), because an input such as the output of an in-place crop has
+        // padding that is known only then.
+        const bool vec_axis_is_y = in.X().v == 1;
+        for (const auto& fused_op : params.fused_ops) {
+            for (const auto& tensor : fused_op.tensors) {
+                if ((vec_axis_is_y ? tensor.Y() : tensor.X()).is_dynamic) {
+                    DO_NOT_USE_THIS_KERNEL(p.layerID);
+                }
+            }
+        }
+        return true;
+    }
 
     const auto feature_div = GetDivisor(in.Feature().v);
     const auto y_div = GetDivisor(in.Y().v);

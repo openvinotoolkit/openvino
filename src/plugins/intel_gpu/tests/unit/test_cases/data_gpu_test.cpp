@@ -11,6 +11,9 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
+#include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/rnn.hpp>
 
 #include <cstddef>
 
@@ -137,7 +140,7 @@ TEST(data_gpu, transfer_memory_padding_mismatch_forced) {
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
 
-    auto prog = std::make_shared<program>(engine, topology, config, nullptr, nullptr, false, false, false);
+    auto prog = program::build_program(engine, topology, config, nullptr, nullptr, false, false, false);
 
     auto& data_node = prog->get_node("const_data");
     padding node_padding;
@@ -169,3 +172,135 @@ TEST(data_gpu, transfer_memory_padding_mismatch_forced) {
     }
     ASSERT_FALSE(exception_thrown) << "Padding fix failed! Exception: " << exception_msg;
 }
+
+TEST(data_gpu, transfer_memory_keeps_shape_infer_constant_lockable) {
+    auto& engine = get_test_engine();
+    if (!engine.keeps_constants_in_device_memory()) {
+        GTEST_SKIP() << "Constants are not kept in usm_device memory on this device";
+    }
+
+    // CreateConstantOp allocates constants in usm_device on such devices, including a Reshape pattern
+    // that shape inference reads on the host.
+    auto pattern_layout = layout{ov::PartialShape{2}, data_types::i64, format::bfyx};
+    auto pattern_mem = engine.allocate_memory(pattern_layout, allocation_type::usm_device, false);
+    std::vector<int64_t> pattern = {-1, 4};
+    pattern_mem->copy_from(get_test_stream(), pattern.data(), true);
+
+    auto in_layout = layout{ov::PartialShape::dynamic(2), data_types::f32, format::bfyx};
+    topology topology(input_layout("input", in_layout),
+                      data("pattern", pattern_mem),
+                      reshape("reshape", input_info("input"), input_info("pattern"), false, ov::PartialShape::dynamic(2)),
+                      activation("relu", input_info("reshape"), activation_func::relu));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    ASSERT_NE(network.get_primitive("pattern")->output_memory().get_allocation_type(), allocation_type::usm_device);
+
+    auto input_mem = engine.allocate_memory(layout{ov::PartialShape{2, 6}, data_types::f32, format::bfyx});
+    std::vector<float> input = {1.f, -2.f, 3.f, -4.f, 5.f, -6.f, 7.f, -8.f, 9.f, -10.f, 11.f, -12.f};
+    set_values(input_mem, input);
+    network.set_input_data("input", input_mem);
+
+    auto outputs = network.execute();
+    auto output_mem = outputs.at("relu").get_memory();
+    ASSERT_EQ(output_mem->get_layout().get_shape(), (ov::Shape{3, 4}));
+
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+    for (size_t i = 0; i < input.size(); i++) {
+        ASSERT_EQ(std::max(input[i], 0.f), output_ptr[i]);
+    }
+}
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+TEST(data_gpu, transfer_memory_keeps_gru_seq_constants_in_device_memory) {
+    auto& engine = get_test_engine();
+    if (!engine.keeps_constants_in_device_memory()) {
+        GTEST_SKIP() << "Constants are not kept in usm_device memory on this device";
+    }
+    // As in the plugin, which uses oneDNN for GRUSequence from Xe-LP on.
+    if (engine.get_device_info().arch < gpu_arch::xe_lp) {
+        GTEST_SKIP() << "gru_seq is implemented only by oneDNN, which is not used for it on this device";
+    }
+
+    const size_t seq_len = 4;
+    const size_t input_size = 8;
+    const size_t hidden_size = 16;
+    // CreateConstantOp allocates constants in usm_device on such devices. gru_seq shape inference reads none of
+    // them, so they must stay there: the oneDNN GRU reads the recurrent weights at every time step.
+    auto make_constant = [&](const layout& l, auto value) {
+        auto mem = engine.allocate_memory(l, allocation_type::usm_device, false);
+        std::vector<decltype(value)> values(l.count(), value);
+        mem->copy_from(get_test_stream(), values.data(), true);
+        return mem;
+    };
+    // Zero weights and biases make every gate sigmoid(0) = 0.5 and the candidate tanh(0) = 0, so h(t) = 0.5 * h(t - 1).
+    const ov::float16 zero(0.f);
+    auto hidden = make_constant({ov::Shape{1, 1, hidden_size}, data_types::f16, format::bfyx}, ov::float16(1.f));
+    auto weights = make_constant({ov::Shape{1, 3 * hidden_size, input_size}, data_types::f16, format::bfyx}, zero);
+    auto recurrent = make_constant({ov::Shape{1, 3 * hidden_size, hidden_size}, data_types::f16, format::bfyx}, zero);
+    auto bias = make_constant({ov::Shape{1, 4 * hidden_size}, data_types::f16, format::bfyx}, zero);
+    auto sequence_lengths = make_constant({ov::Shape{1}, data_types::i32, format::bfyx}, static_cast<int32_t>(seq_len));
+
+    gru_seq gru("gru",
+                input_info("input"),
+                input_info("hidden"),
+                input_info(),
+                input_info("weights"),
+                input_info("recurrent"),
+                input_info("bias"),
+                input_info("sequence_lengths"),
+                0.f,
+                false,
+                {activation_func::logistic, activation_func::hyperbolic_tan},
+                {},
+                lstm_weights_order::fizo,
+                ov::op::RecurrentSequenceDirection::FORWARD,
+                2);
+    gru.linear_before_reset = true;
+
+    auto in_layout = layout{ov::Shape{1, seq_len, input_size}, data_types::f16, format::bfyx};
+    topology topology(input_layout("input", in_layout),
+                      data("hidden", hidden),
+                      data("weights", weights),
+                      data("recurrent", recurrent),
+                      data("bias", bias),
+                      data("sequence_lengths", sequence_lengths),
+                      gru);
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    network network(engine, topology, config);
+
+    auto gru_inst = network.get_primitive("gru");
+    ASSERT_TRUE(gru_inst->get_impl()->is_onednn());
+    // W and R are read through the constants that propagate_constants computes from their permutes.
+    ASSERT_EQ(gru_inst->dep_memory(2).get_layout().get_shape(), (ov::Shape{1, input_size, 3 * hidden_size}));
+    ASSERT_EQ(gru_inst->dep_memory(3).get_layout().get_shape(), (ov::Shape{1, hidden_size, 3 * hidden_size}));
+    for (size_t i = 1; i < gru_inst->dependencies().size(); i++) {
+        EXPECT_EQ(gru_inst->dep_memory(i).get_allocation_type(), allocation_type::usm_device) << "gru_seq input " << i;
+    }
+
+    auto input_mem = engine.allocate_memory(in_layout);
+    set_values(input_mem, std::vector<ov::float16>(in_layout.count(), ov::float16(1.f)));
+    network.set_input_data("input", input_mem);
+
+    auto outputs = network.execute();
+    auto output_mem = outputs.at("gru").get_memory();
+    ASSERT_EQ(output_mem->get_layout().get_shape(), (ov::Shape{1, 1, seq_len, hidden_size}));
+
+    // With batch 1 and one direction, the output is laid out as [seq_len, hidden_size] in any of its formats.
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+    float expected = 1.f;
+    for (size_t t = 0; t < seq_len; t++) {
+        expected *= 0.5f;
+        for (size_t h = 0; h < hidden_size; h++) {
+            ASSERT_NEAR(expected, static_cast<float>(output_ptr[t * hidden_size + h]), 1e-3f) << "t=" << t << " h=" << h;
+        }
+    }
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU

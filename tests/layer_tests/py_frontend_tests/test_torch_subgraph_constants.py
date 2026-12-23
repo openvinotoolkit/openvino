@@ -54,7 +54,7 @@ def test_torchscript_subgraph_convolution_constants(dimension, groups, scope):
     model.eval()
     source = torch.jit.script(model)
     inputs = torch.randn((1, 4) + (6,) * dimension)
-    converted = ov.convert_model(source, example_input=inputs)
+    converted = ov.convert_model(source, dynamo=False, example_input=inputs)
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     actual = compiled(inputs.numpy())[0]
     expected = source(inputs).detach().numpy()
@@ -97,7 +97,7 @@ def test_torchscript_subgraph_computed_convolution_constants(scope):
     torch.manual_seed(0)
     source = torch.jit.script(Model().eval())
     inputs = torch.randn(1, 4, 9, 9)
-    converted = ov.convert_model(source, example_input=inputs)
+    converted = ov.convert_model(source, dynamo=False, example_input=inputs)
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     actual = compiled(inputs.numpy())[0]
     expected = source(inputs).detach().numpy()
@@ -162,7 +162,7 @@ def test_torchscript_nested_runtime_sequence_values(container, positive):
     source = torch.jit.script((ListModel() if container == "list" else TupleModel()).eval())
     inputs = torch.full((2, 3), 1.0 if positive else -1.0)
     expected = source(inputs.clone()).numpy()
-    converted = ov.convert_model(source, example_input=inputs.clone())
+    converted = ov.convert_model(source, dynamo=False, example_input=inputs.clone())
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     actual = compiled(inputs.numpy())[0]
     np.testing.assert_array_equal(actual, expected)

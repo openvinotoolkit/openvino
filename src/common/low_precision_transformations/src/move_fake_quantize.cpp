@@ -189,6 +189,11 @@ bool MoveFakeQuantize::canBeTransformed(const std::shared_ptr<Node>& layer) cons
     if (q_dq && (convert_q->get_output_size() != 1 || layer->get_output_size() != 1)) {
         return false;
     }
+    const auto& dequantization = NetworkHelper::getDequantizationBelow(convert_q, true);
+    // moveDequantizationBefore requires a Multiply, but it may already be fused into the next FakeQuantize
+    if (!dequantization.empty() && dequantization.multiply == nullptr) {
+        return false;
+    }
     bool only_split = true;
     const size_t id = concat->get_input_node_ptr(0)->get_instance_id();
     for (size_t i = 1; i < concat->get_input_size(); ++i) {
