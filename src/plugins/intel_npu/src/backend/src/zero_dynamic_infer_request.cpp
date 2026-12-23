@@ -191,7 +191,7 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
                       _userOutputTensors.at(index)->get_shape().to_string().c_str(),
                       descriptor.shapeFromCompiler.to_string().c_str());
         descriptor.shapeFromCompiler = _userOutputTensors.at(index)->get_shape();
-    } else if (!isInput && index < _predictedShapes.size()) {
+    } else if (!isInput && _predictedShapes.size() != 0) {
         // No user-provided output tensor yet: use the shape predicted by the VM runtime instead of the compiler's
         // absolute max shape, to avoid allocating a tensor far larger than what is actually needed.
         _logger.debug("allocate_tensor - update output descriptor with predicted shape: %s instead of %s",
