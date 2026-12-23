@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
@@ -53,6 +54,16 @@ public:
         return _weights_path;
     }
 
+    void prepare_workers(size_t count) {
+        while (_workers.size() + 1 < count) {
+            _workers.push_back(std::make_unique<ParallelWeightReader>(_weights_path));
+        }
+    }
+
+    ParallelWeightReader& worker(size_t index) {
+        return index == 0 ? *this : *_workers[index - 1];
+    }
+
     size_t file_size() {
         ensure_open();
         return _file_size;
@@ -79,6 +90,7 @@ private:
     ov::FileHandle _shared_handle{};
     size_t _file_size = 0;
     bool _opened = false;
+    std::vector<std::unique_ptr<ParallelWeightReader>> _workers;
 };
 
 // A constant sliced along its outer dimension (e.g. one slice per expert) whose slices are loaded on demand into a slot buffer
@@ -93,5 +105,10 @@ struct SlicedTensor {
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;
 /// the device copies are not waited for on an in-order queue, where the kernels that read the slots are enqueued after them.
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot);
+
+void fill_weights_memory_batch(cldnn::stream& exec_stream,
+                               ParallelWeightReader& weight_reader,
+                               const std::vector<SlicedTensor>& tensors,
+                               const std::vector<std::pair<size_t, size_t>>& misses);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd

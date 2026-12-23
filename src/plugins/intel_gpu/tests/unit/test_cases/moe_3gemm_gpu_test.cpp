@@ -62,6 +62,8 @@ protected:
         auto& engine = get_test_engine();
         auto& stream = get_test_stream();
         const auto weight_type = is_u4 ? data_types::u4 : data_types::u8;
+        const bool use_host_slots = engine.get_device_info().dev_type == device_type::integrated_gpu && engine.supports_allocation(allocation_type::usm_host);
+        const auto slot_type = use_host_slots ? allocation_type::usm_host : engine.get_preferred_memory_allocation_type();
         topology topo;
         topo.add(input_layout("hidden", layout{ov::Shape{1, tokens, hidden}, data_types::f16, format::bfyx}));
         topo.add(input_layout("routing", layout{ov::Shape{1, tokens, top_k}, data_types::f16, format::bfyx}));
@@ -110,7 +112,7 @@ protected:
                         file_offset += full_layout.bytes_count();
                         auto slot_shape = shape;
                         slot_shape[0] = capacity;
-                        auto slot = engine.allocate_memory(layout{slot_shape, type, format::bfyx}, engine.get_preferred_memory_allocation_type(), false);
+                        auto slot = engine.allocate_memory(layout{slot_shape, type, format::bfyx}, slot_type, false);
                         topo.add(data(name, engine.reinterpret_buffer(*slot, full_layout), true));
                     } else {
                         topo.add(data(name, full));

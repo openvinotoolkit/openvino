@@ -850,6 +850,9 @@ inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight, __global hal
 
 __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     const __global int* expert_list,
+#if MOE_PAIR_MASK
+    const __global int* pair_mask,
+#endif
     const __global MOE_WEI_DT* gate_weight_addr,
     const __global MOE_SCALE_DT* gate_scale_addr,
     const __global MOE_ZP_DT* gate_zp_addr,
@@ -876,6 +879,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     const int sub_id = wg_block * (int)get_local_size(2) + (int)get_local_id(2);  // get_global_id(2) of the unmapped grid
     int expert_slot = min(grid_slot, EXPERTS_PER_TOKEN - 1);
     int flat_id = token_idx * EXPERTS_PER_TOKEN + expert_slot;
+#if MOE_PAIR_MASK
+    if (!pair_mask[flat_id]) {
+        return;
+    }
+#endif
     y += flat_id * INTERMEDIATE_SIZE;
 
     // Check if we are processing the Shared Expert
@@ -1486,6 +1494,9 @@ inline void FUNC(down_gemv_n2x_f16)(const __global half* weight, MOE_DTYPE routi
 }
 
 __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const __global int* expert_list,
+#if MOE_PAIR_MASK
+                                                                           const __global int* pair_mask,
+#endif
                                                                            const __global MOE_WEI_DT* down_weight_addr,
                                                                            const __global MOE_SCALE_DT* down_scale_addr,
                                                                            const __global MOE_ZP_DT* down_zp_addr,
@@ -1507,6 +1518,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     const int sub_id = wg_block * (int)get_local_size(2) + (int)get_local_id(2);  // get_global_id(2) of the unmapped grid
     int expert_slot = min(grid_slot, EXPERTS_PER_TOKEN - 1);
     int flat_id = token_idx * EXPERTS_PER_TOKEN + expert_slot;
+#if MOE_PAIR_MASK
+    if (!pair_mask[flat_id]) {
+        return;
+    }
+#endif
     x += flat_id * INTERMEDIATE_SIZE;
     y += flat_id * HIDDEN_SIZE;
 

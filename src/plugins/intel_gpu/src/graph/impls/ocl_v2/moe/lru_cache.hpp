@@ -16,6 +16,7 @@ public:
     explicit LRUCache(size_t max_total_experts);
 
     std::pair<size_t, bool> get_lru_item(size_t expert);
+    void touch_if_filled(size_t expert);
 
     void evict_one();
 

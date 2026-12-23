@@ -4,11 +4,17 @@
 
 #include "moe_otd_runtime.hpp"
 
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
+#include <mutex>
+#include <string_view>
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "openvino/core/parallel.hpp"
 
 namespace ov::intel_gpu::ocl::moe_otd {
 
@@ -44,39 +50,230 @@ OtdPerfCounters* get_perf_counters() {
     return &counters;
 }
 
+namespace {
+
+int expert_worker_count() {
+    static const int workers = [] {
+        const auto* env = std::getenv("MOE_EXPERT_WORKERS");
+        if (!env) {
+            return 4;
+        }
+        const std::string_view value(env);
+        int count = 0;
+        const auto end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, count);
+        OPENVINO_ASSERT(result.ec == std::errc{} && result.ptr == end && count > 0, "MOE_EXPERT_WORKERS must be a positive integer");
+        return count;
+    }();
+    return workers;
+}
+
+bool can_read_directly(const SlicedTensor& tensor) {
+    return tensor.slots->get_allocation_type() == cldnn::allocation_type::usm_host &&
+           tensor.slots->get_engine()->get_device_info().dev_type == cldnn::device_type::integrated_gpu;
+}
+
+bool can_stage(const SlicedTensor& tensor) {
+    const auto* engine = tensor.slots->get_engine();
+    return tensor.slots->get_allocation_type() == cldnn::allocation_type::usm_device &&
+           engine->get_device_info().dev_type == cldnn::device_type::discrete_gpu && engine->runtime_type() == cldnn::runtime_types::ocl &&
+           engine->supports_allocation(cldnn::allocation_type::usm_host);
+}
+
+size_t checked_file_offset(ParallelWeightReader& reader, const SlicedTensor& tensor, size_t index) {
+    const auto file_size = reader.file_size();
+    OPENVINO_ASSERT(tensor.file_offset <= file_size && tensor.slice_size != 0 && index < (file_size - tensor.file_offset) / tensor.slice_size,
+                    "Read range out of OTD weight file for expert ",
+                    index);
+    return tensor.file_offset + index * tensor.slice_size;
+}
+
+}  // namespace
+
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot) {
     auto* perf = get_perf_counters();
     // Sources and slots outlive the device copies
     const bool blocking = exec_stream.get_queue_type() != cldnn::QueueTypes::in_order;
-    std::vector<uint8_t> payload;
+    cldnn::memory::ptr staging;
 
     for (const auto& tensor : tensors) {
         if (tensor.source) {
             tensor.slots->copy_from(exec_stream, *tensor.source, index * tensor.slice_size, slot * tensor.slice_size, tensor.slice_size, blocking);
             continue;
         }
-        const size_t weight_file_size = weight_reader.file_size();
-        const size_t src_offset = tensor.file_offset + (index * tensor.slice_size);
-        OPENVINO_ASSERT(src_offset <= weight_file_size && tensor.slice_size <= weight_file_size - src_offset,
-                        "Read range out of file: src_offset=",
-                        src_offset,
-                        ", slice_size=",
-                        tensor.slice_size,
-                        ", file_size=",
-                        weight_file_size,
-                        ", index=",
-                        index);
-        payload.resize(tensor.slice_size);
-        const auto t0 = std::chrono::steady_clock::now();
-        weight_reader.read(reinterpret_cast<char*>(payload.data()), tensor.slice_size, src_offset);
-        const auto t1 = std::chrono::steady_clock::now();
-        tensor.slots->copy_from(exec_stream, payload.data(), 0, slot * tensor.slice_size, tensor.slice_size, true);
+        const auto src_offset = checked_file_offset(weight_reader, tensor, index);
+        const auto dst_offset = slot * tensor.slice_size;
+        auto& engine = *tensor.slots->get_engine();
+        std::chrono::nanoseconds read_time{};
+        std::chrono::nanoseconds copy_time{};
+        if (can_read_directly(tensor)) {
+            const auto start = std::chrono::steady_clock::now();
+            weight_reader.read(static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset, tensor.slice_size, src_offset);
+            read_time = std::chrono::steady_clock::now() - start;
+        } else {
+            if (!staging || staging->get_engine() != &engine || staging->size() < tensor.slice_size) {
+                const auto type = engine.supports_allocation(cldnn::allocation_type::usm_host) ? cldnn::allocation_type::usm_host
+                                                                                               : engine.get_lockable_preferred_memory_allocation_type();
+                const cldnn::layout layout{ov::Shape{1, 1, 1, tensor.slice_size}, cldnn::data_types::u8, cldnn::format::bfyx};
+                staging = engine.allocate_memory(layout, type, false);
+            }
+            cldnn::mem_lock<char, cldnn::mem_lock_type::write> payload(staging, exec_stream);
+            const auto start = std::chrono::steady_clock::now();
+            weight_reader.read(payload.data(), tensor.slice_size, src_offset);
+            const auto read_done = std::chrono::steady_clock::now();
+            tensor.slots->copy_from(exec_stream, payload.data(), 0, dst_offset, tensor.slice_size, true);
+            read_time = read_done - start;
+            copy_time = std::chrono::steady_clock::now() - read_done;
+        }
         if (perf) {
-            const auto t2 = std::chrono::steady_clock::now();
-            perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), std::memory_order_relaxed);
-            perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()),
-                                        std::memory_order_relaxed);
+            perf->disk_io_ns.fetch_add(static_cast<uint64_t>(read_time.count()), std::memory_order_relaxed);
+            perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(copy_time.count()), std::memory_order_relaxed);
             perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void fill_weights_memory_batch(cldnn::stream& exec_stream,
+                               ParallelWeightReader& weight_reader,
+                               const std::vector<SlicedTensor>& tensors,
+                               const std::vector<std::pair<size_t, size_t>>& misses) {
+    const auto load_serially = [&] {
+        for (const auto& [index, slot] : misses) {
+            fill_weights_memory(exec_stream, weight_reader, tensors, index, slot);
+        }
+    };
+    std::vector<const SlicedTensor*> file_tensors;
+    file_tensors.reserve(tensors.size());
+    for (const auto& tensor : tensors) {
+        if (!tensor.source) {
+            file_tensors.push_back(&tensor);
+        }
+    }
+    const auto task_count = misses.size() * file_tensors.size();
+    const auto workers = static_cast<int>(std::min(task_count, static_cast<size_t>(expert_worker_count())));
+    cldnn::engine* staging_engine = nullptr;
+    size_t staging_bytes = 0;
+    const bool parallel_reads = workers > 1 && std::all_of(tensors.begin(), tensors.end(), [&](const SlicedTensor& tensor) {
+                                    if (tensor.source || can_read_directly(tensor)) {
+                                        return true;
+                                    }
+                                    auto* engine = tensor.slots->get_engine();
+                                    if (!can_stage(tensor) || (staging_engine && staging_engine != engine)) {
+                                        return false;
+                                    }
+                                    staging_engine = engine;
+                                    staging_bytes = std::max(staging_bytes, tensor.slice_size);
+                                    return true;
+                                });
+    if (!parallel_reads) {
+        load_serially();
+        return;
+    }
+
+    std::vector<std::array<cldnn::memory::ptr, 2>> staging;
+    if (staging_bytes != 0) {
+        const cldnn::layout layout{ov::Shape{1, 1, 1, staging_bytes}, cldnn::data_types::u8, cldnn::format::bfyx};
+        staging.resize(workers);
+        const auto allocate_staging = [&] {
+            return staging_engine->allocate_memory(layout, cldnn::allocation_type::usm_host, false);
+        };
+        try {
+            for (auto& buffers : staging) {
+                buffers[0] = allocate_staging();
+            }
+        } catch (const ov::Exception&) {
+            staging.clear();
+            load_serially();
+            return;
+        }
+        const auto workers_with_next_task = std::min(task_count - workers, static_cast<size_t>(workers));
+        try {
+            for (size_t worker = 0; worker < workers_with_next_task; ++worker) {
+                staging[worker][1] = allocate_staging();
+            }
+        } catch (const ov::Exception&) {
+            for (auto& buffers : staging) {
+                buffers[1].reset();
+            }
+        }
+    }
+
+    auto* perf = get_perf_counters();
+    weight_reader.prepare_workers(workers);
+    std::mutex queue_mutex;
+    std::vector<std::exception_ptr> errors(workers);
+    ov::parallel_nt(workers, [&](int worker, int worker_count) {
+        std::array<cldnn::event::ptr, 2> uploads{};
+        size_t buffer = 0;
+        const auto wait_for_upload = [&](size_t pending_buffer) {
+            auto& upload = uploads[pending_buffer];
+            if (upload) {
+                const auto start = std::chrono::steady_clock::now();
+                upload->wait();
+                upload.reset();
+                if (perf) {
+                    perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+                }
+            }
+        };
+        try {
+            auto& reader = weight_reader.worker(worker);
+            for (size_t task = worker; task < task_count; task += worker_count) {
+                const auto& [index, slot] = misses[task / file_tensors.size()];
+                const auto& tensor = *file_tensors[task % file_tensors.size()];
+                const auto src_offset = checked_file_offset(reader, tensor, index);
+                const auto dst_offset = slot * tensor.slice_size;
+                const bool direct = can_read_directly(tensor);
+                if (!direct) {
+                    wait_for_upload(buffer);
+                }
+                auto* destination =
+                    direct ? static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset : static_cast<char*>(staging[worker][buffer]->buffer_ptr());
+                const auto start = std::chrono::steady_clock::now();
+                reader.read(destination, tensor.slice_size, src_offset);
+                const auto read_done = std::chrono::steady_clock::now();
+                if (!direct) {
+                    {
+                        std::lock_guard<std::mutex> lock(queue_mutex);
+                        uploads[buffer] = tensor.slots->copy_from(exec_stream, *staging[worker][buffer], 0, dst_offset, tensor.slice_size, false);
+                    }
+                    if (staging[worker][1]) {
+                        buffer ^= 1;
+                    }
+                }
+                if (perf) {
+                    perf->disk_io_ns.fetch_add(static_cast<uint64_t>((read_done - start).count()), std::memory_order_relaxed);
+                    if (!direct) {
+                        perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>((std::chrono::steady_clock::now() - read_done).count()), std::memory_order_relaxed);
+                    }
+                    perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        } catch (...) {
+            errors[worker] = std::current_exception();
+        }
+        for (size_t pending_buffer = 0; pending_buffer < uploads.size(); ++pending_buffer) {
+            try {
+                wait_for_upload(pending_buffer);
+            } catch (...) {
+                if (!errors[worker]) {
+                    errors[worker] = std::current_exception();
+                }
+            }
+        }
+    });
+    for (const auto& error : errors) {
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+
+    const bool blocking = exec_stream.get_queue_type() != cldnn::QueueTypes::in_order;
+    for (const auto& [index, slot] : misses) {
+        for (const auto& tensor : tensors) {
+            if (tensor.source) {
+                tensor.slots->copy_from(exec_stream, *tensor.source, index * tensor.slice_size, slot * tensor.slice_size, tensor.slice_size, blocking);
+            }
         }
     }
 }
