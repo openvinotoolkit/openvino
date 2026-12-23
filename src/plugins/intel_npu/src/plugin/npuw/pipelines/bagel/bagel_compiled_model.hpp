@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -80,6 +81,7 @@ public:
         return m_max_shape_variants;
     }
     bool has_lm_variant(const LMKey& key) const;
+    bool is_folded_lm_variant(const LMKey& key) const;
     bool has_shape_variant(const ShapeKey& key) const;
 
     ov::SoPtr<ov::ICompiledModel> lm_variant(const LMKey& key) const;
@@ -92,10 +94,13 @@ private:
     };
 
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
-    ov::SoPtr<ov::ICompiledModel> compile_variant(const std::map<std::size_t, ov::PartialShape>& shapes,
-                                                  const std::string& tag,
-                                                  bool drop_logits,
-                                                  bool fold_mask) const;
+    std::shared_ptr<ov::Model> prepare_variant(const std::map<std::size_t, ov::PartialShape>& shapes,
+                                               const std::string& tag,
+                                               bool drop_logits,
+                                               bool fold_mask,
+                                               bool* folded = nullptr) const;
+    ov::SoPtr<ov::ICompiledModel> compile_variant(const std::shared_ptr<ov::Model>& model,
+                                                  const std::string& tag) const;
 
     CompiledModelFactory m_compiled_model_factory;
     std::shared_ptr<ov::Model> m_model;
@@ -117,6 +122,7 @@ private:
 
     mutable std::mutex m_mutex;
     mutable std::map<LMKey, CachedVariant> m_lm_variants;
+    mutable std::set<LMKey> m_unfoldable_lm_keys;
     mutable std::uint64_t m_lm_use_count = 0;
     mutable std::map<ShapeKey, CachedVariant> m_shape_variants;
     mutable std::uint64_t m_shape_use_count = 0;

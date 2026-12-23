@@ -162,11 +162,12 @@ std::size_t ov::npuw::BagelCompiledModel::kv_bucket(std::size_t n) const {
     return pick_bucket(m_kv_buckets, n, "KV length");
 }
 
-ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::compile_variant(
+std::shared_ptr<ov::Model> ov::npuw::BagelCompiledModel::prepare_variant(
     const std::map<std::size_t, ov::PartialShape>& shapes,
     const std::string& tag,
     bool drop_logits,
-    bool fold_mask) const {
+    bool fold_mask,
+    bool* folded) const {
     auto model = m_model->clone();
     model->reshape(shapes);
 
@@ -176,21 +177,42 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::compile_variant(
         manager.register_pass<bagel::ConvertIndexCopyToScatterUpdate>();
         manager.register_pass<bagel::OutputNewKVOnly>();
     }
-    if (fold_mask) {
-        manager.register_pass<bagel::FoldKeyPaddingMask>();
-    }
     if (drop_logits) {
         manager.register_pass<bagel::RemoveResultByName>("logits");
     }
     manager.run_passes(model);
 
+    bool mask_folded = false;
+    if (fold_mask) {
+        ov::pass::Manager fold_manager("NPUW:Bagel:FoldKeyPaddingMask:" + tag);
+        fold_manager.register_pass<bagel::FoldKeyPaddingMask>();
+        mask_folded = fold_manager.run_passes(model);
+    }
+    if (folded != nullptr) {
+        *folded = mask_folded;
+    }
+    return model;
+}
+
+ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::compile_variant(const std::shared_ptr<ov::Model>& model,
+                                                                            const std::string& tag) const {
     LOG_INFO("BagelCompiledModel: compiling " << m_model->get_friendly_name() << " variant " << tag);
     return ov::SoPtr<ov::ICompiledModel>(m_compiled_model_factory(model, get_plugin(), m_inner_props), nullptr);
 }
 
 bool ov::npuw::BagelCompiledModel::has_lm_variant(const LMKey& key) const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_lm_variants.find(key) != m_lm_variants.end();
+    const LMKey unfolded_key{key.seq, key.gen, key.kv, false};
+    const LMKey effective_key = key.fold && m_unfoldable_lm_keys.count(unfolded_key) > 0 ? unfolded_key : key;
+    return m_lm_variants.find(effective_key) != m_lm_variants.end();
+}
+
+bool ov::npuw::BagelCompiledModel::is_folded_lm_variant(const LMKey& key) const {
+    if (!key.fold) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_unfoldable_lm_keys.count(LMKey{key.seq, key.gen, key.kv, false}) == 0;
 }
 
 bool ov::npuw::BagelCompiledModel::has_shape_variant(const ShapeKey& key) const {
@@ -200,20 +222,13 @@ bool ov::npuw::BagelCompiledModel::has_shape_variant(const ShapeKey& key) const 
 
 ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::lm_variant(const LMKey& key) const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (auto it = m_lm_variants.find(key); it != m_lm_variants.end()) {
+    const LMKey unfolded_key{key.seq, key.gen, key.kv, false};
+    const LMKey lookup_key = key.fold && m_unfoldable_lm_keys.count(unfolded_key) > 0 ? unfolded_key : key;
+    if (auto it = m_lm_variants.find(lookup_key); it != m_lm_variants.end()) {
         it->second.last_use = ++m_lm_use_count;
         return it->second.model;
     }
-    if (m_max_lm_variants > 0) {
-        // Evict the least recently used variants before compiling the next one to bound peak memory
-        while (m_lm_variants.size() >= m_max_lm_variants) {
-            const auto oldest =
-                std::min_element(m_lm_variants.begin(), m_lm_variants.end(), [](const auto& a, const auto& b) {
-                    return a.second.last_use < b.second.last_use;
-                });
-            m_lm_variants.erase(oldest);
-        }
-    }
+
     const auto S = static_cast<int64_t>(key.seq);
     const auto G = static_cast<int64_t>(key.gen);
     const auto P = static_cast<int64_t>(key.kv);
@@ -248,10 +263,37 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::lm_variant(const LMK
     }
 
     std::stringstream tag;
-    tag << "S=" << S << " n_gen=" << G << " P=" << P << (key.fold ? " folded mask" : "");
+    tag << "S=" << S << " n_gen=" << G << " P=" << P << (lookup_key.fold ? " folded mask" : "");
     // Only decode-sized calls read logits; for longer sequences the LM head output costs gigabytes
-    auto compiled = compile_variant(shapes, tag.str(), key.seq > m_decode_seq_bucket, key.fold);
-    m_lm_variants.emplace(key, CachedVariant{compiled, ++m_lm_use_count});
+    bool folded = false;
+    auto prepared = prepare_variant(shapes, tag.str(), key.seq > m_decode_seq_bucket, lookup_key.fold, &folded);
+
+    LMKey store_key = lookup_key;
+    if (lookup_key.fold && !folded) {
+        // Folding changed no SDPA nodes, so the graph is identical to the unfolded variant
+        m_unfoldable_lm_keys.insert(unfolded_key);
+        store_key = unfolded_key;
+        if (auto it = m_lm_variants.find(store_key); it != m_lm_variants.end()) {
+            it->second.last_use = ++m_lm_use_count;
+            return it->second.model;
+        }
+    }
+
+    if (m_max_lm_variants > 0) {
+        // Evict the least recently used variants before compiling the next one to bound peak memory
+        while (m_lm_variants.size() >= m_max_lm_variants) {
+            const auto oldest =
+                std::min_element(m_lm_variants.begin(), m_lm_variants.end(), [](const auto& a, const auto& b) {
+                    return a.second.last_use < b.second.last_use;
+                });
+            m_lm_variants.erase(oldest);
+        }
+    }
+
+    std::stringstream compile_tag;
+    compile_tag << "S=" << S << " n_gen=" << G << " P=" << P << (store_key.fold ? " folded mask" : "");
+    auto compiled = compile_variant(prepared, compile_tag.str());
+    m_lm_variants.emplace(store_key, CachedVariant{compiled, ++m_lm_use_count});
     return compiled;
 }
 
@@ -279,7 +321,8 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::shape_variant(const 
         shapes.emplace(i, ov::PartialShape(key[i]));
         tag << (i ? " " : "") << key[i];
     }
-    auto compiled = compile_variant(shapes, tag.str(), false, false);
+    auto prepared = prepare_variant(shapes, tag.str(), false, false);
+    auto compiled = compile_variant(prepared, tag.str());
     m_shape_variants.emplace(key, CachedVariant{compiled, ++m_shape_use_count});
     return compiled;
 }

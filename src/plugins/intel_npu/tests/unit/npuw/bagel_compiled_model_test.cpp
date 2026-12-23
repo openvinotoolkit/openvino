@@ -373,10 +373,21 @@ TEST_F(BagelCompiledModelTest, VariantsAreCompiledOncePerKey) {
     EXPECT_EQ(compiled->lm_variant({4, 1, 4})._ptr, first._ptr);
     EXPECT_EQ(recorder.calls().size(), 1u);
 
-    compiled->lm_variant({4, 2, 4});  // another number of generation tokens is another variant
+    const auto gen2 = compiled->lm_variant({4, 2, 4});  // another number of generation tokens is another variant
     EXPECT_EQ(recorder.calls().size(), 2u);
-    compiled->lm_variant({4, 2, 4, true});  // so is the same call with the mask folded
-    EXPECT_EQ(recorder.calls().size(), 3u);
+    // Without any foldable SDPA node, fold=true reuses the unfolded variant instead of recompiling
+    EXPECT_EQ(compiled->lm_variant({4, 2, 4, true})._ptr, gen2._ptr);
+    EXPECT_EQ(recorder.calls().size(), 2u);
+
+    // With a foldable f32 SDPA node, fold=true compiles a distinct folded variant
+    RecordingFactory attn_recorder;
+    const auto attn = create_compiled_model(make_attention_model(), {}, attn_recorder);
+    const auto unfolded = attn->lm_variant({4, 2, 4, false});
+    const auto folded = attn->lm_variant({4, 2, 4, true});
+    EXPECT_NE(folded._ptr, unfolded._ptr);
+    EXPECT_EQ(attn_recorder.calls().size(), 2u);
+    EXPECT_EQ(attn->lm_variant({4, 2, 4, true})._ptr, folded._ptr);
+    EXPECT_EQ(attn_recorder.calls().size(), 2u);
 }
 
 // --- Properties -------------------------------------------------------------
@@ -757,9 +768,11 @@ TEST_F(BagelMaskFoldingTest, Fp16AttentionRetainsUnfoldedVariantWithoutOverflow)
 
     RecordingFactory recorder;
     const auto compiled = create_compiled_model(model, {}, recorder);
-    compiled->lm_variant({4, 2, 4, false});
-    compiled->lm_variant({4, 2, 4, true});
-    ASSERT_EQ(recorder.calls().size(), 2u);
+    const auto unfolded = compiled->lm_variant({4, 2, 4, false});
+    const auto folded = compiled->lm_variant({4, 2, 4, true});
+    // FoldKeyPaddingMask skips fp16 SDPA, so fold=true reuses the unfolded variant without recompiling
+    ASSERT_EQ(recorder.calls().size(), 1u);
+    EXPECT_EQ(folded._ptr, unfolded._ptr);
 
     const auto sdpa_inputs = [](const std::shared_ptr<ov::Model>& m) {
         for (const auto& op : m->get_ordered_ops()) {
@@ -770,7 +783,6 @@ TEST_F(BagelMaskFoldingTest, Fp16AttentionRetainsUnfoldedVariantWithoutOverflow)
         return std::size_t{0};
     };
     EXPECT_EQ(sdpa_inputs(recorder.calls()[0].model), 4u);
-    EXPECT_EQ(sdpa_inputs(recorder.calls()[1].model), 4u);
 
     const std::vector<float> zero_mask(8, 0.f);
     ASSERT_TRUE(bagel::mask_can_be_folded(repeat_rows(zero_mask, 4).data(), 4, zero_mask.size()));
@@ -806,13 +818,13 @@ TEST_F(BagelMaskFoldingTest, Fp16AttentionRetainsUnfoldedVariantWithoutOverflow)
         return result;
     };
 
-    const auto expected = run_fp16(recorder.calls()[0].model);
-    const auto actual = run_fp16(recorder.calls()[1].model);
-    ASSERT_EQ(actual.size(), expected.size());
+    const auto actual = run_fp16(recorder.calls()[0].model);
+    ASSERT_FALSE(actual.empty());
     // exp(5.654) / (exp(5.654) + 7) ~= 0.976
+    const float expected = std::exp(5.654f) / (std::exp(5.654f) + 7.f);
     for (std::size_t i = 0; i < actual.size(); ++i) {
         ASSERT_TRUE(std::isfinite(actual[i])) << "element " << i;
-        EXPECT_NEAR(actual[i], expected[i], 1e-3f) << "element " << i;
+        EXPECT_NEAR(actual[i], expected, 1e-2f) << "element " << i;
     }
 }
 

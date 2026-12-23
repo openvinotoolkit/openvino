@@ -328,15 +328,16 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     const auto S = call.seq, Sb = call.seq_padded, P = call.kv, Pb = call.kv_padded;
 
     // Fold only without KV padding: zeroed padded keys/values still participate in softmax.
-    const bool fold = P == Pb && m_compiled_model->folds_mask(n_gen) &&
-                      ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
-    const BagelCompiledModel::LMKey key{Sb, n_gen, Pb, fold};
+    const bool want_fold = P == Pb && m_compiled_model->folds_mask(n_gen) &&
+                           ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
+    const BagelCompiledModel::LMKey key{Sb, n_gen, Pb, want_fold};
     // Release the oldest live request before compiling a new variant so an evicted compiled model
     // is not kept alive during compilation
     if (!m_compiled_model->has_lm_variant(key) && m_variants.size() >= max_live_requests()) {
         evict_oldest_variant();
     }
     auto& variant = variant_for(m_compiled_model->lm_variant(key));
+    const bool fold = want_fold && m_compiled_model->is_folded_lm_variant(key);
 
     const auto zero = [](const ov::SoPtr<ov::ITensor>& t) {
         std::memset(t->data(), 0, t->get_byte_size());

@@ -19,6 +19,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -55,7 +56,7 @@ std::shared_ptr<ov::Node> make_constant(ov::element::Type type, const ov::Shape&
 
 // BAGEL language model reduced to its shape behaviour, with the real port names: logits per und row,
 // v_t per gen row and present = past + new rows
-std::shared_ptr<ov::Model> build_bagel_lm_model() {
+std::shared_ptr<ov::Model> build_bagel_lm_model(bool with_sdpa = false) {
     const auto dyn = ov::Dimension::dynamic();
     ov::ParameterVector params{make_param("inputs_embeds", ov::element::f32, {dyn, kHidden}),
                                make_param("und_index", ov::element::i64, {dyn}),
@@ -72,14 +73,33 @@ std::shared_ptr<ov::Model> build_bagel_lm_model() {
     const auto split = make_constant<int64_t>(ov::element::i64, {3}, {0, kHeads, kHeadDim});
     const auto perm = make_constant<int64_t>(ov::element::i64, {3}, {1, 0, 2});
 
-    auto und_rows = std::make_shared<ov::op::v8::Gather>(params[0], params[1], axis0);
-    auto logits = std::make_shared<ov::op::v0::MatMul>(und_rows, weights);
-    auto v_t = std::make_shared<ov::op::v1::Add>(params[5], make_constant<float>(ov::element::f32, {1}, {0.0f}));
     auto heads = std::make_shared<ov::op::v1::Reshape>(params[0], split, true);
     auto new_k = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v1::Transpose>(heads, perm), axis0);
     auto new_v = std::make_shared<ov::op::v1::Add>(new_k, make_constant<float>(ov::element::f32, {1}, {0.0f}));
     auto present_key = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[8], new_k}, 2);
     auto present_value = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[9], new_v}, 2);
+
+    std::shared_ptr<ov::Node> hidden = params[0];
+    if (with_sdpa) {
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(new_k,
+                                                                             present_key,
+                                                                             present_value,
+                                                                             params[7],
+                                                                             false);
+        auto unperm = std::make_shared<ov::op::v1::Transpose>(
+            std::make_shared<ov::op::v1::Reshape>(sdpa,
+                                                  make_constant<int64_t>(ov::element::i64, {3}, {kHeads, -1, kHeadDim}),
+                                                  false),
+            perm);
+        auto flat = std::make_shared<ov::op::v1::Reshape>(unperm,
+                                                          make_constant<int64_t>(ov::element::i64, {2}, {-1, kHidden}),
+                                                          false);
+        hidden = std::make_shared<ov::op::v1::Add>(params[0], flat);
+    }
+
+    auto und_rows = std::make_shared<ov::op::v8::Gather>(hidden, params[1], axis0);
+    auto logits = std::make_shared<ov::op::v0::MatMul>(und_rows, weights);
+    auto v_t = std::make_shared<ov::op::v1::Add>(params[5], make_constant<float>(ov::element::f32, {1}, {0.0f}));
     return std::make_shared<ov::Model>(ov::ResultVector{make_result(logits, "logits"),
                                                         make_result(v_t, "v_t"),
                                                         make_result(present_key, "present.0.key"),
@@ -273,7 +293,7 @@ std::vector<float> expected_present(float stamp, std::size_t P, std::size_t S, s
 class BagelInferRequestTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        m_model = build_bagel_lm_model();
+        m_model = build_bagel_lm_model(true);
         m_record = std::make_shared<VariantCalls>();
         auto record = m_record;
         m_compiled = std::make_shared<ov::npuw::BagelCompiledModel>(
@@ -412,6 +432,44 @@ TEST_F(BagelInferRequestTest, MaskIsFoldedOnlyWhenThatKeepsItsMeaning) {
     EXPECT_EQ(m_record->calls.back().variant, 0u);
     EXPECT_EQ(variant_input<float>("attention_mask"),
               expected_mask(make_lm_inputs(4, 4, 2).at("attention_mask"), 4, 4, 4, 4, true));
+}
+
+// When FoldKeyPaddingMask changes no SDPA nodes (e.g. a graph with no foldable SDPA), requests with
+// foldable and non-foldable masks must share the unfolded variant rather than recompiling under a
+// one-entry cap.
+TEST_F(BagelInferRequestTest, FoldMaskNoOpReusesUnfoldedVariantWithOneEntryCap) {
+    for (bool start_with_foldable : {true, false}) {
+        m_record = std::make_shared<VariantCalls>();
+        m_compiled = std::make_shared<ov::npuw::BagelCompiledModel>(
+            build_bagel_lm_model(false),
+            std::make_shared<NullPlugin>(),
+            ov::AnyMap{{"NPUW_BAGEL_SEQ_BUCKETS", "4,8"},
+                       {"NPUW_BAGEL_KV_BUCKETS", "4,8"},
+                       {"NPUW_BAGEL_MAX_LM_VARIANTS", "1"}},
+            [record = m_record](const std::shared_ptr<ov::Model>& model,
+                                const std::shared_ptr<const ov::IPlugin>& plugin,
+                                const ov::AnyMap&) -> std::shared_ptr<ov::ICompiledModel> {
+                return std::make_shared<FakeSubCompiledModel>(model, plugin, record);
+            });
+        m_request = m_compiled->create_infer_request();
+
+        auto foldable = make_lm_inputs(4, 4, 2);
+        auto non_foldable = make_lm_inputs(4, 4, 2);
+        for (std::size_t r = 0; r < 4; ++r) {
+            non_foldable.at("attention_mask")->data<float>()[r * 8 + 2] = 600.f;
+        }
+
+        const auto& first = start_with_foldable ? foldable : non_foldable;
+        const auto& second = start_with_foldable ? non_foldable : foldable;
+        for (int iter = 0; iter < 3; ++iter) {
+            run(first);
+            EXPECT_EQ(m_record->compiled.size(), 1u)
+                << "start_with_foldable=" << start_with_foldable << " iter=" << iter;
+            run(second);
+            EXPECT_EQ(m_record->compiled.size(), 1u)
+                << "start_with_foldable=" << start_with_foldable << " iter=" << iter;
+        }
+    }
 }
 
 // --- Past KV ----------------------------------------------------------------
