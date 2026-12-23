@@ -490,48 +490,23 @@ public:
             if (const auto cached = terminals_cache->find(start_node); cached != terminals_cache->end())
                 return cached->second;
 
-            // Post-order DFS: schedule uncached propagating consumers first, then compute the
-            // current node from already-cached children. Re-scanning a small consumer list keeps
-            // the code simple while still avoiding repeated traversal of a shared tail.
-            std::vector<const Node*> stack{start_node};
-            std::unordered_set<const Node*> seen{start_node};
+            struct Edge {
+                const Node* consumer = nullptr;
+                Node* terminal_node = nullptr;
+                size_t terminal_input_index = 0;
+            };
+            struct Frame {
+                const Node* node = nullptr;
+                std::vector<Edge> edges;
+                size_t next_edge = 0;
+            };
 
-            while (!stack.empty()) {
-                const Node* node = stack.back();
-                if (terminals_cache->count(node)) {
-                    stack.pop_back();
-                    continue;
-                }
-
-                bool has_pending_consumer = false;
-                for (const auto& output : node->outputs()) {
-                    for (const auto& target_input : output.get_target_inputs()) {
-                        const auto consumer = target_input.get_node();
-                        if (ov::as_type_ptr<v0::Convert>(consumer->shared_from_this()))
-                            continue;
-                        if (!is_precision_propagating_op(consumer->shared_from_this()))
-                            continue;
-                        if (terminals_cache->count(consumer) || !seen.insert(consumer).second)
-                            continue;
-                        stack.push_back(consumer);
-                        has_pending_consumer = true;
-                        break;
-                    }
-                    if (has_pending_consumer)
-                        break;
-                }
-                if (has_pending_consumer)
-                    continue;
-
-                stack.pop_back();
-
-                auto result = std::make_shared<TerminalInputs>();
-                const auto add_terminal = [&](Node* consumer, size_t input_index) {
-                    const TerminalInput terminal{consumer, input_index};
-                    if (std::find(result->begin(), result->end(), terminal) == result->end())
-                        result->push_back(terminal);
-                };
-
+            // Collect the outgoing edges of a node once. Each edge is either a terminal Convert
+            // input or another precision-propagating op; any other Convert interrupts the chain,
+            // the same way it interrupts down propagation.
+            auto make_frame = [](const Node* node) {
+                Frame frame;
+                frame.node = node;
                 for (const auto& output : node->outputs()) {
                     for (const auto& target_input : output.get_target_inputs()) {
                         const auto consumer = target_input.get_node();
@@ -542,25 +517,61 @@ public:
                             // the chain must stay in f32 as well.
                             if ((terminal_input_type.is_real() || terminal_input_type == element::boolean) &&
                                 to_integer->get_convert_element_type().is_integral_number())
-                                add_terminal(consumer, target_input.get_index());
-                            // Any other Convert interrupts the chain, the same way it interrupts
-                            // down propagation.
+                                frame.edges.push_back({nullptr, consumer, target_input.get_index()});
                             continue;
                         }
 
                         if (!is_precision_propagating_op(consumer->shared_from_this()))
                             continue;
 
-                        const auto cached = terminals_cache->find(consumer);
-                        if (cached == terminals_cache->end())
-                            continue;
+                        frame.edges.push_back({consumer, nullptr, 0});
+                    }
+                }
+                return frame;
+            };
 
+            // Iterative post-order DFS: push one uncached consumer at a time, then compute the
+            // current node once all its consumers have cached terminal lists.
+            std::vector<Frame> stack;
+            std::unordered_set<const Node*> seen;
+            stack.push_back(make_frame(start_node));
+            seen.insert(start_node);
+
+            while (!stack.empty()) {
+                Frame& frame = stack.back();
+                if (terminals_cache->count(frame.node)) {
+                    stack.pop_back();
+                    continue;
+                }
+
+                if (frame.next_edge < frame.edges.size()) {
+                    const Node* consumer = frame.edges[frame.next_edge].consumer;
+                    if (consumer != nullptr && !terminals_cache->count(consumer) && seen.insert(consumer).second) {
+                        stack.push_back(make_frame(consumer));
+                        continue;
+                    }
+                    ++frame.next_edge;
+                    continue;
+                }
+
+                auto result = std::make_shared<TerminalInputs>();
+                const auto add_terminal = [&](Node* consumer, size_t input_index) {
+                    const TerminalInput terminal{consumer, input_index};
+                    if (std::find(result->begin(), result->end(), terminal) == result->end())
+                        result->push_back(terminal);
+                };
+                for (const auto& edge : frame.edges) {
+                    if (edge.consumer == nullptr) {
+                        add_terminal(edge.terminal_node, edge.terminal_input_index);
+                    } else if (const auto cached = terminals_cache->find(edge.consumer);
+                               cached != terminals_cache->end()) {
                         for (const auto& terminal : *(cached->second))
                             add_terminal(terminal.first, terminal.second);
                     }
                 }
 
-                (*terminals_cache)[node] = std::move(result);
+                (*terminals_cache)[frame.node] = std::move(result);
+                stack.pop_back();
             }
 
             return terminals_cache->at(start_node);
