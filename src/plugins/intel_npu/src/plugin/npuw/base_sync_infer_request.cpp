@@ -18,7 +18,6 @@
 #include "moe/moe_subgraph.hpp"
 #include "openvino/core/parallel.hpp"
 #include "util.hpp"
-#include "weight_sharing_tensor_view.hpp"
 
 ov::npuw::IBaseInferRequest::IBaseInferRequest(const std::shared_ptr<ov::npuw::CompiledModel>& compiled_model)
     : ov::ISyncInferRequest(compiled_model),
@@ -378,9 +377,9 @@ void ov::npuw::IBaseInferRequest::unpack_closure(std::size_t idx, RqPtr request)
                 // Remember where copy is requried
                 closure_copy_required.push_back(cidx);
             } else {
-                // Easy case, just set one to another. A shared weight (WeightSharingTensorView) is given to the
-                // device as its remote tensor, see set_weight_tensor()
-                ov::npuw::weights::set_weight_tensor(request, iport, ov::get_tensor_impl(closure));
+                // Easy case, just set one to another. A shared weight is set as its WeightSharingTensorView:
+                // the failsafe request gives its device the remote tensor if it was imported into it
+                request->set_tensor(iport, ov::get_tensor_impl(closure));
             }
         }
     }  // for(closure)
@@ -573,7 +572,7 @@ void ov::npuw::IBaseInferRequest::handle_quant_host_gather(std::size_t idx, RqPt
         NPUW_ASSERT(quant_unpack_gather.idx_idx != -1 && quant_unpack_gather.src_w_idx != -1);
 
         // The vocab tensors are closures: read them from the closure itself, as the host gather above does.
-        // The subrequest may hold the remote tensor of a shared weight (see select_tensor_for_device()),
+        // A device request may hold the remote tensor of a shared weight (see select_tensor_for_device()),
         // which can't be read on the host (IRemoteTensor::data() throws).
         auto host_input = [&](int64_t input_idx) -> ov::SoPtr<ov::ITensor> {
             const auto in_idx = static_cast<std::size_t>(input_idx);

@@ -32,9 +32,10 @@ class InferRequest;
 // the full chain becomes:
 //
 //   AccuracyChecked( main = Failsafe(NPU -> CPU), ref = CPU )
-// Selects the tensor of a shared weight (WeightSharingTensorView) for each of its requests: the remote tensor
+// A shared weight (WeightSharingTensorView) is given as it is to the main request (a failsafe request: it selects the
+// tensor for its device) and as the tensor for the reference device to the reference request: the remote tensor
 // imported into the main device must not reach the reference device (e.g. CPU).
-class CompiledModel final : public ov::ICompiledModel, public ov::npuw::weights::SelectsWeightSharingTensors {
+class CompiledModel final : public ov::ICompiledModel {
 public:
     // Checker: returns true when the output pair is considered accurate.
     using Checker = std::function<bool(const ov::SoPtr<ov::ITensor>&, const ov::SoPtr<ov::ITensor>&)>;
@@ -103,8 +104,7 @@ public:
 private:
     void ensure_main_request_locked() const;
     void ensure_ref_request_locked() const;
-    // Bind the tensor to the main/reference request: a shared weight is given as the tensor for its device
-    void set_main_tensor_locked(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) const;
+    // Binds the tensor to the reference request: a shared weight is given as the tensor for the reference device
     void set_ref_tensor_locked(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) const;
 
     std::shared_ptr<const CompiledModel> m_acc_compiled_model;

@@ -36,14 +36,8 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::failsafe::CompiledModel::create(
     OPENVINO_ASSERT(!devices.empty(), "Failsafe compiled model requires at least one device");
     OPENVINO_ASSERT(static_cast<bool>(factory), "Failsafe compiled model requires a factory");
 
-    if (devices.size() == 1u) {
-        auto compiled_model = factory(devices.front());
-        OPENVINO_ASSERT(compiled_model._ptr != nullptr,
-                        "Failsafe factory returned null compiled model for device ",
-                        devices.front());
-        return compiled_model;
-    }
-
+    // Wraps a single device too: NPUW binds the shared weights to the requests as WeightSharingTensorView, and the
+    // failsafe request selects the tensor for its device (see InferRequest::set_tensor())
     auto compiled_model = std::make_shared<CompiledModel>(model, plugin, devices, factory);
     std::lock_guard<std::mutex> lock(compiled_model->m_mutex);
     compiled_model->ensure_active_compiled_model_locked();
@@ -217,7 +211,7 @@ void ov::npuw::failsafe::InferRequest::infer() {
         input_tensors.push_back(Binding{port, get_tensor_locked(port)});
     }
     for (auto&& port : m_failsafe_compiled_model->outputs()) {
-        output_tensors.push_back(Binding{port, m_request->get_tensor(port)});
+        output_tensors.push_back(Binding{port, m_request->get_tensor(inner_port_locked(port))});
     }
 
     while (true) {
@@ -229,7 +223,7 @@ void ov::npuw::failsafe::InferRequest::infer() {
                     set_inner_tensor_locked(binding.first, binding.second);
                 }
                 for (auto&& binding : output_tensors) {
-                    m_request->set_tensor(binding.first, binding.second);
+                    m_request->set_tensor(inner_port_locked(binding.first), binding.second);
                 }
             }
             m_request->infer();
@@ -247,15 +241,25 @@ void ov::npuw::failsafe::InferRequest::infer() {
     }
 }
 
+ov::Output<const ov::Node> ov::npuw::failsafe::InferRequest::inner_port_locked(
+    const ov::Output<const ov::Node>& port) const {
+    // The inner request may resolve its own ports only (e.g. a compiled model imported from a cache rebuilds its
+    // I/O nodes): give it its port at the same index
+    auto found = find_port(port);
+    OPENVINO_ASSERT(found.found(), "Cannot find failsafe port ", port);
+    const auto& inner_model = m_request->get_compiled_model();
+    return found.is_input() ? inner_model->inputs().at(found.idx) : inner_model->outputs().at(found.idx);
+}
+
 void ov::npuw::failsafe::InferRequest::set_inner_tensor_locked(const ov::Output<const ov::Node>& port,
                                                                const ov::SoPtr<ov::ITensor>& tensor) const {
     if (ov::npuw::weights::has_device_tensor(tensor)) {
         m_request->set_tensor(
-            port,
+            inner_port_locked(port),
             ov::npuw::weights::select_tensor_for_device(tensor, m_failsafe_compiled_model->active_device_name()));
         return;
     }
-    m_request->set_tensor(port, tensor);
+    m_request->set_tensor(inner_port_locked(port), tensor);
 }
 
 ov::SoPtr<ov::ITensor> ov::npuw::failsafe::InferRequest::get_tensor_locked(
@@ -266,7 +270,7 @@ ov::SoPtr<ov::ITensor> ov::npuw::failsafe::InferRequest::get_tensor_locked(
             return it->second;
         }
     }
-    return m_request->get_tensor(port);
+    return m_request->get_tensor(inner_port_locked(port));
 }
 
 ov::SoPtr<ov::ITensor> ov::npuw::failsafe::InferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {

@@ -125,11 +125,6 @@ void InferRequest::ensure_ref_request_locked() const {
     OPENVINO_ASSERT(m_ref_request, "AccuracyChecked: failed to create reference infer request");
 }
 
-void InferRequest::set_main_tensor_locked(const ov::Output<const ov::Node>& port,
-                                          const ov::SoPtr<ov::ITensor>& tensor) const {
-    ov::npuw::weights::set_weight_tensor({m_main_request, {}}, port, tensor);
-}
-
 void InferRequest::set_ref_tensor_locked(const ov::Output<const ov::Node>& port,
                                          const ov::SoPtr<ov::ITensor>& tensor) const {
     m_ref_request->set_tensor(port,
@@ -268,12 +263,9 @@ void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::
         return;
     }
 
+    // The main request is a failsafe request: it takes a shared weight as it is and selects the tensor for its device
     ensure_main_request_locked();
-    if (found.is_input()) {
-        set_main_tensor_locked(port, tensor);
-    } else {
-        m_main_request->set_tensor(port, tensor);
-    }
+    m_main_request->set_tensor(port, tensor);
 }
 
 void InferRequest::check_tensors() const {}

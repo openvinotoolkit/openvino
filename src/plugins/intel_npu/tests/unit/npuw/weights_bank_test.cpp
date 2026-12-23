@@ -691,11 +691,15 @@ TEST(SharedWeightLazyTensorTest, SharedConstMetaCreatesTheSharedWeightInsteadOfA
         const auto view = as_weight_sharing_tensor_view(ov::get_tensor_impl(created[name]));
         ASSERT_NE(view, nullptr);
         ASSERT_TRUE(view->has_remote_tensor());
+        // REQUIREMENT: the remote tensor is given to the NPU only (it is not accessible otherwise)
+        const auto remote = select_tensor_for_device(ov::get_tensor_impl(created[name]), "NPU");
+        EXPECT_NE(remote._ptr, view);
+        EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(created[name]), "CPU")._ptr, view);
         EXPECT_FALSE(created[name].is<ov::RemoteTensor>());
-        EXPECT_TRUE(ov::make_tensor(view->get_remote_tensor()).is<ov::RemoteTensor>());
+        EXPECT_TRUE(ov::make_tensor(remote).is<ov::RemoteTensor>());
         // data() is the shared view, the remote tensor imports the same memory
         EXPECT_EQ(created[name].data(), constant->get_data_ptr());
-        EXPECT_EQ(tensor_data_ptr(ov::make_tensor(view->get_remote_tensor())), constant->get_data_ptr());
+        EXPECT_EQ(tensor_data_ptr(ov::make_tensor(remote)), constant->get_data_ptr());
         EXPECT_EQ(created[name].get_shape(), constant->get_shape());
         // The parameters: the IDs of the shared weight for the shared view, the import parameters for the remote one
         EXPECT_EQ(view->get_shared_view_params().at(ov::npuw::weights::shared_view_source_id_key).as<uint64_t>(),
@@ -705,8 +709,6 @@ TEST(SharedWeightLazyTensorTest, SharedConstMetaCreatesTheSharedWeightInsteadOfA
         EXPECT_EQ(view->get_remote_tensor_params().at(ov::intel_npu::mem_handle.name()).as<void*>(),
                   constant->get_data_ptr());
         EXPECT_EQ(view->get_remote_tensor_params().count(ov::intel_npu::import_size.name()), 1u);
-        // REQUIREMENT: set_tensor() gets the remote tensor
-        EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(created[name]))._ptr, view->get_remote_tensor()._ptr);
         lt.detach();
     }
     shared.reset();
@@ -720,7 +722,7 @@ TEST(SharedWeightLazyTensorTest, SharedConstMetaCreatesTheSharedWeightInsteadOfA
     // REQUIREMENT: the remote tensor alone (e.g. kept by a device after set_tensor()) owns its source too
     std::map<std::string, ov::SoPtr<ov::ITensor>> remote_tensors;
     for (const auto& name : shared_constant_names) {
-        remote_tensors[name] = select_tensor_for_device(ov::get_tensor_impl(created.at(name)));
+        remote_tensors[name] = select_tensor_for_device(ov::get_tensor_impl(created.at(name)), "NPU");
     }
     created.clear();
     for (const auto& name : shared_constant_names) {
@@ -758,7 +760,7 @@ TEST(WeightSharingTensorViewTest, DispatchesDataToSharedViewAndCopyToRemoteTenso
     EXPECT_EQ(read_u8(tensor), remote_memory);
     // REQUIREMENT: set_tensor() gets the remote tensor
     EXPECT_TRUE(has_device_tensor(ov::get_tensor_impl(tensor)));
-    EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(tensor))._ptr, remote._ptr);
+    EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(tensor), "NPU")._ptr, remote._ptr);
     EXPECT_EQ(hybrid->get_shared_view_params().at(ov::npuw::weights::shared_view_source_id_key).as<uint64_t>(), 7u);
     // REQUIREMENT: the shape of a weight is fixed
     EXPECT_NO_THROW(hybrid->set_shape(shape));
@@ -770,12 +772,12 @@ TEST(WeightSharingTensorViewTest, DispatchesDataToSharedViewAndCopyToRemoteTenso
     EXPECT_FALSE(view_only->has_remote_tensor());
     EXPECT_FALSE(has_device_tensor(ov::get_tensor_impl(view_only_tensor)));
     EXPECT_EQ(read_u8(view_only_tensor), host_memory);
-    EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(view_only_tensor))._ptr, view_only);
+    EXPECT_EQ(select_tensor_for_device(ov::get_tensor_impl(view_only_tensor), "NPU")._ptr, view_only);
 
     // Any other tensor is given to the device as it is
     EXPECT_FALSE(has_device_tensor(shared_view));
     EXPECT_FALSE(has_device_tensor(ov::SoPtr<ov::ITensor>{}));
-    EXPECT_EQ(select_tensor_for_device(shared_view)._ptr, shared_view._ptr);
+    EXPECT_EQ(select_tensor_for_device(shared_view, "NPU")._ptr, shared_view._ptr);
     EXPECT_EQ(as_weight_sharing_tensor_view(shared_view), nullptr);
 }
 
@@ -817,7 +819,7 @@ TEST(WeightSharingTensorViewTest, MoEExpertSliceOfSharedWeightIsAWeightSharingTe
     const size_t expert_offset = expert_id * ov::shape_size(expert_shape);
     EXPECT_EQ(expert.get_shape(), expert_shape);
     EXPECT_EQ(expert.data(), memory.data() + expert_offset);
-    const auto device_tensor = select_tensor_for_device(ov::get_tensor_impl(expert));
+    const auto device_tensor = select_tensor_for_device(ov::get_tensor_impl(expert), "NPU");
     EXPECT_NE(std::dynamic_pointer_cast<ov::IRemoteTensor>(device_tensor._ptr), nullptr);
     EXPECT_EQ(device_tensor->get_shape(), expert_shape);
     EXPECT_EQ(ov::get_tensor_data_offset(*device_tensor), expert_offset);
@@ -965,7 +967,7 @@ TEST_P(WeightsBankTest, SharedConstantsAreAdoptedWithoutAllocation) {
         } else {
             ASSERT_NE(view, nullptr);
             EXPECT_TRUE(view->has_remote_tensor());
-            EXPECT_TRUE(ov::make_tensor(select_tensor_for_device(ov::get_tensor_impl(stored))).is<ov::RemoteTensor>());
+            EXPECT_TRUE(ov::make_tensor(select_tensor_for_device(ov::get_tensor_impl(stored), "NPU")).is<ov::RemoteTensor>());
         }
     }
     // REQUIREMENT: the bank evaluation does not modify the context of the shared weights (read concurrently by the

@@ -469,7 +469,7 @@ TEST(FailsafeCompiledModelTest, InferFailureWithoutFallbackPropagatesError) {
     }
 }
 
-TEST(FailsafeCompiledModelTest, SingleDeviceReturnsRawCompiledModel) {
+TEST(FailsafeCompiledModelTest, SingleDeviceIsWrapped) {
     auto model = make_test_model();
     auto plugin = std::make_shared<NullPlugin>();
     auto first = std::make_shared<CandidateState>(CandidateState{"CPU"});
@@ -478,7 +478,8 @@ TEST(FailsafeCompiledModelTest, SingleDeviceReturnsRawCompiledModel) {
         model, plugin, {"CPU"},
         make_factory(model, plugin, {{"CPU", first}}));
 
-    EXPECT_EQ(std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr), nullptr);
+    // Always a failsafe model: its requests select the tensor of the shared weights for their device
+    EXPECT_NE(std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr), nullptr);
     ASSERT_NE(so._ptr, nullptr);
     EXPECT_EQ(so->get_property(kCandidateProperty).as<std::string>(), "CPU");
     auto devices = so->get_property(ov::execution_devices.name()).as<std::vector<std::string>>();
@@ -575,34 +576,26 @@ TEST(FailsafeCompiledModelTest, SettingAPlainTensorForgetsTheSharedWeight) {
     EXPECT_EQ(request->get_tensor(port)._ptr, plain._ptr);
 }
 
-TEST(FailsafeCompiledModelTest, SetWeightTensorGivesTheViewToFailsafeAndTheRemoteTensorToAPlainRequest) {
+TEST(FailsafeCompiledModelTest, SingleDeviceGivesSharedWeightAsRemoteTensorToNpuAndKeepsTheView) {
     auto model = make_test_model();
     auto plugin = std::make_shared<NullPlugin>();
     auto npu = std::make_shared<CandidateState>(CandidateState{"NPU", nullptr});
-    auto cpu = std::make_shared<CandidateState>(CandidateState{"CPU", nullptr});
+
+    auto so = ov::npuw::failsafe::CompiledModel::create(model, plugin, {"NPU"}, make_factory(model, plugin, {{"NPU", npu}}));
+    auto compiled = std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(so._ptr);
+    ASSERT_NE(compiled, nullptr);
+    ov::SoPtr<ov::IAsyncInferRequest> request{compiled->create_infer_request(), {}};
+    const auto& port = compiled->inputs().front();
+
+    // NPUW sets the view as it is: the failsafe request gives the NPU the imported memory
     const auto weight = make_shared_weight(5.f);
-
-    // Failsafe selects itself: it keeps the view and gives the remote tensor to its NPU request
-    auto failsafe = ov::npuw::failsafe::CompiledModel::create(model,
-                                                              plugin,
-                                                              {"NPU", "CPU"},
-                                                              make_factory(model, plugin, {{"NPU", npu}, {"CPU", cpu}}));
-    ov::SoPtr<ov::IAsyncInferRequest> failsafe_request{failsafe->create_infer_request(), {}};
-    const auto& failsafe_port = failsafe->inputs().front();
-    ov::npuw::weights::set_weight_tensor(failsafe_request, failsafe_port, weight.view);
-    EXPECT_EQ(failsafe_request->get_tensor(failsafe_port)._ptr, weight.view._ptr);
+    request->set_tensor(port, weight.view);
+    ASSERT_FALSE(npu->bound_inputs.empty());
     EXPECT_EQ(npu->bound_inputs.back()._ptr, weight.remote._ptr);
+    EXPECT_EQ(request->get_tensor(port)._ptr, weight.view._ptr);
 
-    // A plain device request (e.g. failsafe with a single device) gets the remote tensor
-    auto plain_npu = std::make_shared<CandidateState>(CandidateState{"NPU", nullptr});
-    auto plain = ov::npuw::failsafe::CompiledModel::create(model,
-                                                           plugin,
-                                                           {"NPU"},
-                                                           make_factory(model, plugin, {{"NPU", plain_npu}}));
-    ASSERT_EQ(std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(plain._ptr), nullptr);
-    ov::SoPtr<ov::IAsyncInferRequest> plain_request{plain->create_infer_request(), {}};
-    ov::npuw::weights::set_weight_tensor(plain_request, plain->inputs().front(), weight.view);
-    EXPECT_EQ(plain_npu->bound_inputs.back()._ptr, weight.remote._ptr);
+    ASSERT_NO_THROW(request->infer());
+    EXPECT_FLOAT_EQ(npu->last_input_value, 5.f);
 }
 
 TEST(FailsafeCompiledModelTest, SelectTensorForDeviceGivesTheRemoteTensorOnlyToItsDevice) {
