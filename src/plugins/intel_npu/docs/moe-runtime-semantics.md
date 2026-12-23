@@ -99,6 +99,22 @@ does not select a kernel. `NPUW_MOE_SCALE_GM_F32` additionally converts relaid
 f16 scales to f32 on the host. Both options default to `NO`; the f32 option is
 ignored without the relayout option.
 
+For f16 source scales, f32 relayout doubles the final scale storage from two to
+four bytes per element. During materialization, the permuted f16 intermediate
+and f32 result coexist, in addition to the source and any other cached or
+concurrently materialized tensors. Actual peak memory depends on their
+lifetimes and parallelism. Compare peak host and device memory, as well as
+accuracy, TTFT and TPOT, with the option disabled, enabled with f16 scales, and
+enabled with f32 scales.
+
+The private options can be read back from an NPUW `CompiledModel` using
+`get_property("NPUW_MOE_SCALE_GM")` and
+`get_property("NPUW_MOE_SCALE_GM_F32")`. These read-only values are the
+configuration for that compiled stage, not proof that a scale was transformed
+or a particular kernel was selected. An LLM wrapper forwards these property
+queries to its prefill stage; generate stages can have different configurations,
+so the returned values do not describe all LLM stages.
+
 For an LLM whose generate graph supports `FUSED` MoE, an example configuration is:
 
 ```cpp

@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -18,7 +19,9 @@
 #include "attention.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
+#include "logging.hpp"
 #include "model_builder.hpp"
+#include "openvino/core/log.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
 #include "partitioning/online/compiler.hpp"
@@ -501,6 +504,51 @@ TEST(PartitioningOptionsTest, FuncallForAllPromotesUnaryGroupsToFunctions) {
         std::any_of(partitioning.subgraphs.begin(), partitioning.subgraphs.end(), [](const ov::npuw::Subgraph& sg) {
             return sg._forced_to_fcall || !sg._funcall.empty() || !sg._repeated_id.empty();
         }));
+}
+
+TEST(PartitioningOptionsTest, WarnsOncePerPartitioningWhenMoeScaleF32IsIgnored) {
+    if (ov::npuw::get_log_level() < ov::npuw::LogLevel::Warning) {
+        GTEST_SKIP() << "Set OPENVINO_NPUW_LOG_LEVEL=WARNING to test warning logging";
+    }
+
+    std::atomic<std::size_t> warnings{0};
+    ov::util::LogCallback callback = [&](std::string_view message) {
+        if (message.find("NPUW_MOE_SCALE_GM_F32 is ignored without NPUW_MOE_SCALE_GM") != std::string_view::npos) {
+            ++warnings;
+        }
+    };
+    ov::util::set_log_callback(callback);
+    struct ResetLogCallback {
+        ~ResetLogCallback() {
+            ov::util::reset_log_callback();
+        }
+    } reset_log_callback;
+
+    auto folded_cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"},
+                                {"NPUW_ONLINE_ISOLATE", "Op:Sin/compute"},
+                                {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                                {"NPUW_FOLD", "YES"},
+                                {"NPUW_MOE_SCALE_GM", "NO"},
+                                {"NPUW_MOE_SCALE_GM_F32", "YES"}});
+    const auto folded = ov::npuw::getPartitioning(build_unary_chain_model(), folded_cfg);
+    ASSERT_GE(folded.functions.size(), 2u);
+    EXPECT_EQ(warnings.load(), 1u);
+
+    auto unfolded_cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "NONE"},
+                                  {"NPUW_FOLD", "NO"},
+                                  {"NPUW_MOE_SCALE_GM", "NO"},
+                                  {"NPUW_MOE_SCALE_GM_F32", "YES"}});
+    const auto unfolded = ov::npuw::getPartitioning(build_unary_chain_model(), unfolded_cfg);
+    EXPECT_TRUE(unfolded.functions.empty());
+    EXPECT_EQ(warnings.load(), 2u);
+
+    auto enabled_cfg =
+        make_cfg({{"NPUW_ONLINE_PIPELINE", "NONE"}, {"NPUW_MOE_SCALE_GM", "YES"}, {"NPUW_MOE_SCALE_GM_F32", "YES"}});
+    (void)ov::npuw::getPartitioning(build_unary_chain_model(), enabled_cfg);
+    auto disabled_cfg =
+        make_cfg({{"NPUW_ONLINE_PIPELINE", "NONE"}, {"NPUW_MOE_SCALE_GM", "NO"}, {"NPUW_MOE_SCALE_GM_F32", "NO"}});
+    (void)ov::npuw::getPartitioning(build_unary_chain_model(), disabled_cfg);
+    EXPECT_EQ(warnings.load(), 2u);
 }
 
 TEST(PartitioningOptionsTest, OptimizedOutForcedFunctionsAreNotMaterialized) {

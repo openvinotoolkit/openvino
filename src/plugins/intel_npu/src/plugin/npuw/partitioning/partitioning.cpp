@@ -2483,8 +2483,6 @@ void Partitioner::optimize(const std::string& func_name) {
         // Permute first: the f32 conversion is applied on top of the relaid-out closure
         do_permute(ctx);
         do_convert(ctx.closures_to_f32, ov::element::f32);
-    } else if (cfg.get<::intel_npu::NPUW_MOE_SCALE_GM_F32>()) {
-        LOG_WARN("NPUW_MOE_SCALE_GM_F32 is ignored without NPUW_MOE_SCALE_GM");
     }
 
     if (!cfg.get<::intel_npu::NPUW_DQ>()) {
@@ -2717,6 +2715,10 @@ ov::npuw::Partitioning ov::npuw::getPartitioning(const std::shared_ptr<ov::Model
                                                  const ov::npuw::PartitioningContext& ctx) {
     LOG_INFO("Building partitioning for model " << model->get_friendly_name() << "...");
     LOG_BLOCK();
+
+    if (cfg.get<::intel_npu::NPUW_MOE_SCALE_GM_F32>() && !cfg.get<::intel_npu::NPUW_MOE_SCALE_GM>()) {
+        LOG_WARN("NPUW_MOE_SCALE_GM_F32 is ignored without NPUW_MOE_SCALE_GM");
+    }
 
     ov::npuw::Ensemble ens;
     ov::npuw::Partitioning P;

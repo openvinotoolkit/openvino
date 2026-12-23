@@ -3333,4 +3333,17 @@ void ov::npuw::CompiledModel::implement_properties() {
 #endif
     });
 #undef BIND
+
+    m_prop_to_opt.insert({
+        {ov::intel_npu::npuw::partitioning::moe_scale_group_major.name(),
+         {ov::PropertyMutability::RO,
+          [](const ::intel_npu::Config& config) -> ov::Any {
+              return config.get<::intel_npu::NPUW_MOE_SCALE_GM>();
+          }}},
+        {ov::intel_npu::npuw::partitioning::moe_scale_group_major_f32.name(),
+         {ov::PropertyMutability::RO,
+          [](const ::intel_npu::Config& config) -> ov::Any {
+              return config.get<::intel_npu::NPUW_MOE_SCALE_GM_F32>();
+          }}},
+    });
 }
