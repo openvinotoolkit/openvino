@@ -103,6 +103,9 @@ enum class OpCode : uint16_t {
     // v1.2.0
     BUFFER_FROM_CONST = 0x52,
     BUFFER_COPY = 0x53,
+
+    // v1.3.0
+    GET_DEVICE_TILE_COUNT = 0x54,
 };
 
 enum class RoundingMode : int16_t {

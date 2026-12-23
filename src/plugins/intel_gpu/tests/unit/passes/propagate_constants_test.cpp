@@ -542,6 +542,53 @@ TEST(propagate_constants, concat_in_subgraph) {
     }
 }
 
+// Verifies that a concat with a computed constant input is not optimized in place: propagate_constants replaces the
+// constant by data, which keeps its own buffer, so an in-place concat would not read it.
+//
+// Topology:
+//   data("a") --+--> eltwise("w_sum", a + b) ----------+
+//   data("b") --+                                      +--> concatenation("cat", feature) --> activation("out", 2x)
+//   input_layout("input") --> activation("in_1", x + 1) --+
+TEST(propagate_constants, constant_input_of_concat) {
+    auto& engine = get_test_engine();
+
+    const auto l = layout{{1, 2, 2, 2}, data_types::f32, format::bfyx};
+    const std::vector<float> a_values = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+    const std::vector<float> b_values = {0.5f, -1.f, 2.f, 0.25f, -0.5f, 1.5f, 3.f, -2.f};
+    const std::vector<float> in_values = {10.f, 20.f, 30.f, 40.f, 50.f, 60.f, 70.f, 80.f};
+    auto a = engine.allocate_memory(l);
+    auto b = engine.allocate_memory(l);
+    set_values(a, a_values);
+    set_values(b, b_values);
+
+    topology topology(input_layout("input", l),
+                      data("a", a),
+                      data("b", b),
+                      eltwise("w_sum", input_info("a"), input_info("b"), eltwise_mode::sum),
+                      activation("in_1", input_info("input"), activation_func::linear, {1.f, 1.f}),
+                      concatenation("cat", {input_info("w_sum"), input_info("in_1")}, 1),
+                      activation("out", input_info("cat"), activation_func::linear, {2.f, 0.f}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+
+    auto prog = network.get_program();
+    ASSERT_TRUE(prog->get_node("w_sum").is_type<data>());
+    ASSERT_FALSE(prog->get_node("cat").can_be_optimized());
+
+    auto input = engine.allocate_memory(l);
+    set_values(input, in_values);
+    network.set_input_data("input", input);
+    auto outputs = network.execute();
+    auto out = get_output_values_to_float(network, outputs.at("out"));
+    ASSERT_EQ(out.size(), 2 * a_values.size());
+    for (size_t i = 0; i < a_values.size(); ++i) {
+        ASSERT_FLOAT_EQ(out[i], 2.f * (a_values[i] + b_values[i])) << "i=" << i;
+        ASSERT_FLOAT_EQ(out[a_values.size() + i], 2.f * (in_values[i] + 1.f)) << "i=" << i;
+    }
+}
+
 // Verifies a subgraph with two outputs where one reads the other: the first is replaced by data while the second, a
 // constant user that is replaced after it, is disconnected from it on both sides.
 //

@@ -243,6 +243,7 @@ void fill_unset(decode_tuning& t, const decode_tuning& older) {
 decode_tuning get_decode_tuning(gpu_arch arch, const decode_shape& s) {
     decode_tuning t;
     switch (get_tuned_arch(arch)) {
+    case tuned_arch::xe3p:
     case tuned_arch::xe3:
         fill_unset(t, xe3_decode_tuning(s));
         [[fallthrough]];
