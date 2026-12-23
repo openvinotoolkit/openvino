@@ -5,8 +5,6 @@
 #include "weights_bank.hpp"
 
 #include <algorithm>
-#include <cctype>
-#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -92,41 +90,6 @@ Bank::Bank(const std::shared_ptr<const ov::ICore>& core,
     }
 }
 
-static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
-                                ov::AnyMap new_params,
-                                const std::string& alloc_device) {
-    // TODO properties are NPU specific at the moment, consider generalizing if needed
-    if (!ov::npuw::util::starts_with(alloc_device, "NPU")) {
-        return;
-    }
-
-    if (!stored_params) {
-        // if stored_params doesn't exist yet, we simply store the incoming params
-        stored_params = std::move(new_params);
-        return;
-    }
-
-    // If the stored_params has already the property "ov::intel_npu::tensor_type" and
-    // next params does not have it, we remove it from the stored_params to indicate it's must be cacheable
-    // and we must not optimize it, as a tensor shared by several closures stays cacheable if any of them is read by the
-    // host.
-    const auto tensor_type = ov::intel_npu::tensor_type.name();
-    if (new_params.count(tensor_type) == 0) {
-        LOG_WARN("Removing intel_npu::tensor_type from stored_params for device: "
-                 << alloc_device << " will not affect the existing allocations that have already been made");
-        stored_params->erase(tensor_type);
-    } else {
-        // If the stored_params hasn't had the parameter from the very beginning,
-        // we must not set the tensor type in stored_params from new_params,
-        // as absence of the param means that some consumers expect the tensor to be cacheable.
-        new_params.erase(tensor_type);
-    }
-
-    for (const auto& param : new_params) {
-        stored_params->insert_or_assign(param.first, std::move(param.second));
-    }
-}
-
 int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device, ov::AnyMap params) {
     const std::string& device_for_alloc = m_alloc_device.empty() ? device : m_alloc_device;
 
@@ -142,12 +105,10 @@ int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device, ov
         auto& stored_tensor = device_bank.storage[uid];
         stored_tensor.lt = tensor;
 
-        merge_tensor_params(stored_tensor.params, std::move(params), device_for_alloc);
+        stored_tensor.params.gather_params(std::move(params), device_for_alloc);
         return uid;
     } else {
-        merge_tensor_params(device_bank.storage.at(iter_registered->second).params,
-                            std::move(params),
-                            device_for_alloc);
+        device_bank.storage.at(iter_registered->second).params.gather_params(std::move(params), device_for_alloc);
         // Already registered - can be safely detach the incoming tensor
         const_cast<LazyTensor&>(tensor).detach();
     }
@@ -193,36 +154,25 @@ struct TensorToAllocate {
     ov::AnyMap params;
 };
 
-static void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
-    if (st.params.count(ov::intel_npu::tensor_type.name())) {
+static void appendStat(Bank::Statistics& stat, const ov::Tensor& tensor, const ov::AnyMap& params) {
+    const auto byte_size = tensor.get_byte_size();
+    if (params.count(ov::intel_npu::tensor_type.name())) {
         stat.values["non_coherent_mem_weights"]++;
-        stat.values["non_coherent_mem_bytes"] += st.allocated_tensor.get_byte_size();
+        stat.values["non_coherent_mem_bytes"] += byte_size;
     }
     stat.values["total_weights"]++;
-    stat.values["total_bytes"] += st.allocated_tensor.get_byte_size();
+    stat.values["total_bytes"] += byte_size;
 }
 
-static bool wc_weights_requested() {
-    static const bool enabled = [] {
-        // OPENVINO_NPUW_WC_WEIGHTS=1 allocates NPU-only weights write-combined, i.e. not snooped by the NPU.
-        // Default value or absent is write-combined enabled (1).
-        const char* v = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
-        if (v == nullptr) {
-            // turn on by default
-            return true;
-        }
-        std::string wc_value(v);
-        std::transform(wc_value.begin(), wc_value.end(), wc_value.begin(), [](unsigned char c) {
-            return std::tolower(c);
-        });
-        return wc_value.empty() || wc_value == "1" || wc_value == "true" || wc_value == "yes";
-    }();
-    return enabled;
+static void resetStat(std::unordered_map<std::string, Bank::Statistics>& stat) {
+    for (auto& [device, statistics] : stat) {
+        statistics.reset();
+    }
 }
 
 void Bank::evaluate_and_allocate() {
     std::unique_lock guard(m_mutex);
-
+    resetStat(m_statistics);
     for (auto&& bank : m_device_banks) {
         const auto& device_for_alloc = bank.first;
         auto& device_bank = bank.second;
@@ -306,7 +256,7 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
                     "Tensor should be registered first!");
         auto uid = iter_device_registered->second;
         uids_to_allocated.push_back(
-            {lt.eval_meta(), ov::Tensor(), uid, device_bank.storage.at(uid).params.value_or(ov::AnyMap{})});
+            {lt.eval_meta(), ov::Tensor(), uid, device_bank.storage.at(uid).params.get_allocation_modifiers(device)});
     }
     // Sort by UIDs, lowest first
     std::sort(uids_to_allocated.begin(),
@@ -316,12 +266,8 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
               });
 
     // Allocate memory sequentially - in order of UID
-    const bool use_wc = wc_weights_requested();
     RemoteCtxCacheMap remote_ctxs;
     for (auto&& allocated : uids_to_allocated) {
-        if (!use_wc) {
-            allocated.params.erase(ov::intel_npu::tensor_type.name());
-        }
         auto ctx = get_cached_remote_context(remote_ctxs, m_core, device, allocated.params);
         // The main difference here in comparison to the CPU path is that
         // we don't ask WeightSharingContextAccessor for creating the shared buffer beforehand,
@@ -335,10 +281,10 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         ov::Tensor tensor = tensor_factory(ctx._ptr, allocated.meta.type, allocated.meta.shape, nullptr);
         this->register_tensor_as_shared_weight_source(allocated.uid, device, tensor);
         allocated = {allocated.meta, std::move(tensor), allocated.uid, allocated.params};
-        appendStat(m_statistics[device], allocated);
+        appendStat(m_statistics[device], allocated.allocated_tensor, allocated.params);
     }
-    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
-                                        << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
+    auto& statistics = m_statistics[device];
+    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": " << statistics.to_string());
 
     // Evaluate and copy into the device memory
     ov::parallel_for(uids_to_allocated.size(), [&](std::size_t idx) {
@@ -411,10 +357,34 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
     LOG_INFO("Deserializing weights bank...");
     LOG_BLOCK();
 
+    RemoteCtxCacheMap remote_ctxs;
+    const TensorImportAllocator allocate =
+        [&](int64_t uid, const std::string& device, const ov::element::Type& type, const ov::Shape& shape) {
+            ov::AnyMap params;
+            const auto tensor_params = m_tensor_params.by_uid.find(uid);
+            if (tensor_params != m_tensor_params.by_uid.end()) {
+                params = tensor_params->second.get_allowable_import_modifiers(type, device);
+            }
+            auto context = get_cached_remote_context(remote_ctxs, m_core, device, params);
+            auto tensor = tensor_factory(context._ptr, type, shape, nullptr);
+            appendStat(m_statistics[device], tensor, params);
+            return tensor;
+        };
+
+    auto print_tensors_stat = [this]() {
+        if (ov::npuw::get_log_level() >= ov::npuw::LogLevel::Info) {
+            std::ostringstream oss;
+            for (const auto& [device, device_bank] : m_device_banks) {
+                oss << "'" << device << "': " << m_statistics[device].to_string() << "\n";
+            }
+            LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' summary:\n" << oss.str());
+        }
+    };
     {
         std::unique_lock guard(m_mutex);
+        resetStat(m_statistics);
         if (m_context) {
-            auto deserialized_uids_by_weight_ctx = this->consume_from(stream, *m_core);
+            auto deserialized_uids_by_weight_ctx = this->consume_from(stream, allocate);
             for (auto uid : deserialized_uids_by_weight_ctx) {
                 NPUW_ASSERT(uid >= 0 && "Malformed blob: negative weights bank uid");
                 NPUW_ASSERT(static_cast<uint64_t>(uid) < static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
@@ -464,17 +434,23 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
                     device_bank.storage[uid].lt = LazyTensor();
                 }
             }
-            LOG_INFO("Bank uids: " << deserialized_uids_by_weight_ctx.size()
-                                   << " has been deserialized using OV weight sharing.");
+            LOG_INFO("Bank: " << m_bank_name << " uids: " << deserialized_uids_by_weight_ctx.size()
+                              << " has been deserialized using OV weight sharing.");
+            print_tensors_stat();
+            m_tensor_params.by_uid.clear();
             return;
         }
     }
 
     // use legacy deserialization if no weight sharing context is available or applicable
-    deserialize_without_weight_context_impl(stream);
+    deserialize_without_weight_context_impl(stream, allocate);
+    std::unique_lock guard(m_mutex);
+    print_tensors_stat();
+    m_tensor_params.by_uid.clear();
 }
 
-void Bank::deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream) {
+void Bank::deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream,
+                                                   const TensorImportAllocator& allocate) {
     std::size_t bank_size;
     stream & bank_size;
 
@@ -486,14 +462,17 @@ void Bank::deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream
         for (std::size_t j = 0; j < storage_size; ++j) {
             int64_t uid;
             stream & uid;
-            read_and_add_tensor(stream, uid, device);
+            read_and_add_tensor(stream, uid, device, allocate);
         }
     }
 
     LOG_INFO("Deserialized in the legacy way.");
 }
 
-void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const std::string& device) {
+void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream,
+                               int64_t uid,
+                               const std::string& device,
+                               const TensorImportAllocator& allocate) {
     // This method is supposed to be used only during deserialization
     std::unique_lock guard(m_mutex);
     NPUW_ASSERT(uid >= 0 && "Malformed blob: negative weights bank uid");
@@ -513,12 +492,10 @@ void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const
     }
 
     // Need to allocate on device and copy deserialized tensor to that memory
-    auto remote_ctx = m_core->get_default_context(device)._ptr;
     transfer_tensor(stream,
                     device_bank.storage[uid].tensor,
-                    [&remote_ctx](const ov::element::Type& type, const ov::Shape& shape) {
-                        ov::SoPtr<ov::ITensor> remote_tensor = remote_ctx->create_host_tensor(type, shape);
-                        return ov::make_tensor(remote_tensor);
+                    [&allocate, uid, &device](const ov::element::Type& type, const ov::Shape& shape) {
+                        return allocate(uid, device, type, shape);
                     });
     NPUW_ASSERT(device_bank.storage[uid].tensor && "Remote tensor should be initialized during bank deserialize");
     device_bank.storage[uid].lt = LazyTensor();
@@ -526,6 +503,11 @@ void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const
 
 std::string Bank::get_name() const {
     return m_bank_name;
+}
+
+void Bank::set_tensor_import_modifiers(ov::npuw::weights::TensorAllocModifiers params) {
+    std::unique_lock guard(m_mutex);
+    m_tensor_params = std::move(params);
 }
 
 bool Bank::StoredTensor::is_evaluated() const {
@@ -544,6 +526,10 @@ std::string Bank::Statistics::to_string() const {
         }
     }
     return oss.str();
+}
+
+void Bank::Statistics::reset() {
+    values.clear();
 }
 
 void ov::npuw::orc::serialize(Stream& stream, ov::npuw::weights::Bank& var) {
