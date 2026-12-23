@@ -4178,6 +4178,22 @@ TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_k_leftover_input1_transposed) {
     this->test_fp16_k_tile_accumulation_accuracy(/*batch*/1, /*M*/64, /*N*/64, /*K*/3081, false, true);
 }
 
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_n_unaligned) {
+    // SIMD16, TILE_N 16, odd N (B rows not read in blocks, each lane loads its element): 8 N tiles, the last one with
+    // 15 valid lanes, batch 2
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/2, /*M*/128, /*N*/127, /*K*/3072, false, false);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_n_unaligned_k_leftover) {
+    // SIMD16, TILE_N 16, odd N and K % 16 == 9: the B rows of the static K leftover are loaded per lane too
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/2, /*M*/64, /*N*/127, /*K*/3081, false, false);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_n_unaligned_single_tile) {
+    // SIMD16, TILE_N 16, odd N in a single N tile: lanes 13..15 are past N, K % 16 == 2
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/2, /*M*/64, /*N*/13, /*K*/3074, false, false);
+}
+
 // Small term after a large one in a K tile: 16 + 2^-10 - 16 in every 8 K. The FP16 partial sum 16 + 2^-10 rounds to 16,
 // so each tile adds 0 instead of 2^-10: the output is 0 instead of K / 8 * 2^-10 = 0.375.
 static float k_tile_cancellation_b(size_t k) {

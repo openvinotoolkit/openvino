@@ -242,6 +242,14 @@ KERNEL(gemm_tiled_opt)(
     __global OUTPUT_TYPE* d_ptr = output + batch_offset_output;
 
     const uint b_raw_global_id = tile_n_offset + sglid;
+#if !IS_DYNAMIC && TRANSPOSE_INPUT1 == TRANSPOSE_X_LAST
+    #if !N_IS_ALIGNED_WITH_SIMD_TILE && !N_IS_ALIGNED_4BYTE
+    // B rows cannot be read in blocks, so each lane loads its element. The load is unconditional (a lane past N loads
+    // the last element of the row, and its value is replaced by 0), so that no branch waits for the B tile before A is
+    // read, and it uses an index into input1, which needs fewer address registers than a 64-bit pointer per lane.
+    uint b_lane_idx = batch_offset_input1 + min(sglid, (uint)(N - 1 - tile_n_offset));
+    #endif
+#endif
 
 #if INDIRECT_INPUT0 || INDIRECT_INPUT1
 #if INDIRECT_AXIS == 0
@@ -356,7 +364,9 @@ KERNEL(gemm_tiled_opt)(
                     b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_ptr[sglid];
                 }
         #else
-                b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_ptr[sglid];
+                const INPUT1_TYPE b_val = input1[b_lane_idx];
+                b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_val;
+                b_lane_idx += input1_offset;
         #endif
                 b_ptr += input1_offset;
             }
@@ -725,7 +735,9 @@ KERNEL(gemm_tiled_opt)(
                     b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_ptr[sglid];
                 }
         #else
-                b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_ptr[sglid];
+                const INPUT1_TYPE b_val = input1[b_lane_idx];
+                b_tile[b_load_id] = b_raw_global_id > N - 1 ? 0 : b_val;
+                b_lane_idx += input1_offset;
         #endif
                 b_ptr += input1_offset;
             }
