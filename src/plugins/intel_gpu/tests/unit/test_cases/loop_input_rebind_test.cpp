@@ -659,7 +659,8 @@ std::string run_shrink_rounds(shrink_kind kind,
             held.push_back(y_mem);
             sn.net->set_input_data("a_outer", a_mem);
             sn.net->set_input_data("y_outer", y_mem);
-            if (set_output && prev_out) {
+            const bool output_set_this_round = set_output && prev_out;
+            if (output_set_this_round) {
                 auto out_mem = eng.allocate_memory(prev_out->get_layout());
                 held.push_back(out_mem);
                 sn.net->set_output_memory("loop", out_mem);
@@ -667,6 +668,17 @@ std::string run_shrink_rounds(shrink_kind kind,
             auto outs = sn.net->execute();
             auto out = outs.at("loop").get_memory();
             prev_out = out;
+            if (output_set_this_round && kind != shrink_kind::plain) {
+                // With the loop output set by the caller, the two ends of a SINGLE backedge keep buffers of their own, while the ends of a
+                // SINGLE_SHARED backedge are one buffer.
+                auto body = sn.inst->get_body_network();
+                const bool same = body->get_primitive("a")->output_memory_ptr()->buffer_ptr() ==
+                                  body->get_primitive("eltwise")->output_memory_ptr()->buffer_ptr();
+                if (same != (kind == shrink_kind::single_shared)) {
+                    problem = "round " + std::to_string(r) + ": the backedge ends " + (same ? "share" : "do not share") + " a buffer";
+                    break;
+                }
+            }
             const auto got = read_all(out);
             const float k = (kind == shrink_kind::plain) ? 1.f : static_cast<float>(kIterations);
             if (got.size() < count) {
@@ -703,8 +715,7 @@ TEST(loop_input_rebind, dynamic_plain_input_shrinks_with_output_memory_set) {
     EXPECT_EQ(run_shrink_rounds(shrink_kind::plain, {10, 4, 4, 3, 3}, true), "");
 }
 
-// No set_output_memory() here: with a loop output mapped to the backedge source, loop_inst binds one buffer to both ends of a SINGLE backedge
-// (see the DISABLED test below).
+// Variant without set_output_memory(); the tests with the output memory set follow below.
 TEST(loop_input_rebind, dynamic_single_backedge_initial_shrinks) {
     if (!is_ocl_backend()) {
         GTEST_SKIP() << "OCL backend only";
@@ -712,11 +723,18 @@ TEST(loop_input_rebind, dynamic_single_backedge_initial_shrinks) {
     EXPECT_EQ(run_shrink_rounds(shrink_kind::single, {10, 4, 4, 3, 3}, false), "");
 }
 
-// A SINGLE backedge target has another user in the body, so it must keep a buffer of its own that is distinct from the backedge source.
-// update_backedge_mapped_memory() takes the loop's external output buffer for both ends when the backedge source is also a loop output, so the
-// per-iteration copy source and destination are the same buffer (a self-copy, rejected as CL_MEM_COPY_OVERLAP by some drivers) and the other
-// user of the target reads data that the backedge source has already overwritten. Existing behaviour, not caused by the input rebinding.
-TEST(loop_input_rebind, DISABLED_dynamic_single_backedge_ends_share_buffer_when_output_memory_is_set) {
+// The output memory is set by the caller after the first round, and the initial buffer shrinks.
+TEST(loop_input_rebind, dynamic_single_backedge_initial_shrinks_with_output_memory_set) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    EXPECT_EQ(run_shrink_rounds(shrink_kind::single, {10, 4, 4, 3, 3}, true), "");
+}
+
+// A SINGLE backedge target has another user in the body, so it must keep a buffer of its own that is distinct from the backedge source, also
+// when the backedge source is a loop output whose external buffer is set by the caller: the per-iteration copy would otherwise be a self-copy
+// (rejected as CL_MEM_COPY_OVERLAP by some drivers) and the other user of the target would read data that the source already overwrote.
+TEST(loop_input_rebind, dynamic_single_backedge_ends_use_separate_buffers_when_output_memory_is_set) {
     if (!is_ocl_backend()) {
         GTEST_SKIP() << "OCL backend only";
     }
@@ -773,6 +791,52 @@ TEST(loop_input_rebind, dynamic_single_backedge_initial_follows_shrunk_input) {
         ASSERT_EQ(sn.inst->backedge_memory_mappings.size(), 1u);
         EXPECT_EQ(sn.inst->backedge_memory_mappings[0].initial_mem->get_layout().bytes_count(), count * sizeof(float))
             << "the initial memory is not the re-interpreted buffer of the current layout, rows " << rows;
+    }
+}
+
+// After the first round the input shrinks and the output memory is set before execution: the initial buffer must not be modified and the
+// output must be correct.
+TEST(loop_input_rebind, dynamic_single_backedge_initial_follows_shrunk_input_with_output_memory_set) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    auto& eng = get_test_engine();
+    auto sn = build_shrink_net(shrink_kind::single);
+    std::vector<memory::ptr> held;
+    memory::ptr prev_out;
+    for (int64_t rows : std::vector<int64_t>{10, 4, 4, 4}) {
+        const size_t count = kWidth * static_cast<size_t>(rows);
+        const auto a_values = make_values(count, static_cast<int>(rows) + 3);
+        const auto y_values = make_values(count, 9);
+        auto a_mem = make_memory(rows_layout(rows), a_values);
+        auto y_mem = make_memory(rows_layout(rows), y_values);
+        held.push_back(a_mem);
+        held.push_back(y_mem);
+        sn.net->set_input_data("a_outer", a_mem);
+        sn.net->set_input_data("y_outer", y_mem);
+        const bool output_set_this_round = prev_out != nullptr;
+        if (output_set_this_round) {
+            auto out_mem = eng.allocate_memory(prev_out->get_layout());
+            held.push_back(out_mem);
+            sn.net->set_output_memory("loop", out_mem);
+            // the output memory was set after the previous round and before the new inputs are processed
+        }
+        auto outs = sn.net->execute();
+        prev_out = outs.at("loop").get_memory();
+        const auto got = read_all(prev_out);
+        ASSERT_GE(got.size(), count);
+        for (size_t i = 0; i < count; ++i) {
+            ASSERT_EQ(got[i], a_values[i] + static_cast<float>(kIterations) * y_values[i]) << "rows " << rows << " value " << i;
+        }
+        EXPECT_EQ(read_all(a_mem), a_values) << "the caller's initial buffer was modified, rows " << rows;
+        ASSERT_EQ(sn.inst->backedge_memory_mappings.size(), 1u);
+        EXPECT_EQ(sn.inst->backedge_memory_mappings[0].initial_mem->get_layout().bytes_count(), count * sizeof(float))
+            << "the initial memory is not the re-interpreted buffer of the current layout, rows " << rows;
+        if (output_set_this_round) {
+            auto body = sn.inst->get_body_network();
+            EXPECT_FALSE(body->get_primitive("a")->output_memory_ptr()->buffer_ptr() == body->get_primitive("eltwise")->output_memory_ptr()->buffer_ptr())
+                << "the backedge ends share one buffer, rows " << rows;
+        }
     }
 }
 
@@ -943,6 +1007,218 @@ TEST(loop_input_rebind, DISABLED_dynamic_concatenated_output_backedge_does_not_w
                     ASSERT_EQ(got[(f * kIterations + it) * kWidth + w], acc0[f * kWidth + w] + step[w] * static_cast<float>(it + 1))
                         << "round " << r << " feature " << f << " iteration " << it;
                 }
+            }
+        }
+        EXPECT_EQ(read_all(acc_mem), acc0) << "the caller's initial buffer was modified in round " << r;
+    }
+}
+
+namespace {
+enum class backedge_buffers { not_checked, separate, shared };
+
+// Runs one round per entry of iterations with a fresh acc buffer; body: eltwise = acc + plain (plain is a constant), optionally act = abs(acc).
+// Returns an empty string on success, otherwise the first problem.
+//   set_output:        from the second round on the caller sets the loop output memory before execute()
+//   skip_set_after_zero: no set_output_memory() in the round that follows a round without iterations
+std::string run_backedge_rounds(const loop_options& base,
+                                const std::vector<int32_t>& iterations,
+                                bool set_output,
+                                backedge_buffers expect,
+                                bool check_act = false,
+                                bool skip_set_after_zero = false) {
+    auto& eng = get_test_engine();
+    std::string problem;
+    try {
+        loop_options o = base;
+        o.plain_is_const = true;
+        o.trip_count_is_input = true;
+        auto ln = build_loop_net(o);
+        std::vector<std::pair<memory::ptr, std::vector<float>>> accs;
+        std::vector<memory::ptr> held;
+        for (size_t r = 0; r < iterations.size() && problem.empty(); ++r) {
+            const int32_t n = iterations[r];
+            set_values<int32_t>(ln.trip_count_mem, {n});
+            const auto acc0 = make_values(kWidth, static_cast<int>(r) + 1);
+            auto acc_mem = make_memory(static_row_layout(), acc0);
+            accs.emplace_back(acc_mem, acc0);
+            ln.net->set_input_data("acc_outer", acc_mem);
+            const bool call = set_output && r >= 1 && !(skip_set_after_zero && iterations[r - 1] == 0);
+            if (call) {
+                auto out_mem = eng.allocate_memory(static_row_layout());
+                held.push_back(out_mem);
+                ln.net->set_output_memory("loop", out_mem);
+            }
+            auto outs = ln.net->execute();
+            const auto got = read_all(outs.at("loop").get_memory());
+            const auto expected = axpy(acc0, ln.const_plain_values, static_cast<float>(n));
+            if (got != expected) {
+                problem = "round " + std::to_string(r) + " (" + std::to_string(n) + " iterations): the loop output is wrong";
+                break;
+            }
+            for (size_t i = 0; i < accs.size(); ++i) {
+                if (read_all(accs[i].first) != accs[i].second) {
+                    problem = "round " + std::to_string(r) + ": the caller's acc buffer of round " + std::to_string(i) + " was modified";
+                    break;
+                }
+            }
+            if (!problem.empty() || n == 0) {
+                continue;
+            }
+            auto body = ln.inst->get_body_network();
+            const bool same = body->get_primitive("acc")->output_memory_ptr()->buffer_ptr() ==
+                              body->get_primitive("eltwise")->output_memory_ptr()->buffer_ptr();
+            if (expect == backedge_buffers::separate && same && (call || !set_output)) {
+                problem = "round " + std::to_string(r) + ": the two ends of the SINGLE backedge share one buffer";
+            } else if (expect == backedge_buffers::shared && call && !same) {
+                problem = "round " + std::to_string(r) + ": the two ends of the SINGLE_SHARED backedge do not share a buffer";
+            }
+            if (problem.empty() && check_act) {
+                // the second user of acc reads acc of the last iteration: acc0 + (n - 1) * plain
+                const auto act = read_all(body->get_primitive("act")->output_memory_ptr());
+                const auto want = axpy(acc0, ln.const_plain_values, static_cast<float>(n - 1));
+                if (act != want) {
+                    problem = "round " + std::to_string(r) + ": the second user of acc read wrong data";
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        problem = std::string("exception: ") + e.what();
+    }
+    return problem;
+}
+}  // namespace
+
+// Static SINGLE backedge (acc has a second user) whose source is a loop output, caller-provided output buffers, odd and even iteration counts.
+TEST(loop_input_rebind, static_single_backedge_with_output_memory_set_odd_iterations) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    loop_options o;
+    o.acc_second_user = true;
+    EXPECT_EQ(run_backedge_rounds(o, {3, 3, 3, 3}, true, backedge_buffers::separate, true), "");
+}
+
+TEST(loop_input_rebind, static_single_backedge_with_output_memory_set_even_iterations) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    loop_options o;
+    o.acc_second_user = true;
+    EXPECT_EQ(run_backedge_rounds(o, {2, 2, 2, 2}, true, backedge_buffers::separate, true), "");
+}
+
+TEST(loop_input_rebind, static_single_backedge_with_output_memory_set_changing_iterations) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    loop_options o;
+    o.acc_second_user = true;
+    EXPECT_EQ(run_backedge_rounds(o, {3, 2, 4, 1}, true, backedge_buffers::separate, true), "");
+}
+
+// Without the output memory set by the caller, an even number of iterations must give the same result as an odd one.
+TEST(loop_input_rebind, static_single_backedge_even_iterations_without_output_memory_set) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    loop_options o;
+    o.acc_second_user = true;
+    EXPECT_EQ(run_backedge_rounds(o, {2, 2, 4, 3, 2}, false, backedge_buffers::not_checked, true), "");
+}
+
+// SINGLE_SHARED (acc has no second user): both ends are one buffer, which may be the caller's output buffer.
+TEST(loop_input_rebind, static_single_shared_backedge_with_output_memory_set) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    loop_options o;
+    EXPECT_EQ(run_backedge_rounds(o, {3, 3, 3, 3}, true, backedge_buffers::shared), "");
+}
+
+TEST(loop_input_rebind, dynamic_single_shared_backedge_with_output_memory_set) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    loop_options o;
+    o.dynamic = true;
+    EXPECT_EQ(run_backedge_rounds(o, {3, 3, 3, 3}, true, backedge_buffers::shared), "");
+}
+
+// Rounds without iterations between rounds with iterations, the caller sets the output memory every round.
+TEST(loop_input_rebind, dynamic_single_backedge_with_output_memory_set_and_zero_iteration_rounds) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    loop_options o;
+    o.dynamic = true;
+    o.acc_second_user = true;
+    EXPECT_EQ(run_backedge_rounds(o, {3, 0, 3, 2, 0, 3}, true, backedge_buffers::separate), "");
+}
+
+// Probe: the round after a round without iterations does not set the output memory. After a zero-iteration round the backedge source is bound to the
+// caller's initial buffer of that round (existing behaviour), which a following round must not write.
+TEST(loop_input_rebind, dynamic_single_backedge_round_after_zero_iterations_without_output_memory_set) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    loop_options o;
+    o.dynamic = true;
+    o.acc_second_user = true;
+    EXPECT_EQ(run_backedge_rounds(o, {3, 0, 3, 2, 0, 3}, true, backedge_buffers::not_checked, false, true), "");
+}
+
+// Concatenated-output backedge of a static loop with the output memory set by the caller.
+TEST(loop_input_rebind, static_concatenated_output_backedge_with_output_memory_set) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    auto& eng = get_test_engine();
+    const auto step = make_values(kWidth, 5);
+
+    topology body;
+    body.add(input_layout("acc", static_row_layout()));
+    body.add(data("step", make_memory(static_row_layout(), step)));
+    body.add(eltwise("eltwise", input_info("acc"), input_info("step"), eltwise_mode::sum));
+    ExecutionConfig bcfg = get_test_default_config(eng);
+    bcfg.set_property(ov::intel_gpu::optimize_data(false));
+    bcfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"eltwise"}));
+    auto body_program = program::build_program(eng, body, bcfg, false, false, true);
+
+    auto tc_mem = eng.allocate_memory(scalar_layout());
+    set_values<int32_t>(tc_mem, {kIterations});
+    auto ic_mem = eng.allocate_memory(scalar_layout());
+    set_values<int32_t>(ic_mem, {1});
+    topology t;
+    t.add(input_layout("acc_outer", static_row_layout()));
+    t.add(data("trip_count", tc_mem));
+    t.add(data("initial_condition", ic_mem));
+    t.add(mutable_data("num_iteration", eng.allocate_memory(scalar_layout())));
+    t.add(loop("loop", {input_info("num_iteration"), input_info("trip_count"), input_info("initial_condition"), input_info("acc_outer")},
+               body_program, "trip_count", "initial_condition", "num_iteration",
+               {loop::io_primitive_map("acc_outer", "acc")}, {loop::io_primitive_map("loop", "eltwise", 2)},
+               {loop::backedge_mapping("eltwise", "acc")}, kIterations));
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    network net(eng, t, cfg);
+
+    const layout out_layout{ov::PartialShape{1, 1, static_cast<int64_t>(kIterations), static_cast<int64_t>(kWidth)}, data_types::f32, format::bfyx};
+    std::vector<memory::ptr> held;
+    for (int r = 0; r < 4; ++r) {
+        const auto acc0 = make_values(kWidth, r + 1);
+        auto acc_mem = make_memory(static_row_layout(), acc0);
+        held.push_back(acc_mem);
+        net.set_input_data("acc_outer", acc_mem);
+        if (r >= 1) {
+            auto out_mem = eng.allocate_memory(out_layout);
+            held.push_back(out_mem);
+            net.set_output_memory("loop", out_mem);
+        }
+        auto outs = net.execute();
+        const auto got = read_all(outs.at("loop").get_memory());
+        ASSERT_EQ(got.size(), kWidth * static_cast<size_t>(kIterations)) << "round " << r;
+        for (size_t it = 0; it < static_cast<size_t>(kIterations); ++it) {
+            for (size_t w = 0; w < kWidth; ++w) {
+                ASSERT_EQ(got[it * kWidth + w], acc0[w] + step[w] * static_cast<float>(it + 1)) << "round " << r << " iteration " << it;
             }
         }
         EXPECT_EQ(read_all(acc_mem), acc0) << "the caller's initial buffer was modified in round " << r;

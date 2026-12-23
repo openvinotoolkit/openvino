@@ -269,6 +269,13 @@ void loop_inst::update_backedge_mapped_memory() {
             if (backedge_mapping.from_primitive->id() == backedge_from_prim->id() &&
                 backedge_mapping.to_primitive->id() == backedge_to_prim->id()) {
                 if (backedged_sliced_output == nullptr) {
+                    if (backedge_mapping.type == loop_inst::backedge_memory_mapping::SINGLE) {
+                        // The target of a SINGLE backedge has other users in the body (or is connected to the source directly), so it must keep a
+                        // buffer of its own: sharing the buffer with the source would make the per-iteration copy a self-copy and let the other
+                        // users read data that the source has already overwritten. The external buffer of the source is bound by
+                        // update_output_mapped_memory().
+                        break;
+                    }
                     // backedge output which does not need concatenation
                     const auto output_mapping = find_io_primitive_maps(_input_primitive_maps,
                                                                         _output_primitive_maps, back_edge.from, false);
@@ -500,6 +507,7 @@ void loop_inst::preprocess_backedge_memory() {
             // SINGLE mode, from and to primitives in backedge are connected directly
             backedge_memory_mappings.emplace_back(
                 backedge_from_prim, backedge_to_prim, initial_mem, body_network->get_stream());
+            backedge_memory_mappings.back().from_is_loop_output = !output_mapping.empty();
             GPU_DEBUG_LOG << idx << ") add back_edge mapping with SINGLE type, initial_mem(" << initial_mem << ")" << std::endl;
         } else {
             // SINGLE_SHARED mode
@@ -1275,8 +1283,26 @@ std::vector<event::ptr> loop_inst::handle_buffers_for_next_iteration(const loop_
                 if (ev) event_vec = {ev};
                 GPU_DEBUG_LOG << iter << ") [SINGLE] Copy data from inintal_mem(" << mapping.initial_mem << ")" << std::endl;
             } else {
-                // In static model, swap memory buffer between output and input in inner body network
                 memory::ptr from_mem = mapping.from_primitive->output_memory_ptr();
+                if (mapping.from_is_loop_output) {
+                    // The source is also a loop output whose buffer can be an external buffer set by the caller: keep a buffer for each end and
+                    // copy the data to the target, which has other users that must read the previous value until the source is written.
+                    OPENVINO_ASSERT(to_mem->get_layout().bytes_count() == from_mem->get_layout().bytes_count(),
+                                    "[GPU] Loop backedge ends have different sizes: ", mapping.to_primitive->id(), " and ", mapping.from_primitive->id());
+                    OPENVINO_ASSERT(!body_network->get_engine().is_the_same_buffer(*to_mem, *from_mem),
+                                    "[GPU] The ends of the loop backedge ", mapping.from_primitive->id(), " -> ", mapping.to_primitive->id(),
+                                    " share one buffer");
+                    if (body_network->has_event(mapping.from_primitive->id())) {
+                        auto from_ev = body_network->get_primitive_event(mapping.from_primitive->id());
+                        if (from_ev) from_ev->wait();
+                    }
+                    auto ev = to_mem->copy_from(body_network->get_stream(), *from_mem);
+                    if (ev) event_vec = {ev};
+                    GPU_DEBUG_LOG << iter << ") [SINGLE] Copy data from [" << mapping.from_primitive->id() << "(" << from_mem << ")] to ["
+                                  << mapping.to_primitive->id() << "(" << to_mem << ")]" << std::endl;
+                    return event_vec;
+                }
+                // In static model, swap memory buffer between output and input in inner body network
                 GPU_DEBUG_LOG << iter << ") [SINGLE] Before swap between [" << mapping.from_primitive->id()
                             << "(" << mapping.from_primitive->output_memory_ptr() << ")] and [" << mapping.to_primitive->id()
                             << "(" << mapping.to_primitive->output_memory_ptr() << ")]" << std::endl;

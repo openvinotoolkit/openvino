@@ -250,7 +250,8 @@ private:
             SINGLE_SHARED,
             // output memory(from_primitive) of body network does not need to be concatenated
             // input memory is not shared by output memory
-            // each iteration input memory and output memory are swapped
+            // input memory(to_primitive) and output memory(from_primitive) hold a buffer each: the data is copied from the output to the input
+            // in every iteration of a dynamic loop and of a static loop whose backedge source is a loop output, the buffers are swapped otherwise
             SINGLE,
         };
         std::shared_ptr<primitive_inst> from_primitive;
@@ -261,6 +262,8 @@ private:
         cldnn::stream& stream;
         backedge_type type;
         size_t total_bytes;
+        // the backedge source is also a loop output, so its buffer may be an external buffer set by the caller and must not be swapped
+        bool from_is_loop_output = false;
 
         backedge_memory_mapping(
             std::shared_ptr<primitive_inst> _from_primitive, std::shared_ptr<primitive_inst> _to_primitive,
