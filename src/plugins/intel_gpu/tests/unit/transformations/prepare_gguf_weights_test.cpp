@@ -188,6 +188,10 @@ TEST(PrepareGGUFWeights, ExpertGatherMatmulKeepsDenseProjectionOnCompatibilityPa
     const auto model =
         std::make_shared<Model>(OutputVector{projection, experts}, ParameterVector{input, expert_input, indices});
 
+    EXPECT_TRUE(has_gguf_moe_candidate(*model));
+    auto mismatched = model->clone();
+    mismatched->get_rt_info()["quantized_types"] = std::vector<int64_t>{gguf::GGUF_TYPE_Q8_0};
+    EXPECT_FALSE(has_gguf_moe_candidate(*mismatched));
     EXPECT_EQ(get_gguf_weight_eligibility(*model), GgufWeightEligibility::Compatibility);
     EXPECT_FALSE(can_execute_native_gguf_weights(*model, true, true));
     const auto before = model->get_ordered_ops();

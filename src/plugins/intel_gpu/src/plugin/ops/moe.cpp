@@ -86,8 +86,24 @@ static void CreateMOECompressedOp(ProgramBuilder& p, const std::shared_ptr<ov::o
         size_t lru_expert_num = 0;
         prepare_moe_otd_params(p, op, weight_bin_offsets, weights_path, lru_expert_num);
 
+        const std::vector<size_t> weight_indices = config.num_shared_expert > 0
+                                                      ? std::vector<size_t>{3, 6, 9, 12, 15, 18}
+                                                      : std::vector<size_t>{3, 6, 9};
+        size_t packed_weights = 0;
+        for (size_t index : weight_indices) {
+            auto weight = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(index));
+            if (weight && weight->get_rt_info().count("intel_gpu_gguf_moe_weights_sg") &&
+                weight->get_rt_info().at("intel_gpu_gguf_moe_weights_sg").as<bool>()) {
+                ++packed_weights;
+            }
+        }
+        OPENVINO_ASSERT(packed_weights == 0 || packed_weights == weight_indices.size(),
+                        "[GPU] MoE requires a complete GGUF SG weight group, not mixed raw/SG inputs");
+        OPENVINO_ASSERT(packed_weights == 0 || lru_expert_num == 0,
+                        "[GPU] GGUF SG MoE does not support offloaded weights");
         const std::string layerName = layer_type_name_ID(op);
-        const cldnn::moe_3gemm_fused_compressed moe(layerName, input_infos, config, weight_bin_offsets, weights_path, lru_expert_num);
+        const cldnn::moe_3gemm_fused_compressed moe(layerName, input_infos, config, weight_bin_offsets, weights_path, lru_expert_num,
+                                                  packed_weights != 0);
         p.add_primitive(*op, moe);
     } else {
         // Create GEMM2_BIAS_SWIGLU_CLAMP specific primitives

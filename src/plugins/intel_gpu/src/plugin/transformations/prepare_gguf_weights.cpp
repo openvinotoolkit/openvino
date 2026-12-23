@@ -289,6 +289,21 @@ GgufWeightEligibility get_gguf_weight_eligibility(const Model& model) {
                                                         : GgufWeightEligibility::Compatibility;
 }
 
+bool has_gguf_moe_candidate(const Model& model) {
+    std::set<int64_t> visible_types;
+    bool has_experts = false;
+    for (const auto& node : model.get_ordered_ops()) {
+        if (const auto weight = as_type_ptr<GGUFFileWeight>(node)) {
+            const auto type = weight->get_gguf_type();
+            if (!supports_file_type(type))
+                return false;
+            visible_types.insert(type);
+            has_experts |= weight->get_output_partial_shape(0).rank() == 3;
+        }
+    }
+    return has_experts && supports_file_metadata(model, visible_types);
+}
+
 bool can_execute_native_gguf_weights(const Model& model, bool opencl_fp16, bool required_subgroup_size) {
     if (!opencl_fp16 || get_gguf_weight_eligibility(model) != GgufWeightEligibility::NativeCandidate) {
         return false;

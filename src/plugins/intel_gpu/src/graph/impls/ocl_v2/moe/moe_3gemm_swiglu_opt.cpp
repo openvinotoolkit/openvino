@@ -729,6 +729,190 @@ dnnl::memory make_host_scalar_zp(const memory::ptr& zp_mem, cldnn::stream& strea
     return dt == data_types::u8 ? dnnl::memory(md, lock[0]) : dnnl::memory(md, static_cast<int8_t>(lock[0]));
 }
 
+static int moe_gguf_decode_code(const ov::element::Type& type) {
+    if (type == ov::element::ggufq4k)
+        return 1;
+    if (type == ov::element::ggufq5k)
+        return 2;
+    if (type == ov::element::ggufq6k)
+        return 3;
+    return 0;
+}
+
+static int moe_gguf_sg_choose_ksplit(size_t base_groups, size_t split_space, size_t target = 2048, size_t maxk = 8) {
+    if (const char* env = std::getenv("OV_GPU_MOE_GGUF_SG_KSPLIT")) {
+        int value = static_cast<int>(std::atol(env));
+        if (value > 0) {
+            OPENVINO_ASSERT((value & (value - 1)) == 0 && static_cast<size_t>(value) <= std::min(split_space, maxk),
+                            "[GPU] Invalid MoE GGUF SG KSPLIT");
+            return value;
+        }
+    }
+    if (base_groups >= 512)
+        return 1;
+    size_t split = std::max<size_t>(1, (target + base_groups / 2) / std::max<size_t>(base_groups, 1));
+    split = std::min({split, split_space, maxk});
+    size_t power = 1;
+    while (power * 2 <= split)
+        power *= 2;
+    return static_cast<int>(power);
+}
+
+class MoE3GemmSwigluGgufSGGateUp : public KernelGenerator {
+public:
+    MoE3GemmSwigluGgufSGGateUp() : KernelGenerator("moe_gguf_sg_gemv", "gate_up_sg") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+        const auto weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
+        const int hidden_size = static_cast<int>(desc->_config.hidden_size);
+        const int inter_size = static_cast<int>(desc->_config.inter_size);
+        const int experts_per_token = static_cast<int>(desc->_config.top_k);
+        const size_t base_groups = (static_cast<size_t>(inter_size) / 16) * static_cast<size_t>(experts_per_token);
+        const size_t split_space = static_cast<size_t>(hidden_size) / 256;
+        const int ksplit = moe_gguf_sg_choose_ksplit(base_groups, split_space);
+        jit.add({
+            make_jit_constant("GATE_UP_SG_ENABLE", 1),
+            make_jit_constant("GATEUP_DECODE", moe_gguf_decode_code(weight_dt)),
+            make_jit_constant("EXPERTS_PER_TOKEN", experts_per_token),
+            make_jit_constant("HIDDEN_SIZE", hidden_size),
+            make_jit_constant("INTERMEDIATE_SIZE", inter_size),
+            make_jit_constant("KSPLIT", ksplit),
+        });
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
+    }
+};
+
+class MoE3GemmSwigluGgufSGDownMerge : public KernelGenerator {
+public:
+    MoE3GemmSwigluGgufSGDownMerge() : KernelGenerator("moe_gguf_sg_gemv", "down_merge_sg") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+        const auto weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2)).data_type;
+        const int hidden_size = static_cast<int>(desc->_config.hidden_size);
+        const int inter_size = static_cast<int>(desc->_config.inter_size);
+        const int experts_per_token = static_cast<int>(desc->_config.top_k);
+        const size_t base_groups = static_cast<size_t>(hidden_size) / 16;
+        const size_t split_space = static_cast<size_t>(experts_per_token) * (static_cast<size_t>(inter_size) / 256);
+        const int ksplit = moe_gguf_sg_choose_ksplit(base_groups, split_space);
+        jit.add({
+            make_jit_constant("DOWN_MERGE_SG_ENABLE", 1),
+            make_jit_constant("DOWN_DECODE", moe_gguf_decode_code(weight_dt)),
+            make_jit_constant("EXPERTS_PER_TOKEN", experts_per_token),
+            make_jit_constant("HIDDEN_SIZE", hidden_size),
+            make_jit_constant("INTERMEDIATE_SIZE", inter_size),
+            make_jit_constant("KSPLIT", ksplit),
+        });
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
+    }
+};
+
+static int moe_gguf_shared_scalar_lws(int hidden_size) {
+    size_t lws = 256;
+    while (lws > 1 && lws > static_cast<size_t>(hidden_size))
+        lws /= 2;
+    return static_cast<int>(lws);
+}
+
+class MoE3GemmSwigluSharedGateScalarQ8_0 : public KernelGenerator {
+public:
+    MoE3GemmSwigluSharedGateScalarQ8_0() : KernelGenerator("moe_gguf_sg_gemv", "shared_gate_scalar_q8_0") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+        const int hidden_size = static_cast<int>(desc->_config.hidden_size);
+        jit.add({make_jit_constant("SHARED_GATE_SCALAR_Q8_0_ENABLE", 1),
+                 make_jit_constant("HIDDEN_SIZE", hidden_size),
+                 make_jit_constant("SHARED_SCALAR_LWS", moe_gguf_shared_scalar_lws(hidden_size))});
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
+    }
+};
+
+class MoE3GemmSwigluSharedGateUpQ8_0 : public KernelGenerator {
+public:
+    MoE3GemmSwigluSharedGateUpQ8_0() : KernelGenerator("moe_gguf_sg_gemv", "shared_gate_up_q8_0") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+        const int hidden_size = static_cast<int>(desc->_config.hidden_size);
+        const int inter_size = static_cast<int>(desc->_config.inter_size);
+        const int ksplit = moe_gguf_sg_choose_ksplit(static_cast<size_t>(inter_size) / 16, static_cast<size_t>(hidden_size) / 32);
+        jit.add({make_jit_constant("SHARED_GATE_UP_Q8_0_ENABLE", 1),
+                 make_jit_constant("HIDDEN_SIZE", hidden_size),
+                 make_jit_constant("INTERMEDIATE_SIZE", inter_size),
+                 make_jit_constant("KSPLIT", ksplit)});
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
+    }
+};
+
+class MoE3GemmSwigluSharedDownMergeQ8_0 : public KernelGenerator {
+public:
+    MoE3GemmSwigluSharedDownMergeQ8_0() : KernelGenerator("moe_gguf_sg_gemv", "shared_down_merge_q8_0") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+        const int hidden_size = static_cast<int>(desc->_config.hidden_size);
+        const int inter_size = static_cast<int>(desc->_config.inter_size);
+        const int ksplit = moe_gguf_sg_choose_ksplit(static_cast<size_t>(hidden_size) / 16, static_cast<size_t>(inter_size) / 32);
+        jit.add({make_jit_constant("SHARED_DOWN_MERGE_Q8_0_ENABLE", 1),
+                 make_jit_constant("HIDDEN_SIZE", hidden_size),
+                 make_jit_constant("INTERMEDIATE_SIZE", inter_size),
+                 make_jit_constant("KSPLIT", ksplit)});
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
+    }
+};
+
 class moe_3gemm_swiglu_opt_impl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::MoE3GemmSwigluImpl)
@@ -743,6 +927,11 @@ public:
     Stage::Ptr mlp_gate_up = make_stage<MoE3GemmSwigluMLPGateUp>();
     Stage::Ptr mlp_down = make_stage<MoE3GemmSwigluMLPDown>();
     Stage::Ptr mlp_reduce = make_stage<MoE3GemmSwigluMLPReduce>();
+    Stage::Ptr gguf_sg_gate_up = make_stage<MoE3GemmSwigluGgufSGGateUp>();
+    Stage::Ptr gguf_sg_down_merge = make_stage<MoE3GemmSwigluGgufSGDownMerge>();
+    Stage::Ptr gguf_sg_shared_gate_scalar = make_stage<MoE3GemmSwigluSharedGateScalarQ8_0>();
+    Stage::Ptr gguf_sg_shared_gate_up = make_stage<MoE3GemmSwigluSharedGateUpQ8_0>();
+    Stage::Ptr gguf_sg_shared_down_merge = make_stage<MoE3GemmSwigluSharedDownMergeQ8_0>();
     // A shared expert compressed otherwise than the routed experts (SharedGemv::batched_gemv / int3_gemv) has GEMV
     // dispatches of its own, and the reduction of the routed experts adds their output
     Stage::Ptr mlp_gate_up_shared = make_stage<MoE3GemmSwigluMLPGateUp>(/*shared_params=*/true);
@@ -1395,6 +1584,22 @@ public:
             }
         }
 
+        if (cur_moe->_gguf_sg_weights) {
+            decode_impl = MoeGemmImpl::batched_gemv;
+            prefill_impl = MoeGemmImpl::batched_gemv;
+            std::vector<Stage*> stages{gguf_sg_gate_up.get(), gguf_sg_down_merge.get()};
+            if (cur_moe->_config.num_shared_expert == 1) {
+                stages.insert(stages.end(), {gguf_sg_shared_gate_scalar.get(), gguf_sg_shared_gate_up.get(), gguf_sg_shared_down_merge.get()});
+            }
+            for (auto* stage : stages) {
+                stage->kd = stage->codegen->get_kernel_data(params);
+                const auto position = std::find(_stages.begin(), _stages.end(), stage);
+                OPENVINO_ASSERT(position != _stages.end(), "[GPU] MoE SG stage is not registered");
+                _order.push_back(static_cast<size_t>(std::distance(_stages.begin(), position)));
+            }
+            return;
+        }
+
         // Don't change the order of stages
         add_stage(gather, params);
         add_stage(scatter, params);
@@ -1903,6 +2108,8 @@ public:
         scratch.routing_weights = intermediates_memories[MOE_INTERNAL_BUFFER_ROUTING_WEIGHTS];
         if (needs_gather_scratch(token_num)) {
             scratch.x = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
+        }
+        if (needs_gather_scratch(token_num) || (_has_shared_expert && instance.get_typed_desc<moe_3gemm_fused_compressed>()->_gguf_sg_weights)) {
             scratch.gate = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_OUTPUT];
         }
         // Per-expert masks feed only the per-expert onednn loop, which the other paths fall back to only with offloaded
@@ -2094,6 +2301,62 @@ public:
 
         // down
         const auto& mlp_down_wei_mem = scratch.moe_fusion_wei_addr.weight[2];
+        if (cur_moe->_gguf_sg_weights) {
+            const auto final_hidden_states_mem_ptr = instance.output_memory_ptr(0);
+            const size_t gu_base_groups = (static_cast<size_t>(_intermediate_size) / 16) * static_cast<size_t>(max_topk);
+            const size_t gu_ks = static_cast<size_t>(moe_gguf_sg_choose_ksplit(gu_base_groups, static_cast<size_t>(_hidden_size) / 256));
+            auto gate_up_event = execute_stage(events,
+                                               instance,
+                                               *gguf_sg_gate_up,
+                                               {batch_mem_ptr, mlp_gate_wei_mem, mlp_up_wei_mem, hidden_states_mem_ptr},
+                                               {scratch.up},
+                                               {static_cast<size_t>(_intermediate_size), gu_ks, static_cast<size_t>(max_topk) * token_num},
+                                               {16, gu_ks, 1});
+            const size_t dm_split_space = static_cast<size_t>(max_topk) * (static_cast<size_t>(_intermediate_size) / 256);
+            const size_t dm_ks = static_cast<size_t>(moe_gguf_sg_choose_ksplit(static_cast<size_t>(_hidden_size) / 16, dm_split_space));
+            auto down_merge_event = execute_stage({gate_up_event},
+                                                  instance,
+                                                  *gguf_sg_down_merge,
+                                                  {scratch.up, mlp_down_wei_mem, batch_mem_ptr, routing_mem_ptr},
+                                                  {final_hidden_states_mem_ptr},
+                                                  {static_cast<size_t>(_hidden_size), dm_ks, token_num},
+                                                  {16, dm_ks, 1},
+                                                  !_has_shared_expert && instance.needs_completion_event(),
+                                                  {0});
+            if (!_has_shared_expert)
+                return down_merge_event;
+
+            const size_t scalar_lws = static_cast<size_t>(moe_gguf_shared_scalar_lws(_hidden_size));
+            auto scalar_event = execute_stage(events,
+                                              instance,
+                                              *gguf_sg_shared_gate_scalar,
+                                              {hidden_states_mem_ptr, scratch.moe_fusion_wei_addr.shared_weight[3]},
+                                              {scratch.routing_weights},
+                                              {scalar_lws, token_num},
+                                              {scalar_lws, 1});
+            const size_t shared_gate_ks =
+                static_cast<size_t>(moe_gguf_sg_choose_ksplit(static_cast<size_t>(_intermediate_size) / 16, static_cast<size_t>(_hidden_size) / 32));
+            auto shared_gate_event =
+                execute_stage(events,
+                              instance,
+                              *gguf_sg_shared_gate_up,
+                              {scratch.moe_fusion_wei_addr.shared_weight[0], scratch.moe_fusion_wei_addr.shared_weight[1], hidden_states_mem_ptr},
+                              {scratch.gate},
+                              {static_cast<size_t>(_intermediate_size), shared_gate_ks, token_num},
+                              {16, shared_gate_ks, 1});
+            const size_t shared_down_ks =
+                static_cast<size_t>(moe_gguf_sg_choose_ksplit(static_cast<size_t>(_hidden_size) / 16, static_cast<size_t>(_intermediate_size) / 32));
+            return execute_stage({down_merge_event, shared_gate_event, scalar_event},
+                                 instance,
+                                 *gguf_sg_shared_down_merge,
+                                 {scratch.gate, scratch.moe_fusion_wei_addr.shared_weight[2], scratch.routing_weights},
+                                 {final_hidden_states_mem_ptr},
+                                 {static_cast<size_t>(_hidden_size), shared_down_ks, token_num},
+                                 {16, shared_down_ks, 1},
+                                 instance.needs_completion_event(),
+                                 {1});
+        }
+
         const auto& mlp_down_scale_mem = scratch.moe_fusion_wei_addr.scale[2];
         const auto& mlp_down_zp_mem = scratch.moe_fusion_wei_addr.zp[2];
         event::ptr ret;

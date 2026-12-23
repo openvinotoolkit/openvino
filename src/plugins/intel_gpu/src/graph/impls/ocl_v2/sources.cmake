@@ -177,6 +177,8 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_swiglu_fuse.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_swiglu_mlp.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_gate_activation.cl
+    ${CMAKE_CURRENT_LIST_DIR}/moe_gguf_sg_gemv.cl
+    ${CMAKE_CURRENT_LIST_DIR}/moe_gguf_transcode.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_gather_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_mask_gen.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_router_fused.cl

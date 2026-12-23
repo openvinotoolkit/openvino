@@ -55,6 +55,7 @@
 #include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/prepare_gguf_weights.hpp"
+#include "transformations/repack_gguf_moe_weights.hpp"
 #include "transformations/utils/utils.hpp"
 
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
@@ -237,12 +238,23 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
     const auto& device = engine.get_device_info();
     const bool native_candidate = engine.runtime_type() == cldnn::runtime_types::ocl &&
                                   device.gfx_ver.major == 30 && device.supports_fp16 && device.supports_immad;
-    if (!native_candidate ||
-        !can_execute_native_gguf_weights(*model, true, device.supports_intel_required_subgroup_size) ||
-        !lower_native_gguf_weights(model,
-                       device.supports_intel_subgroups && device.supports_intel_subgroups_short,
-                       &engine,
-                       config.get_inference_precision() == ov::element::f16)) {
+    const bool subgroups = device.supports_intel_subgroups && device.supports_intel_subgroups_short;
+    const bool fp16 = config.get_inference_precision() == ov::element::f16;
+    auto candidate = model;
+    bool eligible = native_candidate && can_execute_native_gguf_weights(*model, true, device.supports_intel_required_subgroup_size);
+    if (!eligible && native_candidate && config.get_use_onednn() && device.supports_intel_required_subgroup_size &&
+        subgroups && fp16 && !config.get_moe_disable_fusion() && config.get_offload_ratio() == 0 &&
+        has_gguf_moe_candidate(*model)) {
+        candidate = model->clone();
+        ov::pass::Manager manager;
+        manager.register_pass<FuseGGUFMoEShared>();
+        manager.run_passes(candidate);
+        eligible = can_execute_native_gguf_weights(*candidate, true, true);
+    }
+    if (eligible && lower_native_gguf_weights(candidate, subgroups, &engine, fp16)) {
+        model = std::move(candidate);
+    } else {
+        candidate.reset();
         prepare_gguf_weights(model);
     }
     transformations.apply(model);
