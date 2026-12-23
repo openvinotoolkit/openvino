@@ -31,6 +31,7 @@
 #include "nodes/executors/memory_arguments.hpp"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
+#include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "utils/general_utils.h"
 
@@ -62,6 +63,11 @@ GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attr
     // repacked to it); createGemm() sets the row count.
     gemv.key.weights_md = m_gemvImpl->get_weights_md();
     m_gemmKey = std::make_shared<const InnerProductKey>(std::move(gemv.key));
+    if (!m_bf16AmxMode) {
+        InnerProductKey key = *m_gemmKey;
+        key.concurrent = true;
+        m_rowGemvImpl = getOrCreateInnerProduct(key);
+    }
 
     // NOLINTNEXTLINE(cppcoreguidelines-prefer-member-initializer): depends on the GEMV primitive created above
     m_implType = m_gemvImpl->get_impl_type();
@@ -98,20 +104,24 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
     return true;
 }
 
+utils::InnerProductPtr GatherMatmulDnnlExecutor::getOrCreateInnerProduct(const InnerProductKey& key) const {
+    const auto& eng = m_context->getEngine();
+    const auto threadPool = m_context->getThreadPool();
+    utils::InnerProductPtr impl;
+    std::tie(impl, std::ignore) =
+        m_context->getRuntimeCache()->getOrCreate(key, [&eng, &threadPool](const InnerProductKey& k) {
+            return std::make_shared<InnerProduct>(eng, threadPool, k);
+        });
+    return impl;
+}
+
 utils::InnerProductPtr GatherMatmulDnnlExecutor::createGemm(size_t rows) const {
     OPENVINO_ASSERT(m_gemmKey, "GEMM key is not initialized");
     InnerProductKey key = *m_gemmKey;
     key.src_md = dnnl::memory::desc({static_cast<dnnl::memory::dim>(rows), key.src_md.get_dims()[1]},
                                     key.src_md.get_data_type(),
                                     dnnl::memory::format_tag::ab);
-    const auto& eng = m_context->getEngine();
-    const auto threadPool = m_context->getThreadPool();
-    utils::InnerProductPtr gemm;
-    std::tie(gemm, std::ignore) =
-        m_context->getRuntimeCache()->getOrCreate(key, [&eng, &threadPool](const InnerProductKey& k) {
-            return std::make_shared<InnerProduct>(eng, threadPool, k);
-        });
-    return gemm;
+    return getOrCreateInnerProduct(key);
 }
 
 void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
@@ -179,8 +189,8 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
         // On AMX a GEMM is cheap even for a few rows; elsewhere experts with fewer rows run per-row GEMV.
         const size_t min_rows_for_gemm = m_bf16AmxMode ? 1 : 4;
         // Few rows: per-row GEMV is cheaper than gathering, padding, and scattering them for a GEMM.
-        // A decode step of N requests is M = N, so most experts get one or two rows. Such a GEMV is too small
-        // to split over the threads, so the threads take whole GEMVs, ordered by expert.
+        // A decode step of N requests is M = N, so most experts get one or two rows. Such a GEMV is too small to
+        // keep all threads busy, so several run at once, ordered by expert. oneDNN may still split each of them.
         struct GemvRow {
             size_t gather_axis_index;
             int32_t row_id;
@@ -196,34 +206,33 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
                 }
             }
         }
-        const auto gemv_threads =
-            std::min(gemv_rows.size(), static_cast<size_t>(cpu_parallel->get_num_worker_threads()));
-        m_gemvImpl->reserve_arg_sets(gemv_threads);
-        cpu_parallel->parallel_simple(static_cast<int>(gemv_threads), [&](int ithr, int nthr) {
-            const size_t begin = gemv_rows.size() * ithr / nthr;
-            const size_t end = gemv_rows.size() * (ithr + 1) / nthr;
-            for (size_t i = begin; i < end; i++) {
-                const auto& row = gemv_rows[i];
-                m_gemvImpl->exec(ithr,
-                                 src_offset(row.batch_index, row.row_id),
-                                 dst_offset(row.batch_index, row.row_id),
-                                 wei_offset(row.gather_axis_index),
-                                 bias_offset(row.gather_axis_index),
-                                 scale_offset(row.gather_axis_index),
-                                 zp_offset(row.gather_axis_index));
-            }
-        });
+        if (!gemv_rows.empty()) {
+            const auto gemv_tasks =
+                std::min(gemv_rows.size(), static_cast<size_t>(cpu_parallel->get_num_worker_threads()));
+            m_rowGemvImpl->reserve_arg_sets(gemv_tasks);
+            cpu_parallel->parallel_for(gemv_tasks, [&](size_t task) {
+                size_t begin = 0;
+                size_t end = 0;
+                ov::splitter(gemv_rows.size(), gemv_tasks, task, begin, end);
+                for (size_t i = begin; i < end; i++) {
+                    const auto& row = gemv_rows[i];
+                    m_rowGemvImpl->exec(task,
+                                        src_offset(row.batch_index, row.row_id),
+                                        dst_offset(row.batch_index, row.row_id),
+                                        wei_offset(row.gather_axis_index),
+                                        bias_offset(row.gather_axis_index),
+                                        scale_offset(row.gather_axis_index),
+                                        zp_offset(row.gather_axis_index));
+                }
+            });
+        }
         for (size_t gather_axis_index = 0; gather_axis_index < gather_axis_size; gather_axis_index++) {
             const size_t num_valid_rows = elements_per_gather_indx[gather_axis_index];
-            if (0 == num_valid_rows) {
-                continue;
-            }
-            OPENVINO_ASSERT(num_valid_rows <= M_size,
-                            "GatherMatmul: a gather index received more rows than the input has");
-
             if (num_valid_rows < min_rows_for_gemm) {
                 continue;  // ran as GEMVs above
             }
+            OPENVINO_ASSERT(num_valid_rows <= M_size,
+                            "GatherMatmul: a gather index received more rows than the input has");
 
             // Size the GEMM to the rows routed to this gather index (rounded up by normalizeRowsBucket), not to
             // the full input length: with top-k routing most rows of a full-length GEMM are zero padding.

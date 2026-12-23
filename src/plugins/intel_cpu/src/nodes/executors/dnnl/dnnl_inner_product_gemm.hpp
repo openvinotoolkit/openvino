@@ -37,6 +37,9 @@ struct InnerProductKey {
     VectorDims zp_shape;
     dnnl::memory::data_type zp_dt = dnnl::memory::data_type::f32;
     size_t src_dyn_quant_group_size = 0;
+    // For callers that run exec(arg_set, ...) from several threads at once: each argument set gets its own
+    // scratchpad.
+    bool concurrent = false;
 
     [[nodiscard]] size_t hash() const;
     bool operator==(const InnerProductKey& rhs) const;
@@ -65,8 +68,8 @@ public:
         exec(0, src, dst, weight, bias, scale, zp);
     }
 
-    // Concurrent calls need an argument set each (memory handles and scratchpad): the caller of
-    // exec(arg_set, ...) owns that set for the duration of the call.
+    // Concurrent calls (InnerProductKey::concurrent) need an argument set each (memory handles and
+    // scratchpad): the caller of exec(arg_set, ...) owns that set for the duration of the call.
     void reserve_arg_sets(size_t arg_sets);
     void exec(size_t arg_set, void* src, void* dst, void* weight, void* bias, void* scale, void* zp);
 

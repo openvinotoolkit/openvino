@@ -56,6 +56,7 @@ size_t InnerProductKey::hash() const {
     seed = get_vector_hash(seed, zp_shape);
     seed = hash_combine(seed, static_cast<size_t>(zp_dt));
     seed = hash_combine(seed, src_dyn_quant_group_size);
+    seed = hash_combine(seed, concurrent);
 
     return seed;
 }
@@ -63,7 +64,8 @@ size_t InnerProductKey::hash() const {
 bool InnerProductKey::operator==(const InnerProductKey& rhs) const {
     return src_md == rhs.src_md && weights_md == rhs.weights_md && bias_md == rhs.bias_md &&
            dst_data_type == rhs.dst_data_type && scale_shape == rhs.scale_shape && zp_shape == rhs.zp_shape &&
-           zp_dt == rhs.zp_dt && src_dyn_quant_group_size == rhs.src_dyn_quant_group_size;
+           zp_dt == rhs.zp_dt && src_dyn_quant_group_size == rhs.src_dyn_quant_group_size &&
+           concurrent == rhs.concurrent;
 }
 
 InnerProduct::InnerProduct(const dnnl::engine& eng,
@@ -106,8 +108,10 @@ InnerProduct::InnerProduct(const dnnl::engine& eng,
     m_input_md = src_md;
     m_output_md = dnnl::memory::desc(dnnl::memory::dims({M, N}), key.dst_data_type, dnnl::memory::format_tag::ab);
 
-    // The library scratchpad belongs to the primitive, so concurrent exec() calls would share it.
-    m_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+    if (key.concurrent) {
+        // The library scratchpad belongs to the primitive, so concurrent exec() calls would share it.
+        m_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+    }
 
     auto ip_prim_desc = dnnl::inner_product_forward::primitive_desc(eng,
                                                                     dnnl::prop_kind::forward_inference,
