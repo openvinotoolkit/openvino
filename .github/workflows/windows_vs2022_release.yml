@@ -709,9 +709,20 @@ jobs:
     secrets:
       TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
 
+  GPU_Functional_Tests:
+    name: GPU functional tests
+    needs: [ Build, Smart_CI ]
+    if: "!needs.smart_ci.outputs.skip_workflow"
+    uses: ./.github/workflows/job_gpu_tests_windows.yml
+    with:
+      test-binary: 'ov_gpu_func_tests.exe'
+      test-filter: '*smoke*'
+      cache-name: 'gpu-func-ptl'
+      results-artifact-name: 'test-results-functional-gpu'
+
   Overall_Status:
     name: ci/gha_overall_status_windows
-    needs: [ Smart_CI, Build, Samples, CXX_Unit_Tests, Python_Unit_Tests, Python_API_Tests, CPU_Functional_Tests, Openvino_tokenizers, TensorFlow_Layer_Tests, Pytorch_Layer_Tests, JS_API, NPU_Models_Tests ]
+    needs: [ Smart_CI, Build, Samples, CXX_Unit_Tests, Python_Unit_Tests, Python_API_Tests, CPU_Functional_Tests, GPU_Functional_Tests, Openvino_tokenizers, TensorFlow_Layer_Tests, Pytorch_Layer_Tests, JS_API, NPU_Models_Tests ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
