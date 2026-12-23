@@ -502,6 +502,24 @@ TEST_F(BagelInferRequestTest, PaddedPastRowsAreClearedWhenTheContextShrinks) {
     EXPECT_EQ(variant_input<float>("past_key_values.0.value"), expected_past(6));
 }
 
+TEST_F(BagelInferRequestTest, PaddedEmbedsRowsAreClearedWhenTheSequenceShrinks) {
+    const auto expected_embeds = [](std::size_t S, std::size_t Sb) {
+        auto expected = ramp<float>(S * kHidden, 1.f);
+        expected.resize(Sb * kHidden, 0.f);
+        return expected;
+    };
+
+    run(make_lm_inputs(3, 4, 0));  // bucket Sb=4: 3 real rows + 1 padded row
+    EXPECT_EQ(variant_input<float>("inputs_embeds"), expected_embeds(3, 4));
+
+    run(make_lm_inputs(1, 4, 0));  // reuses the same Sb=4 variant: rows 1..3 must be cleared
+    ASSERT_EQ(m_record->compiled.size(), 1u);
+    EXPECT_EQ(variant_input<float>("inputs_embeds"), expected_embeds(1, 4));
+
+    run(make_lm_inputs(4, 4, 2));  // real generation tokens: Sb == S == 4, all rows copied with no padding
+    EXPECT_EQ(variant_input<float>("inputs_embeds"), expected_embeds(4, 4));
+}
+
 // --- Output cropping --------------------------------------------------------
 
 TEST_F(BagelInferRequestTest, OutputsAreCroppedToTheRealShapes) {

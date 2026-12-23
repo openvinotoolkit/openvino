@@ -18,7 +18,7 @@
 
 namespace {
 
-// fp16 lowest: keeps the NPU fp16 softmax away from -inf arithmetic
+// fp16 lowest: lower bound of supported finite shifted biases in variant masks
 using ov::npuw::bagel::kMaskedOut;
 
 ov::Shape zero_dynamic_dims(const ov::PartialShape& shape) {
@@ -42,6 +42,16 @@ void copy_rows(const ov::SoPtr<ov::ITensor>& src, const ov::SoPtr<ov::ITensor>& 
         return;
     }
     std::memcpy(bytes(dst), bytes(src), rows * row_bytes);
+}
+
+// Zeroes rows [off, off + rows) of a row-major tensor
+void zero_rows(const ov::SoPtr<ov::ITensor>& dst, std::size_t off, std::size_t rows) {
+    const auto row_bytes =
+        dst->get_shape().empty() || dst->get_shape()[0] == 0 ? 0 : dst->get_byte_size() / dst->get_shape()[0];
+    if (rows == 0 || row_bytes == 0) {
+        return;
+    }
+    std::memset(bytes(dst) + off * row_bytes, 0, rows * row_bytes);
 }
 
 // Copies a [1, K, len, D] block between tensors with different lengths on axis 2
@@ -345,8 +355,8 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     };
 
     auto in_embeds = inner_input(variant, "inputs_embeds");
-    zero(in_embeds);
     copy_rows(embeds, in_embeds, S);
+    zero_rows(in_embeds, S, Sb - S);
 
     auto in_pos = inner_input(variant, "position_ids");
     copy_rows(input("position_ids"), in_pos, S);
