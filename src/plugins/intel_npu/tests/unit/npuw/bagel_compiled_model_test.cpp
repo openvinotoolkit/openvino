@@ -1051,4 +1051,52 @@ TEST(BagelDispatchTest, DisabledOptionsDoNotReachTheRegularCompiledModel) {
     }
 }
 
+TEST_F(BagelCompiledModelTest, CallLocalCacheDirMapsToNpuwCacheDirForVariants) {
+    {
+        RecordingFactory recorder;
+        const auto compiled =
+            create_compiled_model(make_plain_model(), {{ov::cache_dir.name(), "/tmp/bagel_cache"}}, recorder);
+        compiled->shape_variant({ov::Shape{1, 3, 16, 16}});
+
+        const auto& props = recorder.only_call().props;
+        EXPECT_EQ(props.count(ov::cache_dir.name()), 0u);
+        ASSERT_EQ(props.count("NPUW_CACHE_DIR"), 1u);
+        EXPECT_EQ(props.at("NPUW_CACHE_DIR").as<std::string>(), "/tmp/bagel_cache");
+    }
+    {
+        RecordingFactory recorder;
+        const auto compiled =
+            create_compiled_model(make_plain_model(),
+                                  {{ov::cache_dir.name(), "/tmp/call_cache"}, {"NPUW_CACHE_DIR", "/tmp/explicit"}},
+                                  recorder);
+        compiled->shape_variant({ov::Shape{1, 3, 16, 16}});
+
+        const auto& props = recorder.only_call().props;
+        EXPECT_EQ(props.count(ov::cache_dir.name()), 0u);
+        ASSERT_EQ(props.count("NPUW_CACHE_DIR"), 1u);
+        EXPECT_EQ(props.at("NPUW_CACHE_DIR").as<std::string>(), "/tmp/explicit");
+    }
+}
+
+TEST(BagelDispatchTest, CallLocalCacheDirSurvivesDispatchToBagelCompiledModel) {
+    auto plugin = std::make_shared<NullPlugin>();
+    auto compiled = ov::npuw::ICompiledModel::create(
+        make_plain_model(),
+        plugin,
+        {{"NPU_USE_NPUW", "YES"}, {"NPUW_BAGEL", "YES"}, {ov::cache_dir.name(), "/tmp/bagel_dispatch_cache"}});
+    auto bagel = std::dynamic_pointer_cast<ov::npuw::BagelCompiledModel>(compiled);
+    ASSERT_NE(bagel, nullptr);
+    EXPECT_EQ(bagel->get_property("NPUW_CACHE_DIR").as<std::string>(), "/tmp/bagel_dispatch_cache");
+
+    auto overridden = ov::npuw::ICompiledModel::create(make_plain_model(),
+                                                       plugin,
+                                                       {{"NPU_USE_NPUW", "YES"},
+                                                        {"NPUW_BAGEL", "YES"},
+                                                        {ov::cache_dir.name(), "/tmp/bagel_dispatch_cache"},
+                                                        {"NPUW_CACHE_DIR", "/tmp/bagel_explicit_cache"}});
+    auto bagel_overridden = std::dynamic_pointer_cast<ov::npuw::BagelCompiledModel>(overridden);
+    ASSERT_NE(bagel_overridden, nullptr);
+    EXPECT_EQ(bagel_overridden->get_property("NPUW_CACHE_DIR").as<std::string>(), "/tmp/bagel_explicit_cache");
+}
+
 }  // namespace

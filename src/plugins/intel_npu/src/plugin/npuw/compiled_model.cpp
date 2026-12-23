@@ -380,6 +380,17 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
                               !kokoro_requested && !bagel_requested && ov::npuw::GQACompiledModel::supports(model);
 
     if (bagel_requested) {
+        // BagelCompiledModel compiles variants lazily and cannot export itself, so Core's top-level
+        // CACHE_DIR cannot cache the wrapper. Forward a call-local CACHE_DIR as NPUW_CACHE_DIR so
+        // child submodels still cache across processes when NPUW_CACHE_DIR is not explicitly set.
+        if (config.count(ov::intel_npu::npuw::cache_dir.name()) == 0) {
+            if (const auto it = properties.find(ov::cache_dir.name()); it != properties.end()) {
+                const auto cache_dir = it->second.as<std::string>();
+                if (!cache_dir.empty()) {
+                    config.emplace(ov::intel_npu::npuw::cache_dir.name(), cache_dir);
+                }
+            }
+        }
         LOG_INFO("ov::npuw::BagelCompiledModel will be created.");
         compiled_model = std::make_shared<ov::npuw::BagelCompiledModel>(model, plugin, config);
     } else if (flux2_requested) {

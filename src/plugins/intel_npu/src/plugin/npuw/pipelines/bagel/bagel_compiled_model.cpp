@@ -98,6 +98,13 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
     for (const auto& [key, value] : properties) {
         (is_bagel_key(key) ? bagel_props : m_inner_props).emplace(key, value);
     }
+    if (const auto it = m_inner_props.find(ov::cache_dir.name()); it != m_inner_props.end()) {
+        const auto cache_dir = it->second.as<std::string>();
+        m_inner_props.erase(it);
+        if (!cache_dir.empty() && m_inner_props.count(ov::intel_npu::npuw::cache_dir.name()) == 0) {
+            m_inner_props.emplace(ov::intel_npu::npuw::cache_dir.name(), cache_dir);
+        }
+    }
     // Variants share one weights bank so the language-model weights are kept once; caller properties win
     ov::AnyMap defaults = m_mode == Mode::LANGUAGE_MODEL
                               ? ov::AnyMap{{"NPUW_DEVICES", "NPU"},
