@@ -153,6 +153,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/sparse_fill_empty_rows.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/string_tensor_pack.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/string_tensor_unpack.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/topk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/transpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/loop.cpp
@@ -761,6 +762,7 @@ set(TMP_LIST_OF_COMMON_TEST_INSTANCES
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/sparse_fill_empty_rows.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/string_tensor_pack.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/string_tensor_unpack.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/topk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/common/transpose.cpp
 )
 

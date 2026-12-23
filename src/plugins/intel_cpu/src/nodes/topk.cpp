@@ -2241,13 +2241,26 @@ void TopK::execute([[maybe_unused]] const dnnl::stream& strm) {
     if (jit_mode) {
         topk_process(src_data, dst_data, dst_idx);
     } else {
-        if (layout == TopKLayoutType::topk_ncsp) {
-            const auto* in_ptr = reinterpret_cast<const float*>(src_data);
-            auto* out_ptr = reinterpret_cast<float*>(dst_data);
-            auto* out_idx_ptr = reinterpret_cast<int32_t*>(dst_idx);
-            topk_ref(in_ptr, out_ptr, out_idx_ptr);
-        } else {
+        if (layout != TopKLayoutType::topk_ncsp) {
             CPU_NODE_THROW("only support plain layout on machine w/o sse42.");
+        }
+        auto* out_idx_ptr = reinterpret_cast<int32_t*>(dst_idx);
+        const auto precision = srcMemPtr->getDesc().getPrecision();
+        switch (precision) {
+        case ov::element::f32:
+            topk_ref(reinterpret_cast<const float*>(src_data), reinterpret_cast<float*>(dst_data), out_idx_ptr);
+            break;
+        case ov::element::i32:
+            topk_ref(reinterpret_cast<const int32_t*>(src_data), reinterpret_cast<int32_t*>(dst_data), out_idx_ptr);
+            break;
+        case ov::element::i8:
+            topk_ref(reinterpret_cast<const int8_t*>(src_data), reinterpret_cast<int8_t*>(dst_data), out_idx_ptr);
+            break;
+        case ov::element::u8:
+            topk_ref(src_data, dst_data, out_idx_ptr);
+            break;
+        default:
+            CPU_NODE_THROW("doesn't support ", precision, " precision in the reference implementation.");
         }
     }
 }
@@ -2475,33 +2488,35 @@ void TopK::calc_dims_size(const VectorDims& layout_dims) {
     }
 }
 
-void TopK::topk_ref(const float* in_ptr, float* out_ptr, int32_t* dst_idx) {
+template <typename T>
+void TopK::topk_ref(const T* in_ptr, T* out_ptr, int32_t* dst_idx) {
     if (mode_max) {
-        topk_ref_process(in_ptr, out_ptr, dst_idx, src_dims, [](float x, float y) -> bool {
+        topk_ref_process<T>(in_ptr, out_ptr, dst_idx, src_dims, [](T x, T y) -> bool {
             return x > y;
         });
     } else {
-        topk_ref_process(in_ptr, out_ptr, dst_idx, src_dims, [](float x, float y) -> bool {
+        topk_ref_process<T>(in_ptr, out_ptr, dst_idx, src_dims, [](T x, T y) -> bool {
             return x < y;
         });
     }
 }
 
-void TopK::topk_ref_process(const float* src_data,
-                            float* dst_data,
+template <typename T>
+void TopK::topk_ref_process(const T* src_data,
+                            T* dst_data,
                             int32_t* dst_idx,
                             const VectorDims& in_dims,
-                            std::function<bool(float, float)> compare) const {
+                            std::function<bool(T, T)> compare) const {
     const auto& cpu_parallel = context->getCpuParallel();
     int after_num = count(in_dims, axis + 1, in_dims.size());
 
     cpu_parallel->parallel_for2d(before_num, after_num, [&](int i0, int i1) {
-        std::vector<float> max_values(top_k + 1);
+        std::vector<T> max_values(top_k + 1);
         std::vector<int> max_indexes(top_k + 1);
         int s_index = i0 * dim * after_num + i1;
 
         auto swap_func = [&](int index1, int index2) {
-            float tmp_value = max_values[index1];
+            T tmp_value = max_values[index1];
             max_values[index1] = max_values[index2];
             max_values[index2] = tmp_value;
 
