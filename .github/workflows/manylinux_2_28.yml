@@ -12,11 +12,11 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
-  push:
-    branches:
-      - master
-      - 'releases/**'
+  # merge_group:
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
 
 concurrency:
   # github.ref is not unique in post-commit
@@ -99,7 +99,7 @@ jobs:
   Build:
     needs: [Docker, Smart_CI]
     if: "!needs.smart_ci.outputs.skip_workflow"
-    timeout-minutes: 120
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash

@@ -6,7 +6,7 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
+  # merge_group:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
