@@ -182,11 +182,15 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
     IODescriptor descriptor = isInput ? _metadata.inputs.at(index) : _metadata.outputs.at(index);
     // Create new IODescriptor based on user input|output and descriptor
     if (isInput && get_user_input(index) != nullptr) {
+        // Input tensor: a user-provided tensor already exists for this input, so use its shape instead of the
+        // compiler's absolute max shape.
         _logger.debug("allocate_tensor - update input descriptor with shape from user input: %s instead of %s",
                       get_user_input(index)->get_shape().to_string().c_str(),
                       descriptor.shapeFromCompiler.to_string().c_str());
         descriptor.shapeFromCompiler = get_user_input(index)->get_shape();
     } else if (!isInput && _userOutputTensors.at(index) != nullptr) {
+        // Output tensor: a user-provided tensor already exists for this output, so use its shape instead of the
+        // compiler's absolute max shape.
         _logger.debug("allocate_tensor - update output descriptor with shape from user output: %s instead of %s",
                       _userOutputTensors.at(index)->get_shape().to_string().c_str(),
                       descriptor.shapeFromCompiler.to_string().c_str());

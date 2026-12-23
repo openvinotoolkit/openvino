@@ -10,7 +10,6 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <random>
-#include <sstream>
 #include <thread>
 
 #include "common/npu_test_env_cfg.hpp"

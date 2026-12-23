@@ -1992,7 +1992,6 @@ TEST_P(InferWithHostCompileUnboundedTests, InferWithOneInputLeftAtDefaultSucceed
 }  // namespace test
 }  // namespace ov
 
-
 const std::vector<std::string> unboundedModelNames = {
     "SDPA_UnboundedKV",
     "SDPA_UnboundedQ",
