@@ -147,7 +147,14 @@ public:
         const auto stamp = static_cast<float>(1000 * m_record->calls.size());
         for (const auto& port : get_compiled_model()->outputs()) {
             const auto tensor = ov::ISyncInferRequest::get_tensor(port);
-            std::iota(tensor->data<float>(), tensor->data<float>() + tensor->get_size(), stamp);
+            if (tensor->get_element_type() == ov::element::bf16) {
+                auto* out = tensor->data<ov::bfloat16>();
+                for (std::size_t i = 0; i < tensor->get_size(); ++i) {
+                    out[i] = ov::bfloat16(stamp + static_cast<float>(i));
+                }
+            } else {
+                std::iota(tensor->data<float>(), tensor->data<float>() + tensor->get_size(), stamp);
+            }
         }
         m_record->calls.push_back(std::move(call));
     }
@@ -864,6 +871,132 @@ TEST(BagelPerShapeInferRequestTest, ForwardsProfilingInfoFromMostRecentVariant) 
     prof = request->get_profiling_info();
     ASSERT_EQ(prof.size(), 1u);
     EXPECT_EQ(prof[0].node_name, "variant_1");
+}
+
+TEST(BagelBf16InferRequestTest, LanguageModelAndPerShapeModesPreserveBf16BoundaryTypes) {
+    // 1. LANGUAGE_MODEL mode with BF16 activations/KV/weights and f32 attention_mask
+    {
+        const auto dyn = ov::Dimension::dynamic();
+        ov::ParameterVector params{
+            make_param("inputs_embeds", ov::element::bf16, {dyn, kHidden}),
+            make_param("und_index", ov::element::i64, {dyn}),
+            make_param("gen_index", ov::element::i64, {dyn}),
+            make_param("position_ids", ov::element::i64, {dyn}),
+            make_param("timestep", ov::element::bf16, {1}),
+            make_param("x_t", ov::element::bf16, {dyn, kHeadDim}),
+            make_param("vae_position_ids", ov::element::i64, {dyn}),
+            make_param("attention_mask", ov::element::f32, {1, 1, dyn, dyn}),
+            make_param("past_key_values.0.key", ov::element::bf16, {1, kHeads, dyn, kHeadDim}),
+            make_param("past_key_values.0.value", ov::element::bf16, {1, kHeads, dyn, kHeadDim})};
+        const auto axis0 = make_constant<int64_t>(ov::element::i64, {}, {0});
+        const auto weights = ov::op::v0::Constant::create(ov::element::bf16,
+                                                          {kHidden, kVocab},
+                                                          std::vector<float>(kHidden * kVocab, 0.5f));
+        const auto split = make_constant<int64_t>(ov::element::i64, {3}, {0, kHeads, kHeadDim});
+        const auto perm = make_constant<int64_t>(ov::element::i64, {3}, {1, 0, 2});
+
+        auto und_rows = std::make_shared<ov::op::v8::Gather>(params[0], params[1], axis0);
+        auto logits = std::make_shared<ov::op::v0::MatMul>(und_rows, weights);
+        auto v_t =
+            std::make_shared<ov::op::v1::Add>(params[5], ov::op::v0::Constant::create(ov::element::bf16, {1}, {0.f}));
+        auto heads = std::make_shared<ov::op::v1::Reshape>(params[0], split, true);
+        auto new_k =
+            std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v1::Transpose>(heads, perm), axis0);
+        auto new_v =
+            std::make_shared<ov::op::v1::Add>(new_k, ov::op::v0::Constant::create(ov::element::bf16, {1}, {0.f}));
+        auto present_key = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[8], new_k}, 2);
+        auto present_value = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[9], new_v}, 2);
+        auto model = std::make_shared<ov::Model>(ov::ResultVector{make_result(logits, "logits"),
+                                                                  make_result(v_t, "v_t"),
+                                                                  make_result(present_key, "present.0.key"),
+                                                                  make_result(present_value, "present.0.value")},
+                                                 params,
+                                                 "bagel_lm_bf16");
+
+        auto record = std::make_shared<VariantCalls>();
+        auto compiled = std::make_shared<ov::npuw::BagelCompiledModel>(
+            model,
+            std::make_shared<NullPlugin>(),
+            ov::AnyMap{{"NPUW_BAGEL_SEQ_BUCKETS", "4,8"}, {"NPUW_BAGEL_KV_BUCKETS", "4,8"}},
+            [record](const std::shared_ptr<ov::Model>& m,
+                     const std::shared_ptr<const ov::IPlugin>& plugin,
+                     const ov::AnyMap&) -> std::shared_ptr<ov::ICompiledModel> {
+                return std::make_shared<FakeSubCompiledModel>(m, plugin, record);
+            });
+        ASSERT_EQ(compiled->mode(), ov::npuw::BagelCompiledModel::Mode::LANGUAGE_MODEL);
+
+        auto request = compiled->create_infer_request();
+        const auto bf16_tensor = [](const ov::Shape& shape, float start) {
+            auto t = ov::make_tensor(ov::element::bf16, shape);
+            auto* d = t->data<ov::bfloat16>();
+            for (std::size_t i = 0; i < t->get_size(); ++i) {
+                d[i] = ov::bfloat16(start + static_cast<float>(i));
+            }
+            return t;
+        };
+        const Inputs inputs{
+            {"inputs_embeds", bf16_tensor({2, kHidden}, 1.f)},
+            {"und_index", make_tensor_of<int64_t>({2}, {0, 1})},
+            {"gen_index", make_tensor_of<int64_t>({0}, {})},
+            {"position_ids", make_tensor_of<int64_t>({2}, {0, 1})},
+            {"timestep", bf16_tensor({1}, 0.5f)},
+            {"x_t", bf16_tensor({0, kHeadDim}, 0.f)},
+            {"vae_position_ids", make_tensor_of<int64_t>({0}, {})},
+            {"attention_mask", make_tensor_of<float>({1, 1, 2, 5}, std::vector<float>(10, 0.f))},
+            {"past_key_values.0.key", bf16_tensor({1, kHeads, 3, kHeadDim}, 10.f)},
+            {"past_key_values.0.value", bf16_tensor({1, kHeads, 3, kHeadDim}, 20.f)},
+        };
+        for (const auto& [name, tensor] : inputs) {
+            request->set_tensor(find_port(compiled->inputs(), name), tensor);
+        }
+        ASSERT_NO_THROW(request->infer());
+        ASSERT_EQ(record->compiled.size(), 1u);
+        EXPECT_EQ(record->compiled[0]->input("inputs_embeds").get_element_type(), ov::element::bf16);
+        EXPECT_EQ(record->compiled[0]->output("logits").get_element_type(), ov::element::bf16);
+
+        const auto out_logits = request->get_tensor(find_port(compiled->outputs(), "logits"));
+        EXPECT_EQ(out_logits->get_element_type(), ov::element::bf16);
+        EXPECT_EQ(out_logits->get_shape(), (ov::Shape{2, kVocab}));
+        const auto out_present = request->get_tensor(find_port(compiled->outputs(), "present.0.key"));
+        EXPECT_EQ(out_present->get_element_type(), ov::element::bf16);
+        EXPECT_EQ(out_present->get_shape(), (ov::Shape{1, kHeads, 5, kHeadDim}));
+    }
+
+    // 2. PER_SHAPE mode with BF16 inputs, weights, and outputs
+    {
+        const auto dyn = ov::Dimension::dynamic();
+        auto param = make_param("pixels", ov::element::bf16, {1, 3, dyn, dyn});
+        auto bias = ov::op::v0::Constant::create(ov::element::bf16, {1}, {1.0f});
+        auto out_op = std::make_shared<ov::op::v1::Add>(param, bias);
+        auto model = std::make_shared<ov::Model>(ov::ResultVector{make_result(out_op, "features")},
+                                                 ov::ParameterVector{param},
+                                                 "bagel_vision_bf16");
+
+        auto record = std::make_shared<VariantCalls>();
+        auto compiled = std::make_shared<ov::npuw::BagelCompiledModel>(
+            model,
+            std::make_shared<NullPlugin>(),
+            ov::AnyMap{},
+            [record](const std::shared_ptr<ov::Model>& m,
+                     const std::shared_ptr<const ov::IPlugin>& plugin,
+                     const ov::AnyMap&) -> std::shared_ptr<ov::ICompiledModel> {
+                return std::make_shared<FakeSubCompiledModel>(m, plugin, record);
+            });
+        ASSERT_EQ(compiled->mode(), ov::npuw::BagelCompiledModel::Mode::PER_SHAPE);
+
+        auto request = compiled->create_infer_request();
+        auto in = ov::make_tensor(ov::element::bf16, {1, 3, 2, 2});
+        std::fill_n(in->data<ov::bfloat16>(), in->get_size(), ov::bfloat16(2.f));
+        request->set_tensor(compiled->inputs().front(), in);
+        ASSERT_NO_THROW(request->infer());
+        ASSERT_EQ(record->compiled.size(), 1u);
+        EXPECT_EQ(record->compiled[0]->input("pixels").get_element_type(), ov::element::bf16);
+        EXPECT_EQ(record->compiled[0]->output("features").get_element_type(), ov::element::bf16);
+
+        const auto out = request->get_tensor(compiled->outputs().front());
+        EXPECT_EQ(out->get_element_type(), ov::element::bf16);
+        EXPECT_EQ(out->get_shape(), (ov::Shape{1, 3, 2, 2}));
+    }
 }
 
 }  // namespace

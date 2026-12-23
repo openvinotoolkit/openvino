@@ -965,6 +965,11 @@ TEST_F(BagelCompiledModelTest, TwoVariantsShareConvertedBf16ClosureIdentityInWei
     EXPECT_EQ(c1->get_element_type(), ov::element::f16);
     EXPECT_EQ(c2->get_element_type(), ov::element::f16);
     EXPECT_EQ(c1->get_data_ptr(), c2->get_data_ptr());
+    // Boundary input/output precision stays BF16 to match the outer wrapper ports
+    EXPECT_EQ(recorder.calls()[0].model->input("inputs_embeds").get_element_type(), ov::element::bf16);
+    EXPECT_EQ(recorder.calls()[0].model->output(0).get_element_type(), ov::element::bf16);
+    EXPECT_EQ(recorder.calls()[1].model->input("inputs_embeds").get_element_type(), ov::element::bf16);
+    EXPECT_EQ(recorder.calls()[1].model->output(0).get_element_type(), ov::element::bf16);
 
     auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
     ov::npuw::weights::Bank bank(core, "CPU", "bagel-bf16-bank");

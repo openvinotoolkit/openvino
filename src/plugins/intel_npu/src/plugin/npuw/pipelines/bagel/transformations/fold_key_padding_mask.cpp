@@ -33,48 +33,58 @@ constexpr double kMaxFoldedTerm = 32752.0;
 FoldKeyPaddingMask::FoldKeyPaddingMask(double bias_limit) {
     using namespace ov::pass::pattern;
 
-    auto q_m = any_input(has_static_shape() && rank_equals(4));
-    auto k_m = any_input(has_static_shape() && rank_equals(4));
+    // Enlarging narrow floats such as fp16 Q by sqrt((E + 1) / E) > 1 can overflow finite values near the
+    // type maximum to infinity (e.g. 65504 * 1.00390625), turning zero keys into NaN in Q.K^T. Keep the
+    // unfolded SDPA when Q or K is narrower than f32.
+    const auto qk_wide_real = type_matches_any({ov::element::f32, ov::element::f64});
+    const auto q_fits_folded_scale = ov::pass::pattern::op::Predicate(
+        [bias_limit](const ov::Output<ov::Node>& out) {
+            const auto E = out.get_shape()[3];
+            return E > 0 && bias_limit * std::sqrt(double(E + 1)) <= kMaxFoldedTerm;
+        },
+        "q_head_dim_fits_folded_scale");
+    // Runtime checks apply only to the external real-typed attention mask.
+    const auto external_real_mask = ov::pass::pattern::op::Predicate(
+        [](const ov::Output<ov::Node>& out) {
+            return port_has_name(out, "attention_mask") && out.get_element_type().is_real();
+        },
+        "external_real_attention_mask");
+    const auto four_inputs = ov::pass::pattern::op::Predicate(
+        [](const ov::Output<ov::Node>& out) {
+            return out.get_node()->get_input_size() == 4;
+        },
+        "inputs_count_4");
+
+    auto q_m = any_input(has_static_shape() && rank_equals(4) && qk_wide_real && q_fits_folded_scale);
+    auto k_m = any_input(has_static_shape() && rank_equals(4) && qk_wide_real);
     auto v_m = any_input();
-    auto mask_m = wrap_type<ov::op::v0::Parameter>(has_static_shape() && rank_equals(4));
-    auto sdpa_m = wrap_type<ov::op::v13::ScaledDotProductAttention>({q_m, k_m, v_m, mask_m});
+    auto mask_m =
+        wrap_type<ov::op::v0::Parameter>(has_static_shape() && shape_matches("1, 1, ?, ?") && external_real_mask);
+    auto sdpa_m = wrap_type<ov::op::v13::ScaledDotProductAttention>({q_m, k_m, v_m, mask_m},
+                                                                    attrs_match({{"causal", false}}) && four_inputs);
 
     ov::matcher_pass_callback callback = [=](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto sdpa =
             ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(pattern_map.at(sdpa_m).get_node_shared_ptr());
-        if (!sdpa || sdpa->get_input_size() != 4 || sdpa->get_causal()) {
-            return false;
-        }
+        OPENVINO_ASSERT(sdpa, "FoldKeyPaddingMask: matched node is expected to be ScaledDotProductAttention");
+
         const auto q = pattern_map.at(q_m);
         const auto k = pattern_map.at(k_m);
         const auto mask = pattern_map.at(mask_m);
-        // Runtime checks apply only to the external attention mask.
-        if (!port_has_name(mask, "attention_mask") || !mask.get_element_type().is_real()) {
-            return false;
-        }
 
         const auto qs = q.get_shape();
         const auto ks = k.get_shape();
         const auto ms = mask.get_shape();
-        if (ms[0] != 1 || ms[1] != 1 || ms[3] != ks[2] || qs[3] == 0) {
+        if (ms[3] != ks[2]) {
             return false;
         }
 
         const auto E = qs[3];
         const auto S = ks[2];
         const auto sdpa_scale = std::sqrt(double(E + 1));
-        if (bias_limit * sdpa_scale > kMaxFoldedTerm) {
-            return false;  // the scaled bias column would not fit fp16, the attention keeps its mask input
-        }
         const auto q_type = q.get_element_type();
         const auto k_type = k.get_element_type();
-        // Enlarging narrow floats such as fp16 Q by sqrt((E + 1) / E) > 1 can overflow finite values near the
-        // type maximum to infinity (e.g. 65504 * 1.00390625), turning zero keys into NaN in Q.K^T. Keep the
-        // unfolded SDPA when Q or K is narrower than f32.
-        if (!q_type.is_real() || !k_type.is_real() || q_type.bitwidth() < 32 || k_type.bitwidth() < 32) {
-            return false;
-        }
 
         const auto i64_const = [](const std::vector<std::size_t>& v) {
             return ov::op::v0::Constant::create(ov::element::i64, {v.size()}, v);

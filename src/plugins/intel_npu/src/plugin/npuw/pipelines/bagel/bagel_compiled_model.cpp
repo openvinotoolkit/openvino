@@ -89,9 +89,11 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
                                                                                         : Mode::PER_SHAPE),
       m_options_desc(std::make_shared<::intel_npu::OptionsDesc>()),
       m_cfg(m_options_desc) {
-    // Convert BF16 constants to FP16 once on the shared template model so every compiled variant cloned from
-    // m_model shares the same converted FP16 Constant buffers and deduplicates them in NPUW_WEIGHTS_BANK.
-    ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(m_model);
+    // Convert BF16 constants to FP16 once on the shared template model while preserving BF16 input/output
+    // boundary types, so every compiled variant cloned from m_model keeps matching ports and shares the
+    // same converted FP16 Constant buffers in NPUW_WEIGHTS_BANK.
+    ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16, type_to_fuse_map{}, false, false)
+        .run_on_model(m_model);
     ::intel_npu::registerNPUWBagelOptions(*m_options_desc);
 
     ov::AnyMap bagel_props;
