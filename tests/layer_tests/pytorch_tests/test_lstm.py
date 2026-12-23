@@ -207,3 +207,35 @@ class TestRNN(PytorchLayerTest):
         self.batch_first = batch_first
         self._test(aten_rnn(input_size, hidden_size, num_layers, has_bias, bidirectional, batch_first, nonlinearity).eval(), f"aten::rnn_{nonlinearity}",
                    ie_device, precision, ir_version, trace_model=True)
+
+
+class aten_rnn_default_state(torch.nn.Module):
+    # No initial state is passed, so torch.export bakes it as a constant zeros tensor
+    # with the static batch of the example input.
+    def __init__(self, cell, input_size, hidden_size, num_layers, bidirectional, batch_first):
+        torch.nn.Module.__init__(self)
+        rnn_cls = {"gru": torch.nn.GRU, "lstm": torch.nn.LSTM, "rnn_tanh": torch.nn.RNN}[cell]
+        self.rnn = rnn_cls(input_size, hidden_size, num_layers,
+                           batch_first=batch_first, bidirectional=bidirectional)
+
+    def forward(self, input_tensor):
+        return self.rnn(input_tensor)[0]
+
+
+class TestRNNDefaultState(PytorchLayerTest):
+    def _prepare_input(self):
+        if self.batch_first:
+            return (self.random.randn(3, 5, 10),)
+        return (self.random.randn(5, 3, 10),)
+
+    @pytest.mark.parametrize("cell", ["gru", "lstm", "rnn_tanh"])
+    @pytest.mark.parametrize("num_layers", [1, 2])
+    @pytest.mark.parametrize("bidirectional", [True, False])
+    @pytest.mark.parametrize("batch_first", [True, False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_rnn_default_state(self, cell, num_layers, bidirectional, batch_first, ie_device, precision, ir_version):
+        self.batch_first = batch_first
+        self._test(aten_rnn_default_state(cell, 10, 20, num_layers, bidirectional, batch_first).eval(),
+                   "aten::" + cell, ie_device, precision, ir_version, trace_model=True)
