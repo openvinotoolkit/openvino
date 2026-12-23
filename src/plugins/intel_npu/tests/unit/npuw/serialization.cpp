@@ -1891,6 +1891,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_const_with_embedded_weight_roundtrip)
     std::stringstream ss;
     write(ss, var);
     read(ss, res);
+    EXPECT_EQ(var.get_hash(), res.get_hash());
 
     expect_lazy_tensor_transform_types_equal(var, res);
     EXPECT_EQ(var.eval_meta().shape, res.eval_meta().shape);
@@ -3143,6 +3144,110 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_file_shrunk_after_imp
 
     // offset (8) <= weights_size (8), but byte_size (8) > weights_size - offset (0)
     OV_EXPECT_THROW_HAS_SUBSTRING(res.eval(), ov::AssertFailure, "[NPU] ORC weight offset/size out of range");
+}
+
+// Equivalent constants at different memory addresses should produce the same hash.
+TEST(SerializationTest, OVTypes_LazyTensor_const_same_metadata_same_hash) {
+    using namespace ov::npuw::s11n;
+
+    auto first = make_weightless_constant<float>(ov::element::f32,
+                                                  ov::Shape{2},
+                                                  {1.0f, 2.0f},
+                                                  0);
+    auto second = make_weightless_constant<float>(ov::element::f32,
+                                                   ov::Shape{2},
+                                                   {1.0f, 2.0f},
+                                                   0);
+
+    ov::npuw::weights::LazyTensor first_lt(first);
+    ov::npuw::weights::LazyTensor second_lt(second);
+
+    EXPECT_EQ(first_lt.get_hash(), second_lt.get_hash());
+}
+
+// Constants at different weights-file offsets should produce different hashes for these inputs.
+TEST(SerializationTest, OVTypes_LazyTensor_const_different_offsets_different_hash) {
+    using namespace ov::npuw::s11n;
+
+    auto first = make_weightless_constant<float>(ov::element::f32,
+                                                 ov::Shape{2},
+                                                 {1.0f, 2.0f},
+                                                 0);
+    auto second = make_weightless_constant<float>(ov::element::f32,
+                                                  ov::Shape{2},
+                                                  {3.0f, 4.0f},
+                                                  first->get_byte_size());
+
+    ov::npuw::weights::LazyTensor first_lt(first);
+    ov::npuw::weights::LazyTensor second_lt(second);
+
+    EXPECT_NE(first_lt.get_hash(), second_lt.get_hash());
+}
+
+// Serialization and deserialization should preserve the LazyTensor hash and transform type.
+TEST(SerializationTest, OVTypes_LazyTensor_const_hash_roundtrip) {
+    using namespace ov::npuw::s11n;
+
+    auto constant = make_weightless_constant<float>(ov::element::f32,
+                                                    ov::Shape{2},
+                                                    {1.0f, 2.0f},
+                                                    0);
+    ov::npuw::weights::LazyTensor var(constant);
+    ov::npuw::weights::LazyTensor res;
+
+    std::stringstream ss;
+    write(ss, var);
+    read(ss, res);
+
+    EXPECT_EQ(var.get_hash(), res.get_hash());
+    expect_lazy_tensor_transform_types_equal(var, res);
+}
+
+
+// Constants without a WeightlessCacheAttribute (e.g. created by a pattern) have no weights-file
+// offset to identify them, so their identity must come from the contents.
+TEST(SerializationTest, OVTypes_LazyTensor_const_embedded_different_values_different_hash) {
+    auto first = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{4}, {1, 2, 3, 4});
+    auto second = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{4}, {5, 6, 7, 8});
+
+    ov::npuw::weights::LazyTensor first_lt(first);
+    ov::npuw::weights::LazyTensor second_lt(second);
+
+    EXPECT_NE(first_lt.get_hash(), second_lt.get_hash());
+    EXPECT_FALSE(first_lt == second_lt);
+}
+
+TEST(SerializationTest, OVTypes_LazyTensor_const_embedded_same_values_same_hash) {
+    auto first = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{4}, {1, 2, 3, 4});
+    auto second = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{4}, {1, 2, 3, 4});
+
+    ov::npuw::weights::LazyTensor first_lt(first);
+    ov::npuw::weights::LazyTensor second_lt(second);
+
+    EXPECT_EQ(first_lt.get_hash(), second_lt.get_hash());
+    EXPECT_TRUE(first_lt == second_lt);
+}
+
+// The bank deduplicates by LazyTensor equality; different weights must not share a uid.
+TEST(SerializationTest, WeightsBank_embedded_constants_with_different_values_get_different_uids) {
+    auto first = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{4}, {1, 2, 3, 4});
+    auto second = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{4}, {5, 6, 7, 8});
+
+    ov::npuw::weights::Bank bank(nullptr, "CPU", "test-bank");
+    const auto uid0 = bank.registerLT(ov::npuw::weights::LazyTensor(first), "CPU");
+    const auto uid1 = bank.registerLT(ov::npuw::weights::LazyTensor(second), "CPU");
+    EXPECT_NE(uid0, uid1);
+
+    bank.evaluate_and_allocate();
+    expect_tensors_equal(ov::npuw::weights::LazyTensor(first).eval(), bank.get(uid0, "CPU"));
+    expect_tensors_equal(ov::npuw::weights::LazyTensor(second).eval(), bank.get(uid1, "CPU"));
+}
+
+// And replace the confounded offset test (or add next to it) with identical data at different offsets, so it isolates the offset:
+TEST(SerializationTest, OVTypes_LazyTensor_const_same_data_different_offsets_different_hash) {
+    auto first = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {1.0f, 2.0f}, 0);
+    auto second = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {1.0f, 2.0f}, first->get_byte_size());
+    EXPECT_NE(ov::npuw::weights::LazyTensor(first).get_hash(), ov::npuw::weights::LazyTensor(second).get_hash());
 }
 
 TEST(SerializationTest, MmapWeights_releases_provider_handle) {

@@ -29,6 +29,19 @@
 
 using ov::npuw::weights::LazyTensor;
 
+namespace {
+// Deterministic (FNV-1a) hash over the raw bytes; independent of addresses and of std::hash.
+std::size_t hash_tensor_bytes(const ov::Tensor& tensor) {
+    const auto* bytes = static_cast<const std::uint8_t*>(tensor.data());
+    std::uint64_t h = 1469598103934665603ull;
+    for (std::size_t i = 0; i < tensor.get_byte_size(); ++i) {
+        h ^= bytes[i];
+        h *= 1099511628211ull;
+    }
+    return static_cast<std::size_t>(h);
+}
+}  // namespace
+
 namespace ov {
 namespace npuw {
 namespace weights {
@@ -47,6 +60,7 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
         LOG_WARN("Some pattern introduced a new Constant node not present in the original weights file. We need to "
                  "keep it in case export occurs. This will increase memory consumption.");
         m_copied_if_not_in_model = ov::npuw::util::copy_tensor_from_const(m_node);
+        m_content_hash = hash_tensor_bytes(m_copied_if_not_in_model);
     }
 }
 
@@ -55,6 +69,7 @@ std::size_t Const::hash() const {
     std::size_t seed = std::hash<std::size_t>()(m_offset) + 0x9e3779b9;
     seed ^= m_cached_type.hash() + 0x9e3779b9;
     seed ^= m_byte_size + 0x9e3779b9;
+    seed ^= m_content_hash + 0x9e3779b9;
     for (const auto& dim : m_cached_shape) {
         seed ^= std::hash<std::size_t>()(dim) + 0x9e3779b9;
     }
@@ -63,9 +78,10 @@ std::size_t Const::hash() const {
 
 bool Const::operator==(const Const& other) const {
     return m_cached_type == other.m_cached_type &&
-            m_cached_shape == other.m_cached_shape &&
-            m_offset == other.m_offset &&
-            m_byte_size == other.m_byte_size;
+           m_cached_shape == other.m_cached_shape &&
+           m_offset == other.m_offset &&
+           m_byte_size == other.m_byte_size &&
+           m_content_hash == other.m_content_hash;
 }
 
 void Const::validate_weight_range(std::size_t weights_size) const {
@@ -567,6 +583,11 @@ void Const::serialize(ov::npuw::orc::Stream& stream) {
             m_copied_if_not_in_model = ov::Tensor();
         } else {
             stream & m_read_from_bin;
+            // Embedded constants have no file offset, so their identity is the content hash. Recompute it
+            // here rather than serializing it, to keep the v0 payload layout unchanged.
+            if (m_read_from_bin) {
+                m_content_hash = hash_tensor_bytes(m_read_from_bin);
+            }
         }
     }
 }

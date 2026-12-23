@@ -113,6 +113,7 @@ private:
     std::shared_ptr<ov::op::v0::Constant> m_node = nullptr;
     ov::element::Type m_cached_type;
     ov::Shape m_cached_shape;
+    std::size_t m_content_hash = 0;  // only set for constants that are not in the weights file
     std::size_t m_offset = 0;
     std::size_t m_byte_size = 0;
     ov::Tensor m_read_from_bin;
