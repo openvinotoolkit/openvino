@@ -340,11 +340,22 @@ jobs:
     with:
       device: 'dgpu'
       test_type: ${{ matrix.TEST_TYPE }}
+      nightly: true
       runner: "[ 'self-hosted', 'dgpu', 'BMG-precommit', 'Linux' ]"
       runner-group: 'Intel-GPU'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64_dgpu }}
       options: "--group-add 44 --group-add 993 --device /dev/dri/renderD129:/dev/dri/renderD129"
     if: ${{ github.event_name == 'schedule' }}
+
+  dGPU_BMG_Nightly_Notification:
+    name: dGPU Arc-BMG Tests Teams notification
+    needs: [ dGPU_BMG_Nightly ]
+    if: ${{ always() && github.event_name == 'schedule' && needs.dGPU_BMG_Nightly.result == 'failure' }}
+    uses: ./.github/workflows/send_teams_message.yml
+    with:
+      title: 'Linux (Ubuntu 24.04) nightly: dGPU Arc-BMG tests failed'
+    secrets:
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
 
   Overall_Status:
     name: ci/gha_overall_status_ubuntu_24

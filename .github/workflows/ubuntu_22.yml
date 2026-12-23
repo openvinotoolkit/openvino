@@ -701,11 +701,22 @@ jobs:
       device: 'igpu'
       test_type: ${{ matrix.TEST_TYPE }}
       batch_functional_tests: true
+      nightly: ${{ github.event_name == 'schedule' }}
       runner: "[ 'self-hosted', 'igpu', 'Linux' ]"
       runner-group: 'Intel-GPU'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_22_04_x64_igpu }}
       options: "--group-add 44 --group-add 993 --device /dev/dri/renderD128:/dev/dri/renderD128"
     if: fromJSON(needs.smart_ci.outputs.affected_components).GPU
+
+  iGPU_Notification:
+    name: iGPU Tests Teams notification
+    needs: [ iGPU ]
+    if: ${{ always() && github.event_name == 'schedule' && needs.iGPU.result == 'failure' }}
+    uses: ./.github/workflows/send_teams_message.yml
+    with:
+      title: 'Linux (Ubuntu 22.04) nightly: iGPU tests failed'
+    secrets:
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
 
   dGPU:
     name: dGPU Tests

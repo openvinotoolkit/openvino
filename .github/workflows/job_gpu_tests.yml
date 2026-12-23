@@ -39,6 +39,11 @@ on:
         type: boolean
         required: false
         default: false
+      nightly:
+        description: 'Run the functional tests moved out of smoke in addition to the default filter'
+        type: boolean
+        required: false
+        default: false
 
 permissions: read-all
 
@@ -154,6 +159,7 @@ jobs:
           TEST_TYPE: ${{ inputs.test_type }}
           DEVICE: ${{ inputs.device }}
           CUSTOM_TEST_FILTER: ${{ inputs.test_filter }}
+          NIGHTLY: ${{ inputs.nightly }}
         run: |
           source ${INSTALL_DIR}/setupvars.sh
           TEST_RESULTS_DIR="${DEVICE}"_"${TEST_TYPE}"_tests
@@ -166,6 +172,9 @@ jobs:
             test_filter="${CUSTOM_TEST_FILTER}"
           elif [[ "${TEST_TYPE}" == 'unit' ]]; then
             test_filter='-*scatter_nd_update_gpu.dynamic_padded_output*:*border_gpu.basic_zero_input*:*bicubic_zeros_no_align_data1x1*:*bicubic_border_align_batches*:*bilinear_zeros_no_align_data1x1*:*non_zero_gpu.empty_input*:*mark_shape_of_subgraphs.concat_with_empty_tensor_inputs*:*concat_cpu_impl.dynamic_4d_f*:*border_gpu.basic_zero_input_dynamic*:*network_test.model_with_empty_input_is_not_dynamic*:*bicubic_zeros_align_data1x1*:*smoke_moe_gemm/moe_gemm_test.basic/6*'
+          elif [[ "${TEST_TYPE}" == 'func' && "${NIGHTLY}" == 'true' ]]; then
+            # The default smoke set plus the instances which were moved out of it
+            test_filter='*smoke*:ScaledAttnDynamic4D_bf16_GPU/*:ScaledAttnDynamic4D_extra_shapes_GPU/*:MulticlassNmsLayerTest_v9_2inputs/*:MulticlassNmsLayerTest_v9_3inputs/*:MulticlassNmsLayerTest_v8/*:ISTFT_static/*:STFT_static/*:Gather7Axes4i4b1/*:Gather7Axes4i4b2/*:Gather7Axes4i8b1/*:Gather7Axes4i8b2/*:cm_TransposeVLSDPATest/*:cm_TransposeSplitVLSDPATest/*:PagedAttentionBlockSizeTest.cm_XAttentionBlockSize'
           else
             test_filter='*smoke*'
           fi
