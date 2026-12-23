@@ -89,8 +89,8 @@ jobs:
     if: "!needs.smart_ci.outputs.skip_workflow && fromJSON(needs.smart_ci.outputs.affected_components).GPU"
     uses: ./.github/workflows/job_build_linux.yml
     with:
-      runner: 'aks-linux-16-cores-32gb'
-      cmake-build-parallel-level: '15'
+      runner: 'aks-linux-8-cores-16gb'
+      cmake-build-parallel-level: '8'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64_sycl }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       event-name: ${{ github.event_name }}

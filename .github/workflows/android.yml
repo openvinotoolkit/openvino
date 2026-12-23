@@ -88,11 +88,11 @@ jobs:
     name: Build ${{ matrix.arch }}
     needs: [Smart_CI, Docker]
     if: "!needs.smart_ci.outputs.skip_workflow"
-    timeout-minutes: 150
+    timeout-minutes: 300
     defaults:
       run:
         shell: bash
-    runs-on: aks-linux-16-cores-32gb
+    runs-on: aks-linux-8-cores-16gb
     strategy:
       fail-fast: false
       matrix:
@@ -140,7 +140,7 @@ jobs:
       PRODUCT_TYPE: public_android_${{ matrix.arch }}_release
       # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
       # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
-      CMAKE_BUILD_PARALLEL_LEVEL: '15'
+      CMAKE_BUILD_PARALLEL_LEVEL: '8'
     steps:
       - name: Append the environment variable - load SCCACHE_AZURE_CONNECTION_STRING from file
         shell: bash
