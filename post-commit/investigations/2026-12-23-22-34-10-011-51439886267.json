@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-22-34-10-011-51439886267",
+  "timestamp": "2026-12-23T22:34:10Z",
+  "run_id": "51439886267",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51439886267",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "a35798e955fc748e7d716f37b2688374fd454221",
+  "pr_number": "41396",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41396",
+  "author": "pereanub",
+  "category": "Flaky Test",
+  "title": "smoke_tf2_keras_lstm test_keras_lstm_flags_float32 fails on small numeric mismatch vs TensorFlow reference",
+  "signature": "AssertionError: Comparing with Framework failed in test_keras_lstm_flags_float32: small numeric mismatch between OpenVINO CPU inference output and TensorFlow Keras LSTM reference output (max diff ~0.07, exceeds FP32 eps 1e-4)|Flaky Test",
+  "signature_hash": "da5b0923c1cd0777",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 2113 passed, 111 skipped: test_keras_lstm_flags_float32[CPU, flags True, dropouts (0.1, 0.3), units 3, use_bias False] output differs from TF reference (max abs diff ~0.144, FP32 eps 1e-4)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate fails because TensorFlow Layer Tests failed (downstream consequence, not a separate cause)"
+    }
+  ],
+  "key_errors": [
+    "[gw0] [ 90%] FAILED tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - precision: - params:{'input_names': ['x'], 'input_shapes': [[4, 8, 3]], 'input_type': tf.float32, 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True} ]",
+    "E       AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[-1.5245898 , -0.03941138,  0.21490078],",
+    "E              [ 1.7323637 , -0.        ,  0.        ],",
+    "E       framework_res={'output_0': <tf.Tensor: shape=(4, 3), dtype=float32, numpy= array([[-1.5218401 , -0.03934839,  0.21461819], [ 1.8767492 , -0.        ,  0.        ],",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/layer_test_class.py:111: AssertionError",
+    "= 1 failed, 2113 passed, 111 skipped, 7 xfailed, 26 xpassed, 247 warnings in 576.68s (0:09:36) ="
+  ],
+  "root_cause": "The CPU TF2 Keras LSTM layer test test_keras_lstm_flags_float32 (flags True, which maps to go_backwards True, with dropouts (0.1, 0.3), units 3, use_bias False) returned outputs that differ from the TensorFlow reference by up to about 0.144 (element [1,0]: 1.7323637 vs 1.8767492), far above the FP32 tolerance of 1e-4. The commit under test (a35798e, PR 41396) changes only src/plugins/intel_npu files, so it cannot directly affect this CPU and TensorFlow frontend path. The test file and its helpers set no TensorFlow or Keras seed for weight initialization; the only RNG is np.random.default_rng(43) for inputs in layer_test_class.py. The pattern database counts 7 occurrences of this parametrization including this run (6 earlier, across unrelated commits), which fits an intermittent, weight-dependent numeric issue. The exact mechanism (a CPU LSTM go_backwards numeric issue exposed by particular random weights, versus a test-harness artifact) is not confirmed from these logs.",
+  "reproduction_steps": "Build OpenVINO with the TensorFlow frontend and layer tests installed, then run pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 on the CPU device several times, recording the max absolute difference printed by the assertion on each run.",
+  "recommended_actions": [
+    "Seed TensorFlow and Keras RNGs in create_keras_lstm_net (or the TF2 layer test base class) so LSTM weights are reproducible, then rerun test_keras_lstm_flags_float32 repeatedly to see whether the mismatch is deterministic.",
+    "If the mismatch reproduces deterministically with a fixed seed, triage the CPU LSTM go_backwards path as a real plugin accuracy bug, comparing a fixed-weight IR against TensorFlow.",
+    "If it does not reproduce, mark the flags=True parametrization as a known flaky case (for example xfail with a link to pattern da5b0923c1cd0777) until the seed is fixed.",
+    "Log the max absolute difference in the layer test assertion so drift is visible in CI."
+  ],
+  "prevention_strategies": "Seed all framework RNGs in TF2 layer tests so weight initialization is reproducible. Track recurring layer-test signatures across unrelated commits and escalate them to a flaky-test ticket once the count passes a threshold.",
+  "historical_context": "Pattern da5b0923c1cd0777 (test_keras_lstm_flags_float32, category Flaky Test) now has 7 occurrences from 2026-10-16 to 2026-12-23 across unrelated commits, for example runs 50017004800 and 47749120637. Earlier investigations hypothesised the missing seed; no resolution has been recorded yet."
+}
