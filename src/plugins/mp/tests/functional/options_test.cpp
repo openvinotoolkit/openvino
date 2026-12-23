@@ -126,7 +126,7 @@ TEST_F(MPOptionsOnDevicesTest, TheParallelismCanBeSetOnThePlugin) {
     EXPECT_NO_THROW(core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size)));
 }
 
-// A staging smaller than a prefill's messages splits them into chunks; on two
+// A staging buffer smaller than a prefill's payloads splits them into chunks; on two
 // ranks the sums are the same, so the result is bit for bit the same.
 TEST_F(MPOptionsOnDevicesTest, ACommBufferSizeReachesTheRankContexts) {
     const BlockConfig config;

@@ -32,16 +32,16 @@
 namespace ov {
 namespace mp {
 
-/// What one rank publishes at setup: a PayloadHeader followed by a backend-specific body. Owned bytes without
-/// pointers or handles, so that an exchange could carry them between processes; a backend may still require all ranks
-/// in one process. Tensor data never goes through the exchange.
+/// The setup payload: what one rank publishes at setup, a PayloadHeader followed by a backend-specific body. Owned
+/// bytes without pointers or handles, so that an exchange could carry them between processes; a backend may still
+/// require all ranks in one process. Tensor data never goes through the exchange.
 using Payload = std::vector<std::byte>;
 
 /// The only backend name the contract defines; the device plugin resolves it to one of its own names.
 inline constexpr const char* auto_backend = "AUTO";
 
 /**
- * @brief One rank's endpoint of a collective group: a two-phase all-gather of payloads, used at setup only.
+ * @brief One rank's endpoint of a collective group: a two-phase all-gather of setup payloads, used at setup only.
  *
  * Every rank calls publish() and collect() alternately, the same number of times and in the same order.
  * publish() never blocks; collect() returns the payloads of all ranks for the round this rank published last,
@@ -94,7 +94,7 @@ namespace internal {
 
 // ---- create_context() parameters ----
 
-/// Devices of the MP group, e.g. {"GPU.0", ..., "GPU.N-1"}.
+/// The device group: the rank devices in rank order, e.g. {"GPU.0", ..., "GPU.N-1"}.
 static constexpr ov::Property<std::vector<std::string>> device_group{"MP_DEVICE_GROUP"};
 
 /// group_id -> this rank's configuration of that group. Never serialized.
@@ -103,7 +103,7 @@ static constexpr ov::Property<std::map<uint32_t, CollectiveGroup>> groups{"MP_GR
 /// Number of channels of the communicator (default 1): one per stream of the models bound to the context.
 static constexpr ov::Property<uint32_t> channels{"MP_CHANNELS"};
 
-/// Optional fixed size of the per-channel collective buffers; larger messages are chunked.
+/// Optional fixed size of the staging buffer of each channel; larger payloads are chunked.
 static constexpr ov::Property<uint64_t> communication_buffer_size{"MP_COMMUNICATION_BUFFER_SIZE"};
 
 /// Timeout of the setup rendezvous, the per-call rendezvous, and of collectives that do not complete.

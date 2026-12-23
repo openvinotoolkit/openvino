@@ -401,7 +401,7 @@ TEST_P(MPCollectiveContractTest, RanksAtDifferentCollectivesFailTheCall) {
 }
 
 // The root gets the slices of all ranks in rank order, row by row; the others' outputs have the shape of
-// their slice and unspecified contents. A device that does not implement the gather rejects it.
+// their slice and unspecified contents. A device that does not implement the Gather rejects it.
 TEST_P(MPCollectiveContractTest, GatherConcatenatesOnTheRootOrIsRejected) {
     for (const ov::Shape& shape : {ov::Shape{2, 3, 128}, ov::Shape{4, 128}, ov::Shape{1, 512}}) {
         SCOPED_TRACE(shape.to_string());
@@ -699,8 +699,8 @@ TEST_P(MPCollectiveContractTest, DeviceMemoryCountsTheCollectiveMemoryBeforeTheF
     EXPECT_EQ(device_memory(m_core, m_devices[0]).used, before.used);
 }
 
-// 8 KiB of staging is smaller than the 16 KiB message, which therefore goes in chunks.
-TEST_P(MPCollectiveContractTest, AMessageLargerThanTheStagingIsReducedExactly) {
+// 8 KiB of staging is smaller than the 16 KiB payload, which therefore goes in chunks.
+TEST_P(MPCollectiveContractTest, APayloadLargerThanTheStagingIsReducedExactly) {
     auto contexts = create_contexts([](ov::AnyMap& params) {
         params[ov::mp::internal::communication_buffer_size.name()] = uint64_t{8192};
     });

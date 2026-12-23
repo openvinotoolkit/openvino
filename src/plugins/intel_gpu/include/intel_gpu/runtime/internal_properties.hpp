@@ -294,7 +294,6 @@ inline std::istream& operator>>(std::istream& is, MPProfilingMode& val) {
 static constexpr Property<bool, ov::PropertyMutability::RW> mp_tp_enable_halving{"GPU_MP_TP_ENABLE_HALVING"};
 static constexpr Property<uint64_t, ov::PropertyMutability::RW> mp_tp_halving_max_bytes{"GPU_MP_TP_HALVING_MAX_BYTES"};
 static constexpr Property<std::string, ov::PropertyMutability::RW> mp_communication_backend{"GPU_MP_COMMUNICATION_BACKEND"};
-static constexpr Property<ov::log::Level, ov::PropertyMutability::RW> mp_verbose{"GPU_MP_VERBOSE"};
 static constexpr Property<MPProfilingMode, ov::PropertyMutability::RW> mp_profiling{"GPU_MP_PROFILING"};
 static constexpr Property<uint64_t, ov::PropertyMutability::RW> mp_dump_period{"GPU_MP_DUMP_PERIOD"};
 static constexpr Property<std::string, ov::PropertyMutability::RW> mp_dump_profiling_data_path{"GPU_MP_DUMP_PROFILING_DATA_PATH"};

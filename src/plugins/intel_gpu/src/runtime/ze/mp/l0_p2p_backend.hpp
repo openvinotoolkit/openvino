@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "mp/collective_backend.hpp"
+#include "mp/communication_backend.hpp"
 
 namespace cldnn {
 namespace ze {

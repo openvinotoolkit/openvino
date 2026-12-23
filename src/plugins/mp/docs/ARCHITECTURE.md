@@ -1,8 +1,26 @@
 # Model Parallel plugin — Architecture
 
+## Terminology
+
+The terms a user meets -- rank, world size, rank device and rank model, collective (AllReduce, Gather),
+group, payload, staging buffer, communication backend, KV head, attention cache -- are defined in
+[USER_GUIDE.md § Terminology](USER_GUIDE.md#terminology). Inside the plugins:
+
+| Term | Meaning |
+|---|---|
+| rank context | The remote context of one rank (the MP context of the rank), created by the rank device's plugin from the parameters of the collective contract; a rank model compiled or imported with it runs its collectives with the other ranks. |
+| device group | The rank devices in rank order (`MP_DEVICE_GROUP`); on GPU they share one Level Zero context. |
+| collective group | The ranks that run collectives together, keyed by a group id (`MP_GROUPS`); only group 0, all ranks, exists today. A collective op's `group_rank` and `group_size` are a rank and the number of ranks within its group. |
+| exchange, setup payload | The setup channel between the ranks (`IExchange`): every rank context publishes its setup payload (`ov::mp::Payload`) when it is created and collects the others' when the first model is bound. No tensor data goes through it. |
+| channel | A lane of collectives of a rank context, one per stream of the models bound to it (`MP_CHANNELS`, `MP_CHANNEL_BASE`); the GPU's `L0_P2P` has one. |
+| cache group | The KV-cache tensors that share one block layout (`MP_CACHE_GROUPS`, `ov::AttentionCache::GroupInfo`). |
+| block | Two meanings, told apart by context: a part of the model a block pass recognizes and splits (an attention or MLP block), and a block of the attention cache, a fixed number of tokens (`block_size`). |
+| model queue, spliced, synchronous fallback | The model queue is the in-order queue a rank model runs on. A collective is spliced into it: its recorded commands are appended there and the call returns. Without the driver's support for that it runs on the rank's own queue and the call waits for it: the synchronous fallback. |
+| input staging | The MP plugin's copy of a small user input into a host tensor of every rank context, which the ranks then read directly (`MP_INPUT_STAGE_MAX_BYTES`); unrelated to the staging buffer of the collectives. |
+
 ## Overview
 
-The Model Parallel (`MP`) plugin is an OpenVINO meta-plugin that
+The Model Parallel (`MP`) plugin is the plugin of the OpenVINO virtual device `MP`, which
 runs a single transformer model across multiple devices. The kind
 of parallelism is the caller's choice (`ov::mp::parallelism`). **Tensor parallelism**
 (`TENSOR`, TP) is Megatron style: weights of large MatMuls are sharded
@@ -34,7 +52,7 @@ what the implementation does not support yet is in
 │       the implementation does not support yet                │
 │       (USER_GUIDE.md, Current Limitations); ask the device   │
 │       plugin (MP_COMMUNICATION_SUPPORT) whether it can serve │
-│       the group -- a refusal lists the backends it has       │
+│       the device group -- a refusal lists its backends       │
 │       (MP_COMMUNICATION_BACKENDS).                           │
 │    2. Analyze a clone of the model once (TPLayerAnalyzer):   │
 │       block passes annotate the projections, shape constants │
@@ -58,8 +76,8 @@ what the implementation does not support yet is in
 │       stripped.                                              │
 │    5. Compile each per-rank model with its rank context. The │
 │       device plugin binds the model to the context's         │
-│       communicator; the first binding collects the payloads  │
-│       and connects the group.                                │
+│       communicator; the first binding collects the setup     │
+│       payloads and connects the group.                       │
 └─────────────────────────────┬────────────────────────────────┘
                               │
                               ▼
@@ -77,7 +95,7 @@ what the implementation does not support yet is in
 ┌──────────────────────────────────────────────────────────────┐
 │              InferRequest (ISyncInferRequest)                │
 │                                                              │
-│  Stores: m_rank_requests[N]  (one inference request per GPU) │
+│  Stores: m_rank_requests[N]  (one inference request per rank)│
 │                                                              │
 │  infer():                                                    │
 │    1. Replicate user inputs across ranks.                    │
@@ -302,7 +320,7 @@ A device plugin takes MP ranks by implementing the private collective contract
   creates the context of one rank;
 - `MP_COMMUNICATION_BACKENDS` and `MP_COMMUNICATION_SUPPORT` answer, before anything is
   compiled, whether and through which backends the plugin serves a device group;
-- a rank model compiled or imported with such a context is bound to the group, and its
+- a rank model compiled or imported with such a context is bound to the collective group, and its
   `CollectiveAllReduce` and `CollectiveGather` nodes run with the other ranks;
 - `MP_DEVICE_MEMORY` and `MP_CACHE_GROUPS` report a device's memory and the paged-attention
   cache of a rank model, from which the MP plugin sizes and builds the model-level cache.
@@ -311,7 +329,7 @@ How intel_gpu implements it -- the shared Level Zero context, the communicator a
 state, the recorded and spliced collectives, their schedules and staging -- is in
 [GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md](GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md).
 
-## Plugin-managed Cache
+## Attention Cache
 
 The paged-attention cache of an MP model is split by KV head across the rank
 devices, so the application cannot allocate it through one remote context.

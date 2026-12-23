@@ -63,19 +63,19 @@ ov::mp::Payload make_payload(const std::string& backend, const PayloadBody& body
 
 PayloadBody parse_payload(const ov::mp::Payload& payload, uint32_t from_rank, const std::string& own_backend) {
     OPENVINO_ASSERT(payload.size() == sizeof(ov::mp::PayloadHeader) + sizeof(PayloadBody),
-                    "[GPU][MP] rank ", from_rank, " published a payload of ", payload.size(), " bytes, expected ",
+                    "[GPU][MP] rank ", from_rank, " published a setup payload of ", payload.size(), " bytes, expected ",
                     sizeof(ov::mp::PayloadHeader) + sizeof(PayloadBody));
 
     ov::mp::PayloadHeader header;
     std::memcpy(&header, payload.data(), sizeof(header));
     const ov::mp::PayloadHeader expected;
-    OPENVINO_ASSERT(header.magic == expected.magic, "[GPU][MP] rank ", from_rank, " published a foreign payload");
+    OPENVINO_ASSERT(header.magic == expected.magic, "[GPU][MP] rank ", from_rank, " published a foreign setup payload");
     const std::string backend(header.backend.begin(), std::find(header.backend.begin(), header.backend.end(), '\0'));
     OPENVINO_ASSERT(backend == own_backend,
                     "[GPU][MP] rank ", from_rank, " resolved communication backend \"", backend, "\", this rank \"",
                     own_backend, "\"");
     OPENVINO_ASSERT(header.version == payload_version,
-                    "[GPU][MP] rank ", from_rank, " published payload version ", header.version, ", this rank ",
+                    "[GPU][MP] rank ", from_rank, " published setup payload version ", header.version, ", this rank ",
                     payload_version);
 
     PayloadBody body;
@@ -144,14 +144,14 @@ void RankCommunicator::connect(std::size_t num_collectives) {
     OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "mp_communicator_connect");
     const auto payloads = m_exchange->collect();
     OPENVINO_ASSERT(payloads.size() == m_world_size,
-                    "[GPU][MP] collected ", payloads.size(), " payloads for ", m_world_size, " ranks");
+                    "[GPU][MP] collected ", payloads.size(), " setup payloads for ", m_world_size, " ranks");
 
     const auto pid = current_pid();
     std::vector<PayloadBody> bodies;
     for (uint32_t r = 0; r < m_world_size; ++r) {
         const auto body = parse_payload(payloads[r], r, m_backend);
         OPENVINO_ASSERT(body.rank == r && body.world_size == m_world_size,
-                        "[GPU][MP] payload ", r, " claims rank ", body.rank, " of ", body.world_size);
+                        "[GPU][MP] setup payload ", r, " claims rank ", body.rank, " of ", body.world_size);
         OPENVINO_ASSERT(body.pid == pid,
                         "[GPU][MP] rank ", r, " runs in another process; ranks of one group must share a process");
         // Chunk sizes follow from the staging size, and the ranks must agree on them.
@@ -162,7 +162,7 @@ void RankCommunicator::connect(std::size_t num_collectives) {
         bodies.push_back(body);
     }
     OPENVINO_ASSERT(bodies[m_rank].communicator_id == m_id,
-                    "[GPU][MP] the payload at this rank's index belongs to another communicator");
+                    "[GPU][MP] the setup payload at this rank's index belongs to another communicator");
 
     std::lock_guard<std::mutex> lock(registry_mutex);
     const auto key = bodies.front().communicator_id;

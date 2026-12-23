@@ -241,6 +241,22 @@ void privatize(ov::Input<ov::Node> input) {
     input.replace_source_output(copy->output(source.get_index()));
 }
 
+/// Whether `node` is an elementwise op of the weight chain whose operands align from the back.
+bool is_broadcasting_arithmetic(const ov::Node& node) {
+    if (!ov::is_type<ov::op::util::BinaryElementwiseArithmetic>(&node) ||
+        node.get_output_partial_shape(0).rank().is_dynamic())
+        return false;
+    const auto broadcast = node.get_autob().m_type;
+    return broadcast == ov::op::AutoBroadcastType::NUMPY || broadcast == ov::op::AutoBroadcastType::NONE;
+}
+
+/// The output's `axis` as an axis of input `port`, or -1 when that input broadcasts along it.
+int64_t operand_axis(const ov::Node& node, size_t port, int64_t axis) {
+    const auto& shape = node.get_input_partial_shape(port);
+    const int64_t own = axis - (node.get_output_partial_shape(0).rank().get_length() - shape.rank().get_length());
+    return own < 0 || (shape[own].is_static() && shape[own].get_length() == 1) ? -1 : own;
+}
+
 /// Walks the chain like the rank slicing will; with `annotate` false only checks it can be cut.
 /// Returns why it cannot be cut at every rank's boundary, empty when it can.
 std::string walk_chain(ov::Input<ov::Node> input,
@@ -268,10 +284,16 @@ std::string walk_chain(ov::Input<ov::Node> input,
     if (ov::is_type<ov::op::v0::Convert>(node))
         return walk_chain(node->input(0), axis, segments, strategy, world_size, block, annotate);
 
-    if (ov::is_type_any_of<ov::op::v1::Subtract, ov::op::v1::Multiply, ov::op::v1::Add>(node)) {
-        const auto problem = walk_chain(node->input(0), axis, segments, strategy, world_size, block, annotate);
-        return problem.empty() ? walk_chain(node->input(1), axis, segments, strategy, world_size, block, annotate)
-                               : problem;
+    if (is_broadcasting_arithmetic(*node)) {
+        for (size_t port = 0; port < node->get_input_size(); ++port) {
+            const int64_t own = operand_axis(*node, port, axis);
+            if (own < 0)
+                continue;
+            if (auto problem = walk_chain(node->input(port), own, segments, strategy, world_size, block, annotate);
+                !problem.empty())
+                return problem;
+        }
+        return {};
     }
 
     if (ov::is_type<ov::op::v1::Reshape>(node)) {
@@ -346,12 +368,18 @@ int64_t chain_granularity(const ov::Output<ov::Node>& output, int64_t axis, int6
     if (ov::is_type<ov::op::v0::Convert>(node))
         return chain_granularity(node->input_value(0), axis, full_size);
 
-    if (ov::is_type_any_of<ov::op::v1::Subtract, ov::op::v1::Multiply, ov::op::v1::Add>(node)) {
-        const int64_t lhs = chain_granularity(node->input_value(0), axis, full_size);
-        const int64_t rhs = chain_granularity(node->input_value(1), axis, full_size);
-        if (lhs == 0 || rhs == 0)
-            return 0;
-        return std::lcm(lhs, rhs);
+    if (is_broadcasting_arithmetic(*node)) {
+        int64_t granularity = 1;
+        for (size_t port = 0; port < node->get_input_size(); ++port) {
+            const int64_t own = operand_axis(*node, port, axis);
+            if (own < 0)
+                continue;
+            const int64_t operand = chain_granularity(node->input_value(port), own, full_size);
+            if (operand == 0)
+                return 0;
+            granularity = std::lcm(granularity, operand);
+        }
+        return granularity;
     }
 
     if (ov::is_type<ov::op::v1::Reshape>(node)) {

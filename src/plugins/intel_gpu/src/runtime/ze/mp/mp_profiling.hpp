@@ -6,52 +6,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <iostream>
-#include <mutex>
-#include <ostream>
-#include <sstream>
-#include <string>
-
-#include "intel_gpu/runtime/debug_configuration.hpp"
-#include "openvino/core/log_util.hpp"
 
 namespace cldnn {
 namespace ze {
 namespace mp {
-
-/// One message of the collectives' diagnostics, written whole when the statement ends -- the ranks log
-/// concurrently -- to the GPU plugin's verbose stream (OV_GPU_LOG_TO_FILE or the standard output).
-class LogLine {
-public:
-    ~LogLine() {
-        static std::mutex mutex;
-        std::lock_guard<std::mutex> lock(mutex);
-        ov::intel_gpu::get_verbose_stream() << m_message.str() << std::flush;
-    }
-    std::ostringstream& stream() {
-        return m_message;
-    }
-
-private:
-    std::ostringstream m_message;
-};
-
-/// Collects one message and hands it to the core logger on destruction. For the
-/// few warnings that report a real configuration problem and so have to reach
-/// the user whatever the verbosity.
-class AlwaysWarn {
-public:
-    ~AlwaysWarn() {
-        ov::util::log_message(m_message.str());
-    }
-    std::ostringstream& stream() {
-        return m_message;
-    }
-
-private:
-    std::ostringstream m_message;
-};
 
 /// Nanoseconds gathered from one or more scopes.
 struct NS {
@@ -150,9 +110,3 @@ private:
 }  // namespace mp
 }  // namespace ze
 }  // namespace cldnn
-
-/// A warning the user sees whatever the verbosity: a real configuration problem, not a diagnostic.
-#define GPU_MP_WARN_ALWAYS ::cldnn::ze::mp::AlwaysWarn{}.stream()
-
-/// Measurement output. Printed whenever profiling is on, whatever the verbosity.
-#define GPU_MP_REPORT ::cldnn::ze::mp::LogLine{}.stream()

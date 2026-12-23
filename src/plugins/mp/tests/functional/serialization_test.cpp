@@ -189,7 +189,7 @@ TEST_F(MPSerializationTest, ImportedModelMatchesExportedOne) {
     expect_identical(exported, infer_to_host(imported, input));
 }
 
-// The same with a vocabulary projection, whose gather is a collective without
+// The same with a vocabulary projection, whose Gather is a collective without
 // a kernel of its own: its impl has to survive the round trip as well.
 TEST_F(MPSerializationTest, ImportedModelWithAGatherMatchesExportedOne) {
     BlockConfig config;

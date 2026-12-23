@@ -470,7 +470,7 @@ TEST_F(TPRankPassesReferenceTest, CutsADenseMlpForItsRank) {
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
-// x -> lm_head -> [CollectiveGather] -> Result: the gather now produces the model output, under the
+// x -> lm_head -> [CollectiveGather] -> Result: the Gather now produces the model output, under the
 // projection's tensor names and a name that contains the projection's.
 TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
     auto lm_head = [](bool annotated, bool gathered) {
@@ -576,7 +576,7 @@ protected:
         manager.register_pass<TPWeightShardingPass>(rank, world_size);
         manager.register_pass<TPInsertCollectives>(rank, world_size);
         model_ref = block.build({rank, world_size, block.shard_lm_head});
-        // The vocabulary gather takes over the model output, under a name that contains the projection's.
+        // The vocabulary Gather takes over the model output, under a name that contains the projection's.
         if (block.kind == Kind::LM_HEAD && block.shard_lm_head)
             enable_soft_names_comparison();
     }

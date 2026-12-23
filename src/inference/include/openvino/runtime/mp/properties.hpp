@@ -90,15 +90,15 @@ static constexpr Property<Parallelism> parallelism{"MP_PARALLELISM"};
 static constexpr Property<std::string> communication_backend{"MP_COMMUNICATION_BACKEND"};
 
 /**
- * @brief Milliseconds a device waits inside a collective before the whole group is aborted; 5000 by default. 0 waits
+ * @brief Milliseconds a rank waits inside a collective before the whole group is aborted; 5000 by default. 0 waits
  * indefinitely; a negative value is rejected. An aborted group fails this and every later call on the compiled model.
  * @ingroup ov_runtime_mp_prop_cpp_api
  */
 static constexpr Property<int64_t> communication_timeout_ms{"MP_COMMUNICATION_TIMEOUT_MS"};
 
 /**
- * @brief Bytes of collective staging per device, allocated once with the compiled model; larger messages are
- * split into chunks. 0 (the default) lets the staging grow with the largest message.
+ * @brief Bytes of each rank's staging buffer, which the collectives copy through, allocated once with the compiled
+ * model; larger payloads are split into chunks. 0 (the default) lets the staging buffer grow with the largest payload.
  * @ingroup ov_runtime_mp_prop_cpp_api
  */
 static constexpr Property<uint64_t> communication_buffer_size{"MP_COMMUNICATION_BUFFER_SIZE"};

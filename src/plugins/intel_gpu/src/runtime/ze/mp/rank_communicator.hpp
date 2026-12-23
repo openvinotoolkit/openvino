@@ -62,18 +62,18 @@ private:
 /// group's IExchange endpoint and returns without waiting for the other ranks.
 /// With a fixed staging size it also allocates the rank's staging then, so the
 /// memory is taken before any model is compiled.
-/// The first model bound to the context collects every rank's payload and
+/// The first model bound to the context collects every rank's setup payload and
 /// connects to the group state all ranks of the group share in this process. Whichever rank binds first creates it; the others find it in a
 /// process registry under the id of the group's rank-0 communicator.
 ///
 /// One channel (one stream of one model) at a time.
 class RankCommunicator final : public cldnn::mp::Communicator {
 public:
-    /// \param backend  The communication backend's name, published in the payload
+    /// \param backend  The communication backend's name, published in the setup payload
     ///        header; every rank must have the same.
     /// \param communication_buffer_size  Bytes of this rank's staging, fixed for the
-    ///        context's lifetime; larger messages are chunked. Zero lets the
-    ///        staging grow with the largest message. Equal on every rank.
+    ///        context's lifetime; larger payloads are chunked. Zero lets the
+    ///        staging grow with the largest payload. Equal on every rank.
     RankCommunicator(std::shared_ptr<ov::mp::IExchange> exchange,
                      const std::string& backend,
                      MPL0SharedContextPtr shared,
@@ -93,7 +93,7 @@ public:
     std::string_view backend() const override {
         return m_backend;
     }
-    /// The impls record into the model's queue and rely on it to order the collective's producers and consumers.
+    /// The impls record into the model queue and rely on it to order the collective's producers and consumers.
     bool requires_in_order_queue() const override {
         return true;
     }
@@ -107,7 +107,7 @@ public:
         return m_options;
     }
 
-    /// The engine of this rank's context; the rank's collective staging is
+    /// The engine of this rank's context; the rank's staging buffer is
     /// counted in its memory statistics. Before the first bind.
     void set_rank_engine(std::weak_ptr<cldnn::engine> engine) override {
         m_memory_account = std::move(engine);
@@ -121,7 +121,7 @@ public:
     std::shared_ptr<cldnn::mp::Channel> bind(const std::vector<cldnn::mp::CollectiveUse>& collectives, uint32_t channel) override;
 
 private:
-    /// Collects the payloads, validates them and finds or creates the group state.
+    /// Collects the setup payloads, validates them and finds or creates the group state.
     void connect(std::size_t num_collectives);
 
     std::shared_ptr<ov::mp::IExchange> m_exchange;

@@ -13,13 +13,13 @@
 
 namespace ov::mp {
 
-/// Process-wide locks of the devices of an MP group, held for a whole MP request.
+/// Process-wide locks of the rank devices of an MP model, held for a whole MP request.
 ///
 /// MP requests of compiled models whose device groups overlap must not run
 /// their collectives concurrently: a device queue waiting for a peer could hold
 /// back the other model's work on that device while the opposite happens on
-/// another one. Every group takes its devices' locks in one global order (by
-/// key), so partly overlapping groups cannot deadlock on each other.
+/// another one. Every request takes its devices' locks in one global order (by
+/// key), so requests over partly overlapping device groups cannot deadlock on each other.
 class DeviceLocks {
 public:
     /// \param keys One key per device that identifies it across aliases (its UUID).

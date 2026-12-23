@@ -6,8 +6,6 @@
 
 #    include "tp_allreduce.hpp"
 
-#    include <mutex>
-
 #    include "impls/ocl_v2/primitive_ocl_base.hpp"
 #    include "impls/ocl_v2/utils/kernel_generator.hpp"
 #    include "tp_allreduce_inst.h"
@@ -58,17 +56,9 @@ public:
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
         auto& stream = instance.get_network().get_stream();
         const auto& channel = require_channel(instance.get_network().get_mp_channel(), "tp_allreduce");
-        const bool async = channel.run_spliced();
+        const bool spliced = channel.run_spliced();
 
-        if (channel.options().verbosity >= ov::log::Level::INFO) {
-            static std::once_flag reported;
-            std::call_once(reported, [&] {
-                cldnn::ze::mp::LogLine{}.stream() << "[GPU][TP] collective rides " << (async ? "in the model queue" : "on its own queue (synchronous)")
-                                                  << ", in-order=" << (stream.get_queue_type() == QueueTypes::in_order) << std::endl;
-            });
-        }
-
-        drain_unless_spliced(stream, events, async);
+        drain_unless_spliced(stream, events, spliced);
 
         const auto& layout = instance.get_impl_params()->get_input_layout(0);
         const auto collective_id = instance.get_typed_desc<tp_allreduce>()->collective_id;
@@ -80,7 +70,7 @@ public:
                        layout.count(),
                        ov::element::Type{layout.data_type},
                        reduce_kernel(),
-                       async ? model_queue_of(stream, "tp_allreduce") : nullptr);
+                       spliced ? model_queue_of(stream, "tp_allreduce") : nullptr);
 
         if (channel.options().validate_allreduce_output) {
             stream.finish();
@@ -114,7 +104,7 @@ private:
 }  // namespace
 
 std::unique_ptr<primitive_impl> TPAllReduce::create_impl(const program_node& node, const RuntimeParams& params) const {
-    assert(node.is_type<tp_allreduce>());
+    OPENVINO_ASSERT(node.is_type<tp_allreduce>(), "[GPU][TP] Expected tp_allreduce node");
     return std::make_unique<TPAllReduceImpl>(node, params);
 }
 

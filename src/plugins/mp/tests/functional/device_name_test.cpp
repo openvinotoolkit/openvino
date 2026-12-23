@@ -350,7 +350,7 @@ TEST_F(MPDevicePropertiesTest, RejectsADevicePluginWithoutCollectives) {
 }
 
 // The backend name reaches the device plugin unchanged; the compiled model
-// reports its rank count.
+// reports its world size.
 TEST_F(MPDevicePropertiesTest, NamedBackendAndWorldSize) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});

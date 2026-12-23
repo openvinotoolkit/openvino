@@ -51,7 +51,6 @@ CollectiveOptions collective_options(const ov::intel_gpu::ExecutionConfig& confi
     options.force_sync_collective = GPU_DEBUG_VALUE_OR(config.get_mp_force_sync_collective(), false);
     options.skip_collective = GPU_DEBUG_VALUE_OR(config.get_mp_skip_collective(), false);
     options.validate_allreduce_output = GPU_DEBUG_VALUE_OR(config.get_mp_tp_validate_allreduce_output(), false);
-    options.verbosity = GPU_DEBUG_VALUE_OR(config.get_mp_verbose(), ov::log::Level::NO);
 
     const auto profiling = GPU_DEBUG_VALUE_OR(config.get_mp_profiling(), ov::intel_gpu::MPProfilingMode::NONE);
     options.profiling_host = profiling == ov::intel_gpu::MPProfilingMode::HOST || profiling == ov::intel_gpu::MPProfilingMode::ALL;

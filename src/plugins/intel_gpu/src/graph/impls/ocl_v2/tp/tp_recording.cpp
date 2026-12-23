@@ -19,7 +19,7 @@ cldnn::ze::mp::GroupState::RecordingResources take_resources(const cldnn::ze::mp
     try {
         return channel.group()->take_recording_resources(channel.rank());
     } catch (const std::exception& e) {
-        channel.group()->abort_all("[GPU][TP][L0] rank " + std::to_string(channel.rank()) + " could not create its collective command lists: " + e.what());
+        channel.group()->abort_all("[GPU][TP] rank " + std::to_string(channel.rank()) + " could not create its collective command lists: " + e.what());
         throw;
     }
 }
@@ -49,7 +49,7 @@ TPRecording::~TPRecording() {
 
 void TPRecording::bind(const cldnn::ze::mp::Channel& channel, bool allreduce) {
     if (m_group) {
-        OPENVINO_ASSERT(m_group == channel.group() && m_rank == channel.rank(), "[GPU][TP][L0] a collective recording cannot move to another channel");
+        OPENVINO_ASSERT(m_group == channel.group() && m_rank == channel.rank(), "[GPU][TP] a collective recording cannot move to another channel");
         return;
     }
     m_res = take_resources(channel);
@@ -68,7 +68,7 @@ void TPRecording::reset(uint32_t parity, bool timed) {
     const bool measure = timed && m_group->options().profiling_host;
     {
         cldnn::ze::mp::ScopedTime drain(measure, st.rec_drain_ns);
-        m_group->drain(m_rank, "re-record: compute queue drain");
+        m_group->drain(m_rank, "draining the rank's own queue to re-record");
     }
     cldnn::ze::mp::ScopedTime reset(measure, st.rec_reset_ns);
     OV_ZE_EXPECT(ze_api()->zeCommandListReset(m_res.lists[parity]));

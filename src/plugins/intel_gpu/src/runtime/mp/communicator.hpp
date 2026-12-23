@@ -26,8 +26,8 @@ struct CollectiveUse {
     uint32_t world_size = 0;
 };
 
-/// One rank's end of its group on one channel, whatever backend runs it. A network bound to a
-/// collective context holds one; the collective impls chosen for the same backend run over it.
+/// One rank's end of its group on one channel, whatever backend runs it. A network bound to an
+/// MP context holds one; the collective impls chosen for the same backend run over it.
 class Channel {
 public:
     virtual ~Channel() = default;
@@ -46,7 +46,7 @@ public:
 
     /// The resolved communication backend.
     virtual std::string_view backend() const = 0;
-    /// Whether the backend's collectives rely on the model's queue running in submission order.
+    /// Whether the backend's collectives rely on the model queue running in submission order.
     virtual bool requires_in_order_queue() const = 0;
     /// The device this rank's context runs on.
     virtual device::ptr rank_device() const = 0;

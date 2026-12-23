@@ -65,7 +65,7 @@ TEST_P(GPUMPContextTest, ExplainsWhatItDoesNotSupport) {
     const auto& d0 = m_devices[0];
     EXPECT_EQ(support(m_devices, "NO_SUCH_BACKEND"), "Unknown communication backend \"NO_SUCH_BACKEND\"");
     EXPECT_TRUE(backends({d0, d0}).empty());
-    EXPECT_THAT(support({d0, d0}, ov::mp::auto_backend), HasSubstr("appears in the group more than once"));
+    EXPECT_THAT(support({d0, d0}, ov::mp::auto_backend), HasSubstr("appears in the device group more than once"));
     const auto missing = m_device_type + ".99";
     EXPECT_TRUE(backends({d0, missing}).empty());
     EXPECT_THAT(support({d0, missing}, ov::mp::auto_backend), HasSubstr("does not exist"));
@@ -147,14 +147,14 @@ TEST_P(GPUMPContextTest, RejectsAnOutOfOrderQueueFromTheEnvironment) {
                     HasSubstr("needs an in-order queue, the model's GPU_QUEUE_TYPE resolved to out-of-order"));
 }
 
-// A staging the device cannot allocate is named in the error rather than left to a Level Zero code.
+// A staging buffer the device cannot allocate is named in the error rather than left to a Level Zero code.
 TEST_P(GPUMPContextTest, ExplainsAStagingItCannotAllocate) {
     const auto group = make_group();
     auto params = rank_params(group, 0);
     params[ov::mp::internal::communication_buffer_size.name()] = uint64_t{1} << 60;
     OV_EXPECT_THROW(m_core.create_context(m_devices[0], params),
                     ov::Exception,
-                    HasSubstr("rank 0 cannot allocate its collective staging of 1152921504606846976 bytes"));
+                    HasSubstr("rank 0 cannot allocate its staging buffer of 1152921504606846976 bytes"));
 }
 
 // The ranks check at the first binding that they were given the same fixed staging.

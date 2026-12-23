@@ -22,11 +22,11 @@ struct ExecutionConfig;
 
 namespace cldnn::mp {
 
-/// The devices of a collective group, as far as the plugin could resolve their names.
+/// A device group: the rank devices, as far as the plugin could resolve their names.
 struct DeviceGroup {
     std::vector<std::string> names;    // as given, e.g. "GPU.1"
     std::vector<device::ptr> devices;  // rank order; valid only without a problem
-    std::string problem;               // why the names do not form a group; empty if they do
+    std::string problem;               // why the names do not form a device group; empty if they do
 };
 
 /// What a rank's communicator is created from, besides its device group.
@@ -37,7 +37,7 @@ struct RankSetup {
     uint64_t communication_buffer_size = 0;
 };
 
-/// A way to run the collectives of a group.
+/// A communication backend: a way to run the collectives of a device group.
 class Backend {
 public:
     virtual ~Backend() = default;

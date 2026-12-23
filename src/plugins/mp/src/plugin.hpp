@@ -87,8 +87,8 @@ private:
     /// `device_names` with the configured backend; throws its reason if not.
     void check_collective_support(const std::vector<std::string>& device_names, const MPConfig& config) const;
 
-    /// Throws, with the fewest devices that would do, when a rank's weights and fixed collective
-    /// staging exceed its device's free memory, or the staging its largest allocation. Skipped
+    /// Throws, with the fewest devices that would do, when a rank's weights and fixed staging
+    /// buffer exceed its device's free memory, or the staging buffer its largest allocation. Skipped
     /// when the device plugin does not report its memory.
     void check_rank_memory(const ov::Model& analyzed,
                            const std::vector<std::string>& device_names,

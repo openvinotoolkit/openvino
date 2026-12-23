@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "mp/collective_backend.hpp"
+#include "mp/communication_backend.hpp"
 
 #include "intel_gpu/runtime/engine_configuration.hpp"
 #include "openvino/core/except.hpp"

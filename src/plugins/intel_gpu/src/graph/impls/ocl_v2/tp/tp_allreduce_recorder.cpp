@@ -14,6 +14,7 @@
 #    include <sstream>
 #    include <string>
 
+#    include "intel_gpu/runtime/debug_configuration.hpp"
 #    include "intel_gpu/runtime/itt.hpp"
 #    include "intel_gpu/runtime/utils.hpp"
 #    include "openvino/core/except.hpp"
@@ -47,12 +48,12 @@ constexpr std::size_t kHalvingSlackBytes = kRingAlignElems * 4;
 
 std::size_t collective_payload_bytes(std::size_t n, ov::element::Type dtype) {
     OPENVINO_ASSERT(dtype == ov::element::f16 || dtype == ov::element::bf16 || dtype == ov::element::f32,
-                    "[GPU][TP][L0] AllReduce supports f16/bf16/f32 only, got ",
+                    "[GPU][TP] AllReduce supports f16/bf16/f32 only, got ",
                     dtype);
-    OPENVINO_ASSERT(n > 0, "[GPU][TP][L0] zero-sized AllReduce is not supported");
-    OPENVINO_ASSERT(n <= std::numeric_limits<uint32_t>::max(), "[GPU][TP][L0] AllReduce element count exceeds Level Zero launch range: ", n);
+    OPENVINO_ASSERT(n > 0, "[GPU][TP] zero-sized AllReduce is not supported");
+    OPENVINO_ASSERT(n <= std::numeric_limits<uint32_t>::max(), "[GPU][TP] AllReduce element count exceeds Level Zero launch range: ", n);
     std::size_t bytes = 0;
-    OPENVINO_ASSERT(!ov::util::mul_overflow(n, dtype.size(), bytes), "[GPU][TP][L0] collective payload byte count overflow: ", n, " ", dtype, " elements");
+    OPENVINO_ASSERT(!ov::util::mul_overflow(n, dtype.size(), bytes), "[GPU][TP] collective payload byte count overflow: ", n, " ", dtype, " elements");
     return bytes;
 }
 
@@ -210,7 +211,7 @@ std::size_t TPAllReduceRecorder::half_bytes(std::size_t payload_bytes, bool halv
     }
     std::size_t bytes = 0;
     OPENVINO_ASSERT(!ov::util::mul_overflow(chunk_stride(payload_bytes, halving), std::size_t{m_world_size}, bytes),
-                    "[GPU][TP][L0] ring staging byte count overflow: ",
+                    "[GPU][TP] ring staging byte count overflow: ",
                     payload_bytes,
                     " bytes on ",
                     m_world_size,
@@ -234,7 +235,7 @@ void TPAllReduceRecorder::ring_chunk(std::size_t n, uint32_t chunk, std::size_t&
 }
 
 void* TPAllReduceRecorder::ring_slot(const Signature& sig, const Piece& piece, uint32_t rank, uint32_t chunk) const {
-    OPENVINO_ASSERT(chunk < m_world_size, "[GPU][TP][L0] ring slot chunk out of range: ", chunk);
+    OPENVINO_ASSERT(chunk < m_world_size, "[GPU][TP] ring slot chunk out of range: ", chunk);
     return byte_offset(sig.staging[piece.parity][rank], chunk * chunk_stride(piece.n * sig.dtype.size(), false));
 }
 
@@ -256,14 +257,14 @@ void* TPAllReduceRecorder::halving_stage(const Signature& sig, const Piece& piec
     // gather steps: a partner may deliver the next step while this rank still
     // reads the last.
     const uint32_t levels = halving_levels(m_world_size);
-    OPENVINO_ASSERT(region < 2 * levels, "[GPU][TP][L0] halving staging region out of range: ", region);
+    OPENVINO_ASSERT(region < 2 * levels, "[GPU][TP] halving staging region out of range: ", region);
     const std::size_t payload_bytes = piece.n * sig.dtype.size();
     std::size_t offset = 0;
     for (uint32_t k = 0; k < region; ++k) {
         offset += halving_region_bytes(payload_bytes, k % levels);
     }
     OPENVINO_ASSERT(offset + halving_region_bytes(payload_bytes, region % levels) <= half_bytes(payload_bytes, true),
-                    "[GPU][TP][L0] halving staging does not fit the staging half");
+                    "[GPU][TP] halving staging does not fit the staging half");
     return byte_offset(sig.staging[piece.parity][rank], offset);
 }
 
@@ -296,7 +297,7 @@ TPAllReduceRecorder::ChunkPlan TPAllReduceRecorder::plan_chunks(std::size_t n, o
             c -= std::min(c, cldnn::align_to(cldnn::ceil_div(need - limit, elem), kRingAlignElems));
         }
         OPENVINO_ASSERT(c > 0,
-                        "[GPU][TP][L0] the fixed staging of ",
+                        "[GPU][TP] the fixed staging of ",
                         m_rec.group().fixed_staging_bytes(),
                         " bytes cannot hold a chunk of ",
                         kRingAlignElems,
@@ -480,7 +481,7 @@ void TPAllReduceRecorder::record_halving(ze_command_list_handle_t list, const Si
     const std::size_t n = piece.n;
     const std::size_t elem = sig.dtype.size();
     const uint32_t levels = halving_levels(N);
-    OPENVINO_ASSERT((1u << levels) == N, "[GPU][TP][L0] halving requires a power-of-two world size");
+    OPENVINO_ASSERT((1u << levels) == N, "[GPU][TP] halving requires a power-of-two world size");
 
     // Steps 0..2*levels-1: the first half scatters, the second gathers.
     // ev(step, who) is signalled by `who` and waited on by its partner.
@@ -581,21 +582,14 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
     // A null device pointer reaches the driver as a request to wrap a host
     // allocation at address 0 and aborts the process.
     OPENVINO_ASSERT(in != nullptr && out != nullptr,
-                    "[GPU][TP][L0] null device buffer passed to allreduce ",
+                    "[GPU][TP] null device buffer passed to AllReduce ",
                     name,
                     " (collective ",
                     collective_id,
                     ", rank ",
                     rank,
                     ")");
-    OPENVINO_ASSERT(kernel != nullptr,
-                    "[GPU][TP][L0] allreduce ",
-                    name,
-                    " called without a reduction kernel (collective ",
-                    collective_id,
-                    ", rank ",
-                    rank,
-                    ")");
+    OPENVINO_ASSERT(kernel != nullptr, "[GPU][TP] AllReduce ", name, " called without a reduction kernel (collective ", collective_id, ", rank ", rank, ")");
     group.throw_if_aborted();
 
     // Timing-only mode: the difference against a normal run is the whole cost
@@ -603,8 +597,9 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
     if (group.options().skip_collective) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            GPU_MP_WARN_ALWAYS << "[GPU][TP] skip_collective is set: AllReduce is a no-op, outputs are invalid. "
-                                  "Timing-only mode.";
+            GPU_DEBUG_THREAD_SAFE_COUT << "[GPU][TP] GPU_MP_SKIP_COLLECTIVE is set: AllReduce is a no-op, outputs are invalid. "
+                                          "Timing-only mode."
+                                       << std::endl;
         });
         return;
     }
@@ -614,10 +609,11 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
     m_rec.bind(channel, true);
     const uint64_t call = m_calls++;
 
-    // A message larger than the fixed staging goes in chunks, all of them in
+    // A payload larger than the fixed staging goes in chunks, all of them in
     // the one recording: no rendezvous, list or re-recording per chunk.
     const ChunkPlan plan = plan_chunks(n, dtype);
     const std::size_t payload_bytes = n * dtype.size();
+    const char* schedule = m_world_size == 2 ? "pair" : plan.halving ? "halving" : "ring";
 
     using clk = std::chrono::steady_clock;
     auto& st = group.stats();
@@ -734,7 +730,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
         // Every rank submits before it syncs: a rank's list blocks on events
         // its neighbours only signal once they run.
         record_if_stale();
-        const std::string what = "allreduce: queue rank " + std::to_string(rank) + " (n=" + std::to_string(n) + (m_world_size > 2 ? ", ring" : "") + ")";
+        const std::string what = "AllReduce of rank " + std::to_string(rank) + " on its own queue (n=" + std::to_string(n) + ", " + schedule + ")";
         OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_execute_sync");
         m_rec.execute(parity, what.c_str());
         te1 = stamp();
@@ -757,7 +753,6 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
         st.ph2_ns[rank].add(elapsed_ns(t1, t2));
         st.last_exit[rank] = t2;
         if (group.profiling_csv()) {
-            const char* schedule = m_world_size == 2 ? "pair" : plan.halving ? "halving" : "ring";
             std::ostringstream row;
             row << "host," << rank << "," << collective_id << "," << csv_quoted(name) << "," << call << "," << schedule << "," << payload_bytes << ","
                 << static_cast<double>(group.last_late_ns(rank)) / 1.0e3 << "," << static_cast<double>(elapsed_ns(t0, t1)) / 1.0e3 << ","

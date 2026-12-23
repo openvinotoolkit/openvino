@@ -33,7 +33,7 @@
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/profiling.hpp"
-#include "mp/collective_backend.hpp"
+#include "mp/communication_backend.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/deprecated.hpp"
 #include "openvino/core/weights_prefetch.hpp"
@@ -454,16 +454,16 @@ cldnn::mp::DeviceGroup Plugin::describe_mp_device_group(const std::vector<std::s
     for (const auto& name : names) {
         ov::DeviceIDParser parser(name);
         if (parser.get_device_name() != get_device_name()) {
-            group.problem = "device " + name + " of the group is not a " + get_device_name() + " device";
+            group.problem = "device " + name + " of the device group is not a " + get_device_name() + " device";
             return group;
         }
         auto id = parser.get_device_id().empty() ? m_default_device_id : parser.get_device_id();
         if (m_device_map.count(id) == 0) {
-            group.problem = "device " + name + " of the group does not exist";
+            group.problem = "device " + name + " of the device group does not exist";
             return group;
         }
         if (ov::util::contains(ids, id)) {
-            group.problem = "device " + name + " appears in the group more than once";
+            group.problem = "device " + name + " appears in the device group more than once";
             return group;
         }
         ids.push_back(std::move(id));

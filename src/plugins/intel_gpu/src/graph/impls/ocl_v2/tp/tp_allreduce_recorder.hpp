@@ -13,13 +13,13 @@
 
 namespace ov::intel_gpu::ocl {
 
-/// \brief The Level Zero allreduce-sum of one CollectiveAllReduce on one rank.
+/// \brief The Level Zero AllReduce (sum) of one CollectiveAllReduce on one rank.
 ///
 /// Three schedules, chosen per recording: two ranks exchange directly, larger
 /// worlds use a ring, and a power-of-two world carrying a small payload uses
 /// recursive halving. Peers write only into each other's staging; every rank
-/// delivers into its own output. With a fixed staging, a message that does not
-/// fit is split into chunks, each a complete allreduce, all in one recording.
+/// delivers into its own output. With a fixed staging, a payload that does not
+/// fit is split into chunks, each a complete AllReduce, all in one recording.
 /// A rank's recording is kept until its own
 /// buffers, its kernel, the shape, or a peer's staging change.
 class TPAllReduceRecorder {
@@ -35,7 +35,8 @@ public:
     ///
     /// With `model_queue` -- the in-order immediate list the model runs on --
     /// and run_spliced(), the recording is spliced there and the call returns
-    /// without waiting. Otherwise it runs on the group's queue and blocks.
+    /// without waiting. Otherwise it runs on the rank's own queue and blocks:
+    /// the synchronous fallback.
     void run(const cldnn::ze::mp::Channel& channel,
              uint64_t collective_id,
              const std::string& name,
@@ -77,7 +78,7 @@ private:
         bool halving{false};
     };
 
-    // One chunk: a complete allreduce over part of the payload, on the
+    // One chunk: a complete AllReduce over part of the payload, on the
     // staging half and event set of its own call parity.
     struct Piece {
         void* in{nullptr};

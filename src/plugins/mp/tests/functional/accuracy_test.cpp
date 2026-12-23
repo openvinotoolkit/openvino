@@ -419,7 +419,7 @@ TEST_P(TPAccuracyTest, MatchesSingleDeviceOnAVocabularyProjection) {
 }
 
 // A vocabulary no world size divides has to stay whole on every rank, with no
-// gather inserted; the logits must come out right all the same.
+// Gather inserted; the logits must come out right all the same.
 TEST_P(TPAccuracyTest, MatchesSingleDeviceOnAnIndivisibleVocabulary) {
     BlockConfig config;
     auto model = make_block_with_lm_head(config, 769);  // prime

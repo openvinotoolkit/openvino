@@ -274,13 +274,13 @@ std::vector<ov::SoPtr<ov::IRemoteContext>> Plugin::create_rank_contexts(const st
     // The contexts are created one after another: creating one only publishes
     // the rank's setup payload, and the device plugin collects them all when
     // the first rank model is bound, by which time every rank has published.
-    const auto rank_count = static_cast<uint32_t>(device_names.size());
+    const auto world_size = static_cast<uint32_t>(device_names.size());
     OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_plugin, "MP::create_rank_contexts");
     const auto timeout_ms = config.get_communication_timeout_ms();
-    auto endpoints = InProcessExchange::create_group(rank_count, std::chrono::milliseconds{timeout_ms});
+    auto endpoints = InProcessExchange::create_group(world_size, std::chrono::milliseconds{timeout_ms});
 
     std::vector<ov::SoPtr<ov::IRemoteContext>> contexts(device_names.size());
-    for (uint32_t rank = 0; rank < rank_count; ++rank) {
+    for (uint32_t rank = 0; rank < world_size; ++rank) {
         ov::AnyMap params;
         params[ov::mp::internal::device_group.name()] = device_names;
         params[ov::mp::internal::groups.name()] = std::map<uint32_t, CollectiveGroup>{
@@ -293,7 +293,7 @@ std::vector<ov::SoPtr<ov::IRemoteContext>> Plugin::create_rank_contexts(const st
         contexts[rank] = get_core()->create_context(device_names[rank], params);
     }
 
-    MP_LOG_INFO << "[MP] Created " << rank_count << " rank contexts" << std::endl;
+    MP_LOG_INFO << "[MP] Created " << world_size << " rank contexts" << std::endl;
     return contexts;
 }
 
@@ -368,7 +368,7 @@ void Plugin::check_rank_memory(const ov::Model& analyzed,
     weights.replicated += staging;
     for (auto& bytes : weights.per_rank)
         bytes += staging;
-    const std::string what = staging == 0 ? " for its weights" : " for its weights and collective staging";
+    const std::string what = staging == 0 ? " for its weights" : " for its weights and staging buffer";
     uint64_t min_free = std::numeric_limits<uint64_t>::max();
     std::ostringstream failure;
     for (size_t rank = 0; rank < device_names.size(); ++rank) {

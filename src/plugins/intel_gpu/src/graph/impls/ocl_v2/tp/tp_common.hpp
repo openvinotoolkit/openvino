@@ -36,7 +36,7 @@ struct AbortOnFailure {
 
     ~AbortOnFailure() {
         if (armed) {
-            group.abort_all("[GPU][TP][L0] rank " + std::to_string(rank) + " failed while " + action + " collective " + std::to_string(collective_id) + " (" +
+            group.abort_all("[GPU][TP] rank " + std::to_string(rank) + " failed while " + action + " collective " + std::to_string(collective_id) + " (" +
                             name + ")");
         }
     }
@@ -57,9 +57,9 @@ inline ze_command_list_handle_t model_queue_of(cldnn::stream& stream, const char
     return ze->get_command_list().handle();
 }
 
-/// Spliced, the recording lands in the model's in-order queue after the operations that produced the
-/// collective's input. Otherwise it runs on the group's own queue, which has no ordering against the model at
-/// all, so the model's work is drained first.
+/// Spliced, the recording lands in the model queue after the operations that produced the collective's input.
+/// Otherwise it runs on the rank's own queue, which has no ordering against the model at all, so the model's work is
+/// drained first.
 inline void drain_unless_spliced(cldnn::stream& stream, const std::vector<cldnn::event::ptr>& events, bool spliced) {
     if (spliced) {
         return;

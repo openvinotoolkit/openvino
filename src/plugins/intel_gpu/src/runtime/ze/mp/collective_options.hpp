@@ -8,8 +8,6 @@
 #include <cstdint>
 #include <string>
 
-#include "openvino/runtime/properties.hpp"
-
 namespace cldnn {
 namespace ze {
 namespace mp {
@@ -24,10 +22,9 @@ struct CollectiveOptions {
     bool validate_allreduce_output = false;
     bool profiling_host = false;
     bool profiling_device = false;
-    std::size_t dump_period = 0;  ///< collectives between two reports; 0 when profiling is off
+    std::size_t dump_period = 0;  ///< inferences per report; 0 when profiling is off
     /// Directory of the per-call CSV of what is profiled; empty: none.
     std::string profiling_csv_dir;
-    ov::log::Level verbosity = ov::log::Level::NO;
 };
 
 }  // namespace mp

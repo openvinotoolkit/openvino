@@ -1,5 +1,7 @@
 # Model Parallel plugin — Developer Guide
 
+The terms used here are defined in [ARCHITECTURE.md § Terminology](ARCHITECTURE.md#terminology).
+
 ## Build
 
 The plugin is built by default (`ENABLE_MP=ON`) and does not depend on a GPU
@@ -103,22 +105,22 @@ src/plugins/intel_gpu/                 (the collectives run on Level Zero only: 
 │       └── tp/
 │           ├── tp_allreduce.{hpp,cpp}           ← the AllReduce impl; builds the kernel with the model
 │           ├── tp_allreduce_recorder.{hpp,cpp}  ← the schedules, their staging layout, chunking
-│           ├── tp_gather.{hpp,cpp}              ← the gather impl (no kernel)
+│           ├── tp_gather.{hpp,cpp}              ← the Gather impl (no kernel)
 │           ├── tp_gather_recorder.{hpp,cpp}     ← band copies into the root's output, the ready handshake
 │           ├── tp_recording.{hpp,cpp}           ← an instance's command lists, completion events, splice
 │           └── tp_common.hpp                    ← overflow-checked sizes, timestamps, the abort guard,
 │                                                  the MP channel and the model queue of a network
 ├── src/runtime/mp/                    ← what the plugin and the graph see of a backend (every runtime)
 │   ├── communicator.hpp               ← Communicator, Channel, CollectiveUse
-│   └── collective_backend.{hpp,cpp}   ← DeviceGroup, Backend, the registry: support queries, resolving AUTO
+│   └── communication_backend.{hpp,cpp} ← DeviceGroup, Backend, the registry: support queries, resolving AUTO
 ├── src/runtime/ze/mp/
 │   ├── rank_communicator.{hpp,cpp}    ← RankCommunicator, Channel (L0_P2P): publish, connect, bind, group registry
-│   ├── group_state.{hpp,cpp}          ← GroupState: rendezvous, staging, peer events, fallback queues,
-│   │                                    watchdog, profiling report
+│   ├── group_state.{hpp,cpp}          ← GroupState: rendezvous, staging, peer events, the rank queues of the
+│   │                                    synchronous fallback, watchdog, profiling report
 │   ├── l0_p2p_backend.{hpp,cpp}       ← the L0_P2P backend: its support check, communicator and options
 │   ├── mp_l0_shared_context.{hpp,cpp} ← the shared ze_context and its cache
 │   ├── collective_options.hpp         ← CollectiveOptions (GPU_MP_*)
-│   └── mp_debug.hpp                   ← timers and report helpers
+│   └── mp_profiling.hpp               ← timers of the profiling report
 └── tests/
     ├── unit/module_tests/ze/tp_collectives_test.cpp
     └── functional/mp/, functional/shared_tests_instances/behavior/mp/
@@ -143,8 +145,8 @@ taken with one of them set does not describe a stock run.
 |--------------------------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `OV_GPU_MP_TP_ENABLE_HALVING`     | `true`   | Recursive halving/doubling instead of the ring for small payloads on power-of-two world sizes. Turn off to compare the two schedules on the same payload.              |
 | `OV_GPU_MP_TP_HALVING_MAX_BYTES`  | `262144` | Payload ceiling above which halving falls back to the ring. The `schedule of N recordings` line in the report says whether the current ceiling is anywhere near right. |
-| `OV_MP_INPUT_STAGE_MAX_BYTES`  | `4096`   | Size ceiling for copying a user input into a host tensor of every rank's context (`create_host_tensor`), which the rank then reads directly. `0` hands every input over as it is. |
-| `OV_MP_TP_DISABLE_LM_HEAD_SHARDING` | `false` | Leave the vocabulary projection whole on every rank, without the gather; see [USER_GUIDE.md § Configuration Properties](USER_GUIDE.md#configuration-properties). Part of the cache key. |
+| `OV_MP_INPUT_STAGE_MAX_BYTES`  | `4096`   | Size ceiling for input staging: copying a user input into a host tensor of every rank's context (`create_host_tensor`), which the rank then reads directly. `0` hands every input to the ranks as it is. |
+| `OV_MP_TP_DISABLE_LM_HEAD_SHARDING` | `false` | Leave the vocabulary projection whole on every rank, without the Gather; see [USER_GUIDE.md § Configuration Properties](USER_GUIDE.md#configuration-properties). Part of the cache key. |
 
 ### Diagnostics
 
@@ -153,8 +155,8 @@ Debug tier: present only in a build with the debug caps (see [Build](#build)).
 | Environment variable          | Effect                                                                                                                                                      | When to enable                                       |
 |-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------|
 | `OV_MP_VERBOSE=LOG_INFO`      | One-line summaries per compile: the analysis (blocks, geometry, collectives), rank contexts, and per rank its op count, MiB of constants and how its weights were cut (views into the original, copies and MiB copied). | First thing to reach for when something looks wrong. |
-| `OV_GPU_MP_VERBOSE=LOG_INFO`  | The collectives: group set-up, scratch growth, which queue the collective rides.                                                                            | Together with the above.                             |
-| `OV_GPU_MP_PROFILING=HOST`    | Host-side measurement of the collectives: rendezvous phases, per-phase splits per rank, record breakdown, scratch arena, run-ahead depth.                    | The default choice when measuring.                   |
+| `OV_VERBOSE=1`                | intel_gpu's log, the collectives' `[GPU][MP]` lines included: group set-up and whether the collectives are spliced into the model queues. `2` adds every staging allocation. | Together with the above.                             |
+| `OV_GPU_MP_PROFILING=HOST`    | Host-side measurement of the collectives: rendezvous phases, per-phase splits per rank, record breakdown, staging, run-ahead depth.                          | The default choice when measuring.                   |
 |                               | Leaves the execution schedule alone.                                                                                                                        |                                                      |
 | `OV_GPU_MP_PROFILING=DEVICE`  | Device-side numbers: how long the collective owns the model queue, bytes moved, effective bandwidth, and what share of device time the collectives take.    | Only when the device-side numbers are the question.  |
 |                               | Adds a kernel-timestamp query per collective, so host figures from such a run are not comparable with a HOST run -- which is why it does not print them.    |                                                      |
@@ -200,13 +202,14 @@ two of them make the output wrong by construction.
 
 | Environment variable                 | Effect                                                                                                                                                        |
 |--------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `OV_GPU_MP_FORCE_SYNC_COLLECTIVE=1`  | Take collectives off the spliced model queue onto their own queue with a full drain.                                                                          |
+| `OV_GPU_MP_FORCE_SYNC_COLLECTIVE=1`  | Run the collectives on the synchronous fallback, the rank's own queue after a full drain, instead of splicing them into the model queue.                       |
 |                                      | Results stay correct. Use it to measure what splicing buys.                                                                                                   |
 | `OV_MP_TP_SHARD_ONLY=1`                 | **Wrong by construction.** Compile one rank's shard with every collective stripped, to measure the upper bound a rank could reach if communication were free. |
 | `OV_GPU_MP_SKIP_COLLECTIVE=1`        | **Wrong by construction.** Return from every AllReduce and Gather without doing anything. The difference against a normal run is the whole cost of the collective.       |
 
 Profile output anatomy (one block per `GPU_MP_DUMP_PERIOD` inferences, covering those inferences only;
-per-call figures are divided by the window's AllReduce calls):
+per-call figures are divided by the window's AllReduce calls; every line also starts with intel_gpu's
+`GPU_Debug: <file>:<line>:<function>: `, left out here):
 
 ```
 [GPU][MP][REPORT] inferences A..B: N AllReduce calls on rank 0, payload mean …KiB
@@ -218,7 +221,7 @@ per-call figures are divided by the window's AllReduce calls):
 [GPU][MP][TOTAL|host]   schedule of N recordings: pair=… ring=… halving=…
 [GPU][MP][TOTAL|host]   chunked: calls=… chunks/call=… max=…
 [GPU][MP][TOTAL|host]   record breakdown: records=… per-record=…ms (drain=… reset=… append=… close=…)
-[GPU][MP][TOTAL|host]   scratch: payload_capacity=…MB total=…MB grows=… allocations=… stall=…ms fixed=…MB
+[GPU][MP][TOTAL|host]   staging: payload_capacity=…MB total=…MB grows=… allocations=… stall=…ms fixed=…MB
 [GPU][MP][TOTAL|host]   gather rank N: calls=… spliced=… records=… barrier=…us append=…us close=…ms total
 [GPU][MP][RANK|dev] of the calls handed over in inferences A..B schedule=… world=…
 [GPU][MP][RANK|dev]   rank N: queue busy mean=…us max=…us(cid N)  sent=…MB/call effective=… GB/s (N samples)
@@ -282,7 +285,7 @@ Field semantics:
   `payload_capacity` the minimum).
   After the first prefill of a given max-shape this should stop moving. With
   `fixed` non-zero (`MP_COMMUNICATION_BUFFER_SIZE`) the staging never grows.
-- **chunked** — allreduces split because the fixed staging could not hold
+- **chunked** — AllReduces split because the fixed staging could not hold
   them, on rank 0; only printed when there were any. Chunks run one after the
   other on the devices, so many chunks per call show up as prefill time.
 - **schedule** — which of the three schedules the recordings chose. `halving`
@@ -292,7 +295,7 @@ Field semantics:
 - **record breakdown** — divided by the number of recordings, not calls:
   `drain` is the queue drain before a reset, `append` the command building,
   `close` the `zeCommandListClose`. Summed over all ranks.
-- **gather** — the vocabulary gather, kept out of the averages above because it
+- **gather** — the vocabulary Gather, kept out of the averages above because it
   is sized by the vocabulary rather than the hidden dimension.
 
 ## Tests
@@ -346,7 +349,7 @@ device plugin that wants to take MP ranks instantiates it with its device type
 and world sizes; intel_gpu does in
 `tests/functional/shared_tests_instances/behavior/mp/collective_contract.cpp`
 (`ov_gpu_func_tests`, `smoke_MP/MPCollectiveContractTest.*`, 2-4 ranks). What
-a device may or may not support (MAX / MIN, other groups, the gather, several
+a device may or may not support (MAX / MIN, other groups, the Gather, several
 ranks on one device) is checked as "computed exactly or refused".
 
 What a device plugin taking MP ranks guarantees, in the order of the test file:
@@ -356,21 +359,21 @@ What a device plugin taking MP ranks guarantees, in the order of the test file:
 | MP context creation  | creates an MP context from the contract parameters without waiting for the other ranks, and rejects a wrong device, an unknown backend (naming it and the valid ones), an unknown parameter or a missing group |
 | Compile and import   | compiles and imports rank models with the context; a collective needs an MP context and the context's rank and world size |
 | Binding              | binds collectives only through the context: the MP parameters are not a compile config                                 |
-| Collective ops       | runs the ops as their contract says: AllReduce within tolerance and bitwise equal on all ranks, other reduce ops and groups exact or refused, ids unique, ranks at different collectives fail the call, the gather on the root or refused, graph order over many inferences |
+| Collective ops       | runs the ops as their contract says: AllReduce within tolerance and bitwise equal on all ranks, other reduce ops and groups exact or refused, ids unique, ranks at different collectives fail the call, the Gather on the root or refused, graph order over many inferences |
 | Queries              | answers `MP_COMMUNICATION_BACKENDS` / `MP_COMMUNICATION_SUPPORT` without throwing, consistently with what the contexts accept; a refusal names the backend asked for |
 | Channels             | refuses a model whose streams do not fit the context's channels                                                        |
 | Timeout              | times out the setup and a call the peers never join, fails the peers of a rank that fails before a collective at once, and keeps the group failed afterwards |
 | Host tensors         | reads host tensors of any rank's context on every rank                                                                 |
 | Constants            | takes constants that are views of a host buffer as copies, never reading the buffer in place after compilation         |
 | Device tensors       | reads and writes the rank's own device tensors in place                                                                |
-| Memory accounting    | counts the collectives' memory in `MP_DEVICE_MEMORY` before the first inference, and bounds it: a message larger than a fixed staging is still reduced exactly |
+| Memory accounting    | counts the collectives' memory in `MP_DEVICE_MEMORY` before the first inference, and bounds it: a payload larger than a fixed staging buffer is still reduced exactly |
 | Caches               | reports through `MP_CACHE_GROUPS` of a compiled rank model the cache inputs it reads, the tokens per block and the bytes of a block; nothing for a model without caches |
 
 ### intel_gpu
 
 | Binary / suite                            | What it covers                                                                                                                          | Needs GPUs |
 |-------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|------------|
-| `ov_gpu_unit_tests` `TPCollectivesTest`   | AllReduce and gather correctness on f16/bf16/f32 with the model's `tp_allreduce.cl`; one f32 rounding per step; all ranks bitwise equal; recording reuse across shifting pointers, sizes and dtypes; scratch growth; chunking through a fixed staging; in-place operation; | yes, >=2   |
+| `ov_gpu_unit_tests` `TPCollectivesTest`   | AllReduce and Gather correctness on f16/bf16/f32 with the model's `tp_allreduce.cl`; one f32 rounding per step; all ranks bitwise equal; recording reuse across shifting pointers, sizes and dtypes; staging growth; chunking through a fixed staging; in-place operation; | yes, >=2   |
 |                                           | allocation churn; wider worlds; ring and halving agreeing on the same payload and the ceiling where one flips to the other;             |            |
 |                                           | the spliced path matching the blocking one; timeout, abort and watchdog behaviour                                                       |            |
 | `ov_gpu_func_tests` `GPUMPContextTest`    | What the GPU adds to the contract: the `L0_P2P` backend, `GPU_MP_*` options as context parameters, its limits (one channel, one model per channel, SUM only, group 0 only), ranks disagreeing on the staging size, `memory_statistics`, and its messages (a refused context lists the backends the devices have) | yes, >=2 |
@@ -477,7 +480,7 @@ put the same guard at the top of it:
   rank's own queue after a synchronous collective that timed out, before
   destroying its lists and events; it leaks them if they never finish, and the
   group then keeps its events, staging and queues.
-- `TPRecording::reset` drains the rank's fallback queue before
+- `TPRecording::reset` drains the rank's own queue before
   `zeCommandListReset`.
 - On the spliced path the model queue is not ours to drain, so a recorder
   resets a list only after the completion event of its previous splice has
@@ -501,7 +504,7 @@ to find the collective, not to time anything.
 
 The tensors themselves come from the GPU plugin's dump, which works on every rank: with
 `OV_GPU_DUMP_TENSORS_PATH=<dir>/`, `OV_GPU_DUMP_LAYER_NAMES="collectiveallreduce:tp_allreduce/<projection name>"`
-(`collectivegather:tp_gather/<projection name>` for a gather)
+(`collectivegather:tp_gather/<projection name>` for a Gather)
 and `OV_GPU_DUMP_ITERATIONS=<n>` every rank writes the collective's input (`src0`, its partial sum) and
 output (`dst0`, the sum). The ranks' files differ by their network id, in rank order
 (`program1_network1_*` is rank 0, `program3_network2_*` rank 1 on two ranks).
@@ -525,9 +528,9 @@ In order of frequency:
    reason, `pair_stride` aligns the second pair staging set, and the tail past
    the last whole vector is handled by a scalar loop.
 5. **A peer copy into another rank's model buffer.** Results differ between
-   identical runs, rarely (a token flips near an argmax tie). Only the gather writes
+   identical runs, rarely (a token flips near an argmax tie). Only the Gather writes
    into another rank's buffer, behind the root's `ready` (see
-   [GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md § Gather](GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md#gather)); an allreduce writes peers'
+   [GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md § Gather](GPU_PLUGIN_COLLECTIVE_IMPLEMENTATION.md#gather)); an AllReduce writes peers'
    staging only. Check with 10+ processes x 5 iterations on four ranks and compare
    output hashes; a difference that disappears with `OV_GPU_MP_FORCE_SYNC_COLLECTIVE`
    points here.
@@ -601,7 +604,8 @@ both are inserted by `TPInsertCollectives`. To add a third:
    `primitives_list.hpp`; list the new sources in intel_gpu's `sources.cmake`,
    `src/graph/sources.cmake` and `src/graph/impls/ocl_v2/sources.cmake`.
    Keep the primitive POD: carry the op's `collective_id`, `group_rank` and `group_size` as
-   attributes, compute the output layout with the op's `shape_infer` as `tp_gather` does, and
+   attributes (`collective_id`, `rank` and `world_size`, which the binding checks against the context, as
+   `tp_allreduce` does), compute the output layout with the op's `shape_infer` as `tp_gather` does, and
    call the collective through `instance.get_network().get_mp_channel()`.
    Teach `Graph::bind_collectives` (`src/plugin/graph.cpp`) about the new primitive, so
    its rank is checked and it is counted when the model is bound.
@@ -630,8 +634,8 @@ both are inserted by `TPInsertCollectives`. To add a third:
 
 ## Where Performance Lives
 
-The obvious wins are already taken: the collective is spliced into the model's
-own queue rather than run on a private one, every rank records and submits
+The obvious wins are already taken: the collective is spliced into the model
+queue rather than run on the rank's own one, every rank records and submits
 independently instead of serializing behind rank 0, recordings survive across
 calls, and the reduce kernel is vectorized. What is left, in order of
 remaining headroom:
@@ -642,7 +646,7 @@ remaining headroom:
    the lever is there rather than in the collective.
 2. **Sequence Parallel.** Replace AllReduce with ReduceScatter+AllGather around
    the layer norms, which parallelizes the replicated norms as well.
-   A new block pass in the transformations and verifier rules for the scatter and gather.
+   A new block pass in the transformations and verifier rules for the ReduceScatter and AllGather.
 3. **Recording ahead of time.** Recordings are currently laid down on the
    calling thread when the signature moves, which lands in time to first token.
    `record breakdown` prices it.

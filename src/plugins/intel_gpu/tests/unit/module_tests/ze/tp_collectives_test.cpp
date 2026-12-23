@@ -140,8 +140,8 @@ public:
     void note_collective_started(uint32_t rank) {
         m_group->note_collective_started(rank);
     }
-    GroupState::ScratchStats get_scratch_stats() const {
-        return m_group->get_scratch_stats();
+    GroupState::StagingStats get_staging_stats() const {
+        return m_group->get_staging_stats();
     }
 
 private:
@@ -214,21 +214,21 @@ MPL0SharedContextPtr make_shared_ctx(uint32_t min_gpus) {
 }
 
 // ---------------------------------------------------------------------------
-// Per-rank scratch resources used to allocate and prime device USM buffers.
-// (The group owns its own queues; these helpers are independent.) What a test
+// Per-rank queue and list a test allocates and primes its device USM buffers with.
+// (The group has queues of its own; these are independent.) What a test
 // does not free itself, because it stopped early, goes with the object.
 // ---------------------------------------------------------------------------
-struct RankScratch {
+struct RankResources {
     ze_context_handle_t ctx{nullptr};
     ze_device_handle_t dev{nullptr};
     uint32_t ord{0};
     ze_command_queue_handle_t queue{nullptr};
     ze_command_list_handle_t list{nullptr};
 
-    RankScratch() = default;
-    RankScratch(const RankScratch&) = delete;
-    RankScratch& operator=(const RankScratch&) = delete;
-    ~RankScratch() {
+    RankResources() = default;
+    RankResources(const RankResources&) = delete;
+    RankResources& operator=(const RankResources&) = delete;
+    ~RankResources() {
         destroy();
     }
 
@@ -316,7 +316,7 @@ struct RankScratch {
 
     /// The in-order immediate list intel_gpu runs a model on, which is what
     /// the collectives are spliced into in production.  Created on demand:
-    /// most cases take the blocking path and do not need one.
+    /// most cases take the synchronous fallback and do not need one.
     ze_command_list_handle_t model_queue() {
         if (immediate == nullptr) {
             ze_command_queue_desc_t qd{ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr};
@@ -483,8 +483,8 @@ struct Watchdog {
 /// Drive the collectives from one thread per rank, the way the plugin's
 /// per-rank infer requests do.
 ///
-/// `queues` is empty for the blocking path and holds one immediate command
-/// list per rank for the spliced one.
+/// `queues` is empty for the synchronous fallback and holds one immediate command
+/// list per rank for the spliced path.
 void run_collective(Collectives& coord,
                     size_t collective,
                     const std::vector<void*>& ins,
@@ -507,7 +507,7 @@ void run_collective(Collectives& coord,
         t.join();
 }
 
-/// Same, for the gather.  Only the root's buffer is written, so the other
+/// Same, for the Gather.  Only the root's buffer is written, so the other
 /// ranks pass their own (ignored) destination.
 void run_gather(Collectives& coord,
                 size_t collective,
@@ -550,13 +550,13 @@ size_t count_mismatches(const std::vector<T>& values, float expected, float tole
 /// across calls has to keep its buffers, which is also what the GPU plugin's
 /// memory pool does in a real model.
 struct CollectiveBuffers {
-    std::vector<RankScratch> rs;
+    std::vector<RankResources> rs;
     std::vector<void*> ins, outs;
 
     CollectiveBuffers(const MPL0SharedContextPtr& shared, uint32_t ranks, size_t bytes)
         : CollectiveBuffers(shared, ranks, bytes, bytes) {}
 
-    /// A gather's output holds every rank's slice, so it is sized apart.
+    /// A Gather's output holds every rank's slice, so it is sized apart.
     CollectiveBuffers(const MPL0SharedContextPtr& shared, uint32_t ranks, size_t in_bytes, size_t out_bytes)
         : rs(ranks),
           ins(ranks),
@@ -569,7 +569,7 @@ struct CollectiveBuffers {
     }
 };
 
-/// One all-reduce of `n` elements with rank r contributing (r + 1), checked on
+/// One AllReduce of `n` elements with rank r contributing (r + 1), checked on
 /// every rank against the expected sum.  Values stay small so f16 counts them
 /// exactly and a mismatch means misplacement, not rounding.
 template <typename T>
@@ -673,7 +673,7 @@ TEST_F(TPCollectivesTest, InitTeardownIsStable) {
     }
 }
 
-// The gather writes a strided band of the root's buffer, one band per rank.
+// The Gather writes a strided band of the root's buffer, one band per rank.
 // The failure it is meant to catch is a wrong pitch or origin, which shows up
 // as a band landing at the wrong column rather than as garbage, so the check
 // is per element against the exact value that column should hold.
@@ -800,9 +800,9 @@ TEST_F(TPCollectivesTest, ReusesPlanAcrossIterations) {
     }
 }
 
-// The scratch arena grows to the largest payload seen and never shrinks, so the
+// The staging grows to the largest payload seen and never shrinks, so the
 // trailing smaller size must not trigger a fourth reallocation.
-TEST_F(TPCollectivesTest, GrowsScratchOnSizeChange) {
+TEST_F(TPCollectivesTest, GrowsStagingOnSizeChange) {
     Watchdog watchdog(60);
     auto shared = make_shared_ctx(2);
     auto coord = std::make_shared<Collectives>(shared, 2, 1);
@@ -825,14 +825,14 @@ TEST_F(TPCollectivesTest, GrowsScratchOnSizeChange) {
         EXPECT_EQ(count_mismatches(r1, 12.0f, f16_tolerance), 0u) << "n=" << n << " rank 1";
     }
 
-    const auto stats = coord->get_scratch_stats();
+    const auto stats = coord->get_staging_stats();
     const size_t expected_capacity = 4096 * sizeof(ov::float16);
     EXPECT_EQ(stats.payload_capacity_bytes, expected_capacity);
     // Per rank, and per set of staging: two ranks holding two sets each.
     EXPECT_EQ(stats.total_allocated_bytes, 2 * 2 * expected_capacity)
-        << "scratch should hold one max-sized allocation per rank and buffer";
-    EXPECT_EQ(stats.growth_count, 3u) << "scratch must grow only for 1024, 2048 and 4096";
-    EXPECT_EQ(stats.allocation_count, 6u) << "TP=2 must allocate two buffers per growth";
+        << "the staging should hold one max-sized allocation per rank and buffer";
+    EXPECT_EQ(stats.growth_count, 3u) << "the staging must grow only for 1024, 2048 and 4096";
+    EXPECT_EQ(stats.allocation_count, 6u) << "two ranks must allocate two buffers per growth";
 }
 
 // Collective slots are used one after another -- the way per-layer AllReduce
@@ -871,14 +871,14 @@ TEST_F(TPCollectivesTest, ReusesCollectiveSlotsSequentially) {
         }
     }
 
-    const auto stats = coord->get_scratch_stats();
+    const auto stats = coord->get_staging_stats();
     EXPECT_EQ(stats.payload_capacity_bytes, bytes) << "capacity must equal the largest collective payload";
     // Two ranks, and two sets of staging per rank so that consecutive
     // instances of a collective never share bytes.  What must not appear in
     // this figure is the number of collective slots.
-    EXPECT_EQ(stats.total_allocated_bytes, 2 * 2 * bytes) << "scratch size must not depend on the slot count";
+    EXPECT_EQ(stats.total_allocated_bytes, 2 * 2 * bytes) << "the staging size must not depend on the slot count";
     EXPECT_EQ(stats.growth_count, 1u) << "equal-size slots must share the first allocation";
-    EXPECT_EQ(stats.allocation_count, 2u) << "TP=2 must own one allocation per rank";
+    EXPECT_EQ(stats.allocation_count, 2u) << "two ranks must own one allocation per rank";
 }
 
 // Input and output may alias: a row-parallel MatMul output is reduced in place
@@ -907,7 +907,7 @@ TEST_F(TPCollectivesTest, SupportsInPlaceAllReduce) {
 }
 
 // Every other case runs two ranks.  The reduction tree and the rendezvous both
-// depend on the rank count, so exercise wider worlds as well.
+// depend on the world size, so exercise wider worlds as well.
 TEST_P(TPCollectivesWorldTest, AllReduceRepeatsOnOneSlot) {
     Watchdog watchdog(120);
     const uint32_t ranks = GetParam();
@@ -1031,7 +1031,7 @@ TEST_F(TPCollectivesTest, RanksAtDifferentCollectivesFailTheCall) {
         EXPECT_NE(errors[r].find("ranks disagree on call"), std::string::npos) << "rank " << r << ": " << errors[r];
 }
 
-// Once a collective rides in the model's queue there is no host-side wait left
+// Once a collective is spliced into the model queue there is no host-side wait left
 // to time out: a rank that never signals leaves its peers waiting on the
 // device, where Level Zero has no deadline.  The watchdog is what notices, and
 // what it must not do is mistake a host that is deliberately running ahead for
@@ -1183,7 +1183,7 @@ TEST_F(TPCollectivesTest, ScheduleFlipsAtTheHalvingCeiling) {
 
 // Prefill and decode alternate between a large and a tiny payload on the very
 // same collective, which re-records the command lists each time and grows the
-// arena on the first large one only.
+// staging on the first large one only.
 TEST_F(TPCollectivesTest, AlternatesPayloadSizesInOneSlot) {
     Watchdog watchdog(120);
     const uint32_t ranks = std::min(available_gpus, 4u);
@@ -1200,10 +1200,10 @@ TEST_F(TPCollectivesTest, AlternatesPayloadSizesInOneSlot) {
         expect_allreduce_sum<ov::float16>(*coord, buffers, 0, tiny, ov::element::f16, f16_tolerance);
     }
 
-    // The arena is sized by the largest payload ever seen and never shrinks, so
+    // The staging is sized by the largest payload ever seen and never shrinks, so
     // the small half of every cycle must not reallocate.
-    EXPECT_EQ(coord->get_scratch_stats().growth_count, 1u)
-        << "only the first large payload should have grown the arena";
+    EXPECT_EQ(coord->get_staging_stats().growth_count, 1u)
+        << "only the first large payload should have grown the staging";
     EXPECT_FALSE(coord->is_aborted());
 }
 
@@ -1527,7 +1527,7 @@ TEST_F(TPCollectivesTest, SplicedGathersInARowKeepEveryBand) {
     for (uint32_t r = 0; r < ranks; ++r)
         queues[r] = rs[r].model_queue();
 
-    // Busy work in front of every gather on the root only, so its device
+    // Busy work in front of every Gather on the root only, so its device
     // falls behind while the peers' devices run ahead into the next instances.
     constexpr size_t busy_bytes = size_t{256} << 20;
     void* busy_src = rs[0].alloc(busy_bytes);
@@ -1565,15 +1565,15 @@ TEST_F(TPCollectivesTest, SplicedGathersInARowKeepEveryBand) {
 // ---------------------------------------------------------------------------
 // Execution paths.
 //
-// Everything above hands the collective to the group's own queues and
-// waits for them.  That is the fallback.  What a model actually runs is the
+// Everything above hands the collective to the rank's own queue and waits for
+// it.  That is the synchronous fallback.  What a model actually runs is the
 // spliced path: the recording goes into the in-order list intel_gpu is already
 // dispatching on, and the call returns without waiting.  Until now nothing
 // below the plugin exercised it.
 // ---------------------------------------------------------------------------
 
 /// Same contributions and checks as expect_allreduce_sum, but the collectives
-/// ride the per-rank immediate lists and the host waits for those instead.
+/// are spliced into the per-rank model queues and the host waits for those instead.
 template <typename T>
 void expect_spliced_allreduce_sum(Collectives& coord,
                                   CollectiveBuffers& buffers,
@@ -1663,7 +1663,7 @@ TEST_F(TPCollectivesTest, ForcingTheSyncPathKeepsTheSameResult) {
 
     run_collective(*coord, 0, buffers.ins, buffers.outs, n, ov::element::f16, queues);
 
-    // No wait on the model queues: the blocking path must have finished the
+    // No wait on the model queues: the synchronous fallback must have finished the
     // work before it returned.
     for (uint32_t r = 0; r < ranks; ++r) {
         std::vector<ov::float16> host(n);
@@ -1676,15 +1676,15 @@ TEST_F(TPCollectivesTest, ForcingTheSyncPathKeepsTheSameResult) {
 // ---------------------------------------------------------------------------
 // Fixed staging.
 //
-// With a fixed staging a message that does not fit is split into chunks, each
-// a complete allreduce on the staging half and event set of its own call
+// With a fixed staging a payload that does not fit is split into chunks, each
+// a complete AllReduce on the staging half and event set of its own call
 // number. 64 KiB of staging takes about 15K f16 elements per chunk on two,
 // three or four ranks.
 // ---------------------------------------------------------------------------
 
 constexpr size_t fixed_staging = 64 * 1024;
 
-TEST_P(TPCollectivesWorldTest, ChunksMessagesLargerThanTheFixedStaging) {
+TEST_P(TPCollectivesWorldTest, ChunksPayloadsLargerThanTheFixedStaging) {
     Watchdog watchdog(180);
     const uint32_t ranks = GetParam();
     auto shared = make_shared_ctx(ranks);
@@ -1702,7 +1702,7 @@ TEST_P(TPCollectivesWorldTest, ChunksMessagesLargerThanTheFixedStaging) {
         }
         expect_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
     }
-    EXPECT_EQ(coord->get_scratch_stats().growth_count, 0u) << "a fixed staging never grows";
+    EXPECT_EQ(coord->get_staging_stats().growth_count, 0u) << "a fixed staging never grows";
     EXPECT_FALSE(coord->is_aborted());
 }
 
@@ -1752,7 +1752,7 @@ TEST_F(TPCollectivesTest, SplicedChunkedAllReducesInARowStayCorrect) {
     EXPECT_FALSE(coord->is_aborted());
 }
 
-// Two ranks reduce in one step, so splitting the message must not change a bit.
+// Two ranks reduce in one step, so splitting the payload must not change a bit.
 TEST_F(TPCollectivesTest, ChunkingKeepsTheSingleRounding) {
     Watchdog watchdog(60);
     auto shared = make_shared_ctx(2);
@@ -2082,7 +2082,7 @@ std::shared_ptr<cldnn::engine> rank_engine(const MPL0SharedContextPtr& shared, u
     return cldnn::engine::create(cldnn::engine_types::ze, cldnn::runtime_types::ze, device);
 }
 
-// A CPU consumer waits on the host for the collective, which runs spliced into the model's queue.
+// A CPU consumer waits on the host for the collective, which runs spliced into the model queue.
 TEST_F(TPCollectivesTest, CPUConsumerReadsTheReducedOutput) {
     Watchdog watchdog(60);
     auto shared = make_shared_ctx(2);

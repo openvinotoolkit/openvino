@@ -46,9 +46,9 @@ public:
         // that axis flattened. The axis counts from the front, which also holds
         // for the 4D layouts static shapes are padded to.
         const auto shape = input_layout.get_shape();
-        const auto rank_len = static_cast<int64_t>(shape.size());
+        const auto dims = static_cast<int64_t>(shape.size());
         const int64_t axis = desc->axis;
-        OPENVINO_ASSERT(axis >= 0 && axis < rank_len, "[GPU][TP] tp_gather axis ", desc->axis, " is out of range for ", input_layout.to_short_string());
+        OPENVINO_ASSERT(axis >= 0 && axis < dims, "[GPU][TP] tp_gather axis ", desc->axis, " is out of range for ", input_layout.to_short_string());
         size_t rows = 1;
         for (int64_t i = 0; i < axis; ++i) {
             rows *= shape[static_cast<size_t>(i)];
@@ -56,8 +56,8 @@ public:
         const size_t slice_elems = input_layout.count() / std::max<size_t>(rows, 1);
 
         const auto& channel = require_channel(instance.get_network().get_mp_channel(), "tp_gather");
-        const bool async = channel.run_spliced();
-        drain_unless_spliced(stream, events, async);
+        const bool spliced = channel.run_spliced();
+        drain_unless_spliced(stream, events, spliced);
 
         m_recorder.run(channel,
                        desc->collective_id,
@@ -67,7 +67,7 @@ public:
                        rows,
                        slice_elems,
                        ov::element::Type{input_layout.data_type},
-                       async ? model_queue_of(stream, "tp_gather") : nullptr);
+                       spliced ? model_queue_of(stream, "tp_gather") : nullptr);
         return collective_event(stream, events, instance.needs_completion_event());
     }
 
@@ -83,7 +83,7 @@ private:
 }  // namespace
 
 std::unique_ptr<primitive_impl> TPGather::create_impl(const program_node& node, const RuntimeParams& params) const {
-    assert(node.is_type<tp_gather>());
+    OPENVINO_ASSERT(node.is_type<tp_gather>(), "[GPU][TP] Expected tp_gather node");
     return std::make_unique<TPGatherImpl>(node, params);
 }
 

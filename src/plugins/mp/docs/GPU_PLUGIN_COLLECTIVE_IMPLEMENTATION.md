@@ -4,20 +4,21 @@ How the GPU plugin implements the private collective contract
 (`openvino/runtime/mp/collective_contract.hpp`) the MP plugin relies on: the MP
 context of a rank, the communication backend, the binding of rank models and
 the device-side `CollectiveAllReduce` and `CollectiveGather`. The MP plugin
-depends on none of it; its architecture is in [ARCHITECTURE.md](ARCHITECTURE.md).
+depends on none of it; its architecture is in [ARCHITECTURE.md](ARCHITECTURE.md),
+the terms used here in [ARCHITECTURE.md § Terminology](ARCHITECTURE.md#terminology).
 
 ## Component Map
 
 ```
 intel_gpu, per rank (src/plugins/intel_gpu/src/runtime/ze/mp/)
 RemoteContextImpl (MP context)
-  ├── RankCommunicator                 this rank's end; publishes its payload at
-  │     │                              creation, connects at the first bind
+  ├── RankCommunicator                 this rank's end; publishes its setup payload
+  │     │                              at creation, connects at the first bind
   │     ├── MPL0SharedContext          one ze_context over all N devices, cached
   │     │                              per device list; the rank's device and
   │     │                              engine sit on it
-  │     └── GroupState                 the group's collective resources, one per
-  │           │                        group in the process, shared by every rank
+  │     └── GroupState                 the collective group's resources, one per
+  │           │                        collective group in the process, shared by every rank
   │           ├── Mailbox                    call rendezvous, slots[2][N]
   │           ├── EventSet[2], GatherEvents[2] peer events, one set per call parity
   │           ├── Staging[N]                 device-USM staging, owned per rank
@@ -37,7 +38,7 @@ During `infer()`:
 a rank's graph reaches a CollectiveAllReduce or CollectiveGather node
 intel_gpu impl → its recorder, over that network's MP Channel
     ↓ GroupState::begin_allreduce / begin_gather (call rendezvous)
-    ↓ record if stale, splice into the model's own command list
+    ↓ record if stale, splice into the model queue
 ```
 
 The files of every component: [DEVELOPER_GUIDE.md § Source Layout](DEVELOPER_GUIDE.md#source-layout).
@@ -83,16 +84,16 @@ every reduction step is one f32 addition; the recorder launches it in
 
 ### Recordings
 
-Every rank counts its allreduce calls and its gather calls separately; the
+Every rank counts its AllReduce calls and its Gather calls separately; the
 parity of that count picks one of a recorder's two command lists, one of two
 staging halves and one of two event sets. Two, because a rank that has left a
 collective may reach the next one while a neighbour is still executing the
 previous instance, and peers write into each other's staging: the recording
 being laid down and the one still running must not share a command list, an
-event or a byte of staging. Gathers keep their own count because a gather
+event or a byte of staging. Gathers keep their own count because a Gather
 does not order the peers against each other (each waits only for the root):
-counted together with the allreduces, an allreduce on one side
-of a gather could share a parity with the allreduce on the other side while the
+counted together with the AllReduces, an AllReduce on one side
+of a Gather could share a parity with the AllReduce on the other side while the
 first is still running.
 
 Per parity a recorder keeps the signature its list was recorded from. A rank's
@@ -108,7 +109,7 @@ its own recording alone; nothing waits for rank 0.
 | `n`, `dtype`                      | payload shape                                   |
 | `chunk_elems`, `halving`          | how the payload is split and which schedule each chunk takes |
 | `staging[2][N]`, `staging_ids[N]` | every rank's two staging halves, as published in the mailbox |
-| gather: `rows`, `slice_elems`, `root_out`, `root_out_id` | the slice shape and the root's output the bands go to |
+| Gather: `rows`, `slice_elems`, `root_out`, `root_out_id` | the slice shape and the root's output the bands go to |
 
 The allocation ids are not redundant. intel_gpu frees and reallocates network
 buffers between inferences, and a new allocation landing on an old address used
@@ -140,7 +141,7 @@ With `MP_COMMUNICATION_BUFFER_SIZE` the staging has that size, rounded down
 to a multiple of 512 bytes, and is allocated once by `create_context()`, before any model is
 compiled; the ranks check at the first bind that they agree on it. A payload
 whose staging does not fit a half is split into chunks of equal size (the last
-may be shorter), each a complete allreduce with its own call number, so the
+may be shorter), each a complete AllReduce with its own call number, so the
 chunks alternate staging halves and event sets exactly like separate calls.
 All chunks go into the one recording, separated by barriers, behind one call
 rendezvous: the barrier gives a chunk the same ordering a call has after the
@@ -173,11 +174,11 @@ device (other processes are not seen), e.g. for sizing a KV cache.
   share a slot. Halving lays one region per scatter step and one per gather
   step over the same space, sized from the collective's own payload.
 
-No allreduce schedule writes into a peer's model buffers: peers write staging
+No AllReduce schedule writes into a peer's model buffers: peers write staging
 only, and each rank delivers into its own output. Remote writes into a buffer
 the receiving rank's own kernels had just written were measured to lose against
 them now and then (the halving gather used to do this, and an occasional decode run produced a
-different token). The gather does write into
+different token). The Gather does write into
 the root's output, but only behind a handshake with the root's queue (see
 "Gather").
 
@@ -186,10 +187,10 @@ the root's output, but only behind a handshake with the root's queue (see
 ```
 every rank
   |
-  | grow own staging if the payload does not fit (allreduce, no fixed size)
+  | grow own staging if the payload does not fit (AllReduce, no fixed size)
   |
   | call rendezvous: publish {seq, kind, collective_id, n, dtype, rows or
-  |   chunks, own staging (allreduce) or the root's output (gather)} into
+  |   chunks, own staging (AllReduce) or the root's output (Gather)} into
   |   mailbox slots[seq & 1][rank]; the last arrival releases the others.
   |   A mismatch in seq, kind, id or shape aborts the group and throws.
   |
@@ -214,8 +215,8 @@ the same command list, which the extension forbids re-appending while in
 flight; with two buffers alternating, that has normally long finished.
 
 Without the splice extension, or under `GPU_MP_FORCE_SYNC_COLLECTIVE`, the
-collective runs on the group's own queue of the rank and the call blocks until
-the queue drains.
+collective runs on the rank's own queue and the call blocks until the queue
+drains: the synchronous fallback.
 
 The impl returns no event of its own: the stream is in-order, so whatever
 reads the output is queued behind the splice. Only a network output gets a
@@ -226,7 +227,7 @@ would hang the group with no deadline to catch it. A watchdog thread, started
 on the first collective, polls the completion events the recordings
 registered and aborts the group if nothing advances within
 `MP_COMMUNICATION_TIMEOUT_MS`. Every abort, whoever declares it, signals from
-the host every event a device waits for -- peer events and gather ready events
+the host every event a device waits for -- peer events and Gather ready events
 -- so the waiting queues drain, and the watchdog repeats that
 every 10 ms until the group goes away: a peer may still hand over a collective
 it entered before the abort, and every recording resets the events it has waited
@@ -272,15 +273,15 @@ transfers zeros on the validated driver.
 
 ### Gather
 
-The gather collects every rank's `rows x slice` matrix as a column band of
+The Gather collects every rank's `rows x slice` matrix as a column band of
 rank 0's output. The root publishes the output's address and allocation id in
 the rendezvous, and every rank copies its band straight there: one plain copy
 per row. A region copy did the same in one command, but left the first bytes
 of a band row stale on the root about once in 500 calls (contract conformance stress,
-0 in 9000 with a copy per row). There is no gather staging.
+0 in 9000 with a copy per row). The Gather has no staging.
 
 A peer may write the root's output only once the root's queue has reached the
-gather. Before that, the memory pool may still have the same memory under an
+Gather. Before that, the memory pool may still have the same memory under an
 earlier primitive the root is running: that primitive would overwrite the bands
 or take them for its own data, and dirty cache lines the root holds over the
 memory could be written back over them. So, per parity:
@@ -298,11 +299,11 @@ only from its next recording of that parity, which its in-order queue runs
 after the previous one has seen `ev[r]`, i.e. after rank `r` cleared `ready[r]`.
 
 A test that holds the root's queue back with a long copy and then writes over
-the output before each gather corrupts the bands every time without `ready`.
-In the LLM the gather writes the logits, a network output the pool does not
+the output before each Gather corrupts the bands every time without `ready`.
+In the LLM the Gather writes the logits, a network output the pool does not
 hand to anything else, which is why no model run showed it. The handshake costs
-one more cross-device signal per gather; decode measured the same as with a
-gather staging and as without the handshake.
+one more cross-device signal per Gather; decode measured the same as with a
+staging for the Gather and as without the handshake.
 
 ## intel_gpu Integration
 
@@ -314,7 +315,7 @@ Zero runtime (`OV_GPU_WITH_ZE_RT`), so only there can an MP context be created;
 the plugin and the graph
 reach the communicator through the backend-neutral interface in
 `src/runtime/mp/communicator.hpp`, and choose and create it through the backend
-registry in `src/runtime/mp/collective_backend.hpp`. The MP plugin reaches
+registry in `src/runtime/mp/communication_backend.hpp`. The MP plugin reaches
 them through the private collective contract only.
 
 ### MP context
@@ -370,7 +371,7 @@ collective implementations accept only their own backend.
 graph of the model to the context's communicator (`Graph::build`):
 - every collective's rank and world size must match the context, and the ids
   must be unique within the model;
-- the first binding collects the payloads, checks them, and finds or creates
+- the first binding collects the setup payloads, checks them, and finds or creates
   the group state (`GroupState`) in a process registry keyed by the rank-0
   communicator id; every rank model must have the same number of collectives;
 - one model per channel at a time, and one channel per context, so a second
@@ -378,7 +379,7 @@ graph of the model to the context's communicator (`Graph::build`):
 - a model with collectives compiled for an ordinary context fails the
   compilation;
 - the L0_P2P backend forces the in-order queue, since its collectives run in
-  the model's queue; an explicit out-of-order request fails.
+  the model queue; an explicit out-of-order request fails.
 
 The network then holds a `Channel` (group state + rank).
 
@@ -391,7 +392,7 @@ Both primitives:
   (the op's id, set by whoever inserted the collectives and the same on
   every rank; the GPU plugin only compares it across the ranks and assumes
   no order or density) and run their recorder over the network's
-  `Channel` with the model's own command list, so the recording is spliced
+  `Channel` with the model queue, so the recording is spliced
   there. The recorder's lists and events belong to the primitive instance; a
   cloned impl starts without them. Because the primitive stores only PODs, it
   serializes cleanly, and an imported model is bound the same way as a

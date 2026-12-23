@@ -30,12 +30,13 @@ static constexpr Property<uint32_t, PropertyMutability::RO> world_size{"MP_WORLD
 // e.g. OV_GPU_MP_TP_ENABLE_HALVING.
 // -----------------------------------------------------------------------------
 
-/// Size ceiling in bytes for routing a user input through plugin-owned host
-/// memory instead of a device staging copy. 0 always stages on the device.
+/// Size ceiling in bytes for input staging: copying a user input into a host
+/// tensor of every rank's context, which the rank reads directly. 0 hands
+/// every input to the ranks as it is.
 static constexpr Property<uint64_t> input_stage_max_bytes{"MP_INPUT_STAGE_MAX_BYTES"};
 
 namespace tp {
-/// Leave the vocabulary projection whole, so every rank computes the full lm_head and no gather is
+/// Leave the vocabulary projection whole, so every rank computes the full lm_head and no Gather is
 /// inserted. Numerically the same; when the LM head shares its weight with the embedding, it saves
 /// the cut copy (table / N per rank) at the cost of a slower decode step. Part of the cache key.
 static constexpr Property<bool> disable_lm_head_sharding{"MP_TP_DISABLE_LM_HEAD_SHARDING"};
@@ -47,7 +48,7 @@ static constexpr Property<bool> disable_lm_head_sharding{"MP_TP_DISABLE_LM_HEAD_
 // passing one throws, and the environment variable is ignored.
 //
 // They cover this plugin only. The device plugin that runs the collectives has
-// options of its own, e.g. GPU_MP_VERBOSE / OV_GPU_MP_VERBOSE.
+// options of its own, e.g. GPU_MP_PROFILING / OV_GPU_MP_PROFILING.
 // -----------------------------------------------------------------------------
 
 /// Verbosity of the plugin's diagnostics.
@@ -69,7 +70,7 @@ static constexpr Property<std::string> dump_sharding_states{"MP_TP_DUMP_SHARDING
 namespace tp {
 /// Compile a single rank's shard with every collective stripped out. A shard
 /// without its AllReduce is not the model: the output is wrong by
-/// construction. Also changes the rank count and collective count recorded in
+/// construction. Also changes the world size and collective count recorded in
 /// an exported blob.
 static constexpr Property<bool> shard_only{"MP_TP_SHARD_ONLY"};
 }  // namespace tp

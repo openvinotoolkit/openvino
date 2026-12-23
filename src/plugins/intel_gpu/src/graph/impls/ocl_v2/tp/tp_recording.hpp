@@ -39,7 +39,7 @@ public:
 
     /// Clears list(parity) for re-recording. Its previous splice must have
     /// been consumed: resetting a list the device still runs is undefined.
-    /// `timed` books the time into the allreduce record breakdown.
+    /// `timed` books the time into the AllReduce record breakdown.
     void reset(uint32_t parity, bool timed);
 
     /// Appends list(parity) to the model queue, signalling its splice on completion.

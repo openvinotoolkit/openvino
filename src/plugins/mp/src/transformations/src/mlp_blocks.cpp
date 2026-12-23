@@ -248,12 +248,15 @@ bool TPVocabParallelBlock::run_on_model(const std::shared_ptr<ov::Model>& model)
     auto result = wrap_type<ov::op::v0::Result>({matmul | convert});
 
     return annotate_matches(model, result, "TPVocabParallelBlock", [&](Matcher& m) {
-        const auto lm_head = m.get_pattern_value_map().at(matmul).get_node_shared_ptr();
-        // Plain form only: a bias or a second reader leaves it whole.
-        if (!is_linear_layer(lm_head.get()) || claimed(lm_head) || lm_head->output(0).get_target_inputs().size() != 1)
+        const auto& map = m.get_pattern_value_map();
+        const auto lm_head = map.at(matmul).get_node_shared_ptr();
+        // Plain form only: a bias or a second reader, of the logits or of their Convert, leaves it whole.
+        const auto conversion = map.find(convert);
+        if (!is_linear_layer(lm_head.get()) || claimed(lm_head) || lm_head->output(0).get_target_inputs().size() != 1 ||
+            (conversion != map.end() && conversion->second.get_target_inputs().size() != 1))
             return false;
         const int64_t vocab = weight_dim(lm_head, weight_axes(lm_head).out_features);
-        // The gather assumes equal slices.
+        // The Gather assumes equal slices.
         if (vocab <= 0 || vocab % m_config.world_size != 0)
             return false;
         const std::vector<Segment> bands{{static_cast<size_t>(vocab), 1}};

@@ -1,15 +1,30 @@
 # Model Parallel plugin — User Guide
 
+## Terminology
+
+| Term | Meaning |
+|---|---|
+| rank | One of the parts the model is split into, run by one device: `"MP:GPU.0,GPU.1"` has rank 0 on `GPU.0` and rank 1 on `GPU.1`, numbered in the order of the device list. Rank 0 holds the outputs. Not the rank of a tensor (`ov::Rank`). |
+| world size | The number of ranks, `N`; the compiled model reports it as `MP_WORLD_SIZE`. |
+| rank device, rank model | The device a rank runs on, and the share of the model it runs there. |
+| collective | An operation every rank takes part in at the same point of its rank model: an **AllReduce** sums a tensor over the ranks and gives every rank the sum; a **Gather** joins the ranks' slices of a tensor on rank 0, its root. |
+| group | The ranks of one MP model, which run their collectives together: when a collective fails, the whole group is aborted. |
+| payload | The data one collective call moves for a rank: hidden size x tokens x element size for an AllReduce of a decoder. |
+| staging buffer | Device memory of each rank that the collectives copy through; `MP_COMMUNICATION_BUFFER_SIZE` fixes its size, otherwise it grows with the largest payload. |
+| communication backend | How the rank devices' plugin moves the collectives' data between the devices (`MP_COMMUNICATION_BACKEND`), e.g. `L0_P2P` on GPU. |
+| KV head | A key and value head of the attention; with grouped-query attention several query heads share one. The ranks split the KV heads. |
+| attention cache | The paged-attention KV cache of an MP model, which the plugin allocates and manages over the ranks (`ov::AttentionCache`). |
+
 ## What It Does
 
-`MP` (Model Parallel) is an OpenVINO meta-device that runs a single transformer
+`MP` (Model Parallel) is an OpenVINO virtual device, like `HETERO`, that runs a single transformer
 model across two or more Intel discrete GPUs. The kind of parallelism is chosen
 with `ov::mp::parallelism`; today it is **tensor parallelism**
 (`ov::mp::Parallelism::TENSOR`), Megatron style. `PIPELINE` and `DATA` are
 reserved for later and rejected by `compile_model`:
 
 - Q/K/V/gate/up MatMul weights are sharded column-wise across ranks —
-  each rank computes a subset of attention heads / FFN channels.
+  each rank computes a subset of the attention heads and of the MLP's intermediate features.
 - O/down MatMul weights are sharded row-wise; the partial sums are
   reduced across ranks via in-graph AllReduce.
 - The vocabulary projection is split along the vocabulary axis and the
@@ -20,7 +35,7 @@ reserved for later and rejected by `compile_model`:
 - KV-cache shapes and head counts are adjusted so each rank only stores the
   KV heads its query heads use.
 
-The cross-device sum is performed directly on device USM via a shared
+The cross-device sum is performed directly in device memory through a shared
 Level Zero context — no host round-trip and no copy through CPU memory.
 
 ## Requirements
@@ -29,13 +44,13 @@ Level Zero context — no host round-trip and no copy through CPU memory.
 
 - Two or more Intel discrete GPUs, all served by the **same** Level Zero
   driver instance. The GPU plugin builds one Level Zero context spanning every
-  rank device and refuses a group whose devices sit on different drivers.
-- Cross-device USM peer copies and `zeContextCreateEx`.
+  rank device and refuses a device group whose devices sit on different drivers.
+- Peer copies between the devices' memory and `zeContextCreateEx`.
 - The Level Zero loader of the system (`libze_loader.so.1`): OpenVINO does not
   bundle one.
 - `zeCommandListImmediateAppendCommandListsExp` is optional: with it the
-  collectives ride the model's own queue, without it they fall back to
-  private queues automatically.
+  collectives are spliced into the queue each rank model runs on; without it
+  they run on a queue of their own and the host waits for them.
 
 **Build**
 
@@ -129,11 +144,11 @@ What `compile_model` checks, in this order, before any rank model is compiled:
 | a device type without collectives (`MP:CPU,CPU`, `MP:AUTO,AUTO`) | `[MP] the CPU plugin does not support model-parallel collectives` |
 | a device type nobody registered (`MP:NPU.0,NPU.1` without an NPU plugin) | the core's `Device with "NPU" name is not registered` |
 | intel_gpu built on the OpenCL runtime (the default `GPU_RT_TYPE`) | the device plugin's reason: `communication backend L0_P2P needs the Level Zero runtime (GPU_RT_TYPE=ZE), this GPU plugin runs on OpenCL` |
-| a device that does not exist (`MP:GPU.0,GPU.6`, `GPU.-1`, `GPU.x`) | the device plugin's reason: `device GPU.6 of the group does not exist` |
-| one device twice, also by another name (`MP:GPU.0,GPU.0`, `MP:GPU,GPU.0`) | the device plugin's reason: `device GPU.0 appears in the group more than once` |
+| a device that does not exist (`MP:GPU.0,GPU.6`, `GPU.-1`, `GPU.x`) | the device plugin's reason: `device GPU.6 of the device group does not exist` |
+| one device twice, also by another name (`MP:GPU.0,GPU.0`, `MP:GPU,GPU.0`) | the device plugin's reason: `device GPU.0 appears in the device group more than once` |
 | a communication backend the devices do not have | the device plugin's reason: `Unknown communication backend "X"` |
 | a model the plugin cannot split over N devices | `[MP][TP] ...`, see [Troubleshooting](#troubleshooting) |
-| weights (and a fixed staging) that do not fit a device | see [Troubleshooting](#mp-the-model-does-not-fit-even-split-over-n-devices) |
+| weights (and a fixed staging buffer) that do not fit a device | see [Troubleshooting](#mp-the-model-does-not-fit-even-split-over-n-devices) |
 
 Every reason of the device plugin comes with the communication backends that do
 serve the devices, e.g. `; communication backends available for GPU.0,GPU.1: L0_P2P`
@@ -150,7 +165,7 @@ Python in `openvino.properties.mp`.
 | `MP_PARALLELISM` (`ov::mp::parallelism`) | `ov::mp::Parallelism` | none, required | The kind of parallelism: `TENSOR`; `PIPELINE` and `DATA` are named but not supported yet. `compile_model` without it is rejected, and the plugin's `get_property` reports no value until it is set. Part of the cache key. |
 | `MP_COMMUNICATION_BACKEND` (`ov::mp::communication_backend`) | `string` | `AUTO` | Communication backend of the rank devices' plugin, passed to it unchanged. The names each device plugin offers are listed in [Communication Backends](#communication-backends); a name the devices do not have is rejected with the ones they have. Part of the cache key. |
 | `MP_COMMUNICATION_TIMEOUT_MS` (`ov::mp::communication_timeout_ms`) | `int64_t` | `5000` | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected. |
-| `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `uint64_t` | `0` | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. More than a device allocates at once is refused by name; the GPU rounds it down to a multiple of 512 bytes and refuses less than 512. |
+| `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `uint64_t` | `0` | Bytes of each rank's staging buffer, allocated once when the model is compiled. Larger payloads are split into chunks. `0` lets the staging buffer grow with the largest payload. More than a device allocates at once is refused by name; the GPU rounds it down to a multiple of 512 bytes and refuses less than 512. |
 
 A collective needs all ranks to participate. If one rank never arrives or its
 device work never completes, `MP_COMMUNICATION_TIMEOUT_MS` is what turns that into
@@ -163,13 +178,13 @@ compiled model is not reusable afterwards, see [Current Limitations](#current-li
 Raise the value for very large payloads on slow interconnects; lower it if you
 want a stuck rank reported sooner.
 
-The collectives pass every message through a staging buffer on each rank.
-Without `MP_COMMUNICATION_BUFFER_SIZE` it grows to the largest message seen:
+The collectives pass every payload through the staging buffer of each rank.
+Without `MP_COMMUNICATION_BUFFER_SIZE` it grows to the largest payload seen:
 a prompt's prefill, which is the hidden size times the prompt length, allocated when that prompt
 first arrives. Setting it reserves the memory up front, before the KV cache is
-sized, and caps it; a message that does not fit is sent in chunks. Every chunk
+sized, and caps it; a payload that does not fit is sent in chunks. Every chunk
 adds a little to the time to first token, more on more ranks. Decode
-messages are small and never split. On more than two ranks a chunked prompt
+payloads are small and never split. On more than two ranks a chunked prompt
 is summed in a different order, so the outputs may differ from the unchunked
 run in the last bits, the same way on every run.
 
@@ -189,7 +204,7 @@ one stream (`ov::num_streams`, see the checks above).
 The compiled model's context (`compiled.get_context()`) gives out host tensors
 (`create_host_tensor()`, readable by every rank device); `create_tensor()` is
 rejected, because an MP model has no single device. The compiled model reports
-the rank devices as `ov::execution_devices` and the rank count as `MP_WORLD_SIZE`;
+the rank devices as `ov::execution_devices` and the world size as `MP_WORLD_SIZE`;
 any other property it answers is rank 0's.
 
 ### Communication Backends
@@ -310,7 +325,7 @@ These are limits of the current implementation, not of the design: later release
   the process that shares a device with another run one after another.
 - **No paged linear-attention state.** A hybrid model converted for continuous batching
   (`PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`, or `*_state_table.*` inputs)
-  is rejected at compile time: the plugin-managed cache does not hold its state tables yet. The
+  is rejected at compile time: the attention cache does not hold its state tables yet. The
   linear-attention layers themselves need no split; they would run whole on every rank.
 - **No KV-cache eviction.** A paged-attention model compiled for cache
   eviction (GenAI `SchedulerConfig::use_cache_eviction`) fails the compilation
@@ -389,12 +404,12 @@ both sides and compares at `1e-2` for f16 and `1e-5` for f32.
 ### The first inference is much slower than the rest
 
 Expected. Each collective records its command lists on first use and, unless
-`MP_COMMUNICATION_BUFFER_SIZE` fixes it, the staging arena grows to fit the
+`MP_COMMUNICATION_BUFFER_SIZE` fixes it, the staging buffer grows to fit the
 payload; both are one-time costs per shape.
 A shorter sequence afterwards reuses what is already there, a longer one pays
 again.
 
-### `[MP][TP] '<weight>' (<block>) cannot be split over N ranks: ...`
+### `[MP][TP] '<weight>' cannot be split over N ranks: ...`
 
 Every weight is cut at compile time, at the rank boundaries. The message says why this one
 cannot be. Usually a rank's boundary falls inside a quantization group of the attention output
@@ -404,12 +419,12 @@ gives every rank whole groups, or a model compressed with a group size that divi
 share; the message gives that share. A weight chain with an operation the plugin does not know
 how to cut is named the same way; such a model is not supported as it is.
 
-### `[MP][TP] '<down projection>' (<block>): world size N does not divide the MLP's intermediate size ...`
+### `[MP][TP] The intermediate size of '<down projection>' does not divide over N ranks in units of U`
 
-Every rank takes an equal share of the MLP, in whole quantization groups. The message gives the
-number of units the intermediate dimension has; use a number of devices that divides it.
+Every rank takes an equal share of the MLP, in whole quantization groups (the units `U`). Use a
+number of devices that divides the intermediate size in those units.
 
-### `[MP][TP] Model has H Q heads and K KV heads; world size N does not divide them evenly`
+### `[MP][TP] The K KV heads and H query heads do not divide evenly over N ranks`
 
 Every rank takes an equal share of the attention heads: N has to divide the KV
 head count, or, with more ranks than KV heads, be a multiple of the KV head
@@ -432,7 +447,7 @@ driver-level problem; a large payload on a slow interconnect needs a larger
 `MP_COMMUNICATION_TIMEOUT_MS`.
 
 For what each rank's collectives were doing, build with `-DENABLE_DEBUG_CAPS=ON` and set
-`OV_GPU_MP_VERBOSE=LOG_INFO` (group set-up, staging growth); every call is an ITT task of the
+`OV_VERBOSE=1` (group set-up; `2` adds staging growth); every call is an ITT task of the
 `ov::mp::collective` domain, see [DEVELOPER_GUIDE.md § Tunables](DEVELOPER_GUIDE.md#tunables).
 
 ## Pointers

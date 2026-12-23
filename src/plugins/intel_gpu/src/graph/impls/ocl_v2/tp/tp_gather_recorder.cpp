@@ -10,6 +10,7 @@
 #    include <string>
 #    include <vector>
 
+#    include "intel_gpu/runtime/debug_configuration.hpp"
 #    include "intel_gpu/runtime/itt.hpp"
 #    include "openvino/core/except.hpp"
 #    include "openvino/util/math_util.hpp"
@@ -33,7 +34,7 @@ void TPGatherRecorder::record(uint32_t parity) {
     std::size_t full_bytes = 0;
     OPENVINO_ASSERT(
         !ov::util::mul_overflow(sig.slice_elems, sig.dtype.size(), slice_bytes) && !ov::util::mul_overflow(slice_bytes, std::size_t{world_size}, full_bytes),
-        "[GPU][TP][L0] gather byte count overflow: ",
+        "[GPU][TP] Gather byte count overflow: ",
         sig.slice_elems,
         " ",
         sig.dtype,
@@ -59,7 +60,7 @@ void TPGatherRecorder::record(uint32_t parity) {
     };
 
     if (rank != 0) {
-        // Not before the root's queue has reached this gather: until then its
+        // Not before the root's queue has reached this Gather: until then its
         // output's memory may still be in use by whatever ran there before.
         OV_ZE_EXPECT(ze_api()->zeCommandListAppendWaitOnEvents(list, 1, &ready[rank]));
         OV_ZE_EXPECT(ze_api()->zeCommandListAppendEventReset(list, ready[rank]));
@@ -99,15 +100,16 @@ void TPGatherRecorder::run(const cldnn::ze::mp::Channel& channel,
                            ze_command_list_handle_t model_queue) {
     auto& group = *channel.group();
     const uint32_t rank = channel.rank();
-    OPENVINO_ASSERT(in != nullptr, "[GPU][TP][L0] gather called with a null source on rank ", rank);
-    OPENVINO_ASSERT(rank != 0 || out != nullptr, "[GPU][TP][L0] gather called with a null destination on the root rank");
-    OPENVINO_ASSERT(rows > 0 && slice_elems > 0, "[GPU][TP][L0] gather of an empty slice (rows=", rows, ", slice=", slice_elems, ")");
+    OPENVINO_ASSERT(in != nullptr, "[GPU][TP] Gather called with a null source on rank ", rank);
+    OPENVINO_ASSERT(rank != 0 || out != nullptr, "[GPU][TP] Gather called with a null destination on the root rank");
+    OPENVINO_ASSERT(rows > 0 && slice_elems > 0, "[GPU][TP] Gather of an empty slice (rows=", rows, ", slice=", slice_elems, ")");
     group.throw_if_aborted();
     if (group.options().skip_collective) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            GPU_MP_WARN_ALWAYS << "[GPU][TP] skip_collective is set: Gather is a no-op, outputs are invalid. "
-                                  "Timing-only mode.";
+            GPU_DEBUG_THREAD_SAFE_COUT << "[GPU][TP] GPU_MP_SKIP_COLLECTIVE is set: Gather is a no-op, outputs are invalid. "
+                                          "Timing-only mode."
+                                       << std::endl;
         });
         return;
     }
@@ -188,7 +190,8 @@ void TPGatherRecorder::run(const cldnn::ze::mp::Channel& channel,
         }
     } else {
         record_if_stale();
-        m_rec.execute(parity, "gather: own queue");
+        const std::string what = "Gather of rank " + std::to_string(rank) + " on its own queue";
+        m_rec.execute(parity, what.c_str());
     }
     abort_guard.armed = false;
     group.note_collective_done(rank);

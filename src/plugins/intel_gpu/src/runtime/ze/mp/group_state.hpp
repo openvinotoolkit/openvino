@@ -19,8 +19,8 @@
 #include <vector>
 
 #include "collective_options.hpp"
+#include "mp_profiling.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "mp_debug.hpp"
 #include "ze/ze_common.hpp"
 
 namespace cldnn {
@@ -98,7 +98,7 @@ struct CollectiveStats {
     /// Buckets of the device-occupancy histogram: bucket b covers [2^b, 2^(b+1)) us.
     static constexpr uint32_t kDevBuckets = 20;
 
-    // Arrival skew and the host phases of an allreduce.
+    // Arrival skew and the host phases of an AllReduce.
     CounterVec ph1_ns;      // staging check + call rendezvous
     CounterVec ph2_ns;      // leaving the rendezvous to having handed the work over
     CounterVec late_ns;     // arrival minus the first arrival
@@ -117,7 +117,7 @@ struct CollectiveStats {
     CounterVec p2_rec_count;
     CounterVec p2_wait_count;
     CounterVec p2_block_count;
-    // Queue occupancy of a spliced allreduce, from its completion event.
+    // Queue occupancy of a spliced AllReduce, from its completion event.
     CounterVec p2_dev_ns;
     CounterVec p2_dev_max_ns;
     CounterVec p2_dev_count;
@@ -135,7 +135,7 @@ struct CollectiveStats {
     CounterVec n_halving;
     uint64_t spread_ns{0};  // sum of (last arrival - first arrival), under the mailbox lock
 
-    // The gather, kept out of the allreduce averages.
+    // The Gather, kept out of the AllReduce averages.
     CounterVec gather_barrier_ns;
     CounterVec gather_append_ns;
     CounterVec gather_calls;
@@ -158,7 +158,7 @@ struct CollectiveStats {
     Counter tail_ns;
     Counter rebuilds;
     Counter records;
-    // Allreduces split to fit a fixed staging.
+    // AllReduces split to fit a fixed staging.
     Counter chunked_calls;
     Counter chunks;
     Counter max_chunks;
@@ -169,7 +169,7 @@ struct CollectiveStats {
     Counter rec_build_ns;
     Counter rec_close_ns;
     Counter gather_close_ns;
-    Counter scratch_stall_ns;
+    Counter staging_stall_ns;
 
     // The window's AllReduce calls, the divisor of the per-call host figures, and rank 0's payload.
     CounterVec ar_calls;
@@ -183,7 +183,7 @@ struct CollectiveStats {
     void start_window();
 };
 
-/// \brief The collective resources of one MP group in a process, shared by
+/// \brief The collective resources of one collective group in a process, shared by
 /// every rank's communicator.
 ///
 /// Resources only: the call rendezvous, every rank's staging, the events the
@@ -236,11 +236,11 @@ public:
     }
 
     /// Whether the driver has the splice extension at all.
-    bool async_supported() const;
-    /// Whether collectives run spliced into the model's queue: the driver can,
-    /// and no debug option asked for the synchronous path.
+    bool splice_supported() const;
+    /// Whether collectives run spliced into the model queue: the driver can,
+    /// and no debug option asked for the synchronous fallback.
     bool run_spliced() const {
-        return async_supported() && !m_options.force_sync_collective;
+        return splice_supported() && !m_options.force_sync_collective;
     }
 
     /// GPU_MP_TP_VALIDATE_ALLREDUCE_OUTPUT: `rank`'s checksum of its output of its next call of `collective_id`.
@@ -284,7 +284,7 @@ public:
     // Calls
     // ---------------------------------------------------------------
 
-    /// What an allreduce learns from the call rendezvous.
+    /// What an AllReduce learns from the call rendezvous.
     struct AllreduceCall {
         uint32_t parity{0};                 // of the call's first chunk; chunk c has (parity + c) & 1
         std::vector<void*> staging[2];      // [parity][N] every rank's staging half
@@ -307,7 +307,7 @@ public:
                          std::size_t chunks,
                          AllreduceCall& call);
 
-    /// What a gather learns from the call rendezvous.
+    /// What a Gather learns from the call rendezvous.
     struct GatherCall {
         uint32_t parity{0};
         void* root_out{nullptr};
@@ -316,7 +316,7 @@ public:
         std::vector<ze_event_handle_t>* ready{nullptr};   // [r] = "the root's output may be written", r > 0
     };
 
-    /// The call rendezvous of a gather. `out` is the destination on the root
+    /// The call rendezvous of a Gather. `out` is the destination on the root
     /// and ignored on every other rank.
     void begin_gather(uint32_t rank,
                       uint64_t collective_id,
@@ -406,14 +406,14 @@ public:
     // ---------------------------------------------------------------
 
     /// Group-owned device-USM staging, which bypasses the intel_gpu memory pool.
-    struct ScratchStats {
+    struct StagingStats {
         std::size_t payload_capacity_bytes{0};
         std::size_t total_allocated_bytes{0};
         std::vector<std::size_t> allocated_bytes_per_rank;
         uint64_t growth_count{0};
         uint64_t allocation_count{0};
     };
-    ScratchStats get_scratch_stats() const;
+    StagingStats get_staging_stats() const;
 
     CollectiveStats& stats() {
         return m_stats;
@@ -438,7 +438,7 @@ private:
         uint64_t timestamp_mask{~uint64_t{0}};
     };
 
-    // Events the allreduces of one call parity signal and wait on. Call k + 2
+    // Events the AllReduces of one call parity signal and wait on. Call k + 2
     // reuses them only after every rank finished call k + 1, which needs every
     // rank's input of k + 1, which each rank sends only after its call k --
     // resets included -- completed.
@@ -448,8 +448,8 @@ private:
         std::vector<ze_event_handle_t> step;  // ring/halving: [(2(N-1)+1) * N]
     };
 
-    // Gather ordering, one set per gather parity. The root signals ready[r]
-    // once its queue reaches the gather -- everything before it, including
+    // Gather ordering, one set per Gather parity. The root signals ready[r]
+    // once its queue reaches the Gather -- everything before it, including
     // whatever else used the output's memory, is done -- and rank r writes its
     // band only after that, then signals ev[r]; the root waits for every ev.
     struct GatherEvents {
@@ -458,7 +458,7 @@ private:
         std::vector<ze_event_handle_t> ready;  // [N], index 0 unused
     };
 
-    // A rank's staging: two halves, one per allreduce parity, each half of the
+    // A rank's staging: two halves, one per AllReduce parity, each half of the
     // allocation. Owned by that rank alone and published per call. A fixed
     // staging is held through `fixed` and never grows.
     struct Staging {
@@ -478,7 +478,7 @@ private:
         std::size_t n{0};
         ov::element::Type dtype{ov::element::dynamic};
         std::size_t rows{0};
-        void* staging{nullptr};  // allreduce: this rank's staging; gather: the root's output
+        void* staging{nullptr};  // AllReduce: this rank's staging; Gather: the root's output
         std::size_t staging_half{0};
         uint64_t staging_id{0};
     };
@@ -550,7 +550,7 @@ private:
     std::string m_abort_reason;
     std::atomic<bool> m_keep_device_state{false};
 
-    // How many collectives each rank has handed to the model's queue: the
+    // How many collectives each rank has handed to its model queue: the
     // watchdog's sign that the hosts are still moving.
     std::unique_ptr<std::atomic<uint64_t>[]> m_started;
     std::once_flag m_watchdog_once;
@@ -570,7 +570,7 @@ private:
     std::vector<std::weak_ptr<cldnn::engine>> m_memory_accounts;  // [N]
     std::vector<uint64_t> m_seq;            // [N] calls of any kind: the mailbox set
     std::vector<uint64_t> m_allreduce_seq;  // [N] their parity picks staging half and events
-    std::vector<uint64_t> m_gather_seq;     // [N] kept apart: a gather does not order the peers
+    std::vector<uint64_t> m_gather_seq;     // [N] kept apart: a Gather does not order the peers
     // The splice each rank handed over last; its completion means everything
     // the rank handed over before is done too.
     std::vector<Splice*> m_last_splice;
