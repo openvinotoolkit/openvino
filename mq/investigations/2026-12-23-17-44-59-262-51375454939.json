@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-17-44-59-262-51375454939",
+  "timestamp": "2026-12-23T17:44:59Z",
+  "run_id": "51375454939",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51375454939",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41127",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41127",
+  "author": "bri-prism",
+  "category": "Code Issue",
+  "title": "SparsePA CPU InvalidInputs tests fail: invalid input accepted",
+  "signature": "the invalid input was accepted|Code Issue",
+  "signature_hash": "775671ee3ec5e7e4",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 of ~181k smoke tests fail: smoke_SparsePA_CPU_InvalidInputs (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) with 'the invalid input was accepted' (sparse_pa.cpp:785); run_parallel.py exits 1"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate 'Check status of all jobs' step exits 1 because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp(785): error: Failed\nthe invalid input was accepted",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/Prc=f32_Hint=dynamic_..._Invalid=BlockIdOutOfRange",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The three smoke_SparsePA_CPU_InvalidInputs cases (Invalid=BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort, all Prc=f32) call infer() on a deliberately invalid paged page table / subsequence_begins and expect an exception containing 'block id' or 'must cover the tokens'. infer() returns normally, so ADD_FAILURE('the invalid input was accepted') fires at sparse_pa.cpp:785. The node validates with check_paged_page_table (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345), so either that check is not reached for these inputs or the exception is lost before infer() returns; this was not verified. The failure is deterministic and matches signature 775671ee3ec5e7e4, recorded on unrelated PRs since 2026-12-03. PR #41127 changes only src/tests/test_utils (graph comparator) and a transformation test, none on the SparsePA test or node path. The local checkout (72c10ef5) contains the same sparse_pa.cpp and node code; the run head recorded by the gate is 458ed2fc, and the failure is not attributed to any change in the PR diff.",
+  "reproduction_steps": "Build the CPU functional tests (ov_cpu_func_tests) on the merge-group base and run: ov_cpu_func_tests --gtest_filter='smoke_SparsePA_CPU_InvalidInputs/*'. Not run locally for this investigation.",
+  "recommended_actions": [
+    "Do not block PR #41127 on this failure: its changes do not touch the SparsePA path, and the same signature has failed on unrelated PRs and merge groups.",
+    "intel_cpu SparsePA owners: determine whether check_paged_page_table (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345) runs for the three InvalidInputs inputs and whether the exception is swallowed on the infer path.",
+    "Track signature 775671ee3ec5e7e4 as one open issue with an owner; quarantine the three InvalidInputs cases until fixed so unrelated merge-queue PRs stop being ejected.",
+    "Do not add a rerun pattern: the category is a deterministic Code Issue."
+  ],
+  "prevention_strategies": "Do not leave a known-failing smoke case on master untriaged; quarantine it with a tracked ticket or fix it so merge-queue gating stays meaningful for unrelated PRs.",
+  "historical_context": "Signature 775671ee3ec5e7e4 now at 12 occurrences since 2026-12-03 (previous: run 49898678402 on 2026-12-16, PR #41000). PR #41127 is newly added to affected_prs. Recent 12-hour count is 1, so no recurring escalation."
+}
