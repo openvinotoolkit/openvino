@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 714,
+  "total": 715,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7729,6 +7729,17 @@
       "category": "Flaky Test",
       "signature_hash": "87337b4668e88529",
       "pr_number": "41348"
+    },
+    {
+      "investigation_id": "2026-12-23-11-43-33-878-51306701879",
+      "run_id": "51306701879",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51306701879",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-23T11:43:33Z",
+      "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+      "category": "Flaky Test",
+      "signature_hash": "888e75100389da06",
+      "pr_number": "41374"
     }
   ]
 }

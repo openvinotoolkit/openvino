@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-11-43-33-878-51306701879",
+  "timestamp": "2026-12-23T11:43:33Z",
+  "run_id": "51306701879",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51306701879",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41374",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41374",
+  "author": "byungilm",
+  "category": "Flaky Test",
+  "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+  "signature": "test_benchmark_app_sub_ms_console_output_only avg latency exceeds 1 0 ms sub millisecond threshold assertionerror|Flaky Test",
+  "signature_hash": "888e75100389da06",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "Samples tests step fails: test_benchmark_app_sub_ms_console_output_only[True-Python] asserts ' us' in output, but benchmark_app printed ms (avg latency 1.46 ms)."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs step fails because the Samples job failed (exit code 1)."
+    }
+  ],
+  "key_errors": [
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[True-Python] - assert ' us' in \"[Step 1/11] ... [ INFO ] Throughput:   604.17 FPS\\n\"",
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "[ INFO ]    Median:        0.24 ms\n[ INFO ]    Average:       1.46 ms\n[ INFO ]    Max:           13.31 ms"
+  ],
+  "root_cause": "The test asserts that benchmark_app prints latency in microseconds (' us'). In tools/benchmark_tool/openvino/tools/benchmark/main.py, format_console_latency prints microseconds only when use_console_microseconds(avg_latency_ms) is true, i.e. average latency < 1.0 ms. This run measured an average of 1.46 ms (median 0.24 ms, one 13.31 ms outlier) for a trivial Relu model, so the output used ' ms' and the assertion failed. Only the [True-Python] parametrization failed; [False-Python], [True-C++] and [False-C++] passed in the same run. The outcome depends on host timing on a shared Windows runner, so it is a timing-sensitive flake. PR #41374 only bumps the onednn_gpu submodule pointer and does not touch benchmark_app, samples or the CPU path.",
+  "reproduction_steps": "N/A in CI. Locally: create a small Relu model and run benchmark_app with -d CPU -api sync -nireq 1 -niter 20 -report_type no_counters, then check whether the output contains ' us' or ' ms'. Reproducible only when the average latency straddles 1.0 ms.",
+  "recommended_actions": [
+    "Remediate this run as a transient failure via remediate_transient_failure (re-run failed jobs or re-queue, depending on live queue status).",
+    "Make test_benchmark_app_sub_ms_console_output_only deterministic: accept either ' us' or ' ms' in the Latency lines, or unit-test format_console_latency and use_console_microseconds in tools/benchmark_tool/openvino/tools/benchmark/main.py with fixed inputs.",
+    "Alternatively gate the sub-millisecond check on a measured average so it does not depend on runner speed, or quarantine it on Windows runners until it is fixed.",
+    "Do not add this test identifier to workflow_rerun errors_to_look_for.json: it names one test rather than a failure class."
+  ],
+  "prevention_strategies": "Do not assert on wall-clock-dependent unit selection in end-to-end smoke tests. Drive the formatter with fixed values in unit tests and accept both units in the end-to-end check.",
+  "historical_context": "Signature 888e75100389da06 has 6 earlier occurrences (first seen 2026-11-05, last seen 2026-12-22 in runs 51183234310, 51083452576, 50346820283, 47910498387, 47818142867, 42026335242). Each had the same mechanism, and investigation 2026-12-22-23-43-36-807-51183234310 identified the same root cause. This is occurrence 7."
+}
