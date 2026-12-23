@@ -38,8 +38,11 @@
 #include "openvino/op/logical_xor.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/matrix_nms.hpp"
+#include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiclass_nms.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/negative.hpp"
 #include "openvino/op/non_max_suppression.hpp"
 #include "openvino/op/non_zero.hpp"
 #include "openvino/op/not_equal.hpp"
@@ -418,6 +421,54 @@ TEST(TransformationTests, ConvertPrecision_Range_i32_to_i64) {
                         .enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
     const auto res = fc.compare(model, model_ref);
     ASSERT_TRUE(res.valid) << res.message;
+}
+
+TEST(TransformationTests, ConvertPrecision_DisableI64ToI32OnSubgraph) {
+    std::shared_ptr<Model> model;
+    {
+        auto offset = std::make_shared<v0::Parameter>(element::i64, Shape{});
+        auto bound_in = std::make_shared<v0::Parameter>(element::i64, Shape{});
+        auto neg_bound = std::make_shared<v0::Negative>(bound_in);
+        auto clamped_low = std::make_shared<v1::Maximum>(offset, neg_bound);
+        auto clamped = std::make_shared<v1::Minimum>(clamped_low, bound_in);
+        auto zero = v0::Constant::create(element::i64, Shape{}, {0});
+        auto after_clamp = std::make_shared<v1::Maximum>(clamped, zero);
+        auto other_use = std::make_shared<v1::Add>(offset, zero);
+
+        disable_conversion(neg_bound, element::i64, element::i32);
+        disable_conversion(clamped_low, element::i64, element::i32);
+        disable_conversion(clamped, element::i64, element::i32);
+
+        model = std::make_shared<Model>(OutputVector{after_clamp, other_use}, ParameterVector{offset, bound_in});
+
+        pass::Manager manager;
+        const precisions_map precisions = {{element::i64, element::i32}};
+        manager.register_pass<pass::ConvertPrecision>(precisions, type_to_fuse_map{}, false, false);
+        manager.run_passes(model);
+    }
+
+    const auto& results = model->get_results();
+    ASSERT_EQ(results.size(), 2u);
+
+    // Clamp nodes must remain in i64 and consume the original i64 offset Parameter directly.
+    bool found_i64_max = false;
+    bool found_i64_min = false;
+    bool found_i32_add = false;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<v1::Maximum>(op) && op->get_output_element_type(0) == element::i64) {
+            found_i64_max = true;
+            EXPECT_TRUE(ov::is_type<v0::Parameter>(op->get_input_node_ptr(0)));
+            EXPECT_EQ(op->get_input_element_type(0), element::i64);
+        } else if (ov::is_type<v1::Minimum>(op) && op->get_output_element_type(0) == element::i64) {
+            found_i64_min = true;
+        } else if (ov::is_type<v1::Add>(op)) {
+            found_i32_add = true;
+            EXPECT_EQ(op->get_output_element_type(0), element::i32);
+        }
+    }
+    EXPECT_TRUE(found_i64_max);
+    EXPECT_TRUE(found_i64_min);
+    EXPECT_TRUE(found_i32_add);
 }
 
 TEST(TransformationTests, ConvertPrecision_ConstantRelu) {

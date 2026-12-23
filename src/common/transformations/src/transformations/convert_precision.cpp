@@ -222,6 +222,60 @@ bool convert_node_input_precision(const std::shared_ptr<ov::Node>& node,
     return false;
 }
 
+static bool align_disabled_precision_boundaries(const std::shared_ptr<Model>& f,
+                                                const precisions_map& precisions,
+                                                bool convert_input_output_precision) {
+    bool is_changed = false;
+    for (const auto& node : f->get_ordered_ops()) {
+        if (ov::is_type_any_of<v0::Parameter, v0::Constant, v0::Convert, v0::Result>(node)) {
+            continue;
+        }
+        for (const auto& [from, to] : precisions) {
+            if (!is_conversion_disabled(node, from, to)) {
+                continue;
+            }
+            for (auto& input : node->inputs()) {
+                if (input.get_element_type() != from) {
+                    continue;
+                }
+                const auto incoming_output = input.get_source_output();
+                const auto producer = incoming_output.get_node_shared_ptr();
+                if (is_conversion_disabled(producer, from, to)) {
+                    continue;
+                }
+                if (ov::is_type<v0::Parameter>(producer) && !convert_input_output_precision) {
+                    continue;
+                }
+                auto convert = std::make_shared<v0::Convert>(incoming_output, from);
+                ov::copy_runtime_info(producer, convert);
+                ov::disable_conversion(convert, from, to);
+                input.replace_source_output(convert);
+                is_changed = true;
+            }
+            for (auto& output : node->outputs()) {
+                if (output.get_element_type() != from) {
+                    continue;
+                }
+                std::shared_ptr<v0::Convert> convert;
+                for (auto& target : output.get_target_inputs()) {
+                    const auto consumer = target.get_node()->shared_from_this();
+                    if (ov::is_type<v0::Result>(consumer) || ov::is_type<v0::Convert>(consumer) ||
+                        is_conversion_disabled(consumer, from, to)) {
+                        continue;
+                    }
+                    if (!convert) {
+                        convert = std::make_shared<v0::Convert>(output, from);
+                        ov::copy_runtime_info(node, convert);
+                    }
+                    target.replace_source_output(convert);
+                    is_changed = true;
+                }
+            }
+        }
+    }
+    return is_changed;
+}
+
 bool convert_function_precision(ov::pass::PassBase& pass,
                                 const std::shared_ptr<Model>& f,
                                 const type_to_fuse_map& type_to_fuse,
@@ -243,6 +297,19 @@ bool convert_function_precision(ov::pass::PassBase& pass,
         for (const auto& result : results) {
             orig_result_types.push_back(result->get_input_element_type(0));
         }
+    }
+
+    // Precision sensitive marks target f16/f32, so keep the boundary alignment for integer conversions
+    // (plugins may pass keep_sensitive_in_fp32 when they convert i64/u64 to i32).
+    precisions_map boundary_precisions = precisions;
+    if (keep_sensitive_in_fp32) {
+        ov::util::erase_if(boundary_precisions, [](const precisions_map::value_type& entry) {
+            return ov::element::Type(entry.first).is_real() || entry.second.is_real();
+        });
+    }
+    if (!boundary_precisions.empty()) {
+        is_changed =
+            align_disabled_precision_boundaries(f, boundary_precisions, convert_input_output_precision) || is_changed;
     }
 
     // Iterate over all nodes in topological order and then iterate over node outputs.
@@ -647,11 +714,15 @@ bool fuse_type_to_parameter(const std::shared_ptr<ov::Node>& node,
             changed = true;
         } else {
             auto param_consumers = param->output(0).get_target_inputs();
-            auto convert = std::make_shared<v0::Convert>(param, to);
+            std::shared_ptr<v0::Convert> convert;
             for (auto& input : param_consumers) {
                 const auto consumer = input.get_node();
-                if (ov::is_type<v0::Result>(consumer) || ov::is_type<v0::Convert>(consumer)) {
+                if (ov::is_type<v0::Result>(consumer) || ov::is_type<v0::Convert>(consumer) ||
+                    is_conversion_disabled(consumer->shared_from_this(), it->first, to)) {
                     continue;
+                }
+                if (!convert) {
+                    convert = std::make_shared<v0::Convert>(param, to);
                 }
                 input.replace_source_output(convert);
                 changed = true;

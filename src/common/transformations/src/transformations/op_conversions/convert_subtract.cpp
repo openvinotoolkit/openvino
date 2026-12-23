@@ -14,6 +14,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace ov;
 
@@ -37,9 +38,8 @@ bool convert_subtract(const std::shared_ptr<Node>& node) {
         return false;
     }
 
-    std::shared_ptr<Node> neg =
-        std::make_shared<v1::Multiply>(sub->input_value(1),
-                                       v0::Constant::create(sub->get_input_element_type(1), Shape{}, {-1}));
+    auto minus_one = v0::Constant::create(sub->get_input_element_type(1), Shape{}, {-1});
+    std::shared_ptr<Node> neg = std::make_shared<v1::Multiply>(sub->input_value(1), minus_one);
     NodeVector new_nodes;
     if (auto constant = ov::util::get_constant_from_source(neg)) {
         neg = constant;
@@ -52,6 +52,11 @@ bool convert_subtract(const std::shared_ptr<Node>& node) {
 
     add->set_friendly_name(sub->get_friendly_name());
     copy_runtime_info(sub, new_nodes);
+    if (sub->get_element_type() == element::i64 && is_conversion_disabled(sub, element::i64, element::i32)) {
+        disable_conversion(minus_one, element::i64, element::i32);
+        disable_conversion(neg, element::i64, element::i32);
+        disable_conversion(add, element::i64, element::i32);
+    }
     replace_node(sub, add);
 
     return true;
