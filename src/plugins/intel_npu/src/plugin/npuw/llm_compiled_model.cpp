@@ -1407,8 +1407,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         update_config_for_text_embed(prefill_config);
     }
 
-    m_longrope_context_limit =
-        ov::npuw::patterns::pre_compute::extract_longrope_context_limit(prefill_model).value_or(0u);
+    const auto longrope_context_limit = ov::npuw::patterns::pre_compute::extract_longrope_context_limit(prefill_model);
+    m_longrope_context_limit = longrope_context_limit.value_or(0u);
     if (m_longrope_context_limit > 0u) {
         LOG_INFO("Detected long-rope context limit: " << m_longrope_context_limit);
     }
@@ -1417,7 +1417,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         LOG_DEBUG("Preparing host RoPE inputs");
         const uint32_t CACHE_ROPE_START = 2048;
         const bool is_best = (generate_hint == ::intel_npu::npuw::llm::GenerateHint::BEST_PERF);
-        const bool force_rope_inputs = m_longrope_context_limit > 0u;
+        const bool force_rope_inputs = longrope_context_limit.has_value();
 
         if (!is_best || (max_prompt_len >= CACHE_ROPE_START || force_rope_inputs)) {
             LOG_DEBUG("Enable host RoPE inputs for prefill");
