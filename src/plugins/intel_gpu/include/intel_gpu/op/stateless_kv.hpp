@@ -155,4 +155,18 @@ protected:
 
 std::vector<ov::PartialShape> shape_infer(const StatelessKV* op, const std::vector<ov::PartialShape>& input_shapes);
 
+std::ostream& operator<<(std::ostream& s, const StatelessKV::GrowthBehavior& type);
+
 }  // namespace ov::intel_gpu::op
+
+namespace ov {
+template <>
+class AttributeAdapter<ov::intel_gpu::op::StatelessKV::GrowthBehavior> : public EnumAttributeAdapterBase<ov::intel_gpu::op::StatelessKV::GrowthBehavior> {
+public:
+    AttributeAdapter(ov::intel_gpu::op::StatelessKV::GrowthBehavior& value) : EnumAttributeAdapterBase<ov::intel_gpu::op::StatelessKV::GrowthBehavior>(value) {}
+
+    OPENVINO_RTTI("AttributeAdapter<ov::intel_gpu::op::StatelessKV::GrowthBehavior>");
+    ~AttributeAdapter() override = default;
+};
+
+}  // namespace ov

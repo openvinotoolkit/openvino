@@ -111,6 +111,7 @@ bool StatelessKV::visit_attributes(ov::AttributeVisitor& visitor) {
     visitor.on_attribute("has_pos_idx", m_has_pos_idx);
     visitor.on_attribute("sliding_window_cache", m_sliding_window_cache);
     visitor.on_attribute("should_zero_tail", m_should_zero_tail);
+    visitor.on_attribute("growth_behavior", m_growth_behavior);
     return true;
 }
 
@@ -280,4 +281,23 @@ std::vector<ov::PartialShape> shape_infer(const StatelessKV* op, const std::vect
     return out_shapes;
 }
 
+std::ostream& operator<<(std::ostream& s, const StatelessKV::GrowthBehavior& type) {
+    return s << as_string(type);
+}
+
 }  // namespace ov::intel_gpu::op
+
+namespace ov {
+using GrowthBehavior = ov::intel_gpu::op::StatelessKV::GrowthBehavior;
+template <>
+EnumNames<GrowthBehavior>& EnumNames<GrowthBehavior>::get() {
+    static auto enum_names = EnumNames<GrowthBehavior>("StatelessKV::GrowthBehavior",
+                                                       {
+                                                           {"exact", GrowthBehavior::EXACT},
+                                                           {"fixed", GrowthBehavior::FIXED},
+                                                           {"onnx", GrowthBehavior::ONNX},
+                                                       });
+    return enum_names;
+}
+
+}  // namespace ov

@@ -96,8 +96,7 @@ static std::optional<int64_t> read_len_value(const memory::ptr& mem, const kerne
     return ov::get_tensor_data_as<int64_t>(tensor)[0];
 }
 
-std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_state(const kernel_impl_params& impl_param,
-                                                                                   const stateless_kv& desc) {
+std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_state(const kernel_impl_params& impl_param, const stateless_kv& desc) {
     const auto mem_dep_it = impl_param.memory_deps.find(2);
     if (mem_dep_it == impl_param.memory_deps.end()) {
         return std::nullopt;
@@ -114,23 +113,32 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
     const auto past_sequence_axis = ov::util::normalize(desc.concat_axis, past_shape.size());
     OPENVINO_ASSERT(past_sequence_axis >= 0);
     const auto& past_dim = past_shape[static_cast<size_t>(past_sequence_axis)];
-    OPENVINO_ASSERT(past_dim.is_static());
+    // following returns are handling for compile time shape calc with constant inputs, full constants(static) case still risky
+    if (past_dim.is_dynamic()) {
+        return std::nullopt;
+    }
 
     const auto& current_layout = impl_param.get_input_layout(1);
     const auto current_shape = current_layout.get_partial_shape();
     const auto current_sequence_axis = ov::util::normalize(desc.concat_axis, current_shape.size());
     OPENVINO_ASSERT(current_sequence_axis >= 0);
     const auto& current_dim = current_shape[static_cast<size_t>(current_sequence_axis)];
-    OPENVINO_ASSERT(current_dim.is_static());
+    if (current_dim.is_dynamic()) {
+        return std::nullopt;
+    }
 
     const int64_t new_token_size = current_dim.get_length();
     int64_t total_seq_len = -1;
     if (desc.has_total_seq_len()) {
         const auto total_len_mem_it = impl_param.memory_deps.find(3);
-        OPENVINO_ASSERT(total_len_mem_it != impl_param.memory_deps.end());
+        if (total_len_mem_it == impl_param.memory_deps.end()) {
+            return std::nullopt;
+        }
 
         const auto total_seq_len_opt = read_len_value(total_len_mem_it->second, impl_param);
-        OPENVINO_ASSERT(total_seq_len_opt.has_value());
+        if (!total_seq_len_opt) {
+            return std::nullopt;
+        }
         total_seq_len = *total_seq_len_opt;
 
         if (desc.growth_behavior == stateless_kv::GrowthBehavior::ONNX && !desc.has_cur_len() && !desc.sliding_window_cache) {
@@ -149,10 +157,14 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
     int64_t new_seq_len = new_token_size;
     if (desc.has_cur_len()) {
         const auto cur_len_mem_it = impl_param.memory_deps.find(4);
-        OPENVINO_ASSERT(cur_len_mem_it != impl_param.memory_deps.end());
+        if (cur_len_mem_it == impl_param.memory_deps.end()) {
+            return std::nullopt;
+        }
 
         const auto cur_len_opt = read_len_value(cur_len_mem_it->second, impl_param);
-        OPENVINO_ASSERT(cur_len_opt.has_value());
+        if (!cur_len_opt) {
+            return std::nullopt;
+        }
         new_seq_len = *cur_len_opt;
     }
 

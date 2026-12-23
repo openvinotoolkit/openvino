@@ -1503,6 +1503,128 @@ TEST(stateless_kv_runtime, growing_caller_view_returns_output_buffer) {
     EXPECT_EQ(device_memory(), memory_after_first_round);
 }
 
+// Each length input is either a constant (visible to compile-time shape inference) or a runtime input (known only at execution).
+// Any mix must build, and give the right result once the runtime inputs are supplied.
+struct stateless_kv_input_kind_params {
+    bool has_cur_len;
+    bool seq_len_const;
+    bool total_seq_len_const;
+    bool cur_len_const;
+    bool static_past;
+};
+
+class stateless_kv_input_kind : public testing::TestWithParam<stateless_kv_input_kind_params> {};
+
+TEST_P(stateless_kv_input_kind, build_and_execute) {
+    const auto& params = GetParam();
+    auto& engine = get_test_engine();
+
+    constexpr int64_t heads = 2;
+    constexpr int64_t head_size = 4;
+    constexpr int64_t capacity = 8;
+    constexpr int64_t present_len = 5;
+    const int64_t new_token_len = params.has_cur_len ? 2 : 1;
+    const int64_t cur_len = params.has_cur_len ? 1 : new_token_len;
+    const int64_t past_len = present_len - cur_len;
+    const int64_t total_len = past_len + new_token_len;
+    const layout past_layout{ov::PartialShape{1, heads, capacity, head_size}, data_types::f32, format::bfyx};
+    const layout token_layout{ov::PartialShape{1, heads, new_token_len, head_size}, data_types::f32, format::bfyx};
+    const layout len_layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
+
+    std::vector<input_info> kv_inputs = {input_info("past"), input_info("new_token"), input_info("seq_len"), input_info("total_seq_len")};
+    if (params.has_cur_len) {
+        kv_inputs.emplace_back("cur_len");
+    }
+    auto prim = stateless_kv("stateless_kv", kv_inputs, 2, true);
+    prim.num_outputs = 2;
+    prim.output_data_types = {data_types::f32, data_types::f32};
+
+    topology topo;
+    topo.add(input_layout("past", params.static_past ? past_layout : layout{ov::PartialShape{1, heads, -1, head_size}, data_types::f32, format::bfyx}));
+    topo.add(input_layout("new_token", token_layout));
+
+    // Constants go into the topology; runtime ones are bound after the network is built.
+    std::vector<std::pair<std::string, memory::ptr>> runtime_inputs;
+    const auto add_len = [&](const std::string& id, int64_t value, bool is_const) {
+        auto mem = engine.allocate_memory(len_layout);
+        set_values<int64_t>(mem, {value});
+        if (is_const) {
+            topo.add(data(id, mem));
+        } else {
+            topo.add(input_layout(id, len_layout));
+            runtime_inputs.emplace_back(id, mem);
+        }
+    };
+    add_len("seq_len", present_len, params.seq_len_const);
+    add_len("total_seq_len", total_len, params.total_seq_len_const);
+    if (params.has_cur_len) {
+        add_len("cur_len", cur_len, params.cur_len_const);
+    }
+    topo.add(prim);
+    topo.add(reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    std::unique_ptr<network> net;
+    ASSERT_NO_THROW(net = std::make_unique<network>(engine, topo, config));
+
+    auto past = engine.allocate_memory(past_layout);
+    auto new_token = engine.allocate_memory(token_layout);
+    set_values(past, std::vector<float>(past_layout.count(), 1.0f));
+    set_values(new_token, std::vector<float>(token_layout.count(), 3.0f));
+    net->set_input_data("past", past);
+    net->set_input_data("new_token", new_token);
+    for (const auto& [id, mem] : runtime_inputs) {
+        net->set_input_data(id, mem);
+    }
+
+    ASSERT_NO_THROW(net->execute());
+    const auto present = net->get_primitive("stateless_kv")->output_memory_ptr(0);
+    ASSERT_NE(present, nullptr);
+    EXPECT_EQ(present->get_layout().get_partial_shape(), ov::PartialShape({1, heads, capacity, head_size}));
+    mem_lock<float, mem_lock_type::read> actual(present, get_test_stream());
+    for (int64_t head = 0; head < heads; ++head) {
+        for (int64_t row = 0; row < present_len; ++row) {
+            const float expected = row < past_len ? 1.0f : 3.0f;
+            for (int64_t d = 0; d < head_size; ++d) {
+                EXPECT_FLOAT_EQ(actual[(head * capacity + row) * head_size + d], expected) << "head=" << head << " row=" << row;
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         stateless_kv_input_kind,
+                         testing::Values(
+                             // has_cur_len, seq_len_const, total_seq_len_const, cur_len_const, static_past
+                             stateless_kv_input_kind_params{false, false, false, false, false},
+                             stateless_kv_input_kind_params{false, false, false, false, true},
+                             stateless_kv_input_kind_params{false, true, false, false, false},
+                             stateless_kv_input_kind_params{false, true, false, false, true},
+                             stateless_kv_input_kind_params{false, false, true, false, false},
+                             stateless_kv_input_kind_params{false, false, true, false, true},
+                             stateless_kv_input_kind_params{false, true, true, false, false},
+                             stateless_kv_input_kind_params{true, false, false, false, false},
+                             stateless_kv_input_kind_params{true, true, false, false, false},
+                             stateless_kv_input_kind_params{true, true, false, false, true},
+                             stateless_kv_input_kind_params{true, false, true, false, false},
+                             stateless_kv_input_kind_params{true, false, false, true, false},
+                             stateless_kv_input_kind_params{true, false, false, true, true},
+                             stateless_kv_input_kind_params{true, true, true, false, false},
+                             stateless_kv_input_kind_params{true, true, false, true, false},
+                             stateless_kv_input_kind_params{true, false, true, true, false},
+                             stateless_kv_input_kind_params{true, true, true, true, false}),
+                         [](const testing::TestParamInfo<stateless_kv_input_kind_params>& info) {
+                             const auto& p = info.param;
+                             const auto kind = [](bool is_const) {
+                                 return is_const ? "Const" : "Rt";
+                             };
+                             return std::string{"Seq"} + kind(p.seq_len_const) + "_Total" + kind(p.total_seq_len_const) +
+                                    (p.has_cur_len ? std::string{"_Cur"} + kind(p.cur_len_const) : "") + (p.static_past ? "_StaticPast" : "_DynPast");
+                         });
+
 // Compressed KV caches (u8 also carries packed i4, f8e4m3) must have a stateless_kv implementation.
 class stateless_kv_compressed_runtime : public testing::TestWithParam<data_types> {};
 
