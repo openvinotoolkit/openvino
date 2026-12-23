@@ -6,10 +6,18 @@
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
+#include "openvino/op/less.hpp"
+#include "openvino/op/logical_and.hpp"
+#include "openvino/op/logical_or.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
+#include "openvino/op/not_equal.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_min.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/topk.hpp"
 #include "openvino/op/util/framework_node.hpp"
@@ -122,6 +130,49 @@ OutputVector translate_minimum(const NodeContext& context) {
         context.mutate_input(2, res);
     }
     return {res};
+}
+
+static OutputVector translate_fmin_fmax(const NodeContext& context, bool is_max) {
+    num_inputs_check(context, 2, 3);
+    const auto [x, y] = get_inputs_with_promoted_types(context, 0, 1);
+    const auto& type = x.get_element_type();
+    Output<Node> result;
+    if (type == element::boolean) {
+        result = is_max ? context.mark_node(std::make_shared<v1::LogicalOr>(x, y))
+                        : context.mark_node(std::make_shared<v1::LogicalAnd>(x, y));
+    } else if (type.is_static() && type.is_integral_number()) {
+        result = is_max ? context.mark_node(std::make_shared<v1::Maximum>(x, y))
+                        : context.mark_node(std::make_shared<v1::Minimum>(x, y));
+    } else {
+        // Self-comparison also works when a scripted graph later resolves to an integer type.
+        const auto y_nan = context.mark_node(std::make_shared<v1::NotEqual>(y, y));
+        const auto better = context.mark_node(std::make_shared<v1::Less>(is_max ? y : x, is_max ? x : y));
+        auto take_x = context.mark_node(std::make_shared<v1::LogicalOr>(better, y_nan));
+
+        // Equal operands can differ only in the sign of zero. Its reciprocal preserves that sign.
+        const auto one = context.mark_node(v0::Constant::create(element::f32, Shape{}, {1}));
+        const auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0}));
+        const auto xf = context.mark_node(std::make_shared<v0::Convert>(x, element::f32));
+        const auto inv = context.mark_node(std::make_shared<v1::Divide>(one, xf));
+        const auto sign = context.mark_node(std::make_shared<v1::Less>(is_max ? zero : inv, is_max ? inv : zero));
+        const auto equal = context.mark_node(std::make_shared<v1::Equal>(x, y));
+        const auto tie = context.mark_node(std::make_shared<v1::LogicalAnd>(equal, sign));
+        take_x = context.mark_node(std::make_shared<v1::LogicalOr>(take_x, tie));
+        result = context.mark_node(std::make_shared<v1::Select>(take_x, x, y));
+    }
+    if (!context.input_is_none(2)) {
+        result = context.mark_node(std::make_shared<v1::ConvertLike>(result, context.get_input(2)));
+        context.mutate_input(2, result);
+    }
+    return {result};
+}
+
+OutputVector translate_fmax(const NodeContext& context) {
+    return translate_fmin_fmax(context, true);
+}
+
+OutputVector translate_fmin(const NodeContext& context) {
+    return translate_fmin_fmax(context, false);
 }
 
 OutputVector translate_amin(const NodeContext& context) {

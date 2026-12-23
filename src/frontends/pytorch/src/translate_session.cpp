@@ -335,7 +335,16 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
             }
 
             const bool has_inputs = !raw_inputs.empty();
-            const size_t first_input_id = has_out ? node->get_named_input("out") : (has_inputs ? raw_inputs.at(0) : 0);
+            size_t first_input_id = has_out ? node->get_named_input("out") : (has_inputs ? raw_inputs.at(0) : 0);
+            // TorchScript passes out= positionally. Bind the return to the mutated
+            // destination when the translator and the decoder agree on the alias.
+            const bool positional_out = !m_is_fx && raw_inputs.size() > 1 && fw_outputs.size() == 1 &&
+                                        mutated_tensors->count(raw_inputs.back()) &&
+                                        tensor_map->at(raw_inputs.back()) == converted_outputs.front() &&
+                                        node->may_produce_alias(raw_inputs.size() - 1, 0);
+            if (positional_out) {
+                first_input_id = raw_inputs.back();
+            }
             const auto& op_type = context.get_op_type();
             const bool constructs_sequence = op_type == "prim::TupleConstruct" || op_type == "prim::ListConstruct";
             std::vector<size_t> unpacked_ids;
@@ -361,10 +370,9 @@ std::shared_ptr<Model> TranslateSession::convert_pytorch_model(
                 const bool sequence_element = extracted != sequence_aliases.end();
                 const auto in_tensor_id =
                     sequence_element ? extracted->second : (unpacked_ids.empty() ? first_input_id : unpacked_ids.at(i));
-                if (has_out || sequence_element ||
+                if (has_out || positional_out || sequence_element ||
                     (has_inputs && (constructs_sequence || node->may_produce_alias(0, i)))) {
                     auto alias_iter = m_may_be_alias.find(fw_tensor_id);
-                    // TODO: do we need to check other inputs, not only 0?
                     if (alias_iter != m_may_be_alias.end()) {
                         const auto& recorded = alias_iter->second;
                         FRONT_END_GENERAL_CHECK(recorded.base_id == in_tensor_id,
