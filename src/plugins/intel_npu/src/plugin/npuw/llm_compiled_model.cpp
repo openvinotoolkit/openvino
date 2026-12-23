@@ -1250,6 +1250,14 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             ov::npuw::RedirectNewKvToOutput().run_on_model(generate_model_variants[i]);
         }
     }
+    // A key the model itself stores as integers has no NPUW scale to re-rotate it with.
+    bool model_has_int_past_key = false;
+    if (!m_is_encoder_embedding) {
+        const auto inputs = generate_model_variants.front()->inputs();
+        model_has_int_past_key = std::any_of(inputs.begin(), inputs.end(), [](const auto& in) {
+            return ov::npuw::util::isPastKeyParam(in.get_any_name()) && in.get_element_type().is_integral();
+        });
+    }
     LOG_DEBUG("Converting KV-cache in generate model to" << kv_kache_storage_type);
     const auto kv_cache_compression_config = m_cfg.get<::intel_npu::NPUW_LLM_KV_CACHE_COMPRESSION>();
     for (size_t i = 0; i < generate_model_variants.size(); ++i) {
@@ -1561,6 +1569,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                         kv_kache_storage_type,
                         " sliding-window KV cache cannot be re-rotated when the LongRoPE mode changes. "
                         "Use an f16 or f32 KV cache for this model.");
+        OPENVINO_ASSERT(!model_has_int_past_key,
+                        "NPUW: the model stores its past keys as integers, so they cannot be re-rotated when the "
+                        "LongRoPE mode changes.");
         // An integer key is re-rotated through the scale (and for u8 the zero-point) the
         // NPUW KV-cache compression adds for its layer, looked up the same way at runtime.
         const auto& gen_inputs = generate_model_variants.front()->inputs();
