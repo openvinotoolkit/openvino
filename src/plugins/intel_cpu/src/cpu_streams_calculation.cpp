@@ -941,6 +941,33 @@ struct StreamsInfoBuilder {
                 if (stream_table_size == streams_info_table.size()) {
                     break;
                 }
+                if (stream_table_size + 1 >= streams_info_table.size()) {
+                    const auto dump_table = [](const char* name, const std::vector<std::vector<int>>& table) {
+                        std::fprintf(stderr, "[CPU_STREAMS_OOB_CHECK] %s size=%zu\n", name, table.size());
+                        for (size_t row_idx = 0; row_idx < table.size(); ++row_idx) {
+                            std::fprintf(stderr, "[CPU_STREAMS_OOB_CHECK] %s[%zu]:", name, row_idx);
+                            for (const auto value : table[row_idx]) {
+                                std::fprintf(stderr, " %d", value);
+                            }
+                            std::fprintf(stderr, "\n");
+                        }
+                    };
+
+                    std::fprintf(stderr,
+                                 "[CPU_STREAMS_OOB_CHECK] add_mixed_stream() added only the summary row; "
+                                 "stream_table_size=%zu table_size=%zu n_streams=%d threads_per_stream=%d "
+                                 "perf_hint=%s\n",
+                                 stream_table_size,
+                                 streams_info_table.size(),
+                                 n_streams,
+                                 n_threads_per_stream,
+                                 input_perf_hint.c_str());
+                    dump_table("proc_type_table", proc_type_table);
+                    dump_table("remain_proc_type_table", remain_proc_type_table);
+                    dump_table("streams_info_table", streams_info_table);
+                    std::fflush(stderr);
+                    std::abort();
+                }
                 n_streams--;
                 int numa_node_id = streams_info_table[stream_table_size + 1][STREAM_NUMA_NODE_ID];
                 int socket_id = streams_info_table[stream_table_size + 1][STREAM_SOCKET_ID];
