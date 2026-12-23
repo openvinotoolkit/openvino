@@ -756,6 +756,10 @@ static void fetchRawMemory(const MemoryPtr& mem) {
     }
 }
 
+void Node::invalidateDynamicPreparationCache() noexcept {
+    lastInputDims.clear();
+}
+
 void Node::updateShapes() {
     OPENVINO_ASSERT(isDynamicNode(),
                     "Node::updateShapes() is called to a static shape node of type: ",
