@@ -1580,19 +1580,21 @@ TEST_P(stateless_kv_input_kind, build_and_execute) {
         net->set_input_data(id, mem);
     }
 
-    ASSERT_NO_THROW(net->execute());
+    decltype(net->execute()) outputs;
+    ASSERT_NO_THROW(outputs = net->execute());
     const auto present = net->get_primitive("stateless_kv")->output_memory_ptr(0);
     ASSERT_NE(present, nullptr);
     EXPECT_EQ(present->get_layout().get_partial_shape(), ov::PartialShape({1, heads, capacity, head_size}));
-    mem_lock<float, mem_lock_type::read> actual(present, get_test_stream());
+    std::vector<float> reference(static_cast<size_t>(heads * present_len * head_size));
     for (int64_t head = 0; head < heads; ++head) {
         for (int64_t row = 0; row < present_len; ++row) {
-            const float expected = row < past_len ? 1.0f : 3.0f;
-            for (int64_t d = 0; d < head_size; ++d) {
-                EXPECT_FLOAT_EQ(actual[(head * capacity + row) * head_size + d], expected) << "head=" << head << " row=" << row;
-            }
+            const auto offset = (head * present_len + row) * head_size;
+            std::fill_n(reference.begin() + offset, head_size, row < past_len ? 1.0f : 3.0f);
         }
     }
+    const auto result = outputs.at("result").get_memory();
+    ASSERT_NE(result, nullptr);
+    EXPECT_THAT(read_token_values(result, 1, heads, head_size, present_len), testing::ElementsAreArray(reference));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
