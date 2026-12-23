@@ -9,6 +9,7 @@
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "weightless_graph.hpp"
 #include "weightless_utils.hpp"
 
@@ -21,10 +22,11 @@ Parser::Parser(const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
       _logger("Parser", Logger::global().level()) {
     _logger.info("initialize Parser start");
 
-    _zeGraphExt = std::make_shared<ZeGraphExtWrappers>(_zeroInitStruct);
+    _zeGraphExt = std::make_shared<ZeroGraphExtWrappers>(_zeroInitStruct);
 
-    OPENVINO_ASSERT(_zeGraphExt != nullptr,
-                    "Failed to create ZeGraphExtWrappers in Parser. Please check if the driver is properly installed.");
+    OPENVINO_ASSERT(
+        _zeGraphExt != nullptr,
+        "Failed to create ZeroGraphExtWrappers in Parser. Please check if the driver is properly installed.");
 }
 
 std::shared_ptr<IGraph> Parser::parse(
@@ -56,7 +58,7 @@ std::shared_ptr<IGraph> Parser::parse(
 
     _logger.debug("main schedule parse start");
     OV_ITT_TASK_NEXT(PARSE_BLOB, "getMainGraphDescriptor");
-    mainGraphDesc = _zeGraphExt->getGraphDescriptor(mainBlob.data(), mainBlob.get_byte_size());
+    mainGraphDesc = _zeGraphExt->parseGraph(mainBlob.data(), mainBlob.get_byte_size());
 
     OV_ITT_TASK_NEXT(PARSE_BLOB, "getNetworkMetaMainGraph");
     mainNetworkMetadata = _zeGraphExt->getNetworkMeta(mainGraphDesc);
@@ -87,7 +89,7 @@ std::shared_ptr<IGraph> Parser::parse(
     _logger.debug("inits schedule parse start");
     for (const auto& initBlob : initBlobs.value()) {
         OV_ITT_TASK_NEXT(PARSE_BLOB, "getInitGraphDescriptor");
-        auto initGraphDesc = _zeGraphExt->getGraphDescriptor(initBlob.data(), initBlob.get_byte_size());
+        auto initGraphDesc = _zeGraphExt->parseGraph(initBlob.data(), initBlob.get_byte_size());
         OV_ITT_TASK_NEXT(PARSE_BLOB, "getNetworkMetaInitGraph");
         auto initNetworkMeta = _zeGraphExt->getNetworkMeta(initGraphDesc);
 

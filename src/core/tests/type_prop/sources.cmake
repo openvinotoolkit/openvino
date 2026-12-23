@@ -111,6 +111,7 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/is_inf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/is_nan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/istft.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/logical_and.cpp
     ${CMAKE_CURRENT_LIST_DIR}/logical_not.cpp

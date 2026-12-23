@@ -15,6 +15,7 @@
 #include <intel_gpu/primitives/select.hpp>
 #include <intel_gpu/primitives/softmax.hpp>
 #include <limits>
+#include <type_traits>
 
 #include "activation_inst.h"
 #include "graph/impls/ocl/primitive_base.hpp"
@@ -704,9 +705,46 @@ TEST(activation_f32_fw_gpu, softplus_basic_yxfb) {
     ASSERT_EQ(b_size, 1);
 
     for (int i = 0; i < b_size * f_size * y_size * x_size; ++i) {
-        float res = std::log(std::exp(input_ptr[i]) + 1);
+        float res = static_cast<float>(std::log1p(std::exp(static_cast<double>(input_ptr[i]))));
         ASSERT_FLOAT_EQ(res, output_ptr[i]);
     }
+}
+
+TEST(activation_fw_gpu, softplus_negative_tail) {
+    auto& engine = get_test_engine();
+    RecordProperty("device", engine.get_device_info().dev_name);
+
+    const std::vector<float> input_values = {-20.0f, -17.0f, -15.0f, -12.0f, -10.0f, -9.0f, -8.0f, -7.0f, -5.0f};
+    const auto run = [&](data_types data_type, const auto& typed_inputs) {
+        using ValueType = typename std::decay_t<decltype(typed_inputs)>::value_type;
+        const tensor input_shape{1, 1, static_cast<tensor::value_type>(input_values.size()), 1};
+        auto input = engine.allocate_memory({data_type, format::bfyx, input_shape});
+        set_values(input, typed_inputs);
+
+        topology topology(input_layout("input", input->get_layout()),
+                          activation("softplus", input_info("input"), activation_func::softplus));
+        network network(engine, topology, get_test_default_config(engine));
+        network.set_input_data("input", input);
+        auto output = network.execute().at("softplus").get_memory();
+        mem_lock<ValueType, mem_lock_type::read> output_ptr(output, get_test_stream());
+        ASSERT_EQ(output_ptr.size(), input_values.size());
+
+        for (size_t i = 0; i < input_values.size(); ++i) {
+            const auto x = input_values[i];
+            SCOPED_TRACE(::testing::Message() << ov::element::Type(data_type).get_type_name() << " input " << x);
+            const auto reference = std::log1p(std::exp(static_cast<double>(x)));
+            const auto expected = static_cast<float>(static_cast<ValueType>(reference));
+            const auto actual = static_cast<float>(output_ptr[i]);
+            if constexpr (std::is_same_v<ValueType, ov::float16>) {
+                EXPECT_EQ(actual, expected);
+            } else {
+                EXPECT_NEAR(actual, expected, expected * 1e-6f);
+            }
+        }
+    };
+
+    run(data_types::f16, std::vector<ov::float16>(input_values.begin(), input_values.end()));
+    run(data_types::f32, input_values);
 }
 
 template <data_types DataType, typename ValueType>
@@ -2800,6 +2838,19 @@ const std::vector<tensor> inputShapes = {
     {16, 16, 5, 5},
 };
 
+// Pairs the input shape with the data type: every data type runs on every format and every shape runs on every format,
+// but the full (data type x shape) cross product is not needed for an element-wise kernel.
+static std::vector<activation_random_test_params> make_paired_activation_params(activation_func func, size_t shape_offset) {
+    std::vector<activation_random_test_params> res;
+    for (size_t d = 0; d < dataTypes.size(); ++d) {
+        for (auto fmt : types) {
+            res.push_back({dataTypes[d], fmt, inputShapes[(d + shape_offset) % inputShapes.size()], func,
+                           activation_additional_params{}, padding{}, impl_types::any, false});
+        }
+    }
+    return res;
+}
+
 INSTANTIATE_TEST_SUITE_P(
     fp_activation_blocked_tests0,
     activation_random_test,
@@ -2858,25 +2909,11 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     fp_activation_blocked_tests3,
     activation_random_test,
-    ::testing::Combine(::testing::ValuesIn(dataTypes),
-                       ::testing::ValuesIn(types),
-                       ::testing::ValuesIn(inputShapes),
-                       ::testing::Values(activationFunctions.front()),
-                       ::testing::Values(activation_additional_params{}),
-                       ::testing::Values(padding{}),
-                       ::testing::Values(impl_types::any),
-                       ::testing::Values(false)));
+    ::testing::ValuesIn(make_paired_activation_params(activationFunctions.front(), 0)));
 INSTANTIATE_TEST_SUITE_P(
     fp_activation_blocked_tests4,
     activation_random_test,
-    ::testing::Combine(::testing::ValuesIn(dataTypes),
-                       ::testing::ValuesIn(types),
-                       ::testing::ValuesIn(inputShapes),
-                       ::testing::Values(activationFunctions.back()),
-                       ::testing::Values(activation_additional_params{}),
-                       ::testing::Values(padding{}),
-                       ::testing::Values(impl_types::any),
-                       ::testing::Values(false)));
+    ::testing::ValuesIn(make_paired_activation_params(activationFunctions.back(), 1)));
 INSTANTIATE_TEST_SUITE_P(
     export_import,
     activation_random_test,
