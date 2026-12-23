@@ -26,8 +26,10 @@ namespace ov::Extensions::Cpu::XARCH {
 namespace {
 
 constexpr size_t kChannelBlock = 64;
+#if defined(HAVE_AVX2)
 // The optimized kernel handles 3 and 4 taps.
 constexpr size_t kMaxFastTaps = 4;
+#endif
 
 // The part of conv_state_table that token t flushes the state to, or nullptr if it does not flush: a token flushes
 // when it completes a cache interval or ends the sequence, and the sequence has a block for that slot.
