@@ -482,11 +482,23 @@ std::vector<ov::Tensor> PagedGatedDeltaNetLayerTest::calculate_refs() {
                                        element_type);
 }
 
+void PagedGatedDeltaNetLayerTest::infer() {
+    inferRequest = compiledModel.create_infer_request();
+    for (const auto& input : inputs) {
+        if (input.first->get_element_type() == input.second.get_element_type()) {
+            inferRequest.set_tensor(input.first, input.second);
+        } else {
+            // The state can have a wider type than the model parameter, and only the compiled port accepts it.
+            inferRequest.set_tensor(compiledModel.input(3), input.second);
+        }
+    }
+    inferRequest.infer();
+}
+
 std::vector<ov::Tensor> PagedGatedDeltaNetLayerTest::get_plugin_outputs() {
     auto outputs = SubgraphBaseTest::get_plugin_outputs();
 
-    const auto& state_param = function->get_parameters().at(3);
-    const auto actual_state_tensor = inferRequest.get_tensor(state_param);
+    const auto actual_state_tensor = inferRequest.get_tensor(compiledModel.input(3));
     ov::Tensor host_state_tensor(actual_state_tensor.get_element_type(), actual_state_tensor.get_shape());
     actual_state_tensor.copy_to(host_state_tensor);
     outputs.push_back(host_state_tensor);
