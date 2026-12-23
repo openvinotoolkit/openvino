@@ -254,6 +254,7 @@ bool MVNKernel_b_fs_yx_fsv16::CanUseSinglePassStats(const mvn_params& params) {
 KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_params& params) const {
     constexpr size_t rows_per_sg = 8;
     constexpr size_t max_stats_groups = 1024;
+    constexpr size_t finalize_parts = 16;
     const std::string stats_kernel_name = "mvn_gpu_b_fs_yx_fsv16_stats";
 
     auto dispatchData = SetDefaultForMulti(params);
@@ -266,8 +267,8 @@ KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_par
     DispatchData stats = dispatchData.stage_1;
     stats.gws = {lws * groups, f_blocks, batch};
     DispatchData finalize = dispatchData.stage_1;
-    finalize.gws = {f_blocks * fsv, batch, 1};
-    finalize.lws = {fsv, 1, 1};
+    finalize.gws = {f_blocks * fsv, finalize_parts, batch};
+    finalize.lws = {fsv, finalize_parts, 1};
 
     KernelData kd = KernelData::Default<mvn_params>(params, 3);
     const auto final_kernel_name = GetKernelName(params);
@@ -284,12 +285,13 @@ KernelsData MVNKernel_b_fs_yx_fsv16::GetSinglePassStatsKernelsData(const mvn_par
         kernel.params.arguments.clear();
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INPUT, 0});
         kernel.params.arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});
-        kd.internalBuffers.push_back(set_floats * groups * 2 * sizeof(float));
+        kd.internalBuffers.push_back(set_floats * groups * 3 * sizeof(float));
     }
     {
         auto jit = GetJitConstants(params, finalize);
         jit.AddConstant(MakeJitConstant("MVN_KERNEL_STATS_FINALIZE", 1));
         jit.AddConstant(MakeJitConstant("GROUPS", groups));
+        jit.AddConstant(MakeJitConstant("FINALIZE_PARTS", finalize_parts));
         auto entry_point = GetEntryPoint(stats_kernel_name, params.layerID, params, 1);
         auto& kernel = kd.kernels[1];
         FillCLKernelData(kernel, finalize, params.engineInfo, stats_kernel_name, CreateJit(stats_kernel_name, jit, entry_point),
@@ -323,8 +325,8 @@ KernelsData MVNKernel_b_fs_yx_fsv16::GetMultiStageKernelsData(const mvn_params& 
     if (!Validate(params)) {
         return {};
     }
-    // The stats kernel reduces 2 * fsv values per work-group in one pass over the local ids.
-    if (CanUseSinglePassStats(params) && SetDefaultForMulti(params).stage_1.lws[0] >= 2 * fsv) {
+    // The stats kernel reduces fsv accumulators per work-group in one pass over the local ids.
+    if (CanUseSinglePassStats(params) && SetDefaultForMulti(params).stage_1.lws[0] >= fsv) {
         return GetSinglePassStatsKernelsData(params);
     }
 
