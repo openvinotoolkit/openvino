@@ -123,7 +123,7 @@ jobs:
         uses: ./openvino/.github/actions/system_info
 
       - name: Configure build parallelism
-        # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+        # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
         run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
 
       - name: Setup ccache
@@ -227,14 +227,14 @@ jobs:
           source ${OPENVINO_BUILD_DIR}/dependencies/deactivate_conanbuild.sh
 
       - name: Cmake - Build
-        run: cmake --build ${OPENVINO_BUILD_DIR} --parallel ${CMAKE_BUILD_PARALLEL_LEVEL} -- --quiet
+        run: cmake --build ${OPENVINO_BUILD_DIR} -- --quiet
 
       - name: Show ccache stats
         if: ${{ !cancelled() }}
         run: ccache --show-stats --verbose
 
       - name: Cmake - Install
-        run: cmake --build ${OPENVINO_BUILD_DIR} --parallel ${CMAKE_BUILD_PARALLEL_LEVEL} --target install -- --quiet
+        run: cmake --build ${OPENVINO_BUILD_DIR} --target install -- --quiet
 
       - name: Build OpenVINO C++ samples
         run: |

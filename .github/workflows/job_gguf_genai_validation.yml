@@ -102,6 +102,11 @@ jobs:
           wheels-dir-path: ${{ env.INSTALL_DIR }}/wheels
           wheels-to-install: openvino
 
+      - name: Configure build parallelism
+        # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j.
+        # nproc honors OMP_NUM_THREADS, which limits the tests of this workflow, not the builds
+        run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(env -u OMP_NUM_THREADS nproc)" >> "$GITHUB_ENV"
+
       - name: Install acceptance dependencies
         run: |
           mkdir -p reports
@@ -111,7 +116,10 @@ jobs:
           python3 -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cpu
           python3 -m pip install -r "${PIP_CONSTRAINT}"
           python3 -m pip install pillow==12.3.0
-          python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir "${INSTALL_DIR}/wheels" "${GENAI_DIR}/thirdparty/openvino_tokenizers"
+          # The default build_args of openvino_tokenizers pass --parallel without a job count
+          python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir "${INSTALL_DIR}/wheels" \
+            --config-settings='override=cmake.build_args={"="=["--target","openvino_tokenizers"]}' \
+            "${GENAI_DIR}/thirdparty/openvino_tokenizers"
           python3 -m pip install --no-deps "${INSTALL_DIR}"/wheels/openvino_tokenizers-*.whl
           python3 - <<'PY' > "${INSTALL_DIR}/runtime-constraints.txt"
           import importlib.metadata as m
@@ -133,11 +141,7 @@ jobs:
             -DENABLE_PYTHON=ON -DENABLE_TESTS=OFF -DENABLE_SAMPLES=OFF -DENABLE_TOOLS=OFF \
             -DBUILD_TOKENIZERS=OFF -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=
-          # nproc honors OMP_NUM_THREADS, which limits the tests of this workflow, not the build;
-          # nested cmake --build (ExternalProject) does not inherit --parallel from the top-level build
-          CMAKE_BUILD_PARALLEL_LEVEL="$(env -u OMP_NUM_THREADS nproc)"
-          export CMAKE_BUILD_PARALLEL_LEVEL
-          cmake --build "${BUILD_DIR}" --target py_openvino_genai --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}"
+          cmake --build "${BUILD_DIR}" --target py_openvino_genai
           python3 - <<'PY'
           import os, shutil
           from pathlib import Path

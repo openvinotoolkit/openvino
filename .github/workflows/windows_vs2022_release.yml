@@ -185,7 +185,7 @@ jobs:
           if-no-files-found: 'warn'
 
       - name: Configure build parallelism
-        # Nested cmake --build (ExternalProject) does not inherit --parallel from the top-level build
+        # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
         run: '"CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV'
 
       # Test .bat scripts for samples building

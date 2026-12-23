@@ -179,11 +179,8 @@ jobs:
 
       - name: Build docs
         run: |
-          # Nested cmake --build (ExternalProject) does not inherit --parallel from the top-level build
-          CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
-          export CMAKE_BUILD_PARALLEL_LEVEL
           cmake -DCMAKE_BUILD_TYPE=Release -DENABLE_DOCS=ON -S ${OPENVINO_REPO} -B ${BUILD_DIR}
-          cmake --build ${BUILD_DIR} --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" --target sphinx_docs -- --quiet
+          CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" cmake --build ${BUILD_DIR} --target sphinx_docs -- --quiet
 
       - name: Cache documentation
         id: cache_sphinx_docs

@@ -189,7 +189,7 @@ jobs:
         run: ${SCCACHE_PATH} --zero-stats
 
       - name: Configure build parallelism
-        # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+        # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
         run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
 
       - name: Build LLVM and Graph Compiler
@@ -219,7 +219,7 @@ jobs:
             -DENABLE_STRICT_DEPENDENCIES=OFF \
             -DENABLE_SYSTEM_OPENCL=ON \
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
-          cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" -- --quiet
+          cmake --build "${BUILD_DIR}" -- --quiet
 
       - name: Show sccache stats (OpenVINO)
         run: ${SCCACHE_PATH} --show-stats

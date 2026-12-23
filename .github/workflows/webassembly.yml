@@ -130,7 +130,7 @@ jobs:
           submodules: 'recursive'
 
       - name: Configure build parallelism
-        # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+        # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
         run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
 
       - name: emcmake cmake - configure
@@ -147,7 +147,7 @@ jobs:
             -B ${OPENVINO_BUILD_DIR}
 
       - name: cmake --build - build
-        run: cmake --build ${OPENVINO_BUILD_DIR} --target hello_query_device --parallel ${CMAKE_BUILD_PARALLEL_LEVEL}
+        run: cmake --build ${OPENVINO_BUILD_DIR} --target hello_query_device
 
       - name: Show ccache stats
         run: ${SCCACHE_PATH} --show-stats

@@ -114,9 +114,9 @@ jobs:
           else
             CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)
           fi
-          # Nested cmake --build (ExternalProject) does not inherit --parallel from the top-level build
+          # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
           export CMAKE_BUILD_PARALLEL_LEVEL
-          build_args_override="override=cmake.build_args={\"=\"=[\"--parallel\",\"${CMAKE_BUILD_PARALLEL_LEVEL}\",\"--target\",\"openvino_tokenizers\"]}"
+          build_args_override="override=cmake.build_args={\"=\"=[\"--target\",\"openvino_tokenizers\"]}"
           # use OpenVINO wheel package only to build the extension
           python -m pip wheel -v --no-deps --wheel-dir ${EXTENSION_BUILD_DIR} --find-links ${INSTALL_WHEELS_DIR} \
             --config-settings="$build_args_override" .
@@ -134,9 +134,9 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: ${{ env.OPENVINO_TOKENIZERS_REPO }}
         run: |
-          # Nested cmake --build (ExternalProject) does not inherit --parallel from the top-level build
+          # Read by every cmake --build, nested ones included (e.g. ExternalProject), so do not pass --parallel or -j
           $env:CMAKE_BUILD_PARALLEL_LEVEL = $env:NUMBER_OF_PROCESSORS
-          $buildArgsOverride = 'override=cmake.build_args={"="=["--parallel","' + $env:CMAKE_BUILD_PARALLEL_LEVEL + '","--target","openvino_tokenizers"]}'
+          $buildArgsOverride = 'override=cmake.build_args={"="=["--target","openvino_tokenizers"]}'
           python3 -m pip wheel -v --no-deps --wheel-dir ${env:EXTENSION_BUILD_DIR} --find-links ${env:INSTALL_WHEELS_DIR} `
             --config-settings $buildArgsOverride .
         env:

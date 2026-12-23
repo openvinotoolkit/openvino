@@ -134,7 +134,7 @@ The `aks-linux-16-cores-32gb` group has machines with 16-core CPU and 32 GB of R
 These resources are suitable for using in parallel by the build tools in the `Build` job.
 
 Do not hard-code the number of parallel build jobs. Take it from the CPU count of the runner before the first build step,
-so that it follows the `runs-on` value and is also inherited by nested `cmake --build` calls (e.g. ExternalProjects):
+so that it follows the `runs-on` value:
 
 ```yaml
 # Linux
@@ -146,9 +146,9 @@ so that it follows the `runs-on` value and is also inherited by nested `cmake --
   run: '"CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV'
 ```
 
-Pass the value explicitly to every build, e.g. `cmake --build <dir> --parallel ${CMAKE_BUILD_PARALLEL_LEVEL}`.
-Never use `--parallel` or `-j` without a number: CMake then ignores `CMAKE_BUILD_PARALLEL_LEVEL`
-and runs `make -j`, which starts an unlimited number of jobs.
+`cmake --build` reads `CMAKE_BUILD_PARALLEL_LEVEL` on its own, also in nested builds (e.g. ExternalProjects),
+so do not add `--parallel` or `-j` to the build commands. A flag duplicates the variable and does not reach nested builds,
+and `--parallel` without a number makes CMake ignore the variable and run `make -j`, which starts an unlimited number of jobs.
 
 The `C++ unit tests` job in the [`ubuntu_22.yml`](./../../../../.github/workflows/ubuntu_22.yml) workflow uses the `aks-linux-4-cores-16gb` group:
 ```yaml
