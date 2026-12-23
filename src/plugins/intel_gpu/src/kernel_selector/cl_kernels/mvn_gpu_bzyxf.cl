@@ -26,7 +26,8 @@ inline void merge_stats(float* n, float* mean, float* m2, float nb, float mb, fl
         const float frac = nb / total;
         const float d = mb - *mean;
         *mean += d * frac;
-        *m2 += m2b + d * d * (*n) * frac;
+        // n * frac <= min(n, nb): scale before squaring so an outlier cannot overflow d * d * n.
+        *m2 += m2b + d * (d * ((*n) * frac));
         *n = total;
     }
 }
