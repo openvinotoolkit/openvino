@@ -1191,6 +1191,16 @@ Output<Node> flatten(ov::pass::NodeRegistry& rg, const Output<Node>& value, size
     return rg.make<v1::Reshape>(value, output_shape, true);
 }
 
+namespace {
+// Checks whether the values are positions found by NonZero, which are never negative.
+bool is_non_zero_result(Output<Node> value) {
+    while (ov::is_type_any_of<v0::Convert, v0::Squeeze, v1::Split>(value.get_node_shared_ptr())) {
+        value = value.get_node_shared_ptr()->input_value(0);
+    }
+    return ov::is_type<v3::NonZero>(value.get_node_shared_ptr());
+}
+}  // namespace
+
 bool index_tensor_on_list(ov::pass::NodeRegistry& rg,
                           const Output<Node>& data,
                           const ov::OutputVector& indices,
@@ -1341,9 +1351,10 @@ bool index_tensor_on_list(ov::pass::NodeRegistry& rg,
     auto flatten_input = flatten(rg, transposed_input, adv_idx_count);
     // The indexed axes are flattened into one axis, so a negative index of an inner axis would move to another position
     // of the outer axes. A negative index of the outermost axis stays correct, because Gather wraps it.
+    // Indices that cannot be negative are used as they are, because transformations such as FuseMOE match that graph.
     const auto get_non_negative_index = [&](size_t axis) -> Output<Node> {
         const auto index = rg.make<v0::Convert>(masked_indices[axis], element::i32);
-        if (axis == first_advanced_axis || is_masked_bool[axis]) {
+        if (axis == first_advanced_axis || is_non_zero_result(masked_indices[axis])) {
             return index;
         }
         if (const auto constant = ov::as_type_ptr<v0::Constant>(masked_indices[axis].get_node_shared_ptr())) {

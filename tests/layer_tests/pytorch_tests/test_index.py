@@ -251,6 +251,7 @@ class TestIndexNegativeNonTrailing(PytorchLayerTest):
         ((2, 4, 5, 3), (None, "i", "j")),
         ((4, 3, 5), ("i", None, "j")),
         ((2, 4, 3, 5), (None, "i", None, "j")),
+        ((4, 5, 4, 3), ("i", "j", "i")),
     ])
     @pytest.mark.parametrize("indices", [
         ([3, 1, 0], [4, 0, 2]),
@@ -312,3 +313,28 @@ class TestIndexMaskWithNegative(PytorchLayerTest):
                 return x[mask, j]
 
         self._test(Model(), "aten::index", ie_device, precision, ir_version, trace_model=True)
+
+
+class TestIndexNonZeroNonTrailing(PytorchLayerTest):
+    class Model(torch.nn.Module):
+        def forward(self, x, mask):
+            rows, columns = torch.where(mask)
+            return x[rows, columns]
+
+    def _prepare_input(self):
+        return (self.random.randn(4, 5, 3), self.random.random_bool(4, 5))
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_index_non_zero_non_trailing(self, ie_device, precision, ir_version):
+        self._test(self.Model(), "aten::index", ie_device, precision, ir_version, trace_model=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_index_non_zero_is_not_wrapped(self, ie_device, precision, ir_version):
+        # Positions found by NonZero are never negative. FuseMOE does not match if they are wrapped.
+        example = (torch.ones(4, 5, 3), torch.ones(4, 5, dtype=torch.bool))
+        converted = ov.convert_model(torch.jit.trace(self.Model(), example), example_input=example)
+        op_types = {op.get_type_name() for op in converted.get_ops()}
+        assert "NonZero" in op_types
+        assert not op_types & {"Less", "Select"}
