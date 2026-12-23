@@ -7,9 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -67,18 +65,6 @@ std::shared_ptr<ov::op::v0::Constant> make_u8_const(const ov::Shape& shape) {
 std::shared_ptr<ov::op::v0::Constant> reshape_const(const std::shared_ptr<ov::op::v0::Constant>& source,
                                                     const ov::Shape& shape) {
     return std::make_shared<ov::op::v0::Constant>(*source, shape);
-}
-
-bool wc_weights_enabled() {
-    const auto* env = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
-    if (!env) {
-        return true;
-    }
-    std::string value(env);
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return std::tolower(c);
-    });
-    return value.empty() || value == "1" || value == "true" || value == "yes";
 }
 
 ov::AnyMap npu_input_params() {
@@ -278,7 +264,7 @@ TEST_F(WeightsBankAliasTest, SharedViewStatisticsCountAvoidedAllocationsAcrossPa
     std::mutex log_mutex;
     std::vector<std::string> summaries;
     ov::util::set_log_callback([&](std::string_view message) {
-        if (message.find("[NPUW_WC_WEIGHTS]") != std::string_view::npos) {
+        if (message.find("[NPUW_WEIGHTS_BANK_NONCOHERENT]") != std::string_view::npos) {
             std::lock_guard<std::mutex> guard(log_mutex);
             summaries.emplace_back(message);
         }
@@ -693,14 +679,11 @@ TEST_F(WeightsBankAliasTest, CoherentViewUsesOwnerAllocationParamsForLaterHostRe
     EXPECT_EQ(m_bank->get(owner, "NPU").data(), m_bank->get(view, "NPU").data());
 }
 
-TEST_F(WeightsBankAliasTest, DisablingWriteCombinedIsReflectedInViewParams) {
-    if (wc_weights_enabled()) {
-        GTEST_SKIP() << "write-combined weights are enabled";
-    }
+TEST_F(WeightsBankAliasTest, CoherentViewRemainsCompatibleWithLaterHostRead) {
     const auto base = make_u8_const({4, 8});
     const auto reshaped = reshape_const(base, {2, 16});
-    const auto owner = m_bank->registerLT(LazyTensor(base), "NPU", npu_input_params());
-    const auto view = m_bank->registerLT(LazyTensor(reshaped), "NPU", npu_input_params());
+    const auto owner = m_bank->registerLT(LazyTensor(base), "NPU", {});
+    const auto view = m_bank->registerLT(LazyTensor(reshaped), "NPU", {});
     m_bank->evaluate_and_allocate();
     EXPECT_EQ(m_bank->registerLT(LazyTensor(reshaped), "NPU", {}), view);
     m_bank->evaluate_and_allocate();
@@ -709,9 +692,6 @@ TEST_F(WeightsBankAliasTest, DisablingWriteCombinedIsReflectedInViewParams) {
 }
 
 TEST_F(WeightsBankAliasTest, LateHostReadDoesNotReuseWriteCombinedViewOwner) {
-    if (!wc_weights_enabled()) {
-        GTEST_SKIP() << "write-combined weights are disabled";
-    }
     const auto base = make_u8_const({4, 8});
     const auto first = m_bank->registerLT(LazyTensor(base), "NPU", npu_input_params());
     m_bank->evaluate_and_allocate();
@@ -723,9 +703,6 @@ TEST_F(WeightsBankAliasTest, LateHostReadDoesNotReuseWriteCombinedViewOwner) {
 }
 
 TEST_F(WeightsBankAliasTest, LateHostReadOfWriteCombinedViewCopiesOwner) {
-    if (!wc_weights_enabled()) {
-        GTEST_SKIP() << "write-combined weights are disabled";
-    }
     const auto base = make_u8_const({4, 8});
     const LazyTensor reshaped(reshape_const(base, {2, 16}));
     const auto owner = m_bank->registerLT(LazyTensor(base), "NPU", npu_input_params());
@@ -741,9 +718,6 @@ TEST_F(WeightsBankAliasTest, LateHostReadOfWriteCombinedViewCopiesOwner) {
 }
 
 TEST_F(WeightsBankAliasTest, LateHostReadOfDetachedDuplicateCopiesOwner) {
-    if (!wc_weights_enabled()) {
-        GTEST_SKIP() << "write-combined weights are disabled";
-    }
     const LazyTensor tensor(make_u8_const({4, 8}));
     const auto first = m_bank->registerLT(tensor, "NPU", npu_input_params());
     m_bank->evaluate_and_allocate();

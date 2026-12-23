@@ -63,6 +63,9 @@ public:
 
     bool is_remote(int64_t uid) const;
 
+    // Record the first model's policy and warn when another model sharing the bank requests a different one.
+    void claim_noncoherent_policy(bool noncoherent);
+
     std::string get_name() const;
 
     struct Statistics {
@@ -121,6 +124,7 @@ private:
     std::shared_ptr<const ov::ICore> m_core = nullptr;
     std::string m_alloc_device;
     int64_t uid_count = 0;
+    std::optional<bool> m_noncoherent_policy;
     std::string m_bank_name;
     std::unordered_map<std::string, Statistics> m_statistics;
 };

@@ -418,3 +418,16 @@ INSTANTIATE_TEST_SUITE_P(Devices,
                          [](const ::testing::TestParamInfo<std::string>& info) {
                              return info.param;
                          });
+
+// A bank keeps the first allocation of every weight, so models that disagree on NPUW_WEIGHTS_BANK_NONCOHERENT
+// get a warning (either compile order) and the first policy is kept; models that agree share silently.
+TEST(WeightsBankNoncoherentPolicyTest, ConflictingPolicyWarnsAndKeepsFirst) {
+    for (const bool first : {true, false}) {
+        SCOPED_TRACE(first ? "YES then NO" : "NO then YES");
+        ov::npuw::weights::Bank bank(nullptr, "", "shared");
+        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));
+        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));   // same value: sharing is fine
+        EXPECT_NO_THROW(bank.claim_noncoherent_policy(!first));  // only a warning
+        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));   // the original policy is kept
+    }
+}

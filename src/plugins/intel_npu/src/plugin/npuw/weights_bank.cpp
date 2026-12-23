@@ -5,8 +5,6 @@
 #include "weights_bank.hpp"
 
 #include <algorithm>
-#include <cctype>
-#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -314,24 +312,6 @@ static void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
     stat.values["total_bytes"] += st.allocated_tensor.get_byte_size();
 }
 
-static bool wc_weights_requested() {
-    static const bool enabled = [] {
-        // OPENVINO_NPUW_WC_WEIGHTS=1 allocates NPU-only weights write-combined, i.e. not snooped by the NPU.
-        // Default value or absent is write-combined enabled (1).
-        const char* v = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
-        if (v == nullptr) {
-            // turn on by default
-            return true;
-        }
-        std::string wc_value(v);
-        std::transform(wc_value.begin(), wc_value.end(), wc_value.begin(), [](unsigned char c) {
-            return std::tolower(c);
-        });
-        return wc_value.empty() || wc_value == "1" || wc_value == "true" || wc_value == "yes";
-    }();
-    return enabled;
-}
-
 void Bank::evaluate_and_allocate() {
     std::unique_lock guard(m_mutex);
     std::vector<LazyTensor> to_detach;
@@ -460,13 +440,13 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         }
     }
 
+    // WC weights are requested per tensor via the tensor_type param (see NPUW_WEIGHTS_BANK_NONCOHERENT)
+    const bool use_wc = std::any_of(uids_to_allocated.begin(), uids_to_allocated.end(), [](const auto& t) {
+        return t.params.count(ov::intel_npu::tensor_type.name()) > 0;
+    });
     // Allocate memory sequentially - in order of UID
-    const bool use_wc = wc_weights_requested();
     RemoteCtxCacheMap remote_ctxs;
     for (auto&& allocated : uids_to_allocated) {
-        if (!use_wc) {
-            allocated.params.erase(ov::intel_npu::tensor_type.name());
-        }
         auto ctx = get_cached_remote_context(remote_ctxs, m_core, device, allocated.params);
         OPENVINO_ASSERT(ctx, "Failed to obtain weights allocation context for device ", device);
         // The main difference here in comparison to the CPU path is that
@@ -516,8 +496,20 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         stored.copy_from_uid.reset();
     }
     bind_views(device_bank, views, device);
-    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
-                                        << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
+    LOG_INFO("[NPUW_WEIGHTS_BANK_NONCOHERENT] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
+                                                      << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
+}
+
+void Bank::claim_noncoherent_policy(bool noncoherent) {
+    std::unique_lock guard(m_mutex);
+    if (!m_noncoherent_policy.has_value()) {
+        m_noncoherent_policy = noncoherent;
+    } else if (*m_noncoherent_policy != noncoherent) {
+        LOG_WARN("Weights bank '" << m_bank_name << "' is already used by a model with NPUW_WEIGHTS_BANK_NONCOHERENT="
+                                  << (*m_noncoherent_policy ? "YES" : "NO") << ", but a model sharing it sets "
+                                  << (noncoherent ? "YES" : "NO")
+                                  << ". Existing allocations retain their memory type.");
+    }
 }
 
 bool Bank::is_remote(int64_t uid) const {
