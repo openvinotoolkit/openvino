@@ -120,3 +120,21 @@ class TestGcd(PytorchLayerTest):
             use_convert_model=True,
             trace_model=True
         )
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("dtype", [np.int32, np.int64])
+    @pytest.mark.parametrize("shape", [(6,), (3, 4), (2, 3, 4)])
+    def test_gcd_tensor_signs_and_ranks(self, dtype, shape, ie_device, precision, ir_version):
+        self.input_data = (
+            self.random.randint(-50, 50, shape, dtype=dtype),
+            self.random.randint(-50, 50, shape, dtype=dtype),
+        )
+        self._test(
+            *self.create_model_tensor_input(),
+            ie_device,
+            precision,
+            ir_version,
+            use_convert_model=True,
+            trace_model=True,
+        )
