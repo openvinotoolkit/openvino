@@ -16,11 +16,37 @@
 #include "orc.hpp"
 #include "serialization.hpp"
 #include "util.hpp"
+#include "weight_sharing_tensor_view.hpp"
 
 using ov::npuw::weights::TransformationWeightContextIDMapper;
 using ov::npuw::weights::WeightSharingContextAccessor;
 
 namespace {
+// A buffer over exactly the memory of the shared weight described by `weight_ctx` (the context of one weight, see
+// LazyTensor::get_weight_sharing_ctx()). The buffer owns the source of the weight.
+ov::weight_sharing::WeightBuffer shared_weight_buffer(const ov::weight_sharing::Context& weight_ctx) {
+    NPUW_ASSERT(weight_ctx.m_weight_registry.size() == 1u &&
+                weight_ctx.m_weight_registry.begin()->second.size() == 1u &&
+                "The context of one shared weight is expected");
+    const auto& [source_id, weight_metas] = *weight_ctx.m_weight_registry.begin();
+    const auto& weight_meta = weight_metas.begin()->second;
+    // A runtime source (a copy) or a cache source (a mapped weights file)
+    for (const auto* sources : {&weight_ctx.m_runtime_sources, &weight_ctx.m_cache_sources}) {
+        if (const auto it = sources->find(source_id); it != sources->end()) {
+            auto source = it->second.m_weights.lock();
+            NPUW_ASSERT(source && "The source of a shared weight has been released");
+            NPUW_ASSERT(weight_meta.m_offset <= source->size() &&
+                        weight_meta.m_size <= source->size() - weight_meta.m_offset &&
+                        "A shared weight is out of its source");
+            return std::make_shared<ov::SharedBuffer<ov::weight_sharing::WeightBuffer>>(
+                source->data_as<char>() + weight_meta.m_offset,
+                weight_meta.m_size,
+                source);
+        }
+    }
+    OPENVINO_THROW("The source of a shared weight is not registered in its context");
+}
+
 /* TODO CVS-199040:
  * Proper implementation of ov::IBufferDescriptor for ov::Tensor.
  * Once that implemented, the entire struct can be removed
@@ -99,8 +125,12 @@ ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext>
     const auto& type = meta.type;
     const auto& shape = meta.shape;
     if (!remote_ctx) {
-        return staging_buffer_ptr ? ov::Tensor(type, shape, staging_buffer_ptr->data_as<char>())
-                                  : ov::Tensor(type, shape);
+        if (!staging_buffer_ptr) {
+            return ov::Tensor(type, shape);
+        }
+        // The tensor keeps the staging buffer alive: e.g. the view of a shared weight owns its source
+        auto view = ov::make_tensor(type, shape, staging_buffer_ptr->data_as<char>());
+        return ov::make_tensor(ov::SoPtr<ov::ITensor>{view, staging_buffer_ptr});
     }
 
     const auto& device = remote_ctx->get_device_name();
@@ -264,13 +294,27 @@ ov::weight_sharing::WeightBuffer ov::npuw::weights::WeightSharingContextAccessor
     UID_Type transformation_uid,
     const element::Type& type,
     const ov::Shape& shape,
-    const std::string& device) {
+    const std::string& device,
+    const std::shared_ptr<ov::weight_sharing::Context>& weight_ctx) {
+    auto size = ov::util::get_memory_size_safe(type, shape);
+    OPENVINO_ASSERT(size.has_value(), "LazyTensor size overflow, uid: ", transformation_uid, " device: ", device);
+
+    if (weight_ctx) {
+        // A shared weight is not allocated nor copied: the bank tensor views the shared weight itself. As for the
+        // device path, the uid is mapped to the IDs of the shared weight, so the bank serializes it as its own tensor
+        // (without a context of the accessor: not registered, the buffer is returned all the same).
+        auto weight_buffer = shared_weight_buffer(*weight_ctx);
+        NPUW_ASSERT(weight_buffer->size() == *size && "A shared weight does not match the bank tensor");
+        register_external_shared_weight(transformation_uid,
+                                        device,
+                                        ov::Tensor(type, shape, weight_buffer->data()),
+                                        *weight_ctx);
+        return weight_buffer;
+    }
+
     if (!m_context) {
         return {};
     }
-
-    auto size = ov::util::get_memory_size_safe(type, shape);
-    OPENVINO_ASSERT(size.has_value(), "LazyTensor size overflow, uid: ", transformation_uid, " device: ", device);
 
     auto [existing, context_ids] = ids_mapper.get_or_create_ov_context_ids(transformation_uid);
     const auto [source_id, constant_id] = context_ids;
@@ -299,11 +343,27 @@ ov::weight_sharing::WeightBuffer ov::npuw::weights::WeightSharingContextAccessor
 }
 
 ov::weight_sharing::WeightBuffer
-ov::npuw::weights::WeightSharingContextAccessor::register_tensor_as_shared_weight_source(UID_Type transformation_uid,
-                                                                                         const std::string& device,
-                                                                                         const ov::Tensor& tensor) {
+ov::npuw::weights::WeightSharingContextAccessor::register_tensor_as_shared_weight_source(
+    UID_Type transformation_uid,
+    const std::string& device,
+    const ov::Tensor& tensor,
+    const std::shared_ptr<ov::weight_sharing::Context>& weight_ctx) {
     if (!m_context) {
         return {};
+    }
+
+    const auto tensor_impl = ov::get_tensor_impl(tensor);
+    if (has_device_tensor(tensor_impl)) {
+        // The imported shared weight holds the data and owns its source: nothing to copy. As on the CPU path, the uid
+        // is mapped to the IDs of the shared weight, so the bank serializes it as its own tensor, from the shared view
+        // of the WeightSharingTensorView (the remote tensor has no host access).
+        NPUW_ASSERT(weight_ctx && "An imported weight must be a shared weight");
+        const auto view = as_weight_sharing_tensor_view(tensor_impl);
+        register_external_shared_weight(transformation_uid,
+                                        device,
+                                        ov::make_tensor(view->get_shared_view()),
+                                        *weight_ctx);
+        return shared_weight_buffer(*weight_ctx);
     }
 
     auto [existing, context_ids] = ids_mapper.get_or_create_ov_context_ids(transformation_uid);
@@ -402,7 +462,7 @@ ov::npuw::weights::WeightSharingContextAccessor::merge_shared_weight_context(
     return {source_id, constant_id};
 }
 
-void ov::npuw::weights::WeightSharingContextAccessor::register_shared_weight(
+void ov::npuw::weights::WeightSharingContextAccessor::register_external_shared_weight(
     UID_Type transformation_uid,
     const std::string& device,
     const ov::Tensor& view,
@@ -423,7 +483,7 @@ void ov::npuw::weights::WeightSharingContextAccessor::register_shared_weight(
     m_transformed_weights_per_device[device].emplace(
         transformation_uid,
         ov::op::v0::Constant(view.get_element_type(), view.get_shape(), non_owning_buffer));
-    LOG_DEBUG("WeightSharingContextAccessor::register_shared_weight - uid: "
+    LOG_DEBUG("WeightSharingContextAccessor::register_external_shared_weight - uid: "
               << transformation_uid << ", device: " << device << ", source id: " << context_ids.first
               << ", constant id: " << context_ids.second);
 }
@@ -437,7 +497,8 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
     }
     // NPUW serializes the device at first then stores tensor UID within each device section by the incremental order.
     // The bank tensors are the uids registered per device: the tensors allocated by the bank (source_id = uid + 1,
-    // constant_id = 0) and the views of shared weights (register_shared_weight(): the IDs of the shared weight).
+    // constant_id = 0) and the views of shared weights (register_external_shared_weight(): the IDs of the shared
+    // weight).
     // TODO/REVIEW: the context may hold more weights than the bank uses (e.g. a context given by the caller or shared
     // by several banks): only the bank tensors are serialized.
     std::map<std::string, std::set<UID_Type>> uids_per_device;

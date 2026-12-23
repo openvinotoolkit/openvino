@@ -22,7 +22,8 @@ namespace transformations {
  * a string describing the shared device contexts.
  * @param model Model whose constants may be moved to shared sources.
  * @param shared_weight_property Property describing the shared device contexts; an empty property disables sharing.
- * @return The allocated shared source buffers and a context registering their constants.
+ * @return The allocated shared source buffers, a context registering their constants and the statistics of the
+ *         assignment (empty if sharing is disabled).
  */
 SharedWeightsResult assign_shared_weight_to_model_if_possible(const std::shared_ptr<ov::Model>& model,
                                                               const ov::Any& shared_weight_property);

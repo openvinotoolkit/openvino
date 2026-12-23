@@ -87,10 +87,21 @@ public:
     WeightSharingContextAccessor(const std::shared_ptr<ov::weight_sharing::Context>& context) : m_context(context) {}
 
     bool has_transformation_buffer(UID_Type transformation_uid);
-    ov::weight_sharing::WeightBuffer request_shared_weight_source_buffer(UID_Type transformation_uid,
-                                                                         const element::Type& type,
-                                                                         const ov::Shape& shape,
-                                                                         const std::string& device);
+    /* Returns the buffer of the bank tensor `transformation_uid` on `device`: a new source registered in the context
+     * of the accessor (or the one registered before), to be filled by the caller.
+     *
+     * TODO/REVIEW
+     * A shared weight (`weight_ctx`, the context of the weight: LazyTensor::get_weight_sharing_ctx()) is not
+     * allocated: it is registered as the shared weight itself (register_external_shared_weight()) and the returned
+     * buffer views its memory (owning its source), also without a context of the accessor. It already holds the data:
+     * nothing to copy into it.
+     */
+    ov::weight_sharing::WeightBuffer request_shared_weight_source_buffer(
+        UID_Type transformation_uid,
+        const element::Type& type,
+        const ov::Shape& shape,
+        const std::string& device,
+        const std::shared_ptr<ov::weight_sharing::Context>& weight_ctx = nullptr);
 
     /* TODO CVS-199039, CVS-199076
      * Extracts the tensor data and transforms it into a weight source buffer to register it as a shared weight source.
@@ -100,10 +111,18 @@ public:
      *
      * Once the issues are addressed, the workflow can be updated to create the shared buffer first and then register it
      * and the method register_tensor_as_shared_weight_source can be removed.
+     *
+     * TODO/REVIEW
+     * A shared weight imported into the device (a WeightSharingTensorView with a device tensor, see
+     * RemoteTensorAllocation) is not copied: it is registered as the shared weight itself
+     * (register_external_shared_weight() with its shared view and `weight_ctx`, the context of the weight:
+     * LazyTensor::get_weight_sharing_ctx()), and a buffer viewing the shared weight (owning its source) is returned.
      */
-    ov::weight_sharing::WeightBuffer register_tensor_as_shared_weight_source(UID_Type transformation_uid,
-                                                                             const std::string& device,
-                                                                             const ov::Tensor& tensor);
+    ov::weight_sharing::WeightBuffer register_tensor_as_shared_weight_source(
+        UID_Type transformation_uid,
+        const std::string& device,
+        const ov::Tensor& tensor,
+        const std::shared_ptr<ov::weight_sharing::Context>& weight_ctx = nullptr);
 
     /* TODO/REVIEW
      * Merges the context of one shared weight (LazyTensor::get_weight_sharing_ctx()) into the context of the
@@ -113,17 +132,6 @@ public:
      */
     TransformationWeightContextIDMapper::WSContextIDs merge_shared_weight_context(
         const ov::weight_sharing::Context& weight_ctx);
-
-    /* TODO/REVIEW
-     * Registers a view of a shared weight as the bank tensor `transformation_uid` on `device`: merges the weight
-     * context (merge_shared_weight_context()), maps the uid to the (source_id, constant_id) of the weight in
-     * ids_mapper and remembers the type and shape of the view, so that the bank serializes the weight as its own.
-     * Limitation: the import restores such a weight as an ordinary bank copy, the sharing is lost after the import.
-     */
-    void register_shared_weight(UID_Type transformation_uid,
-                                const std::string& device,
-                                const ov::Tensor& view,
-                                const ov::weight_sharing::Context& weight_ctx);
 
     bool serialize_native_format(ov::npuw::orc::Stream& stream);
     std::set<UID_Type> consume_from(ov::npuw::orc::Stream& stream, const ov::ICore& core);
@@ -148,6 +156,17 @@ private:
 
     void register_shared_weight_source_for_weight(ov::weight_sharing::WeightBuffer source_buffer,
                                                   const std::string& device);
+    /* TODO/REVIEW
+     * Registers a view of a shared weight as the bank tensor `transformation_uid` on `device`: merges the weight
+     * context (merge_shared_weight_context()), maps the uid to the (source_id, constant_id) of the weight in
+     * ids_mapper and remembers the type and shape of the view, so that the bank serializes the weight as its own.
+     * Limitation: the import restores such a weight as an ordinary bank copy, the sharing is lost after the import.
+     */
+    void register_external_shared_weight(UID_Type transformation_uid,
+                                         const std::string& device,
+                                         const ov::Tensor& view,
+                                         const ov::weight_sharing::Context& weight_ctx);
+
     void register_transformed_constant(std::shared_ptr<ov::AlignedBuffer> transformation_buffer,
                                        UID_Type transformation_uid,
                                        const std::string& device,

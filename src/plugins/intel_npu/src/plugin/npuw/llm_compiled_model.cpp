@@ -909,6 +909,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         shared_weights =
             ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(model, *shared_weights_opt);
         m_shared_weights_context = shared_weights.context;
+        LOG_INFO("Shared weights statistics:\n" << shared_weights.statistics.to_string());
     }
 
     LOG_DEBUG("Creating kvcache model as clone of passed one.");
