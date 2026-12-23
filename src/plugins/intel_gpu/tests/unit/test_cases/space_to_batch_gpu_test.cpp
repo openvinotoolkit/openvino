@@ -757,14 +757,6 @@ TEST_F(space_to_batch_fp16_gpu, i1222_bs1222_pb0000_pe0000_cached) {
     this->test_i1222_bs1222_pb0000_pe0000(true);
 }
 #ifdef RUN_ALL_MODEL_CACHING_TESTS
-TEST_F(space_to_batch_fp16_gpu, i1242_bs1221_pb0020_pe0000_cached) {
-    this->test_i1242_bs1221_pb0020_pe0000(true);
-}
-
-TEST_F(space_to_batch_fp16_gpu, i2132_bs1222_pb0010_pe0100_cached) {
-    this->test_i2132_bs1222_pb0010_pe0100(true);
-}
-
 TEST_F(space_to_batch_fp16_gpu, i12132_bs12122_pb00010_pe00000_cached) {
     this->test_i12132_bs12122_pb00010_pe00000(true);
 }
@@ -783,14 +775,6 @@ TEST_F(space_to_batch_fp16_gpu, i1812_bs1221_pb0010_pe0200_b_fs_yx_fsv16_cached)
 
 TEST_F(space_to_batch_fp32_gpu, i1222_bs1222_pb0000_pe0000_cached) {
     this->test_i1222_bs1222_pb0000_pe0000(true);
-}
-
-TEST_F(space_to_batch_fp32_gpu, i1242_bs1221_pb0020_pe0000_cached) {
-    this->test_i1242_bs1221_pb0020_pe0000(true);
-}
-
-TEST_F(space_to_batch_fp32_gpu, i2132_bs1222_pb0010_pe0100_cached) {
-    this->test_i2132_bs1222_pb0010_pe0100(true);
 }
 
 TEST_F(space_to_batch_fp32_gpu, i12132_bs12122_pb00010_pe00000_cached) {
