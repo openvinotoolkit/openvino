@@ -15,15 +15,15 @@
 
 namespace intel_npu {
 
-class ZeroInitStructsHolder;
+class IContext;
 class ZeroMem;
 
 /**
  * @brief Per-context registry of tracked Level Zero memory objects.
  * @details Stores weak references to imported and allocated ZeroMem instances together with the synchronization
  * primitives used to serialize pool updates and coordinate pool entry removal with re-import attempts.
- * The pool is owned by ZeroInitStructsHolder to make it global for a given Level Zero context, while memory
- * allocation/import/look-up is intentionally mediated by zero_mem helper APIs.
+ * The pool is owned by the context, so it is global for a given Level Zero context. Only ZeroContext can allocate or
+ * import memory through it, everybody else must use IContext.
  */
 struct ZeroMemPool {
     void clear() {
@@ -42,58 +42,45 @@ struct ZeroMemPool {
     std::mutex mem_pool_mutex;
     // Coordinates custom deleters with standard-allocation import paths.
     std::mutex mem_pool_deleter_mutex;
+
+private:
+    friend class ZeroContext;
+
+    // The operations behind the memory allocations of IContext, see icontext.hpp for their description. They either
+    // allocate or import memory in the level zero context, and add an entry into this pool for the tracking ID that
+    // corresponds to that allocation. The returned memory keeps the context alive, this pool must be owned by that
+    // context.
+    std::shared_ptr<ZeroMem> allocate_memory(const std::shared_ptr<IContext>& context,
+                                             const size_t bytes,
+                                             const size_t alignment,
+                                             const bool is_input,
+                                             const AllocationInfo& info);
+
+    std::shared_ptr<ZeroMem> import_shared_memory(const std::shared_ptr<IContext>& context,
+                                                  const bool is_import_supported,
+                                                  const void* data,
+                                                  const size_t bytes,
+                                                  const AllocationInfo& info);
+
+    std::shared_ptr<ZeroMem> import_standard_allocation_memory(const std::shared_ptr<IContext>& context,
+                                                               const bool is_import_supported,
+                                                               const void* data,
+                                                               const size_t bytes,
+                                                               const bool is_input,
+                                                               const AllocationInfo& info);
+
+    // Imports a standard allocation which is not yet known by the level zero context, the caller must hold
+    // mem_pool_mutex
+    std::shared_ptr<ZeroMem> import_standard_allocation(const std::shared_ptr<IContext>& context,
+                                                        const bool is_import_supported,
+                                                        const void* data,
+                                                        const size_t bytes,
+                                                        const bool is_input,
+                                                        const AllocationInfo& info);
+
+    void update_pool(const std::shared_ptr<ZeroMem>& zero_memory);
+
+    void delete_pool_entry(ZeroMem* zero_memory);
 };
 
-/**
- * @details Provides helpers to either allocate or import memory in the level zero context. Such method will also add an
- * entry into the pool for the tracking ID that corresponds to that allocation. Provides a helper to check if a given
- * memory range was previously allocated or imported.
- */
-namespace zero_mem {
-
-/**
- * @brief Returns a new memory region allocated in the level zero context and adds it to the pool.
- * @param init_structs Holder for the level zero structures.
- * @param bytes Size in bytes of the memory that must be allocated.
- * @param alignment Alignment needed for the memory; it must be a multiple of the standard page size.
- * @param is_input Memory is used only as input or not.
- * @param info What the memory is used for and its optional name, only reported in the logs.
- */
-std::shared_ptr<ZeroMem> allocate_memory(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
-                                         const size_t bytes,
-                                         const size_t alignment,
-                                         const bool is_input = false,
-                                         const AllocationInfo& info = {});
-
-/**
- * @brief Returns an imported shared(CMX-DMA in case of Linux, NT handle in case of Windows) memory in the level
- * zero and adds it to the pool.
- * @param init_structs Holder for the level zero structures.
- * @param data Memory to be imported.
- * @param bytes Size in bytes of the memory that must be allocated.
- * @param info What the memory is used for and its optional name, only reported in the logs.
- */
-std::shared_ptr<ZeroMem> import_shared_memory(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
-                                              const void* data,
-                                              const size_t bytes,
-                                              const AllocationInfo& info = {});
-
-/**
- * @brief Performs a look-up in the pool to check if the entire range given by [data, data + bytes] was previously
- * allocated or imported. Returns a reference to the ZeroMem object stored in the pool in case the check is
- * successful, or tries to import memory in the level zero context, adds it to the pool, and returns it.
- * @param init_structs Holder for the level zero structures.
- * @param data User memory to be checked.
- * @param bytes Size in bytes of the memory.
- * @param is_input Memory is used only as input or not.
- * @param info What the memory is used for and its optional name, only reported in the logs. It is ignored when the
- * memory is already in the pool, the existing memory is returned with the purpose and the name it was created with.
- */
-std::shared_ptr<ZeroMem> import_standard_allocation_memory(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
-                                                           const void* data,
-                                                           const size_t bytes,
-                                                           const bool is_input = false,
-                                                           const AllocationInfo& info = {});
-
-}  // namespace zero_mem
 }  // namespace intel_npu

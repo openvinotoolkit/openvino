@@ -93,6 +93,7 @@ private:
 
     std::shared_ptr<ov::IRemoteContext> _context;
     std::shared_ptr<ZeroInitStructsHolder> _init_structs;
+    std::shared_ptr<IContext> _zero_context;
 
     ov::element::Type _element_type;
     ov::Shape _shape;
