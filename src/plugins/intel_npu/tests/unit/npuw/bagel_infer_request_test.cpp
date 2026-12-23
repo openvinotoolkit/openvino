@@ -162,7 +162,10 @@ public:
         return {};
     }
     std::vector<ov::ProfilingInfo> get_profiling_info() const override {
-        return {};
+        ov::ProfilingInfo info;
+        info.status = ov::ProfilingInfo::Status::EXECUTED;
+        info.node_name = "variant_" + std::to_string(m_variant);
+        return {info};
     }
 
 private:
@@ -794,6 +797,55 @@ TEST(BagelPerShapeInferRequestTest, ResolutionSweepReleasesUnusedVariants) {
     request->infer();
     EXPECT_EQ(created.size(), resolutions.size());
     EXPECT_EQ(live_count(), max_retained);
+}
+
+TEST_F(BagelInferRequestTest, ForwardsProfilingInfoFromMostRecentVariant) {
+    EXPECT_TRUE(m_request->get_profiling_info().empty());
+
+    run(make_lm_inputs(2, 3, 0));
+    auto prof = m_request->get_profiling_info();
+    ASSERT_EQ(prof.size(), 1u);
+    EXPECT_EQ(prof[0].node_name, "variant_0");
+
+    run(make_lm_inputs(5, 3, 0));
+    prof = m_request->get_profiling_info();
+    ASSERT_EQ(prof.size(), 1u);
+    EXPECT_EQ(prof[0].node_name, "variant_1");
+}
+
+TEST(BagelPerShapeInferRequestTest, ForwardsProfilingInfoFromMostRecentVariant) {
+    const auto dyn = ov::Dimension::dynamic();
+    auto param = make_param("pixels", ov::element::f32, {1, 3, dyn, dyn});
+    auto out_op = std::make_shared<ov::op::v1::Add>(param, make_constant<float>(ov::element::f32, {1}, {0.0f}));
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{make_result(out_op, "features")},
+                                             ov::ParameterVector{param},
+                                             "bagel_vision");
+
+    auto record = std::make_shared<VariantCalls>();
+    auto compiled = std::make_shared<ov::npuw::BagelCompiledModel>(
+        model,
+        std::make_shared<NullPlugin>(),
+        ov::AnyMap{},
+        [record](const std::shared_ptr<ov::Model>& m,
+                 const std::shared_ptr<const ov::IPlugin>& plugin,
+                 const ov::AnyMap&) -> std::shared_ptr<ov::ICompiledModel> {
+            return std::make_shared<FakeSubCompiledModel>(m, plugin, record);
+        });
+    auto request = compiled->create_infer_request();
+    EXPECT_TRUE(request->get_profiling_info().empty());
+
+    const auto in_port = compiled->inputs().front();
+    request->set_tensor(in_port, make_tensor_of<float>({1, 3, 2, 2}, ramp<float>(12, 1.f)));
+    request->infer();
+    auto prof = request->get_profiling_info();
+    ASSERT_EQ(prof.size(), 1u);
+    EXPECT_EQ(prof[0].node_name, "variant_0");
+
+    request->set_tensor(in_port, make_tensor_of<float>({1, 3, 2, 3}, ramp<float>(18, 1.f)));
+    request->infer();
+    prof = request->get_profiling_info();
+    ASSERT_EQ(prof.size(), 1u);
+    EXPECT_EQ(prof[0].node_name, "variant_1");
 }
 
 }  // namespace

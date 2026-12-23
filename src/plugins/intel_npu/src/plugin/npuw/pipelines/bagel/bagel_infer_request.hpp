@@ -26,9 +26,7 @@ public:
     ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override;
     void set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) override;
     void check_tensors() const override {}
-    std::vector<ov::ProfilingInfo> get_profiling_info() const override {
-        return {};
-    }
+    std::vector<ov::ProfilingInfo> get_profiling_info() const override;
     std::vector<ov::SoPtr<ov::IVariableState>> query_state() const override {
         return {};
     }

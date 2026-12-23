@@ -224,6 +224,7 @@ void ov::npuw::BagelInferRequest::infer_per_shape() {
         variant.request->set_tensor(variant.inputs[i], ov::ISyncInferRequest::get_tensor(inputs[i]));
     }
     variant.request->infer();
+    m_last = &variant;
     const auto& outputs = m_compiled_model->outputs();
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         // Copy into the outer tensor so buffers installed with set_tensor() and handles already handed out
@@ -536,4 +537,8 @@ ov::SoPtr<ov::ITensor> ov::npuw::BagelInferRequest::get_tensor(const ov::Output<
         }
     }
     return ov::ISyncInferRequest::get_tensor(port);
+}
+
+std::vector<ov::ProfilingInfo> ov::npuw::BagelInferRequest::get_profiling_info() const {
+    return m_last ? m_last->request->get_profiling_info() : std::vector<ov::ProfilingInfo>{};
 }
