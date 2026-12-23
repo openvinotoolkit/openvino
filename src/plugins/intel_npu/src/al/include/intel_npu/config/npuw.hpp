@@ -45,6 +45,19 @@ void registerNPUWLLMOptions(OptionsDesc& desc);
 void registerNPUWKokoroOptions(OptionsDesc& desc);
 void registerNPUWBagelOptions(OptionsDesc& desc);
 
+// Environment variables that mirror NPUW options. They are applied by Config::parseEnvVars() and an explicitly set
+// property takes precedence over them. Options not listed here have no environment variable.
+// Boolean values are parsed by the common option parser: YES/TRUE/ON/1 and NO/FALSE/OFF/0 (case-insensitive). Any other
+// value is ignored with a warning and the option keeps its default. OPENVINO_NPUW_WC_WEIGHTS used to treat every value
+// except empty/1/true/yes as "off", so e.g. "on" now enables the option and an unrecognised value no longer disables
+// it.
+inline std::string_view npuwEnvVar(std::string_view key) {
+    if (key == "NPUW_WEIGHTS_BANK_NONCOHERENT") {
+        return "OPENVINO_NPUW_WC_WEIGHTS";
+    }
+    return "";
+}
+
 #define DEFINE_NPUW_SIMPLE_OPT(Name, Type, DefaultValue, KeyLiteral) \
     struct Name final : OptionBase<Name, Type> {                     \
         static std::string_view key() {                              \
@@ -57,6 +70,10 @@ void registerNPUWBagelOptions(OptionsDesc& desc);
                                                                      \
         static OptionMode mode() {                                   \
             return OptionMode::RunTime;                              \
+        }                                                            \
+                                                                     \
+        static std::string_view envVar() {                           \
+            return npuwEnvVar(KeyLiteral);                           \
         }                                                            \
     };
 
