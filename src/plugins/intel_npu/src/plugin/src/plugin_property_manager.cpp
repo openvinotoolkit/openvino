@@ -936,9 +936,8 @@ void PluginPropertyManager::registerProperties() {
             return _compilerAdapterFactory->getCompiler(compilerType, deviceProperties);
         }
 
-        // Only the compiler-in-plugin compiles without a device
-        compilerType = ov::intel_npu::CompilerType::PLUGIN;
         return _compilerAdapterFactory->getCompilerForPlatform(
+            compilerType,
             utils::getOfflinePlatform(getPlatformOrDefault(arguments), getDeviceIdOrDefault(arguments)));
     };
 

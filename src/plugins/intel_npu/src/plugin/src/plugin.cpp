@@ -52,14 +52,7 @@ std::unique_ptr<ICompilerAdapter> create_compiler(const CompilerAdapterFactory& 
         return factory.getCompiler(compilerType, deviceProperties);
     }
 
-    // Only the compiler-in-plugin compiles without a device
-    OPENVINO_ASSERT(compilerType != ov::intel_npu::CompilerType::DRIVER,
-                    "The driver compiler can only compile for the NPU device present in the system, not for the "
-                    "platform \"",
-                    compilationPlatform,
-                    "\". Use the compiler-in-plugin for offline compilation.");
-    compilerType = ov::intel_npu::CompilerType::PLUGIN;
-    return factory.getCompilerForPlatform(compilationPlatform);
+    return factory.getCompilerForPlatform(compilerType, compilationPlatform);
 }
 
 /**

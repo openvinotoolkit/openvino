@@ -68,16 +68,19 @@ public:
         const std::optional<IDevice::DeviceProperties>& deviceProperties) const;
 
     /**
-     * @brief Creates the compiler-in-plugin for a platform, with no device data.
+     * @brief Creates the compiler-in-plugin for a platform, with no device data, and writes the resolved type back to
+     * `compilerType`.
      *
-     * Only the compiler-in-plugin can compile without a device; the caller is responsible for not requesting another
-     * compiler type. The platform reaches the compiler through the compilation config, not through this call.
+     * Only the compiler-in-plugin can compile without a device: DRIVER is rejected, and PREFER_PLUGIN resolves to
+     * PLUGIN. The platform reaches the compiler through the compilation config, not through this call.
      *
+     * @param[in,out] compilerType The requested compiler type on input; PLUGIN on output.
      * @param platform The compilation target platform. May be empty.
      * @return The compiler adapter. Never null.
-     * @throws ov::Exception if the compiler-in-plugin cannot be created.
+     * @throws ov::Exception if `compilerType` is DRIVER or invalid, or if the compiler-in-plugin cannot be created.
      */
-    std::unique_ptr<ICompilerAdapter> getCompilerForPlatform(std::string_view platform) const;
+    std::unique_ptr<ICompilerAdapter> getCompilerForPlatform(ov::intel_npu::CompilerType& compilerType,
+                                                             std::string_view platform) const;
 
     /** @brief Returns the shared compiler option cache, or null if caching is disabled. */
     std::shared_ptr<OptionSupportCache> getOptionSupportCache() const {

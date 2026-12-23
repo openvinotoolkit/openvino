@@ -107,10 +107,18 @@ std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompiler(
     OPENVINO_THROW("Invalid NPU_COMPILER_TYPE");
 }
 
-std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompilerForPlatform(std::string_view platform) const {
+std::unique_ptr<ICompilerAdapter> CompilerAdapterFactory::getCompilerForPlatform(
+    ov::intel_npu::CompilerType& compilerType,
+    std::string_view platform) const {
+    // Only the compiler-in-plugin compiles without a device
+    if (compilerType == ov::intel_npu::CompilerType::DRIVER) {
+        OPENVINO_THROW("The driver compiler can only compile for the NPU device present in the system, not for the "
+                       "platform \"",
+                       platform,
+                       "\". Use the compiler-in-plugin for offline compilation.");
+    }
     Logger::global().debug("Creating the compiler-in-plugin without device data, for platform \"%s\"",
                            std::string(platform).c_str());
-    auto compilerType = ov::intel_npu::CompilerType::PLUGIN;
     return getCompiler(compilerType, std::nullopt);
 }
 

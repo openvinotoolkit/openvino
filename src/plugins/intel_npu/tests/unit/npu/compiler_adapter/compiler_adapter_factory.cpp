@@ -169,7 +169,9 @@ TEST(CompilerAdapterFactoryTests, GetCompilerForPlatformLoadsFunctionsOnceAndCre
     std::size_t providerCalls = 0;
     const CompilerAdapterFactory factory({}, vcl_provider::counted(providerCalls, fake.provider()));
 
-    EXPECT_NE(factory.getCompilerForPlatform(kPlatform), nullptr);
+    auto type = CompilerType::PLUGIN;
+    EXPECT_NE(factory.getCompilerForPlatform(type, kPlatform), nullptr);
+    EXPECT_EQ(type, CompilerType::PLUGIN);
     EXPECT_EQ(providerCalls, 1u);
     EXPECT_EQ(fake.callCount(fake_vcl::kCompilerCreate), 1u);
 }
@@ -177,7 +179,8 @@ TEST(CompilerAdapterFactoryTests, GetCompilerForPlatformLoadsFunctionsOnceAndCre
 TEST(CompilerAdapterFactoryTests, GetCompilerForPlatformWhenProviderFailsThrows) {
     const CompilerAdapterFactory factory({}, vcl_provider::unavailable());
 
-    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForPlatform(kPlatform),
+    auto type = CompilerType::PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForPlatform(type, kPlatform),
                                   ov::Exception,
                                   "VCL compiler loading failed");
 }
@@ -186,8 +189,38 @@ TEST(CompilerAdapterFactoryTests, GetCompilerForPlatformDoesNotPassDeviceDescrip
     fake_vcl::FakeVcl fake;
     const CompilerAdapterFactory factory(backendWith(kPluginDevice), fake.provider());
 
-    EXPECT_NE(factory.getCompilerForPlatform(kPlatform), nullptr);
+    auto type = CompilerType::PLUGIN;
+    EXPECT_NE(factory.getCompilerForPlatform(type, kPlatform), nullptr);
     EXPECT_TRUE(fake.deviceDescs.empty());
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForPlatformPreferPluginResolvesToPlugin) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory({}, fake.provider());
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    EXPECT_NE(factory.getCompilerForPlatform(type, kPlatform), nullptr);
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForPlatformPreferPluginThrowsWhenProviderFails) {
+    const CompilerAdapterFactory factory({}, vcl_provider::unavailable());
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForPlatform(type, kPlatform),
+                                  ov::Exception,
+                                  "Failed to load VCL function table");
+}
+
+TEST(CompilerAdapterFactoryTests, GetCompilerForPlatformRejectsDriverWithoutInvokingProvider) {
+    const CompilerAdapterFactory factory(
+        backendWith(kPluginDevice),
+        vcl_provider::forbidden("Offline driver compilation must not request VCL entry points"));
+
+    auto type = CompilerType::DRIVER;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForPlatform(type, kPlatform),
+                                  ov::Exception,
+                                  "The driver compiler can only compile for the NPU device present in the system");
 }
 
 TEST(CompilerAdapterFactoryTests, GetCompilerPassesDeviceDescriptor) {
@@ -249,7 +282,8 @@ TEST(CompilerAdapterFactoryTests, GetCompilerForPlatformFailuresDoNotPreventLate
     fake.failWith(fake_vcl::kCompilerCreate, VCL_RESULT_ERROR_UNKNOWN);
     const CompilerAdapterFactory factory({}, fake.provider());
     for (int i = 0; i < 2; i++) {
-        OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForPlatform(kPlatform),
+        auto type = CompilerType::PLUGIN;
+        OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompilerForPlatform(type, kPlatform),
                                       ov::Exception,
                                       "VCL compiler loading failed");
     }
