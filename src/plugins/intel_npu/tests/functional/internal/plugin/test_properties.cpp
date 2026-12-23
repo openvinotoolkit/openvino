@@ -1204,6 +1204,49 @@ TEST_P(QosPropertyTests, IsNotForwardedToTheCommandQueueWhenNotRequested) {
     ASSERT_FALSE(::intel_npu::CommandQueueParams::from_config(config).qos.has_value());
 }
 
+// OV Core queries EMIT_HSM_FORMAT with the per-compilation configuration to decide whether to write its own cache
+// header. A NPU_EXPORT_RAW_BLOB value passed as argument must take precedence over the plugin configuration.
+class EmitHsmFormatPropertyTests : public PropertiesManagerTests {
+protected:
+    bool emitsHsm(const ov::AnyMap& arguments = {}) const {
+        return propertiesManager->getProperty(ov::internal::emit_hsm_format.name(), arguments).as<bool>();
+    }
+};
+
+TEST_P(EmitHsmFormatPropertyTests, FollowsPluginConfigurationWithoutArguments) {
+    ASSERT_TRUE(emitsHsm());
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+    ASSERT_FALSE(emitsHsm());
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(false)});
+    ASSERT_TRUE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, RawBlobRequestOverridesDefaultPluginConfiguration) {
+    ASSERT_FALSE(emitsHsm({ov::intel_npu::export_raw_blob(true)}));
+    ASSERT_FALSE(emitsHsm({{ov::intel_npu::export_raw_blob.name(), "YES"}}));
+    // The plugin configuration must not be altered by the query.
+    ASSERT_TRUE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, HsmRequestOverridesRawBlobPluginConfiguration) {
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+
+    ASSERT_TRUE(emitsHsm({ov::intel_npu::export_raw_blob(false)}));
+    ASSERT_TRUE(emitsHsm({{ov::intel_npu::export_raw_blob.name(), "NO"}}));
+    // The plugin configuration must not be altered by the query.
+    ASSERT_FALSE(emitsHsm());
+}
+
+TEST_P(EmitHsmFormatPropertyTests, UnrelatedArgumentsFallBackToPluginConfiguration) {
+    const ov::AnyMap unrelatedArguments = {ov::cache_dir("unused")};
+    ASSERT_TRUE(emitsHsm(unrelatedArguments));
+
+    propertiesManager->setProperty({ov::intel_npu::export_raw_blob(true)});
+    ASSERT_FALSE(emitsHsm(unrelatedArguments));
+}
+
 // DEVICE_ARCHITECTURE must always report the name of the resolved device, no matter how DEVICE_ID identifies it.
 class DeviceArchitecturePropertyTests : public PropertiesManagerTests {
 protected:
@@ -1338,6 +1381,12 @@ INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          QosPropertyTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::Values(std::string{})),
+                         PropertiesManagerTests::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(compatibility_smoke_BehaviorTest,
+                         EmitHsmFormatPropertyTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::Values(std::string{})),
                          PropertiesManagerTests::getTestCaseName);
