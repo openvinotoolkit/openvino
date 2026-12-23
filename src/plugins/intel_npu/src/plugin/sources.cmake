@@ -113,6 +113,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/device_routed_moe_transform.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/gather_to_2d_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/gather_to_2d_gather.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/llm_moe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/llm_moe.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation_utils.hpp
@@ -138,6 +140,10 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/conv_to_matmul.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/detect_causal_mask.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/detect_causal_mask.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/gpu_dynamic_pa_tokens.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/gpu_dynamic_pa_tokens.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/pa_variant_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/pa_variant_layout.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/drop_zp_subtract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/drop_zp_subtract.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/fold_scalar_dq.cpp
@@ -241,10 +247,14 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_split.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/vision_merger/vision_merger_compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/vision_merger/vision_merger_compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pyramid_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pyramid_attention.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/serialization.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/serialization.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_context.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_context.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/spatial.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/spatial.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/unfold_sync_infer_request.cpp

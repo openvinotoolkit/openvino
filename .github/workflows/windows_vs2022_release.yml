@@ -1,5 +1,9 @@
 name: Windows (VS 2022, Python 3.11, Release)
+run-name: ${{ github.event_name == 'schedule' && 'Windows (VS 2022, Python 3.11, Release) - Nightly (CM tests)' || 'Windows (VS 2022, Python 3.11, Release)' }}
 on:
+  schedule:
+    # at 02:00 UTC on Wednesday and Friday
+    - cron: '0 2 * * 3,5'
   workflow_dispatch:
     inputs:
       target-branch:
@@ -79,6 +83,7 @@ jobs:
             -DENABLE_PYTHON=ON
             -DENABLE_WHEEL=OFF
             -DENABLE_TESTS=ON
+            -DENABLE_CM_FOR_GPU=${{ github.event_name == 'schedule' && 'ON' || 'OFF' }}
             -DENABLE_OV_GGUF_FRONTEND=ON
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
             -DENABLE_STRICT_DEPENDENCIES=OFF
@@ -256,3 +261,13 @@ jobs:
             contains(needs.*.result, 'cancelled')
           }}
         run: exit 1
+
+  Nightly_Notification:
+    name: Nightly Teams notification
+    needs: [ Overall_Status ]
+    if: ${{ always() && github.event_name == 'schedule' && needs.Overall_Status.result == 'failure' }}
+    uses: ./.github/workflows/send_teams_message.yml
+    with:
+      title: 'Windows nightly failed'
+    secrets:
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
