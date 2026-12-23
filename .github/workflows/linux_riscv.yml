@@ -142,9 +142,6 @@ jobs:
       CCACHE_MAXSIZE: 10G
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPILERCHECK: content
-      # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
-      # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
-      CMAKE_BUILD_PARALLEL_LEVEL: '15'
 
     steps:
       - name: Clone OpenVINO
@@ -160,6 +157,10 @@ jobs:
 
       - name: System info
         uses: ./openvino/.github/actions/system_info
+
+      - name: Configure build parallelism
+        # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+        run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
 
       - name: Setup ccache
         run: |

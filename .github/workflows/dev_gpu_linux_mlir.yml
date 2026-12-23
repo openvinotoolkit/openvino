@@ -161,8 +161,6 @@ jobs:
       SCCACHE_ERROR_LOG: ${{ github.workspace }}/sccache_log.txt
       SCCACHE_LOG: warn
       SCCACHE_AZURE_KEY_PREFIX: ubuntu_24_04_x86_64_mlir_Release
-      # nproc does not respect Kubernetes pod CPU limits
-      CMAKE_BUILD_PARALLEL_LEVEL: '15'
       OPENVINO_REPO: ${{ github.workspace }}/openvino
       BUILD_DIR: ${{ github.workspace }}/openvino_build
       INSTALL_DIR: ${{ github.workspace }}/openvino_install
@@ -190,12 +188,15 @@ jobs:
       - name: Clean sccache stats
         run: ${SCCACHE_PATH} --zero-stats
 
+      - name: Configure build parallelism
+        # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+        run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+
       - name: Build LLVM and Graph Compiler
         uses: ./openvino/.github/actions/setup_graph_compiler
         with:
           graph-compiler-ref: ${{ inputs.graph-compiler-ref }}
           build-type: ${{ env.CMAKE_BUILD_TYPE }}
-          parallel-level: ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }}
 
       - name: Show and clean sccache stats (LLVM + Graph Compiler)
         run: |

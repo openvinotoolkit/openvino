@@ -133,6 +133,19 @@ Build:
 The `aks-linux-16-cores-32gb` group has machines with 16-core CPU and 32 GB of RAM.
 These resources are suitable for using in parallel by the build tools in the `Build` job.
 
+Do not hard-code the number of parallel build jobs. Take it from the CPU count of the runner before the first build step,
+so that it follows the `runs-on` value and is also inherited by nested `cmake --build` calls (e.g. ExternalProjects):
+
+```yaml
+# Linux
+- name: Configure build parallelism
+  run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+
+# Windows
+- name: Configure build parallelism
+  run: '"CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV'
+```
+
 The `C++ unit tests` job in the [`ubuntu_22.yml`](./../../../../.github/workflows/ubuntu_22.yml) workflow uses the `aks-linux-4-cores-16gb` group:
 ```yaml
 CXX_Unit_Tests:
