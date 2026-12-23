@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-13-28-00-000-51327866550",
+  "timestamp": "2026-12-23T13:28:00Z",
+  "run_id": "51327866550",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51327866550",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "82ab8294ef35f60287499302a28be3d4b0922c4e",
+  "pr_number": "41374",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41374",
+  "author": "byungilm",
+  "category": "Network",
+  "title": "GGUF precommit model download times out on HF hub proxy (10 s read timeout) and fails with LocalEntryNotFoundError",
+  "signature": "urllib3 ReadTimeoutError: HTTPConnectionPool(host=hf-proxy.hf-proxy.svc.cluster.local, port=80): Read timed out. (read timeout=10) -> huggingface_hub LocalEntryNotFoundError|Network",
+  "signature_hash": "5eeaabef67b354b1",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "GGUF Models tests / GGUF Models tests",
+      "conclusion": "failure",
+      "symptom": "5 test_gguf_precommit cases failed (pytest summary: 5 failed, 23 passed, 71 deselected) in step 'GGUF Models Tests from Hugging Face' after read timeouts from hf-proxy.hf-proxy.svc.cluster.local"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the GGUF Models tests job failed (secondary, not a root cause)"
+    }
+  ],
+  "key_errors": [
+    "install/tests/model_hub_tests/gguf/test_gguf.py::TestGGUF::test_gguf_precommit[CPU-plamo3-mmnga-o/plamo-3-nict-2b-base-gguf-plamo-3-nict-2b-base-Q4_K_M.gguf-None-None] FAILED [ 50%]\ninstall/tests/model_hub_tests/gguf/test_gguf.py::TestGGUF::test_gguf_precommit[CPU-llama-embed-mradermacher/llama-nemotron-embed-1b-v2-GGUF-llama-nemotron-embed-1b-v2.Q4_K_M.gguf-None-None] FAILED [ 53%]\ninstall/tests/model_hub_tests/gguf/test_gguf.py::TestGGUF::test_gguf_precommit[CPU-smollm3-bartowski/HuggingFaceTB_SmolLM3-3B-GGUF-HuggingFaceTB_SmolLM3-3B-Q4_K_M.gguf-None-None] FAILED [ 57%]\ninstall/tests/model_hub_tests/gguf/test_gguf.py::TestGGUF::test_gguf_precommit[CPU-spark2_5-XHToken/Spark-X2.5-1.7B-GGUF-Spark-X2.5-1.7B-Q4_K_M.gguf-None-None] FAILED [ 60%]\ninstall/tests/model_hub_tests/gguf/test_gguf.py::TestGGUF::test_gguf_precommit[CPU-mistral3-mradermacher/Ministral-3b-instruct-GGUF-Ministral-3b-instruct.Q4_K_M.gguf-None-None] FAILED [ 67%]",
+    "E               urllib3.exceptions.ReadTimeoutError: HTTPConnectionPool(host='hf-proxy.hf-proxy.svc.cluster.local', port=80): Read timed out. (read timeout=10)",
+    "E               huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the file on the Hub and we cannot find the requested files in the local cache. Please check your connection and try again or make sure your Internet connection is on.",
+    "E               TimeoutError: timed out  (/usr/lib/python3.11/socket.py:718)",
+    "=========== 5 failed, 23 passed, 71 deselected in 429.23s (0:07:09) ============",
+    "ci/gha_overall_status: Check status of all jobs\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "All five failing cases stop inside huggingface_hub get_hf_file_metadata, a metadata request to the cluster-internal Hugging Face proxy hf-proxy.hf-proxy.svc.cluster.local (HF_ENDPOINT set by .github/actions/setup_hf_proxy). The proxy did not answer within the 10 s read timeout, which matches the huggingface_hub default HF_HUB_ETAG_TIMEOUT. huggingface_hub then raised LocalEntryNotFoundError because the file was not in the local cache at /mount/caches/huggingface. The failure happens in network I/O before any GGUF conversion or inference runs. The other 23 cases in the same job passed, so this is a transient proxy or network stall, not a GGUF frontend defect. The triggering commit 82ab829 (PR #41374) only bumps the oneDNN GPU submodule under src/plugins/intel_gpu, which the CPU GGUF path does not use. The proxy-side cause cannot be confirmed from job logs.",
+  "reproduction_steps": "N/A: the failure needs the cluster-internal hf-proxy. Locally, run pytest install/tests/model_hub_tests/gguf/test_gguf.py -k test_gguf_precommit with HF_ENDPOINT pointing at a reachable Hugging Face endpoint, and with the model cache empty.",
+  "recommended_actions": [
+    "Rerun the failed GGUF Models tests job for run 51327866550 (manual rerun; this doctor does not rerun jobs).",
+    "Check the health and latency of the hf-proxy service in the hf-proxy namespace around 12:51Z to 12:53Z on 2026-12-23.",
+    "Consider raising HF_HUB_ETAG_TIMEOUT (default 10 s) in the GGUF precommit job environment so transient proxy stalls do not fail model metadata lookups.",
+    "Cross-check the same proxy host in the Linux ARM64 and PyTorch model_hub jobs (pattern 2927ab6a0a2f360e) before deciding on a proxy-side fix."
+  ],
+  "prevention_strategies": "Add a retry or backoff for Hugging Face metadata lookups in the GGUF precommit tests, or pre-warm the model cache in a setup step. Report model download and network timeouts separately from conversion or accuracy failures so they are not mistaken for frontend defects.",
+  "historical_context": "Closest prior records share the hf-proxy host but have different normalized errors, so they keep their own signatures: 2927ab6a0a2f360e (2026-12-02 and 2026-12-04, ConnectionRefused and MaxRetryError on api/models repo_info, PyTorch RoPE model_hub tests) and 4dd69b5f0be10a15 (2026-12-16 and 2026-12-17, HTTP 429 quota from hf-proxy). This investigation analysed attempt 1 from the pre-downloaded logs. At lookup time the GitHub API reported run_attempt 2 as in progress."
+}

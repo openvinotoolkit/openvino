@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "urllib3 ReadTimeoutError: HTTPConnectionPool(host=hf-proxy.hf-proxy.svc.cluster.local, port=80): Read timed out. (read timeout=10) -> huggingface_hub LocalEntryNotFoundError|Network",
+  "signature_hash": "5eeaabef67b354b1",
+  "title": "GGUF precommit model download times out on HF hub proxy (10 s read timeout) and fails with LocalEntryNotFoundError",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-23T13:28:00Z",
+  "last_seen": "2026-12-23T13:28:00Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51327866550"
+  ],
+  "affected_commits": [
+    "82ab8294ef35f60287499302a28be3d4b0922c4e"
+  ],
+  "recent_timestamps": [
+    "2026-12-23T13:28:00Z"
+  ]
+}
