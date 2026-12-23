@@ -761,27 +761,45 @@ bool is_grouped_gemm_activation_type(ov::element::Type type) {
     return type == ov::element::f16 || type == ov::element::f32;
 }
 
-// oneDNN grouped_gemm takes only integer weight zero points that are per output channel or grouped, not per-tensor or float ones.
-bool has_grouped_gemm_unsupported_zero_point(const std::shared_ptr<const ov::Node>& gmm) {
-    auto node = gmm->get_input_node_shared_ptr(1);
-    while (ov::is_type<ov::op::v0::Convert>(node) || ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v1::Transpose>(node) ||
-           ov::is_type<ov::op::v1::Multiply>(node)) {
-        node = node->get_input_node_shared_ptr(0);
-    }
-    if (!ov::is_type<ov::op::v1::Subtract>(node)) {
+// oneDNN grouped_gemm takes a weight scale only per output channel or grouped, i.e. [G, N] or [G, N, K / group_size] elements,
+// and a weight zero point only as integers of the same shape. Broadcast (per-tensor, per-expert or shared) ones are not taken.
+bool has_grouped_gemm_unsupported_decompression(const std::shared_ptr<const ov::Node>& gmm) {
+    const auto skip_layout_ops = [](ov::Output<ov::Node> value) {
+        while (ov::is_type<ov::op::v0::Convert>(value.get_node()) || ov::is_type<ov::op::v1::Reshape>(value.get_node()) ||
+               ov::is_type<ov::op::v1::Transpose>(value.get_node())) {
+            value = value.get_node()->input_value(0);
+        }
+        return value;
+    };
+    const auto& weights_shape = gmm->get_input_partial_shape(1);
+    const auto multiply = skip_layout_ops(gmm->input_value(1)).get_node_shared_ptr();
+    if (!ov::is_type<ov::op::v1::Multiply>(multiply) || weights_shape.is_dynamic() || weights_shape.size() != 3) {
         return false;
     }
-    auto zero_point = node->input_value(1);
-    while (ov::is_type<ov::op::v0::Convert>(zero_point.get_node()) || ov::is_type<ov::op::v1::Reshape>(zero_point.get_node()) ||
-           ov::is_type<ov::op::v1::Transpose>(zero_point.get_node())) {
-        zero_point = zero_point.get_node()->input_value(0);
+    const auto scale = skip_layout_ops(multiply->input_value(1));
+    if (scale.get_partial_shape().is_dynamic()) {
+        return false;
     }
-    const auto& shape = zero_point.get_partial_shape();
-    return !zero_point.get_element_type().is_integral() || (shape.is_static() && ov::shape_size(shape.to_shape()) == 1);
+    const auto scale_size = ov::shape_size(scale.get_shape());
+    const auto channels = static_cast<size_t>(weights_shape[0].get_length() * weights_shape[1].get_length());
+    const auto k = static_cast<size_t>(weights_shape[2].get_length());
+    if (channels == 0) {
+        return false;
+    }
+    if (scale_size % channels != 0 || scale_size < channels || k % (scale_size / channels) != 0) {
+        return true;
+    }
+    const auto subtract = skip_layout_ops(multiply->input_value(0)).get_node_shared_ptr();
+    if (!ov::is_type<ov::op::v1::Subtract>(subtract)) {
+        return false;
+    }
+    const auto zero_point = skip_layout_ops(subtract->input_value(1));
+    return !zero_point.get_element_type().is_integral() || zero_point.get_partial_shape().is_dynamic() ||
+           ov::shape_size(zero_point.get_shape()) != scale_size;
 }
 
 // Without oneDNN grouped_gemm, every 2Dx3D GroupedMatMul with splittable compressed weights is split; with it, only the ones whose
-// zero point grouped_gemm cannot take. The rest are decomposed later by register_grouped_matmul_decomposition() if needed.
+// decompression grouped_gemm cannot take. The rest are decomposed later by register_grouped_matmul_decomposition() if needed.
 void register_grouped_matmul_split(ov::pass::Manager& manager, const cldnn::device_info& device_info, const ExecutionConfig& config) {
     if (config.get_enable_mlir()) {
         return;
@@ -789,7 +807,7 @@ void register_grouped_matmul_split(ov::pass::Manager& manager, const cldnn::devi
     manager.register_pass<SplitCompressedGroupedMatMul>();
     if (supports_onednn_grouped_gemm(device_info, config)) {
         manager.get_pass_config()->set_callback<SplitCompressedGroupedMatMul>([](const std::shared_ptr<const ov::Node>& node) {
-            return !has_grouped_gemm_unsupported_zero_point(node);
+            return !has_grouped_gemm_unsupported_decompression(node);
         });
     }
 }
@@ -824,10 +842,10 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
     };
     auto pass_config = manager.get_pass_config();
     // ConvertGroupedMatMulToGroupedMatMulCompressed is registered before: keep the GroupedMatMul to be decomposed uncompressed,
-    // and the 2Dx3D ones with a zero point that grouped_gemm cannot take (not split by register_grouped_matmul_split()).
+    // and the 2Dx3D ones with a decompression that grouped_gemm cannot take (not split by register_grouped_matmul_split()).
     pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>([needs_decomposition](const std::shared_ptr<const ov::Node>& node) {
         return needs_decomposition(node) ||
-               (node->get_input_partial_shape(0).rank() == 2 && has_grouped_gemm_unsupported_zero_point(node));
+               (node->get_input_partial_shape(0).rank() == 2 && has_grouped_gemm_unsupported_decompression(node));
     });
     if (!check_activation_type) {
         return;

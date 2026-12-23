@@ -417,6 +417,40 @@ TEST(TransformationTests, ConvertGroupedMatMulToMatMul_2Dx3D_SubByteScalarZeroPo
     EXPECT_EQ(zero_points, groups) << "each expert must have its own zero point";
 }
 
+TEST(TransformationTests, ConvertGroupedMatMulToMatMul_2Dx3D_SubBytePerExpertZeroPointSplit) {
+    constexpr size_t groups = 3, width = 8, channels = 256;
+    const std::vector<int32_t> ends{3, 5, 8};
+    auto packed = v0::Constant::create(ov::element::u4, ov::Shape{groups, width, channels}, {3});
+    auto converted = std::make_shared<v0::Convert>(packed, ov::element::f16);
+    // One u4 zero point per expert: the slices of experts 1 and 2 start in the middle of a byte.
+    const std::vector<int> expert_zero_points{5, 10, 15};
+    auto zero = std::make_shared<v0::Convert>(
+        v0::Constant::create(ov::element::u4, ov::Shape{groups, 1, 1}, expert_zero_points),
+        ov::element::f16);
+    auto shifted = std::make_shared<v1::Subtract>(converted, zero);
+    auto scales = v0::Constant::create(ov::element::f16, ov::Shape{groups, width, 1}, {0.125f});
+    auto weights = std::make_shared<v0::Convert>(std::make_shared<v1::Multiply>(shifted, scales), f32);
+    auto activations = std::make_shared<v0::Parameter>(f32, ov::Shape{static_cast<size_t>(ends.back()), channels});
+    auto offsets = v0::Constant::create(i32, ov::Shape{groups}, ends);
+    auto grouped = std::make_shared<v17::GroupedMatMul>(activations, weights, offsets);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{grouped}, ov::ParameterVector{activations});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(true);
+    manager.run_passes(model);
+
+    std::vector<int> zero_points;
+    for (const auto& op : model->get_ordered_ops()) {
+        EXPECT_FALSE(ov::is_type<v17::GroupedMatMul>(op));
+        auto constant = ov::as_type_ptr<v0::Constant>(op);
+        if (constant && constant->get_element_type() == ov::element::u4 && ov::shape_size(constant->get_shape()) == 1) {
+            zero_points.push_back(constant->cast_vector<int>()[0]);
+        }
+    }
+    std::sort(zero_points.begin(), zero_points.end());
+    EXPECT_EQ(zero_points, expert_zero_points);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     QuantizedExperts,
     ConvertGroupedMatMulToMatMulCompressed,

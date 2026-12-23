@@ -69,10 +69,21 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
             if (!one_of(in1.data_type, supported_compressed_weight_types)) {
                 return false;
             }
-            if (desc->decompression_zero_point.is_valid()) {
-                // oneDNN grouped_gemm takes only integer per output channel or grouped weight zero points.
-                const auto& zp = node.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::OFFSETS + 2);
-                if (!ov::element::Type(zp.data_type).is_integral() || zp.count() <= 1) {
+            // oneDNN grouped_gemm takes only a [G, N] or [G, N, K / group_size] scale and an integer zero point of the same shape.
+            const auto& scale = node.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::OFFSETS + 1);
+            const bool has_zp = desc->decompression_zero_point.is_valid();
+            const auto zp = has_zp ? node.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::OFFSETS + 2) : layout{};
+            if (has_zp && !ov::element::Type(zp.data_type).is_integral()) {
+                return false;
+            }
+            if (in1.is_static() && scale.is_static()) {
+                const auto& wei_shape = in1.get_shape();
+                const auto& scale_shape = scale.get_shape();
+                if ((scale_shape.size() != 2 && scale_shape.size() != 3) || scale_shape[0] != wei_shape[0] || scale_shape[1] != wei_shape[1] ||
+                    (scale_shape.size() == 3 && (scale_shape[2] == 0 || wei_shape[2] % scale_shape[2] != 0))) {
+                    return false;
+                }
+                if (has_zp && (!zp.is_static() || zp.get_shape() != scale_shape)) {
                     return false;
                 }
             }

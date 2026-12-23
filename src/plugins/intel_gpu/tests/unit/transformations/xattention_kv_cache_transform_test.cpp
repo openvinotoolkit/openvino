@@ -332,53 +332,87 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul3Dx3D,
                          testing::Combine(testing::Bool(), testing::Values(element::f16, element::f32, element::dynamic)));
 
 namespace {
-enum class ZeroPoint { per_channel_int, per_channel_float, scalar_int, scalar_int_reshaped };
+enum class Decompression {
+    per_channel_int_zp,
+    per_channel_float_zp,
+    scalar_int_zp,
+    scalar_int_zp_reshaped,
+    per_expert_int_zp,
+    shared_channel_int_zp,
+    no_zp,
+    no_zp_per_expert_scale,
+    no_zp_shared_channel_scale,
+    no_zp_scalar_scale,
+};
 
-// 2Dx3D GroupedMatMul with u4 [G, N, K] weights: Convert -> Subtract(zero point) -> Multiply(scale [G, N, 1]).
-std::shared_ptr<ov::Model> create_compressed_2d3d_grouped_matmul_model(ZeroPoint zero_point) {
+// 2Dx3D GroupedMatMul with u4 [G, N, K] weights: Convert -> Subtract(zero point) -> Multiply(scale).
+std::shared_ptr<ov::Model> create_compressed_2d3d_grouped_matmul_model(Decompression decompression) {
     constexpr size_t G = 4, N = 256, K = 128;
     auto data = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, K});
     auto offsets = std::make_shared<v0::Parameter>(element::i32, PartialShape{G});
     auto weights = v0::Constant::create(element::u4, Shape{G, N, K}, {3});
-    auto convert = std::make_shared<v0::Convert>(weights, element::f16);
+    std::shared_ptr<ov::Node> decompressed = std::make_shared<v0::Convert>(weights, element::f16);
+    auto int_zp = [](const Shape& shape) {
+        return std::make_shared<v0::Convert>(v0::Constant::create(element::u4, shape, {1}), element::f16);
+    };
     std::shared_ptr<ov::Node> zp;
-    switch (zero_point) {
-    case ZeroPoint::per_channel_int:
-        zp = std::make_shared<v0::Convert>(v0::Constant::create(element::u4, Shape{G, N, 1}, {1}), element::f16);
+    Shape scale_shape{G, N, 1};
+    switch (decompression) {
+    case Decompression::per_channel_int_zp:
+        zp = int_zp({G, N, 1});
         break;
-    case ZeroPoint::per_channel_float:
+    case Decompression::per_channel_float_zp:
         zp = v0::Constant::create(element::f16, Shape{G, N, 1}, {1});
         break;
-    case ZeroPoint::scalar_int:
-        zp = std::make_shared<v0::Convert>(v0::Constant::create(element::u4, Shape{1}, {1}), element::f16);
+    case Decompression::scalar_int_zp:
+        zp = int_zp({1});
         break;
-    case ZeroPoint::scalar_int_reshaped:
-        zp = std::make_shared<v0::Convert>(v0::Constant::create(element::u4, Shape{1}, {1}), element::f16);
-        zp = std::make_shared<ov::op::v1::Reshape>(zp, v0::Constant::create(element::i64, Shape{3}, {1, 1, 1}), false);
+    case Decompression::scalar_int_zp_reshaped:
+        zp = std::make_shared<ov::op::v1::Reshape>(int_zp({1}), v0::Constant::create(element::i64, Shape{3}, {1, 1, 1}), false);
+        break;
+    case Decompression::per_expert_int_zp:
+        zp = int_zp({G, 1, 1});
+        break;
+    case Decompression::shared_channel_int_zp:
+        zp = int_zp({1, N, 1});
+        break;
+    case Decompression::no_zp:
+        break;
+    case Decompression::no_zp_per_expert_scale:
+        scale_shape = {G, 1, 1};
+        break;
+    case Decompression::no_zp_shared_channel_scale:
+        scale_shape = {1, N, 1};
+        break;
+    case Decompression::no_zp_scalar_scale:
+        scale_shape = {};
         break;
     }
-    auto subtract = std::make_shared<ov::op::v1::Subtract>(convert, zp);
-    auto scale = v0::Constant::create(element::f16, Shape{G, N, 1}, {1});
-    auto multiply = std::make_shared<ov::op::v1::Multiply>(subtract, scale);
+    if (zp) {
+        decompressed = std::make_shared<ov::op::v1::Subtract>(decompressed, zp);
+    }
+    auto scale = v0::Constant::create(element::f16, scale_shape, {1});
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(decompressed, scale);
     auto gmm = std::make_shared<ov::op::v17::GroupedMatMul>(data, multiply, offsets);
     return std::make_shared<ov::Model>(OutputVector{gmm}, ParameterVector{data, offsets});
 }
 }  // namespace
 
-using GroupedMatMulZeroPointParams = std::tuple<bool, ZeroPoint>;
+using GroupedMatMulDecompressionParams = std::tuple<bool, Decompression>;
 
-class GroupedMatMulZeroPointPipelineTest : public testing::TestWithParam<GroupedMatMulZeroPointParams> {};
+class GroupedMatMulDecompressionPipelineTest : public testing::TestWithParam<GroupedMatMulDecompressionParams> {};
 
-// oneDNN grouped_gemm takes only integer per-OC or grouped weight zero points; other compressed 2Dx3D GroupedMatMuls are split.
-TEST_P(GroupedMatMulZeroPointPipelineTest, SplitsZeroPointsGroupedGemmCannotTake) {
-    const auto& [supports_immad, zero_point] = GetParam();
+// oneDNN grouped_gemm takes only a per-OC or grouped scale and an integer zero point of the same shape; other compressed 2Dx3D
+// GroupedMatMuls are split.
+TEST_P(GroupedMatMulDecompressionPipelineTest, SplitsDecompressionGroupedGemmCannotTake) {
+    const auto& [supports_immad, decompression] = GetParam();
     cldnn::device_info info{};
     info.supports_immad = supports_immad;
     info.arch = cldnn::gpu_arch::xe_hpg;
     ov::intel_gpu::ExecutionConfig config;
     config.set_property(ov::intel_gpu::use_onednn(true));
 
-    auto model = create_compressed_2d3d_grouped_matmul_model(zero_point);
+    auto model = create_compressed_2d3d_grouped_matmul_model(decompression);
     ov::pass::Manager manager;
     // Registered as in TransformationsPipeline::apply()
     ov::intel_gpu::register_grouped_matmul_split(manager, info, config);
@@ -387,18 +421,24 @@ TEST_P(GroupedMatMulZeroPointPipelineTest, SplitsZeroPointsGroupedGemmCannotTake
     ov::intel_gpu::register_grouped_matmul_decomposition(manager, info, config, element::f16);
     manager.run_passes(model);
 
-    const bool grouped_gemm = zero_point == ZeroPoint::per_channel_int;
+    const bool grouped_gemm = decompression == Decompression::per_channel_int_zp || decompression == Decompression::no_zp;
     EXPECT_EQ(has_node_type(model, "GroupedMatMulCompressed"), grouped_gemm);
     EXPECT_EQ(has_node_type(model, "MatMul"), !grouped_gemm);
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMulZeroPoint,
-                         GroupedMatMulZeroPointPipelineTest,
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMulDecompression,
+                         GroupedMatMulDecompressionPipelineTest,
                          testing::Combine(testing::Bool(),
-                                          testing::Values(ZeroPoint::per_channel_int,
-                                                          ZeroPoint::per_channel_float,
-                                                          ZeroPoint::scalar_int,
-                                                          ZeroPoint::scalar_int_reshaped)));
+                                          testing::Values(Decompression::per_channel_int_zp,
+                                                          Decompression::per_channel_float_zp,
+                                                          Decompression::scalar_int_zp,
+                                                          Decompression::scalar_int_zp_reshaped,
+                                                          Decompression::per_expert_int_zp,
+                                                          Decompression::shared_channel_int_zp,
+                                                          Decompression::no_zp,
+                                                          Decompression::no_zp_per_expert_scale,
+                                                          Decompression::no_zp_shared_channel_scale,
+                                                          Decompression::no_zp_scalar_scale)));
 
 TEST(XAttentionTransformPipelineTest, NormalizesByTokenFp16RtInfoToCompressedCacheLayout) {
     auto& engine = get_test_engine();

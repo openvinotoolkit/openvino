@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -81,8 +82,8 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
                 return true;
             }
             const ov::Shape expert_shape(shape.begin() + 1, shape.end());
-            // A single element (e.g. a per-tensor zero point) is copied, so it need not fill a whole byte.
-            return ov::shape_size(shape) == 1 ||
+            // A 4-bit slice that does not fill whole bytes is copied.
+            return value.get_element_type().bitwidth() == 4 ||
                    (ov::shape_size(expert_shape) * value.get_element_type().bitwidth()) % 8 == 0;
         }
         if (ov::is_type<v0::Convert>(node)) {
@@ -134,15 +135,25 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
             std::shared_ptr<ov::Node> result;
             if (const auto constant = ov::as_type_ptr<v0::Constant>(node)) {
                 const ov::Shape expert_shape(shape.begin() + 1, shape.end());
-                if (ov::shape_size(shape) == 1) {
-                    result = std::make_shared<v0::Constant>(*constant, expert_shape);
-                } else {
-                    const auto bytes = ov::shape_size(expert_shape) * value.get_element_type().bitwidth() / 8;
-                    const auto index = shape[0] == 1 ? 0 : expert_index;
+                const auto& type = value.get_element_type();
+                const auto expert_size = ov::shape_size(expert_shape);
+                const auto index = shape[0] == 1 ? 0 : static_cast<size_t>(expert_index);
+                if ((expert_size * type.bitwidth()) % 8 == 0) {
+                    const auto bytes = expert_size * type.bitwidth() / 8;
                     const auto data = static_cast<const uint8_t*>(constant->get_data_ptr()) + index * bytes;
                     // A view into the original buffer, kept alive by the original constant, so the weights are not
                     // copied. WeightlessCacheAttribute is not copied: it describes the whole constant, not this slice.
-                    result = std::make_shared<v0::Constant>(value.get_element_type(), expert_shape, data, constant);
+                    result = std::make_shared<v0::Constant>(type, expert_shape, data, constant);
+                } else {
+                    // A 4-bit slice that does not start at a byte boundary (e.g. a u4 zero point per expert) is copied.
+                    const auto source = static_cast<const uint8_t*>(constant->get_data_ptr());
+                    std::vector<uint8_t> packed((expert_size + 1) / 2, 0);
+                    for (size_t i = 0; i < expert_size; ++i) {
+                        const auto from = index * expert_size + i;
+                        const uint8_t nibble = (source[from / 2] >> (4 * (from % 2))) & 0x0F;
+                        packed[i / 2] |= static_cast<uint8_t>(nibble << (4 * (i % 2)));
+                    }
+                    result = std::make_shared<v0::Constant>(type, expert_shape, packed.data());
                 }
             } else if (ov::is_type<v1::Reshape>(node)) {
                 const std::vector<int64_t> expert_shape(shape.begin() + 1, shape.end());
