@@ -179,13 +179,33 @@ void RowFiller::fill_rows(const TensorGetter& get, const PortsMap& ports, RopeMo
         auto* sin_data = sin->data<ov::float16>();
         const auto n = shape[1];
         if (!cached) {
-            if (positions->get_element_type() == ov::element::i64) {
-                spec.compute_rows(positions->data<const int64_t>(), n, mode, cos_data, sin_data);
-            } else {
-                for (size_t i = 0; i < n; ++i) {
-                    const auto pos = position_at(positions, i);
-                    spec.compute_rows(&pos, 1, mode, cos_data + i * width, sin_data + i * width);
+            // The padding of a prefill repeats one position. Compute each run of different
+            // positions once and copy the previous row for a repeated position.
+            const auto row_bytes = width * sizeof(ov::float16);
+            for (size_t i = 0; i < n;) {
+                if (i > 0 && position_at(positions, i) == position_at(positions, i - 1)) {
+                    std::memcpy(cos_data + i * width, cos_data + (i - 1) * width, row_bytes);
+                    std::memcpy(sin_data + i * width, sin_data + (i - 1) * width, row_bytes);
+                    ++i;
+                    continue;
                 }
+                size_t end = i + 1;
+                while (end < n && position_at(positions, end) != position_at(positions, end - 1)) {
+                    ++end;
+                }
+                if (positions->get_element_type() == ov::element::i64) {
+                    spec.compute_rows(positions->data<const int64_t>() + i,
+                                      end - i,
+                                      mode,
+                                      cos_data + i * width,
+                                      sin_data + i * width);
+                } else {
+                    for (size_t j = i; j < end; ++j) {
+                        const auto pos = position_at(positions, j);
+                        spec.compute_rows(&pos, 1, mode, cos_data + j * width, sin_data + j * width);
+                    }
+                }
+                i = end;
             }
             continue;
         }

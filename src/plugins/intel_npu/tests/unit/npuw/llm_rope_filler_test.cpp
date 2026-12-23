@@ -202,6 +202,30 @@ TEST(RopeRows, PrefillReadsFinalOwnPositionsInBothIntegerTypes) {
     }
 }
 
+TEST(RopeRows, PrefillCopiesRowsOfRepeatedPositions) {
+    rope::ModelRope model;
+    model.find_or_add(make_spec());
+    const auto& spec = model.specs()[0];
+    for (auto type : {ov::element::i32, ov::element::i64}) {
+        rope::RowFiller filler(model);
+        FakeRequest request(spec, 8, type);
+        for (const auto& positions : {std::vector<int64_t>{0, 0, 0, 0, 5, 6, 7, 7},
+                                      std::vector<int64_t>{0, 0, 0, 0, 0, 0, 0, 0},
+                                      std::vector<int64_t>{3, 3, 9, 9, 9, 10, 11, 11}}) {
+            SCOPED_TRACE(::testing::Message() << type << "/" << positions.front() << "/" << positions.back());
+            for (const auto& name : {spec.cos_input, spec.sin_input}) {
+                auto& tensor = request.tensors.at(name);
+                std::fill_n(tensor.data<ov::float16>(),
+                            tensor.get_size(),
+                            ov::float16(std::numeric_limits<float>::quiet_NaN()));
+            }
+            request.positions(positions);
+            filler.fill(request.getter(), request.ports, rope::RopeMode::Short);
+            request.expect(spec, positions);
+        }
+    }
+}
+
 TEST(RopeRows, LongModeSwitchInvalidatesTheGenerateWindow) {
     auto spec = make_spec();
     spec.inv_freq_long = make_spec(1000000.0f).inv_freq;
@@ -398,6 +422,27 @@ TEST(DISABLED_RopeRowsBench, KernelOldBuildAndLookup) {
             std::cout << "ROPE_BENCH D=" << width << " rows=" << rows << " old_table_build_us=" << build << "\n";
         }
         EXPECT_EQ(cos[0], table_cos[2040 * width]);
+        rope::ModelRope model;
+        model.find_or_add(spec);
+        rope::RowFiller filler(model);
+        for (size_t rows : {4096u, 32768u}) {
+            std::vector<int64_t> positions(rows, 0);
+            std::iota(positions.end() - 16, positions.end(), 0);
+            FakeRequest request(spec, rows);
+            request.positions(positions);
+            const auto get = request.getter();
+            auto* padded_cos = request.tensors.at(spec.cos_input).data<ov::float16>();
+            auto* padded_sin = request.tensors.at(spec.sin_input).data<ov::float16>();
+            const auto all_rows = median_us([&] {
+                spec.compute_rows(positions.data(), rows, rope::RopeMode::Short, padded_cos, padded_sin);
+            });
+            const auto padded_fill = median_us([&] {
+                filler.fill(get, request.ports, rope::RopeMode::Short);
+            });
+            request.expect(spec, positions);
+            std::cout << "ROPE_BENCH D=" << width << " rows=" << rows << " live_rows=16 padded_fill_us=" << padded_fill
+                      << " all_rows_us=" << all_rows << "\n";
+        }
     }
 }
 }  // namespace

@@ -1434,6 +1434,24 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                 rope_inputs.run_on_model(generate_model_variants[i]);
             }
         }
+
+        if (m_rope.has_longrope()) {
+            // The host selects one LongRoPE mode for the whole prompt and re-rotates the KV cache
+            // when the mode changes. A stage without the host inputs would select the mode in its
+            // graph for each chunk, so the stages could use different rotation frames.
+            const auto& cos_name = m_rope.longrope().cos_input;
+            auto has_longrope_inputs = [&](const std::shared_ptr<ov::Model>& model) {
+                const auto inputs = model->inputs();
+                return std::any_of(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& input) {
+                    return input.get_names().count(cos_name) > 0;
+                });
+            };
+            OPENVINO_ASSERT(
+                has_longrope_inputs(prefill_model) &&
+                    std::all_of(generate_model_variants.begin(), generate_model_variants.end(), has_longrope_inputs),
+                "NPUW: the LongRoPE host inputs were not created in every model stage. "
+                "Set NPUW_LLM_CACHE_ROPE to NO for this model.");
+        }
     }
 
     if (is_moe) {
