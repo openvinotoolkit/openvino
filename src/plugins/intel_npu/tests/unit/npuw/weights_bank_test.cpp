@@ -76,7 +76,7 @@ void expect_weight_sources_equal(const ov::weight_sharing::WeightSourceRegistry&
             continue;
         }
         ASSERT_EQ(expected_weights->size(), actual_weights->size());
-        EXPECT_EQ(std::memcmp(expected_weights->get_ptr(), actual_weights->get_ptr(), expected_weights->size()), 0);
+        EXPECT_EQ(std::memcmp(expected_weights->data(), actual_weights->data(), expected_weights->size()), 0);
     }
 }
 
@@ -317,3 +317,16 @@ INSTANTIATE_TEST_SUITE_P(Devices,
                          [](const ::testing::TestParamInfo<std::string>& info) {
                              return info.param;
                          });
+
+// A bank keeps the first allocation of every weight, so models that disagree on NPUW_WEIGHTS_BANK_NONCOHERENT
+// get a warning (either compile order) and the first policy is kept; models that agree share silently.
+TEST(WeightsBankNoncoherentPolicyTest, ConflictingPolicyWarnsAndKeepsFirst) {
+    for (const bool first : {true, false}) {
+        SCOPED_TRACE(first ? "YES then NO" : "NO then YES");
+        ov::npuw::weights::Bank bank(nullptr, "", "shared");
+        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));
+        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));   // same value: sharing is fine
+        EXPECT_NO_THROW(bank.claim_noncoherent_policy(!first));  // only a warning
+        EXPECT_NO_THROW(bank.claim_noncoherent_policy(first));   // the original policy is kept
+    }
+}

@@ -88,8 +88,8 @@ public:
     // TODO: use canonical name output_size
     virtual size_t num_of_outputs() const = 0;
 
-    // If the node output is a list of getitem nodes, returns the size of the list
-    // If the node output is not a list of getitem nodes, returns 0
+    // Returns the known or inferred number of elements in a sequence output.
+    // Returns 0 when the size is unavailable or the sequence is empty.
     virtual size_t output_list_size() const = 0;
 
     // Return a vector of output IDs
