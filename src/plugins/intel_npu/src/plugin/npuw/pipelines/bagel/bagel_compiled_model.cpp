@@ -20,6 +20,7 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "transformations/convert_index_copy_to_scatter_update.hpp"
+#include "transformations/convert_precision.hpp"
 #include "transformations/fold_key_padding_mask.hpp"
 #include "transformations/output_new_kv_only.hpp"
 #include "transformations/remove_result_by_name.hpp"
@@ -82,12 +83,15 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
                                                  CompiledModelFactory factory)
     : ov::npuw::ICompiledModel(model, plugin),
       m_compiled_model_factory(std::move(factory)),
-      m_model(model),
+      m_model(model->clone()),
       m_core(plugin->get_core()),
       m_mode(util::has_input(model, "und_index") && util::has_input(model, "gen_index") ? Mode::LANGUAGE_MODEL
                                                                                         : Mode::PER_SHAPE),
       m_options_desc(std::make_shared<::intel_npu::OptionsDesc>()),
       m_cfg(m_options_desc) {
+    // Convert BF16 constants to FP16 once on the shared template model so every compiled variant cloned from
+    // m_model shares the same converted FP16 Constant buffers and deduplicates them in NPUW_WEIGHTS_BANK.
+    ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(m_model);
     ::intel_npu::registerNPUWBagelOptions(*m_options_desc);
 
     ov::AnyMap bagel_props;

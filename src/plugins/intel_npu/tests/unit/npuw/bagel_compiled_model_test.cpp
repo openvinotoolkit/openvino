@@ -14,10 +14,13 @@
 
 #include "compiled_model.hpp"
 #include "intel_npu/npuw_private_properties.hpp"
+#include "lazy_tensor.hpp"
 #include "llm_test_helpers.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -29,6 +32,7 @@
 #include "openvino/runtime/properties.hpp"
 #include "pipelines/bagel/bagel_utils.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
+#include "weights_bank.hpp"
 
 namespace {
 
@@ -909,6 +913,52 @@ TEST_F(BagelCompiledModelTest, PerShapeVariantCacheEvictsLeastRecentlyUsedAndRel
     EXPECT_FALSE(created[2].expired());
     EXPECT_EQ(compiled->shape_variant(k3)._ptr, m3._ptr);
     EXPECT_EQ(created.size(), 3u);
+}
+
+TEST_F(BagelCompiledModelTest, TwoVariantsShareConvertedBf16ClosureIdentityInWeightsBank) {
+    const auto dyn = ov::Dimension::dynamic();
+    ov::ParameterVector params{make_param("inputs_embeds", ov::element::bf16, {dyn, 8}),
+                               make_param("und_index", ov::element::i64, {dyn}),
+                               make_param("gen_index", ov::element::i64, {dyn})};
+    auto weight = ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{8, 8}, std::vector<float>(64, 1.5f));
+    weight->set_friendly_name("bf16_weight");
+    weight->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(weight->get_byte_size(), 128, ov::element::bf16);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(params[0], weight);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(matmul)},
+                                             params,
+                                             "bagel_bf16");
+
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(model, {}, recorder);
+
+    compiled->lm_variant({4, 1, 4});
+    compiled->lm_variant({8, 1, 4});
+    ASSERT_EQ(recorder.calls().size(), 2u);
+
+    const auto find_weight = [](const std::shared_ptr<ov::Model>& m) -> std::shared_ptr<ov::op::v0::Constant> {
+        for (const auto& op : m->get_ordered_ops()) {
+            if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(op);
+                c && c->get_friendly_name() == "bf16_weight") {
+                return c;
+            }
+        }
+        return nullptr;
+    };
+
+    const auto c1 = find_weight(recorder.calls()[0].model);
+    const auto c2 = find_weight(recorder.calls()[1].model);
+    ASSERT_NE(c1, nullptr);
+    ASSERT_NE(c2, nullptr);
+    EXPECT_EQ(c1->get_element_type(), ov::element::f16);
+    EXPECT_EQ(c2->get_element_type(), ov::element::f16);
+    EXPECT_EQ(c1->get_data_ptr(), c2->get_data_ptr());
+
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    ov::npuw::weights::Bank bank(core, "CPU", "bagel-bf16-bank");
+    const auto uid1 = bank.registerLT(ov::npuw::weights::LazyTensor(c1), "CPU");
+    const auto uid2 = bank.registerLT(ov::npuw::weights::LazyTensor(c2), "CPU");
+    EXPECT_EQ(uid1, uid2);
 }
 
 // --- Dispatch ---------------------------------------------------------------
