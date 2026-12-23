@@ -551,7 +551,8 @@ bool fuse_gguf_shared(const NodePtr& root) {
     auto silu = input_op<Swish>(activation);
     auto gate = expert_major ? input_op<GatherMM>(silu) : routed_projection(silu, 0);
     auto up = expert_major ? input_op<GatherMM>(activation, 1) : routed_projection(activation, 1);
-    auto shared = input_op<Multiply>(root, 1);
+    auto shared_squeeze = input_op<ov::op::v0::Squeeze>(root, 1);
+    auto shared = shared_squeeze ? input_op<Multiply>(shared_squeeze) : input_op<Multiply>(root, 1);
     auto shared_down = shared_projection(shared);
     auto sigmoid = input_op<Sigmoid>(shared, 1);
     const bool flat = layout_is(root, {1,-1,-1});
@@ -564,7 +565,11 @@ bool fuse_gguf_shared(const NodePtr& root) {
         return value == 0 || value == 1;
     };
     NodePtr shared_view = input_op<Reshape>(shared_down);
-    if (flat) {
+    if (shared_squeeze) {
+        if (!flat || !leading_axis(shared_squeeze) || !layout_is(shared, {1,1,-1,-1}) ||
+            !layout_is(sigmoid, {1,1,-1,1}))
+            return false;
+    } else if (flat) {
         if (!shared)
             return false;
         auto down_sq = shared->get_input_node_shared_ptr(0);

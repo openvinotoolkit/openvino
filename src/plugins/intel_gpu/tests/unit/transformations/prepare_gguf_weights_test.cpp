@@ -32,10 +32,14 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/opsets/opset13.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "ov_ops/gather_compressed.hpp"
 #include "ov_ops/gather_matmul.hpp"
+#include "ov_ops/moe_compressed.hpp"
+#include "plugin/transformations/repack_gguf_moe_weights.hpp"
 #include "test_utils.h"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
@@ -74,6 +78,86 @@ std::shared_ptr<Model> make_model(int64_t gather_axis = 0,
     projection->set_friendly_name("gguf_projection");
     gather->set_friendly_name("gguf_gather");
     return std::make_shared<Model>(OutputVector{projection, gather}, ParameterVector{activation});
+}
+
+TEST(PrepareGGUFWeights, FuseExpertMajorSharedExpertLayouts) {
+    namespace ops = ov::opset13;
+    const auto dims = [](std::initializer_list<int64_t> values) {
+        return Constant::create(element::i64, Shape{values.size()}, values);
+    };
+    const auto view = [&](const Output<Node>& data, std::initializer_list<int64_t> shape) {
+        return std::make_shared<ops::Reshape>(data, dims(shape), false);
+    };
+    const auto weight = [](gguf::GgufTensorType type, const Shape& shape) {
+        std::vector<uint8_t> bytes(gguf::gguf_packed_byte_size(type, shape));
+        auto packed = std::make_shared<Constant>(gguf::gguf_native_element_type(type), shape, bytes.data());
+        return std::make_shared<GGUFFileWeight>(packed, shape, type, "expert.weight");
+    };
+    enum class Layout { FourDimensional, SplitSqueeze, ProductSqueeze, TokenSqueeze, MixedGateUp, UnsharedInput };
+    for (const auto layout : {Layout::FourDimensional, Layout::SplitSqueeze, Layout::ProductSqueeze,
+                              Layout::TokenSqueeze, Layout::MixedGateUp, Layout::UnsharedInput}) {
+        SCOPED_TRACE(static_cast<int>(layout));
+        const bool flat = layout != Layout::FourDimensional;
+        const auto tokens = layout == Layout::TokenSqueeze ? Dimension(1) : Dimension::dynamic();
+        auto hidden = std::make_shared<ops::Parameter>(element::f32, PartialShape{1, 1, tokens, 256});
+        auto other_hidden = std::make_shared<ops::Parameter>(element::f32, hidden->get_partial_shape());
+        auto indices = std::make_shared<ops::Parameter>(element::i32, PartialShape{tokens, 2});
+        auto probabilities = std::make_shared<ops::Parameter>(element::f32, PartialShape{tokens, 2});
+        auto routed_input = std::make_shared<ops::Unsqueeze>(view(hidden, {-1, 256}), dims({0}));
+        auto routed_ids = view(indices, {-1, 2});
+        using GatherMM = ov::op::internal::GatherMatmul;
+        auto gate = std::make_shared<GatherMM>(routed_input, weight(gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
+        auto up = std::make_shared<GatherMM>(
+            routed_input, weight(layout == Layout::MixedGateUp ? gguf::GGUF_TYPE_Q5_K : gguf::GGUF_TYPE_Q4_K, {2, 256, 256}), routed_ids);
+        auto activation = std::make_shared<ops::Multiply>(std::make_shared<ops::Swish>(gate), up);
+        auto down = std::make_shared<GatherMM>(activation, weight(gguf::GGUF_TYPE_Q6_K, {2, 256, 256}), routed_ids);
+        auto routing = std::make_shared<ops::Transpose>(view(probabilities, {-1, 2}), dims({1, 0}));
+        auto expanded = std::make_shared<ops::Unsqueeze>(routing, dims({-1}));
+        auto sum = std::make_shared<ops::ReduceSum>(std::make_shared<ops::Multiply>(down, expanded), dims({0}), false);
+        auto routed = flat ? view(sum, {1, -1, 256}) : view(sum, {1, 1, -1, 256});
+        const auto project = [&](const Output<Node>& input) {
+            return std::make_shared<ops::MatMul>(input, weight(gguf::GGUF_TYPE_Q8_0, {256, 256}), false, true);
+        };
+        auto shared_input = view(layout == Layout::UnsharedInput ? other_hidden : hidden, {1, -1, 256});
+        auto shared_activation = std::make_shared<ops::Multiply>(std::make_shared<ops::Swish>(project(shared_input)), project(shared_input));
+        Output<Node> shared_view = layout == Layout::SplitSqueeze
+                                       ? Output<Node>(std::make_shared<ops::Unsqueeze>(shared_activation, dims({0})))
+                                       : Output<Node>(view(shared_activation, {1, 1, -1, 256}));
+        Output<Node> shared_down = project(shared_view);
+        auto scalar_weight = view(Constant::create(element::f32, Shape{256}, {0.f}), {1, 1, 1, 256});
+        Output<Node> sigmoid = std::make_shared<ops::Sigmoid>(std::make_shared<ops::MatMul>(hidden, scalar_weight, false, true));
+        const auto squeeze = [&](const Output<Node>& data, int64_t axis) {
+            return std::make_shared<ops::Squeeze>(data, dims({axis}));
+        };
+        if (layout == Layout::SplitSqueeze) {
+            shared_down = squeeze(shared_down, 0);
+            sigmoid = squeeze(sigmoid, 0);
+        }
+        Output<Node> shared = std::make_shared<ops::Multiply>(shared_down, sigmoid);
+        if (flat && layout != Layout::SplitSqueeze) {
+            shared = squeeze(shared, layout == Layout::TokenSqueeze ? 2 : 0);
+        }
+        auto model = std::make_shared<Model>(OutputVector{std::make_shared<ops::Add>(routed, shared)},
+                                             ParameterVector{hidden, other_hidden, indices, probabilities});
+        const auto shape_before = model->get_output_partial_shape(0);
+        const auto original_ops = model->get_ordered_ops();
+        ov::pass::Manager manager;
+        manager.register_pass<FuseGGUFMoEShared>();
+        manager.run_passes(model);
+        const auto graph = model->get_ordered_ops();
+        const bool expect_fused = layout == Layout::FourDimensional || layout == Layout::SplitSqueeze ||
+                                  layout == Layout::ProductSqueeze;
+        EXPECT_EQ(std::count_if(graph.begin(), graph.end(), [](const auto& node) {
+                      return ov::is_type<ov::op::internal::MOECompressed>(node);
+                  }), expect_fused ? 1 : 0);
+        EXPECT_EQ(std::count_if(graph.begin(), graph.end(), [](const auto& node) {
+                      return ov::is_type<GGUFFileWeight>(node);
+                  }), expect_fused ? 0 : 6);
+        EXPECT_EQ(model->get_output_partial_shape(0), shape_before);
+        if (!expect_fused) {
+            EXPECT_EQ(graph, original_ops);
+        }
+    }
 }
 
 TEST(PrepareGGUFWeights, NativeRawProjectionFollowsActivationPrecision) {

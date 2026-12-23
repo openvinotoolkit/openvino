@@ -26,6 +26,7 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include <array>
 #    include <chrono>
 #    include <cstdint>
+#    include <cstdlib>
 #    include <fstream>
 #    include <initializer_list>
 #    include <iostream>
@@ -2255,7 +2256,12 @@ public:
 
         kernel_dump_info.add_entry_point(stage.kernel->get_id());
 
-        return stream.enqueue_kernel(*stage.kernel, desc, {}, events, needs_completion_event);
+        auto event = stream.enqueue_kernel(*stage.kernel, desc, {}, events, needs_completion_event);
+        static const bool trace_gguf_moe = std::getenv("OV_GPU_GGUF_MOE_TRACE") != nullptr;
+        if (trace_gguf_moe) {
+            std::cerr << "[MoE enqueue] " << instance.id() << ' ' << stage.kernel->get_id() << '\n';
+        }
+        return event;
     }
 
     static auto get_input_info(typed_primitive_inst<moe_3gemm_fused_compressed>& instance, int idx) {
