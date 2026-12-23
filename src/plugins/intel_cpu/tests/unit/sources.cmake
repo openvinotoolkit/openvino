@@ -16,6 +16,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/weights_cache_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/dummy_node.hpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/enforce_inference_precision_bf16_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/graph/failed_prepare_recovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/inplace_resolve_io.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/memory_state.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph/merge_transpose_reorder_test.cpp

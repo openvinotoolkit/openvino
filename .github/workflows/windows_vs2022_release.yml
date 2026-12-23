@@ -688,7 +688,7 @@ jobs:
           if-no-files-found: 'error'
 
   GPU_Unit_Tests:
-    name: GPU unit tests
+    name: GPU unit tests PTL
     needs: [ Build, Smart_CI ]
     if: ${{ github.event_name != 'merge_group' && fromJSON(needs.smart_ci.outputs.affected_components).GPU }}
     # CM tests (*cm_*) run only in the scheduled job and are excluded everywhere else.
