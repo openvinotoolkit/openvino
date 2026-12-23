@@ -5,7 +5,9 @@
 #include <gtest/gtest.h>
 
 #include <future>
+#include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/parallel.hpp"
@@ -263,6 +265,37 @@ static auto AsyncExecutors = ::testing::Values(
     });
 
 INSTANTIATE_TEST_SUITE_P(ASyncTaskExecutorTests, ASyncTaskExecutorTests, AsyncExecutors);
+
+TEST(CPUStreamsExecutorTests, executePropagatesExceptionAndDropsFailedTask) {
+    auto executor = std::make_shared<CPUStreamsExecutor>(IStreamsExecutor::Config{"StreamsExecutorThrowTest", 1});
+    int failed_runs = 0;
+    EXPECT_THROW(executor->execute([&] {
+        ++failed_runs;
+        throw std::runtime_error("task failure");
+    }),
+                 std::runtime_error);
+
+    bool executed = false;
+    EXPECT_NO_THROW(executor->execute([&] {
+        executed = true;
+    }));
+    EXPECT_TRUE(executed);
+    EXPECT_EQ(1, failed_runs);
+}
+
+TEST(CPUStreamsExecutorTests, executeRunsNestedTaskQueuedByFailedTask) {
+    auto executor = std::make_shared<CPUStreamsExecutor>(IStreamsExecutor::Config{"StreamsExecutorNestedTest", 1});
+    std::vector<int> order;
+    EXPECT_THROW(executor->execute([&] {
+        executor->execute([&] {
+            order.push_back(2);
+        });
+        order.push_back(1);
+        throw std::runtime_error("task failure");
+    }),
+                 std::runtime_error);
+    EXPECT_EQ((std::vector<int>{1, 2}), order);
+}
 
 // Not guaranteed to repro — only catch it if timing lines up and ASan/TSan is enabled.
 TEST(CPUStreamsExecutorTests, destroyingExecutorDoesNotRaceTransientThreadTeardown) {

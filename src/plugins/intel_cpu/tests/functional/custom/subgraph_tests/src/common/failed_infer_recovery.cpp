@@ -217,14 +217,34 @@ TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterCancellation) {
 }
 
 // Single stream with a single thread runs infer() on the caller thread through the optimized path.
-// The failing input keeps the shape, so the test does not depend on dynamic shape recovery.
-TEST(FailedInferRecoverySingleThreadCPUTest, ExceptionPropagatesAndQueueIsClean) {
+const ov::AnyMap single_thread_config{ov::hint::inference_precision(ov::element::f32),
+                                      ov::inference_num_threads(1),
+                                      ov::streams::num(1)};
+
+TEST(smoke_FailedInferRecoverySingleThreadCPUTest, ValidInferenceAfterShapeInferenceFailure) {
     ov::Core core;
-    auto compiled = core.compile_model(make_execution_model(false),
-                                       ov::test::utils::DEVICE_CPU,
-                                       ov::AnyMap{ov::hint::inference_precision(ov::element::f32),
-                                                  ov::inference_num_threads(1),
-                                                  ov::streams::num(1)});
+    auto compiled = core.compile_model(make_model(false), ov::test::utils::DEVICE_CPU, single_thread_config);
+    auto request1 = compiled.create_infer_request();
+    auto request2 = compiled.create_infer_request();
+
+    const auto result = infer_with_trigger(request1, 1);
+    ov::Tensor expected(result.get_element_type(), result.get_shape());
+    result.copy_to(expected);
+
+    ASSERT_THROW(infer_with_trigger(request1, 2), ov::Exception);
+
+    for (auto* request : {&request2, &request1}) {
+        const auto actual = infer_with_trigger(*request, 1);
+        ASSERT_EQ(expected.get_shape(), actual.get_shape());
+        for (size_t i = 0; i < expected.get_size(); ++i) {
+            ASSERT_EQ(expected.data<float>()[i], actual.data<float>()[i]);
+        }
+    }
+}
+
+TEST(smoke_FailedInferRecoverySingleThreadCPUTest, ValidInferenceAfterExecutionFailure) {
+    ov::Core core;
+    auto compiled = core.compile_model(make_execution_model(false), ov::test::utils::DEVICE_CPU, single_thread_config);
     auto request1 = compiled.create_infer_request();
     auto request2 = compiled.create_infer_request();
 

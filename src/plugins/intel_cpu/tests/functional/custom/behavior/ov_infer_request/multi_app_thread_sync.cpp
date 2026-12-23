@@ -503,9 +503,8 @@ TEST(AsyncInferRequestTest, smoke_KeepsExecutorDispatchForSyncInferWhenCallerThr
 
 namespace {
 
-// Regression test for the P0 queue-poisoning bug: the old raw-lambda dispatch let exceptions
-// escape into Defer()'s catch(...){}, corrupting the task queue. A second, successful infer() call
-// after the first one failed is the tight assertion that would catch a regression.
+// Regression test for the P0 queue-poisoning bug: a task that failed in execute() stayed queued.
+// A second, successful infer() call after the first one failed is the tight assertion that would catch a regression.
 void RunExceptionThenRecoveryScenario(const ov::AnyMap& properties) {
     auto ctx = CreateTestInferRequest(properties);
     const auto caller_thread_id = std::this_thread::get_id();
