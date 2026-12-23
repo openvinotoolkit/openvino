@@ -18,11 +18,22 @@ endif()
 
 file(GLOB_RECURSE gcno_files "${OV_COVERAGE_DIRECTORY}/*.gcno")
 foreach(file IN LISTS gcno_files)
-    string(REPLACE ".gcno" "" temp_file "${file}")
-    string(REGEX REPLACE "CMakeFiles/.+dir/" "" temp_file "${temp_file}")
-    string(REPLACE "${CMAKE_BINARY_DIRECTORY}" "${CMAKE_SOURCE_DIRECTORY}" source_file "${temp_file}")
+    if(NOT file MATCHES "^(.*)/CMakeFiles/[^/]+\\.dir/(.+)\\.gcno$")
+        continue()
+    endif()
+    set(object_dir "${CMAKE_MATCH_1}")
+    set(source_rel "${CMAKE_MATCH_2}")
 
-    if(NOT EXISTS "${source_file}")
+    # CMake encodes ".." as "__" in object paths of sources located outside the target directory
+    string(REPLACE "/" ";" source_parts "${source_rel}")
+    list(TRANSFORM source_parts REPLACE "^__$" "..")
+    list(JOIN source_parts "/" source_rel)
+
+    file(RELATIVE_PATH object_dir_rel "${CMAKE_BINARY_DIRECTORY}" "${object_dir}")
+    set(source_file "${CMAKE_SOURCE_DIRECTORY}/${object_dir_rel}/${source_rel}")
+    set(generated_file "${object_dir}/${source_rel}")
+
+    if(NOT EXISTS "${source_file}" AND NOT EXISTS "${generated_file}")
         file(REMOVE "${file}")
         string(REPLACE "${CMAKE_BINARY_DIRECTORY}/" "" file "${file}")
         message("Removing ${file}")
