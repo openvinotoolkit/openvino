@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <type_traits>
 
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
@@ -13,6 +14,7 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_min.hpp"
 #include "openvino/op/reduce_prod.hpp"
@@ -54,6 +56,14 @@ ov::matcher_pass_callback ov::intel_cpu::ConvertReduceMultiAxisBase::convert_red
         ov::NodeVector new_ops;
         std::shared_ptr<ov::Node> node = input0.get_node_shared_ptr();
         auto output = input0;
+        constexpr bool is_sum_or_prod = std::is_same_v<T, ov::op::v1::ReduceSum> ||
+                                        std::is_same_v<T, ov::op::v1::ReduceProd>;
+        const bool use_f32_intermediates = is_sum_or_prod && input0.get_element_type() == ov::element::f16;
+        if (use_f32_intermediates) {
+            auto convert = std::make_shared<ov::op::v0::Convert>(output, ov::element::f32);
+            output = convert->output(0);
+            new_ops.push_back(convert);
+        }
         bool keepDims = reduce->get_keep_dims();
         // axes should be sorted in descending order if keepDims is false to be keep axis within data shape
         if (!keepDims) {
@@ -66,6 +76,10 @@ ov::matcher_pass_callback ov::intel_cpu::ConvertReduceMultiAxisBase::convert_red
             new_ops.push_back(node);
         }
 
+        if (use_f32_intermediates) {
+            node = std::make_shared<ov::op::v0::Convert>(output, ov::element::f16);
+            new_ops.push_back(node);
+        }
         node->set_friendly_name(reduce->get_friendly_name());
         ov::copy_runtime_info(reduce, new_ops);
         ov::replace_node(reduce, node);

@@ -12,6 +12,7 @@
 #include "common_test_utils/node_builders/reduce.hpp"
 #include "common_test_utils/test_enums.hpp"
 #include "gtest/gtest.h"
+#include "openvino/core/shape.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
@@ -68,9 +69,26 @@ void ReduceCPULayerTest::SetUp() {
     reductionType = _reductionType;
     netPrecision = _netPrecision;
     configuration.insert(additionalConfig.begin(), additionalConfig.end());
-    updateSelectedType(getPrimitiveType(), netPrecision == ElementType::boolean ? ElementType::i8 : netPrecision, configuration);
-
     init_input_shapes(inputShapes);
+
+    auto expected_configuration = configuration;
+#if defined(OPENVINO_ARCH_ARM64)
+    using utils::ReductionType;
+    const auto& data_shape = inputDynamicShapes.front();
+    const auto precision = additionalConfig.find(ov::hint::inference_precision.name());
+    const bool is_sum_or_prod = reductionType == ReductionType::Sum || reductionType == ReductionType::Prod ||
+                                reductionType == ReductionType::L1 || reductionType == ReductionType::L2;
+    if (is_sum_or_prod && axes.size() > 1 && (netPrecision == ov::element::f32 || netPrecision == ov::element::f16) &&
+        precision != additionalConfig.end() && precision->second == ov::element::f16 && data_shape.rank().is_static() &&
+        std::all_of(axes.begin(), axes.end(), [&](int axis) { return data_shape[axis].is_static(); }) &&
+        (!data_shape.is_static() || ov::shape_size(data_shape.to_shape()) != 0)) {
+        // L1 and L2 decompose into ReduceSum. Split sums and products use FP32 intermediates.
+        expected_configuration[ov::hint::inference_precision.name()] = ov::element::f32;
+    }
+#endif
+    updateSelectedType(getPrimitiveType(),
+                       netPrecision == ElementType::boolean ? ElementType::i8 : netPrecision,
+                       expected_configuration);
 
     ov::ParameterVector params;
     for (auto&& shape : inputDynamicShapes)
