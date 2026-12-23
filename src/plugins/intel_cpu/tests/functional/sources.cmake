@@ -446,6 +446,7 @@ set(CPU_FUNC_TESTS_X64_SRCS
 )
 
 set(CPU_FUNC_TESTS_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/custom/behavior/exclusive_queue_lifecycle.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/behavior/compatibility_string.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/behavior/export_import.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/behavior/hsm_blob.cpp

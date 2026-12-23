@@ -36,6 +36,7 @@
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
+#include "plugin.h"
 #include "sub_memory_manager.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
@@ -124,8 +125,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                                                   {},
                                                   true,
                                                   false};
-            m_exclusive_executor =
-                m_plugin->get_executor_manager()->get_executor("CPUExclusiveQueue", queue_config);
+            m_exclusive_executor = std::static_pointer_cast<const Plugin>(m_plugin)->get_exclusive_queue(queue_config);
         }
     } else {
         executor_config = m_cfg.numSubStreams > 0 ? IStreamsExecutor::Config{"CPUMainStreamExecutor",

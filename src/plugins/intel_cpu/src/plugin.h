@@ -27,6 +27,9 @@ public:
     Plugin();
     ~Plugin() override;
 
+    std::shared_ptr<ov::threading::ITaskExecutor> get_exclusive_queue(
+        const ov::threading::IStreamsExecutor::Config& config) const;
+
     std::shared_ptr<ov::ICompiledModel> compile_model(const std::shared_ptr<const ov::Model>& model,
                                                       const ov::AnyMap& properties) const override;
     std::shared_ptr<ov::ICompiledModel> compile_model(
@@ -65,6 +68,7 @@ public:
     std::shared_ptr<ov::threading::MessageManager> m_msg_manager;
 
 private:
+    mutable bool m_uses_exclusive_queue = false;
     std::shared_ptr<ov::ICompiledModel> deserialize_model(ModelDeserializerBase& deserializer,
                                                           const ov::AnyMap& config) const;
 

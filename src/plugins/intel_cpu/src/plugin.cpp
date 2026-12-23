@@ -10,6 +10,7 @@
 #include <fstream>
 #include <istream>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -82,6 +83,18 @@
 using namespace ov::threading;
 
 namespace ov::intel_cpu {
+
+namespace {
+struct ExclusiveQueueOwners {
+    std::mutex mutex;
+    size_t count = 0;
+};
+
+ExclusiveQueueOwners& exclusive_queue_owners() {
+    static ExclusiveQueueOwners state;
+    return state;
+}
+}  // namespace
 
 static std::string getDeviceFullName() {
     std::string brand_string;
@@ -259,11 +272,28 @@ Plugin::Plugin() : deviceFullName(getDeviceFullName()), specialSetup(new CPUSpec
     m_msg_manager = ov::threading::message_manager();
 }
 
+std::shared_ptr<ov::threading::ITaskExecutor> Plugin::get_exclusive_queue(
+    const ov::threading::IStreamsExecutor::Config& config) const {
+    auto& owners = exclusive_queue_owners();
+    std::lock_guard<std::mutex> lock(owners.mutex);
+    auto queue = get_executor_manager()->get_executor("CPUExclusiveQueue", config);
+    if (!m_uses_exclusive_queue) {
+        m_uses_exclusive_queue = true;
+        ++owners.count;
+    }
+    return queue;
+}
+
 Plugin::~Plugin() {
     executor_manager()->clear("CPU");
     executor_manager()->clear("CPUStreamsExecutor");
     executor_manager()->clear("CPUMainStreamExecutor");
     executor_manager()->clear("CPUCallbackExecutor");
+    auto& owners = exclusive_queue_owners();
+    std::lock_guard<std::mutex> lock(owners.mutex);
+    if (m_uses_exclusive_queue && --owners.count == 0) {
+        executor_manager()->clear("CPUExclusiveQueue");
+    }
 }
 
 static bool streamsSet(const ov::AnyMap& config) {
