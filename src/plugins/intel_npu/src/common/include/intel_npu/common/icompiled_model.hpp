@@ -19,6 +19,12 @@ public:
 
     virtual const std::shared_ptr<IGraph>& get_graph() const = 0;
 
+    /**
+     * @returns The indices of the inputs the compiled model writes into (the PagedAttention caches). A tensor set on
+     * such an input must be used by the device without a copy.
+     */
+    virtual const std::vector<uint32_t>& get_in_place_inputs() const = 0;
+
 protected:
     std::shared_ptr<const ICompiledModel> shared_from_this() const {
         return std::dynamic_pointer_cast<const ICompiledModel>(ov::ICompiledModel::shared_from_this());

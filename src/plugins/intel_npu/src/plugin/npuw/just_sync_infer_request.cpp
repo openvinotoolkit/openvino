@@ -391,10 +391,12 @@ ov::npuw::JustInferRequest::JustInferRequest(const std::shared_ptr<ov::npuw::Com
 
         // Special cases are handled -- so nothing to do here
         const bool is_piped = is_pipelined(i);
-        auto rqs = create_infer_requests(i, is_piped ? 2 : 1);
+        auto rqs = create_infer_requests(i, is_piped ? num_pipeline_requests(i) : 1);
         m_subrequests[i] = rqs.at(0);
         if (is_piped) {
             m_funcall_pipeline[i].subrequest = rqs.at(1);
+            m_funcall_pipeline[i].reserve.assign(rqs.begin() + 2, rqs.end());
+            m_funcall_pipeline[i].request_per_call = has_request_per_call(i);
         }
 
         LOG_INFO("DONE");
@@ -778,6 +780,9 @@ void ov::npuw::JustInferRequest::propagate_params_to_subrequests() {
         if (m_funcall_pipeline[idx].subrequest) {
             bind_global_params(idx, m_funcall_pipeline[idx].subrequest);
         }
+        for (auto& request : m_funcall_pipeline[idx].reserve) {
+            bind_global_params(idx, request);
+        }
     }
 }
 
@@ -984,11 +989,41 @@ void ov::npuw::JustInferRequest::run_subrequest_for_success(std::size_t idx) {
         auto ctx = make_behavior_context(real_idx, idx);
         behavior->epilogue(ctx);
     }
-    if (is_pipelined(idx) && m_funcall_pipeline[idx].next) {
-        // Swap the next (pipelined, semi-prepared) infer request in the chain
-        // with the default (to be accessed next) one.
-        std::swap(m_subrequests[real_idx], m_funcall_pipeline[real_idx].subrequest);
+    // The last call of a function with a request per call rotates too, so the
+    // next inference starts from the first request again.
+    if (is_pipelined(idx) && (m_funcall_pipeline[idx].next || m_funcall_pipeline[real_idx].request_per_call)) {
+        rotate_pipeline(real_idx);
     }
+}
+
+bool ov::npuw::JustInferRequest::has_request_per_call(std::size_t real_idx) const {
+    const auto* spec = get_runtime_behavior_spec(real_idx);
+    return spec != nullptr && spec->request_per_call;
+}
+
+std::size_t ov::npuw::JustInferRequest::num_pipeline_requests(std::size_t real_idx) const {
+    if (!has_request_per_call(real_idx)) {
+        return 2u;
+    }
+    const auto& submodels = m_npuw_model->m_compiled_submodels;
+    const auto calls = std::count_if(submodels.begin(), submodels.end(), [&](const auto& desc) {
+        return desc.replaced_by == real_idx;
+    });
+    return std::max<std::size_t>(2u, static_cast<std::size_t>(calls));
+}
+
+// The next (pipelined, semi-prepared) infer request in the chain becomes the
+// default (to be accessed next) one. With a request per call, the requests
+// rotate in the call order, so every call gets the same request each time.
+void ov::npuw::JustInferRequest::rotate_pipeline(std::size_t real_idx) {
+    auto& pipeline = m_funcall_pipeline[real_idx];
+    std::swap(m_subrequests[real_idx], pipeline.subrequest);
+    if (pipeline.reserve.empty()) {
+        return;
+    }
+    pipeline.reserve.push_back(std::move(pipeline.subrequest));
+    pipeline.subrequest = std::move(pipeline.reserve.front());
+    pipeline.reserve.pop_front();
 }
 
 void ov::npuw::JustInferRequest::unsafe_during(std::size_t real_idx, std::size_t idx, const std::function<void()>& f) {

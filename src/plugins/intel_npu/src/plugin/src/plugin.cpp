@@ -263,7 +263,7 @@ void Plugin::update_global_properties(const ov::AnyMap& properties) const {
     }
 }
 
-std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model,
+std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& originalModel,
                                                           const ov::AnyMap& properties) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "Plugin::compile_model");
     update_global_properties(properties);
@@ -276,18 +276,18 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     ov::AnyMap localProperties = properties;
     if (localProperties.count(useNpuwKey)) {
         if (localProperties.at(useNpuwKey).as<bool>() == true) {
-            return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), localProperties);
+            return ov::npuw::ICompiledModel::create(originalModel->clone(), shared_from_this(), localProperties);
         } else {
             // NPUW is disabled, remove the key from the properties
             localProperties.erase(useNpuwKey);
         }
-    } else if (ov::npuw::GQACompiledModel::supports(model)) {
+    } else if (ov::npuw::GQACompiledModel::supports(originalModel)) {
         // Zero-config path: detect if the model suits the NPUW_GQA path
         _logger.info("Auto-detected NPUW_GQA path with no NPU_USE_NPUW set; routing through NPUW "
                      "automatically.");
         auto npuwProperties = localProperties;
         npuwProperties[useNpuwKey] = true;
-        return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), npuwProperties);
+        return ov::npuw::ICompiledModel::create(originalModel->clone(), shared_from_this(), npuwProperties);
     }
 
     // DEVICE_ID can be passed both as an index and as a platform name.
@@ -318,14 +318,19 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     localConfig.update(ov::intel_npu::compiler_version.name(), compiler->get_version());
 
+    // The compiled model reports the converted cache inputs to the caller, which allocates the caches from them.
+    const auto model = convert_paged_attention_inputs(originalModel);
+    const bool hasPagedAttention = has_paged_attention(model);
+
     // Resolve HostCompile before batching so the selected mode controls subsequent model and batch handling.
     if (should_use_host_compile_interpreter(model,
                                             compilerType,
                                             localConfig.has<COMPILATION_MODE>(),
                                             localConfig.get<DYNAMIC_SHAPE_TO_STATIC>())) {
-        _logger.info(
-            "NPU_COMPILATION_MODE not set; selecting 'HostCompile_Interpreter' "
-            "for dynamic model (at least one input has a dynamic non-batch dimension, all input ranks static)");
+        _logger.info("NPU_COMPILATION_MODE not set; selecting 'HostCompile_Interpreter' for %s",
+                     hasPagedAttention ? "PagedAttention model"
+                                       : "dynamic model (at least one input has a dynamic non-batch dimension, all "
+                                         "input ranks static)");
         localConfig.update(ov::intel_npu::compilation_mode.name(), "HostCompile_Interpreter");
     }
 
@@ -363,9 +368,10 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
             updateBatchMode(ov::intel_npu::BatchMode::AUTO);
         }
 
-        if (useDynamicGraphForDynamicModel) {
-            // Preserve the dynamic model for HostCompile by skipping plugin-side batching.
-            _logger.info("HostCompile compilation bypasses plugin-side batch handling.");
+        if (useDynamicGraphForDynamicModel || hasPagedAttention) {
+            // Preserve the dynamic model for HostCompile by skipping plugin-side batching. Dim 0 of a PagedAttention
+            // model counts tokens, sequences or cache blocks, never a batch.
+            _logger.info("HostCompile or PagedAttention compilation bypasses plugin-side batch handling.");
             updateBatchMode(ov::intel_npu::BatchMode::COMPILER);
         } else {
             // Handle models with variables (states)
@@ -380,7 +386,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         }
     } else {
         // If the model contains states, it is not supported when handling batching on the plugin
-        shouldHandleBatching = !useDynamicGraphForDynamicModel && model->get_variables().empty();
+        shouldHandleBatching = !useDynamicGraphForDynamicModel && !hasPagedAttention && model->get_variables().empty();
     }
 
     if (shouldHandleBatching) {
@@ -520,7 +526,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                                                         graph,
                                                         localConfig,
                                                         unknownProperties,
-                                                        batch);
+                                                        batch,
+                                                        get_paged_attention_cache_inputs(model));
     } catch (const std::exception& ex) {
         OPENVINO_THROW(ex.what());
     } catch (...) {

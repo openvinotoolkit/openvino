@@ -11,6 +11,7 @@
 
 #include "../llm_compiled_model_utils.hpp"
 #include "../util.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -18,6 +19,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/op_types.hpp"
 
 namespace {
 
@@ -31,6 +33,35 @@ std::shared_ptr<ov::Node> reshape_const_for(const ov::PartialShape& shape) {
     OPENVINO_ASSERT(std::count(target.begin(), target.end(), -1) == 1,
                     "PA: the tokens are not the one dynamic dimension");
     return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{target.size()}, target);
+}
+
+// A copy of the source's producers without rt_info, or none when a model
+// input or a PA op feeds it.
+std::shared_ptr<ov::Node> copy_constant_only(const ov::Output<ov::Node>& source) {
+    const auto& node = source.get_node_shared_ptr();
+    if (ov::op::util::is_parameter(node) || ov::is_type<ov::op::PagedAttentionExtension>(node) ||
+        (node->get_input_size() == 0 && !ov::op::util::is_constant(node))) {
+        return nullptr;
+    }
+    ov::OutputVector args;
+    for (const auto& input : node->input_values()) {
+        const auto copy = copy_constant_only(input);
+        if (!copy) {
+            return nullptr;
+        }
+        args.push_back(copy->output(input.get_index()));
+    }
+    return node->clone_with_new_inputs(args);
+}
+
+// get_constant_from_source skips a chain with a decompression Convert, such as
+// the Convert(f16 Constant) scale of f16 IRs. Its copy without rt_info folds.
+std::shared_ptr<ov::op::v0::Constant> fold_constant_only(const ov::Output<ov::Node>& source) {
+    if (auto folded = ov::util::get_constant_from_source(source)) {
+        return folded;
+    }
+    const auto copy = copy_constant_only(source);
+    return copy ? ov::util::get_constant_from_source(copy->output(source.get_index())) : nullptr;
 }
 
 }  // anonymous namespace
@@ -51,6 +82,19 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         model->validate_nodes_and_infer_types();
     }
 
+    // Gemma-3 takes token types as [tokens, 1], which the model may leave all dynamic, and
+    // sizes its layers from them. The 1 is pinned first, so the layers keep one token per row.
+    if (ov::npuw::util::has_input(model, "token_type_ids")) {
+        const auto param =
+            ov::as_type_ptr<ov::op::v0::Parameter>(model->input("token_type_ids").get_node_shared_ptr());
+        const auto& rank = param->get_partial_shape().rank();
+        OPENVINO_ASSERT(rank == 1 || rank == 2, "PA: token_type_ids are neither [tokens] nor [tokens, 1]");
+        if (rank == 2) {
+            param->set_partial_shape(ov::PartialShape{-1, 1});
+            model->validate_nodes_and_infer_types();
+        }
+    }
+
     // The inputs that stay token-first, with the shapes they have for it.
     std::vector<std::pair<ov::Input<ov::Node>, ov::PartialShape>> token_first;
     for (const auto& node : model->get_ordered_ops()) {
@@ -60,6 +104,24 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         // Queries, keys and values: [tokens, heads * head_size].
         for (const auto i : {util::PAInput::Query, util::PAInput::Key, util::PAInput::Value}) {
             token_first.emplace_back(node->input(i), node->get_input_partial_shape(i));
+        }
+        // Gemma-3 computes the sliding window of its local layers from Constants
+        // and gives its global layers a Constant. NPUW folds the PA blocks of
+        // all of them into one body, which takes a setting from every call only
+        // when each call has it as a Constant. So a setting computed from
+        // Constants becomes one.
+        for (std::size_t i = util::PAInput::Scale; i < node->get_input_size(); ++i) {
+            if (const auto value = fold_constant_only(node->input_value(i))) {
+                node->input(i).replace_source_output(value);
+            }
+        }
+        // Token types from the model input: [tokens] or [tokens, 1].
+        if (node->get_input_size() > util::PAInput::TokenTypeIds &&
+            !ov::op::util::is_constant(node->get_input_node_ptr(util::PAInput::TokenTypeIds))) {
+            const auto rank = node->get_input_partial_shape(util::PAInput::TokenTypeIds).rank();
+            OPENVINO_ASSERT(rank == 1 || rank == 2, "PA: the PA op takes token types neither as [tokens] nor [tokens, 1]");
+            token_first.emplace_back(node->input(util::PAInput::TokenTypeIds),
+                                     rank == 1 ? ov::PartialShape{-1} : ov::PartialShape{-1, 1});
         }
         // The result returns to the layers through a Reshape. Its target was
         // [tokens, 1, heads, head_size] and becomes [1, tokens, heads, head_size].
@@ -113,6 +175,19 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
             }
         }
         param->set_partial_shape(shape);
+    }
+    // The token types take their tokens second as well: [tokens, 1] is the memory of [1, tokens].
+    if (ov::npuw::util::has_input(model, "token_type_ids")) {
+        const auto param =
+            ov::as_type_ptr<ov::op::v0::Parameter>(model->input("token_type_ids").get_node_shared_ptr());
+        param->set_partial_shape(ov::PartialShape{1, -1});
+        for (const auto& reader : param->output(0).get_target_inputs()) {
+            if (ov::is_type<ov::op::v0::Unsqueeze>(reader.get_node())) {
+                for (const auto& unsqueezed : reader.get_node()->output(0).get_target_inputs()) {
+                    unsqueezed.replace_source_output(param->output(0));
+                }
+            }
+        }
     }
     // The per-layer embeddings pinned above take their tokens second too.
     if (ov::npuw::util::has_input(model, "per_layer_inputs")) {

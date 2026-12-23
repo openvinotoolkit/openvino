@@ -180,6 +180,13 @@ protected:
     std::vector<std::shared_ptr<ZeroTensor>>& get_level_zero_inputs(size_t index) const;
 
     void check_network_precision(const ov::element::Type_t precision) const;
+
+    /**
+     * @brief Throws for an input the compiled model writes into: its tensor cannot be used by the device without a
+     * copy, and a copy would not carry the writes back to the caller.
+     */
+    [[noreturn]] void throw_in_place_input_not_zero_copy(size_t inputIndex, const std::string& reason) const;
+
     std::vector<ov::ProfilingInfo> get_profiling_info() const override;
 
     const std::shared_ptr<ZeroInitStructsHolder> _initStructs;
@@ -202,6 +209,9 @@ protected:
     // memory area for the tensor.
     mutable std::vector<std::vector<std::shared_ptr<ZeroTensor>>> _levelZeroInputTensors;
     mutable std::vector<std::shared_ptr<ZeroTensor>> _levelZeroOutputTensors;
+
+    // Inputs the compiled model writes into (PagedAttention caches). Their tensors are used without a copy or rejected.
+    std::vector<bool> _isInPlaceInput;
 
     std::unique_ptr<IPipeline> _pipeline;
     bool _pipelineIsCreated = false;
