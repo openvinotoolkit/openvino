@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-17-38-41-014-51381445206",
+  "timestamp": "2026-12-23T17:38:41Z",
+  "run_id": "51381445206",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51381445206",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "72c10ef5e6a64771c4dcbbeded636b9b1099ff55",
+  "pr_number": "41448",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41448",
+  "author": "riverlijunjie",
+  "category": "Network",
+  "title": "Upload Test Results fails with CreateArtifact ECONNREFUSED after tests pass",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "All 11 pytest invocations passed (246 passed, 66 skipped, 0 failed); the final 'Upload Test Results' step failed with CreateArtifact ECONNREFUSED."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the PyTorch Models tests job failed."
+    }
+  ],
+  "key_errors": [
+    "job-158778276540.log:244107 ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "job-158778276540.log:244108 If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints",
+    "job-158778276540.log:244086 [VERBOSE] Glob matched 11 path(s) before filtering directories; 244105 Artifact name is valid!; 244106 Root directory input is valid!",
+    "job-158778276540.log:243994 ============ 37 passed, 1 skipped, 241 warnings in 74.13s (0:01:14) ============",
+    "job-158778276540.log:17735 pyctcdecode 0.5.0 requires numpy<2.0.0 ... numpy 2.2.6 which is incompatible; ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. (pyctcdecode 0.5.0 requires numpy<2.0.0, but numpy 2.2.6 is installed; non-fatal)"
+  ],
+  "root_cause": "All 11 pytest invocations in the PyTorch Models tests job passed with no FAILED or ERROR lines (246 passed, 66 skipped). The job failed only at the 'Upload Test Results' step (ababushk/upload-artifact). The VERBOSE log shows the action found all 11 TEST-torch*.html files and passed name and root validation, then the CreateArtifact call got ECONNREFUSED at 17:33:19.94Z, about 43 ms later. This is a runner-to-GitHub-artifact-service connection failure on aks-linux-8-cores-32gb. It is a transport problem, not a test or code failure. The triggering commit (#41448, GPU MoE 3GEMM refactor, src/plugins/intel_gpu) is not exercised by the PyTorch model tests. The pip dependency-resolver conflict (pyctcdecode vs numpy 2.2.6) is a pre-existing non-fatal warning and is not the cause. The same signature has been recorded 4 times before (2026-10-20 to 2026-12-12), so this is a recurring systemic network issue.",
+  "reproduction_steps": "N/A: the failure is a connectivity error from the self-hosted runner to the GitHub Actions artifact service and cannot be reproduced locally. The tests themselves can be rerun locally with: python3 -m pytest ${MODEL_HUB_TESTS_INSTALL_DIR}/pytorch -m precommit -v",
+  "recommended_actions": [
+    "Confirm that the rerun of this run passes. If it does, classify this run as a transient infrastructure failure.",
+    "Ask infrastructure to check runner egress and connectivity from the aks-linux-8-cores-32gb pool to the GitHub Actions artifact/results endpoints around 2026-12-23T17:33Z.",
+    "Consider a bounded retry around the ababushk/upload-artifact step in the PyTorch Models tests job so that a transient ECONNREFUSED does not fail a job whose tests passed.",
+    "Track as a recurring systemic network issue: this is the 5th occurrence of signature b6957c2b9e09de1c across several runners."
+  ],
+  "prevention_strategies": "Add retry or continue-on-error handling for artifact upload steps whose tests already passed. Monitor runner-to-GitHub endpoint connectivity on the AKS runner pools, and alert on repeated CreateArtifact/FinalizeArtifact/ListArtifacts ECONNREFUSED errors.",
+  "historical_context": "Matches pattern b6957c2b9e09de1c 'Upload Test Results fails with CreateArtifact ECONNREFUSED after tests pass' (4 prior occurrences, 2026-10-20 to 2026-12-12; the latest is investigation 2026-12-12-07-40-40-289-48939889994, a Windows runner). Related signatures for the same network window: FinalizeArtifact ECONNREFUSED (0c33a04c2cbe783c), ListArtifacts ECONNREFUSED (1808e665f1f70825), CreateArtifact ENOTFOUND (4e9cf236bf92d555), CreateArtifact ECONNRESET (82aa1e36edec3176)."
+}

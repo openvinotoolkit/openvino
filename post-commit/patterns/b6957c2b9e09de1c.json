@@ -4,22 +4,24 @@
     "signature_hash": "b6957c2b9e09de1c",
     "title": "Upload Test Results fails with CreateArtifact ECONNREFUSED after tests pass",
     "category": "Network",
-    "count": 4,
+    "count": 5,
     "first_seen": "2026-10-20T09:39:52Z",
-    "last_seen": "2026-12-12T07:40:40Z",
+    "last_seen": "2026-12-23T17:38:41Z",
     "recent_run_urls": [
+        "https://github.com/openvinotoolkit/openvino/actions/runs/51381445206",
         "https://github.com/openvinotoolkit/openvino/actions/runs/48939889994",
         "https://github.com/openvinotoolkit/openvino/actions/runs/48656330792",
         "https://github.com/openvinotoolkit/openvino/actions/runs/47749120466",
         "https://github.com/openvinotoolkit/openvino/actions/runs/39398307178"
     ],
     "affected_commits": [
+        "72c10ef5e6a64771c4dcbbeded636b9b1099ff55",
         "36a1b983d05dd04e3a7a757b0e97f4ae070780db",
         "7f2a7b7df940092445710f40092082f6bba2383c",
         "2cf165666a017690512f663d917a40455e1019ea",
         "1abe3a481f4174005289654b441de030b7df4242"
     ],
     "recent_timestamps": [
-        "2026-12-12T07:40:40Z"
+        "2026-12-23T17:38:41Z"
     ]
 }
