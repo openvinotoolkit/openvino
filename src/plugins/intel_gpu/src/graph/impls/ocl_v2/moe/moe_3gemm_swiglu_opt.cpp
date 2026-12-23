@@ -427,7 +427,6 @@ protected:
 };
 
 // Performance tuning parameters
-#    define N_BLOCK      4
 #    define SUBGROUP_NUM 8
 
 size_t get_gemv_subgroup_size(const RuntimeParams& params) {
@@ -500,9 +499,36 @@ bool routed_weights_are_4bit(const RuntimeParams& params) {
     });
 }
 
+// U4_GROUP_LOAD8 of moe_3gemm_swiglu_mlp.cl: unsigned u4 weights on f16 activations, read 8 group-64 iterations at a time
+// (one byte per lane), with the weight storage and the per-group arithmetic unchanged
+bool can_use_u4_group_load8(const RuntimeParams& params) {
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    const auto is_unsigned = [&](MOE3GemmInputIndex weight) {
+        return !ov::element::Type(params.get_input_layout(static_cast<size_t>(weight)).data_type).is_signed();
+    };
+    const bool sg32 = get_gemv_subgroup_size(params) == 32;
+    // Its N_BLOCK 16 gate_up dispatch runs slots * inter_size / 16 subgroups per token, 8 times fewer than the MOE_WIDE one:
+    // take it only where one token still keeps half of the hardware threads busy, as MoE3GemmInt3Gemv::get_nb() does. slots
+    // is top_k, or 1 for the shared expert on its own.
+    const auto& info = params.get_device_info();
+    const size_t threads = static_cast<size_t>(info.execution_units_count) * std::max<uint32_t>(info.num_threads_per_eu, 1);
+    const bool fills_gpu = std::max<size_t>(config.top_k, 1) * config.inter_size / 16 >= threads / 2;
+    const bool f16_activations = params.get_input_layout(0).data_type == ov::element::f16;
+    // The kernel decodes unsigned nibbles only
+    const bool u4_weights = routed_weights_are_4bit(params) && is_unsigned(MOE3GemmInputIndex::WEIGHT_0) && is_unsigned(MOE3GemmInputIndex::WEIGHT_1) &&
+                            is_unsigned(MOE3GemmInputIndex::WEIGHT_2);
+    // With 32-wide subgroups, groups of 64 make the 64-element iterations (get_gemv_iteration_size()) whole groups
+    const bool groups_of_64 = get_group_size(config, config.hidden_size) == 64 && get_group_size(config, config.inter_size) == 64;
+    // K a whole number of 8-group loads. N, the K of the other GEMV, is then a multiple of 16 * SUBGROUP_NUM, which keeps
+    // the N_BLOCK 16 dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} uniform.
+    const bool whole_loads = config.hidden_size % (8 * 64) == 0 && config.inter_size % (8 * 64) == 0;
+    static_assert((8 * 64) % (16 * SUBGROUP_NUM) == 0, "U4_GROUP_LOAD8 needs N a multiple of 16 * SUBGROUP_NUM");
+    return sg32 && fills_gpu && f16_activations && u4_weights && groups_of_64 && whole_loads;
+}
+
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
 // in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree.
-bool use_moe_wide(const RuntimeParams& params) {
+bool can_use_moe_wide(const RuntimeParams& params) {
     if (!routed_weights_are_4bit(params)) {
         return false;
     }
@@ -513,14 +539,41 @@ bool use_moe_wide(const RuntimeParams& params) {
            get_group_size(config, config.inter_size) % 8 == 0;
 }
 
+// The batched GEMV variant of moe_3gemm_swiglu_mlp.cl: the JIT constants (MOE_WIDE, U4_GROUP_LOAD8 and N_BLOCK) and the
+// dispatches of a stage all follow it
+enum class GemvScheme {
+    slm_staged,      // activations staged in SLM, N_BLOCK rows per subgroup
+    wide,            // MOE_WIDE
+    u4_group_load8,  // U4_GROUP_LOAD8
+};
+
+// U4_GROUP_LOAD8 takes precedence where MOE_WIDE applies too: a subgroup reads the activations once for 16 output rows (MOE_WIDE:
+// 2 or 4), and a lane loads the scale and zero point of one of 32 groups once per row pair instead of per row and K step.
+GemvScheme get_gemv_scheme(const RuntimeParams& params) {
+    if (can_use_u4_group_load8(params)) {
+        return GemvScheme::u4_group_load8;
+    }
+    if (can_use_moe_wide(params)) {
+        return GemvScheme::wide;
+    }
+    return GemvScheme::slm_staged;
+}
+
 // Output rows per subgroup of the batched GEMVs. The wide gate_up streams 2 rows of both matrices, which fills the GPU with
 // one wave of subgroups for the routed experts; with the shared expert in an extra slot (shared_slot) that would take a
-// second wave, so it keeps 4 rows.
+// second wave, so it keeps 4 rows. U4_GROUP_LOAD8 takes 16 rows, a shared slot included, to amortize the activation staging
+// over more outputs.
 size_t get_gemv_n_block(const RuntimeParams& params, bool down, bool shared_slot) {
-    if (!use_moe_wide(params) || down || shared_slot) {
-        return N_BLOCK;
+    constexpr size_t default_n_block = 4;
+    switch (get_gemv_scheme(params)) {
+    case GemvScheme::u4_group_load8:
+        return 16;
+    case GemvScheme::wide:
+        return down || shared_slot ? default_n_block : 2;
+    case GemvScheme::slm_staged:
+        return default_n_block;
     }
-    return 2;
+    OPENVINO_THROW("Unknown MoE GEMV scheme");
 }
 
 // MOE_W_VEC 2 of moe_3gemm_swiglu_mlp.cl (MOE_WIDE): a lane reads 2 dwords of a 4-bit row per K step, which takes K steps of
@@ -528,7 +581,7 @@ size_t get_gemv_n_block(const RuntimeParams& params, bool down, bool shared_slot
 bool use_moe_w_vec2(const RuntimeParams& params, bool down) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const size_t k = down ? config.inter_size : config.hidden_size;
-    return use_moe_wide(params) && k % (16 * get_gemv_subgroup_size(params)) == 0 && get_group_size(config, k) % 16 == 0;
+    return get_gemv_scheme(params) == GemvScheme::wide && k % (16 * get_gemv_subgroup_size(params)) == 0 && get_group_size(config, k) % 16 == 0;
 }
 
 void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down = false) {
@@ -543,9 +596,10 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("EXPERT_NUM", desc->_config.num_expert);
     jit.make("HIDDEN_SIZE", desc->_config.hidden_size);
     jit.make("INTERMEDIATE_SIZE", desc->_config.inter_size);
+    const auto gemv_scheme = get_gemv_scheme(params);
     jit.make("N_BLOCK", get_gemv_n_block(params, down, has_shared_expert(params)));
-    jit.make("MOE_WIDE", use_moe_wide(params) ? 1 : 0);
-    if (use_moe_wide(params)) {
+    jit.make("MOE_WIDE", gemv_scheme == GemvScheme::wide ? 1 : 0);
+    if (gemv_scheme == GemvScheme::wide) {
         // MOE_W_VEC / MOE_W_UNR: 2 dwords of a 4-bit row per lane and K step where the K size and the groups allow it; gate_up
         // then runs its K loop not unrolled (unrolled 4 times it spilled and ran slower)
         const bool vec2 = use_moe_w_vec2(params, down);
@@ -597,6 +651,7 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     const auto gate_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
     const auto up_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1)).data_type;
     const auto down_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2)).data_type;
+    jit.make("U4_GROUP_LOAD8", gemv_scheme == GemvScheme::u4_group_load8 ? 1 : 0);
     jit.make("GATE_WEIGHT_DT", moe_weight_code(gate_wdt));
     jit.make("UP_WEIGHT_DT", moe_weight_code(up_wdt));
     jit.make("DOWN_WEIGHT_DT", moe_weight_code(down_wdt));
@@ -723,7 +778,7 @@ bool is_shared_mixed_supported(const RuntimeParams& params) {
 // work-groups, ran fastest with 4 parts and MOE_SHARED_FIRST, while down, several waves of work-groups, was fastest with one
 // part.
 size_t get_shared_split(const RuntimeParams& params, bool down) {
-    if (!has_shared_expert(params) || is_shared_compressed_as_routed(params) || !use_moe_wide(params)) {
+    if (!has_shared_expert(params) || is_shared_compressed_as_routed(params) || get_gemv_scheme(params) != GemvScheme::wide) {
         return 1;
     }
     const size_t split = down ? 1 : 4;
@@ -737,7 +792,7 @@ void add_shared_mixed_consts(const RuntimeParams& params, JitConstants& jit, boo
     }
     // The shared expert's work-groups first in dispatch order (MOE_SHARED_FIRST): its longer blocks then start first
     jit.make("MOE_SHARED_SPLIT", get_shared_split(params, down));
-    jit.make("MOE_SHARED_FIRST", use_moe_wide(params) ? 1 : 0);
+    jit.make("MOE_SHARED_FIRST", get_gemv_scheme(params) == GemvScheme::wide ? 1 : 0);
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const auto shared_params = make_shared_params(params);
     const auto& shared_config = shared_params.typed_desc<moe_3gemm_fused_compressed>()->_config;
@@ -1376,6 +1431,8 @@ public:
     // runs elsewhere or there is none)
     std::array<size_t, 2> gemv_n_blocks{};
     std::array<size_t, 2> gemv_shared_slots{};
+    // N_BLOCK of the shared expert's own batched GEMV stages (SharedGemv::batched_gemv), per GEMV, as they are compiled
+    std::array<size_t, 2> shared_gemv_n_blocks{};
     // Activation group size per MoE3GemmDynQuan::Projection, which depends on the compile-time config; set when an
     // impl runs on dynamically quantized activations
     std::array<size_t, 2> dyn_quan_group_sizes{};
@@ -1620,6 +1677,10 @@ public:
                 const bool int3 = shared_gemv == SharedGemv::int3_gemv;
                 add_stage(int3 ? int3_gemv_gate_up_shared : mlp_gate_up_shared, shared_params);
                 add_stage(int3 ? int3_gemv_down_shared : mlp_down_shared, shared_params);
+                // With the params and the function that set N_BLOCK of these stages (add_common_consts())
+                for (const bool down : {false, true}) {
+                    shared_gemv_n_blocks[down ? 1 : 0] = int3 ? 0 : get_gemv_n_block(shared_params, down, has_shared_expert(shared_params));
+                }
             }
         }
         if (is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) {
@@ -1975,7 +2036,7 @@ public:
             ob << int3_gemv_has_zp[i] << shared_int3_gemv_has_zp[i];
         }
         for (size_t i = 0; i < gemv_n_blocks.size(); ++i) {
-            ob << gemv_n_blocks[i] << gemv_shared_slots[i];
+            ob << gemv_n_blocks[i] << gemv_shared_slots[i] << shared_gemv_n_blocks[i];
         }
         ob << onednn_dyn_quan << dyn_quan_threshold;
         for (size_t group_size : dyn_quan_group_sizes) {
@@ -2003,7 +2064,7 @@ public:
             ib >> int3_gemv_has_zp[i] >> shared_int3_gemv_has_zp[i];
         }
         for (size_t i = 0; i < gemv_n_blocks.size(); ++i) {
-            ib >> gemv_n_blocks[i] >> gemv_shared_slots[i];
+            ib >> gemv_n_blocks[i] >> gemv_shared_slots[i] >> shared_gemv_n_blocks[i];
         }
         ib >> onednn_dyn_quan >> dyn_quan_threshold;
         for (size_t& group_size : dyn_quan_group_sizes) {
@@ -2048,6 +2109,7 @@ public:
         cur_moe->shared_int3_gemv_has_zp = shared_int3_gemv_has_zp;
         cur_moe->gemv_n_blocks = gemv_n_blocks;
         cur_moe->gemv_shared_slots = gemv_shared_slots;
+        cur_moe->shared_gemv_n_blocks = shared_gemv_n_blocks;
         cur_moe->_shared_gate_up_group_size = _shared_gate_up_group_size;
         cur_moe->_shared_down_group_size = _shared_down_group_size;
         cur_moe->onednn_dyn_quan = onednn_dyn_quan;
@@ -2471,21 +2533,19 @@ public:
             return execute_stage({ret_event}, instance, *int3_gemv_down_shared, down_args, {scratch.x}, gws(Projection::DOWN), {simd, sgn, 1});
         }
         const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
-        // the stages are compiled with make_shared_params(), which keeps the shared expert, so add_common_consts() gives them
-        // the shared-slot N_BLOCK
         auto ret_event = execute_stage({dep},
                                        instance,
                                        *mlp_gate_up_shared,
                                        gate_up_args,
                                        {scratch.gate},
-                                       {token_num, subgroup_size, static_cast<size_t>(_intermediate_size) / N_BLOCK},
+                                       {token_num, subgroup_size, static_cast<size_t>(_intermediate_size) / shared_gemv_n_blocks[0]},
                                        {1, subgroup_size, SUBGROUP_NUM});
         return execute_stage({ret_event},
                              instance,
                              *mlp_down_shared,
                              down_args,
                              {scratch.x},
-                             {token_num, subgroup_size, static_cast<size_t>(_hidden_size) / N_BLOCK},
+                             {token_num, subgroup_size, static_cast<size_t>(_hidden_size) / shared_gemv_n_blocks[1]},
                              {1, subgroup_size, SUBGROUP_NUM});
     }
 
