@@ -16,6 +16,7 @@
 #include <iostream>
 #include <numeric>
 #include <algorithm>
+#include <stdexcept>
 #include <sstream>
 #include <vector>
 #include <string>
@@ -448,6 +449,9 @@ private:
             return sizes;
         }
 
+        // Fill through a raw pointer: push_back reloads/stores the end pointer on every iteration
+        sizes.resize(n);
+        value_type* out = sizes.data();
         for (size_t i = 0; i < n; ++i) {
             const char c = output_order[i];
             const auto pos = internal_order.find(c);
@@ -455,10 +459,33 @@ private:
                 throw std::domain_error(std::string("Unknown coord type: ") + c);
             }
 
-            sizes.push_back(_sizes[pos]);
+            out[i] = _sizes[pos];
         }
 
         return sizes;
+    }
+
+    // Non-allocating variant of sizes(fmt): writes order().size() values to @p out, returns that count.
+    size_t fill_sizes(const cldnn::format& fmt, value_type* out, size_t out_capacity) const {
+        const auto& output_order = fmt.order();
+        const auto& internal_order = fmt.internal_order();
+        const size_t n = output_order.size();
+        if (n > out_capacity) {
+            throw std::length_error("tensor::fill_sizes: output buffer is too small");
+        }
+        if (n <= internal_order.size() && internal_order.compare(0, n, output_order) == 0) {
+            std::copy(_sizes, _sizes + n, out);
+            return n;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const char c = output_order[i];
+            const auto pos = internal_order.find(c);
+            if (pos == std::string::npos) {
+                throw std::domain_error(std::string("Unknown coord type: ") + c);
+            }
+            out[i] = _sizes[pos];
+        }
+        return n;
     }
 
 public:
@@ -547,22 +574,32 @@ public:
     /// @brief Calculates linear offset for given @p coord within current tensor.
     /// @param coord The coordinate within current tensor.
     size_t get_linear_offset(const tensor& coord, const cldnn::format& fmt) const {
-        // Reserve room for the extra block dimensions appended below
-        constexpr size_t extra_capacity = 8;
-        auto my_sizes = this->sizes_with_capacity(fmt, extra_capacity);
-        auto adjusted_coords = coord.sizes_with_capacity(fmt, extra_capacity);
+        // Fixed-size buffers (no heap allocation): format dims + block dims + at most one extra split dim
+        constexpr size_t max_dims = 32;
+        value_type my_sizes_buf[max_dims];
+        value_type coords_buf[max_dims];
+        const auto& blocks = fmt.block_sizes();
+        const size_t base_n = fmt.order().size();
+        if (base_n + blocks.size() + 1 > max_dims) {
+            throw std::length_error("tensor::get_linear_offset: too many dimensions");
+        }
+        size_t cnt = this->fill_sizes(fmt, my_sizes_buf, max_dims);
+        coord.fill_sizes(fmt, coords_buf, max_dims);
+        value_type* my_sizes = my_sizes_buf;
+        value_type* adjusted_coords = coords_buf;
 
         // Extend N-dimensional format with B blocked dimensions to (N+B) sizes
-        for (const auto& block : fmt.block_sizes()) {
+        for (const auto& block : blocks) {
             auto block_axis = block.first;
             auto block_size = block.second;
             auto external_axis = fmt.internal_to_external(block_axis);
 
-            my_sizes.push_back(block_size);
+            my_sizes[cnt] = block_size;
             my_sizes[external_axis] = ceil_div(my_sizes[external_axis], block_size);
 
-            adjusted_coords.push_back(adjusted_coords[external_axis] % block_size);
+            adjusted_coords[cnt] = adjusted_coords[external_axis] % block_size;
             adjusted_coords[external_axis] /= block_size;
+            ++cnt;
         }
 
         if (fmt == cldnn::format::os_is_yx_isa8_osv8_isv4 &&  // TODO Fix offsets calculation for formats below
@@ -583,13 +620,14 @@ public:
             const auto yxsv = 4;
             const auto flat_xy = adjusted_coords[4] + adjusted_coords[3] * my_sizes[4];
 
-            my_sizes.push_back(yxsv);
+            my_sizes[cnt] = yxsv;
             my_sizes[4] = ceil_div(my_sizes[3] * my_sizes[4], yxsv);
             my_sizes[3] = 1;
 
-            adjusted_coords.push_back(flat_xy % yxsv);
+            adjusted_coords[cnt] = flat_xy % yxsv;
             adjusted_coords[4] = flat_xy / yxsv;
             adjusted_coords[3] = 0;
+            ++cnt;
         } else if (fmt == cldnn::format::os_iyx_osv32__ai32 && !is_aligned_to(my_sizes[1], 32)) {
             my_sizes[1] = align_to(my_sizes[1], 32);
         } else if ((fmt == cldnn::format::iy_xs_os_xsv2_osv8__ao32 || fmt == cldnn::format::iy_xs_os_xsv2_osv16__ao32) && !is_aligned_to(my_sizes[3], 32)) {
@@ -598,22 +636,24 @@ public:
             const auto yxsv = 2;
             auto flat_xy = adjusted_coords[2] + adjusted_coords[1] * my_sizes[2];
 
-            my_sizes.insert(std::prev(my_sizes.end()), yxsv);
+            my_sizes[cnt] = my_sizes[cnt - 1];
+            my_sizes[cnt - 1] = yxsv;
             my_sizes[2] = ceil_div(my_sizes[1] * my_sizes[2], yxsv);
             my_sizes[1] = 1;
 
-            adjusted_coords.insert(std::prev(adjusted_coords.end()), flat_xy % yxsv);
+            adjusted_coords[cnt] = adjusted_coords[cnt - 1];
+            adjusted_coords[cnt - 1] = flat_xy % yxsv;
             adjusted_coords[2] = flat_xy / yxsv;
             adjusted_coords[1] = 0;
+            ++cnt;
         } else if ((fmt == cldnn::format::giy_xs_os_xsv2_osv8__ao32 || fmt == cldnn::format::giy_xs_os_xsv2_osv16__ao32) && !is_aligned_to(my_sizes[3], 32)) {
             my_sizes[4] = align_to(my_sizes[4], 32);
         }
 
-        assert(my_sizes.size() == adjusted_coords.size());
-        assert(!adjusted_coords.empty());
+        assert(cnt > 0);
 
         size_t offset = adjusted_coords[0];
-        for (size_t i = 1; i < adjusted_coords.size(); i++) {
+        for (size_t i = 1; i < cnt; i++) {
             offset = offset * my_sizes[i] + adjusted_coords[i];
         }
         return offset;
