@@ -28,6 +28,7 @@ constexpr size_t kMergeBalance = 2;
 constexpr size_t kMinChunkSize = 1024;
 constexpr size_t kMinFewRowsSortSize = 4096;
 constexpr size_t kFewRowsFillDivisor = 2;
+constexpr size_t kMaxBf16TopK1RadixRows = 1024;
 
 struct ChunkConfig {
     size_t chunks = 1;
@@ -51,7 +52,8 @@ std::string GetOperationNumberString(const arg_max_min_params& params) {
     switch (params.argMaxMinAxis) {
         case ArgMaxMinAxis::BATCH: return toVectorMulString({dims.x(), dims.y(), dims.z(), dims.f()});
         case ArgMaxMinAxis::FEATURE: return toVectorMulString({dims.x(), dims.y(), dims.z(), dims.b()});
-        case ArgMaxMinAxis::Z: return toVectorMulString({dims.y(), dims.z(), dims.f(), dims.b()});
+        case ArgMaxMinAxis::Z:
+            return toVectorMulString({dims.x(), dims.y(), dims.f(), dims.b()});
         case ArgMaxMinAxis::Y: return toVectorMulString({dims.x(), dims.z(), dims.f(), dims.b()});
         case ArgMaxMinAxis::X: return toVectorMulString({dims.y(), dims.z(), dims.f(), dims.b()});
         default: throw std::invalid_argument("Unsupported axis");
@@ -330,11 +332,11 @@ KernelsPriority ArgMaxMinKernelTopKRadix::GetKernelsPriority(const Params& p) co
     // For small sort sizes, and for k=1 (pure argmax/argmin) below 1024 values,
     // the axis kernel's simple reduction is more efficient — especially when there
     // are many independent operations that amplify per-WG overhead.
-    // BF16 is excluded from the k=1 rule: the axis kernel scans BF16 rows linearly for k=1,
-    // so radix is already faster from 128 values.
-    const bool bf16 = params.inputs[0].GetDType() == Datatype::BF16;
-    const size_t min_radix_sort_size = (bf16 && params.topK == 1) ? 128 : 256;
-    if (sort_size < min_radix_sort_size || (params.topK == 1 && sort_size < 1024 && !bf16)) {
+    // Radix can beat the BF16 axis scan from 128 values with few rows. Keep
+    // the default threshold if there are many rows or their count is unknown.
+    const bool prefer_short_bf16_rows = params.topK == 1 && sort_size >= 128 && sort_size < 1024 && params.inputs[0].GetDType() == Datatype::BF16 &&
+                                        !params.has_dynamic_tensors() && GetOperationNumber(params) <= kMaxBf16TopK1RadixRows;
+    if (!prefer_short_bf16_rows && (sort_size < 256 || (params.topK == 1 && sort_size < 1024))) {
         return FORCE_PRIORITY_5;
     }
 

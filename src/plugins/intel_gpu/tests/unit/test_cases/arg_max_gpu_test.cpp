@@ -1223,7 +1223,7 @@ TEST(arg_max_gpu_topk_radix, dynamic_f32_dflash_shape_transitions_use_radix) {
 }
 
 namespace {
-// The radix kernel supports both floating point input types, so every case below runs for both.
+// BF16 is covered by dedicated tests below.
 using topk_radix_data_types = ::testing::Types<ov::float16, float>;
 
 struct topk_radix_type_names {
@@ -2002,6 +2002,89 @@ TEST(arg_max_gpu_topk_radix, bf16_k1_short_rows_select_radix) {
                                                              false));
 }
 
+TEST(arg_max_gpu_topk_radix, bf16_k1_short_axis_selection_depends_on_rows) {
+    const auto generate = [](size_t rows, size_t row_size) {
+        return topk_radix_random_values(rows, row_size, 47);
+    };
+    const auto check = [&](const ov::PartialShape& shape, const ov::PartialShape& input_shape, const char* kernel) {
+        ASSERT_NO_FATAL_FAILURE(
+            run_topk_radix_case<ov::bfloat16>(shape, {input_shape}, 1, ov::op::TopKMode::MAX, 1, generate, ov::op::TopKSortType::SORT_VALUES, kernel, false));
+    };
+    ASSERT_NO_FATAL_FAILURE(check({1024, 128, 1, 1}, {1024, 128, 1, 1}, "arg_max_min_topk_radix"));
+    ASSERT_NO_FATAL_FAILURE(check({1025, 128, 1, 1}, {1025, 128, 1, 1}, "arg_max_min_axis"));
+    ASSERT_NO_FATAL_FAILURE(check({-1, 128, 1, 1}, {2, 128, 1, 1}, "arg_max_min_axis"));
+}
+
+TEST(arg_max_gpu_topk_radix, bf16_k1_dynamic_batch_z_axis) {
+    constexpr int32_t sort_size = 128;
+    constexpr int32_t x_size = 4;
+    const layout dynamic_input{ov::PartialShape{-1, 1, sort_size, 1, x_size}, data_types::bf16, format::bfzyx};
+    auto& engine = get_test_engine();
+    topology topology;
+    topology.add(input_layout("input", dynamic_input));
+    auto topk = arg_max_min("arg_max", {input_info("input")}, ov::op::TopKMode::MAX, 1, 2, ov::op::TopKSortType::SORT_VALUES, true, true, data_types::bf16, 2);
+    topk.output_data_types = {data_types::bf16, data_types::i32};
+    topology.add(topk);
+
+    for (const bool force_radix : {false, true}) {
+        const char* kernel = force_radix ? "arg_max_min_topk_radix" : "arg_max_min_axis";
+        SCOPED_TRACE(kernel);
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        if (force_radix) {
+            config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"arg_max", {format::bfzyx, kernel, impl_types::ocl}}}));
+        }
+        network network(engine, topology, config);
+        for (const int32_t batch : {2, 1}) {
+            SCOPED_TRACE(batch);
+            auto input = engine.allocate_memory(layout{ov::PartialShape{batch, 1, sort_size, 1, x_size}, data_types::bf16, format::bfzyx});
+            std::vector<ov::bfloat16> data(batch * sort_size * x_size, ov::bfloat16(-1.0f));
+            for (int32_t b = 0; b < batch; ++b) {
+                for (int32_t x = 0; x < x_size; ++x) {
+                    const int32_t row = b * x_size + x;
+                    const int32_t z = row + 1;
+                    data[(b * sort_size + z) * x_size + x] = ov::bfloat16(static_cast<float>(z + 10));
+                }
+            }
+            set_values(input, data);
+            network.set_input_data("input", input);
+            const auto outputs = network.execute();
+            const auto info = network.get_primitive_info("arg_max");
+            ASSERT_NE(info.find(kernel), std::string::npos) << info;
+            const auto inst = network.get_primitive("arg_max");
+            ASSERT_TRUE(inst->get_impl()->is_dynamic());
+
+            const auto out_values = outputs.at("arg_max").get_memory();
+            const auto out_indices = inst->output_memory_ptr(1);
+            ASSERT_TRUE(out_values);
+            ASSERT_TRUE(out_indices);
+            ASSERT_EQ(out_values->get_layout().get_partial_shape(), (ov::PartialShape{batch, 1, 1, 1, x_size}));
+            ASSERT_EQ(out_indices->get_layout().get_partial_shape(), out_values->get_layout().get_partial_shape());
+            cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> values_ptr(out_values, get_test_stream());
+            cldnn::mem_lock<int32_t, mem_lock_type::read> indices_ptr(out_indices, get_test_stream());
+            for (int32_t row = 0; row < batch * x_size; ++row) {
+                EXPECT_EQ(indices_ptr[row], row + 1) << "row " << row;
+                EXPECT_EQ(static_cast<float>(values_ptr[row]), static_cast<float>(row + 11)) << "row " << row;
+            }
+        }
+    }
+}
+
+TEST(arg_max_gpu_topk_radix, bf16_k2_short_axis_selects_axis) {
+    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>(
+        {2, 200, 1, 1},
+        {{2, 200, 1, 1}},
+        1,
+        ov::op::TopKMode::MAX,
+        2,
+        [](size_t rows, size_t row_size) {
+            return topk_radix_random_values(rows, row_size, 53);
+        },
+        ov::op::TopKSortType::SORT_VALUES,
+        "arg_max_min_axis",
+        false));
+}
+
 TEST(arg_max_gpu_topk_radix, bf16_static_special_values) {
     for (const auto mode : {ov::op::TopKMode::MAX, ov::op::TopKMode::MIN}) {
         SCOPED_TRACE(mode);
@@ -2043,11 +2126,68 @@ TEST(arg_max_gpu_topk_radix, bf16_two_outputs_preserve_input_bits) {
     auto input = engine.allocate_memory(layout{ov::PartialShape{1, sort_size, 1, 1}, data_types::bf16, format::bfyx});
     set_values(input, values);
 
+    for (const bool values_first : {true, false}) {
+        SCOPED_TRACE(values_first);
+        const auto first_type = values_first ? data_types::bf16 : data_types::i32;
+        const auto second_type = values_first ? data_types::i32 : data_types::bf16;
+        topology topology;
+        topology.add(input_layout("input", input->get_layout()));
+        auto topk = arg_max_min("arg_max",
+                                {input_info("input")},
+                                ov::op::TopKMode::MAX,
+                                top_k,
+                                1,
+                                ov::op::TopKSortType::SORT_VALUES,
+                                values_first,
+                                true,
+                                first_type,
+                                2);
+        topk.output_data_types = {first_type, second_type};
+        topology.add(topk);
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+        const auto outputs = network.execute();
+        const auto info = network.get_primitive_info("arg_max");
+        ASSERT_NE(info.find("arg_max_min_topk_radix"), std::string::npos) << info;
+
+        const auto first = outputs.at("arg_max").get_memory();
+        const auto second = network.get_primitive("arg_max")->output_memory_ptr(1);
+        const auto& out_values = values_first ? first : second;
+        const auto& out_indices = values_first ? second : first;
+        ASSERT_TRUE(out_values);
+        ASSERT_TRUE(out_indices);
+        ASSERT_EQ(out_values->get_layout().data_type, data_types::bf16);
+        ASSERT_EQ(out_indices->get_layout().data_type, data_types::i32);
+        ASSERT_EQ(out_values->get_layout().count(), expected_indices.size());
+        ASSERT_EQ(out_indices->get_layout().count(), expected_indices.size());
+        cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> values_ptr(out_values, get_test_stream());
+        cldnn::mem_lock<int32_t, mem_lock_type::read> indices_ptr(out_indices, get_test_stream());
+        for (size_t i = 0; i < expected_indices.size(); ++i) {
+            EXPECT_EQ(indices_ptr[i], expected_indices[i]);
+            EXPECT_EQ(values_ptr[i].to_bits(), values[expected_indices[i]].to_bits());
+        }
+    }
+}
+
+TEST(arg_max_gpu_topk_radix, bf16_input_f32_values_output) {
+    constexpr int32_t sort_size = 512;
+    constexpr uint32_t top_k = 2;
+    const std::vector<int32_t> expected_indices = {11, 4};
+    std::vector<ov::bfloat16> values(sort_size, ov::bfloat16(-1.0f));
+    values[11] = ov::bfloat16(-9.0f);
+    values[4] = ov::bfloat16(-5.0f);
+
+    auto& engine = get_test_engine();
+    auto input = engine.allocate_memory(layout{ov::PartialShape{1, sort_size, 1, 1}, data_types::bf16, format::bfyx});
+    set_values(input, values);
     topology topology;
     topology.add(input_layout("input", input->get_layout()));
     auto topk =
-        arg_max_min("arg_max", {input_info("input")}, ov::op::TopKMode::MAX, top_k, 1, ov::op::TopKSortType::SORT_VALUES, true, true, data_types::bf16, 2);
-    topk.output_data_types = {data_types::bf16, data_types::i32};
+        arg_max_min("arg_max", {input_info("input")}, ov::op::TopKMode::MIN, top_k, 1, ov::op::TopKSortType::SORT_VALUES, true, true, data_types::f32, 2);
+    topk.output_data_types = {data_types::f32, data_types::i32};
     topology.add(topk);
 
     auto config = get_test_default_config(engine);
@@ -2062,15 +2202,15 @@ TEST(arg_max_gpu_topk_radix, bf16_two_outputs_preserve_input_bits) {
     const auto out_indices = network.get_primitive("arg_max")->output_memory_ptr(1);
     ASSERT_TRUE(out_values);
     ASSERT_TRUE(out_indices);
-    ASSERT_EQ(out_values->get_layout().data_type, data_types::bf16);
+    ASSERT_EQ(out_values->get_layout().data_type, data_types::f32);
     ASSERT_EQ(out_indices->get_layout().data_type, data_types::i32);
     ASSERT_EQ(out_values->get_layout().count(), expected_indices.size());
     ASSERT_EQ(out_indices->get_layout().count(), expected_indices.size());
-    cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> values_ptr(out_values, get_test_stream());
+    cldnn::mem_lock<float, mem_lock_type::read> values_ptr(out_values, get_test_stream());
     cldnn::mem_lock<int32_t, mem_lock_type::read> indices_ptr(out_indices, get_test_stream());
     for (size_t i = 0; i < expected_indices.size(); ++i) {
         EXPECT_EQ(indices_ptr[i], expected_indices[i]);
-        EXPECT_EQ(values_ptr[i].to_bits(), values[expected_indices[i]].to_bits());
+        EXPECT_EQ(values_ptr[i], static_cast<float>(values[expected_indices[i]]));
     }
 }
 
@@ -2395,19 +2535,9 @@ TEST(arg_max_gpu_topk_radix, chunk_config_follows_device_rows_and_k) {
     }
 }
 
-TEST(arg_max_gpu_topk_radix, bf16_static_empty_batch_is_not_selected) {
+TEST(arg_max_gpu_topk_radix, static_empty_batch_is_not_selected) {
     constexpr uint32_t top_k = 16;
     kernel_selector::arg_max_min_params params;
-    params.inputs[0] = kernel_selector::DataTensor(
-        {kernel_selector::Tensor::Dim{1, 1}, kernel_selector::Tensor::Dim{1, 1}, kernel_selector::Tensor::Dim{4096, 1}, kernel_selector::Tensor::Dim{0, 4096}},
-        kernel_selector::Datatype::BF16,
-        kernel_selector::DataLayout::bfyx);
-    params.outputs[0] = kernel_selector::DataTensor({kernel_selector::Tensor::Dim{1, 1},
-                                                     kernel_selector::Tensor::Dim{1, 1},
-                                                     kernel_selector::Tensor::Dim{top_k, 1},
-                                                     kernel_selector::Tensor::Dim{0, top_k}},
-                                                    kernel_selector::Datatype::BF16,
-                                                    kernel_selector::DataLayout::bfyx);
     params.argMaxMinAxis = kernel_selector::ArgMaxMinAxis::FEATURE;
     params.argMaxMinSortType = kernel_selector::ArgMaxMinSortType::VALUE;
     params.topK = top_k;
@@ -2416,7 +2546,14 @@ TEST(arg_max_gpu_topk_radix, bf16_static_empty_batch_is_not_selected) {
     params.engineInfo.maxThreadsPerDevice = 960;
 
     kernel_selector::ArgMaxMinKernelTopKRadix kernel;
-    EXPECT_TRUE(kernel.GetKernelsData(params).empty());
+    using kernel_selector::Datatype;
+    using Dim = kernel_selector::Tensor::Dim;
+    for (auto type : {Datatype::F16, Datatype::F32, Datatype::BF16}) {
+        SCOPED_TRACE(kernel_selector::toString(type));
+        params.inputs[0] = kernel_selector::DataTensor({Dim{1, 1}, Dim{1, 1}, Dim{4096, 1}, Dim{0, 4096}}, type, kernel_selector::DataLayout::bfyx);
+        params.outputs[0] = kernel_selector::DataTensor({Dim{1, 1}, Dim{1, 1}, Dim{top_k, 1}, Dim{0, top_k}}, type, kernel_selector::DataLayout::bfyx);
+        EXPECT_TRUE(kernel.GetKernelsData(params).empty());
+    }
 }
 
 // Verify that arg_max_min_axis is selected over radix for small sort_size and k=1
