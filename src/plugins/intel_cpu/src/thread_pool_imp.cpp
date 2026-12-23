@@ -47,8 +47,10 @@ dnnl::stream get_single_thread_stream(const dnnl::engine& engine) {
 
 ScopedOneDnnMaxConcurrency::ScopedOneDnnMaxConcurrency(int max_concurrency) {
 #if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
-    dnnl_threadpool_interop_get_max_concurrency(&m_prev_concurrency);
-    dnnl_threadpool_interop_set_max_concurrency(max_concurrency);
+    // Both calls cannot fail: the getter rejects only a null pointer, and m_prev_concurrency is a member,
+    // and the setter only stores a thread-local value and always returns success.
+    static_cast<void>(dnnl_threadpool_interop_get_max_concurrency(&m_prev_concurrency));
+    static_cast<void>(dnnl_threadpool_interop_set_max_concurrency(max_concurrency));
 #else
     (void)max_concurrency;
 #endif
@@ -56,7 +58,8 @@ ScopedOneDnnMaxConcurrency::ScopedOneDnnMaxConcurrency(int max_concurrency) {
 
 ScopedOneDnnMaxConcurrency::~ScopedOneDnnMaxConcurrency() {
 #if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
-    dnnl_threadpool_interop_set_max_concurrency(m_prev_concurrency);
+    // The setter always returns success (see the constructor).
+    static_cast<void>(dnnl_threadpool_interop_set_max_concurrency(m_prev_concurrency));
 #endif
 }
 
