@@ -5,6 +5,9 @@
 #include "core/null_node.hpp"
 #include "core/operator_set.hpp"
 #include "exceptions.hpp"
+#include "openvino/core/validation_util.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/interpolate.hpp"
 #include "utils/common.hpp"
 using namespace ov::op;
@@ -104,6 +107,38 @@ InterpolateAttrs get_resize_attrs(const ov::frontend::onnx::Node& node) {
 
     return attrs;
 }
+
+// LINEAR_ONNX ignores antialias. BILINEAR_PILLOW applies it, and matches ONNX with these attributes.
+bool is_bilinear_pillow_compatible(const ov::frontend::onnx::Node& node, const InterpolateAttrs& attrs) {
+    return attrs.antialias && attrs.mode == InterpolateMode::LINEAR_ONNX &&
+           attrs.coordinate_transformation_mode == Transform_mode::HALF_PIXEL &&
+           attrs.shape_calculation_mode == v11::Interpolate::ShapeCalcMode::SIZES &&
+           node.get_attribute_value<int64_t>("exclude_outside", 0) == 1;
+}
+
+// BILINEAR_PILLOW takes exactly two axes, so batch and channels must not be resized. Only the batch size may be
+// unknown: ONNX Runtime never resizes it in a 4D linear Resize, but the second dimension can be the height (NHWC).
+bool resizes_only_last_two_dims(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& sizes) {
+    const auto& data_shape = data.get_partial_shape();
+    ov::PartialShape target_shape;
+    return data_shape.size() == 4 && ov::util::evaluate_as_partial_shape(sizes, target_shape) &&
+           target_shape.size() == 4 && target_shape[0].compatible(data_shape[0]) && data_shape[1].is_static() &&
+           target_shape[1] == data_shape[1];
+}
+
+// Without downscaling, antialias changes nothing and LINEAR_ONNX is faster. The sizes end with height and width whether
+// or not they include the leading dimensions.
+bool may_downscale(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& sizes) {
+    const auto& data_shape = data.get_partial_shape();
+    ov::PartialShape target_shape;
+    if (!ov::util::evaluate_as_partial_shape(sizes, target_shape) || data_shape.size() < 2 || target_shape.size() < 2) {
+        return true;
+    }
+    const auto may_shrink = [](const ov::Dimension& source, const ov::Dimension& target) {
+        return source.is_dynamic() || target.get_min_length() < source.get_length();
+    };
+    return may_shrink(data_shape[-2], target_shape[-2]) || may_shrink(data_shape[-1], target_shape[-1]);
+}
 }  // namespace
 
 namespace opset_11 {
@@ -124,13 +159,29 @@ ov::OutputVector resize(const ov::frontend::onnx::Node& node) {
         scale_or_sizes = inputs.at(2);
     }
     auto axes_attr = node.get_attribute_value<std::vector<int64_t>>("axes", {});
-    if (axes_attr.empty()) {
-        return {std::make_shared<v11::Interpolate>(data, scale_or_sizes, attrs)};
-    }
-
     const auto data_rank = data.get_partial_shape().rank();
     for (auto& axis : axes_attr) {
         axis = common::normalize_axis(node.get_description(), axis, data_rank);
+    }
+
+    // Pillow modes are not optimized above 4D or available for integer data on every device, so keep LINEAR_ONNX there.
+    if (data_rank.is_static() && data_rank.get_length() <= 4 && data.get_element_type().is_real() &&
+        is_bilinear_pillow_compatible(node, attrs) && may_downscale(data, scale_or_sizes)) {
+        const auto rank = data_rank.get_length();
+        const std::vector<int64_t> last_two_axes{rank - 2, rank - 1};
+        if (axes_attr.empty() && resizes_only_last_two_dims(data, scale_or_sizes)) {
+            const auto indices = v0::Constant::create(ov::element::i64, ov::Shape{2}, last_two_axes);
+            const auto zero = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+            scale_or_sizes = std::make_shared<v8::Gather>(scale_or_sizes, indices, zero);
+            axes_attr = last_two_axes;
+        }
+        if (axes_attr == last_two_axes) {
+            attrs.mode = InterpolateMode::BILINEAR_PILLOW;
+        }
+    }
+
+    if (axes_attr.empty()) {
+        return {std::make_shared<v11::Interpolate>(data, scale_or_sizes, attrs)};
     }
 
     auto axes = std::make_shared<v0::Constant>(ov::element::i64, ov::Shape{axes_attr.size()}, axes_attr);

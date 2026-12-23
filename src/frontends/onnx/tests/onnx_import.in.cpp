@@ -39,6 +39,7 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/elu.hpp"
+#include "openvino/op/interpolate.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
@@ -2774,6 +2775,94 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_downsample_sizes_3D_linear_params) 
          0.31550384f, 0.2994601f,  0.4351012f,  0.730708f,   0.43606266f, 0.39660117f, 0.35085434f,
          0.7718327f,  0.12811992f, 0.70900464f, 0.47261697f, 0.5579535f,  0.7301918f,  0.39935416f});
     test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_down_sizes_linear_antialias) {
+    const auto model = convert_model("resize18_down_sizes_linear_antialias.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 5, 8}, {7.0f,  14.0f, 21.0f, 5.0f, 12.0f, 19.0f, 3.0f, 10.0f, 17.0f, 1.0f,
+                                                   8.0f,  15.0f, 22.0f, 6.0f, 13.0f, 20.0f, 4.0f, 11.0f, 18.0f, 2.0f,
+                                                   9.0f,  16.0f, 0.0f,  7.0f, 14.0f, 21.0f, 5.0f, 12.0f, 19.0f, 3.0f,
+                                                   10.0f, 17.0f, 1.0f,  8.0f, 15.0f, 22.0f, 6.0f, 13.0f, 20.0f, 4.0f});
+    test_case.add_expected_output<float>(Shape{1, 1, 2, 3},
+                                         {10.45813f, 12.35173f, 10.77751f, 11.33732f, 11.99026f, 10.66627f});
+    test_case.run_with_tolerance_as_fp(1.0e-4f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_down_sizes_linear_antialias_axes) {
+    const auto model = convert_model("resize18_down_sizes_linear_antialias_axes.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 5, 8}, {7.0f,  14.0f, 21.0f, 5.0f, 12.0f, 19.0f, 3.0f, 10.0f, 17.0f, 1.0f,
+                                                   8.0f,  15.0f, 22.0f, 6.0f, 13.0f, 20.0f, 4.0f, 11.0f, 18.0f, 2.0f,
+                                                   9.0f,  16.0f, 0.0f,  7.0f, 14.0f, 21.0f, 5.0f, 12.0f, 19.0f, 3.0f,
+                                                   10.0f, 17.0f, 1.0f,  8.0f, 15.0f, 22.0f, 6.0f, 13.0f, 20.0f, 4.0f});
+    test_case.add_expected_output<float>(Shape{1, 1, 2, 3},
+                                         {10.45813f, 12.35173f, 10.77751f, 11.33732f, 11.99026f, 10.66627f});
+    test_case.run_with_tolerance_as_fp(1.0e-4f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_down_sizes_linear_antialias_dynamic_batch) {
+    const auto model = convert_model("resize18_down_sizes_linear_antialias_dynamic_batch.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 2, 2, 5}, {7.0f,  14.0f, 21.0f, 5.0f, 12.0f, 19.0f, 3.0f, 10.0f, 17.0f, 1.0f,
+                                                   8.0f,  15.0f, 22.0f, 6.0f, 13.0f, 20.0f, 4.0f, 11.0f, 18.0f, 2.0f,
+                                                   9.0f,  16.0f, 0.0f,  7.0f, 14.0f, 21.0f, 5.0f, 12.0f, 19.0f, 3.0f,
+                                                   10.0f, 17.0f, 1.0f,  8.0f, 15.0f, 22.0f, 6.0f, 13.0f, 20.0f, 4.0f});
+    test_case.add_expected_output<float>(Shape{2, 2, 2, 2},
+                                         {12.95455f,
+                                          11.27273f,
+                                          10.31818f,
+                                          9.681818f,
+                                          13.95455f,
+                                          12.27273f,
+                                          11.31818f,
+                                          10.68182f,
+                                          9.727273f,
+                                          8.045455f,
+                                          12.31818f,
+                                          11.68182f,
+                                          10.72727f,
+                                          9.045455f,
+                                          13.31818f,
+                                          12.68182f});
+    test_case.run_with_tolerance_as_fp(1.0e-4f);
+}
+
+// The height is not one of the last two dimensions here, but it still has to be resized.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_down_sizes_linear_antialias_dynamic_nhwc) {
+    const auto model = convert_model("resize18_down_sizes_linear_antialias_dynamic_nhwc.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 4, 4, 1}, std::vector<float>(16, 1.0f));
+    test_case.add_expected_output<float>(Shape{1, 2, 2, 1}, std::vector<float>(4, 1.0f));
+    test_case.run_with_tolerance_as_fp(1.0e-4f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize18_sizes_linear_antialias_interpolate_mode) {
+    using InterpolateMode = op::v11::Interpolate::InterpolateMode;
+    const auto get_mode = [](const PartialShape& shape, const element::Type& type) {
+        ov::frontend::FrontEnd::Ptr front_end;
+        const auto input_model = load_model("resize18_down_sizes_linear_antialias_axes.onnx", &front_end);
+        const auto input = input_model->get_place_by_tensor_name("X");
+        input_model->set_partial_shape(input, shape);
+        input_model->set_element_type(input, type);
+        const auto model = front_end->convert(input_model);
+        const auto node = model->get_results().at(0)->get_input_node_shared_ptr(0);
+        const auto interpolate = ov::as_type_ptr<op::v11::Interpolate>(node);
+        OPENVINO_ASSERT(interpolate, "Expected Interpolate-11, got: ", node);
+        return interpolate->get_attrs().mode;
+    };
+
+    // The model resizes the last two dimensions to 2x3.
+    EXPECT_EQ(get_mode({1, 1, 5, 8}, element::f32), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode({1, 1, -1, -1}, element::f32), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode({1, 1, 5, 2}, element::f32), InterpolateMode::BILINEAR_PILLOW);
+    EXPECT_EQ(get_mode({1, 1, 2, 2}, element::f32), InterpolateMode::LINEAR_ONNX);
+    EXPECT_EQ(get_mode({1, 1, 1, 5, 8}, element::f32), InterpolateMode::LINEAR_ONNX);
+    EXPECT_EQ(get_mode({1, 1, 5, 8}, element::u8), InterpolateMode::LINEAR_ONNX);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_shape) {
