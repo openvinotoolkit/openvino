@@ -229,8 +229,8 @@ TRANSFORMATIONS_API void visit_path_forward(ov::Node* start_node,
 
 /**
  * \brief Checks whether two FakeQuantize ops share identical quantization parameters: the same number
- * of levels, the same auto-broadcast spec, and equal input_low/input_high/output_low/output_high
- * constants.
+ * of levels, the same auto-broadcast spec, and identical input_low/input_high/output_low/output_high
+ * constants (same element type, shape and bits).
  *
  * \param lhs  The first FakeQuantize.
  * \param rhs  The second FakeQuantize.
