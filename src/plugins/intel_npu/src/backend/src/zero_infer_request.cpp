@@ -11,6 +11,7 @@
 #include "intel_npu/prefix.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
+#include "intel_npu/utils/zero/zero_mem_types.hpp"
 #include "intel_npu/utils/zero/zero_remote_tensor.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "openvino/op/util/op_types.hpp"
@@ -853,7 +854,12 @@ void ZeroInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest::Found
 
             // Try to use the user tensor directly if its underlying data is already allocated in the same Level Zero
             // context.
-            levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor);
+            const AllocationInfo importInfo(memory_purpose::unknown,
+                                            make_allocation_name(name_origin::port,
+                                                                 metadata.at(foundPort.idx).nameFromCompiler,
+                                                                 tensor->get_element_type(),
+                                                                 tensor->get_shape()));
+            levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor, importInfo);
             updateCommandListArg = true;
         } catch (const ZeroMemException& exception) {
             _logger.debug("sync_zero_tensor_with_graph - exception caught while trying to create a "
@@ -972,7 +978,16 @@ void ZeroInferRequest::sync_zero_tensors_with_graph(const ZeroInferRequest::Foun
                 try {
                     _logger.debug("sync_zero_tensors_with_graph - create zero tensor");
                     OV_ITT_TASK_NEXT(ZERO_SET_TENSORS, "create zero tensor");
-                    get_level_zero_input(foundPort.idx, i) = std::make_shared<ZeroTensor>(_initStructs, tensors.at(i));
+                    const auto& listTensor = tensors.at(i);
+                    get_level_zero_input(foundPort.idx, i) = std::make_shared<ZeroTensor>(
+                        _initStructs,
+                        listTensor,
+                        AllocationInfo(memory_purpose::unknown,
+                                       make_allocation_name(name_origin::port_list,
+                                                            _metadata.inputs.at(foundPort.idx).nameFromCompiler,
+                                                            listTensor->get_element_type(),
+                                                            listTensor->get_shape(),
+                                                            i)));
                 } catch (const ZeroMemException& exception) {
                     _logger.debug(
                         "sync_zero_tensors_with_graph - exception caught while trying to create a Level Zero tensor "
@@ -1141,7 +1156,15 @@ std::shared_ptr<ZeroTensor> ZeroInferRequest::allocate_tensor(const size_t index
         allocatedTensorShape[utils::BATCH_AXIS] = *batchSize;
     }
 
-    auto tensor = std::make_shared<ZeroTensor>(_initStructs, descriptor.precision, allocatedTensorShape, isInput);
+    auto tensor = std::make_shared<ZeroTensor>(_initStructs,
+                                               descriptor.precision,
+                                               allocatedTensorShape,
+                                               isInput,
+                                               AllocationInfo(isInput ? memory_purpose::input : memory_purpose::output,
+                                                              make_allocation_name(name_origin::port,
+                                                                                   descriptor.nameFromCompiler,
+                                                                                   descriptor.precision,
+                                                                                   allocatedTensorShape)));
 
     if (isInput) {
         if (get_user_input(index) == nullptr) {
