@@ -186,6 +186,9 @@ protected:
         jit.make("SCALE_FACTOR", scale_factor);
         // gate [tokens, H] (one decay per head) or [tokens, H, K] (per-key decay, KDA)
         jit.make("PER_KEY_GATE", params.get_input_layout(4).get_partial_shape().size() == 3 ? 1 : 0);
+        // Padding along K can break the row alignment that subgroup block reads need.
+        const auto& gate_padding = params.get_input_layout(paged_gated_delta_net::GATE).data_padding;
+        jit.make("GATE_BLOCK_READ", !gate_padding && !gate_padding.is_dynamic() ? 1 : 0);
         jit.make("PGDN_FUSED_GATE", desc->fused_gate ? 1 : 0);
 
         return jit;
