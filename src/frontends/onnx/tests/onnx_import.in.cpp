@@ -1609,6 +1609,36 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_log_sum_exp_18_large_values) {
     test_case.run_with_tolerance_as_fp();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_log_sum_exp_18_infinities) {
+    // Uses opset 18 model reducing axis 2, so each column is a separate slice
+    auto model = convert_model("reduce_log_sum_exp_18.onnx");
+    const auto inf = std::numeric_limits<float>::infinity();
+
+    // input data shape (1, 1, 4, 4)
+    Inputs inputs{ov::test::NDArray<float, 4>(
+                      {{{{inf, inf, -inf, -inf}, {1, inf, -inf, 1}, {2, -inf, -inf, 1}, {3, 0, -inf, 1}}}})
+                      .get_vector()};
+
+    // Expected: inf if the slice contains inf, -inf if all values are -inf, otherwise 1 + log(3)
+    auto expected_output = ov::test::NDArray<float, 1>({inf, inf, -inf, 2.0986123f}).get_vector();
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_multiple_inputs(inputs);
+    test_case.add_expected_output(expected_output);
+    // run_with_tolerance_as_fp() accepts nan for any expected value, so compare by bits
+    test_case.run(4);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_log_sum_exp_18_int32) {
+    auto model = convert_model("reduce_log_sum_exp_18_int32.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<int32_t>(Shape{1, 1, 4, 4}, {5, 0, 3, 1, 5, 0, 3, 1, 5, 0, 3, 1, 5, 0, 3, 1});
+    // k + log(4) for each column, with log(4) truncated to 1
+    test_case.add_expected_output<int32_t>(Shape{1, 1, 1, 4}, {6, 1, 4, 2});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l1) {
     auto model = convert_model("reduce_l1.onnx");
 

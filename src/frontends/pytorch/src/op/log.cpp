@@ -82,7 +82,7 @@ OutputVector translate_log10(const NodeContext& context) {
 
 OutputVector translate_logsumexp(const NodeContext& context) {
     num_inputs_check(context, 1, 3);
-    auto input = context.get_input(0);
+    auto input = get_input_with_floating_type(context, 0);
     ov::Output<ov::Node> dim;
     if (!context.input_is_none(1)) {
         dim = context.get_input(1);
@@ -98,7 +98,12 @@ OutputVector translate_logsumexp(const NodeContext& context) {
     // ln (e^x1 + ... +e^xn) = ln (e^k (e^(x1-k) + ... +e^(xn-k))) =
     // = k + ln (e^(x1-k) + ... +e^(xn-k)), where k = max (x1, ..., xn)
     // by this trick, we reach exponent degree <= 0
-    auto k = context.mark_node(std::make_shared<v1::ReduceMax>(input, dim, true));
+    Output<Node> k = context.mark_node(std::make_shared<v1::ReduceMax>(input, dim, true));
+    // an infinite k gives inf - inf = nan in (x - k), so use k = 0 for such slices
+    auto zero = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0}))->output(0);
+    zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero, k));
+    auto k_is_inf = context.mark_node(std::make_shared<v10::IsInf>(k));
+    k = context.mark_node(std::make_shared<v1::Select>(k_is_inf, zero, k));
     auto input_minus_k = context.mark_node(std::make_shared<v1::Subtract>(input, k));
     auto exp = context.mark_node(std::make_shared<v0::Exp>(input_minus_k));
     auto sum = context.mark_node(std::make_shared<v1::ReduceSum>(exp, dim, keepdim));
