@@ -875,6 +875,22 @@ const std::vector<ShapeParams> shapeParams4D_Pillow_Smoke = {
         ov::test::utils::InputLayerType::PARAMETER,
         {{4, 4}, {10, 20}, {10, 4}},
         defaultAxes4D_pillow.front()
+    },
+    // many rows and columns, one side is shrunk and the other one is enlarged
+    ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SIZES,
+        InputShape{{}, {{1, 3, 61, 83}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{23, 120}},
+        defaultAxes4D_pillow.front()
+    },
+    // empty output
+    ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SIZES,
+        InputShape{{}, {{1, 3, 8, 8}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{4, 0}},
+        defaultAxes4D_pillow.front()
     }
 };
 
@@ -965,6 +981,13 @@ const std::vector<ShapeParams> shapeParams4D_Pillow_Smoke_nchw_as_nhwc = {
         ov::test::utils::InputLayerType::CONSTANT,
         {{6, 8}},
         defaultAxes4D_pillow_nchw_as_nhwc.front()
+    },
+    ShapeParams{
+        ov::op::v11::Interpolate::ShapeCalcMode::SIZES,
+        InputShape{{}, {{1, 61, 83, 3}}},
+        ov::test::utils::InputLayerType::CONSTANT,
+        {{130, 31}},
+        defaultAxes4D_pillow_nchw_as_nhwc.front()
     }
 };
 
@@ -997,7 +1020,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_InterpolateBilinearPillow_LayoutAlign_Test, Inter
         ::testing::Combine(
             interpolateCasesBilinearPillow_Smoke_nchw_as_nhwc,
             ::testing::ValuesIn(shapeParams4D_Pillow_Smoke_nchw_as_nhwc),
-            ::testing::Values(ElementType::f32),
+            ::testing::Values(ElementType::f32, ElementType::u8),
             ::testing::ValuesIn(filterCPUInfoForDevice_pillow_nchw_as_nhwc()),
             ::testing::ValuesIn(interpolateFusingPillowParamsSet),
             ::testing::ValuesIn(filterPillowAdditionalConfig())),
@@ -1016,7 +1039,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_InterpolateBicubicPillow_LayoutAlign_Test, Interp
         ::testing::Combine(
             interpolateCasesBicubicPillow_Smoke_nchw_as_nhwc,
             ::testing::ValuesIn(shapeParams4D_Pillow_Smoke_nchw_as_nhwc),
-            ::testing::Values(ElementType::f32),
+            ::testing::Values(ElementType::f32, ElementType::u8),
             ::testing::ValuesIn(filterCPUInfoForDevice_pillow_nchw_as_nhwc()),
             ::testing::ValuesIn(interpolateFusingPillowParamsSet),
             ::testing::ValuesIn(filterPillowAdditionalConfig())),

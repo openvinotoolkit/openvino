@@ -382,6 +382,7 @@ private:
         Xbyak::Reg64 reg_dst_xpass = r13;
         Xbyak::Reg64 reg_src_ypass = r14;
         Xbyak::Reg64 reg_dst_aux = r15;
+        Xbyak::Reg64 reg_loop = rsi;
         auto reg_params = abi_param1;
 
         mov(reg_src, ptr[reg_params + GET_OFF(src_ptr[0])]);
@@ -399,13 +400,20 @@ private:
         } else if (!xPass && yPass) {
             mov(reg_src_ypass, reg_src);
         } else if (!xPass && !yPass) {
-            for (int blk = 0; blk < (jcp_.OH * jcp_.OW * jcp_.C) / vector_step; blk++) {
+            const size_t elt_num = static_cast<size_t>(jcp_.OH) * jcp_.OW * jcp_.C;
+            const size_t blk_num = elt_num / vector_step;
+            if (blk_num) {
+                Xbyak::Label copy_loop_label;
+                mov(reg_loop, blk_num);
+                L(copy_loop_label);
                 load(reg_src, vmm_val, vector_step);
                 add(reg_src, vector_step * jcp_.src_data_size);
                 store(vmm_val, reg_dst, vector_step);
                 add(reg_dst, vector_step * jcp_.dst_data_size);
+                sub(reg_loop, 1);
+                jnz(copy_loop_label, T_NEAR);
             }
-            int tail_num = (jcp_.OH * jcp_.OW * jcp_.C) % vector_step;
+            const int tail_num = static_cast<int>(elt_num % vector_step);
             if (tail_num) {
                 load(reg_src, vmm_val, tail_num);
                 store(vmm_val, reg_dst, tail_num);
@@ -432,7 +440,11 @@ private:
         // xpass
         if (xPass) {
             mov(reg_dst_aux, reg_dst_xpass);
-            for (size_t ih = 0; ih < static_cast<size_t>(jcp_.IH); ih++) {
+            // the code is the same for every row, so loop over IH at runtime to keep the kernel size independent of it
+            Xbyak::Label ih_loop_label;
+            mov(reg_loop, jcp_.IH);
+            L(ih_loop_label);
+            {
                 // reg_dst_xpass: point to start of this dst height
                 // reset reg_dst_aux to start of this height
                 mov(reg_weights, reg_weights_bk);
@@ -482,24 +494,31 @@ private:
                 }
                 // reg_src: point to start of this height
                 add(reg_src, jcp_.IW * jcp_.C * jcp_.src_data_size);
+                sub(reg_loop, 1);
+                jnz(ih_loop_label, T_NEAR);
             }
         }
-        if (yPass) {
+        // the column loop below runs at least once, so skip it for an empty output
+        if (yPass && jcp_.OW > 0) {
             add(reg_weights_bk, jcp_.OW * jcp_.filterLenX * sizeof(float));
             mov(reg_weights, reg_weights_bk);
             size_t bound_offset_y = jcp_.OW * 2;
             for (size_t oh = 0; oh < static_cast<size_t>(jcp_.OH); oh++) {
                 filterS = jcp_.bound[bound_offset_y + oh * 2];
                 filterL = jcp_.bound[bound_offset_y + oh * 2 + 1];
-                for (size_t ow = 0; ow < static_cast<size_t>(jcp_.OW); ow++) {
-                    mov(reg_src_aux, reg_src_ypass);  // reg_src_aux to advance block
+                // the code is the same for every column, so loop over OW at runtime
+                Xbyak::Label ow_loop_label;
+                mov(reg_src_aux, reg_src_ypass);  // reg_src_aux to advance block, then pixel
+                mov(reg_loop, jcp_.OW);
+                L(ow_loop_label);
+                {
                     for (int blk = 0; blk < jcp_.C / vector_step; blk++) {
                         uni_vpxor(vmm_dst, vmm_dst, vmm_dst);
                         for (f = 0; f < filterL; f++) {
                             // shared weight
                             uni_vbroadcastss(vmm_weight, ptr[reg_weights + f * sizeof(float)]);
                             mov(reg_src_aux1, reg_src_aux);
-                            add(reg_src_aux1, ((f + filterS) * jcp_.OW + ow) * jcp_.C * jcp_.src_data_size);
+                            add(reg_src_aux1, (f + filterS) * jcp_.OW * jcp_.C * jcp_.src_data_size);
                             load(reg_src_aux1, vmm_val, vector_step);
                             uni_vfmadd231ps(vmm_dst, vmm_val, vmm_weight);
                         }
@@ -515,7 +534,7 @@ private:
                         for (f = 0; f < filterL; f++) {
                             uni_vbroadcastss(vmm_weight, ptr[reg_weights + f * sizeof(float)]);
                             mov(reg_src_aux1, reg_src_aux);
-                            add(reg_src_aux1, ((f + filterS) * jcp_.OW + ow) * jcp_.C * jcp_.src_data_size);
+                            add(reg_src_aux1, (f + filterS) * jcp_.OW * jcp_.C * jcp_.src_data_size);
                             load(reg_src_aux1, vmm_val, tail_num);
                             uni_vfmadd231ps(vmm_dst, vmm_val, vmm_weight);
                         }
@@ -526,6 +545,8 @@ private:
                         add(reg_dst, tail_num * jcp_.dst_data_size);
                         add(reg_src_aux, tail_num * jcp_.src_data_size);
                     }
+                    sub(reg_loop, 1);
+                    jnz(ow_loop_label, T_NEAR);
                 }
                 add(reg_weights, jcp_.filterLenY * sizeof(float));
             }
