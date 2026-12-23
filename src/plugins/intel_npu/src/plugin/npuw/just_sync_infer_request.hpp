@@ -47,7 +47,11 @@ class FuncMemMgr {
     MemAccessSim m_sim;
     std::shared_ptr<ov::npuw::CompiledModel> m_model;
 
-    void assign(const LinkFrom& from);
+    // `proto_comp_model` and `spatial` belong to the function body `real_idx` validated by assign_memory()
+    void assign(const LinkFrom& from,
+                std::size_t real_idx,
+                const ov::SoPtr<ov::ICompiledModel>& proto_comp_model,
+                const std::optional<ov::npuw::compiled::Spatial>& spatial);
 
     // Function ID -> Output port number
     using FO = std::pair<std::size_t, std::size_t>;

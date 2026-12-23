@@ -147,7 +147,7 @@ std::string build_blob_with_replaced_by(std::size_t replaced_by) {
             meta & bf16_consts;
         });
 
-        ov::npuw::s11n::WeightsContext weights_ctx(/*is_weightless=*/false, {});
+        ov::npuw::s11n::ExportWeightsContext weights_ctx{/*is_weightless=*/false, {}};
         with_leaf_section(out,
                           CompiledModelDescTestAccessor::SubmodelDesc::kOrcType,
                           CompiledModelDescTestAccessor::SubmodelDesc::kOrcVersion,
@@ -2557,7 +2557,7 @@ TEST(SerializationTest, FuncallSubmodelRoundTripThroughReadPath) {
     EXPECT_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(imported), ov::Exception);
 }
 
-TEST(SerializationTest, ImportRejectsOutOfRangeReplacedByBeforeWeightsBankConsumption) {
+TEST(SerializationTest, ImportRejectsOutOfRangeReplacedByIndex) {
     auto plugin = std::make_shared<NullPlugin>();
     const auto blob = build_blob_with_replaced_by(std::numeric_limits<std::size_t>::max());
     std::stringstream input(blob, std::ios::in | std::ios::out | std::ios::binary);
