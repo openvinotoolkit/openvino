@@ -560,7 +560,7 @@ TEST_F(BagelMaskFoldingTest, FoldedMaskGivesTheSameAttentionAsTheMaskInput) {
         return std::size_t{0};
     };
     ASSERT_EQ(sdpa_inputs(m_recorder.calls()[0].model), 4u);
-    ASSERT_EQ(sdpa_inputs(m_recorder.calls()[1].model), 3u);
+    ASSERT_EQ(sdpa_inputs(m_recorder.calls()[1].model), 5u);
 
     // Finite biases of either sign act as additive biases, not only 0 and "masked out"
     const std::vector<float> mask_row{0.f, -1.5f, 2.f, 300.f, -400.f, 0.f, -3.f, 0.5f};
@@ -570,6 +570,34 @@ TEST_F(BagelMaskFoldingTest, FoldedMaskGivesTheSameAttentionAsTheMaskInput) {
     const auto folded = run_folded(mask_row);
     ASSERT_EQ(folded.size(), expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(folded[i], expected[i], 1e-4f) << "element " << i;
+    }
+}
+
+// Regression: with E=4, finite f32 Q[0]=3.3e38 and K[0]=1e-30 produce a finite original score,
+// while scaling Q by sqrt(5/4) would overflow to +inf and yield NaN against zero keys. Using the
+// original 1/sqrt(E) scale explicitly leaves Q unscaled so the folded attention stays finite and exact.
+TEST_F(BagelMaskFoldingTest, F32LargeQueryDoesNotOverflowWhenFolded) {
+    const std::vector<float> zero_mask(8, 0.f);
+    ASSERT_TRUE(bagel::mask_can_be_folded(repeat_rows(zero_mask, 4).data(), 4, zero_mask.size()));
+
+    const auto fill = [](const std::string& name, std::size_t i) -> float {
+        const auto head_col = i % 4;
+        const auto key_idx = (i / 4) % 8;
+        if (name == "q") {
+            return head_col == 0 ? 3.3e38f : 0.f;
+        }
+        if (name == "k") {
+            return key_idx == 0 && head_col == 0 ? 1e-30f : 0.f;
+        }
+        return key_idx == 0 ? 1.f : 0.f;
+    };
+
+    const auto expected = run_with_mask_input(zero_mask, fill);
+    const auto folded = run_folded(zero_mask, fill);
+    ASSERT_EQ(folded.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(folded[i])) << "element " << i;
         EXPECT_NEAR(folded[i], expected[i], 1e-4f) << "element " << i;
     }
 }

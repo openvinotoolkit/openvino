@@ -134,11 +134,9 @@ std::shared_ptr<ov::Model> make_folded_sdpa_ref_model(const ov::element::Type& q
     auto v = make_param("v", qk_type, {1, 2, 8, head_dim});
     auto mask = make_param("attention_mask", qk_type, {1, 1, 4, 8});
 
-    const double sdpa_scale = std::sqrt(double(head_dim + 1));
-    auto q_scale = ov::op::v0::Constant::create(qk_type, {}, {sdpa_scale / std::sqrt(double(head_dim))});
-    auto q_scaled = std::make_shared<ov::op::v1::Multiply>(q, q_scale);
+    const double sqrt_e = std::sqrt(double(head_dim));
     auto ones = ov::op::v0::Constant::create(qk_type, {1, 2, 4, 1}, {1});
-    auto q_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{q_scaled, ones}, 3);
+    auto q_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{q, ones}, 3);
 
     auto row = std::make_shared<ov::op::v8::Slice>(mask,
                                                    i64_const({0, 0, 0, 0}),
@@ -148,12 +146,13 @@ std::shared_ptr<ov::Model> make_folded_sdpa_ref_model(const ov::element::Type& q
     auto clamped = std::make_shared<ov::op::v0::Clamp>(reshaped,
                                                        -static_cast<double>(bagel::kFoldedMaskBiasLimit),
                                                        static_cast<double>(bagel::kFoldedMaskBiasLimit));
-    auto scaled =
-        std::make_shared<ov::op::v1::Multiply>(clamped, ov::op::v0::Constant::create(qk_type, {}, {sdpa_scale}));
+    auto scaled = std::make_shared<ov::op::v1::Multiply>(clamped, ov::op::v0::Constant::create(qk_type, {}, {sqrt_e}));
     auto column_b = std::make_shared<ov::op::v3::Broadcast>(scaled, i64_const({1, 2, 8, 1}));
     auto k_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{k, column_b}, 3);
 
-    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q_new, k_new, v, false);
+    auto zero_mask = ov::op::v0::Constant::create(qk_type, {}, {0});
+    auto scale = ov::op::v0::Constant::create(qk_type, {}, {1.0 / sqrt_e});
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q_new, k_new, v, zero_mask, scale, false);
     sdpa->set_friendly_name("sdpa_0");
     return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
                                        ov::ParameterVector{q, k, v, mask});

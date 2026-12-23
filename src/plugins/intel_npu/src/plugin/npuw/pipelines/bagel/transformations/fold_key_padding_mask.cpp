@@ -42,7 +42,7 @@ FoldKeyPaddingMask::FoldKeyPaddingMask(double bias_limit) {
     const auto q_fits_folded_scale = ov::pass::pattern::op::Predicate(
         [bias_limit](const ov::Output<ov::Node>& out) {
             const auto E = out.get_shape()[3];
-            return E > 0 && bias_limit * std::sqrt(double(E + 1)) <= kMaxFoldedTerm;
+            return E > 0 && bias_limit * std::sqrt(double(E)) <= kMaxFoldedTerm;
         },
         "q_head_dim_fits_folded_scale");
     // Runtime checks apply only to the external real-typed attention mask.
@@ -87,7 +87,7 @@ FoldKeyPaddingMask::FoldKeyPaddingMask(double bias_limit) {
 
         const auto E = qs[3];
         const auto S = ks[2];
-        const auto sdpa_scale = std::sqrt(double(E + 1));
+        const auto sqrt_e = std::sqrt(double(E));
         const auto q_type = q.get_element_type();
         const auto k_type = k.get_element_type();
 
@@ -95,10 +95,8 @@ FoldKeyPaddingMask::FoldKeyPaddingMask(double bias_limit) {
             return ov::op::v0::Constant::create(ov::element::i64, {v.size()}, v);
         };
 
-        const auto q_scale = ov::op::v0::Constant::create(q_type, {}, {sdpa_scale / std::sqrt(double(E))});
-        const auto q_scaled = std::make_shared<ov::op::v1::Multiply>(q, q_scale);
         const auto ones = ov::op::v0::Constant::create(q_type, {qs[0], qs[1], qs[2], 1}, {1});
-        const auto q_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{q_scaled, ones}, 3);
+        const auto q_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{q, ones}, 3);
 
         const auto row = std::make_shared<ov::op::v8::Slice>(mask,
                                                              i64_const({0, 0, 0, 0}),
@@ -110,19 +108,26 @@ FoldKeyPaddingMask::FoldKeyPaddingMask(double bias_limit) {
             column = std::make_shared<ov::op::v0::Convert>(column, k_type);
             ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
         }
-        // The column is multiplied by sqrt(E + 1) to undo SDPA's scale. It is clamped first so that the product stays
-        // within fp16 range; mask_can_be_folded() only admits masks the clamp leaves unchanged
+        // The column is multiplied by sqrt(E) to undo the explicit 1 / sqrt(E) scale. It is clamped first so that
+        // the product stays within fp16 range; mask_can_be_folded() only admits masks the clamp leaves unchanged
         column = std::make_shared<ov::op::v0::Clamp>(column, -bias_limit, bias_limit);
         ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
-        column = std::make_shared<ov::op::v1::Multiply>(column, ov::op::v0::Constant::create(k_type, {}, {sdpa_scale}));
+        column = std::make_shared<ov::op::v1::Multiply>(column, ov::op::v0::Constant::create(k_type, {}, {sqrt_e}));
         const auto column_b = std::make_shared<ov::op::v3::Broadcast>(column, i64_const({ks[0], ks[1], S, 1}));
         const auto k_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{k, column_b}, 3);
 
-        const auto folded =
-            std::make_shared<ov::op::v13::ScaledDotProductAttention>(q_new, k_new, sdpa->input_value(2), false);
+        const auto zero_mask = ov::op::v0::Constant::create(q_type, {}, {0});
+        const auto scale = ov::op::v0::Constant::create(q_type, {}, {1.0 / sqrt_e});
+        const auto folded = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q_new,
+                                                                                     k_new,
+                                                                                     sdpa->input_value(2),
+                                                                                     zero_mask,
+                                                                                     scale,
+                                                                                     false);
         folded->set_friendly_name(sdpa->get_friendly_name());
-        ov::copy_runtime_info(sdpa,
-                              {q_scaled, ones, q_new, row, column.get_node_shared_ptr(), column_b, k_new, folded});
+        ov::copy_runtime_info(
+            sdpa,
+            {ones, q_new, row, column.get_node_shared_ptr(), column_b, k_new, zero_mask, scale, folded});
         ov::replace_node(sdpa, folded);
         return true;
     };
