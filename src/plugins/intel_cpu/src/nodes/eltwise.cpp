@@ -749,6 +749,20 @@ bool Eltwise::canFuse(const NodePtr& node) const {
         return all_of_values(node->getOriginalInputPrecisions(), ov::element::i32);
     };
 
+    auto hasInt64Precision = [](const Node* n) {
+        const auto isInt64 = [](const ov::element::Type& precision) {
+            return any_of(precision, ov::element::i64, ov::element::u64);
+        };
+        const auto& inPrcs = n->getOriginalInputPrecisions();
+        const auto& outPrcs = n->getOriginalOutputPrecisions();
+        return std::any_of(inPrcs.begin(), inPrcs.end(), isInt64) ||
+               std::any_of(outPrcs.begin(), outPrcs.end(), isInt64);
+    };
+    if (hasInt64Precision(this) || hasInt64Precision(node.get())) {
+        // 64-bit integer eltwise uses the unfused reference executor.
+        return false;
+    }
+
     if (!EltwiseJitExecutor::supports(m_attrs, inputShapes.front().getRank())) {
         return false;
     }

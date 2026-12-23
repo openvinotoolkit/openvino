@@ -41,6 +41,26 @@ namespace ov::intel_cpu {
 using namespace ov::element;
 using namespace executor;
 
+static bool isIntegerRefAlgorithm(const EltwiseConfig& config) {
+    const auto srcPrecision = config.descs.at(ARG_SRC)->getPrecision();
+    if (!srcPrecision.is_integral_number()) {
+        return false;
+    }
+    const auto algo = config.attrs.data.algo;
+    if (algo == Algorithm::EltwiseDivide) {
+        return true;
+    }
+    if (any_of(srcPrecision, ov::element::i64, ov::element::u64)) {
+        return any_of(algo,
+                      Algorithm::EltwiseAdd,
+                      Algorithm::EltwiseMaximum,
+                      Algorithm::EltwiseMinimum,
+                      Algorithm::EltwiseMultiply,
+                      Algorithm::EltwiseSubtract);
+    }
+    return false;
+}
+
 static bool isBitwiseAlgorithm(const EltwiseConfig& config) {
     const auto algorithm = config.attrs.data.algo;
     return any_of(algorithm,
@@ -144,7 +164,7 @@ static const TypeMapping eltwiseReferenceTypeMapping {
     {{_any, _any},        {just<f32>(), just<f32>()}},
 };
 
-static const TypeMapping integerDivideReferenceTypeMapping {
+static const TypeMapping integerReferenceTypeMapping {
     // {src, dst}         pt<src, dst>
     {{_i8 | _i16 | _i32 | _i64 | _u8 | _u16 | _u32 | _u64,
       _i8 | _i16 | _i32 | _i64 | _u8 | _u16 | _u32 | _u64},
@@ -388,11 +408,9 @@ const std::vector<ExecutorImplementation<EltwiseAttrs>>& getImplementations() {
                 return true;
             },
             [](const EltwiseConfig& config) -> std::optional<EltwiseConfig> {
-                const bool isIntegerDivide = config.attrs.data.algo == Algorithm::EltwiseDivide &&
-                                             config.descs.at(ARG_SRC)->getPrecision().is_integral_number();
-                const auto& typeMapping = isBitwiseAlgorithm(config) ? bitwiseReferenceTypeMapping
-                                           : isIntegerDivide    ? integerDivideReferenceTypeMapping
-                                                                : eltwiseReferenceTypeMapping;
+                const auto& typeMapping = isBitwiseAlgorithm(config)       ? bitwiseReferenceTypeMapping
+                                           : isIntegerRefAlgorithm(config) ? integerReferenceTypeMapping
+                                                                           : eltwiseReferenceTypeMapping;
                 return createOptimalConfigCommon(config,
                                                  typeMapping,
                                                  LayoutConfig{LayoutType::ncsp, LayoutType::ncsp},
@@ -412,11 +430,9 @@ const std::vector<ExecutorImplementation<EltwiseAttrs>>& getImplementations() {
             },
             // createOptimalConfig
             [](const EltwiseConfig& config) -> std::optional<EltwiseConfig> {
-                const bool isIntegerDivide = config.attrs.data.algo == Algorithm::EltwiseDivide &&
-                                             config.descs.at(ARG_SRC)->getPrecision().is_integral_number();
-                const auto& typeMapping = isBitwiseAlgorithm(config) ? bitwiseReferenceTypeMapping
-                                           : isIntegerDivide    ? integerDivideReferenceTypeMapping
-                                                                : eltwiseReferenceTypeMapping;
+                const auto& typeMapping = isBitwiseAlgorithm(config)       ? bitwiseReferenceTypeMapping
+                                           : isIntegerRefAlgorithm(config) ? integerReferenceTypeMapping
+                                                                           : eltwiseReferenceTypeMapping;
                 return createOptimalConfigCommon(config,
                                                  typeMapping,
                                                  LayoutConfig{LayoutType::nspc, LayoutType::nspc},
