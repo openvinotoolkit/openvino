@@ -87,18 +87,6 @@ TEST_P(MHAFP32PackedBufferAllocationTest, BufferAllocationCPU) {
 namespace BufferAllocationCPUTest_Instances {
 
 // The baseline FP32 graph has no GemmCopyB nodes. Its buffer lifetimes match the x64 Brgemm graph.
-
-// Pack the first GEMM RHS to check allocation of the repacked weights buffer.
-INSTANTIATE_TEST_SUITE_P(smoke_Snippets_BufferAllocation_MHAFP32PackedB,
-                         MHAFP32PackedBufferAllocationTest,
-                         ::testing::Combine(::testing::Values(static_shapes),
-                                            ::testing::Values(true),
-                                            ::testing::Values(true),
-                                            ::testing::Values(1049088),  // MHA scratchpad plus packed B buffer
-                                            ::testing::Values(2),        // Two shared register groups
-                                            ::testing::Values(4)),       // Three MHA clusters plus packed B buffer
-                         BufferAllocationTest::getTestCaseName);
-
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_BufferAllocation_MHANotOptimizedWSplit,
                          MHAFP32BufferAllocationTest,
                          ::testing::Combine(::testing::Values(static_shapes),
@@ -151,6 +139,17 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(2),   // (Buffer before gemm0 and after gemm1) + (between gemms)
                        ::testing::Values(3)),  // (Buffer before gemm0) + (between gemms) + (after gemm1)
     BufferAllocationTest::getTestCaseName);
+
+// Pack the first GEMM RHS to check allocation of the repacked weights buffer.
+INSTANTIATE_TEST_SUITE_P(smoke_Snippets_BufferAllocation_MHAFP32PackedB,
+                         MHAFP32PackedBufferAllocationTest,
+                         ::testing::Combine(::testing::Values(static_shapes),
+                                            ::testing::Values(true),
+                                            ::testing::Values(true),
+                                            ::testing::Values(1049088),  // MHA scratchpad plus packed B buffer
+                                            ::testing::Values(2),        // Two shared register groups
+                                            ::testing::Values(4)),       // Three MHA clusters plus packed B buffer
+                         BufferAllocationTest::getTestCaseName);
 
 }  // namespace BufferAllocationCPUTest_Instances
 
