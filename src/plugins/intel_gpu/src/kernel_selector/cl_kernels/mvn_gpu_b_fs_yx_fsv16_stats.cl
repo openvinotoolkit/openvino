@@ -49,16 +49,50 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
 
     const __global INPUT0_TYPE* data = input + DATA_SET_OFFSET(b, f_block * FSV);
 
+    const uint first_row = (group * SG_NUM + sgid) * ROWS;
+    const uint rows_step = GROUPS * SG_NUM * ROWS;
+    uint cnt = 0;
+#if INPUT0_TYPE_SIZE == 4
+    // f32 outliers can overflow shifted square sums, so merge per-block centered (mean, M2) instead.
+    float mean = 0.f;
+    float m2 = 0.f;
+    for (uint row = first_row; row < ITEMS_NUM; row += rows_step) {
+        if (row + ROWS <= ITEMS_NUM) {
+            MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data, row * FSV);
+            float bsum = 0.f;
+            unroll_for (uint i = 0; i < ROWS; ++i)
+                bsum += (float)v[i];
+            const float bmean = bsum * (1.f / ROWS);
+            float bm2 = 0.f;
+            unroll_for (uint i = 0; i < ROWS; ++i) {
+                const float d = (float)v[i] - bmean;
+                bm2 = fma(d, d, bm2);
+            }
+            const float frac = (float)ROWS / (float)(cnt + ROWS);
+            const float d = bmean - mean;
+            mean = fma(d, frac, mean);
+            m2 += bm2 + d * (d * ((float)cnt * frac));
+            cnt += ROWS;
+        } else {
+            for (uint r = row; r < ITEMS_NUM; ++r) {
+                const float x = (float)data[r * FSV + lid];
+                ++cnt;
+                const float d = x - mean;
+                mean += d / (float)cnt;
+                m2 = fma(d, x - mean, m2);
+            }
+        }
+    }
+    const float n = (float)cnt;
+#else
+    // f16 inputs are at most 65504, so these shifted square sums cannot overflow.
     // Shift by this work-item's own first value: its variance is then >= shift_error^2 / n,
     // so the cancellation in sq - sum^2 / n is bounded by the per-work-item row count.
     // The shift is taken from the first loaded block to avoid a dependent scalar load.
-    const uint first_row = (group * SG_NUM + sgid) * ROWS;
     float shift = 0.f;
     float sum = 0.f;
     float sq = 0.f;
-    uint cnt = 0;
 
-    const uint rows_step = GROUPS * SG_NUM * ROWS;
     for (uint row = first_row; row < ITEMS_NUM; row += rows_step) {
         if (row + ROWS <= ITEMS_NUM) {
             MAKE_VECTOR_TYPE(INPUT0_TYPE, ROWS) v = BLOCK_READN(INPUT0_TYPE, ROWS, data, row * FSV);
@@ -85,6 +119,7 @@ KERNEL(mvn_fsv16_stats)(const __global INPUT0_TYPE* input, __global float* parti
     const float shifted_mean = cnt ? sum / n : 0.f;
     const float mean = shift + shifted_mean;
     const float m2 = fmax(sq - sum * shifted_mean, 0.f);
+#endif
 
     __local float slm[SG_NUM * FSV * 3];
     slm[(sgid * FSV + lid) * 3] = n;
