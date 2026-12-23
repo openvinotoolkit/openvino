@@ -67,6 +67,7 @@ void disable_fp16_conversion(const std::vector<std::shared_ptr<Node>>& nodes) {
     }
 }
 }  // namespace
+
 class SquarePrecisionTests : public TransformationTestsF {
 protected:
     void SetUp() override {

@@ -127,8 +127,8 @@ const std::shared_ptr<Node> propagate_through_ops =
                        op::util::BinaryElementwiseComparison>();
 
 // The same set of ops as in propagate_through_ops, plus logical ops so the walk can follow a
-// boolean comparison result into a Select condition. Convert and Constant are handled explicitly
-// while walking an integer-to-float subgraph.
+// boolean comparison result into a Select condition. Convert is handled explicitly while walking
+// an integer-to-float subgraph; Constant and all other ops stop the walk.
 bool is_precision_propagating_op(const std::shared_ptr<Node>& node) {
     return ov::is_type_any_of<v0::Squeeze,
                               v0::Unsqueeze,
@@ -465,8 +465,8 @@ public:
  * the resulting integer. A typical example is the DeBERTa relative position bucket computation,
  * where a wrong bucket silently changes the gathered position embedding.
  *
- * Mark the input of the float-to-integer Convert as precision sensitive, so that the backward
- * elementwise chain up to the integer-to-float Convert is kept in f32 by
+ * Mark the input of each float-to-integer or boolean-to-integer Convert as precision sensitive,
+ * so that the backward elementwise chain up to the integer-to-float Convert is kept in f32 by
  * MarkPrecisionSensitiveShapeOfSubgraphs.
  */
 class MarkIntegerToFloatSubgraph : public MatcherPass {
