@@ -52,13 +52,6 @@ bool AclReduceExecutor::init(const ReduceAttrs& reduceAttrs,
                              const std::vector<MemoryDescPtr>& srcDescs,
                              const std::vector<MemoryDescPtr>& dstDescs,
                              [[maybe_unused]] const dnnl::primitive_attr& attr) {
-    if (reduceAttrs.operation != Algorithm::ReduceMax && reduceAttrs.operation != Algorithm::ReduceMin &&
-        reduceAttrs.operation != Algorithm::ReduceSum && reduceAttrs.operation != Algorithm::ReduceProd &&
-        reduceAttrs.operation != Algorithm::ReduceMean) {
-        DEBUG_LOG("Unknown reduce algorithm passed into AclReduceExecutor: ", static_cast<int>(reduceAttrs.operation));
-        return false;
-    }
-
     this->reduceAttrs = reduceAttrs;
 
     const auto& srcDims = srcDescs[0]->getShape().getStaticDims();
