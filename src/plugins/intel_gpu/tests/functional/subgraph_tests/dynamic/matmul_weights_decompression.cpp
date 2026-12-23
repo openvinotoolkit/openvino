@@ -3,8 +3,10 @@
 //
 
 #include <cstdlib>
+#include <memory>
 #include <optional>
 
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
@@ -70,7 +72,8 @@ using MatmulWeightsDecompressionParams = std::tuple<ShapeParams,                
                                                     bool,                                // extra multiply
                                                     bool,                                // parameter weights
                                                     uint64_t,                            // dynamic_quantization_group_size
-                                                    float                                // abs_threshold_f16
+                                                    float,                               // abs_threshold_f16
+                                                    bool                                 // quantize activations to (mx)fp4 instead of the default (mx)fp8 (internal option)
                                                     >;
 
 class MatmulWeightsDecompression : public testing::WithParamInterface<MatmulWeightsDecompressionParams>,
@@ -88,7 +91,8 @@ public:
                      extra_multiply,
                      param_weights,
                      dyn_quan_group_size,
-                     abs_threshold_f16] = obj.param;
+                     abs_threshold_f16,
+                     fp4_activations] = obj.param;
 
         std::ostringstream result;
         result << "data_shape=";
@@ -110,6 +114,7 @@ public:
         result << "extra_multiply=" << extra_multiply << "_";
         result << "param_weights=" << param_weights << "_";
         result << "dyn_quan_group_size=" << dyn_quan_group_size << "_";
+        result << "fp4_activations=" << fp4_activations << "_";
 
         return result.str();
     }
@@ -191,7 +196,8 @@ protected:
                      extra_multiply,
                      param_weights,
                      dyn_quan_group_size,
-                     abs_threshold_f16] = GetParam();
+                     abs_threshold_f16,
+                     fp4_activations] = GetParam();
 
         init_input_shapes({shape_params.data_shape, {{}, {{shape_params.weights_shape}}}});
 
@@ -218,7 +224,14 @@ protected:
         }
 
         this->configuration.insert({ov::hint::dynamic_quantization_group_size(dyn_quan_group_size)});
+        if (weights_precision == ov::element::f4e2m1) {
+            // Internal options are not settable through the public API, only through the environment (prefix OV_)
+            const auto env_name = std::string("OV_") + ov::intel_gpu::dynamic_quantization_fp4_activations.name();
+            m_fp4_activations_env = std::make_unique<ov::test::utils::ScopedEnvVar>(env_name, fp4_activations ? "1" : "0");
+        }
     }
+
+    std::unique_ptr<ov::test::utils::ScopedEnvVar> m_fp4_activations_env;
 
     void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
           inputs.clear();
@@ -236,6 +249,11 @@ protected:
           }
     }
 
+    bool has_hw_matmul() const {
+        const auto caps = core->get_property(targetDevice, ov::device::capabilities);
+        return std::find(caps.begin(), caps.end(), ov::intel_gpu::capability::HW_MATMUL) != caps.end();
+    }
+
     void validate() override {
         ov::test::SubgraphBaseTest::validate();
         const auto& test_param = GetParam();
@@ -244,6 +262,20 @@ protected:
         for (const auto& n : runtime_model->get_ordered_ops()) {
             if (n->get_friendly_name() == "Compressed_weights") {
                 ASSERT_EQ(n->get_output_element_type(0), weights_precision);
+            }
+        }
+        // (mx)fp4 weights get (mx)fp8 activations unless the fp4 option is set; the suites run only where fp4 weights stay compressed (Xe3P+)
+        if (weights_precision == ov::element::f4e2m1) {
+            const bool fp4_activations = std::get<12>(test_param);
+            const auto expected_type = fp4_activations ? ov::element::f4e2m1 : ov::element::f8e4m3;
+            const bool is_mx = std::get<3>(test_param) == ov::element::f8e8m0;
+            const auto dq_nodes = ov::test::GetNodesWithTypes(runtime_model, {"DynamicQuantize"});
+            ASSERT_FALSE(dq_nodes.empty());
+            for (const auto& n : dq_nodes) {
+                EXPECT_EQ(n->get_output_element_type(0), expected_type);
+                if (is_mx) {
+                    EXPECT_EQ(n->get_rt_info().at("group_sizes").as<std::string>(), "1, 1, 32");
+                }
             }
         }
         const auto& shape_params = std::get<0>(test_param);
@@ -297,7 +329,8 @@ TEST_P(MatmulWeightsDecompression, Inference) {
                  extra_multiply,
                  param_weights,
                  dyn_quan_group_size,
-                 abs_threshold_f16] = GetParam();
+                 abs_threshold_f16,
+                 fp4_activations] = GetParam();
     // Sub-byte parameter weights need the non-transposed FC path which requires XMX
     if (param_weights && weights_precision.bitwidth() < 8) {
         if (weights_precision.bitwidth() < 4) {
@@ -306,8 +339,7 @@ TEST_P(MatmulWeightsDecompression, Inference) {
         if (transpose_weights) {
             GTEST_SKIP() << "Sub-byte parameter weights with transposed layout need runtime transpose, which GPU can't do";
         }
-        const auto caps = core->get_property(targetDevice, ov::device::capabilities);
-        if (std::find(caps.begin(), caps.end(), ov::intel_gpu::capability::HW_MATMUL) == caps.end()) {
+        if (!has_hw_matmul()) {
             GTEST_SKIP() << "Non-transposed sub-byte parameter weights require XMX (HW_MATMUL capability)";
         }
     }
@@ -348,7 +380,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_basic,
                                             ::testing::Values(false),
                                             ::testing::ValuesIn(param_weights),
                                             ::testing::Values(0),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_extra_multiply,
@@ -364,7 +397,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_extra_multiply,
                                             ::testing::Values(true),
                                             ::testing::ValuesIn(param_weights),
                                             ::testing::Values(0),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_extra_multiply_non_trivial_batch_broadcast_no_convert,
@@ -380,7 +414,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_extra_multiply_non_trivia
                                             ::testing::Values(true),
                                             ::testing::ValuesIn(param_weights),
                                             ::testing::Values(0),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 const std::vector<ShapeParams> input_shapes_corner_cases_basic = {
@@ -430,7 +465,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_grouped_scales,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(0),
-                                            ::testing::Values(0.001f)),
+                                            ::testing::Values(0.001f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 // Scalar scales isolate the grouped zero-point boundary from the grouped scale boundary.
@@ -447,7 +483,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_grouped_zero_points,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(0),
-                                            ::testing::Values(0.001f)),
+                                            ::testing::Values(0.001f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_per_weight_zero_points,
@@ -463,7 +500,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_per_weight_zero_points,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(0),
-                                            ::testing::Values(0.001f)),
+                                            ::testing::Values(0.001f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_corner_cases_basic,
@@ -479,7 +517,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_corner_cases_basic,
                                             ::testing::Values(false),
                                             ::testing::ValuesIn(param_weights),
                                             ::testing::Values(0),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(MatMulCompressedWeights_corner_cases_big,
@@ -495,7 +534,8 @@ INSTANTIATE_TEST_SUITE_P(MatMulCompressedWeights_corner_cases_big,
                                             ::testing::Values(false),
                                             ::testing::ValuesIn(param_weights),
                                             ::testing::Values(0),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 // Grouped scales/zp of non-transposed sub-byte parameter weights: large K is needed for an error in the groups order to exceed the threshold
@@ -512,7 +552,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_non_transposed_param_weig
                                             ::testing::Values(false),
                                             ::testing::Values(true),
                                             ::testing::Values(0),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 // per_tensor_zp=0 is not supported
@@ -533,7 +574,8 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(false),
                        ::testing::Values(false),
                        ::testing::ValuesIn(group_size),
-                       ::testing::Values(2.0f)),  // Note: this is because of potential cldnn accuracy issue
+                       ::testing::Values(2.0f),  // Note: this is because of potential cldnn accuracy issue
+                       ::testing::Values(false)),
     MatmulWeightsDecompression::get_test_case_name);
 
 // u2: int8 activations with per-token groups only, and at run time only above 192 tokens. Groups of 8 (which oneDNN rejects)
@@ -560,7 +602,8 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(false),
                        ::testing::Values(false),
                        ::testing::Values(128, std::numeric_limits<uint64_t>::max()),
-                       ::testing::Values(2.0f)),
+                       ::testing::Values(2.0f),
+                       ::testing::Values(false)),
     MatmulWeightsDecompression::get_test_case_name);
 
 // Precomputed reduction is applied only to 8-bit weights, sub-byte weights check that it is skipped
@@ -577,7 +620,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_precomputed_redu
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(128),
-                                            ::testing::Values(2.0f)),  // Note: this is because of potential cldnn accuracy issue
+                                            ::testing::Values(2.0f),  // Note: this is because of potential cldnn accuracy issue
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_unaligned,  // dyn_quan is turned off because of innermost-shape
@@ -593,7 +637,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_unaligned,  // d
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(std::numeric_limits<int64_t>::max()),
-                                            ::testing::Values(2.0f)),  // Note: this is because of potential cldnn accuracy issue
+                                            ::testing::Values(2.0f),  // Note: this is because of potential cldnn accuracy issue
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(
@@ -610,7 +655,8 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(false),
                        ::testing::Values(false),
                        ::testing::ValuesIn(group_size),
-                       ::testing::Values(2.0f)),  // Note: this is because of potential cldnn accuracy issue
+                       ::testing::Values(2.0f),  // Note: this is because of potential cldnn accuracy issue
+                       ::testing::Values(false)),
     MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_3D_weight,
@@ -626,7 +672,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_3D_weight,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(0),
-                                            ::testing::Values(2.0f)),
+                                            ::testing::Values(2.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_mxfp8,
@@ -642,7 +689,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_mxfp8,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(32),
-                                            ::testing::Values(2.5f)),
+                                            ::testing::Values(2.5f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_fp8,
@@ -658,7 +706,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_fp8,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::ValuesIn(std::vector<uint64_t>{32, 128, std::numeric_limits<uint64_t>::max()}),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_mxfp4,
@@ -674,7 +723,25 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_mxfp4,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(32),
-                                            ::testing::Values(3.0f)),
+                                            ::testing::Values(3.0f),
+                                            ::testing::Values(true)),
+                         MatmulWeightsDecompression::get_test_case_name);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_mxfp4_mxfp8,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::Values(ShapeParams{{{-1, -1, 4096}, {{1, 1, 4096}, {8, 1, 4096}}}, {4096, 1024}, 32}),  // shape
+                                            ::testing::ValuesIn({ov::element::f4e2m1}),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::f8e8m0),
+                                            ::testing::Values(true),
+                                            ::testing::Values(ov::test::utils::DecompressionType::empty),
+                                            ::testing::Values(ov::test::utils::DecompressionType::full),
+                                            ::testing::Values(false),
+                                            ::testing::Values(false),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(std::vector<uint64_t>{32, std::numeric_limits<uint64_t>::max()}),
+                                            ::testing::Values(3.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_fp4,
@@ -690,7 +757,25 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_fp4,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::ValuesIn(std::vector<uint64_t>{32, 128, std::numeric_limits<uint64_t>::max()}),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(true)),
+                         MatmulWeightsDecompression::get_test_case_name);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_fp4_fp8,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::Values(ShapeParams{{{-1, -1, 128}, {{2, 1, 128}, {1, 1, 128}, {2, 1, 128}}}, {128, 16}, 128}),  // shape
+                                            ::testing::ValuesIn({ov::element::f4e2m1}),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(true),
+                                            ::testing::Values(ov::test::utils::DecompressionType::empty),
+                                            ::testing::Values(ov::test::utils::DecompressionType::full),
+                                            ::testing::Values(false),
+                                            ::testing::Values(false),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(std::vector<uint64_t>{32, 128, std::numeric_limits<uint64_t>::max()}),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_scalar_wzp,
@@ -706,7 +791,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_scalar_wzp,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(128),
-                                            ::testing::Values(2.0f)),
+                                            ::testing::Values(2.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_precomputed_reduction_with_gs16,
@@ -722,7 +808,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_dyn_quan_precomputed_redu
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(128),
-                                            ::testing::Values(2.0f)),
+                                            ::testing::Values(2.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_input_4d,
@@ -738,7 +825,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_input_4d,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(0),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 
 // Compressed FC (Qwen3-8B q_proj prefill shape) followed by a Transpose, which runs as a separate OCL kernel
@@ -773,6 +861,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_gemm_output_coherency,
                                             ::testing::Values(false),
                                             ::testing::Values(false),
                                             ::testing::Values(0),
-                                            ::testing::Values(1.0f)),
+                                            ::testing::Values(1.0f),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::get_test_case_name);
 } // namespace
