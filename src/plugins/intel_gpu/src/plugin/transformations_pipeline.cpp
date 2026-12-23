@@ -667,6 +667,15 @@ public:
     }
 };
 
+// The 2Dx3D GroupedMatMul split into per-expert MatMuls before MarkDequantization, so that each expert keeps compressed weights.
+// A separate type gets its own pass callback, apart from the later ConvertGroupedMatMul2Dx3DToMatMul.
+// Not in the anonymous namespace: GCC ignores the hidden visibility of OPENVINO_RTTI there and fails with -Werror=attributes.
+class SplitCompressedGroupedMatMul : public ov::pass::ConvertGroupedMatMul2Dx3DToMatMul {
+public:
+    OPENVINO_RTTI("SplitCompressedGroupedMatMul", "0", ov::pass::ConvertGroupedMatMul2Dx3DToMatMul);
+    SplitCompressedGroupedMatMul() : ov::pass::ConvertGroupedMatMul2Dx3DToMatMul(/*only_compressed_split=*/true) {}
+};
+
 namespace {
 
 bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
@@ -770,14 +779,6 @@ bool has_grouped_gemm_unsupported_zero_point(const std::shared_ptr<const ov::Nod
     const auto& shape = zero_point.get_partial_shape();
     return !zero_point.get_element_type().is_integral() || (shape.is_static() && ov::shape_size(shape.to_shape()) == 1);
 }
-
-// The 2Dx3D GroupedMatMul split into per-expert MatMuls before MarkDequantization, so that each expert keeps compressed weights.
-// A separate type gets its own pass callback, apart from the later ConvertGroupedMatMul2Dx3DToMatMul.
-class SplitCompressedGroupedMatMul : public ov::pass::ConvertGroupedMatMul2Dx3DToMatMul {
-public:
-    OPENVINO_RTTI("SplitCompressedGroupedMatMul", "0", ov::pass::ConvertGroupedMatMul2Dx3DToMatMul);
-    SplitCompressedGroupedMatMul() : ov::pass::ConvertGroupedMatMul2Dx3DToMatMul(/*only_compressed_split=*/true) {}
-};
 
 // Without oneDNN grouped_gemm, every 2Dx3D GroupedMatMul with splittable compressed weights is split; with it, only the ones whose
 // zero point grouped_gemm cannot take. The rest are decomposed later by register_grouped_matmul_decomposition() if needed.
