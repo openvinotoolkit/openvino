@@ -58,6 +58,8 @@ ov_dependent_option (ENABLE_AVX512F "Enable AVX512 optimizations" ON "X86_64 OR 
 
 ov_dependent_option (ENABLE_NEON_FP16 "Enable ARM FP16 optimizations" ON "AARCH64" OFF)
 
+ov_dependent_option (ENABLE_ARM_I8MM "Enable ARM I8MM optimizations" ON "AARCH64" OFF)
+
 ov_dependent_option (ENABLE_SVE "Enable SVE optimizations" ON "AARCH64 AND NOT APPLE" OFF)
 
 # Type of build, we add this as an explicit option to default it to ON
@@ -110,6 +112,14 @@ if(ENABLE_AVX512F)
     endif()
     if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") AND (CMAKE_CXX_COMPILER_VERSION VERSION_LESS 4.9))
         set(ENABLE_AVX512F OFF CACHE BOOL "" FORCE)
+    endif()
+endif()
+
+if(ENABLE_ARM_I8MM)
+    ov_check_compiler_supports_arm_i8mm("-march=armv8.2-a+i8mm")
+
+    if(NOT CXX_HAS_ARM_I8MM)
+        set(ENABLE_ARM_I8MM OFF CACHE BOOL "Enables ARM64 I8MM support" FORCE)
     endif()
 endif()
 

@@ -4,15 +4,83 @@
 
 #include "nodes/kernels/aarch64/jit_sdot_convolution.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "nodes/kernels/aarch64/sparse_i8mm_kernel.hpp"
 #include "openvino/runtime/system_conf.hpp"
 
 namespace {
+
+TEST(SparseI8mmKernelTest, RequantizesWideBiasSumBeforeClamping) {
+    using namespace ov::intel_cpu::aarch64;
+#if !defined(OV_CPU_TEST_WITH_ARM_I8MM)
+    GTEST_SKIP() << "Arm I8MM is disabled in this build";
+#endif
+    if (!ov::with_cpu_arm_i8mm()) {
+        GTEST_SKIP() << "Arm I8MM is required";
+    }
+    const auto kernel = ov::Extensions::Cpu::XARCH::get_sparse_i8mm_kernels().runStripU8;
+    ASSERT_NE(kernel, nullptr) << "Arm I8MM kernel dispatcher is missing in this test binary";
+
+    constexpr size_t channels = 64;
+    constexpr size_t spatial = 32;
+    constexpr size_t k4PerTap = channels / 4;
+    constexpr size_t ocBlocks = channels / SparseI8mmStripParams::ocBlock;
+    constexpr size_t groups = spatial / SparseI8mmStripParams::mr;
+    constexpr size_t packedWeightBlock = SparseI8mmStripParams::ocBlock * 4;
+    const std::vector<uint8_t> src(spatial * spatial * channels, 1);
+    std::vector<int8_t> weights(9 * ocBlocks * k4PerTap * packedWeightBlock, 1);
+    for (size_t offset = 0; offset < weights.size(); offset += 16) {
+        std::fill_n(weights.data() + offset + 4, 4, int8_t{-1});
+    }
+    const SparseI8mmStripParams params{.height = spatial,
+                                       .width = spatial,
+                                       .inputChannels = channels,
+                                       .outputChannels = channels,
+                                       .k4PerTap = k4PerTap,
+                                       .ocBlocks = ocBlocks,
+                                       .groupsPerRow = groups,
+                                       .packedWeights = weights.data()};
+
+    std::array<uint8_t, groups * (k4PerTap + 1) * 16> packedSrc{};
+    std::array<uint16_t, groups * (k4PerTap + 1)> indices{};
+    std::array<uint16_t, groups> counts{};
+    std::array<uint16_t, 3> tailCounts{};
+    std::array<uint8_t, channels> padding{};
+    std::array<int32_t, spatial * channels> acc{};
+    const SparseI8mmScratchBuffers scratch{.a4 = packedSrc.data(),
+                                           .k4 = indices.data(),
+                                           .nz4 = counts.data(),
+                                           .nz1 = tailCounts.data(),
+                                           .padPixel = padding.data(),
+                                           .acc = acc.data()};
+
+    constexpr auto maxBias = std::numeric_limits<int32_t>::max();
+    constexpr auto minBias = std::numeric_limits<int32_t>::min();
+    constexpr std::array<int32_t, 4> biases{maxBias, minBias, maxBias, 8};
+    constexpr std::array<int32_t, 4> multipliers{1 << 30, 1 << 30, 0x7f800000, 1 << 30};
+    constexpr std::array<int32_t, 4> shifts{-2, -2, -24, -2};
+    constexpr std::array<uint8_t, 4> expected{255, 0, 128, 73};
+    std::array<int32_t, channels> bias{}, multiplier{}, shift{};
+    for (size_t channel = 0; channel < channels; ++channel) {
+        bias[channel] = biases[channel % biases.size()];
+        multiplier[channel] = multipliers[channel % multipliers.size()];
+        shift[channel] = shifts[channel % shifts.size()];
+    }
+    const SparseI8mmU8Epilogue epilogue{.bias = bias.data(), .multiplier = multiplier.data(), .rightShift = shift.data()};
+    std::vector<uint8_t> dst(src.size());
+    kernel(params, scratch, epilogue, src.data(), dst.data(), 1, 2);
+
+    for (size_t channel = 0; channel < channels; ++channel) {
+        EXPECT_EQ(dst[(spatial + 1) * channels + channel], expected[channel % expected.size()]) << channel;
+    }
+}
 
 TEST(Oc1DotKernelTest, AppliesBiasBeforeDequantizationScale) {
     if (!ov::with_cpu_arm_dotprod()) {

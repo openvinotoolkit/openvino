@@ -43,6 +43,7 @@ ov_add_test_target(
                 $<TARGET_PROPERTY:openvino::snippets,SOURCE_DIR>/include
         OBJECT_FILES
             ${OBJ_LIB}
+            ${CPU_UNIT_TEST_I8MM_OBJECTS}
         LINK_LIBRARIES
             gtest
             gtest_main

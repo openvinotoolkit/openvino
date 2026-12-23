@@ -925,6 +925,16 @@ else()
     list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_ARM64_SRCS})
 endif()
 
+set(CPU_FUNC_TESTS_ARM_I8MM_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/conv_sparse_i8mm.cpp
+)
+
+if(AARCH64 AND ENABLE_ARM_I8MM)
+    list(APPEND TMP_LIST_OF_ARM_SUBGRAPH_TESTS ${CPU_FUNC_TESTS_ARM_I8MM_SRCS})
+else()
+    list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_ARM_I8MM_SRCS})
+endif()
+
 if(ARM OR AARCH64)
     list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_ARM_SRCS})
     # custom tests are temporarily disabled for ARM, except ones which are already enabled

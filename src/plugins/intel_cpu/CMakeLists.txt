@@ -319,6 +319,25 @@ if(X86_64)
             NAMESPACE   ov::Extensions::Cpu::XARCH
     )
 endif()
+if(AARCH64)
+    ov_add_target(TYPE OBJECT
+        NAME ${TARGET_NAME}_sparse_i8mm
+        SOURCES src/nodes/kernels/aarch64/sparse_i8mm_kernel.cpp)
+    target_include_directories(${TARGET_NAME}_sparse_i8mm PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        $<TARGET_PROPERTY:openvino::runtime::dev,INTERFACE_INCLUDE_DIRECTORIES>)
+    cross_compiled_file(${TARGET_NAME}_sparse_i8mm
+            ARCH ARM_I8MM ANY
+                        src/nodes/kernels/aarch64/sparse_i8mm_kernel.cpp
+            API         src/nodes/kernels/aarch64/sparse_i8mm_kernel.hpp
+            NAME        get_sparse_i8mm_kernels
+            NAMESPACE   ov::Extensions::Cpu::XARCH
+    )
+    set_target_properties(${TARGET_NAME}_sparse_i8mm PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})
+    target_sources(${TARGET_NAME} PRIVATE $<TARGET_OBJECTS:${TARGET_NAME}_sparse_i8mm>)
+endif()
 ## turboq_rotation.cpp holds scalar setup only (sign cache, env parsing);
 ## SIMD WHT butterfly is inline in turboq_rotation.hpp and gets ISA-specialized
 ## when included by cross-compiled translation units.
