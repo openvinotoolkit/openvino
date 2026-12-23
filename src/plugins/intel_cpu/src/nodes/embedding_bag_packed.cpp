@@ -111,8 +111,13 @@ void EmbeddingBagPacked::initSupportedPrimitiveDescriptors() {
 }
 
 void EmbeddingBagPacked::prepareParams() {
-    _batch = getParentEdgeAt(INDICES_IDX)->getMemory().getStaticDims()[0];
-    _indicesPerBag = getParentEdgeAt(INDICES_IDX)->getMemory().getStaticDims()[1];
+    const auto& indicesDims = getParentEdgeAt(INDICES_IDX)->getMemory().getStaticDims();
+    if (_withWeights) {
+        CPU_NODE_ASSERT(getParentEdgeAt(PER_SAMPLE_WEIGHTS_IDX)->getMemory().getStaticDims() == indicesDims,
+                        "must have equal shapes for indices and per_sample_weights inputs.");
+    }
+    _batch = indicesDims[0];
+    _indicesPerBag = indicesDims[1];
     EmbeddingBag::prepareParams(getParentEdgeAt(EMB_TABLE_IDX)->getMemory().getStaticDims());
 }
 
