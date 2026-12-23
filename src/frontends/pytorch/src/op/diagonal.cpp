@@ -21,6 +21,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::pytorch::op {
@@ -106,11 +107,14 @@ OutputVector translate_diagonal(const NodeContext& context) {
     auto flat_shape = context.mark_node(std::make_shared<v0::Concat>(flat_shape_parts, 0));
     auto flat_tensor = context.mark_node(std::make_shared<v1::Reshape>(transposed, flat_shape, false));
 
-    // Bound offset to [-dim1_size, dim2_size] so index math cannot overflow.
-    // Out-of-range offsets give an empty diagonal.
+    // Bound offset to [-dim1_size, dim2_size] in i64 so runtime i64 offsets are not
+    // truncated to i32 before clamping. Out-of-range offsets give an empty diagonal.
     auto neg_dim1_size = context.mark_node(std::make_shared<v0::Negative>(dim1_size));
-    offset = context.mark_node(std::make_shared<v1::Maximum>(offset, neg_dim1_size));
-    offset = context.mark_node(std::make_shared<v1::Minimum>(offset, dim2_size));
+    auto offset_clamped_low = context.mark_node(std::make_shared<v1::Maximum>(offset, neg_dim1_size));
+    offset = context.mark_node(std::make_shared<v1::Minimum>(offset_clamped_low, dim2_size));
+    ov::disable_conversion(neg_dim1_size, element::i64, element::i32);
+    ov::disable_conversion(offset_clamped_low, element::i64, element::i32);
+    ov::disable_conversion(offset.get_node_shared_ptr(), element::i64, element::i32);
 
     // offset >= 0: start at (0, offset); offset < 0: start at (-offset, 0).
     auto neg_offset = context.mark_node(std::make_shared<v0::Negative>(offset));

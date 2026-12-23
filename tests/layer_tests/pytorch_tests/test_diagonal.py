@@ -1,6 +1,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pytest
 import torch
 
@@ -126,3 +127,30 @@ class TestDiagonal(PytorchLayerTest):
                    dynamic_shapes_for_export=self._export_shapes(OFFSET_BOUNDS_SHAPE)
                    if dynamic_shapes else {},
                    kwargs_to_prepare_input={"shape": OFFSET_BOUNDS_SHAPE, "dtype": "float32"})
+
+
+class TestDiagonalRuntimeOffset(PytorchLayerTest):
+    def _prepare_input(self, shape, offset):
+        return (self.random.randn(*shape, dtype="float32"), np.array(offset, dtype=np.int64))
+
+    def create_model(self):
+        class aten_diagonal_runtime_offset(torch.nn.Module):
+            def forward(self, x, offset: int):
+                return torch.diagonal(x, offset=offset)
+
+        return aten_diagonal_runtime_offset(), "aten::diagonal"
+
+    @pytest.mark.parametrize("offset", [
+        -3, 4, -4, 5, 2**31, -(2**31) - 1, 2**32, INT64_MAX,
+        pytest.param(INT64_MIN, marks=pytest.mark.skipif(
+            PytorchLayerTest.use_torch_export() or PytorchLayerTest.use_torch_compile_backend(),
+            reason="PyTorch fake tensor overflows on INT64_MIN offset")),
+    ])
+    @pytest.mark.parametrize("dynamic_shapes", [True, False])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_fx_backend
+    def test_diagonal_runtime_offset_bounds(self, offset, dynamic_shapes, ie_device, precision, ir_version):
+        self._test(*self.create_model(), ie_device, precision, ir_version,
+                   dynamic_shapes=dynamic_shapes, trace_model=False,
+                   kwargs_to_prepare_input={"shape": OFFSET_BOUNDS_SHAPE, "offset": offset})
