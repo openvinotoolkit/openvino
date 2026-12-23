@@ -146,6 +146,10 @@ so that it follows the `runs-on` value and is also inherited by nested `cmake --
   run: '"CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV'
 ```
 
+Pass the value explicitly to every build, e.g. `cmake --build <dir> --parallel ${CMAKE_BUILD_PARALLEL_LEVEL}`.
+Never use `--parallel` or `-j` without a number: CMake then ignores `CMAKE_BUILD_PARALLEL_LEVEL`
+and runs `make -j`, which starts an unlimited number of jobs.
+
 The `C++ unit tests` job in the [`ubuntu_22.yml`](./../../../../.github/workflows/ubuntu_22.yml) workflow uses the `aks-linux-4-cores-16gb` group:
 ```yaml
 CXX_Unit_Tests:

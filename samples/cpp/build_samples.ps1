@@ -53,8 +53,12 @@ New-Item -Path $BuildDirectory -ItemType Directory -Force
 Set-Location $BuildDirectory
 cmake -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON $SourceDirectory
 
-Write-Host "Building command: cmake --build . --config Release --parallel"
-cmake --build . --config Release --parallel
+$ParallelArgs = @("--parallel")
+if ($env:CMAKE_BUILD_PARALLEL_LEVEL) {
+    $ParallelArgs += $env:CMAKE_BUILD_PARALLEL_LEVEL
+}
+Write-Host "Building command: cmake --build . --config Release $ParallelArgs"
+cmake --build . --config Release @ParallelArgs
 
 if ($InstallDirectory) {
     cmake -DCMAKE_INSTALL_PREFIX="$InstallDirectory" -DCOMPONENT=samples_bin -P "$BuildDirectory/cmake_install.cmake"

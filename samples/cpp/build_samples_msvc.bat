@@ -52,8 +52,8 @@ echo.
 echo ###############^|^| Build OpenVINO Runtime samples using MS Visual Studio (MSBuild.exe) ^|^|###############
 echo.
 
-echo cmake --build "%SAMPLES_BUILD_DIR%" --config Release --parallel
-cmake --build "%SAMPLES_BUILD_DIR%" --config Release --parallel
+echo cmake --build "%SAMPLES_BUILD_DIR%" --config Release --parallel %CMAKE_BUILD_PARALLEL_LEVEL%
+cmake --build "%SAMPLES_BUILD_DIR%" --config Release --parallel %CMAKE_BUILD_PARALLEL_LEVEL%
 if ERRORLEVEL 1 GOTO errorHandling
 
 if NOT "%SAMPLES_INSTALL_DIR%"=="" (

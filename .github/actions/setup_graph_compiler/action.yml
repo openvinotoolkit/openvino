@@ -121,7 +121,7 @@ runs:
           -DUSE_Z7=ON \
           -DCMAKE_C_FLAGS_RELEASE="-MT -O2 -Ob2 -DNDEBUG -Qspectre- -WX-" \
           -DCMAKE_CXX_FLAGS_RELEASE="-MT -O2 -Ob2 -DNDEBUG -Qspectre- -WX-"
-        cmake --build "${l0_build}" --target ze_loader
+        cmake --build "${l0_build}" --target ze_loader --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
         mkdir -p "${LEVEL_ZERO_DIR}/lib"
         cmake -E copy_directory "${GC_OV_REPO}/thirdparty/level_zero/level-zero/include" "${LEVEL_ZERO_DIR}/include/level_zero"
         cp "${l0_build}/lib/ze_loader.lib" "${LEVEL_ZERO_DIR}/lib/"

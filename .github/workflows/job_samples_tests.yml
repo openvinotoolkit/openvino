@@ -103,7 +103,7 @@ jobs:
       # This step only validates that the C++ samples still compile with Clang
       - name: Build cpp samples - Clang
         if: runner.os == 'Linux'
-        run: $INSTALL_DIR/samples/cpp/build_samples.sh -b $BUILD_DIR/cpp_samples_clang
+        run: CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" $INSTALL_DIR/samples/cpp/build_samples.sh -b $BUILD_DIR/cpp_samples_clang
         env:
           CC: clang
           CXX: clang++

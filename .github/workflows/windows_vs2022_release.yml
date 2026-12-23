@@ -184,6 +184,10 @@ jobs:
           path: ${{ env.INSTALL_TEST_DIR }}/TEST-samples_smoke_tests.xml
           if-no-files-found: 'warn'
 
+      - name: Configure build parallelism
+        # Nested cmake --build (ExternalProject) does not inherit --parallel from the top-level build
+        run: '"CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV'
+
       # Test .bat scripts for samples building
       - name: Build cpp samples (bat)
         run: |

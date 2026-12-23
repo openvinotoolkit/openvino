@@ -133,8 +133,11 @@ jobs:
             -DENABLE_PYTHON=ON -DENABLE_TESTS=OFF -DENABLE_SAMPLES=OFF -DENABLE_TOOLS=OFF \
             -DBUILD_TOKENIZERS=OFF -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER_LAUNCHER= -DCMAKE_CXX_COMPILER_LAUNCHER=
-          # nproc honors OMP_NUM_THREADS, which limits the tests of this workflow, not the build
-          cmake --build "${BUILD_DIR}" --target py_openvino_genai --parallel "$(env -u OMP_NUM_THREADS nproc)"
+          # nproc honors OMP_NUM_THREADS, which limits the tests of this workflow, not the build;
+          # nested cmake --build (ExternalProject) does not inherit --parallel from the top-level build
+          CMAKE_BUILD_PARALLEL_LEVEL="$(env -u OMP_NUM_THREADS nproc)"
+          export CMAKE_BUILD_PARALLEL_LEVEL
+          cmake --build "${BUILD_DIR}" --target py_openvino_genai --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}"
           python3 - <<'PY'
           import os, shutil
           from pathlib import Path
