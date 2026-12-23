@@ -2185,7 +2185,11 @@ void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTili
 }  // namespace
 
 SDPAOclGenerator::SDPAOclGenerator(Mode mode)
-    : SDPABase("sdpa_ocl", mode == Mode::prefill_small ? "prefill_small" : mode == Mode::prefill ? "prefill" : "mixed", false),
+    : SDPABase("sdpa_ocl",
+               mode == Mode::prefill_small ? "prefill_small"
+               : mode == Mode::prefill     ? "prefill"
+                                           : "mixed",
+               false),
       m_is_prefill(mode != Mode::mixed),
       m_small_window(mode == Mode::prefill_small) {}
 
@@ -2583,9 +2587,7 @@ Arguments SDPAOclGenerator::get_arguments_desc(const kernel_impl_params& params_
 }
 
 DispatchDataFunc SDPAOclGenerator::get_dispatch_data_func() const {
-    return DispatchDataFunc{[is_prefill = m_is_prefill, small_window = m_small_window](const RuntimeParams& params_in,
-                                                                                      KernelData& kd,
-                                                                                      ImplRuntimeParams*) {
+    return DispatchDataFunc{[is_prefill = m_is_prefill, small_window = m_small_window](const RuntimeParams& params_in, KernelData& kd, ImplRuntimeParams*) {
         const SDPACanonicalParams canonical(params_in);
         const auto& params = canonical.get();
         auto& wgs = kd.params.workGroups;

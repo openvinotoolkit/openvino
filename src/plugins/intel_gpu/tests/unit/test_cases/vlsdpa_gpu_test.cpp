@@ -266,9 +266,7 @@ struct cm_vlsdpa_gpu_test : public ::testing::TestWithParam<vlsdpa_test_params> 
         get_cu_seqlens(cu_seqlens_mem, cu_seqlens);
 
         // execute networks
-        auto [mem_ref_ptr, net_ref_ptr] = run_network(ref_topo,
-                                        q_mem, k_mem, v_mem, attn_mask_mem,
-                                        is_caching_test);
+        auto [mem_ref_ptr, net_ref_ptr] = run_network(ref_topo, q_mem, k_mem, v_mem, attn_mask_mem, is_caching_test);
         auto [mem_opt_ptr, net_opt_ptr] = run_network(opt_topo, q_mem, k_mem, v_mem, cu_seqlens_mem, is_caching_test, /*is_vlsdpa=*/true);
         expect_vlsdpa_impl_type(*net_opt_ptr, impl_types::cm);
 

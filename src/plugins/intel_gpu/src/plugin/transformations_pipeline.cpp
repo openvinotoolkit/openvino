@@ -1170,32 +1170,31 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             return has_sdpa;
         };
         // Otherwise the CM kernel serves it; disable SDPAToVLSDPA if XMX architectures is unavaiable or IGC incompatible.
-        pass_config->set_callback<ov::pass::SDPAToVLSDPA>(
-                [&](const_node_ptr &) -> bool {
-                    if (sdpa_ocl_serves_vlsdpa()) {
-                        return false;
-                    }
-                    auto& engine = m_context->get_engine();
-                    const auto& info = engine.get_device_info();
-                    if (!info.supports_immad) { // CM optimized for systolic-array architectures
-                        return true;
-                    }
+        pass_config->set_callback<ov::pass::SDPAToVLSDPA>([&](const_node_ptr&) -> bool {
+            if (sdpa_ocl_serves_vlsdpa()) {
+                return false;
+            }
+            auto& engine = m_context->get_engine();
+            const auto& info = engine.get_device_info();
+            if (!info.supports_immad) {  // CM optimized for systolic-array architectures
+                return true;
+            }
 
-                    if (!config.get_use_cm()) {
-                        OPENVINO_WARN("SDPAToVLSDPA optimization is disabled because CM is not enabled. "
-                                    "To enable, set environment variable OV_GPU_USE_CM=ON.");
-                        return true;
-                    }
+            if (!config.get_use_cm()) {
+                OPENVINO_WARN("SDPAToVLSDPA optimization is disabled because CM is not enabled. "
+                              "To enable, set environment variable OV_GPU_USE_CM=ON.");
+                return true;
+            }
 
-                    if (!check_cm_jit_support(engine, config)) {
-                        OPENVINO_WARN("SDPAToVLSDPA optimization for QWenVL model unavailable: IGC version incompatible with CM kernel. "
-                                    "Update IGC and ensure clangFEWrapper for CM is available (check CM_FE_DIR or LD_LIBRARY_PATH on Linux).");
-                        return true;
-                    }
+            if (!check_cm_jit_support(engine, config)) {
+                OPENVINO_WARN("SDPAToVLSDPA optimization for QWenVL model unavailable: IGC version incompatible with CM kernel. "
+                              "Update IGC and ensure clangFEWrapper for CM is available (check CM_FE_DIR or LD_LIBRARY_PATH on Linux).");
+                return true;
+            }
 
-                    // CM vlsdpa kernel only supports f16
-                    return infer_precision != ov::element::f16;
-                });
+            // CM vlsdpa kernel only supports f16
+            return infer_precision != ov::element::f16;
+        });
 
         // Temporary solution, global rt info cleanup is needed
         for (auto& node : func->get_ops()) {

@@ -7,7 +7,7 @@
 #include "primitive_inst.h"
 
 #if OV_GPU_WITH_OCL
-    #include "impls/ocl_v2/sdpa/vl_sdpa_ocl.hpp"
+#    include "impls/ocl_v2/sdpa/vl_sdpa_ocl.hpp"
 #endif
 
 #if OV_GPU_WITH_CM
@@ -21,9 +21,7 @@ using namespace cldnn;
 const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<vl_sdpa>::get_implementations() {
     // sdpa_ocl first; CM keeps what it refuses (VLSDPAOcl::supported()).
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
-        OV_GPU_CREATE_INSTANCE_OCL(ocl::VLSDPAOcl, shape_types::any)
-        OV_GPU_CREATE_INSTANCE_CM(cm::VLSDPAOptImplementationManager, shape_types::any)
-    };
+        OV_GPU_CREATE_INSTANCE_OCL(ocl::VLSDPAOcl, shape_types::any) OV_GPU_CREATE_INSTANCE_CM(cm::VLSDPAOptImplementationManager, shape_types::any)};
 
     return impls;
 }
