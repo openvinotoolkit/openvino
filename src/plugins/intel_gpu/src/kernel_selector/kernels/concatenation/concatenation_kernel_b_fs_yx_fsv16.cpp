@@ -114,13 +114,14 @@ bool ConcatenationKernel_b_fs_yx_fsv16::Validate(const Params& p) const {
     if (same_layout == DataLayout::b_fs_zyx_fsv16) {
         if (params.outputs[0].GetLayout() != same_layout)
             DO_NOT_USE_THIS_KERNEL(p.layerID);
-        auto has_spatial_pad = [](const DataTensor& t) {
-            return t.X().pad.Total() || t.Y().pad.Total() || t.Z().pad.Total();
+        // Subgroup block reads/writes need 16-aligned feature blocks and contiguous ZYX planes
+        auto has_unsupported_pad = [](const DataTensor& t) {
+            return t.X().pad.Total() || t.Y().pad.Total() || t.Z().pad.Total() || t.Feature().pad.before % 16 != 0;
         };
-        if (has_spatial_pad(params.outputs[0]))
+        if (has_unsupported_pad(params.outputs[0]))
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         for (const auto& in : params.inputs)
-            if (has_spatial_pad(in))
+            if (has_unsupported_pad(in))
                 DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
