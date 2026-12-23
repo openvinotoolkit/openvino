@@ -4,7 +4,9 @@
 
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 
+#include <algorithm>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -457,38 +459,72 @@ public:
         auto convert_pattern = pattern::wrap_type<v0::Convert>();
 
         // Several integer-to-float Converts can feed the same bucket chain. Cache the terminal
-        // conversions reachable from each node so the shared tail is walked only once per pass
-        // run. The pass changes only rt_info, so a match cannot invalidate cached results.
+        // conversions reachable from every visited propagating node so a shared tail is computed
+        // once per pass run, even when different source Converts reach it through different paths.
+        // The pass changes only rt_info, so a match cannot invalidate cached results.
         using TerminalInput = std::pair<Node*, size_t>;
-        auto terminals_cache = std::make_shared<std::unordered_map<const Node*, std::vector<TerminalInput>>>();
-        std::function<std::vector<TerminalInput>(const Node*)> find_terminals = [terminals_cache](const Node* node) {
-            if (const auto cached = terminals_cache->find(node); cached != terminals_cache->end())
+        using TerminalInputs = std::vector<TerminalInput>;
+        auto terminals_cache =
+            std::make_shared<std::unordered_map<const Node*, std::shared_ptr<const TerminalInputs>>>();
+
+        std::function<std::shared_ptr<const TerminalInputs>(const Node*)> find_terminals =
+            [terminals_cache](const Node* start_node) -> std::shared_ptr<const TerminalInputs> {
+            if (const auto cached = terminals_cache->find(start_node); cached != terminals_cache->end())
                 return cached->second;
 
-            std::vector<TerminalInput> terminals;
-            std::unordered_set<const Node*> visited{node};
-            std::vector<const Node*> nodes{node};
-            while (!nodes.empty()) {
-                const auto current = nodes.back();
-                nodes.pop_back();
-                if (const auto cached = terminals_cache->find(current); cached != terminals_cache->end()) {
-                    terminals.insert(terminals.end(), cached->second.begin(), cached->second.end());
+            // Post-order DFS: schedule uncached propagating consumers first, then compute the
+            // current node from already-cached children. Re-scanning a small consumer list keeps
+            // the code simple while still avoiding repeated traversal of a shared tail.
+            std::vector<const Node*> stack{start_node};
+            std::unordered_set<const Node*> seen{start_node};
+
+            while (!stack.empty()) {
+                const Node* node = stack.back();
+                if (terminals_cache->count(node)) {
+                    stack.pop_back();
                     continue;
                 }
-                for (const auto& output : current->outputs()) {
+
+                bool has_pending_consumer = false;
+                for (const auto& output : node->outputs()) {
                     for (const auto& target_input : output.get_target_inputs()) {
                         const auto consumer = target_input.get_node();
-                        if (!visited.insert(consumer).second)
+                        if (ov::as_type_ptr<v0::Convert>(consumer->shared_from_this()))
                             continue;
+                        if (!is_precision_propagating_op(consumer->shared_from_this()))
+                            continue;
+                        if (terminals_cache->count(consumer) || !seen.insert(consumer).second)
+                            continue;
+                        stack.push_back(consumer);
+                        has_pending_consumer = true;
+                        break;
+                    }
+                    if (has_pending_consumer)
+                        break;
+                }
+                if (has_pending_consumer)
+                    continue;
 
-                        if (const auto to_integer = as_type_ptr<v0::Convert>(consumer->shared_from_this())) {
+                stack.pop_back();
+
+                auto result = std::make_shared<TerminalInputs>();
+                const auto add_terminal = [&](Node* consumer, size_t input_index) {
+                    const TerminalInput terminal{consumer, input_index};
+                    if (std::find(result->begin(), result->end(), terminal) == result->end())
+                        result->push_back(terminal);
+                };
+
+                for (const auto& output : node->outputs()) {
+                    for (const auto& target_input : output.get_target_inputs()) {
+                        const auto consumer = target_input.get_node();
+                        if (const auto to_integer = ov::as_type_ptr<v0::Convert>(consumer->shared_from_this())) {
                             const auto terminal_input_type = to_integer->get_input_element_type(0);
                             // A boolean terminal is a comparison result converted to an index; the
                             // comparison itself is still computed from the floating point chain, so
                             // the chain must stay in f32 as well.
                             if ((terminal_input_type.is_real() || terminal_input_type == element::boolean) &&
                                 to_integer->get_convert_element_type().is_integral_number())
-                                terminals.emplace_back(consumer, target_input.get_index());
+                                add_terminal(consumer, target_input.get_index());
                             // Any other Convert interrupts the chain, the same way it interrupts
                             // down propagation.
                             continue;
@@ -497,15 +533,19 @@ public:
                         if (!is_precision_propagating_op(consumer->shared_from_this()))
                             continue;
 
-                        // Follow every output, not just floating point ones: a comparison produces
-                        // a boolean condition, but f16 rounding of the compared values can still
-                        // change which branch a following Select takes and hence the final integer.
-                        nodes.push_back(consumer);
+                        const auto cached = terminals_cache->find(consumer);
+                        if (cached == terminals_cache->end())
+                            continue;
+
+                        for (const auto& terminal : *(cached->second))
+                            add_terminal(terminal.first, terminal.second);
                     }
                 }
+
+                (*terminals_cache)[node] = std::move(result);
             }
-            terminals_cache->emplace(node, std::move(terminals));
-            return terminals_cache->at(node);
+
+            return terminals_cache->at(start_node);
         };
 
         matcher_pass_callback callback = [=](pattern::Matcher& m) {
@@ -517,12 +557,12 @@ public:
                 return false;
 
             const auto terminals = find_terminals(convert.get());
-            if (terminals.empty())
+            if (terminals->empty())
                 return false;
             // Marking the input instead of the Convert itself keeps only the backward chain in f32:
             // MarkPrecisionSensitiveShapeOfSubgraphs walks it and disables f16 conversion, while a
             // mark on the source Convert would propagate down into unrelated forward branches.
-            for (const auto& terminal : terminals)
+            for (const auto& terminal : *terminals)
                 mark_as_precision_sensitive(terminal.first->input(terminal.second));
             return true;
         };

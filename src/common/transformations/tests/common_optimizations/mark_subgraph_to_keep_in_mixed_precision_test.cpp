@@ -1960,6 +1960,38 @@ TEST(TransformationTests, MarkIntegerToFloatSubgraph_marks_shared_terminal_chain
     EXPECT_TRUE(is_conversion_disabled(sum, element::f16));
 }
 
+TEST(TransformationTests, MarkIntegerToFloatSubgraph_reuses_cached_shared_tail_for_different_sources) {
+    // Two int-to-float sources reach the same downstream tail through different intermediate ops.
+    // The tail (Multiply -> Ceiling -> Convert) must be reused from cache, and both source chains
+    // must still be marked as precision sensitive.
+    auto position1 = make_shared<Parameter>(element::i64, Shape{1});
+    auto position2 = make_shared<Parameter>(element::i64, Shape{1});
+    auto position1_f = make_shared<Convert>(position1, element::f32);
+    auto position2_f = make_shared<Convert>(position2, element::f32);
+
+    auto offset1 = Constant::create(element::f32, Shape{}, {1.0f});
+    auto offset2 = Constant::create(element::f32, Shape{}, {2.0f});
+    auto branch1 = make_shared<Add>(position1_f, offset1);
+    auto branch2 = make_shared<Add>(position2_f, offset2);
+
+    auto shared = make_shared<Multiply>(branch1, branch2);
+    auto ceiling = make_shared<Ceiling>(shared);
+    auto bucket = make_shared<Convert>(ceiling, element::i64);
+    auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position1, position2});
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.run_passes(model);
+
+    EXPECT_TRUE(is_precision_sensitive(bucket->input(0)));
+    EXPECT_TRUE(is_conversion_disabled(position1_f, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(position2_f, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(branch1, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(branch2, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(shared, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(ceiling, element::f16));
+}
+
 TEST(TransformationTests, MarkIntegerToFloatSubgraph_follows_all_split_outputs) {
     // Split has several outputs; the walk must continue from every one of them.
     auto position = make_shared<Parameter>(element::i64, Shape{2, 4});
