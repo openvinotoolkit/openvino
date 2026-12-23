@@ -5,8 +5,8 @@
 #include "weight_sharing_tensor_view.hpp"
 
 #include "logging.hpp"
-#include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/iremote_tensor.hpp"
+#include "openvino/runtime/make_tensor.hpp"
 
 namespace ov {
 namespace npuw {
@@ -77,6 +77,20 @@ void WeightSharingTensorView::copy_to(const std::shared_ptr<ov::ITensor>& dst) c
     m_shared_view->copy_to(dst);
 }
 
+ov::SoPtr<ov::ITensor> WeightSharingTensorView::slice(const ov::Coordinate& begin, const ov::Coordinate& end) const {
+    // The slices keep the owners of the memory: the source of the shared weight, the import of the remote tensor
+    ov::SoPtr<ov::ITensor> shared_view_slice{ov::make_tensor(m_shared_view._ptr, begin, end), m_shared_view._so};
+    ov::SoPtr<ov::ITensor> remote_tensor_slice;
+    if (m_remote_tensor) {
+        remote_tensor_slice = {ov::make_tensor(m_remote_tensor._ptr, begin, end), m_remote_tensor._so};
+    }
+    return {std::make_shared<WeightSharingTensorView>(shared_view_slice,
+                                                      m_shared_view_params,
+                                                      remote_tensor_slice,
+                                                      m_remote_tensor_params),
+            nullptr};
+}
+
 std::shared_ptr<WeightSharingTensorView> as_weight_sharing_tensor_view(const ov::SoPtr<ov::ITensor>& tensor) {
     return std::dynamic_pointer_cast<WeightSharingTensorView>(tensor._ptr);
 }
@@ -84,10 +98,6 @@ std::shared_ptr<WeightSharingTensorView> as_weight_sharing_tensor_view(const ov:
 bool has_device_tensor(const ov::SoPtr<ov::ITensor>& tensor) {
     const auto view = as_weight_sharing_tensor_view(tensor);
     return view && view->has_remote_tensor();
-}
-
-ov::SoPtr<ov::ITensor> select_tensor_for_device(const ov::SoPtr<ov::ITensor>& tensor) {
-    return has_device_tensor(tensor) ? as_weight_sharing_tensor_view(tensor)->get_remote_tensor() : tensor;
 }
 
 namespace {
@@ -107,18 +117,6 @@ ov::SoPtr<ov::ITensor> select_tensor_for_device(const ov::SoPtr<ov::ITensor>& te
         return remote_tensor;
     }
     return tensor;
-}
-
-void set_weight_tensor(const ov::SoPtr<ov::IAsyncInferRequest>& request,
-                       const ov::Output<const ov::Node>& port,
-                       const ov::SoPtr<ov::ITensor>& tensor) {
-    if (!has_device_tensor(tensor)) {
-        request->set_tensor(port, tensor);
-        return;
-    }
-    const auto& compiled_model = request->get_compiled_model();
-    const bool selects_itself = dynamic_cast<const SelectsWeightSharingTensors*>(compiled_model.get()) != nullptr;
-    request->set_tensor(port, selects_itself ? tensor : select_tensor_for_device(tensor));
 }
 
 }  // namespace weights

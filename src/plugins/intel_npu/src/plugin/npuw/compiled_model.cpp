@@ -43,6 +43,7 @@
 #include "v1/elements/accuracy_checked.hpp"
 #include "v1/elements/batched.hpp"
 #include "v1/elements/failsafe.hpp"
+#include "weight_sharing_tensor_view.hpp"
 
 // required for get_properties_per_device()
 #include "intel_npu/config/config.hpp"
@@ -58,6 +59,15 @@
 #include "openvino/util/file_util.hpp"
 #include "partitioning/patterns/sdpa.hpp"
 #include "transformations/convert_precision.hpp"
+
+namespace {
+// True if the requests of the compiled model take a shared weight (WeightSharingTensorView) as it is and select
+// the tensor for their device: failsafe, or the accuracy check (its main model is failsafe, see make_wrapped)
+bool selects_tensor_for_device(const ov::SoPtr<ov::ICompiledModel>& compiled_model) {
+    return std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(compiled_model._ptr) ||
+           std::dynamic_pointer_cast<ov::npuw::accuracy_checked::CompiledModel>(compiled_model._ptr);
+}
+}  // namespace
 
 namespace {
 std::string canonical_device_name(const std::string& device_name) {
@@ -2186,6 +2196,12 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                 const auto& uid = desc_closure.closure_uid[tidx];
                 NPUW_ASSERT(uid != -1);  // All tensors should be registered at this point
                 desc_closure.closure[tidx] = m_weights_bank->get(uid, submodel_device(real_idx));
+                // A shared weight imported into a device is bound as its WeightSharingTensorView: only a request
+                // selecting the tensor for its device may get it (a device request would get the host view: no
+                // zero copy; a host reader of a device request would get the remote tensor: data() throws)
+                NPUW_ASSERT((!ov::npuw::weights::has_device_tensor(ov::get_tensor_impl(desc_closure.closure[tidx])) ||
+                             selects_tensor_for_device(m_compiled_submodels[real_idx].compiled_model)) &&
+                            "A shared weight is bound to a sub-model which is not wrapped by failsafe");
                 // FIXME: find a more reliable way to do so
                 desc_closure.is_remote[tidx] = m_weights_bank->is_remote(uid);
             }
@@ -2419,7 +2435,14 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
                     OPENVINO_ASSERT(compiled._ptr != nullptr,
                                     "Failsafe factory returned null compiled model for device ",
                                     device);
-                    return compiled;
+                    // Wrapped even without the runtime fallback: the failsafe request selects the tensor of the
+                    // shared weights for its device. A single device: the wrapper never compiles again.
+                    return ov::npuw::failsafe::CompiledModel::create(model,
+                                                                     get_plugin(),
+                                                                     {device},
+                                                                     [compiled](const std::string&) {
+                                                                         return compiled;
+                                                                     });
                 } catch (...) {
                     last_failure = std::current_exception();
                 }
@@ -2440,6 +2463,9 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
                             const std::string& profile_suffix,
                             const std::vector<std::string>& devs) -> ov::SoPtr<ov::ICompiledModel> {
         auto main_cm = make_failsafe(model, profile_suffix, devs);
+        // Every NPUW sub-model is a failsafe one: its requests select the tensor of the shared weights for their device
+        NPUW_ASSERT(std::dynamic_pointer_cast<ov::npuw::failsafe::CompiledModel>(main_cm._ptr) &&
+                    "An NPUW sub-model must be wrapped by failsafe");
         if (m_acc_check) {
             const auto exec_devs = main_cm->get_property(ov::execution_devices.name()).as<std::vector<std::string>>();
             const std::string actual_device = exec_devs.empty() ? "" : exec_devs.front();

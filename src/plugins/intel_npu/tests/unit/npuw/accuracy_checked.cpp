@@ -541,9 +541,13 @@ TEST(AccuracyCheckedCompiledModelTest, SharedWeightIsGivenAsRemoteTensorToMainNp
     auto main_state = std::make_shared<ModelState>(ModelState{"NPU", nullptr, 10.f});
     auto ref_state = std::make_shared<ModelState>(ModelState{"CPU", nullptr, 10.f});
 
+    // In NPUW the main model is always a failsafe one (a single device included)
+    auto main_cm = ov::npuw::failsafe::CompiledModel::create(model, plugin, {"NPU"}, [&](const std::string&) {
+        return make_test_compiled_model(model, plugin, main_state);
+    });
     auto so = ov::npuw::accuracy_checked::CompiledModel::create(model,
                                                                 plugin,
-                                                                make_test_compiled_model(model, plugin, main_state),
+                                                                main_cm,
                                                                 make_test_compiled_model(model, plugin, ref_state),
                                                                 make_threshold_checker(0.1f));
     auto compiled = std::dynamic_pointer_cast<ov::npuw::accuracy_checked::CompiledModel>(so._ptr);

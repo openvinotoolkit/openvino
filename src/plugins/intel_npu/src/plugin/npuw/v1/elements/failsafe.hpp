@@ -24,9 +24,10 @@ namespace ov::npuw::failsafe {
 
 class InferRequest;
 
-// Selects the tensor of a shared weight (WeightSharingTensorView) for the device it runs on: the device changes on
-// a fallback, the remote tensor imported into the NPU must not reach the CPU.
-class CompiledModel final : public ov::ICompiledModel, public ov::npuw::weights::SelectsWeightSharingTensors {
+// Every NPUW sub-request is a failsafe request, a single device included: it selects the tensor of a shared weight
+// (WeightSharingTensorView) for the device it runs on. The device changes on a fallback: the remote tensor imported
+// into the NPU must not reach the CPU.
+class CompiledModel final : public ov::ICompiledModel {
 public:
     using Factory = std::function<ov::SoPtr<ov::ICompiledModel>(const std::string& device)>;
 
@@ -105,6 +106,8 @@ private:
     };
 
     void ensure_inner_request_locked() const;
+    // The port of the inner request matching a port of this request
+    ov::Output<const ov::Node> inner_port_locked(const ov::Output<const ov::Node>& port) const;
     // Binds the tensor to the inner request; a shared weight is given as the tensor for the active device
     void set_inner_tensor_locked(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) const;
     // The tensor bound to the port: the WeightSharingTensorView of a shared weight, the inner request's one otherwise
