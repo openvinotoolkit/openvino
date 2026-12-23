@@ -85,10 +85,11 @@ public:
         return commandQueue;
     }
     std::shared_ptr<ze_graph_profiling_dditable_ext_curr_t> getProfilingExt() const override {
-        return nullptr;
+        return profiling;
     }
 
     std::shared_ptr<ze_graph_dditable_ext_curr_t> graph;
+    std::shared_ptr<ze_graph_profiling_dditable_ext_curr_t> profiling;
     std::shared_ptr<ze_command_queue_npu_dditable_ext_curr_t> commandQueue;
     mutable int commandQueueExtReads = 0;
 };
@@ -124,6 +125,9 @@ public:
     bool isCommandQueueQosSupported() const override {
         return _qosSupported;
     }
+    bool isCommandQueueDeviceSyncSupported() const override {
+        return false;
+    }
     bool isExternalMemoryMappingSupported() const override {
         return false;
     }
@@ -146,6 +150,11 @@ public:
     void setPrioritySupported(bool supported) {
         _setPrioritySupported = supported;
     }
+    // The table of the profiling extension, with the functions the driver has and the version it negotiated.
+    void setProfilingTable(const ze_graph_profiling_dditable_ext_t& impl, uint32_t version) {
+        _profilingImpl = impl;
+        tables->profiling = std::make_shared<ze_graph_profiling_dditable_ext_curr_t>(&_profilingImpl, version);
+    }
     // The table of the graph extension with the version the driver negotiated. Its functions are empty.
     void setGraphTable(uint32_t version) {
         tables->graph = std::make_shared<ze_graph_dditable_ext_curr_t>(&_graphImpl, version);
@@ -161,6 +170,7 @@ private:
     mutable int _handle = 0;
     ze_command_queue_npu_dditable_ext_t _commandQueueImpl = {};
     ze_graph_dditable_ext_t _graphImpl = {};
+    ze_graph_profiling_dditable_ext_t _profilingImpl = {};
 };
 
 class StubDevice final : public IDevice {
