@@ -67,6 +67,11 @@ public:
 
     bool is_remote(int64_t uid) const;
 
+    // Record the NPUW_WEIGHTS_BANK_NONCOHERENT policy of a model that puts NPU weights in this bank. Weights keep their
+    // first allocation, so a model asking for the other policy gets the first model's memory type: warns then and keeps
+    // the first policy.
+    void claim_noncoherent_policy(bool noncoherent);
+
     std::string get_name() const;
 
     struct Statistics {
@@ -111,6 +116,7 @@ private:
     std::shared_ptr<const ov::ICore> m_core = nullptr;
     std::string m_alloc_device;
     int64_t uid_count = 0;
+    std::optional<bool> m_noncoherent_policy;
     std::string m_bank_name;
     std::unordered_map<std::string, Statistics> m_statistics;
 };
