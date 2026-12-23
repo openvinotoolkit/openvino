@@ -10,7 +10,12 @@
 #include <cstddef>
 #include <exception>
 #include <functional>
+#include <iostream>
 #include <memory>
+#include <mutex>
+#include <regex>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -583,6 +588,50 @@ TEST_P(ProfilingBlobInferOnly, PerfCountOnInferProfilingCompilesUnprofiledBlob) 
     OV_ASSERT_NO_THROW(inferProfilingReq = compiled_model.create_infer_request());
     OV_ASSERT_NO_THROW(inferProfilingReq.infer());
     EXPECT_FALSE(inferProfilingReq.get_profiling_info().empty());
+}
+
+TEST_P(ProfilingBlobInferOnly, NpuInferProfilerDestructorReportsL0Latency) {
+    utils::LoggerLevelGuard level_guard(::intel_npu::Logger::global().level());
+    configuration[ov::intel_npu::profiling_type.name()] = ov::intel_npu::ProfilingType::INFER;
+    configuration[ov::log::level.name()] = ov::log::Level::INFO;
+    configuration[ov::enable_profiling.name()] = true;
+    ov::CompiledModel profiled_model;
+    OV_ASSERT_NO_THROW(profiled_model = core->compile_model(ov_model, target_device, configuration));
+
+    configuration[ov::enable_profiling.name()] = false;
+    ov::CompiledModel unprofiled_model;
+    OV_ASSERT_NO_THROW(unprofiled_model = core->compile_model(ov_model, target_device, configuration));
+
+    const auto capture_request_logs = [](ov::CompiledModel& model, bool run_inference) {
+        std::string logs;
+        std::mutex logs_mutex;
+        std::function<void(std::string_view)> log_callback = [&](std::string_view message) {
+            std::lock_guard<std::mutex> lock(logs_mutex);
+            logs.append(message);
+            logs.push_back('\n');
+        };
+
+        {
+            utils::LogCallbackGuard callback_guard(log_callback);
+            {
+                ov::InferRequest request = model.create_infer_request();
+                if (run_inference) {
+                    request.infer();
+                }
+                std::lock_guard<std::mutex> lock(logs_mutex);
+                EXPECT_THAT(logs, ::testing::Not(HasSubstr("L0 latency ")));
+            }
+        }
+        return logs;
+    };
+
+    const std::string profiled_logs = capture_request_logs(profiled_model, true);
+    EXPECT_TRUE(std::regex_search(profiled_logs, std::regex("L0 latency AVG: [0-9]+\\.[0-9]{3} ms"))) << profiled_logs;
+    EXPECT_TRUE(std::regex_search(profiled_logs, std::regex("L0 latency MIN: [0-9]+\\.[0-9]{3} ms"))) << profiled_logs;
+    EXPECT_TRUE(std::regex_search(profiled_logs, std::regex("L0 latency MAX: [0-9]+\\.[0-9]{3} ms"))) << profiled_logs;
+
+    EXPECT_THAT(capture_request_logs(profiled_model, false), ::testing::Not(HasSubstr("L0 latency ")));
+    EXPECT_THAT(capture_request_logs(unprofiled_model, true), ::testing::Not(HasSubstr("L0 latency ")));
 }
 
 TEST_P(ProfilingBlobInferOnly, CacheDirDoesNotReuseBlobAcrossProfilingTypes) {
@@ -2340,6 +2389,74 @@ TEST_P(DynamicBatchingTests, DynamicBatchReshapeSameTensorWithoutSetTensor) {
         inputTensor.set_shape(Shape{batch, 2, 64, 64});
         ASSERT_NO_FATAL_FAILURE(
             fillInferAndCheckAddOne(inferenceRequest, inputTensor, static_cast<float>(batch) + 100.f));
+    }
+}
+
+TEST_P(DynamicBatchingTests, DynamicBatchPipelineRebuildReportsEachProfilerSummary) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    utils::LoggerLevelGuard level_guard(::intel_npu::Logger::global().level());
+    configuration[ov::intel_npu::profiling_type.name()] = ov::intel_npu::ProfilingType::INFER;
+    configuration[ov::enable_profiling.name()] = true;
+    configuration[ov::log::level.name()] = ov::log::Level::INFO;
+
+    const auto modelShape = PartialShape{ov::Dimension(1, 10), 2, 64, 64};
+    auto model = createModel(element::f32, modelShape, "N...");
+    ov::CompiledModel compiledModel = core->compile_model(model, target_device, configuration);
+
+    std::string logs;
+    std::mutex logs_mutex;
+    std::function<void(std::string_view)> log_callback = [&](std::string_view message) {
+        std::lock_guard<std::mutex> lock(logs_mutex);
+        logs.append(message);
+        logs.push_back('\n');
+        if (message.find("L0 latency ") != std::string_view::npos) {
+            std::cout << message << std::endl;
+        }
+    };
+
+    {
+        utils::LogCallbackGuard log_callback_guard(log_callback);
+        {
+            constexpr size_t inferencesPerBatch = 8;
+            const std::array<size_t, 2> initialBatches{2, 3};
+            const std::array<size_t, 2> resizedBatches{4, 5};
+            std::array<ov::InferRequest, 2> inferenceRequests;
+            std::array<ov::Tensor, 2> inputTensors;
+
+            for (size_t requestIndex = 0; requestIndex < inferenceRequests.size(); ++requestIndex) {
+                inferenceRequests[requestIndex] = compiledModel.create_infer_request();
+                inputTensors[requestIndex] =
+                    ov::Tensor(ov::element::f32, Shape{initialBatches[requestIndex], 2, 64, 64});
+                inferenceRequests[requestIndex].set_input_tensor(inputTensors[requestIndex]);
+
+                for (size_t iteration = 0; iteration < inferencesPerBatch; ++iteration) {
+                    ASSERT_NO_FATAL_FAILURE(fillInferAndCheckAddOne(inferenceRequests[requestIndex],
+                                                                    inputTensors[requestIndex],
+                                                                    static_cast<float>(iteration)));
+                }
+
+                inputTensors[requestIndex].set_shape(Shape{resizedBatches[requestIndex], 2, 64, 64});
+                for (size_t iteration = 0; iteration < inferencesPerBatch; ++iteration) {
+                    ASSERT_NO_FATAL_FAILURE(fillInferAndCheckAddOne(inferenceRequests[requestIndex],
+                                                                    inputTensors[requestIndex],
+                                                                    static_cast<float>(iteration + 100)));
+                }
+            }
+        }
+    }
+
+    for (const auto* statistic : {"AVG", "MIN", "MAX"}) {
+        const std::string message = std::string("L0 latency ") + statistic + ": ";
+        size_t count = 0;
+        size_t position = 0;
+        while ((position = logs.find(message, position)) != std::string::npos) {
+            ++count;
+            position += message.size();
+        }
+        EXPECT_EQ(count, 4) << "Expected one " << statistic
+                            << " summary for each request's two pipeline lifetimes. Logs:\n"
+                            << logs;
     }
 }
 
