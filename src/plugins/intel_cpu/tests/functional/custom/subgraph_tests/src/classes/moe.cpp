@@ -11,9 +11,10 @@
 
 #include "common_test_utils/node_builders/moe_builders.hpp"
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
-#include "openvino/op/select.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "shared_test_classes/subgraph/weights_decompression_params.hpp"
 #include "u3_symmetric_zero_point.hpp"
@@ -47,10 +48,11 @@ inline std::ostream& operator<<(std::ostream& os, const MoEActivationType& type)
 }
 
 // Masked routing: the GGUF frontend maps skipped expert ids to expert 0, so a token can select expert 0 several times
-// and expert 0 can get more rows than there are tokens. TopK never repeats an expert within a token, so this sends the
-// last two routes of every token to expert 0: expert 0 gets at least two rows per token. Every route keeps its routing
-// weight, so the output of every route contributes to the result. The router scatter sums the weights of a repeated
-// expert (Reduction::SUM): the GatherMatmul graph adds the weighted output of every route, and with the default
+// and expert 0 can get more rows than there are tokens. This sends every route to expert 0: expert 0 gets topk rows per
+// token and the other experts get none. The result does not depend on the order of the TopK output, which can differ
+// between the plugin and the reference when router scores are nearly equal. Every route keeps its routing weight, so
+// the output of every route contributes to the result. The router scatter sums the weights of a repeated expert
+// (Reduction::SUM): the GatherMatmul graph adds the weighted output of every route, and with the default
 // Reduction::NONE the reference model would keep only one of the weights.
 static void apply_masked_routing(const std::shared_ptr<ov::Model>& model, size_t topk) {
     OPENVINO_ASSERT(topk >= 2, "Masked routing needs at least two routes per token");
@@ -63,13 +65,11 @@ static void apply_masked_routing(const std::shared_ptr<ov::Model>& model, size_t
     }
     OPENVINO_ASSERT(router_scatter != nullptr, "Router ScatterElementsUpdate not found");
 
-    std::vector<int32_t> masked_routes(topk, 0);
-    masked_routes[topk - 2] = 1;
-    masked_routes[topk - 1] = 1;
-    const auto route_mask = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{1, topk}, masked_routes);
     const auto indices = router_scatter->input_value(1);
     const auto expert_0 = ov::op::v0::Constant::create(indices.get_element_type(), ov::Shape{}, {0});
-    router_scatter->input(1).replace_source_output(std::make_shared<ov::op::v1::Select>(route_mask, expert_0, indices));
+    const auto masked_indices =
+        std::make_shared<ov::op::v3::Broadcast>(expert_0, std::make_shared<ov::op::v3::ShapeOf>(indices));
+    router_scatter->input(1).replace_source_output(masked_indices);
     router_scatter->set_reduction(ov::op::v12::ScatterElementsUpdate::Reduction::SUM);
     model->validate_nodes_and_infer_types();
 }

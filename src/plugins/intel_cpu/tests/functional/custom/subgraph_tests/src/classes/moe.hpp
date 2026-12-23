@@ -19,7 +19,7 @@ struct MoeTestShapeParams {
     size_t topk;
     size_t number_of_experts;
     size_t intermediate_size;
-    // The last two routes of every token select expert 0, so expert 0 gets more rows than there are tokens
+    // Every route selects expert 0, so expert 0 gets more rows than there are tokens
     bool masked_routing = false;
 };
 using MoeTestParams = std::tuple<MoeTestShapeParams,
