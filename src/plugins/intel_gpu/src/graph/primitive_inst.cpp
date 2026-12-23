@@ -2775,6 +2775,93 @@ void primitive_inst::clear_events() {
     _impl_params->out_event = nullptr;
 }
 
+bool primitive_inst::is_activation_memory_releasable() const {
+    if (!is_dynamic() || is_input() || is_output() || is_constant() || has_inner_networks() || !_node) {
+        return false;
+    }
+    const auto& node = get_node();
+    if (node.is_type<data>() || node.is_type<mutable_data>() || node.is_type<kv_cache>() || node.is_type<read_value>() || node.is_type<assign>() ||
+        node.is_type<stateless_kv>() || node.is_in_shape_of_subgraph()) {
+        return false;
+    }
+    if (dynamic_cast<const memory_state::variable*>(this) != nullptr) {
+        return false;
+    }
+    return true;
+}
+
+size_t primitive_inst::release_activation_memory(const std::unordered_set<const void*>& pool_handles,
+                                                 const std::unordered_set<const void*>& preserved_handles) {
+    size_t released = 0;
+    if (_unfused_subgraph) {
+        released += _unfused_subgraph->release_activation_memory();
+    }
+    if (!is_activation_memory_releasable()) {
+        return released;
+    }
+
+    auto& pool = get_network().get_memory_pool();
+    const auto net_id = get_network_id();
+    const auto unique_id = get_node().get_unique_id();
+
+    auto can_release = [&](const memory::ptr& mem) {
+        if (!mem) {
+            return false;
+        }
+        const void* handle = memory_pool::get_mem_handle(*mem);
+        return handle != nullptr && pool_handles.count(handle) != 0 && preserved_handles.count(handle) == 0;
+    };
+
+    bool any_released = false;
+    bool all_outputs_empty = true;
+    for (size_t i = 0; i < _outputs.size(); ++i) {
+        if (can_release(_outputs[i])) {
+            const size_t bytes = _outputs[i]->size();
+            if (_mem_allocated) {
+                pool.release_memory(_outputs[i].get(), unique_id, id(), net_id);
+                released += bytes;
+            }
+            _outputs[i].reset();
+            if (i < _max_output_layout_count.size()) {
+                _max_output_layout_count[i] = 0;
+            }
+            any_released = true;
+        }
+        if (_outputs[i]) {
+            all_outputs_empty = false;
+        }
+    }
+
+    if (all_outputs_empty) {
+        _mem_allocated = false;
+    }
+
+    if (_remote_permute_output_alias && can_release(_remote_permute_output_alias)) {
+        _remote_permute_output_alias.reset();
+        any_released = true;
+    }
+
+    if (!_intermediates_memory.empty() && std::all_of(_intermediates_memory.begin(), _intermediates_memory.end(), [&](const memory::ptr& mem) {
+            return !mem || can_release(mem);
+        })) {
+        for (auto& mem : _intermediates_memory) {
+            if (mem) {
+                const size_t bytes = mem->size();
+                pool.release_memory(mem.get(), unique_id, id(), net_id);
+                released += bytes;
+            }
+        }
+        _intermediates_memory.clear();
+        _max_intermediates_memory_sizes.clear();
+        any_released = true;
+    }
+
+    if (any_released) {
+        request_output_reallocation();
+    }
+    return released;
+}
+
 void primitive_inst::set_flag(size_t flag, bool value) {
     _impl_params->flags.set(flag, value);
 }

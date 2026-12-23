@@ -49,6 +49,7 @@ public:
 
     std::vector<ov::ProfilingInfo> get_profiling_info() const;
     void update_profiling_info();
+    void release_activation_memory();
 
     cldnn::engine& get_engine() const { return m_context->get_engine(); }
     const ExecutionConfig& get_config() const { return m_config; }

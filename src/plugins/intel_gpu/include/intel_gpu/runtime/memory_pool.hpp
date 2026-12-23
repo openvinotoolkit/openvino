@@ -212,6 +212,9 @@ public:
     void clear_pool_for_network(uint32_t network_id);
     void release_memory(memory* memory, const size_t& unique_id, primitive_id prim_id, uint32_t network_id);
 
+    static const void* get_mem_handle(const memory& mem);
+    std::unordered_set<const void*> collect_handles(uint32_t network_id) const;
+
     size_t get_non_padded_pool_size() {
         return _non_padded_pool.size();
     }

@@ -505,10 +505,10 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 
 
 void CompiledModel::release_memory() {
-#ifdef ENABLE_ONEDNN_FOR_GPU
-    auto capacity = dnnl::get_primitive_cache_capacity();
-    dnnl::set_primitive_cache_capacity(0);
-    dnnl::set_primitive_cache_capacity(capacity);
-#endif
+    for (auto& graph : m_graphs) {
+        if (graph) {
+            graph->release_activation_memory();
+        }
+    }
 }
 }  // namespace ov::intel_gpu
