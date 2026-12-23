@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "intel_npu/npu_private_properties.hpp"
-#include "npu/fake_backend_utils.hpp"
+#include "npu/utils/fake_backend_utils.hpp"
 
 namespace {
 

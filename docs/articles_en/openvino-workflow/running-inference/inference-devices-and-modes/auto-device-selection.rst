@@ -242,20 +242,22 @@ in the background after the execution device is ready. This can speed up later `
 it does not change the current execution device. Candidates come from ``ov::device::priorities`` or the device
 string; plain ``AUTO`` uses its usual eligible devices.
 
-* Requires ``ov::cache_dir`` or ``ov::cache_path``. Without either, ``compile_model`` throws unless the property
-  is ignored in cumulative throughput mode or because ``ov::cache_blob_id`` is set for AUTO or any candidate.
-* Ignored in ``CUMULATIVE_THROUGHPUT`` mode, with ``ov::cache_blob_id``, or when no other candidate exists at
-  scheduling initialization. In the last case, cache settings are validated first and fallbacks remain unchanged.
+* Requires ``ov::cache_dir`` or ``ov::cache_path``. ``compile_model`` throws when no candidate device has a cache
+  location.
+* Every candidate must have a cache location and support model caching. ``compile_model`` throws if a device listed in
+  ``ov::device::priorities`` or in the device string does not. A device AUTO discovered itself is dropped from the
+  candidates instead, and the property has no effect when none is left.
+* Ignored in ``CUMULATIVE_THROUGHPUT`` mode, with ``ov::cache_blob_id`` set for AUTO or any candidate, or when no other
+  candidate exists at scheduling initialization. In the last case, cache settings are validated first and fallbacks
+  remain unchanged.
 * When active, disables ``ov::intel_auto::enable_startup_fallback`` and ``ov::intel_auto::enable_runtime_fallback``
   at initialization, even if startup retries later remove all warm-up candidates. This may increase first-inference
   latency and prevents retrying a failed inference on another device. Because the startup-fallback CPU helper is
   disabled, a warmed CPU cache blob is only consumed by later ``compile_model`` calls that select CPU.
-* Skips devices with caching disabled or a single-file cache path (``*.bin``). Failures of the background compilation
-  are logged as warnings; a failure to snapshot the model is reported by ``compile_model``. Core reuses compatible
-  cache blobs and may rebuild invalid ones.
-* In dynamic per-inference device selection, a device that is no longer selected releases its compiled model if it
-  supports caching and a cache blob for it exists, and reloads it from the cache when selected again. Devices without
-  a cache location, with a single-file cache (``*.bin``), or without a blob stay loaded.
+* Failures of the background compilation are logged as warnings; a failure to snapshot the model is reported by
+  ``compile_model``. Core reuses compatible cache blobs and may rebuild invalid ones.
+* In dynamic per-inference device selection, only the active device keeps its compiled model. An inactive device is
+  reloaded from the cache, or compiled again if no blob exists, when selected again.
 
 Warm-up compiles one device at a time and releases each temporary compiled model. Background compilation adds
 memory overhead, including a private clone for in-memory models. Destroying the AUTO compiled model cancels pending

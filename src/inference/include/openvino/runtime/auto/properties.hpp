@@ -31,22 +31,25 @@ static constexpr Property<bool> enable_startup_fallback{"ENABLE_STARTUP_FALLBACK
 static constexpr Property<bool> enable_runtime_fallback{"ENABLE_RUNTIME_FALLBACK"};
 
 /**
- * @brief Enables background cache warm-up for AUTO candidate devices other than the one AUTO serves inference on,
- * including CPU when it is a candidate. Warm-up fills the model cache for a later compile_model call; it does not
- * switch the current compiled model to another device. When active, the startup-fallback CPU helper is disabled,
- * so a warmed CPU cache blob is only consumed by later compile_model calls that select CPU.
- *
- * Requires ov::cache_dir or ov::cache_path; compiling the model throws if neither is set, except in cumulative
- * throughput mode or when ov::cache_blob_id is set, where the property is ignored. The property is also ignored
- * when no other candidate exists, but that check happens after the cache validation, so a single-candidate
- * compilation without a cache location still throws. When active, it disables
- * ov::intel_auto::enable_startup_fallback and ov::intel_auto::enable_runtime_fallback for this compile. Devices are
- * skipped when the cache path is a single-file cache (*.bin). Failures of
- * the background compilation are logged as warnings; a failure to snapshot the model is reported by compile_model.
- * In dynamic device selection, an inactive device is released only if it has a cache blob (not with a *.bin cache).
+ * @brief auto device setting that compiles the model for the remaining candidate devices, including CPU, in the
+ * background after the actual device is ready, to populate their cache blobs for faster device switching and for a
+ * later compile_model call. It does not switch the current compiled model to another device.
+ * Disables ov::intel_auto::enable_startup_fallback and ov::intel_auto::enable_runtime_fallback, so a warmed CPU
+ * cache blob is only consumed by compile_model calls that select CPU.
+ * Requires ov::cache_dir or ov::cache_path: compiling the model throws when no candidate device has one.
+ * Every candidate must have a cache location and must support model caching. A device listed in
+ * ov::device::priorities or in the device string which does not makes compiling the model throw; an
+ * AUTO-discovered one is dropped from the candidates, and the option has no effect when none is left.
+ * Ignored in cumulative throughput mode, when no other candidate than the actual device remains, or when
+ * ov::cache_blob_id is set; the candidate checks happen after the cache validation above, so a compilation without
+ * any cache location still throws.
+ * Failures of the background compilation are logged as warnings.
+ * In dynamic device selection, only the active device keeps its compiled model; an inactive device is reloaded from
+ * the cache (or recompiled if no blob exists) when selected again.
  * See the AUTO device selection article for details.
  *
- * For example, to warm up other eligible candidates:
+ * For example, to warm up the cache for GPU and CPU, so that the one not selected by AUTO is compiled in the
+ * background:
  * @code
  * core.compile_model(model,
  *                    "AUTO",

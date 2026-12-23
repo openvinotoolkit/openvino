@@ -1033,6 +1033,83 @@ INSTANTIATE_TEST_SUITE_P(softmax_gpu_formats_test_bf16_3d,
                                  ),
                          PrintToStringParamName());
 
+// Export/import of the compiled network does not depend on the input shape or the softmax axis, so the cached
+// variants run only the first shape/axis set with every target format.
+template <typename P>
+static std::vector<P> first_param_only(std::vector<P> all) {
+    all.resize(1);
+    return all;
+}
+
+using softmax_gpu_formats_test_f32_cached = softmax_gpu_formats_test_f32;
+TEST_P(softmax_gpu_formats_test_f32_cached, softmax_gpu_formats_test_f32) {
+    ASSERT_NO_FATAL_FAILURE(test(true));
+}
+
+using softmax_gpu_formats_test_f16_cached = softmax_gpu_formats_test_f16;
+TEST_P(softmax_gpu_formats_test_f16_cached, softmax_gpu_formats_test_f16) {
+    ASSERT_NO_FATAL_FAILURE(test(true));
+}
+
+using softmax_gpu_formats_test_bf16_cached = softmax_gpu_formats_test_bf16;
+TEST_P(softmax_gpu_formats_test_bf16_cached, softmax_gpu_formats_test_bf16) {
+    ASSERT_NO_FATAL_FAILURE(test(true));
+}
+
+INSTANTIATE_TEST_SUITE_P(softmax_gpu_formats_test_f32_2d,
+                         softmax_gpu_formats_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateSoftmaxParams2D<float>())),
+                                 ::testing::Values(format::bfyx),
+                                 ::testing::ValuesIn(formats2D)
+                                 ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(softmax_gpu_formats_test_f16_2d,
+                         softmax_gpu_formats_test_f16_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateSoftmaxParams2D<ov::float16>())),
+                                 ::testing::Values(format::bfyx),
+                                 ::testing::ValuesIn(formats2D)
+                                 ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(softmax_gpu_formats_test_bf16_2d,
+                         softmax_gpu_formats_test_bf16_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateSoftmaxParams2D<ov::bfloat16>())),
+                                 ::testing::Values(format::bfyx),
+                                 ::testing::ValuesIn(formats2D)
+                                 ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(softmax_gpu_formats_test_f32_3d,
+                         softmax_gpu_formats_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateSoftmaxParams3D<float>())),
+                                 ::testing::Values(format::bfzyx),
+                                 ::testing::ValuesIn(formats3D)
+                                 ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(softmax_gpu_formats_test_f16_3d,
+                         softmax_gpu_formats_test_f16_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateSoftmaxParams3D<ov::float16>())),
+                                 ::testing::Values(format::bfzyx),
+                                 ::testing::ValuesIn(formats3D)
+                                 ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(softmax_gpu_formats_test_bf16_3d,
+                         softmax_gpu_formats_test_bf16_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateSoftmaxParams3D<ov::bfloat16>())),
+                                 ::testing::Values(format::bfzyx),
+                                 ::testing::ValuesIn(formats3D)
+                                 ),
+                         PrintToStringParamName());
+
 TEST(softmax_gpu_byxf_f32, normalize_f_dynamic) {
     auto& engine = get_test_engine();
     auto input = engine.allocate_memory({ov::PartialShape{2, 2, 1, 1}, data_types::f32, format::byxf});
@@ -1160,17 +1237,6 @@ TEST_P(softmax_test, SOFTMAX_cached) {
     run_single_test(true);
 }
 
-TEST_P(softmax_gpu_formats_test_f32, softmax_gpu_formats_test_f32_cached) {
-    ASSERT_NO_FATAL_FAILURE(test(true));
-}
-
-TEST_P(softmax_gpu_formats_test_f16, softmax_gpu_formats_test_f16_cached) {
-    ASSERT_NO_FATAL_FAILURE(test(true));
-}
-
-TEST_P(softmax_gpu_formats_test_bf16, softmax_gpu_formats_test_bf16_cached) {
-    ASSERT_NO_FATAL_FAILURE(test(true));
-}
 #endif
 
 TEST(softmax_gpu_bfyx_f32, bf_opt_normalize_f_dynamic) {
