@@ -191,9 +191,20 @@
 #if PER_KEY_GATE
 #    define PGDN_G_DECL(name) float name[K_LANE_ELEMS]
 #    define PGDN_G_COPY(dst, src) unroll_for(int _g = 0; _g < K_LANE_ELEMS; ++_g) dst[_g] = src[_g]
+#    if GATE_BLOCK_READ
+#        define PGDN_G_LOAD(g) PGDN_READ_LANE(INPUT4_TYPE, G_KT, g, gp, 0)
+#    else
+// A padded gate row can start at an address that a subgroup block read does not
+// support, so each lane loads its interleaved share one element at a time.
+#        define PGDN_G_LOAD(g)                                                 \
+            do {                                                               \
+                unroll_for(int _e = 0; _e < K_LANE_ELEMS; ++_e)                \
+                    g[_e] = PGDN_SDEC(G_KT, gp[_e * SUBGROUP_SIZE + get_sub_group_local_id()]); \
+            } while (0)
+#    endif
 #    define PGDN_G_READ(g)                                                     \
         do {                                                                   \
-            PGDN_READ_LANE(INPUT4_TYPE, G_KT, g, gp, 0);                       \
+            PGDN_G_LOAD(g);                                                    \
             unroll_for(int _g = 0; _g < K_LANE_ELEMS; ++_g) g[_g] = exp(g[_g]);  \
         } while (0)
 #else

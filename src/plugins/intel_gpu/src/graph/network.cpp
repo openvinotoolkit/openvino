@@ -1429,6 +1429,13 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
             _record_replay_session->end_recording();
             _record_replay_session->invalidate();
         }
+        // The caller can release the input and output memory once it gets the exception, so complete the kernels that
+        // are already enqueued. An out-of-order queue may not even have submitted them yet.
+        try {
+            get_stream().finish();
+        } catch (const std::exception& e) {
+            GPU_DEBUG_LOG << "Failed to finish the stream after an execution error: " << e.what() << std::endl;
+        }
         throw;
     }
     if (is_recording) {
