@@ -10,6 +10,7 @@
 #    include <atomic>
 #    include <chrono>
 #    include <cmath>
+#    include <cstdlib>
 #    include <condition_variable>
 #    include <cstdint>
 #    include <deque>
@@ -55,21 +56,18 @@ constexpr size_t k_ipf_retry_buffer_margin = 256;
 constexpr size_t k_ipf_max_buffer_size = 1024 * 1024;
 constexpr int k_ipf_max_query_attempts = 3;
 
-// Hosts the IPF providers in this process (disable_provider_isolation) instead of the default
-// separate process per provider, so node reads skip the IPC round trip. Frameworks which reject
-// the config fall back to the isolated creation below.
-//
-// Failure domain: provider code runs inside the AUTO host application, so a provider crash or
-// hang affects this process. Exposure is bounded two ways: the background sampler keeps every
-// provider call off the inference dispatch path, and the fallbacks revert to isolated hosting
-// wherever in-process hosting does not answer reads.
-//
-// initial_framework_retries is capped at one attempt so a not-yet-running IPF service cannot
-// spend the framework discovery budget twice (here and in the isolated fallback) under
-// std::call_once; the fallback keeps the full default budget.
+// In-process hosting (disable_provider_isolation), opt-in only via OV_AUTO_IPF_PROVIDER_ISOLATION=0.
+// Provider code then shares the AUTO host process, so a provider crash or hang takes the application down.
+// initial_framework_retries is capped at one attempt so the isolated fallback keeps the full framework budget.
 constexpr const char k_ipf_provider_config[] =
     R"({"schema_type": "provider_config", "schema_revision": 3, "body": {"disable_provider_isolation": true, )"
     R"("framework_load_options": {"initial_framework_retries": 1}}})";
+
+// Isolated hosting is the default; OV_AUTO_IPF_PROVIDER_ISOLATION=0 opts into in-process hosting.
+static bool in_process_hosting_requested() {
+    const char* value = std::getenv("OV_AUTO_IPF_PROVIDER_ISOLATION");
+    return value != nullptr && std::string(value) == "0";
+}
 
 // Utilization snapshot sampling interval for the background thread. Device selection is served
 // from the cached snapshot, so this only bounds how stale the utilization input may get and how
@@ -183,28 +181,16 @@ public:
     }
 
     Impl() {
-        // Provider hosting decision and its failure-domain trade-off: k_ipf_provider_config.
-        ipf_err_t status = IpfCreate(k_ipf_provider_config, &m_handle);
-        if (status == IpfError::IPF_ERR_OK) {
-            if (in_process_reads_work()) {
-                LOG_INFO_TAG("TelemetryClient: initialized successfully with providers hosted in-process");
-                start_snapshot_sampler();
-                return;
+        if (in_process_hosting_requested()) {
+            if (init_in_process_client()) {
+                LOG_INFO_TAG("TelemetryClient: initialized with providers hosted in-process (opt-in)");
+            } else {
+                LOG_WARNING_TAG("TelemetryClient: in-process hosting unavailable, falling back to isolation");
+                init_isolated_client();
             }
-            // A successful create does not prove the in-process providers serve node reads:
-            // destroy the client and retreat to isolated hosting.
-            LOG_WARNING_TAG("TelemetryClient: in-process providers answered no node reads, falling back to isolation");
-            IpfDestroy(m_handle);
-            m_handle = nullptr;
         } else {
-            // Frameworks which reject the config keep the isolated creation, so telemetry
-            // still works wherever the in-process mode is unavailable.
-            LOG_DEBUG_TAG("TelemetryClient: IpfCreate(provider_config) failed: %s: %s, retrying with defaults",
-                          ipf_ef_error_str(status),
-                          IpfGetLastErrorMessage());
-            m_handle = nullptr;
+            init_isolated_client();
         }
-        init_isolated_client();
         if (m_handle != nullptr) {
             // Sampling keeps reads off the dispatch path in either hosting mode.
             start_snapshot_sampler();
@@ -407,6 +393,25 @@ private:
 
     std::string get_value(const char* path) {
         return query_ipf_string(&IpfGetValue, path);
+    }
+
+    // Opt-in in-process creation; false (client released) if the config is rejected or reads fail.
+    bool init_in_process_client() {
+        const ipf_err_t status = IpfCreate(k_ipf_provider_config, &m_handle);
+        if (status != IpfError::IPF_ERR_OK) {
+            LOG_DEBUG_TAG("TelemetryClient: IpfCreate(provider_config) failed: %s: %s",
+                          ipf_ef_error_str(status),
+                          IpfGetLastErrorMessage());
+            m_handle = nullptr;
+            return false;
+        }
+        if (in_process_reads_work()) {
+            return true;
+        }
+        // A successful create does not prove the in-process providers serve node reads.
+        IpfDestroy(m_handle);
+        m_handle = nullptr;
+        return false;
     }
 
     // Default creation: providers in separate processes, full framework discovery budget.
