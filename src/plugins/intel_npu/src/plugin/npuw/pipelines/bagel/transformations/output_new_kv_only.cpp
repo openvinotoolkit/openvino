@@ -9,12 +9,14 @@
 
 #include "../bagel_utils.hpp"
 #include "npuw/util.hpp"
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/parameter.hpp"
 
 namespace ov::npuw::bagel {
 
 bool OutputNewKVOnly::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(OutputNewKVOnly);
     bool modified = false;
     for (const auto& result : model->get_results()) {
         auto out = result->input_value(0);

@@ -13,6 +13,7 @@ set(MANDATORY_UNIT_TESTS_LIBS
         "openvino::gtest_main"
         "openvino::runtime"
         "openvino::reference"
+        "openvino::conditional_compilation"
         "openvino::npu_al"
         "openvino::npu_logger_utils"
         "openvino_npu_common"

@@ -1104,4 +1104,74 @@ TEST(BagelDispatchTest, CallLocalCacheDirSurvivesDispatchToBagelCompiledModel) {
     EXPECT_EQ(bagel_overridden->get_property("NPUW_CACHE_DIR").as<std::string>(), "/tmp/bagel_explicit_cache");
 }
 
+// Regression: the default factory (ov::npuw::CompiledModel) runs pre_load_transform() on each
+// variant. That BF16->FP16 pass must preserve BF16 boundary types so child subgraph ports match
+// the BF16 ports advertised by BagelCompiledModel and CompiledModel.
+TEST(BagelDispatchTest, DefaultFactoryPreservesBf16BoundaryTypesThroughCompiledModel) {
+    auto plugin = std::make_shared<NullPlugin>();
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    plugin->set_core(core);
+    ON_CALL(*core, get_supported_property(testing::_, testing::_, testing::_))
+        .WillByDefault([](const std::string&, const ov::AnyMap& properties, const bool) {
+            return properties;
+        });
+    ON_CALL(*core, get_property(testing::_, testing::_, testing::_))
+        .WillByDefault([](const std::string&, const std::string& name, const ov::AnyMap&) -> ov::Any {
+            if (name == ov::available_devices.name()) {
+                return std::vector<std::string>{};
+            }
+            if (name == ov::intel_npu::compiler_version.name()) {
+                return int64_t{0};
+            }
+            if (name == ov::device::architecture.name()) {
+                return std::string{};
+            }
+            if (name == ov::supported_properties.name() || name == ov::internal::supported_properties.name()) {
+                return std::vector<ov::PropertyName>{};
+            }
+            return {};
+        });
+
+    std::vector<std::shared_ptr<ov::Model>> compiled_submodels;
+    ON_CALL(*core,
+            compile_model(testing::Matcher<const std::shared_ptr<const ov::Model>&>(testing::_),
+                          testing::Matcher<const std::string&>(testing::StrEq("CPU")),
+                          testing::Matcher<const ov::AnyMap&>(testing::_)))
+        .WillByDefault([plugin, &compiled_submodels](const std::shared_ptr<const ov::Model>& submodel,
+                                                     const std::string&,
+                                                     const ov::AnyMap& props) {
+            auto m = std::const_pointer_cast<ov::Model>(submodel);
+            compiled_submodels.push_back(m);
+            return ov::SoPtr<ov::ICompiledModel>{std::make_shared<CpuSubCompiledModel>(m, plugin, props)};
+        });
+
+    const auto dyn = ov::Dimension::dynamic();
+    auto param = make_param("pixels", ov::element::bf16, {1, 3, dyn, dyn});
+    auto bias = ov::op::v0::Constant::create(ov::element::bf16, {1}, {1.0f});
+    auto out_op = std::make_shared<ov::op::v1::Add>(param, bias);
+    out_op->output(0).set_names({"features"});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(out_op)},
+                                             ov::ParameterVector{param},
+                                             "bagel_bf16_default_factory");
+
+    auto compiled = ov::npuw::ICompiledModel::create(
+        model,
+        plugin,
+        {{"NPU_USE_NPUW", "YES"}, {"NPUW_BAGEL", "YES"}, {kDevices, "CPU"}, {"NPUW_UNFOLD_IREQS", "NO"}});
+    ASSERT_NE(std::dynamic_pointer_cast<ov::npuw::BagelCompiledModel>(compiled), nullptr);
+
+    auto request = compiled->create_infer_request();
+    auto in_tensor = ov::make_tensor(ov::element::bf16, {1, 3, 4, 4});
+    std::fill_n(in_tensor->data<ov::bfloat16>(), in_tensor->get_size(), ov::bfloat16(2.f));
+    request->set_tensor(compiled->inputs().front(), in_tensor);
+    ASSERT_NO_THROW(request->infer());
+
+    ASSERT_FALSE(compiled_submodels.empty());
+    EXPECT_EQ(compiled_submodels.front()->input(0).get_element_type(), ov::element::bf16);
+    EXPECT_EQ(compiled_submodels.front()->output(0).get_element_type(), ov::element::bf16);
+    const auto out_tensor = request->get_tensor(compiled->outputs().front());
+    EXPECT_EQ(out_tensor->get_element_type(), ov::element::bf16);
+    EXPECT_EQ(out_tensor->get_shape(), (ov::Shape{1, 3, 4, 4}));
+}
+
 }  // namespace

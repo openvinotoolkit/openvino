@@ -7,6 +7,7 @@
 #include <cmath>
 #include <vector>
 
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -31,6 +32,7 @@ constexpr double kMaxFoldedTerm = 32752.0;
 }  // namespace
 
 FoldKeyPaddingMask::FoldKeyPaddingMask(double bias_limit) {
+    MATCHER_SCOPE(FoldKeyPaddingMask);
     using namespace ov::pass::pattern;
 
     // Enlarging narrow floats such as fp16 Q by sqrt((E + 1) / E) > 1 can overflow finite values near the
@@ -63,11 +65,14 @@ FoldKeyPaddingMask::FoldKeyPaddingMask(double bias_limit) {
     auto sdpa_m = wrap_type<ov::op::v13::ScaledDotProductAttention>({q_m, k_m, v_m, mask_m},
                                                                     attrs_match({{"causal", false}}) && four_inputs);
 
-    ov::matcher_pass_callback callback = [=](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto sdpa =
             ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(pattern_map.at(sdpa_m).get_node_shared_ptr());
         OPENVINO_ASSERT(sdpa, "FoldKeyPaddingMask: matched node is expected to be ScaledDotProductAttention");
+        if (transformation_callback(sdpa)) {
+            return false;
+        }
 
         const auto q = pattern_map.at(q_m);
         const auto k = pattern_map.at(k_m);
@@ -122,7 +127,7 @@ FoldKeyPaddingMask::FoldKeyPaddingMask(double bias_limit) {
         return true;
     };
 
-    register_matcher(std::make_shared<Matcher>(sdpa_m, "FoldKeyPaddingMask"), callback);
+    register_matcher(std::make_shared<Matcher>(sdpa_m, matcher_name), callback);
 }
 
 }  // namespace ov::npuw::bagel

@@ -291,7 +291,9 @@ auto cfg_get(const ov::AnyMap& properties) -> typename T::ValueType {
 }
 
 void pre_load_transform(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& props) {
-    ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
+    // Preserve model boundary types so subgraph ports stay aligned with ICompiledModel's advertised ports.
+    ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16, type_to_fuse_map{}, false, false)
+        .run_on_model(model);
 
     if (cfg_get<::intel_npu::NPUW_HOST_GATHER>(props)) {
         ov::npuw::StripNoopGatherIdsReshape().run_on_model(model);

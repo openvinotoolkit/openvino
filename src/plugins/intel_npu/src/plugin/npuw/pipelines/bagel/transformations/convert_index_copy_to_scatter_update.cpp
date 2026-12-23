@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/add.hpp"
@@ -23,6 +24,7 @@
 namespace ov::npuw::bagel {
 
 ConvertIndexCopyToScatterUpdate::ConvertIndexCopyToScatterUpdate() {
+    MATCHER_SCOPE(ConvertIndexCopyToScatterUpdate);
     using namespace ov::pass::pattern;
 
     const auto is_integral = ov::pass::pattern::op::Predicate(
@@ -40,11 +42,14 @@ ConvertIndexCopyToScatterUpdate::ConvertIndexCopyToScatterUpdate() {
     auto seu_m = wrap_type<ov::op::v12::ScatterElementsUpdate>({data_m, bcast_m, updates_m, axis_m},
                                                                attrs_match({{"reduction", "none"}}));
 
-    ov::matcher_pass_callback callback = [=](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto seu =
             ov::as_type_ptr<ov::op::v12::ScatterElementsUpdate>(pattern_map.at(seu_m).get_node_shared_ptr());
         OPENVINO_ASSERT(seu, "ConvertIndexCopyToScatterUpdate: matched node is expected to be ScatterElementsUpdate");
+        if (transformation_callback(seu)) {
+            return false;
+        }
 
         const auto index = pattern_map.at(index_m);
         const auto& data_shape = seu->get_input_partial_shape(0);
@@ -92,7 +97,8 @@ ConvertIndexCopyToScatterUpdate::ConvertIndexCopyToScatterUpdate() {
                         }
                         norm_values.push_back(v < 0 ? v + axis0_len : v);
                     }
-                    const auto norm_const = ov::op::v0::Constant::create(idx_type, idx_const->get_shape(), norm_values);
+                    const auto norm_const =
+                        ov::op::v0::Constant::create(ov::element::i64, idx_const->get_shape(), norm_values);
                     extra_nodes.push_back(norm_const);
                     normalized_index = norm_const;
                 }
@@ -136,7 +142,7 @@ ConvertIndexCopyToScatterUpdate::ConvertIndexCopyToScatterUpdate() {
         return true;
     };
 
-    register_matcher(std::make_shared<Matcher>(seu_m, "ConvertIndexCopyToScatterUpdate"), callback);
+    register_matcher(std::make_shared<Matcher>(seu_m, matcher_name), callback);
 }
 
 }  // namespace ov::npuw::bagel

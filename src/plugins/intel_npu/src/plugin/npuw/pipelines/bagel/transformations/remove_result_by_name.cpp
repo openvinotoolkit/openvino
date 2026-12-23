@@ -6,11 +6,14 @@
 
 #include <utility>
 
+#include "openvino/cc/pass/itt.hpp"
+
 namespace ov::npuw::bagel {
 
 RemoveResultByName::RemoveResultByName(std::string tensor_name) : m_tensor_name(std::move(tensor_name)) {}
 
 bool RemoveResultByName::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(RemoveResultByName);
     bool modified = false;
     const auto results = model->get_results();
     for (const auto& result : results) {
