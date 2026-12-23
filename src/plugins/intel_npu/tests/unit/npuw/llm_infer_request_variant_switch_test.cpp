@@ -49,7 +49,8 @@ struct LLMVariantSwitchTestAccess {
         return compiled->m_kvcache_desc.max_generation_token_len;
     }
 
-    static void set_num_stored_tokens(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled, uint32_t num_tokens) {
+    static void set_num_stored_tokens(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
+                                      uint32_t num_tokens) {
         compiled->m_kvcache_desc.num_stored_tokens = num_tokens;
     }
 
@@ -420,7 +421,7 @@ protected:
     // Eagle3 Target-shaped model (last_hidden_state output, no hidden_states input) with
     // NPUW_EAGLE enabled, so m_eagle3_ext.is_eagle3_model() is true on the resulting request.
     std::shared_ptr<ov::npuw::LLMCompiledModel> create_eagle3_compiled_model(const ov::AnyMap& extra_props,
-                                                                            VariantSwitchFactory& factory) const {
+                                                                             VariantSwitchFactory& factory) const {
         auto props = base_props();
         props["NPUW_EAGLE"] = "TRUE";
         merge_props(props, extra_props);
@@ -986,8 +987,7 @@ protected:
     static constexpr uint32_t kGenLen = 8u;
 
     std::shared_ptr<ov::npuw::LLMCompiledModel> create_eagle3_speculative_model(VariantSwitchFactory& factory) const {
-        return create_eagle3_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", std::to_string(kGenLen)}},
-                                            factory);
+        return create_eagle3_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", std::to_string(kGenLen)}}, factory);
     }
 };
 
@@ -1035,10 +1035,9 @@ TEST_F(LLMInferRequestEagle3SwitchTest, NonContiguousAcceptanceIsCompactedBefore
     auto input_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, kGenLen});
     auto position_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, kGenLen});
     std::iota(position_ids->data<int64_t>(),
-             position_ids->data<int64_t>() + kGenLen,
-             int64_t{gen_start_pos + num_accepted});
-    auto attention_mask =
-        ov::make_tensor(ov::element::i64, ov::Shape{1, gen_start_pos + num_accepted + kGenLen});
+              position_ids->data<int64_t>() + kGenLen,
+              int64_t{gen_start_pos + num_accepted});
+    auto attention_mask = ov::make_tensor(ov::element::i64, ov::Shape{1, gen_start_pos + num_accepted + kGenLen});
     std::fill_n(attention_mask->data<int64_t>(), attention_mask->get_size(), int64_t{1});
 
     ASSERT_NO_THROW(LLMVariantSwitchTestAccess::generate(req, input_ids, attention_mask, position_ids));

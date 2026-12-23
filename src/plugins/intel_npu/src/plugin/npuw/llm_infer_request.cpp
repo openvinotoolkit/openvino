@@ -1942,7 +1942,7 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
     // that would overflow the active variant's physical KV buffer before the next lazy check runs.
     // A loop (not a single switch) because the batch may skip more than one pyramid tier.
     while (m_generate_initialized &&
-          kvcache_desc.num_stored_tokens + input_tokens_len > get_current_variant_capacity()) {
+           kvcache_desc.num_stored_tokens + input_tokens_len > get_current_variant_capacity()) {
         if (!try_switch_to_larger_variant()) {
             OPENVINO_THROW("KV-Cache is full: num_stored_tokens=",
                            kvcache_desc.num_stored_tokens,
