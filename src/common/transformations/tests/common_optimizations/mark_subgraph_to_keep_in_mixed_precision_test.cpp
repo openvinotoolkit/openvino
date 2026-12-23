@@ -1611,6 +1611,8 @@ TEST(TransformationTests, ConvertPrecision_keep_precission_sensitive_integer_to_
     auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{relative_position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -1692,6 +1694,8 @@ TEST(TransformationTests, ConvertPrecision_preserves_integer_bucket_value) {
     auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -1742,6 +1746,8 @@ TEST(TransformationTests, ConvertPrecision_preserves_deberta_log_bucket_chain) {
     auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -1801,6 +1807,8 @@ TEST(TransformationTests, ConvertPrecision_keeps_integer_rounding_ops_in_fp32) {
         auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position});
 
         pass::Manager manager;
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       type_to_fuse_map{},
                                                       true);
@@ -1833,6 +1841,8 @@ TEST(TransformationTests, ConvertPrecision_preserves_truncating_conversion_witho
     auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -1867,6 +1877,8 @@ TEST(TransformationTests, ConvertPrecision_keeps_unrelated_float_subgraph_in_fp1
     auto model = make_shared<Model>(OutputVector{bucket, unrelated}, ParameterVector{position, data});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -1897,6 +1909,8 @@ TEST(TransformationTests, ConvertPrecision_keeps_forward_side_branch_in_fp16) {
     auto model = make_shared<Model>(OutputVector{bucket, side_branch}, ParameterVector{position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -1926,6 +1940,8 @@ TEST(TransformationTests, ConvertPrecision_keeps_other_input_of_protected_binary
     auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position, offset});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -1949,6 +1965,8 @@ TEST(TransformationTests, ConvertPrecision_compresses_integer_to_float_without_i
     auto model = make_shared<Model>(OutputVector{sqrt}, ParameterVector{position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -1974,6 +1992,8 @@ TEST(TransformationTests, ConvertPrecision_preserves_integer_bucket_selected_by_
     auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -2006,6 +2026,8 @@ TEST(TransformationTests, ConvertPrecision_preserves_bucket_selected_by_boolean_
     auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -2031,6 +2053,8 @@ TEST(TransformationTests, ConvertPrecision_preserves_boolean_terminal_conversion
     auto model = make_shared<Model>(OutputVector{bucket}, ParameterVector{position});
 
     pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                   type_to_fuse_map{},
                                                   true);
@@ -2140,6 +2164,66 @@ TEST(TransformationTests, MarkIntegerToFloatSubgraph_marks_every_terminal_conver
     EXPECT_TRUE(is_precision_sensitive(bucket1->input(0))) << "first terminal convert not marked";
     EXPECT_TRUE(is_precision_sensitive(bucket2->input(0))) << "second terminal convert not marked";
 }
+
+TEST(TransformationTests, MarkIntegerToFloatSubgraph_allows_f16_on_outgoing_convert_to_unrelated_consumer) {
+    // The DeBERTa log-bucket chain must remain in f32, but a Convert inserted by
+    // AlignMixedFP32FP16Types on the outgoing edge from Log to an unrelated Add must still be
+    // allowed to compress to f16.
+    auto relative_position = make_shared<Parameter>(element::i64, Shape{4});
+    auto absolute_position = make_shared<Parameter>(element::i64, Shape{4});
+    auto unrelated_input = make_shared<Parameter>(element::f32, Shape{4});
+
+    auto absolute_position_f = make_shared<Convert>(absolute_position, element::f32);
+    auto log_divisor = Constant::create(element::f32, Shape{1}, {128.0f});
+    auto log_input = make_shared<Divide>(absolute_position_f, log_divisor);
+    auto log = make_shared<Log>(log_input);
+    auto bucket_divisor = Constant::create(element::f32, Shape{1}, {1.38629436f});
+    auto normalized_log = make_shared<Divide>(log, bucket_divisor);
+    auto bucket_scale = Constant::create(element::f32, Shape{1}, {127.0f});
+    auto scaled_log = make_shared<Multiply>(normalized_log, bucket_scale);
+    auto ceiling = make_shared<Ceiling>(scaled_log);
+    auto bucket_offset = Constant::create(element::f32, Shape{1}, {128.0f});
+    auto offset_bucket = make_shared<Add>(ceiling, bucket_offset);
+
+    auto sign_i = make_shared<Sign>(relative_position);
+    auto sign_f = make_shared<Convert>(sign_i, element::f32);
+    auto signed_bucket = make_shared<Multiply>(offset_bucket, sign_f);
+    auto direct_bucket = make_shared<Convert>(relative_position, element::f32);
+    auto near_position_limit = Constant::create(element::i64, Shape{1}, {128});
+    auto use_direct_bucket = make_shared<LessEqual>(absolute_position, near_position_limit);
+    auto selected_bucket = make_shared<Select>(use_direct_bucket, direct_bucket, signed_bucket);
+    auto bucket = make_shared<Convert>(selected_bucket, element::i64);
+    auto unrelated_consumer = make_shared<Add>(log, unrelated_input);
+    auto unrelated_branch = make_shared<Multiply>(absolute_position_f, unrelated_input);
+
+    auto model = make_shared<Model>(OutputVector{bucket, unrelated_consumer, unrelated_branch},
+                                    ParameterVector{relative_position, absolute_position, unrelated_input});
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    manager.run_passes(model);
+
+    EXPECT_TRUE(is_conversion_disabled(log, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(ceiling, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(normalized_log, element::f16));
+    EXPECT_TRUE(is_conversion_disabled(selected_bucket, element::f16));
+    EXPECT_TRUE(is_precision_sensitive(bucket->input(0)));
+
+    bool found_outgoing_log_conversion = false;
+    for (const auto& input : unrelated_consumer->inputs()) {
+        const auto convert = as_type_ptr<v0::Convert>(input.get_source_output().get_node_shared_ptr());
+        if (convert && convert->input_value(0).get_node_shared_ptr() == log) {
+            found_outgoing_log_conversion = true;
+            EXPECT_FALSE(is_conversion_disabled(convert, element::f16));
+        }
+    }
+    ASSERT_TRUE(found_outgoing_log_conversion) << "no outgoing Convert from Log to unrelated Add";
+
+    EXPECT_FALSE(is_conversion_disabled(unrelated_branch, element::f16));
+    EXPECT_FALSE(is_conversion_disabled(unrelated_input, element::f16));
+}
+
 namespace {
 
 class MarkAndAlignTests : public TransformationTestsF {
