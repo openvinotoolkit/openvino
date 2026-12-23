@@ -720,8 +720,9 @@ TEST_F(LongRopeCompileRejection, QuantizedKvCacheIsAccepted) {
     EXPECT_NO_THROW(compile(kCrossingLimit, {{ov::hint::kv_cache_precision.name(), ov::element::u8}}));
 }
 
-}  // anonymous namespace
 // Without the extracted RoPE tables there is nothing to re-rotate the cached keys with.
 TEST_F(LongRopeCompileRejection, CrossingLimitWithoutRopeCache) {
     expect_longrope_rejection(kCrossingLimit, {{"NPUW_LLM_CACHE_ROPE", "NO"}});
 }
+
+}  // anonymous namespace

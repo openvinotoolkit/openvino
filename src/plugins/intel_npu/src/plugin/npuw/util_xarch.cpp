@@ -7,12 +7,14 @@
 #endif
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <openvino/core/parallel.hpp>
 #include <type_traits>
 #include <vector>
 
 #include "openvino/core/type/float16.hpp"
+#include "openvino/reference/rounding_guard.hpp"
 #include "util.hpp"
 #include "util_xarch.hpp"
 
@@ -2110,6 +2112,7 @@ void rerotate_quantized_rows(Q* plane,
                              const float* delta_cos,
                              const float* delta_sin,
                              size_t half) {
+    const ov::RoundingGuard round_g{FE_TONEAREST};
     constexpr bool is_u8 = std::is_same_v<Q, uint8_t>;
     const float qmin = is_u8 ? 0.0f : -127.0f;
     const float qmax = is_u8 ? 255.0f : 127.0f;

@@ -1549,30 +1549,44 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Where it cannot run there is no correct fallback - the cache would stay in the old
     // rotation frame and every answer past the crossing would be garbage - so refuse the
     // combination here rather than at the crossing token.
-    if (m_longrope_tables.has_long) {
+    if (m_longrope_tables.has_long && !m_is_encoder_embedding) {
         OPENVINO_ASSERT(kv_kache_storage_type == ov::element::f16 || kv_kache_storage_type == ov::element::f32 ||
                             kv_kache_storage_type == ov::element::i8 || kv_kache_storage_type == ov::element::u8,
                         "NPUW: a ",
                         kv_kache_storage_type,
                         " KV cache cannot be re-rotated when the LongRoPE mode changes. "
                         "Use an f16, f32, i8 or u8 KV cache for this model.");
-        // An integer cache is only re-rotatable through the scale and zero-point the NPUW
-        // KV-cache compression adds; a model that quantizes its own cache has none of them.
+        OPENVINO_ASSERT(m_swa_window_size == 0u || !kv_kache_storage_type.is_integral(),
+                        "NPUW: a ",
+                        kv_kache_storage_type,
+                        " sliding-window KV cache cannot be re-rotated when the LongRoPE mode changes. "
+                        "Use an f16 or f32 KV cache for this model.");
+        // An integer key is re-rotated through the scale (and for u8 the zero-point) the
+        // NPUW KV-cache compression adds for its layer, looked up the same way at runtime.
         const auto& gen_inputs = generate_model_variants.front()->inputs();
-        const bool has_dq_key_scale = std::any_of(gen_inputs.begin(), gen_inputs.end(), [](const auto& in) {
-            return ov::npuw::util::isDQScaleOrZPKey(in.get_any_name());
-        });
+        const auto has_input = [&](const std::string& name) {
+            return std::any_of(gen_inputs.begin(), gen_inputs.end(), [&](const auto& in) {
+                return in.get_any_name() == name;
+            });
+        };
         for (const auto& in : gen_inputs) {
-            OPENVINO_ASSERT(!ov::npuw::util::isPastKeyParam(in.get_any_name()) ||
-                                !in.get_element_type().is_integral() || has_dq_key_scale,
+            const auto& name = in.get_any_name();
+            if (!ov::npuw::util::isPastKeyParam(name) || !in.get_element_type().is_integral()) {
+                continue;
+            }
+            const auto layer = ov::npuw::util::isPastKeyValuesKeyContiguous(name);
+            const std::string dq_prefix =
+                layer ? "DynamicQuantize/" + std::to_string(*layer) + "/past_key_values/key/" : std::string{};
+            OPENVINO_ASSERT(layer && has_input(dq_prefix + "scale") &&
+                                (in.get_element_type() != ov::element::u8 || has_input(dq_prefix + "zp")),
                             "NPUW: the ",
                             in.get_element_type(),
                             " past key input ",
-                            in.get_any_name(),
-                            " has no NPUW dynamic-quantization scale, so it cannot be re-rotated when the "
-                            "LongRoPE mode changes.");
+                            name,
+                            " has no NPUW dynamic-quantization scale or zero-point, so it cannot be re-rotated when "
+                            "the LongRoPE mode changes.");
         }
-    } else {
+    } else if (!m_is_encoder_embedding) {
         OPENVINO_ASSERT(m_longrope_context_limit == 0u || m_longrope_context_limit >= m_kvcache_desc.total_size ||
                             m_longrope_tables.rotary_ndims > 0,
                         "NPUW: the model switches to its long LongRoPE factors at position ",
