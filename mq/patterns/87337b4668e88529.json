@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "pytest xdist worker node down not properly terminated|Flaky Test",
+  "signature_hash": "87337b4668e88529",
+  "title": "Samples pytest-xdist workers hang and die (node down, 180s pytest-timeout) in test_benchmark_app on Windows",
+  "category": "Flaky Test",
+  "count": 1,
+  "first_seen": "2026-12-23T08:26:21Z",
+  "last_seen": "2026-12-23T08:26:21Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51263184931"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41348"
+  ],
+  "recent_timestamps": [
+    "2026-12-23T08:26:21Z"
+  ],
+  "rerun_search_string": "node down: Not properly terminated"
+}

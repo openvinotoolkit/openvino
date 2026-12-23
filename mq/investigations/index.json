@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 713,
+  "total": 714,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7718,6 +7718,17 @@
       "category": "Flaky Test",
       "signature_hash": "888e75100389da06",
       "pr_number": "40571"
+    },
+    {
+      "investigation_id": "2026-12-23-08-26-21-000-51263184931",
+      "run_id": "51263184931",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51263184931",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-23T08:26:21Z",
+      "title": "Samples smoke tests: pytest-xdist workers hang and die in test_benchmark_app on Windows",
+      "category": "Flaky Test",
+      "signature_hash": "87337b4668e88529",
+      "pr_number": "41348"
     }
   ]
 }

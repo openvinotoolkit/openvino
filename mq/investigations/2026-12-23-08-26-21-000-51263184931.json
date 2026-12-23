@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-08-26-21-000-51263184931",
+  "timestamp": "2026-12-23T08:26:21Z",
+  "run_id": "51263184931",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51263184931",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41348",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41348",
+  "author": "Asahi-Prv",
+  "category": "Flaky Test",
+  "title": "Samples smoke tests: pytest-xdist workers hang and die in test_benchmark_app on Windows",
+  "signature": "pytest xdist worker node down not properly terminated|Flaky Test",
+  "signature_hash": "87337b4668e88529",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "4 pytest-xdist workers (gw0-gw3) reported 'node down: Not properly terminated' 180 s after starting test_nireq/test_max_irate; 4 failed, 202 passed, 13 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status job failed because the Samples job failed (exit code 1 in 'Check status of all jobs')"
+    }
+  ],
+  "key_errors": [
+    "[gw2] node down: Not properly terminated (06:55:26Z, 180 s after the workers started at 06:52:26Z)",
+    "[gw0] node down: Not properly terminated",
+    "[gw2] [  2%] FAILED tests/smoke_tests/test_benchmark_app.py::test_nireq[AUTO--async-C++]",
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_max_irate[MULTI:CPU-10-Python] - worker 'gw3' crashed while running 'tests/smoke_tests/test_benchmark_app.py::test_max_irate[MULTI:CPU-10-Python]'",
+    "============ 4 failed, 202 passed, 13 skipped in 330.72s (0:05:30) ============"
+  ],
+  "root_cause": "Four pytest-xdist workers were started at 06:52:26Z on test_nireq and test_max_irate (benchmark_app, CPU device). All four were marked 'node down: Not properly terminated' at 06:55:26Z, exactly 180 s later, which matches the --timeout=180 pytest-timeout limit (thread method). The log shows no output during that window, no traceback dump, no STATUS_ACCESS_VIOLATION code and no download or network error, so the stall is not confirmed as a native crash or as a test-data download stall. The PR (41348) only changes src/plugins/intel_gpu/thirdparty/CMakeLists.txt (oneDNN GPU ml64 forwarding), which does not affect CPU sample tests. Classified as Flaky Test because the same Windows Samples xdist worker death appears in earlier records and the other 202 tests passed.",
+  "reproduction_steps": "N/A - not reproduced outside CI. Local attempt: run pytest tests/smoke_tests/test_benchmark_app.py -k 'test_nireq or test_max_irate' --numprocesses 4 --timeout=180 on Windows with the openvino_package install.",
+  "recommended_actions": [
+    "Retry the failed jobs (remediation requested via remediate_transient_failure).",
+    "If it recurs, enable a stack dump on timeout for the smoke tests (for example pytest faulthandler_timeout or --timeout-method=signal where supported) so the hang produces a traceback.",
+    "Check whether benchmark_app hangs on Windows when run under xdist with --numprocesses 4 (the 4 workers died together, which suggests a shared resource or a lock)."
+  ],
+  "prevention_strategies": "Make smoke-test hangs produce a traceback instead of only a node-down marker, and add a per-test retry for benchmark_app worker deaths so one stall does not fail the whole Samples job.",
+  "historical_context": "Similar Windows Samples pytest-xdist worker deaths: 620d88024d1ca983 (test_classification_sample_async worker crash, 2 occurrences, 2026-06-22, Flaky Test). Similar test_nireq timeout during test-data download: investigation 2026-08-31-12-03-47-000-33383714609 (signature ef7ff8098ad21c2c, Network). Benchmark_app STATUS_ACCESS_VIOLATION with -no_warmup: patterns 058ea9d678d180f9 and d94e7bf016670e8e (different signatures, not matched here). First occurrence of the 'node down: Not properly terminated' signature in this database."
+}
