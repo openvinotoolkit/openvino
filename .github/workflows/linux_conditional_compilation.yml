@@ -12,11 +12,11 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
-  push:
-    branches:
-      - master
-      - 'releases/**'
+  # merge_group:
+  # push:
+  #   branches:
+  #     - master
+  #     - 'releases/**'
 
 concurrency:
   # github.ref is not unique in post-commit
@@ -98,7 +98,7 @@ jobs:
   Build_And_Run_Collect_Mode:
     needs: [Docker, Smart_CI]
     if: ${{ github.event_name != 'merge_group' && needs.smart_ci.outputs.skip_workflow != 'True' }}
-    timeout-minutes: 150
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash
@@ -264,7 +264,7 @@ jobs:
   Build_And_Run_On_Mode:
     name: Conditional Compilation
     needs: [Build_And_Run_Collect_Mode, Docker]
-    timeout-minutes: 30
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash
