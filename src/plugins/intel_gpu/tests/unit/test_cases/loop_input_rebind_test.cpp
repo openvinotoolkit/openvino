@@ -884,3 +884,67 @@ TEST(loop_input_rebind, nested_loop_input_follows_new_buffer_of_outer_body_input
         }
     }
 }
+
+// Known issue (present before the re-binding work): a dynamic loop whose backedge source is a concatenated output. The external initial buffer is
+// bound as the body input of the first iteration; it must not be written by the body.
+TEST(loop_input_rebind, DISABLED_dynamic_concatenated_output_backedge_does_not_write_outer_initial_buffer) {
+    if (!is_ocl_backend()) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    auto& eng = get_test_engine();
+    // dynamic feature dimension, so that the iteration axis (2) of the concatenated output stays static
+    const layout row{ov::PartialShape{1, -1, 1, static_cast<int64_t>(kWidth)}, data_types::f32, format::bfyx};
+    constexpr size_t kFeatures = 3;
+    const layout acc_layout{ov::PartialShape{1, static_cast<int64_t>(kFeatures), 1, static_cast<int64_t>(kWidth)}, data_types::f32, format::bfyx};
+    const auto step = make_values(kWidth, 5);
+
+    topology body;
+    body.add(input_layout("acc", row));
+    body.add(data("step", make_memory(static_row_layout(), step)));
+    body.add(eltwise("eltwise", input_info("acc"), input_info("step"), eltwise_mode::sum));
+    ExecutionConfig bcfg = get_test_default_config(eng);
+    bcfg.set_property(ov::intel_gpu::optimize_data(false));
+    bcfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"eltwise"}));
+    bcfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto body_program = program::build_program(eng, body, bcfg, false, false, true);
+
+    auto tc_mem = eng.allocate_memory(scalar_layout());
+    set_values<int32_t>(tc_mem, {kIterations});
+    auto ic_mem = eng.allocate_memory(scalar_layout());
+    set_values<int32_t>(ic_mem, {1});
+    topology t;
+    t.add(input_layout("acc_outer", row));
+    t.add(data("trip_count", tc_mem));
+    t.add(data("initial_condition", ic_mem));
+    t.add(mutable_data("num_iteration", eng.allocate_memory(scalar_layout())));
+    t.add(loop("loop", {input_info("num_iteration"), input_info("trip_count"), input_info("initial_condition"), input_info("acc_outer")},
+               body_program, "trip_count", "initial_condition", "num_iteration",
+               {loop::io_primitive_map("acc_outer", "acc")}, {loop::io_primitive_map("loop", "eltwise", 2)},
+               {loop::backedge_mapping("eltwise", "acc")}, 8));
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(eng, t, cfg);
+
+    std::vector<memory::ptr> held;
+    for (int r = 0; r < 4; ++r) {
+        const auto acc0 = make_values(kWidth * kFeatures, r + 1);
+        auto acc_mem = make_memory(acc_layout, acc0);
+        held.push_back(acc_mem);
+        net.set_input_data("acc_outer", acc_mem);
+        auto outs = net.execute();
+        const auto got = read_all(outs.at("loop").get_memory());
+        const size_t slice = kWidth * kFeatures;
+        ASSERT_EQ(got.size(), slice * static_cast<size_t>(kIterations)) << "round " << r;
+        // the output is concatenated along axis 2 of a (1, features, iterations, width) tensor: element (f, it, w) is at (f * iterations + it) * width + w
+        for (size_t f = 0; f < kFeatures; ++f) {
+            for (size_t it = 0; it < static_cast<size_t>(kIterations); ++it) {
+                for (size_t w = 0; w < kWidth; ++w) {
+                    ASSERT_EQ(got[(f * kIterations + it) * kWidth + w], acc0[f * kWidth + w] + step[w] * static_cast<float>(it + 1))
+                        << "round " << r << " feature " << f << " iteration " << it;
+                }
+            }
+        }
+        EXPECT_EQ(read_all(acc_mem), acc0) << "the caller's initial buffer was modified in round " << r;
+    }
+}
