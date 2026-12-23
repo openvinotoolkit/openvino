@@ -9,6 +9,8 @@
 #include "openvino/op/variadic_split.hpp"
 #include "utils.hpp"
 
+#include <utility>
+
 namespace ov {
 namespace op {
 namespace variadic_split {
@@ -85,7 +87,7 @@ std::vector<TRShape> shape_infer(const Node* op,
                     const auto axis_length = dimension_at_axis.get_length();
                     NODE_SHAPE_INFER_CHECK(op,
                                           input_shapes,
-                                          sum_of_splits <= axis_length,
+                                          std::cmp_less_equal(sum_of_splits, axis_length),
                                           "Sum of split lengths exceeds the chosen axis length.");
                     (*split_lengths)[negative_one_idx] = axis_length - sum_of_splits;
                     sum_of_splits = axis_length;
