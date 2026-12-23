@@ -853,58 +853,72 @@ private:
 };
 
 // Dispatch parameters of a gate_up + down GEMV stage pair, as compiled with the routed experts' params or make_shared_params()
-struct GemvDispatch {
-    bool int3 = false;
-    bool shared_slot = false;
-    // Per GEMV (0 gate_up, 1 down): grid slots per token, and output rows (N_BLOCK) or columns (u3 NB) per subgroup
-    std::array<size_t, 2> slots{};
-    std::array<size_t, 2> n_blocks{};
+class GemvDispatch {
+public:
+    GemvDispatch() = default;
+
+    // From the same functions as the JIT constants of the stages compiled with params
+    GemvDispatch(const RuntimeParams& params, bool int3) : _shared_slot(has_shared_expert(params)) {
+        const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+        for (const bool down : {false, true}) {
+            const size_t gemv = down ? 1 : 0;
+            if (int3) {
+                const auto proj = down ? MoE3GemmInt3Gemv::Projection::DOWN : MoE3GemmInt3Gemv::Projection::GATE_UP;
+                _slots[gemv] = config.top_k + (_shared_slot ? 1 : 0);
+                _n_blocks[gemv] = MoE3GemmInt3Gemv::get_nb(params, proj);
+            } else {
+                _slots[gemv] = config.top_k + (_shared_slot ? get_shared_split(params, down) : 0);
+                _n_blocks[gemv] = get_gemv_n_block(params, down, _shared_slot);
+            }
+        }
+        for (size_t matrix = 0; matrix < _has_zp.size(); ++matrix) {
+            _has_zp[matrix] = !int3 || get_int3_matrix_desc(params, matrix).has_zp();
+        }
+    }
+
+    // Whether the shared expert takes slots next to the routed experts
+    [[nodiscard]] bool shared_slot() const {
+        return _shared_slot;
+    }
+    // Per GEMV (0 gate_up, 1 down): grid slots per token
+    [[nodiscard]] size_t slots(size_t gemv) const {
+        return _slots[gemv];
+    }
+    // Per GEMV (0 gate_up, 1 down): output rows (N_BLOCK) or columns (u3 NB) per subgroup
+    [[nodiscard]] size_t n_blocks(size_t gemv) const {
+        return _n_blocks[gemv];
+    }
     // Per matrix: the batched GEMV always takes a zero point (a placeholder when symmetric), the u3 GEMV with HAS_ZP only
-    std::array<bool, 3> has_zp{};
+    [[nodiscard]] bool has_zp(size_t matrix) const {
+        return _has_zp[matrix];
+    }
 
     void save(BinaryOutputBuffer& ob) const {
-        ob << int3 << shared_slot;
-        for (size_t gemv = 0; gemv < slots.size(); ++gemv) {
-            ob << slots[gemv] << n_blocks[gemv];
+        ob << _shared_slot;
+        for (size_t gemv = 0; gemv < _slots.size(); ++gemv) {
+            ob << _slots[gemv] << _n_blocks[gemv];
         }
-        for (const bool zp : has_zp) {
+        for (const bool zp : _has_zp) {
             ob << zp;
         }
     }
 
     void load(BinaryInputBuffer& ib) {
-        ib >> int3 >> shared_slot;
-        for (size_t gemv = 0; gemv < slots.size(); ++gemv) {
-            ib >> slots[gemv] >> n_blocks[gemv];
+        ib >> _shared_slot;
+        for (size_t gemv = 0; gemv < _slots.size(); ++gemv) {
+            ib >> _slots[gemv] >> _n_blocks[gemv];
         }
-        for (bool& zp : has_zp) {
+        for (bool& zp : _has_zp) {
             ib >> zp;
         }
     }
-};
 
-// From the same functions as the JIT constants of the stages compiled with params
-GemvDispatch make_gemv_dispatch(const RuntimeParams& params, bool int3) {
-    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    GemvDispatch dispatch;
-    dispatch.int3 = int3;
-    dispatch.shared_slot = has_shared_expert(params);
-    for (const bool down : {false, true}) {
-        const size_t gemv = down ? 1 : 0;
-        if (int3) {
-            const auto proj = down ? MoE3GemmInt3Gemv::Projection::DOWN : MoE3GemmInt3Gemv::Projection::GATE_UP;
-            dispatch.slots[gemv] = config.top_k + (dispatch.shared_slot ? 1 : 0);
-            dispatch.n_blocks[gemv] = MoE3GemmInt3Gemv::get_nb(params, proj);
-        } else {
-            dispatch.slots[gemv] = config.top_k + (dispatch.shared_slot ? get_shared_split(params, down) : 0);
-            dispatch.n_blocks[gemv] = get_gemv_n_block(params, down, dispatch.shared_slot);
-        }
-    }
-    for (size_t matrix = 0; matrix < dispatch.has_zp.size(); ++matrix) {
-        dispatch.has_zp[matrix] = !int3 || get_int3_matrix_desc(params, matrix).has_zp();
-    }
-    return dispatch;
-}
+private:
+    bool _shared_slot = false;
+    std::array<size_t, 2> _slots{};
+    std::array<size_t, 2> _n_blocks{};
+    std::array<bool, 3> _has_zp{};
+};
 
 dnnl::memory convert2dnnl(const memory::ptr& ptr, const std::vector<int64_t>& dim, dnnl::memory::format_tag tag, int64_t offset = 0) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("convert2dnnl"));
@@ -1418,6 +1432,29 @@ public:
     [[nodiscard]] bool shared_in_routed_slot() const {
         return shared_gemv == SharedGemv::routed || shared_gemv == SharedGemv::routed_mixed;
     }
+    // Whether the shared expert has GEMV dispatches of its own (shared_dispatch)
+    [[nodiscard]] bool shared_has_own_gemv() const {
+        return shared_gemv == SharedGemv::batched_gemv || shared_gemv == SharedGemv::int3_gemv;
+    }
+    // Whether the routed experts' GEMV dispatches, or the shared expert's own ones (shared_own), run the u3 kernels
+    [[nodiscard]] bool gemv_int3(bool shared_own) const {
+        return shared_own ? shared_gemv == SharedGemv::int3_gemv : decode_impl == MoeGemmImpl::int3_batched_gemv;
+    }
+    // The gate_up or down GEMV stage of the routed experts' dispatches, or of the shared expert's own ones (shared_own).
+    // The single place that maps them to a stage, so that a dispatch runs the stage compiled with its params.
+    template <typename Self>
+    static auto& gemv_stage(Self& self, bool shared_own, bool down) {
+        if (self.gemv_int3(shared_own)) {
+            if (shared_own) {
+                return down ? self.int3_gemv_down_shared : self.int3_gemv_gate_up_shared;
+            }
+            return down ? self.int3_gemv_down : self.int3_gemv_gate_up;
+        }
+        if (shared_own) {
+            return down ? self.mlp_down_shared : self.mlp_gate_up_shared;
+        }
+        return down ? self.mlp_down : self.mlp_gate_up;
+    }
     // Whether the OneDNN grouped matmuls may run on dynamically quantized activations (is_onednn_dyn_quan_supported()),
     // which they do above dyn_quan_threshold tokens
     bool onednn_dyn_quan = false;
@@ -1637,22 +1674,19 @@ public:
         if (decode_impl == MoeGemmImpl::batched_gemv || decode_impl == MoeGemmImpl::int3_batched_gemv) {
             // A shared expert out of the routed experts' kernels leaves them with their own params
             const auto routed_params = shared_in_routed_slot() ? params : make_routed_params(params);
-            const bool int3 = decode_impl == MoeGemmImpl::int3_batched_gemv;
-            if (!int3) {
+            if (!gemv_int3(false)) {
                 // Checked here: add_stage() swallows exceptions from kernel generation and drops the stage.
                 check_gemv_shape(routed_params);
             }
-            add_stage(int3 ? int3_gemv_gate_up : mlp_gate_up, routed_params);
-            add_stage(int3 ? int3_gemv_down : mlp_down, routed_params);
-            routed_dispatch = make_gemv_dispatch(routed_params, int3);
-            const bool shared_own_gemv = shared_gemv == SharedGemv::batched_gemv || shared_gemv == SharedGemv::int3_gemv;
-            add_stage(shared_own_gemv ? mlp_reduce_shared_input : mlp_reduce, routed_params);
-            if (shared_own_gemv) {
+            add_stage(gemv_stage(*this, false, false), routed_params);
+            add_stage(gemv_stage(*this, false, true), routed_params);
+            routed_dispatch = GemvDispatch(routed_params, gemv_int3(false));
+            add_stage(shared_has_own_gemv() ? mlp_reduce_shared_input : mlp_reduce, routed_params);
+            if (shared_has_own_gemv()) {
                 const auto shared_params = make_shared_params(params);
-                const bool shared_int3 = shared_gemv == SharedGemv::int3_gemv;
-                add_stage(shared_int3 ? int3_gemv_gate_up_shared : mlp_gate_up_shared, shared_params);
-                add_stage(shared_int3 ? int3_gemv_down_shared : mlp_down_shared, shared_params);
-                shared_dispatch = make_gemv_dispatch(shared_params, shared_int3);
+                add_stage(gemv_stage(*this, true, false), shared_params);
+                add_stage(gemv_stage(*this, true, true), shared_params);
+                shared_dispatch = GemvDispatch(shared_params, gemv_int3(true));
             }
         }
         if (is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) {
@@ -2329,7 +2363,10 @@ public:
         return std::make_tuple(mem, layout);
     }
 
-    // No gather/scatter or host sync, unlike the prefill paths: one grid slot per (token, expert)
+    // Batched GEMV path: handles any token_num >= 1 with the batched GEMV kernels of decode_impl (4-bit / 8-bit, or u3).
+    // Each workgroup processes one (token, expert) pair. Avoids the gather/scatter/CPU-sync overhead of the prefill paths.
+    // The shared expert (shared_gemv) takes one or more slots per token (MOE_SHARED_SPLIT) of the routed experts'
+    // dispatches, or runs dispatches of its own whose output the reduction adds, or runs on OneDNN after the reduction.
     cldnn::event::ptr exec_batched_gemv(const std::vector<cldnn::event::ptr>& events,
                                         typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                         scratch_buffers& scratch,
@@ -2339,12 +2376,12 @@ public:
         if (!expert_ids) {
             return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
         }
-        GPU_DEBUG_TRACE_DETAIL << "\nexec_batched_gemv(): token_num=" << token_num << ", int3=" << routed_dispatch.int3 << ", has_shared=" << _has_shared_expert
+        GPU_DEBUG_TRACE_DETAIL << "\nexec_batched_gemv(): token_num=" << token_num << ", int3=" << gemv_int3(false) << ", has_shared=" << _has_shared_expert
                                << ", shared_gemv=" << static_cast<int>(shared_gemv) << std::endl;
 
-        auto ret_event = exec_gemv(events, instance, scratch, token_num, expert_ids, false, scratch.up, scratch.y);
-        if (shared_gemv == SharedGemv::batched_gemv || shared_gemv == SharedGemv::int3_gemv) {
-            ret_event = exec_gemv({ret_event}, instance, scratch, token_num, expert_ids, true, scratch.gate, scratch.x);
+        auto ret_event = exec_gemv(events, instance, scratch, token_num, expert_ids, false);
+        if (shared_has_own_gemv()) {
+            ret_event = exec_gemv({ret_event}, instance, scratch, token_num, expert_ids, true);
             return exec_batched_gemv_reduce(ret_event, instance, scratch, token_num, scratch.x);
         }
         const bool onednn_shared = shared_gemv == SharedGemv::onednn;
@@ -2357,21 +2394,23 @@ public:
         return ret_event;
     }
 
-    // gate_up_out = act(gate(x)) * up(x), down_out = down(gate_up_out) * routing weight, per (token, slot)
+    // gate_up_out = act(gate(x)) * up(x), down_out = down(gate_up_out) * routing weight, per (token, slot).
+    // The routed experts' dispatches write scratch.up / scratch.y, the shared expert's own ones (shared_own) scratch.gate /
+    // scratch.x, which the reduction adds.
     cldnn::event::ptr exec_gemv(const std::vector<cldnn::event::ptr>& events,
                                 typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                 const scratch_buffers& scratch,
                                 size_t token_num,
                                 const memory::ptr& expert_ids,
-                                bool shared_own,
-                                const memory::ptr& gate_up_out,
-                                const memory::ptr& down_out) const {
+                                bool shared_own) const {
         const auto& dispatch = shared_own ? shared_dispatch : routed_dispatch;
+        const auto& gate_up_out = shared_own ? scratch.gate : scratch.up;
+        const auto& down_out = shared_own ? scratch.x : scratch.y;
         const auto& wei = scratch.moe_fusion_wei_addr;
         const auto add_weights = [&](std::vector<memory::ptr>& args, std::initializer_list<size_t> gemms, bool shared) {
             for (const size_t gemm : gemms) {
                 args.insert(args.end(), {shared ? wei.shared_weight[gemm] : wei.weight[gemm], shared ? wei.shared_scale[gemm] : wei.scale[gemm]});
-                if (dispatch.has_zp[gemm]) {
+                if (dispatch.has_zp(gemm)) {
                     args.push_back(shared ? wei.shared_zp[gemm] : wei.zp[gemm]);
                 }
             }
@@ -2379,29 +2418,27 @@ public:
         const auto run = [&](bool down, std::vector<memory::ptr> args, const memory::ptr& output, const std::vector<cldnn::event::ptr>& deps) {
             const size_t gemv = down ? 1 : 0;
             const size_t n = static_cast<size_t>(down ? _hidden_size : _intermediate_size);
-            const size_t slots = token_num * dispatch.slots[gemv];
-            if (dispatch.int3) {
+            const size_t slots = token_num * dispatch.slots(gemv);
+            auto& stage = *gemv_stage(*this, shared_own, down);
+            if (gemv_int3(shared_own)) {
                 constexpr size_t simd = MoE3GemmInt3Gemv::SIMD;
                 constexpr size_t sgn = MoE3GemmInt3Gemv::SGN;
-                const auto stages = shared_own ? std::array{int3_gemv_gate_up_shared.get(), int3_gemv_down_shared.get()}
-                                               : std::array{int3_gemv_gate_up.get(), int3_gemv_down.get()};
                 return execute_stage(deps,
                                      instance,
-                                     *stages[gemv],
+                                     stage,
                                      std::move(args),
                                      {output},
-                                     {simd, sgn, slots * (n / (sgn * dispatch.n_blocks[gemv]))},
+                                     {simd, sgn, slots * (n / (sgn * dispatch.n_blocks(gemv)))},
                                      {simd, sgn, 1});
             }
             const size_t sg = get_gemv_subgroup_size(*instance.get_impl_params());
-            const auto stages = shared_own ? std::array{mlp_gate_up_shared.get(), mlp_down_shared.get()} : std::array{mlp_gate_up.get(), mlp_down.get()};
-            return execute_stage(deps, instance, *stages[gemv], std::move(args), {output}, {slots, sg, n / dispatch.n_blocks[gemv]}, {1, sg, SUBGROUP_NUM});
+            return execute_stage(deps, instance, stage, std::move(args), {output}, {slots, sg, n / dispatch.n_blocks(gemv)}, {1, sg, SUBGROUP_NUM});
         };
 
         // The shared expert's own dispatches don't read their routed slots (top_k = 0): they take its weights too
         std::vector<memory::ptr> gate_up_args{expert_ids};
         add_weights(gate_up_args, {0, 1}, shared_own);
-        if (dispatch.shared_slot) {
+        if (dispatch.shared_slot()) {
             add_weights(gate_up_args, {0, 1}, true);
             gate_up_args.insert(gate_up_args.end(), {wei.shared_weight[3], scratch.routing_weights});  // shared_gate_out [token_num]
         }
@@ -2410,11 +2447,11 @@ public:
 
         std::vector<memory::ptr> down_args{expert_ids};
         add_weights(down_args, {2}, shared_own);
-        if (dispatch.shared_slot) {
+        if (dispatch.shared_slot()) {
             add_weights(down_args, {2}, true);
         }
         down_args.insert(down_args.end(), {gate_up_out, scratch.topk_weights});
-        if (dispatch.shared_slot) {
+        if (dispatch.shared_slot()) {
             down_args.push_back(scratch.routing_weights);  // shared_gate_in [token_num]
         }
         return run(true, std::move(down_args), down_out, {gate_up_event});
