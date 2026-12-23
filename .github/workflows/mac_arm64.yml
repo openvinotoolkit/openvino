@@ -298,6 +298,31 @@ jobs:
             cmake --install ${{ github.workspace }}/py$py_version --config ${{ env.CMAKE_BUILD_TYPE }} --prefix ${{ env.INSTALL_WHEELS_DIR }} --component python_wheels
           done
 
+      - name: Verify macOS wheels do not link Homebrew libraries
+        run: |
+          python3 - <<'EOF'
+          import pathlib, subprocess, sys, zipfile
+
+          bad = []
+          for whl in sorted(pathlib.Path("${{ env.INSTALL_WHEELS_DIR }}").glob("*.whl")):
+              with zipfile.ZipFile(whl) as zf:
+                  for name in zf.namelist():
+                      if not name.endswith((".dylib", ".so")):
+                          continue
+                      tmp = pathlib.Path("/tmp") / pathlib.Path(name).name
+                      tmp.write_bytes(zf.read(name))
+                      out = subprocess.check_output(["otool", "-L", str(tmp)], text=True)
+                      tmp.unlink(missing_ok=True)
+                      for line in out.splitlines()[1:]:
+                          dep = line.strip().split(" (", 1)[0]
+                          if dep.startswith("/opt/homebrew/"):
+                              bad.append(f"{whl.name}:{name} -> {dep}")
+          if bad:
+              print("Found forbidden /opt/homebrew/ links in macOS wheels:\n" + "\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Verified no /opt/homebrew/ links in macOS wheels.")
+          EOF
+
       # Setup Python 3.11 as the default one
       - name: Setup Python ${{ env.PYTHON_VERSION }}
         uses: ./openvino/.github/actions/setup_python
