@@ -4,6 +4,7 @@
 
 #include "permute_kernel_spatial_rotate.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,16 @@ std::pair<size_t, size_t> GetMatrixDims(const permute_params& params) {
         return {in.Z().v, in.Y().v * in.X().v};
     }
     return {in.Z().v * in.Y().v, in.X().v};
+}
+
+// Features per work-group: all of them unless spatial tiles x batch cannot occupy every compute unit.
+size_t GetFeaturesPerGroup(const permute_params& params) {
+    const auto dims = GetMatrixDims(params);
+    const size_t features = params.inputs[0].Feature().v;
+    const size_t groups = CeilDiv(dims.first, tile) * CeilDiv(dims.second, tile) * params.inputs[0].Batch().v;
+    const size_t target = std::max<size_t>(params.engineInfo.computeUnitsCount, 1);
+    const size_t splits = std::min(features, CeilDiv(target, groups));
+    return CeilDiv(features, splits);
 }
 }  // namespace
 
@@ -78,8 +89,9 @@ bool PermuteKernel_spatial_rotate::Validate(const Params& p) const {
 CommonDispatchData PermuteKernel_spatial_rotate::SetDefault(const permute_params& params) const {
     CommonDispatchData dispatchData;
     const auto dims = GetMatrixDims(params);
+    const size_t feature_splits = CeilDiv(params.inputs[0].Feature().v, GetFeaturesPerGroup(params));
     dispatchData.gws = {Align(dims.second, tile), CeilDiv(dims.first, tile) * (tile / rows_per_item),
-                        params.inputs[0].Batch().v};
+                        params.inputs[0].Batch().v * feature_splits};
     dispatchData.lws = {tile, tile / rows_per_item, 1};
     return dispatchData;
 }
@@ -92,6 +104,7 @@ JitConstants PermuteKernel_spatial_rotate::GetJitConstants(const permute_params&
     jit.AddConstant(MakeJitConstant("MATRIX_COLS", dims.second));
     jit.AddConstant(MakeJitConstant("TILE", tile));
     jit.AddConstant(MakeJitConstant("ROWS_PER_ITEM", rows_per_item));
+    jit.AddConstant(MakeJitConstant("FEATURES_PER_GROUP", GetFeaturesPerGroup(params)));
     if (!params.fused_ops.empty()) {
         FusedOpsConfiguration conf = {"", {"b", "f", "oz", "oy", "ox"}, "input_var", params.inputs[0].GetDType(), 1};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf}));

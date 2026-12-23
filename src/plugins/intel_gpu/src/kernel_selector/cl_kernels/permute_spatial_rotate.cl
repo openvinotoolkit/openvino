@@ -5,9 +5,10 @@
 #include "include/batch_headers/fetch_data.cl"
 
 // Per (b, f): input spatial index s = r * MATRIX_COLS + c is written to output spatial index c * MATRIX_ROWS + r.
-// gws: (cols aligned to TILE, row tiles * TILE / ROWS_PER_ITEM, batch); lws: (TILE, TILE / ROWS_PER_ITEM, 1).
+// gws: (cols aligned to TILE, row tiles * TILE / ROWS_PER_ITEM, batch * feature splits); lws: (TILE, TILE / ROWS_PER_ITEM, 1).
 
 #define STEP (TILE / ROWS_PER_ITEM)
+#define FEATURE_SPLITS ((INPUT0_FEATURE_NUM + FEATURES_PER_GROUP - 1) / FEATURES_PER_GROUP)
 
 __attribute__((reqd_work_group_size(TILE, STEP, 1)))
 KERNEL(permute_spatial_rotate)(
@@ -24,9 +25,11 @@ KERNEL(permute_spatial_rotate)(
     const uint ly = get_local_id(1);
     const uint col_base = get_group_id(0) * TILE;
     const uint row_base = get_group_id(1) * TILE;
-    const uint b = get_global_id(2);
+    const uint b = get_global_id(2) / FEATURE_SPLITS;
+    const uint f_begin = (get_global_id(2) % FEATURE_SPLITS) * FEATURES_PER_GROUP;
+    const uint f_end = min(f_begin + FEATURES_PER_GROUP, (uint)INPUT0_FEATURE_NUM);
 
-    for (uint f = 0; f < INPUT0_FEATURE_NUM; ++f) {
+    for (uint f = f_begin; f < f_end; ++f) {
         unroll_for (uint i = 0; i < ROWS_PER_ITEM; ++i) {
             const uint r = row_base + ly + i * STEP;
             const uint c = col_base + lx;
@@ -62,3 +65,4 @@ KERNEL(permute_spatial_rotate)(
 }
 
 #undef STEP
+#undef FEATURE_SPLITS
