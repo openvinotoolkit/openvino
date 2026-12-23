@@ -1184,7 +1184,10 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
         return false;
     }
 
-    return EltwiseJitExecutor::supports(m_attrs, inputShapes.front().getRank(), input_precisions);
+    return EltwiseJitExecutor::supports(m_attrs,
+                                        inputShapes.front().getRank(),
+                                        input_precisions,
+                                        getOriginalOutputPrecisions());
 #else
     const auto isSuitableParentNode = [](const Node* parentNode) {
         return parentNode->getType() == Type::Convert &&
