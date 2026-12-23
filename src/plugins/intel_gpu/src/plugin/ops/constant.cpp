@@ -166,7 +166,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
         cldnn::memory::ptr mem = nullptr;
         if (weight_sharing_constant_buffer_view) {
             mem = p.get_engine().create_hostbuffer(
-                weight_sharing_constant_buffer_view->get_ptr(),
+                weight_sharing_constant_buffer_view->data(),
                 ov::util::align_size_up(weight_sharing_constant_buffer_view->size(), ov::util::get_system_page_size()),
                 cldnn::allocation_type::cl_mem,
                 constLayout);
@@ -176,7 +176,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
             GPU_DEBUG_LOG << "[" << initialconstPrimID << ": import shared constant] imported shared constant: source ID: "
                           << weight_sharing::Extension::get_constant_source_id(*op)
                           << ", constant ID: " << weight_sharing::Extension::get_constant_id(*op)
-                          << ", ptr: " << weight_sharing_constant_buffer_view->get_ptr()
+                          << ", ptr: " << weight_sharing_constant_buffer_view->data()
                           << ", size: " << weight_sharing_constant_buffer_view->size()
                           << ", layout: " << constLayout.to_short_string() << std::endl;
             return;

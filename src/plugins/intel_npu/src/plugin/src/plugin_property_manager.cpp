@@ -15,9 +15,11 @@
 #include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/utils.hpp"
-#include "metadata.hpp"
+#include "runtime_requirements_validation.hpp"
 
 namespace {
+
+using namespace intel_npu;
 
 bool isCompatibilityCheckSupported(const ov::SoPtr<intel_npu::IEngineBackend>& backend,
                                    intel_npu::CompilerOptionSupportHelper& optionSupportHelper) {
@@ -38,56 +40,6 @@ bool isCompatibilityCheckSupported(const ov::SoPtr<intel_npu::IEngineBackend>& b
                                                      ov::compatibility_check.name());
     } catch (...) {
         return false;
-    }
-}
-
-ov::CompatibilityCheck validateCompatibilityDescriptor(const ov::SoPtr<intel_npu::IEngineBackend>& backend,
-                                                       const ov::AnyMap& arguments,
-                                                       intel_npu::CompilerOptionSupportHelper& optionSupportHelper) {
-    using namespace intel_npu;
-
-    if (arguments.empty() || arguments.find(ov::runtime_requirements.name()) == arguments.end()) {
-        return ov::CompatibilityCheck::NOT_APPLICABLE;
-    }
-
-    const auto& runtimeRequirements = arguments.at(ov::runtime_requirements.name()).as<const std::string&>();
-
-    if (runtimeRequirements.empty()) {
-        return ov::CompatibilityCheck::NOT_APPLICABLE;
-    }
-
-    std::unique_ptr<MetadataBase> metadata = nullptr;
-    try {
-        metadata = read_as_text(runtimeRequirements);
-    } catch (...) {
-        return ov::CompatibilityCheck::UNSUPPORTED;
-    }
-
-    const auto descriptorView = metadata->get_compatibility_descriptor();
-    std::string compatibilityDescriptor = descriptorView.has_value() ? std::string(descriptorView.value()) : "";
-
-    if (compatibilityDescriptor.empty()) {
-        return ov::CompatibilityCheck::NOT_APPLICABLE;
-    }
-
-    OPENVINO_ASSERT(backend && backend->getDevice(), "Device is not available for compatibility descriptor validation");
-
-    const auto device = backend->getDevice();
-    const auto initStructs = backend->getInitStructs();
-
-    if (device != nullptr && initStructs != nullptr && initStructs->getZeDrvApiVersion() >= ZE_MAKE_VERSION(1, 16)) {
-        auto result = device->validateCompatibilityDescriptor(compatibilityDescriptor);
-        return result ? ov::CompatibilityCheck::SUPPORTED : ov::CompatibilityCheck::UNSUPPORTED;
-    }
-
-    // Fallback routed through the option support helper.
-    try {
-        const bool supported = optionSupportHelper.isOptionSupported(ov::intel_npu::CompilerType::PLUGIN,
-                                                                     ov::compatibility_check.name(),
-                                                                     std::make_optional(compatibilityDescriptor));
-        return supported ? ov::CompatibilityCheck::SUPPORTED : ov::CompatibilityCheck::UNSUPPORTED;
-    } catch (...) {
-        return ov::CompatibilityCheck::NOT_APPLICABLE;
     }
 }
 
@@ -361,6 +313,21 @@ std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::getCompilerTyp
     return compilerTypeIt->second.as<ov::intel_npu::CompilerType>();
 }
 
+std::string PluginPropertyManager::resolveCompilationPlatform(const ov::AnyMap& arguments) const {
+    const auto deviceId = getDeviceIdOrDefault(arguments);
+    const auto platformArg = getPlatformOrDefault(arguments);
+
+    if (_platformCache && std::get<0>(*_platformCache) == deviceId && std::get<1>(*_platformCache) == platformArg) {
+        return std::get<2>(*_platformCache);
+    }
+
+    auto device = utils::getDeviceById(_backend, deviceId);
+    auto result =
+        utils::getCompilationPlatform(_backend, platformArg, device == nullptr ? deviceId : device->getName());
+    _platformCache.emplace(deviceId, platformArg, result);
+    return result;
+}
+
 std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::resolveCompilerType(
     const ov::AnyMap& arguments) const {
     auto compilerType = getCompilerTypeOrDefault(arguments);
@@ -369,11 +336,8 @@ std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::resolveCompile
     }
 
     try {
-        const auto deviceId = getDeviceIdOrDefault(arguments);
-        auto device = utils::getDeviceById(_backend, deviceId);
-        auto compilationPlatform = utils::getCompilationPlatform(_backend,
-                                                                 getPlatformOrDefault(arguments),
-                                                                 device == nullptr ? deviceId : device->getName());
+        auto device = utils::getDeviceById(_backend, getDeviceIdOrDefault(arguments));
+        auto compilationPlatform = resolveCompilationPlatform(arguments);
 
         _compilerAdapterFactory->decideCompilerType(compilerType.value(), device, compilationPlatform);
         return compilerType;
@@ -571,7 +535,7 @@ void PluginPropertyManager::registerProperties() {
             _config.update(ov::intel_npu::compiler_type.name(), value);
         }
     );
-    register_property(ov::intel_npu::max_tiles.name(), true, ov::PropertyMutability::RO, 
+    register_property(ov::intel_npu::max_tiles.name(), true, ov::PropertyMutability::RO,
         hasBackendAndValidDevice,
         [this](const ov::AnyMap& arguments) {
             try {
@@ -639,6 +603,17 @@ void PluginPropertyManager::registerProperties() {
         },
         [this](const ov::Any& value) {
             _config.update(ov::cache_encryption_callbacks.name(), value);
+        }
+    );
+    register_property(ov::qos.name(), true, ov::PropertyMutability::WO,
+        [this](const ov::AnyMap&) {
+            return _config.hasOpt(ov::qos.name());
+        },
+        [](const ov::AnyMap&) {
+            return ov::Any{};
+        },
+        [this](const ov::Any& value) {
+            _config.update(ov::qos.name(), value);
         }
     );
 
@@ -722,7 +697,7 @@ void PluginPropertyManager::registerProperties() {
             _config.update(ov::intel_npu::shared_common_queue.name(), value);
         }
     );
-    register_property(ov::intel_npu::stepping.name(), false, ov::PropertyMutability::RW, 
+    register_property(ov::intel_npu::stepping.name(), false, ov::PropertyMutability::RW,
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::intel_npu::stepping.name());
         },
@@ -786,7 +761,7 @@ void PluginPropertyManager::registerProperties() {
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::hint::model.name());
         },
-        [this](const ov::AnyMap&) -> ov::Any {
+        [](const ov::AnyMap&) -> ov::Any {
             return ov::Any{};
         },
         [](const ov::Any&) {
@@ -822,10 +797,21 @@ void PluginPropertyManager::registerProperties() {
     register_property(ov::internal::caching_with_mmap.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
         return true;
     }, readOnlySetter);
+    register_property(ov::internal::emit_hsm_format.name(), false, ov::PropertyMutability::RO, alwaysSupported, [this](const ov::AnyMap& arguments) {
+        // OV Core queries this with the per-compilation configuration, a requested export flag overrides the plugin one.
+        const auto exportRawBlobIt = arguments.find(ov::intel_npu::export_raw_blob.name());
+        if (exportRawBlobIt == arguments.end()) {
+            return !_config.get<EXPORT_RAW_BLOB>();
+        }
+        const auto& exportRawBlob = exportRawBlobIt->second;
+        return !(exportRawBlob.is<bool>() ? exportRawBlob.as<bool>()
+                                          : EXPORT_RAW_BLOB::parse(exportRawBlob.as<std::string>()));
+    }, readOnlySetter);
     register_property(ov::internal::supported_properties.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
         return std::vector<ov::PropertyName>{ov::internal::caching_properties.name(),
                                              ov::internal::caching_with_mmap.name(),
-                                             ov::internal::cache_header_alignment.name()};
+                                             ov::internal::cache_header_alignment.name(),
+                                             ov::internal::emit_hsm_format.name()};
     }, readOnlySetter);
     register_property(ov::internal::cache_header_alignment.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
         return utils::STANDARD_PAGE_SIZE;
@@ -878,7 +864,7 @@ void PluginPropertyManager::registerProperties() {
     register_property(ov::device::luid.name(), _backend != nullptr && _backend->isLUIDExtSupported(), ov::PropertyMutability::RO, hasBackendAndValidDevice, [this](const ov::AnyMap& arguments) {
         return utils::getDeviceLUID(_backend, getDeviceIdOrDefault(arguments));
     }, readOnlySetter);
-    
+
     // Guarded by PluginPropertyManager::_mutex, held by all call sites that invoke this predicate.
     auto compatibilityCheckSupportCache = std::make_shared<std::optional<bool>>();
     register_property(ov::compatibility_check.name(), true, ov::PropertyMutability::RO,
@@ -888,8 +874,8 @@ void PluginPropertyManager::registerProperties() {
             }
             return compatibilityCheckSupportCache->value();
         },
-        [this](const ov::AnyMap& arguments) { 
-            return validateCompatibilityDescriptor(_backend, arguments, *_compilerOptionSupportHelper);
+        [this](const ov::AnyMap& arguments) {
+            return validateCompatibilityDescriptor(arguments, _backend, _compilerOptionSupportHelper);
         },
         readOnlySetter
     );
@@ -912,13 +898,7 @@ void PluginPropertyManager::registerProperties() {
             }
             std::string compilationPlatform;
             if (compilerType.value() == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-                auto deviceId = getDeviceIdOrDefault(arguments);
-                auto device = utils::getDeviceById(_backend, deviceId);
-                compilationPlatform = utils::getCompilationPlatform(
-                    _backend,
-                    getPlatformOrDefault(arguments),
-                    device == nullptr ? deviceId : device->getName()
-                    );
+                compilationPlatform = resolveCompilationPlatform(arguments);
             }
 
             try {
@@ -932,12 +912,7 @@ void PluginPropertyManager::registerProperties() {
             OPENVINO_ASSERT(compilerType.has_value(), "Compiler type is not specified in properties.");
             std::string compilationPlatform;
             if (compilerType.value() == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-                auto deviceId = getDeviceIdOrDefault(arguments);
-                auto device = utils::getDeviceById(_backend, deviceId);
-                compilationPlatform = utils::getCompilationPlatform(
-                    _backend,
-                    getPlatformOrDefault(arguments),
-                    device == nullptr ? deviceId : device->getName());
+                compilationPlatform = resolveCompilationPlatform(arguments);
             }
 
             return _compilerAdapterFactory->getCompiler(compilerType.value(), compilationPlatform)->get_version();

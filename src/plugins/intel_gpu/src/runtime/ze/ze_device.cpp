@@ -5,9 +5,9 @@
 #include "ze_device.hpp"
 #include "ze_common.hpp"
 #include "ze_ocl_interop.hpp"
-#include "compute_runtime/zex_common.h"
+#include "level_zero/zex_common.h"
 
-#include "compute_runtime/ze_intel_gpu.h"
+#include "level_zero/ze_intel_gpu.h"
 #include <vector>
 #include <algorithm>
 #include <cassert>
@@ -31,6 +31,7 @@
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include "gpu/intel/jit/generator.hpp"
+#include "ngen_level_zero.hpp"
 #endif
 
 namespace cldnn {
@@ -102,6 +103,7 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
 
     bool supports_luid = supports_extension(extensions, ZE_DEVICE_LUID_EXT_NAME, ZE_DEVICE_LUID_EXT_VERSION_1_0);
     bool supports_ip_version = supports_extension(extensions, ZE_DEVICE_IP_VERSION_EXT_NAME, ZE_DEVICE_IP_VERSION_VERSION_1_0);
+    bool supports_eu_count = supports_extension(extensions, ZE_EU_COUNT_EXT_NAME, ZE_EU_COUNT_EXT_VERSION_1_0);
     bool supports_mutable_list = supports_extension(extensions, ZE_MUTABLE_COMMAND_LIST_EXP_NAME, ZE_MUTABLE_COMMAND_LIST_EXP_VERSION_1_0);
     bool supports_pci_properties = supports_extension(extensions, ZE_PCI_PROPERTIES_EXT_NAME, ZE_PCI_PROPERTIES_EXT_VERSION_1_0);
     bool supports_counter_based_events = supports_extension(extensions, ZEX_COUNTER_BASED_EVENT_EXT_NAME, ZEX_COUNTER_BASED_EVENT_VERSION_1_0);
@@ -116,6 +118,10 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
     ze_device_ip_version_ext_t ip_version_properties = {ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT, device_properties_next, 0};
     if (supports_ip_version) {
         device_properties_next = &ip_version_properties;
+    }
+    ze_eu_count_ext_t eu_count_properties = {ZE_STRUCTURE_TYPE_EU_COUNT_EXT, device_properties_next, 0};
+    if (supports_eu_count) {
+        device_properties_next = &eu_count_properties;
     }
     ze_device_properties_t device_properties{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2, device_properties_next};
     OV_ZE_EXPECT(ze::zeDeviceGetProperties(device, &device_properties));
@@ -198,8 +204,11 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
         GPU_DEBUG_LOG << "WARNING: Failed to query sub-buffer base alignment through OCL interop; using 128 bytes" << std::endl;
         info.sub_buffer_base_alignment = 128;
     }
-    
-    info.execution_units_count = device_properties.numEUsPerSubslice * device_properties.numSubslicesPerSlice * device_properties.numSlices;
+
+    if (!supports_eu_count) {
+        OPENVINO_THROW("Failed to query execution unit count. ZE_extension_eu_count is not supported");
+    }
+    info.execution_units_count = eu_count_properties.numTotalEUs;
 
     info.gpu_frequency = device_properties.coreClockRate;
 

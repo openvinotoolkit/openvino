@@ -9,18 +9,20 @@
 #include <ze_graph_ext.h>
 
 #include <mutex>
+#include <variant>
 
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/iprofiling_decoder.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
 
 class Graph : public IGraph {
 public:
-    Graph(const std::shared_ptr<ZeGraphExtWrappers>& zeGraphExt,
+    Graph(const std::shared_ptr<ZeroGraphExtWrappers>& zeGraphExt,
           const std::shared_ptr<ZeroInitStructsHolder>& zeroInitStruct,
           const GraphDescriptor& graphDesc,
           NetworkMetadata metadata,
@@ -29,7 +31,14 @@ public:
           const bool blobIsPersistent = false,
           const std::shared_ptr<IProfilingDecoder>& profilingDecoder = nullptr);
 
-    std::pair<uint64_t, std::optional<std::vector<uint64_t>>> export_blob(std::ostream& stream) const override;
+    /**
+     * @brief Writes the compiler main schedule to the provided sink, along with some padding for page alignment. The
+     * format is "raw": no additional metadata are written.
+     *
+     * @param sink Where the content is placed
+     * @return The total size written into the stream
+     */
+    uint64_t export_main_blob(const ov::runtime::hsm::SectionSink& sink) const override;
 
     std::vector<ov::ProfilingInfo> process_profiling_output(const std::vector<uint8_t>& profData) const override;
 
@@ -47,6 +56,8 @@ public:
 
     CommandQueueDesc get_command_queue_desc() const override;
     void set_workload_type(const ov::WorkloadType workloadType) override;
+    void set_qos(const ov::QoS qos) override;
+    ov::QoSInfo get_qos_info() const override;
     void set_model_priority(const ov::hint::Priority modelPriority) override;
 
     void set_last_submitted_event(const std::shared_ptr<Event>& event, size_t indexOfCommandList) override;
@@ -71,12 +82,32 @@ public:
 protected:
     void initialize_impl(const Config& config) override;
 
+    CommandQueueDesc create_command_queue_desc(const CommandQueueParams& commandQueueParams) const;
+
     bool release_blob(const Config& config);
     std::optional<size_t> determine_batch_size();
 
-    std::shared_ptr<ZeGraphExtWrappers> _zeGraphExt;
+    /**
+     * @brief Writes a blob into a stream, where the "blob" contains only a single compiler schedule.
+     *
+     * @param graphDescriptorOrTensor The source of the blob. The "graph" either owns the blob (the tensor scenario) or
+     * it has to request it from the driver (the descriptor scenario).
+     * @param sink Where the blob will be written
+     * @param computeHash The hash will be computed and returned if this flag is set to `true`
+     * @return The size of the written blob without padding, the size with padding and the hash of the blob if
+     * requested.
+     */
+    std::tuple<uint64_t, uint64_t, std::optional<uint32_t>> write_blob(
+        const std::variant<const GraphDescriptor, const ov::Tensor>& graphDescriptorOrTensor,
+        const ov::runtime::hsm::SectionSink& sink,
+        const bool computeHash) const;
+
+    std::shared_ptr<ZeroGraphExtWrappers> _zeGraphExt;
 
     std::shared_ptr<ZeroInitStructsHolder> _zeroInitStruct;
+    // Kept next to the holder, they are what the command queues and the command lists are created on
+    std::shared_ptr<IContext> _context;
+    std::shared_ptr<IDevice> _device;
 
     GraphDescriptor _graphDesc;
     NetworkMetadata _metadata;

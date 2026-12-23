@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "paged_attention_inst.h"
 #include "program_node.h"

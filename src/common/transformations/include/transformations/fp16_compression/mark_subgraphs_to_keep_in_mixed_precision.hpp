@@ -21,8 +21,10 @@ constexpr auto float16_min_normalized = float16::from_bits(0x0400);
  * @ingroup ov_transformation_common_api
  * @brief: MarkSugraphsToKeepInMixedPrecision container for marking passes which marks subgraphs
  * to be kept in f32 for mixed precision inference. Includes passes for the following patterns:
- * L2Normalize, MVN, ShapeOf subgraphs, Exp in ReduceOp paths, Division with small eps values
- * and integer-to-float subgraphs that are converted back to integers.
+ * L2Normalize, MVN, ShapeOf subgraphs, Exp in ReduceOp paths, Division with small eps values,
+ * f32 Multiply nodes whose inputs are the same output (x * x), and integer-to-float subgraphs
+ * that are converted back to integers. Squaring values above sqrt(65504) exceeds the finite f16
+ * range; marking is conservative because runtime input ranges are unknown.
  */
 class ov::pass::MarkSugraphsToKeepInMixedPrecision : public ov::pass::ModelPass {
 public:
