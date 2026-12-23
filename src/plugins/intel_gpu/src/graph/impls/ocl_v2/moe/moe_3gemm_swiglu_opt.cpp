@@ -513,8 +513,12 @@ bool can_use_u4_group_load8(const RuntimeParams& params) {
         return !ov::element::Type(params.get_input_layout(static_cast<size_t>(weight)).data_type).is_signed();
     };
     const bool sg32 = get_gemv_subgroup_size(params) == 32;
-    // Its N_BLOCK 16 dispatch has 8 times fewer subgroups than the MOE_WIDE gate_up one: too few to fill a discrete GPU
-    const bool integrated = params.get_device_info().dev_type == cldnn::device_type::integrated_gpu;
+    // Its N_BLOCK 16 gate_up dispatch runs slots * inter_size / 16 subgroups per token, 8 times fewer than the MOE_WIDE one:
+    // take it only where one token still keeps half of the hardware threads busy, as MoE3GemmInt3Gemv::get_nb() does. slots
+    // is top_k, or 1 for the shared expert on its own.
+    const auto& info = params.get_device_info();
+    const size_t threads = static_cast<size_t>(info.execution_units_count) * std::max<uint32_t>(info.num_threads_per_eu, 1);
+    const bool fills_gpu = std::max<size_t>(config.top_k, 1) * config.inter_size / 16 >= threads / 2;
     const bool f16_activations = params.get_input_layout(0).data_type == ov::element::f16;
     // The kernel decodes unsigned nibbles only
     const bool u4_weights = routed_weights_are_4bit(params) && is_unsigned(MOE3GemmInputIndex::WEIGHT_0) && is_unsigned(MOE3GemmInputIndex::WEIGHT_1) &&
@@ -525,7 +529,7 @@ bool can_use_u4_group_load8(const RuntimeParams& params) {
     // the N_BLOCK 16 dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} uniform.
     const bool whole_loads = config.hidden_size % (8 * 64) == 0 && config.inter_size % (8 * 64) == 0;
     static_assert((8 * 64) % (16 * SUBGROUP_NUM) == 0, "U4_GROUP_LOAD8 needs N a multiple of 16 * SUBGROUP_NUM");
-    return sg32 && integrated && f16_activations && u4_weights && groups_of_64 && whole_loads;
+    return sg32 && fills_gpu && f16_activations && u4_weights && groups_of_64 && whole_loads;
 }
 
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
