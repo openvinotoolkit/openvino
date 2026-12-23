@@ -503,8 +503,7 @@ TEST(AsyncInferRequestTest, smoke_KeepsExecutorDispatchForSyncInferWhenCallerThr
 
 namespace {
 
-// Regression test for the P0 queue-poisoning bug: a task that failed in execute() stayed queued.
-// A second, successful infer() call after the first one failed is the tight assertion that would catch a regression.
+// A failed caller-thread infer() must not affect the next one.
 void RunExceptionThenRecoveryScenario(const ov::AnyMap& properties) {
     auto ctx = CreateTestInferRequest(properties);
     const auto caller_thread_id = std::this_thread::get_id();

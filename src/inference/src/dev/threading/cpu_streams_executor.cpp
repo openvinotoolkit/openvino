@@ -468,6 +468,7 @@ struct CPUStreamsExecutor::Impl {
                 try {
                     Execute(stream._taskQueue.front(), stream);
                 } catch (...) {
+                    // Only the first error is reported to the outermost caller.
                     if (!first_error) {
                         first_error = std::current_exception();
                     }

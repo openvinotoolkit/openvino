@@ -282,6 +282,7 @@ public:
     /**
      * @brief Execute the task in the current thread using streams executor configuration and constraints
      * @param task A task to start
+     * @note An implementation may propagate the exception thrown by the task to the caller
      */
     virtual void execute(Task task) = 0;
 };
