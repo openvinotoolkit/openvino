@@ -14,8 +14,6 @@
 #include "intel_gpu/runtime/debug_configuration.hpp"
 
 namespace cldnn {
-/* c++11 requires to have a definition in cpp file */
-constexpr padding::DynamicDimsMask padding::EMPTY_MASK;
 
 static inline bool check_redundant_1d_along_feature(layout const& l1, layout const& l2);
 namespace {
@@ -29,7 +27,7 @@ std::vector<int32_t> convert_dimensions(const std::vector<int32_t>& sizes, const
         }
 
         auto in_idx = in_order.find(channel);
-        if (in_idx != in_order.npos) {
+        if (in_idx != std::string::npos) {
             if (in_idx < sizes.size()) {
                 new_sizes[out_idx] = sizes[in_idx];
             }
@@ -56,30 +54,32 @@ size_t layout::get_spatial_rank() const {
     return format.spatial_num();
 }
 
+namespace {
+// Same as get_dims()[idx]
+tensor::value_type dim_of(const ov::PartialShape& size, size_t idx) {
+    OPENVINO_ASSERT(size.is_static(), "[GPU] layout dimension ", idx, " is queried for dynamic shape ", size);
+    return idx < size.size() ? static_cast<tensor::value_type>(size[idx].get_length()) : 1;
+}
+}  // namespace
+
 tensor::value_type layout::get_dim(size_t idx) const {
-    const auto& dims = get_dims();
-    return dims[idx];
+    return dim_of(size, idx);
 }
 
 tensor::value_type layout::batch() const {
-    const auto& dims = get_dims();
-    const size_t dim_idx = 0;
-    return dims[dim_idx];
+    return dim_of(size, 0);
 }
 
 tensor::value_type layout::feature() const {
-    const auto& dims = get_dims();
-    const size_t dim_idx = 1;
-    return dims[dim_idx];
+    return dim_of(size, 1);
 }
 
 tensor::value_type layout::spatial(size_t spatial_idx) const {
     if (spatial_idx >= format.spatial_num() ) {
         return 1;
     }
-    const auto& dims = get_dims();
     const size_t dim_idx = (format::is_grouped(format) ? 3 : 2) + (format.spatial_num() - 1 - spatial_idx);
-    return dims[dim_idx];
+    return dim_of(size, dim_idx);
 }
 
 tensor::value_type layout::group() const {
@@ -120,6 +120,7 @@ std::vector<tensor::value_type> layout::get_dims() const {
     }
 
     std::vector<tensor::value_type> res;
+    res.reserve(std::max(size.size(), format.dimension()));
     for (const auto& dim : size) {
         res.push_back(static_cast<tensor::value_type>(dim.get_length()));
     }
@@ -284,7 +285,11 @@ size_t layout::count() const {
         throw std::runtime_error("[GPU] Count is called for dynamic shape");
     }
 
-    return ov::shape_size(size.to_shape());
+    size_t elements = 1;
+    for (const auto& dim : size) {
+        elements *= static_cast<size_t>(dim.get_length());
+    }
+    return elements;
 }
 
 bool layout::is_dynamic() const {
@@ -305,18 +310,12 @@ ov::Shape layout::get_shape() const {
 
 tensor layout::get_tensor() const {
     OPENVINO_ASSERT(!is_dynamic() || has_upper_bound(), "[GPU] get_tensor() is called for dynamic shape without upper bound");
-    ov::Shape shape;
-    if (is_dynamic() && has_upper_bound()) {
-        for (const auto& dim : size) {
-            shape.push_back(dim.get_max_length());
-        }
-    } else {
-        shape = size.to_shape();
-    }
-
+    const bool upper_bound = is_dynamic();
     std::vector<tensor::value_type> dims;
-    for (auto dim : shape) {
-        dims.push_back(static_cast<tensor::value_type>(dim));
+    // The default format of a rank below 4 is 4D
+    dims.reserve(std::max({format.dimension(), size.rank().is_static() ? size.size() : size_t{0}, size_t{4}}));
+    for (const auto& dim : size) {
+        dims.push_back(static_cast<tensor::value_type>(static_cast<size_t>(upper_bound ? dim.get_max_length() : dim.get_length())));
     }
 
     auto rank = std::max(format.dimension(), dims.size());

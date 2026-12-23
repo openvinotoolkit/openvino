@@ -5,12 +5,14 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "npuw/compiled_model.hpp"
@@ -45,27 +47,42 @@ private:
     std::shared_ptr<const GQACompiledModel> m_compiled_model;
     mutable std::mutex m_mutex;
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_inner_request;
-    // Outer-facing tensor for dynamic KV-cache/attention-bias ports, keyed by port name.
-    mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_tensors;
-    // Dynamic-axis inputs currently bound directly onto the caller's exact-capacity
-    // tensor; must be restored before a shorter set_tensor() reuses the port.
-    mutable std::unordered_set<std::string> m_dynamic_kv_cache_input_aliased;
-    // Private static-capacity buffer stashed when a port gets aliased (see above);
-    // restored once a shorter tensor is bound to the same port.
-    mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_private_buffers;
-    // Outer-facing tensors for dynamic present_key/present_value outputs; allocated
-    // lazily and refreshed from the inner static buffer after every infer().
-    mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_output_tensors;
-    // Names currently aliased directly onto the inner tensor (no copy needed because the
-    // whole buffer is valid); never set_shape() these.
-    mutable std::unordered_set<std::string> m_dynamic_kv_cache_output_aliased;
-    // Present-output names the caller explicitly set_tensor()'d (forwarded straight to
-    // the inner request after asserting an exact shape match -- see set_tensor());
-    // refresh_present_tensors_locked() must not republish a separately-copied valid
-    // prefix under these names.
-    mutable std::unordered_set<std::string> m_dynamic_kv_cache_output_externally_set;
+    // A dynamic-axis input: where it lives on the inner request, and its tensors.
+    struct DynamicInput {
+        ov::Output<const ov::Node> inner_port;
+        size_t axis = 0;
+        ov::Shape static_shape;
+        // The caller's tensor or the placeholder returned by get_tensor().
+        ov::SoPtr<ov::ITensor> tensor;
+        // The zero-initialized static buffer behind a shorter or absent caller tensor.
+        // Created when first needed, released once the caller's tensor is bound directly.
+        ov::SoPtr<ov::ITensor> padded_tensor;
+    };
+    // A dynamic-axis present output: where it lives on the inner request, the past input
+    // it continues (if known), and its tensor.
+    struct PresentOutput {
+        ov::Output<const ov::Node> inner_port;
+        size_t axis = 0;
+        ov::Shape static_shape;
+        const DynamicInput* past = nullptr;
+        struct DenseResult {
+            ov::SoPtr<ov::ITensor> tensor;
+        };
+        struct BoundDirectly {};
+        struct CopyToCaller {
+            ov::SoPtr<ov::ITensor> tensor;
+        };
+        // Empty means the inner buffer is the result. Neither direct state needs
+        // another handle: the inner request already holds the tensor.
+        std::variant<std::monostate, DenseResult, BoundDirectly, CopyToCaller> storage;
+    };
+    // Filled once, when the inner request is created.
+    mutable std::map<ov::Output<const ov::Node>, DynamicInput> m_dynamic_inputs;
+    mutable std::map<ov::Output<const ov::Node>, PresentOutput> m_present_outputs;
+    // Inner port of the GQA op's TOTAL_SEQUENCE_LENGTH Parameter, if resolved.
+    mutable std::optional<ov::Output<const ov::Node>> m_total_seq_len_inner_port;
 
-    ov::SoPtr<ov::ITensor> get_present_tensor_locked(const std::string& name) const;
+    void init_dynamic_ports_locked(const ov::ICompiledModel& inner_model) const;
     // Reads the live TOTAL_SEQUENCE_LENGTH Parameter value; see gqa_compiled_model.cpp.
     std::optional<size_t> read_total_sequence_length_locked() const;
     void refresh_present_tensors_locked() const;
@@ -91,6 +108,10 @@ public:
         V1,
         V2,
     };
+
+    static constexpr ov::npuw::orc::TypeId kOrcType =
+        static_cast<ov::npuw::orc::TypeId>(ov::npuw::orc::schema_npuw::GQAModel::ID);
+    static constexpr ov::npuw::orc::Version kOrcVersion = 0u;
 
     static std::shared_ptr<ov::npuw::ICompiledModel> make_compiled_model(
         const std::shared_ptr<ov::Model>& model,
@@ -120,9 +141,9 @@ public:
 
     // Writes/reads outer-facing port metadata for export_model()/import_model(), keyed by
     // friendly name (GQAInferRequest's dynamic-axis lookups key off it too).
-    static void write_port_list(std::ostream& stream, const std::vector<ov::Output<const ov::Node>>& ports);
-    static ov::ParameterVector read_input_port_list(std::istream& stream);
-    static ov::NodeVector read_output_port_list(std::istream& stream);
+    static void write_port_list(ov::npuw::orc::Stream& stream, const std::vector<ov::Output<const ov::Node>>& ports);
+    static ov::ParameterVector read_input_port_list(ov::npuw::orc::Stream& stream);
+    static ov::NodeVector read_output_port_list(ov::npuw::orc::Stream& stream);
 
     GQACompiledModel(const std::shared_ptr<ov::Model>& model,
                      const std::shared_ptr<const ov::IPlugin>& plugin,
@@ -149,10 +170,12 @@ private:
         // Static KV-cache capacity actually used to reshape the model; stripped from the
         // inner CompiledModel's properties, so this is the only way to read it back.
         uint32_t effective_max_context_len = 0;
-        // Resolved sliding-window fallback capacity (see resolve_default_sliding_window_capacity()),
+        // Resolved sliding-window fallback length (see resolve_default_sliding_window_size()),
         // 0 if NPUW_LLM_SWA_LEN wasn't configured. Also stripped from the inner
         // CompiledModel's properties.
-        uint32_t effective_sliding_window_capacity = 0;
+        uint32_t effective_sliding_window_length = 0;
+        // NPUW_LLM_SWA_HEADROOM as configured, 0 if unset. Also stripped from the inner properties.
+        uint32_t effective_sliding_window_headroom = 0;
     };
 
     static PreparedState prepare(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties);
@@ -171,7 +194,8 @@ private:
                      std::shared_ptr<ov::npuw::ICompiledModel> inner_compiled_model,
                      std::unordered_map<std::string, size_t> dynamic_kv_cache_axes,
                      uint32_t effective_max_context_len,
-                     uint32_t effective_sliding_window_capacity,
+                     uint32_t effective_sliding_window_length,
+                     uint32_t effective_sliding_window_headroom,
                      std::optional<std::string> total_seq_len_param_name,
                      std::unordered_map<std::string, std::string> present_to_past_param_names);
 
@@ -204,7 +228,9 @@ private:
     // Effective sliding-window fallback capacity (0 if unconfigured); returned from
     // get_property(NPUW_LLM_SWA_LEN) for the same reason. Serialized across
     // export_model()/import_model().
-    uint32_t m_effective_sliding_window_capacity = 0;
+    uint32_t m_effective_sliding_window_length = 0;
+    // Returned from get_property(NPUW_LLM_SWA_HEADROOM); serialized like the two above.
+    uint32_t m_effective_sliding_window_headroom = 0;
 };
 
 }  // namespace ov::npuw

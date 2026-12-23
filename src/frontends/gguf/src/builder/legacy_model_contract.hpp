@@ -27,6 +27,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/squeeze.hpp"
@@ -54,8 +55,20 @@ inline std::shared_ptr<ov::op::v8::Gather> token_embedding_lookup(const std::sha
     auto indices = gather->input_value(1).get_node_shared_ptr();
     if (const auto squeeze = ov::as_type_ptr<ov::op::v0::Squeeze>(indices))
         indices = squeeze->input_value(0).get_node_shared_ptr();
+    // Rows derived from the tokens (e.g. hashed n-grams) share the token layout.
+    if (indices->get_rt_info().count("gguf.token_indices"))
+        return gather;
     const auto parameter = ov::as_type_ptr<ov::op::v0::Parameter>(indices);
     return parameter && parameter->output(0).get_names().count("inp_tokens") ? gather : nullptr;
+}
+
+// The indices of a lookup whose rows are computed from the tokens rather than indexed by them
+// (carrying "gguf.token_indices"), or nullptr.
+inline std::shared_ptr<ov::Node> token_derived_indices(const std::shared_ptr<ov::op::v8::Gather>& gather) {
+    auto indices = gather->input_value(1).get_node_shared_ptr();
+    if (const auto squeeze = ov::as_type_ptr<ov::op::v0::Squeeze>(indices))
+        indices = squeeze->input_value(0).get_node_shared_ptr();
+    return indices->get_rt_info().count("gguf.token_indices") ? indices : nullptr;
 }
 
 struct LegacyEmbeddingBoundaries {
@@ -100,7 +113,7 @@ inline LegacyEmbeddingBoundaries resolve_legacy_embedding_boundaries(const std::
         const std::string lookup_name = weight_name == "token_embd.weight" ? "embd" : "pe_tok_flat";
         for (const auto& node : operations) {
             const auto lookup = token_embedding_lookup(node);
-            if (!lookup)
+            if (!lookup || token_derived_indices(lookup))
                 continue;
             auto table = lookup->get_input_node_shared_ptr(0);
             if (!has_legacy_embedding_name(*table, weight_name)) {
@@ -210,9 +223,58 @@ inline LegacyEmbeddingBoundaries resolve_legacy_embedding_boundaries(const std::
     return boundaries;
 }
 
+inline bool resolve_legacy_genai_adaptation(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& parameter : model->get_parameters()) {
+        if (parameter->get_friendly_name() == "dspark_ctx_feat" ||
+            parameter->output(0).get_names().count("dspark_ctx_feat"))
+            return false;
+    }
+    return true;
+}
+
+inline ModelContract::GenAIContract resolve_legacy_genai_contract(const std::shared_ptr<ov::Model>& model) {
+    ModelContract::GenAIContract contract;
+    contract.enabled = resolve_legacy_genai_adaptation(model);
+    const auto architecture = model->has_rt_info({"gguf_architecture"})
+                                  ? model->get_rt_info<std::string>({"gguf_architecture"})
+                                  : std::string{};
+    for (const auto& parameter : model->get_parameters()) {
+        if (parameter->get_friendly_name() == "gguf.target_token_embedding" ||
+            parameter->get_friendly_name() == "gguf.target_lm_head")
+            contract.preserved_inputs.push_back(parameter->output(0).get_any_name());
+    }
+    for (const auto& output : model->outputs())
+        if (output.get_names().count("embeddings"))
+            contract.enabled = false;
+    if (architecture == "qwen3vl" || architecture == "qwen3vlmoe" || architecture == "qwen3tts")
+        contract.position_layout = ModelContract::GenAIContract::PositionLayout::THREE_AXIS;
+    if (architecture == "dflash") {
+        contract.causal_attention = false;
+        contract.attention_context_input = "hidden_states";
+    }
+    const auto& results = model->get_results();
+    for (size_t i = 1; i < results.size(); ++i) {
+        auto source = results[i]->input_value(0);
+        const auto& name = source.get_node()->get_friendly_name();
+        if (architecture != "eagle3" &&
+            (architecture != "qwen3tts" || name.find("qwen3tts.hidden_states") == std::string::npos))
+            continue;
+        const bool mapping = architecture == "eagle3" && name.find("d2t") != std::string::npos;
+        const auto selector = "gguf.legacy_auxiliary_output." + std::to_string(i);
+        auto names = source.get_names();
+        names.insert(selector);
+        source.set_names(names);
+        contract.auxiliary_outputs.push_back(
+            {selector, mapping ? "d2t" : "last_hidden_state", mapping ? std::nullopt : std::optional<int64_t>{1}});
+    }
+    return contract;
+}
+
 inline ModelContract resolve_legacy_model_contract(const std::shared_ptr<ov::Model>& model,
                                                    std::optional<int64_t> embedding_width) {
     ModelContract contract;
+    contract.genai = resolve_legacy_genai_contract(model);
+    contract.supports_genai_adaptation = resolve_legacy_genai_adaptation(model);
     if (!model->has_rt_info({"gguf_architecture"}))
         return contract;
     const auto architecture = model->get_rt_info<std::string>({"gguf_architecture"});

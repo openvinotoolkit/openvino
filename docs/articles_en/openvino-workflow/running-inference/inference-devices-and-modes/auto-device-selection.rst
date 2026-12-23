@@ -169,6 +169,9 @@ the following setup options:
 |                                              | Enables/disables CPU as acceleration (or the helper device) in the |
 |                                              | beginning. The default value is ``true``, indicating that CPU is   |
 |                                              | used as acceleration by default.                                   |
+|                                              |                                                                    |
+|                                              | As a trade-off, two model instances will be kept, resulting in     |
+|                                              | additional memory usage of approximately one model’s size.         |
 +----------------------------------------------+--------------------------------------------------------------------+
 | ``ov::intel_auto::enable_runtime_fallback``  | **Values**:                                                        |
 |                                              |                                                                    |
@@ -192,6 +195,61 @@ the following setup options:
 |                                              | plugin for AUTO cumulative mode.                                   |
 |                                              |                                                                    |
 |                                              | The default value is ``DEVICE_PRIORITY``.                          |
++----------------------------------------------+--------------------------------------------------------------------+
+| ``ov::intel_auto::compile_for_all``          | **Values**:                                                        |
+|                                              |                                                                    |
+|                                              | ``true``                                                           |
+|                                              |                                                                    |
+|                                              | ``false``                                                          |
+|                                              |                                                                    |
+|                                              | Compiles the model to the remaining candidate devices in the       |
+|                                              | background, after the actual device is ready, to populate cache    |
+|                                              | blobs for faster device switching later. An existing blob is never |
+|                                              | skipped by AUTO: the Core validates it before reusing it and loads |
+|                                              | the model on any candidate the same way. CPU candidates are        |
+|                                              | excluded from background pre-compilation.                          |
+|                                              |                                                                    |
+|                                              | Enabling it disables ``ov::intel_auto::enable_startup_fallback``   |
+|                                              | and ``ov::intel_auto::enable_runtime_fallback``.                   |
+|                                              |                                                                    |
+|                                              | In dynamic device selection, a device that is no longer selected   |
+|                                              | releases its compiled model, which is compiled again, or loaded    |
+|                                              | from the cache, when it is selected again.                         |
+|                                              |                                                                    |
+|                                              | Requires ``ov::cache_dir`` or ``ov::cache_path``. Compiling the    |
+|                                              | model throws when no candidate device has one. When candidates have|
+|                                              | one but do not support model caching, the option is ignored and the|
+|                                              | model is compiled normally for AUTO-discovered devices; for a      |
+|                                              | device named in ``ov::device::priorities`` or in the device string,|
+|                                              | compiling the model throws instead.                                |
+|                                              |                                                                    |
+|                                              | Every candidate device must be reloadable from the cache: it must  |
+|                                              | support model caching, and ``ov::cache_dir`` or ``ov::cache_path`` |
+|                                              | must be set for it. If a device listed in                          |
+|                                              | ``ov::device::priorities`` or in the device string is not,         |
+|                                              | compiling the model throws. If AUTO selects the candidates itself, |
+|                                              | such a device is dropped from the candidates, and the option has   |
+|                                              | no effect when none is left.                                       |
+|                                              |                                                                    |
+|                                              | Ignored in cumulative throughput mode, when there is no            |
+|                                              | other candidate device to compile, and when ``ov::cache_blob_id``  |
+|                                              | is set for AUTO or for any candidate device.                       |
+|                                              |                                                                    |
+|                                              | In dynamic device selection, only the active device keeps a        |
+|                                              | compiled model; inactive devices are reloaded from the cache when  |
+|                                              | selected. During a switch, the previous and the new device both    |
+|                                              | hold a compiled model. The device being compiled by background     |
+|                                              | pre-compilation holds an additional one.                           |
+|                                              |                                                                    |
+|                                              | Only the devices listed in ``ov::device::priorities`` or in the    |
+|                                              | device string, for example ``AUTO:GPU,NPU``, are compiled; other   |
+|                                              | available devices are not. With ``AUTO:GPU,NPU``, if GPU becomes   |
+|                                              | actual device, NPU is compiled in the background (and vice versa). |
+|                                              |                                                                    |
+|                                              | Pre-compilation compiles one device at a time and releases each    |
+|                                              | compiled model right away.                                         |
+|                                              |                                                                    |
+|                                              | The default value is ``false``.                                    |
 +----------------------------------------------+--------------------------------------------------------------------+
 
 Inference with AUTO is configured similarly to when device plugins are used:

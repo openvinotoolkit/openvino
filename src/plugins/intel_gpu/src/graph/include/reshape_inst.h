@@ -8,11 +8,16 @@
 #include "openvino/core/partial_shape.hpp"
 #include "crop_inst.h"
 #include "mvn_inst.h"
-#include "vl_sdpa_inst.h"
+#include "paged_qsa_indexer_inst.h"
 #include "primitive_inst.h"
+#include "qsa_indexer_inst.h"
+#include "sparse_pa_inst.h"
+#include "sparse_sdpa_inst.h"
+#include "vl_sdpa_inst.h"
 
-#include <string>
+#include <algorithm>
 #include <memory>
+#include <string>
 
 namespace cldnn {
 
@@ -33,6 +38,11 @@ public:
 
     bool is_runtime_propagatable_padding() const {
         auto prim = typed_desc();
+        // The QSA kernels address their activations as dense arrays: a padded sub-view (e.g. a split of a fused
+        // projection) would be read as if it was contiguous.
+        if (feeds_qsa_op(*this)) {
+            return false;
+        }
         if (prim->mode == reshape::reshape_mode::squeeze || prim->mode == reshape::reshape_mode::unsqueeze) {
             // For proper padding propagation we need to know output pattern at model loading stage
             // in case of squeeze/unsqueeze mode
@@ -190,10 +200,23 @@ public:
         return matched_trailing_dims != 0 || output_pshape.size() >= input_pshape.size();
     }
 
+    /// Whether `node` feeds a QSA op (indexer or sparse attention), directly or through reshapes, which keep any padding
+    /// they propagate.
+    static bool feeds_qsa_op(const program_node& node) {
+        return std::any_of(node.get_users().begin(), node.get_users().end(), [](const program_node* user) {
+            return user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>() ||
+                   (user->is_type<reshape>() && feeds_qsa_op(*user));
+        });
+    }
+
+    // input() ignores the producer port; multi-output producers (e.g. stateless_kv) pad a non-zero port.
+    const layout& get_input_port_layout() const {
+        const auto dep = get_dependency_with_port(0);
+        return dep.first->get_output_layout(false, dep.second);
+    }
+
     bool has_padding() const {
-        return (this->get_output_layout().data_padding
-                || input().get_output_layout(false).data_padding
-                || input().get_output_layout(false).data_padding.is_dynamic());
+        return (this->get_output_layout().data_padding || get_input_port_layout().data_padding || get_input_port_layout().data_padding.is_dynamic());
     }
 
     bool has_outer_padding_offset() const {
@@ -201,7 +224,7 @@ public:
             return false;
         }
 
-        auto input_layout = input().get_output_layout(false);
+        auto input_layout = get_input_port_layout();
         auto input_pad = input_layout.data_padding;
         for (size_t i = 0 ; i < input_layout.get_spatial_rank() ; i++) {
             if (input_pad._lower_size[2 + i] != 0) {
@@ -228,7 +251,7 @@ public:
             return false;
         }
 
-        if (input().get_output_layout(false).data_padding.is_dynamic() && is_runtime_propagatable_padding()) {
+        if (get_input_port_layout().data_padding.is_dynamic() && is_runtime_propagatable_padding()) {
             return true;
         }
 
@@ -240,7 +263,7 @@ public:
             return;
         }
 
-        auto input_layout = input().get_output_layout(false);
+        auto input_layout = get_input_port_layout();
         auto output_layout = this->get_output_layout();
         if (input_layout.data_padding.is_dynamic()) {
             auto prim = typed_desc();

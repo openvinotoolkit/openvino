@@ -34,6 +34,8 @@ public:
     // Options are validated before deriving execution plans and graph metadata.
     DecoderDimensions configure_decoder(const DecoderParameters& parameters);
     void configure_model_contract(const ModelContract& contract);
+    // Contract declared so far, including declarations installed by projector callbacks.
+    ModelContract model_contract() const;
     DecoderDimensions configure_decoder(RopeMode rope, const DecoderOptions& options = {});
     DecoderLayerParameters decoder_layer_parameters(int layer) const;
     GgufValue decoder_attention(int layer, const GgufValue& normalized_input);
@@ -59,6 +61,12 @@ public:
                    const std::vector<GgufValue>& inputs,
                    int op_case = 0,
                    const std::map<std::string, ov::Any>& attrs = {});
+    // Invoke a converter with `outputs` outputs and return them in order.
+    std::vector<GgufValue> node_outputs(const std::string& op_type,
+                                        const std::vector<GgufValue>& inputs,
+                                        size_t outputs,
+                                        int op_case = 0,
+                                        const std::map<std::string, ov::Any>& attrs = {});
 
     // Declare the position contract before emitting nodes; config.per_op selects per-node tables.
     void configure_rope(const RopeConfig& config);
@@ -75,6 +83,15 @@ public:
     // Put the data output before auxiliary cache outputs registered by decoder blocks.
     void set_primary_output(const GgufValue& value);
     void set_output(const GgufValue& value, const std::string& name);
+    // Acknowledge that this builder handles the component selected in BuildContext.
+    void acknowledge_component();
+    // MTP drafts. A draft context reuses the weight leaves `target` has emitted; `target` must stay
+    // open until the draft is finished. The finished draft is attached to the target graph, which
+    // the "mtp" component converts into one model that adapt_to_genai splits. A file that holds
+    // only the draft declares it with mark_mtp_draft_only().
+    void share_weights_from(const GgufGraphContext& target);
+    void set_mtp_draft(const std::shared_ptr<GgufGraph>& draft);
+    void mark_mtp_draft_only();
     // Record the sliding window for normalization passes.
     void set_sliding_window(int64_t tokens);
     // Registers an overwritten state, automatically marking the update as a model output.

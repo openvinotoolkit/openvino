@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+#include "helper_ops/gguf_constant.hpp"
 #include "node_context.hpp"
 #include "op_table.hpp"
 #include "openvino/core/node.hpp"
@@ -21,6 +22,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/op_types.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -37,8 +39,10 @@ OutputVector translate_mulmat(const NodeContext& context) {
     auto weight = B.get_node_shared_ptr();
     while (weight->get_input_size() > 0)
         weight = weight->get_input_node_shared_ptr(0);
+    const auto deferred = ov::as_type_ptr<GGUFConstant>(weight);
     const bool u2_weights =
-        ov::is_type<ov::op::v0::Constant>(weight) && weight->get_output_element_type(0) == ov::element::u2;
+        (ov::is_type<ov::op::v0::Constant>(weight) && weight->get_output_element_type(0) == ov::element::u2) ||
+        (deferred && gguf_has_u2_weights(deferred->qtype()));
     const auto& shape = A.get_partial_shape();
     const bool rank3_output = context.get_attribute<int>("activation_rank", 4) == 3;
     const bool rank3_projection = u2_weights && shape.rank() == 4 && shape[1] == 1 && shape[3].is_static() &&
@@ -76,12 +80,23 @@ OutputVector translate_mulmat(const NodeContext& context) {
         B = std::make_shared<ov::op::v0::Convert>(B, ov::element::f32);
     }
 
+    // GGML_PREC_F32 (ggml_mul_mat_set_prec): keep this MatMul out of f16/bf16 inference precision.
+    const bool preserve_f32 = context.get_attribute<int>("prec_f32", 0) != 0;
+    const auto make_matmul = [&](const ov::Output<Node>& a, const ov::Output<Node>& b) {
+        auto node = std::make_shared<ov::op::v0::MatMul>(a, b, false, transpose_b);
+        if (preserve_f32) {
+            ov::disable_conversion(node, ov::element::f16);
+            ov::disable_conversion(node, ov::element::bf16);
+        }
+        return node;
+    };
+
     auto B_shape = context.get_input_shape(0);
     auto A_shape = context.get_input_shape(1);
-    if (A_shape[1].is_dynamic() || B_shape[1].is_dynamic()) {
+    if (B_shape.rank() == 2 || A_shape[1].is_dynamic() || B_shape[1].is_dynamic()) {
         // Variable encoder grids use equal or singleton batch axes. MatMul validates
         // their broadcast compatibility at runtime; do not freeze a grid dimension.
-        res = std::make_shared<ov::op::v0::MatMul>(A, B, false, transpose_b);
+        res = make_matmul(A, B);
         res = restore_projection(res);
         return rename_outputs_with_suffix({res}, context.get_name());
     }
@@ -121,7 +136,7 @@ OutputVector translate_mulmat(const NodeContext& context) {
         A = Z;
     }
 
-    res = std::make_shared<ov::op::v0::MatMul>(A, B, false, transpose_b);
+    res = make_matmul(A, B);
     res = restore_projection(res);
 
     return rename_outputs_with_suffix({std::move(res)}, context.get_name());

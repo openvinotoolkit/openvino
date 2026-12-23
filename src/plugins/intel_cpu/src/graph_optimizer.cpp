@@ -28,6 +28,9 @@
 #    include "cpu/x64/cpu_isa_traits.hpp"
 #    include "onednn/dnnl.h"
 #endif
+#if defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#endif
 
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
@@ -50,6 +53,9 @@
 #include "nodes/reshape.h"
 #include "nodes/rnn.h"
 #include "nodes/scaled_attn.h"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "nodes/sparse_sdpa.h"
+#endif
 #include "nodes/transpose.h"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
@@ -63,6 +69,10 @@
 #include "utils/cpu_utils.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
+
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/common/common_utils.hpp"
+#endif
 
 // WA for xbyak.h
 #ifdef _WIN32
@@ -233,6 +243,12 @@ void GraphOptimizer::ApplyCommonGraphOptimizations(Graph& graph) {
     MatchSdpaKvCache(graph);
     graph.RemoveDroppedNodes();
 
+#if defined(OPENVINO_ARCH_X86_64)
+    OV_ITT_SCOPE_NEXT(FIRST_INFERENCE, taskChain, "MatchSparseSdpaKvCache");
+    MatchSparseSdpaKvCache(graph);
+    graph.RemoveDroppedNodes();
+#endif
+
     OV_ITT_SCOPE_NEXT(FIRST_INFERENCE, taskChain, "DropRedundantMemoryOutput");
     DropRedundantMemoryOutput(graph);
     graph.RemoveDroppedNodes();
@@ -278,6 +294,10 @@ void GraphOptimizer::FuseConvMatmulFCDeconvAndDQScales(Graph& graph) {
         }
 #endif
         if (!scaleNode->isConstant()) {
+            return false;
+        }
+        // DQ scales apply to every consumer of the parent's output, so the Multiply must be the only one
+        if (parentNode->getChildEdges().size() != 1) {
             return false;
         }
         // Only Fusing scales for INT8 precision.
@@ -852,7 +872,8 @@ void GraphOptimizer::MergeConvertAndEltwise(Graph& graph) {
             graph.CreateEdge(parent, child, inNum, outNum);
         }
 
-        childNode->setOriginalInputPrecisionAtPort(0, parentNode->getOriginalInputPrecisionAtPort(0));
+        childNode->setOriginalInputPrecisionAtPort(edge->getOutputNum(),
+                                                   parentNode->getOriginalInputPrecisionAtPort(0));
         childNode->addOriginalLayer(parentNode->getOriginalLayers());
         graph.DropNode(parentNode);
     }
@@ -935,12 +956,121 @@ void GraphOptimizer::FuseFCAndTransposeOnWeights(Graph& graph) {
 }
 
 void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
-    const auto& graphNodes = graph.GetNodes();
-// zero points fusing is skipped on ARM platforms because oneDNN is not involved into int8 convolution inference
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
-    return;
+    FuseConvolutionAndZeroPointsARM(graph);
+#elif defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+    FuseConvolutionAndZeroPointsX64(graph);
 #endif
+}
 
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+namespace {
+
+bool supportsArm64Int8ZeroPointFusion([[maybe_unused]] const std::shared_ptr<Convolution>& conv,
+                                      [[maybe_unused]] const NodePtr& dataParent) {
+#    if defined(OPENVINO_ARCH_ARM64)
+    if (conv->getAlgorithm() != Algorithm::ConvolutionCommon || conv->isDynamicNode() ||
+        conv->getParentEdges().size() != 2) {
+        return false;
+    }
+    return aarch64::Int8ConvolutionExecutor::supportsZeroPointFusion(
+        dataParent->getOriginalInputPrecisionAtPort(0),
+        dataParent->getOriginalOutputPrecisionAtPort(0),
+        conv->getOriginalInputPrecisionAtPort(1),
+        conv->getParentEdgeAt(1)->getParent()->isConstant(),
+        conv->getOriginalOutputPrecisionAtPort(0),
+        conv->getInputShapeAtPort(0).getStaticDims(),
+        conv->getInputShapeAtPort(1).getStaticDims(),
+        conv->getOutputShapeAtPort(0).getStaticDims(),
+        conv->getStride(),
+        conv->getDilation(),
+        conv->getPaddingL(),
+        conv->getPaddingR());
+#    else
+    return false;
+#    endif
+}
+
+}  // namespace
+
+void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
+    const auto& graphNodes = graph.GetNodes();
+    const auto supportsAcl = [](const NodePtr& conv, const NodePtr& dataParent) {
+        // compare precision of Fakequantize output and real activation output to prevent u8->i8 case
+        // current ACL has no low-precision with f32 output (ACLConvolutionExecutor::supports has isQuantizedI8DstF32
+        // but no u8 equivalent)
+        NodePtr current = conv;
+        for (int hop = 0; hop < 3; hop++) {
+            if (current->getChildEdges().size() != 1) {
+                break;
+            }
+            current = current->getChildEdgeAt(0)->getChild();
+            if (current->getType() == Type::FakeQuantize) {
+                if (current->getOriginalOutputPrecisionAtPort(0) != dataParent->getOriginalInputPrecisionAtPort(0)) {
+                    return false;
+                }
+                // Convolution::canFuse does not fuse a FakeQuantize whose output scale/shift cannot be folded into an
+                // ACL int8 destination, so the u8 convolution would not run on ACL and the zero point would be dropped.
+                const auto* fq = dynamic_cast<const FakeQuantize*>(current.get());
+                return fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
+            }
+        }
+        return false;
+    };
+
+    // Only the ACL and native ARM64 INT8 executors apply the scalar input zero point (and only for 4D non-grouped
+    // convolutions), so fusing into other convolutions would silently drop it.
+    for (const auto& node : graphNodes) {
+        const auto conv = std::dynamic_pointer_cast<Convolution>(node);
+        if (!conv || conv->getGroupNum() != 1 || conv->getInputShapeAtPort(0).getRank() != 4) {
+            continue;
+        }
+
+        CPU_GRAPH_OPTIMIZER_SCOPE(FuseConvolutionAndZeroPoints_ConvNode);
+        const auto dataParent = conv->getParentEdgeAt(0)->getParent();
+        if (dataParent->getType() != Type::Eltwise || dataParent->getAlgorithm() != Algorithm::EltwiseSubtract ||
+            !dataParent->getFusedWith().empty() || dataParent->getParentEdges().size() != 2 ||
+            dataParent->getChildEdges().size() != 1 ||
+            dataParent->getInputShapeAtPort(0) != dataParent->getOutputShapeAtPort(0)) {
+            continue;
+        }
+
+        const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
+        const bool supportsNativeArm64 =
+            conv->memoryFormatFilter.empty() && supportsArm64Int8ZeroPointFusion(conv, dataParent);
+        if (!supportsNativeArm64 && !supportsAcl(conv, dataParent)) {
+            continue;
+        }
+
+        const auto zpEdge = dataParent->getParentEdgeAt(1);
+        const auto zpNode = std::dynamic_pointer_cast<node::Input>(zpEdge->getParent());
+        if (!zpNode || !zpNode->isConstant() || zpNode->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
+            continue;
+        }
+        const auto memory = zpNode->getMemoryPtr();
+        OPENVINO_ASSERT(memory && memory->getData(), "zero point blob not allocated");
+        const auto count = dataParent->getInputShapeAtPort(1).getElementsCount();
+        const auto* zeroPoints = static_cast<const uint8_t*>(memory->getData());
+        if (count == 0 || !std::all_of(zeroPoints, zeroPoints + count, [zeroPoints](uint8_t zp) {
+                return zp == zeroPoints[0];
+            })) {
+            continue;
+        }
+
+        DEBUG_LOG("[GraphOptimizer(ARM)]:Eltwise Subtract Node ##",
+                  dataParent->getName(),
+                  " is optimized as zeropoint of Conv ##",
+                  conv->getName());
+        conv->initializeArmInputZeroPoint(zeroPoints[0]);
+        conv->setOriginalInputPrecisionAtPort(0, activationPrecision);
+        conv->addOriginalLayer(dataParent->getOriginalLayers());
+        graph.RemoveEdge(zpEdge);
+        graph.DropNode(dataParent);
+    }
+}
+#elif defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+void GraphOptimizer::FuseConvolutionAndZeroPointsX64(Graph& graph) {
+    const auto& graphNodes = graph.GetNodes();
     auto isSuitableConvNode = [](const NodePtr& node) {
         bool retVal = false;
         if (node->getType() == Type::Convolution) {
@@ -1118,6 +1248,7 @@ void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
         }
     }
 }
+#endif
 
 void GraphOptimizer::FuseFullyConnectedAndSimpleOperation(Graph& graph) {
     const auto& graphNodes = graph.GetNodes();
@@ -1415,6 +1546,15 @@ void GraphOptimizer::FuseConvolutionAndSimpleOperationThroughMaxPool(Graph& grap
         }
 #endif
 
+#if defined(OPENVINO_ARCH_ARM64)
+        if (const auto conv = std::dynamic_pointer_cast<Convolution>(parentNode);
+            conv && aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(conv->getOriginalInputPrecisionAtPort(0),
+                                                                              conv->getInputZeroPointsType())) {
+            parent++;
+            continue;
+        }
+#endif
+
         if (!DnnlExtensionUtils::isUnarySupportedAsPostOp(fuseCandidate->getAlgorithm())) {
             parent++;
             continue;
@@ -1491,10 +1631,6 @@ void GraphOptimizer::FusePoolingAndFakeQuantize(Graph& graph) {
         return false;
     };
 
-    auto isSuitableChildNode = [](const NodePtr& node) {
-        return node->getType() == Type::FakeQuantize && node->getAlgorithm() != Algorithm::FQBinarization;
-    };
-
     for (const auto& parent : graphNodes) {
         if (!isSuitableParentNode(parent)) {
             continue;
@@ -1503,7 +1639,7 @@ void GraphOptimizer::FusePoolingAndFakeQuantize(Graph& graph) {
         CPU_GRAPH_OPTIMIZER_SCOPE(FusePoolingAndFakeQuantize_ParentNode);
 
         auto child = parent->getChildEdgeAt(0)->getChild();
-        if (!isSuitableChildNode(child)) {
+        if (!parent->canFuse(child)) {
             continue;
         }
 
@@ -3162,128 +3298,149 @@ void GraphOptimizer::RemoveConvertMemoryOutput(Graph& graph) {
     }
 }
 
+namespace {
+
+// The attention node (NodeT, of the type nodeType) that owns the KV cache state of the MemoryInput `node`, if `node` is
+// a plain one of such a state: its only consumers are one attention node and ShapeOf nodes, and the attention node
+// feeds the MemoryOutput of the state. nullptr for any other node, and for a MemoryInput already replaced by a
+// MemInputT.
+template <typename NodeT, typename MemInputT>
+std::shared_ptr<NodeT> findKVCacheConsumer(const NodePtr& node, Type nodeType) {
+    if (Type::MemoryInput != node->getType()) {
+        return nullptr;
+    }
+    NodePtr childAttn = nullptr;
+    for (auto&& item : node->getChildEdgesAtPort(0)) {
+        auto childNode = item->getChild();
+        if (none_of(childNode->getType(), nodeType, Type::ShapeOf)) {
+            return nullptr;
+        }
+        if (nodeType == childNode->getType()) {
+            if (childAttn && childAttn != childNode) {
+                // only one child attention node supported
+                return nullptr;
+            }
+            childAttn = childNode;
+        }
+    }
+    if (!childAttn) {
+        return nullptr;
+    }
+    auto attn = std::dynamic_pointer_cast<NodeT>(childAttn);
+    OPENVINO_ASSERT(attn, "Couldn't cast node ", childAttn->getName(), " to the attention node type");
+
+    auto memInputNode = std::dynamic_pointer_cast<node::MemoryInputBase>(node);
+    OPENVINO_ASSERT(memInputNode, "MemoryInput node ", node->getName(), " has unexpected dynamic type");
+    auto& memOutputNode = memInputNode->getOutputNode();
+    if (memOutputNode.getParentEdgeAt(0)->getParent() != childAttn) {
+        return nullptr;
+    }
+    // Node is already modified
+    if (std::dynamic_pointer_cast<MemInputT>(node)) {
+        return nullptr;
+    }
+    return attn;
+}
+
+// Replaces the MemoryInput / MemoryOutput pair of a KV cache state of the attention node `attn` (the MemoryInput is
+// `node`) with a MemInputT / MemoryOutputStub pair, so the attention node owns the KV cache.
+template <typename MemInputT, typename NodeT>
+void replaceKVCacheMemInput(Graph& graph, const NodePtr& node, const std::shared_ptr<NodeT>& attn) {
+    auto memInputNode = std::dynamic_pointer_cast<node::MemoryInputBase>(node);
+    OPENVINO_ASSERT(memInputNode, "MemoryInput node ", node->getName(), " has unexpected dynamic type");
+
+    std::optional<std::vector<Shape>> inputShapes;
+    std::optional<std::vector<ov::element::Type>> inputPrcs;
+    if (!node->getParentEdges().empty()) {
+        inputShapes = std::optional<std::vector<Shape>>(std::vector<Shape>{});
+        inputPrcs = std::optional<std::vector<ov::element::Type>>(std::vector<ov::element::Type>{});
+
+        auto& input_shape_vec = *inputShapes;
+        auto& input_prc_vec = *inputPrcs;
+
+        for (size_t j = 0; j < node->getParentEdges().size(); j++) {
+            input_shape_vec.push_back(node->getInputShapeAtPort(j));
+            input_prc_vec.push_back(node->getOriginalInputPrecisionAtPort(j));
+        }
+    }
+
+    // capture reference to the original mem output before graph transformations
+    auto& memOutput = memInputNode->getOutputNode();
+
+    auto memInputAttn = std::make_shared<MemInputT>(memInputNode->getId(),
+                                                    memInputNode->getName(),
+                                                    memInputNode->getTypeStr(),
+                                                    memInputNode->getOutputShapeAtPort(0),
+                                                    memInputNode->getOriginalOutputPrecisionAtPort(0),
+                                                    graph.getGraphContext(),
+                                                    inputShapes,
+                                                    inputPrcs,
+                                                    attn);
+
+    if (!memInputNode->getParentEdges().empty()) {
+        auto parentEdge = memInputNode->getParentEdgeAt(0);
+        auto parent = parentEdge->getParent();
+        const auto inputNum = parentEdge->getInputNum();
+        graph.RemoveEdge(parentEdge);
+        graph.CreateEdge(parent, memInputAttn, inputNum, 0);
+    }
+
+    for (auto&& edge : memInputNode->getChildEdgesAtPort(0)) {
+        auto child = edge->getChild();
+        const auto outputNum = edge->getOutputNum();
+        graph.RemoveEdge(edge);
+        graph.CreateEdge(memInputAttn, child, 0, outputNum);
+    }
+
+    // create a stub memory output
+    auto memOutputStub = std::make_shared<MemoryOutputStub>(memOutput.getId(),
+                                                            memOutput.getName(),
+                                                            memOutput.getTypeStr(),
+                                                            memOutput.getInputShapeAtPort(0),
+                                                            memOutput.getOriginalInputPrecisionAtPort(0),
+                                                            graph.getGraphContext());
+
+    auto memOutputEdge = memOutput.getParentEdgeAt(0);
+    const auto inputNum = memOutputEdge->getInputNum();
+    graph.RemoveEdge(memOutputEdge);
+    graph.CreateEdge(attn, memOutputStub, inputNum, 0);
+
+    graph.AddNode(memInputAttn);
+    graph.AddNode(memOutputStub);
+}
+
+}  // namespace
+
+// The scope of each wrapper below is its own (not in the shared templates above): the scopes are told apart by name.
 void GraphOptimizer::MatchSdpaKvCache(Graph& graph) {
-    const auto& graphNodes = graph.GetNodes();
-
-    auto isSuitableMemInput = [](const NodePtr& node) -> bool {
-        if (Type::MemoryInput != node->getType()) {
-            return false;
-        }
-        NodePtr childSdpa = nullptr;
-        auto&& childEdges = node->getChildEdgesAtPort(0);
-        for (auto&& item : childEdges) {
-            auto childNode = item->getChild();
-            if (none_of(childNode->getType(), Type::ScaledDotProductAttention, Type::ShapeOf)) {
-                return false;
-            }
-
-            if (Type::ScaledDotProductAttention == childNode->getType()) {
-                if (childSdpa && childSdpa != childNode) {
-                    // only one child SDPA supported
-                    return false;
-                }
-                childSdpa = childNode;
-            }
-        }
-
-        CPU_GRAPH_OPTIMIZER_SCOPE(MatchSdpaKvCache_isSuitableMemInput);
-
-        auto memInputNode = std::dynamic_pointer_cast<node::MemoryInputBase>(node);
-        OPENVINO_ASSERT(memInputNode, "MemoryInput node ", node->getName(), " has unexpected dynamic type");
-        auto& memOutputNode = memInputNode->getOutputNode();
-        auto memOutputParent = memOutputNode.getParentEdgeAt(0)->getParent();
-        return memOutputParent == childSdpa;
-    };
-
-    for (size_t i = 0; i < graphNodes.size(); i++) {
-        auto node = graphNodes[i];
-        if (!isSuitableMemInput(node)) {
+    const auto& nodes = graph.GetNodes();
+    for (size_t i = 0; i < nodes.size(); i++) {  // AddNode appends: an index loop and a copy of the node
+        const auto node = nodes[i];
+        const auto sdpa =
+            findKVCacheConsumer<ScaledDotProductAttention, MemoryInputSDPA>(node, Type::ScaledDotProductAttention);
+        if (!sdpa) {
             continue;
         }
-
         CPU_GRAPH_OPTIMIZER_SCOPE(MatchSdpaKvCache_Node);
-
-        // Node is already modified
-        if (auto sdpaMemInput = std::dynamic_pointer_cast<node::MemoryInputSDPA>(node)) {
-            continue;
-        }
-
-        auto memInputNode = std::dynamic_pointer_cast<node::MemoryInputBase>(node);
-        OPENVINO_ASSERT(memInputNode, "MemoryInput node ", node->getName(), " has unexpected dynamic type");
-
-        std::optional<std::vector<Shape>> inputShapes;
-        std::optional<std::vector<ov::element::Type>> inputPrcs;
-        if (!node->getParentEdges().empty()) {
-            inputShapes = std::optional<std::vector<Shape>>(std::vector<Shape>{});
-            inputPrcs = std::optional<std::vector<ov::element::Type>>(std::vector<ov::element::Type>{});
-
-            auto& input_shape_vec = *inputShapes;
-            auto& input_prc_vec = *inputPrcs;
-
-            for (size_t i = 0; i < node->getParentEdges().size(); i++) {
-                input_shape_vec.push_back(node->getInputShapeAtPort(i));
-                input_prc_vec.push_back(node->getOriginalInputPrecisionAtPort(i));
-            }
-        }
-
-        // search for SDPA
-        std::shared_ptr<ScaledDotProductAttention> sdpa;
-        for (auto&& edge : node->getChildEdgesAtPort(0)) {
-            auto child = edge->getChild();
-            if (Type::ScaledDotProductAttention == child->getType()) {
-                sdpa = std::dynamic_pointer_cast<ScaledDotProductAttention>(child);
-                if (sdpa) {
-                    break;
-                }
-                OPENVINO_THROW("Couldn't cast node", child->getName(), " to ScaledDotProductAttention type");
-            }
-        }
-
-        // capture reference to the original mem output before graph transformations
-        auto& memOutput = memInputNode->getOutputNode();
-
-        auto memInputSdpa = std::make_shared<MemoryInputSDPA>(memInputNode->getId(),
-                                                              memInputNode->getName(),
-                                                              memInputNode->getTypeStr(),
-                                                              memInputNode->getOutputShapeAtPort(0),
-                                                              memInputNode->getOriginalOutputPrecisionAtPort(0),
-                                                              graph.getGraphContext(),
-                                                              inputShapes,
-                                                              inputPrcs,
-                                                              sdpa);
-
-        if (!memInputNode->getParentEdges().empty()) {
-            auto parentEdge = memInputNode->getParentEdgeAt(0);
-            auto parent = parentEdge->getParent();
-            const auto inputNum = parentEdge->getInputNum();
-            graph.RemoveEdge(parentEdge);
-            graph.CreateEdge(parent, memInputSdpa, inputNum, 0);
-        }
-
-        for (auto&& edge : memInputNode->getChildEdgesAtPort(0)) {
-            auto child = edge->getChild();
-            const auto outputNum = edge->getOutputNum();
-            graph.RemoveEdge(edge);
-            graph.CreateEdge(memInputSdpa, child, 0, outputNum);
-        }
-
-        // create a stub memory output
-        auto memOutputStub = std::make_shared<MemoryOutputStub>(memOutput.getId(),
-                                                                memOutput.getName(),
-                                                                memOutput.getTypeStr(),
-                                                                memOutput.getInputShapeAtPort(0),
-                                                                memOutput.getOriginalInputPrecisionAtPort(0),
-                                                                graph.getGraphContext());
-
-        auto memOutputEdge = memOutput.getParentEdgeAt(0);
-        const auto inputNum = memOutputEdge->getInputNum();
-        graph.RemoveEdge(memOutputEdge);
-        graph.CreateEdge(sdpa, memOutputStub, inputNum, 0);
-
-        graph.AddNode(memInputSdpa);
-        graph.AddNode(memOutputStub);
+        replaceKVCacheMemInput<MemoryInputSDPA>(graph, node, sdpa);
     }
 }
+
+#if defined(OPENVINO_ARCH_X86_64)
+void GraphOptimizer::MatchSparseSdpaKvCache(Graph& graph) {
+    const auto& nodes = graph.GetNodes();
+    for (size_t i = 0; i < nodes.size(); i++) {  // AddNode appends: an index loop and a copy of the node
+        const auto node = nodes[i];
+        const auto sparse = findKVCacheConsumer<node::SparseSDPA, MemoryInputSparseSDPA>(node, Type::SparseSDPA);
+        // only the SparseAttentionWithKVCache form owns KV cache states
+        if (!sparse || !sparse->isStateful()) {
+            continue;
+        }
+        CPU_GRAPH_OPTIMIZER_SCOPE(MatchSparseSdpaKvCache_Node);
+        replaceKVCacheMemInput<MemoryInputSparseSDPA>(graph, node, sparse);
+    }
+}
+#endif
 
 void GraphOptimizer::DropRedundantMemoryOutput(Graph& graph) {
     // When we have a MemoryInput->MemoryOutput pair, that means that the state is immediately populated with the init

@@ -77,6 +77,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/experimental_detectron_topkrois.cpp
     ${CMAKE_CURRENT_LIST_DIR}/extract_image_patches.cpp
     ${CMAKE_CURRENT_LIST_DIR}/eye.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/fake_convert.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fake_quantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/floor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/floor_mod.cpp
@@ -98,6 +99,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/gru_cell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gru_sequence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hard_sigmoid.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hsigmoid.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hswish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/identity.cpp
@@ -112,6 +114,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/less.cpp
     ${CMAKE_CURRENT_LIST_DIR}/less_eq.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/linear_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/log.cpp
     ${CMAKE_CURRENT_LIST_DIR}/log_softmax.cpp
     ${CMAKE_CURRENT_LIST_DIR}/logical.cpp
@@ -132,11 +135,13 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/minimum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multinomial.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiply.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mvn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/negative.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ngram_hash_function.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nms_rotated.cpp
     ${CMAKE_CURRENT_LIST_DIR}/non_max_suppression.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nonzero.cpp
@@ -180,6 +185,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/roll.cpp
     ${CMAKE_CURRENT_LIST_DIR}/round.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scaled_dot_product_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_elements_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_update.cpp

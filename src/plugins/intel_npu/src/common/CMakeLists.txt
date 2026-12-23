@@ -5,6 +5,7 @@
 set(TARGET_NAME "openvino_npu_common")
 
 set(SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/command_queue_params.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/compiler_adapter_factory.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/option_support_cache.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/device_helpers.hpp
@@ -14,12 +15,10 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/iprofiling_decoder.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/iparser.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/itt.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/network_metadata.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/npu.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/common/parser_factory.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/device_helpers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/igraph.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/network_metadata.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/npu.cpp
 )
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCES})

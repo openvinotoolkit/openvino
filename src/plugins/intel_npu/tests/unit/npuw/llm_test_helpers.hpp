@@ -43,9 +43,13 @@ inline Config make_test_model_config() {
     return cfg;
 }
 
-inline std::shared_ptr<ov::Model> build_llm_test_model() {
+inline std::shared_ptr<ov::Model> build_llm_test_model(const LLMConfig& cfg) {
     ModelBuilder mb;
-    return mb.build_llm(make_test_model_config());
+    return mb.build_llm(cfg);
+}
+
+inline std::shared_ptr<ov::Model> build_llm_test_model() {
+    return build_llm_test_model(make_test_model_config());
 }
 
 /// Phi-style LongRoPE LLM: the RoPE inverse frequencies are picked from
@@ -59,6 +63,19 @@ inline std::shared_ptr<ov::Model> build_longrope_llm_test_model(int64_t context_
         cfg.longrope.inv_freq_long.push_back(0.6f / std::pow(3.4f, static_cast<float>(i)));
     }
     cfg.longrope.context_limit = context_limit;
+    ModelBuilder mb;
+    return mb.build_llm(cfg);
+}
+
+/// Build an LLM test model with no position_ids input, mirroring models with NoPE 
+/// such as granite-4.0-h-micro. An identity RoPE leaves setup_position_ids with
+/// no RoPE Range pattern, so the builder creates no position_ids Parameter and
+/// AddPositionIdsParam stays a no-op during compilation.
+inline std::shared_ptr<ov::Model> build_llm_test_model_without_position_ids() {
+    auto cfg = make_test_model_config();
+    cfg.rope = [](const ov::Output<ov::Node>& x, const std::string&) {
+        return x;
+    };
     ModelBuilder mb;
     return mb.build_llm(cfg);
 }
@@ -278,9 +295,9 @@ inline std::shared_ptr<ov::Model> build_gemma4_moe_llm_test_model() {
 /// StatefulToStateless (which LLMCompiledModel always runs), so this builds on the same
 /// base topology as the other test models and appends the probe input via a dedicated
 /// Add + Result, matching how build_gemma4_moe_llm_test_model appends its dangling PLE.
-inline std::shared_ptr<ov::Model> build_per_layer_inputs_probe_model() {
+inline std::shared_ptr<ov::Model> build_per_layer_inputs_probe_model(const LLMConfig& cfg = make_test_model_config()) {
     ModelBuilder mb;
-    auto model = mb.build_llm(make_test_model_config());
+    auto model = mb.build_llm(cfg);
 
     auto per_layer_inputs = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, -1, -1});
     per_layer_inputs->output(0).set_names({"per_layer_inputs"});

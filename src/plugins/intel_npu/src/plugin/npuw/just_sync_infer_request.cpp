@@ -43,7 +43,7 @@ ov::npuw::TensorPtr ov::npuw::JustInferRequest::allocate_mem(const ov::element::
 }
 
 bool ov::npuw::JustInferRequest::is_gather_closure(size_t idx, size_t cidx) {
-    return m_npuw_model->is_gather_closure(idx, cidx);
+    return m_npuw_model->is_host_write_gather_closure(idx, cidx);
 }
 
 bool ov::npuw::JustInferRequest::unpack_required(size_t idx, size_t cidx) {
@@ -76,7 +76,7 @@ bool ov::npuw::JustInferRequest::is_subrequest_pipelined(size_t idx) const {
     return is_pipelined(idx);
 }
 
-std::size_t ov::npuw::JustInferRequest::history_size() const {
+int64_t ov::npuw::JustInferRequest::history_size() const {
     return get_history_size();
 }
 

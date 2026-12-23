@@ -41,6 +41,11 @@ bool ProfilingPool::create() {
         return false;
     }
 
+    // A driver without the profiling extension has no profiling, which the caller reports as unavailable
+    if (_init_structs->getProfilingDdiTable().version() < ZE_PROFILING_DATA_EXT_VERSION_1_0) {
+        return false;
+    }
+
     auto ret = _init_structs->getProfilingDdiTable().pfnProfilingPoolCreate(
         static_cast<ze_graph_handle_t>(_graph->get_handle()),
         _profiling_count,
@@ -148,7 +153,7 @@ NpuInferStatistics NpuInferProfiling::getNpuInferStatistics() const {
     if (stat_cnt != 0 && _loglevel >= ov::log::Level::WARNING) {
         /// Populate npuinferstatistics vector
         for (unsigned i = 0; i < stat_cnt; i++) {
-            ov::ProfilingInfo info;
+            ov::ProfilingInfo info{};
 
             info.status = ov::ProfilingInfo::Status::EXECUTED;
             info.real_time = std::chrono::microseconds(convertCCtoUS(_npu_infer_duration_log[i]));

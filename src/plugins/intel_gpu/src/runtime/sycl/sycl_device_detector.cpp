@@ -27,6 +27,17 @@ bool does_device_match_config(const ::sycl::device& device) {
         return false;
     }
 
+#if defined(OV_GPU_VENDOR_NVIDIA)
+    // The plugin is built for NVIDIA GPUs through the CUDA backend only, so skip GPUs of other vendors
+    // (e.g. an Intel iGPU next to an NVIDIA dGPU) and NVIDIA GPUs exposed through other backends
+    // (e.g. OpenCL), which cannot run the CUDA device images of this build: otherwise they would be
+    // listed and could even become the default "GPU" device
+    if (device.get_info<::sycl::info::device::vendor_id>() != cldnn::NVIDIA_VENDOR_ID ||
+        device.get_backend() != ::sycl::backend::ext_oneapi_cuda) {
+        return false;
+    }
+#endif
+
     return true;
 }
 }  // namespace
@@ -89,7 +100,9 @@ std::map<std::string, device::ptr> sycl_device_detector::get_available_devices(v
         auto root_device = std::dynamic_pointer_cast<sycl_device>(dptr);
         OPENVINO_ASSERT(root_device != nullptr, "[GPU] Invalid device type created in sycl_device_detector");
 
-        auto sub_devices = getSubDevices(root_device->get_device());
+        // A sub-device is created in a SYCL context of its own, so it can't belong to a user context. Don't partition the
+        // device of a user context at all.
+        auto sub_devices = user_context == nullptr ? getSubDevices(root_device->get_device()) : std::vector<::sycl::device>{};
         if (!sub_devices.empty()) {
             uint32_t sub_idx = 0;
             for (auto& sub_device : sub_devices) {
