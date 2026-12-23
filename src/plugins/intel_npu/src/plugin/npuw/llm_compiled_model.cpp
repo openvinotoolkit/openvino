@@ -645,9 +645,9 @@ std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_gener
     // The largest variant has no bigger one to switch to. ReshapeToStatic leaves
     // (kv_size - max_generation_token_len) slots for past, while a step writes the whole candidate
     // batch into past before the acceptance is known, starting from up to (total_size - 1) stored
-    // tokens. Padding by 2 * max_generation_token_len covers that and keeps kv_size and past 8-aligned.
+    // tokens. Padding by 2 * max_generation_token_len - 1 covers that and keeps kv_size 8-aligned.
     if (max_generation_token_len > 1) {
-        m_kvcache_sizes.back() += 2 * max_generation_token_len;
+        m_kvcache_sizes.back() += (2 * max_generation_token_len - 1);
     }
 
     // Create generate model variants

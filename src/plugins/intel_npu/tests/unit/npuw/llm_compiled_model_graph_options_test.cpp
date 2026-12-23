@@ -217,9 +217,9 @@ TEST_F(LLMCompiledModelGraphOptionsTest, PromptResponseAndGenerationLengthsDrive
     EXPECT_EQ(prefill_mask->get_shape(), (ov::Shape{1, 128}));
     EXPECT_EQ(generate_ids->get_shape(), (ov::Shape{1, 8}));
     // total_size = 128 + 64 = 192. With max_generation_token_len(8) > 1, the (only, hence
-    // largest) generate variant's physical kv_size is padded by 2*8, so that past holds
-    // total_size - 1 + 8 tokens plus one slot of alignment slack: physical size = 192 + 2*8 = 208.
-    EXPECT_EQ(generate_mask->get_shape(), (ov::Shape{1, 208}));
+    // largest) generate variant's physical kv_size is padded by 2*8-1, so that past holds
+    // total_size - 1 + 8 tokens plus one slot of alignment slack: physical size = 192 + 2*8-1 = 207.
+    EXPECT_EQ(generate_mask->get_shape(), (ov::Shape{1, 207}));
 }
 
 TEST_F(LLMCompiledModelGraphOptionsTest, DynamicChunkPrefillKeepsPastKvInputsAndExportsPresentKvOutputs) {

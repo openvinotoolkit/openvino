@@ -863,7 +863,12 @@ std::shared_ptr<ov::IAsyncInferRequest> ov::npuw::LLMInferRequest::select_genera
     const size_t num_variants = std::min(kvcache_sizes.size(), m_generate_requests.size());
     // Find the smallest variant that can accommodate the expected token count
     for (size_t i = 0; i < num_variants; ++i) {
-        if (expected_total_tokens <= kvcache_sizes[i]) {
+        // A variant also needs its physical past buffer (kv_size - max_generation_token_len) to hold
+        // the prompt alone, or the very first generate step has no room to run: it can't switch to a
+        // larger variant yet (m_generate_initialized is still false at that point).
+        const int64_t physical_capacity =
+            static_cast<int64_t>(kvcache_sizes[i]) - static_cast<int64_t>(kvcache_desc.max_generation_token_len);
+        if (expected_total_tokens <= kvcache_sizes[i] && prompt_length <= physical_capacity) {
             LOG_DEBUG("Selected generate request " << (i + 1) << "/" << kvcache_sizes.size() << " with size "
                                                    << kvcache_sizes[i] << " for prompt_length=" << prompt_length
                                                    << " (expected_total=" << expected_total_tokens << " tokens)");

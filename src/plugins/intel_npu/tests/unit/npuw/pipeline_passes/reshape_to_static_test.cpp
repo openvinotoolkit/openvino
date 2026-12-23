@@ -139,10 +139,10 @@ TEST_F(ReshapeToStaticPassTest, GenerateModelKVCacheShapeReflectsKVCacheSize) {
 // When NPUW_LLM_MAX_GENERATION_TOKEN_LEN=8:
 //   * input_ids in the generate model has shape {1, 8}
 //   * the largest (and here, only) variant's physical kv_size is padded by
-//     2 * max_generation_token_len (see create_generate_model_variants()), so that past holds
+//     2 * max_generation_token_len - 1 (see create_generate_model_variants()), so that past holds
 //     total_size - 1 + max_generation_token_len tokens plus one slot of alignment slack:
-//     physical kvcache_size = 192 + 2*8 = 208.
-//   * past_key_values seq dim = physical kvcache_size(208) - input_size(8) = 200
+//     physical kvcache_size = 192 + 2*8-1 = 207.
+//   * past_key_values seq dim = physical kvcache_size(207) - input_size(8) = 199
 TEST_F(ReshapeToStaticPassTest, MaxGenerationTokenLenDrivesGenerateInputShape) {
     RecordingFactory recorder;
     std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
@@ -151,7 +151,7 @@ TEST_F(ReshapeToStaticPassTest, MaxGenerationTokenLenDrivesGenerateInputShape) {
     ASSERT_NE(compiled, nullptr);
 
     // MAX_PROMPT_LEN=128, MIN_RESPONSE_LEN=64 from base_props -> total_size=192,
-    // physical kvcache_size (last variant, padded) = 192 + 2*8 = 208
+    // physical kvcache_size (last variant, padded) = 192 + 2*8-1 = 207
     const auto& generate = require_sub_model_containing(recorder, "_kv");
 
     EXPECT_TRUE(all_inputs_static(generate.model))
@@ -165,15 +165,15 @@ TEST_F(ReshapeToStaticPassTest, MaxGenerationTokenLenDrivesGenerateInputShape) {
     // attention_mask spans the full (padded) physical kvcache window
     const auto mask_shape = input_shape(generate.model, "attention_mask");
     ASSERT_TRUE(mask_shape.has_value()) << "attention_mask not found in generate model";
-    EXPECT_EQ(*mask_shape, (ov::Shape{1, 208}));
+    EXPECT_EQ(*mask_shape, (ov::Shape{1, 207}));
 
-    // past_key_values seq dim = 208 - 8 = 200 (== total_size + max_generation_token_len)
+    // past_key_values seq dim = 207 - 8 = 199 (== total_size + max_generation_token_len - 1)
     const auto kv_shape = input_shape(generate.model, "past_key_values");
     ASSERT_TRUE(kv_shape.has_value()) << "past_key_values not found in generate model";
     ASSERT_EQ(kv_shape->size(), 4u);
     EXPECT_EQ((*kv_shape)[0], 1u);    // batch
     EXPECT_EQ((*kv_shape)[1], 4u);    // num_kv_heads
-    EXPECT_EQ((*kv_shape)[2], 200u);  // physical kvcache_size(208) - input_size(8)
+    EXPECT_EQ((*kv_shape)[2], 199u);  // physical kvcache_size(207) - input_size(8)
     EXPECT_EQ((*kv_shape)[3], 16u);   // head_dim
 }
 

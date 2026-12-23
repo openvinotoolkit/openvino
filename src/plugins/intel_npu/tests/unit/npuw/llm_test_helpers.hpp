@@ -67,6 +67,17 @@ inline std::shared_ptr<ov::Model> build_longrope_llm_test_model(int64_t context_
     return mb.build_llm(cfg);
 }
 
+/// Build an LLM test model shaped like an Eagle3 Target model: a `last_hidden_state`
+/// output alongside logits, with no `hidden_states` input. Matches Eagle3Extension's
+/// Target-role detection (has_hidden_states_input=false, has_last_hidden_state_output=true).
+inline std::shared_ptr<ov::Model> build_eagle3_target_test_model() {
+    auto cfg = make_test_model_config();
+    cfg.add_hidden_states_output = true;
+    cfg.hidden_states_output_name = "last_hidden_state";
+    ModelBuilder mb;
+    return mb.build_llm(cfg);
+}
+
 /// Build an LLM test model with no position_ids input, mirroring models with NoPE 
 /// such as granite-4.0-h-micro. An identity RoPE leaves setup_position_ids with
 /// no RoPE Range pattern, so the builder creates no position_ids Parameter and

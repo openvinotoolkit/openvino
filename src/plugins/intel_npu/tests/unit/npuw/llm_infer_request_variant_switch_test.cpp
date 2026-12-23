@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -262,6 +263,7 @@ struct LLMVariantSwitchTestAccess {
 
 namespace {
 
+using ov::test::npuw::build_eagle3_target_test_model;
 using ov::test::npuw::build_llm_test_model;
 using ov::test::npuw::LLMVariantSwitchTestAccess;
 using ov::test::npuw::NullPlugin;
@@ -406,6 +408,19 @@ protected:
         auto props = base_props();
         merge_props(props, extra_props);
         return std::make_shared<ov::npuw::LLMCompiledModel>(build_llm_test_model(),
+                                                            m_plugin,
+                                                            props,
+                                                            factory.make_factory());
+    }
+
+    // Eagle3 Target-shaped model (last_hidden_state output, no hidden_states input) with
+    // NPUW_EAGLE enabled, so m_eagle3_ext.is_eagle3_model() is true on the resulting request.
+    std::shared_ptr<ov::npuw::LLMCompiledModel> create_eagle3_compiled_model(const ov::AnyMap& extra_props,
+                                                                            VariantSwitchFactory& factory) const {
+        auto props = base_props();
+        props["NPUW_EAGLE"] = "TRUE";
+        merge_props(props, extra_props);
+        return std::make_shared<ov::npuw::LLMCompiledModel>(build_eagle3_target_test_model(),
                                                             m_plugin,
                                                             props,
                                                             factory.make_factory());
@@ -850,13 +865,13 @@ TEST_F(LLMInferRequestSpeculativeCapacityTest, OnlyLargestVariantIsPaddedAndCapa
     ASSERT_NE(compiled, nullptr);
 
     EXPECT_EQ(LLMVariantSwitchTestAccess::kvcache_sizes(compiled),
-              (std::vector<uint32_t>{1024u + 64u, kTotalSize + 2u * kGenLen}));
+              (std::vector<uint32_t>{1024u + 64u, kTotalSize + 2u * kGenLen - 1u}));
 
     ov::npuw::LLMInferRequest req(compiled);
     LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
     EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_capacity(req), 1024u + 64u - kGenLen);
     LLMVariantSwitchTestAccess::set_current_variant_index(req, 1u);
-    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_capacity(req), kTotalSize + kGenLen);
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_capacity(req), kTotalSize + kGenLen - 1u);
 }
 
 // With total_size - 1 tokens stored, a full candidate batch must still fit in the largest variant.
@@ -865,6 +880,10 @@ TEST_F(LLMInferRequestSpeculativeCapacityTest, LargestVariantAcceptsFullBatchAtT
     auto compiled = create_speculative_model(factory);
     ASSERT_NE(compiled, nullptr);
     ov::npuw::LLMInferRequest req(compiled);
+    // The constructor binds m_kvcache_request to the largest variant but leaves
+    // m_kvcache_variant_idx at 0; align it so this test exercises being already on the
+    // largest variant, not a switch into it.
+    LLMVariantSwitchTestAccess::set_current_variant_index(req, 1u);
 
     EXPECT_NO_THROW(run_generate(req, kTotalSize - 1u, kGenLen));
     EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 1u);
@@ -876,6 +895,9 @@ TEST_F(LLMInferRequestSpeculativeCapacityTest, LargestVariantRejectsBatchBeyondP
     auto compiled = create_speculative_model(factory);
     ASSERT_NE(compiled, nullptr);
     ov::npuw::LLMInferRequest req(compiled);
+    // Same alignment: without it, try_switch_to_larger_variant()'s "no larger variant
+    // exists" branch (next_idx >= kvcache_sizes.size()) is never actually exercised.
+    LLMVariantSwitchTestAccess::set_current_variant_index(req, 1u);
 
     EXPECT_THROW(run_generate(req, kTotalSize + 1u, kGenLen), ov::Exception);
 }
@@ -894,6 +916,112 @@ TEST_F(LLMInferRequestSpeculativeCapacityTest, SmallerVariantSwitchesWhenBatchEx
 
     ASSERT_NO_THROW(run_generate(req, capacity - kGenLen + 1u, kGenLen));
     EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 1u);
+}
+
+// Writes an Eagle3 sampling result (num_total_generated, num_accepted_tokens, accepted_token_mask)
+// into the request's Eagle3SamplingState VariableState, the same way an external pipeline does
+// via query_state(), ahead of the next infer_generate() call.
+void set_eagle3_sampling_result(ov::npuw::LLMInferRequest& req,
+                                uint32_t num_total_generated,
+                                uint32_t num_accepted_tokens,
+                                const std::vector<bool>& accepted_token_mask) {
+    ASSERT_EQ(accepted_token_mask.size(), num_total_generated);
+    ov::SoPtr<ov::IVariableState> eagle_state;
+    for (const auto& state : req.query_state()) {
+        if (state->get_name() == "npuw_eagle3_sampling_result") {
+            eagle_state = state;
+            break;
+        }
+    }
+    ASSERT_TRUE(eagle_state._ptr) << "Request must expose the Eagle3 sampling-result VariableState";
+
+    ov::Tensor tensor(ov::element::i64, ov::Shape{2u + num_total_generated});
+    auto* data = tensor.data<int64_t>();
+    data[0] = static_cast<int64_t>(num_total_generated);
+    data[1] = static_cast<int64_t>(num_accepted_tokens);
+    for (uint32_t i = 0; i < num_total_generated; ++i) {
+        data[2 + i] = accepted_token_mask[i] ? 1 : 0;
+    }
+    eagle_state->set_state(ov::get_tensor_impl(tensor));
+}
+
+// Eagle3 variant switching: a non-contiguous acceptance must be compacted in place *before* a
+// required variant switch migrates [0, num_stored_tokens) to the new variant's buffer. If the
+// ordering were reversed, the migration would copy the stale, uncompacted speculative batch.
+class LLMInferRequestEagle3SwitchTest : public LLMInferRequestVariantSwitchTest {
+protected:
+    static constexpr uint32_t kGenLen = 8u;
+
+    std::shared_ptr<ov::npuw::LLMCompiledModel> create_eagle3_speculative_model(VariantSwitchFactory& factory) const {
+        return create_eagle3_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", std::to_string(kGenLen)}},
+                                            factory);
+    }
+};
+
+TEST_F(LLMInferRequestEagle3SwitchTest, NonContiguousAcceptanceIsCompactedBeforeMigration) {
+    VariantSwitchFactory factory;
+    auto compiled = create_eagle3_speculative_model(factory);
+    ASSERT_NE(compiled, nullptr);
+    ASSERT_EQ(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 2u);
+
+    ov::npuw::LLMInferRequest req(compiled);
+    LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
+    const uint32_t capacity0 = LLMVariantSwitchTestAccess::current_variant_capacity(req);
+
+    // Previous round proposed a 3-token draft batch starting at gen_start_pos, filling
+    // the smallest variant's past right up to its capacity.
+    const uint32_t num_total_generated = 3u;
+    const uint32_t gen_start_pos = capacity0 - num_total_generated;
+
+    // Fill the 3 draft-batch slots with distinct, known byte patterns.
+    std::unordered_map<std::string, std::array<std::vector<uint8_t>, 3>> segment_bytes;
+    for (const auto& name : LLMVariantSwitchTestAccess::kvcache_past_names(req)) {
+        auto tensor = LLMVariantSwitchTestAccess::kvcache_request(req)->get_tensor(
+            LLMVariantSwitchTestAccess::kvcache_in_ports(req).at(name));
+        const auto kv_dim = LLMVariantSwitchTestAccess::kv_dim_for_name(req, name);
+        std::array<std::vector<uint8_t>, 3> seeds;
+        for (uint32_t i = 0; i < num_total_generated; ++i) {
+            auto slice = ov::npuw::util::make_tensor_slice(tensor, kv_dim, gen_start_pos + i, gen_start_pos + i + 1u);
+            fill_tensor_pattern(slice, static_cast<uint8_t>(101u + i * 37u));
+            seeds[i] = materialize_bytes(slice);
+        }
+        segment_bytes.emplace(name, std::move(seeds));
+    }
+
+    // Middle candidate (index 1) is rejected; candidates 0 and 2 are accepted (non-contiguous).
+    const std::vector<bool> accepted_mask{true, false, true};
+    const uint32_t num_accepted = 2u;
+    set_eagle3_sampling_result(req, num_total_generated, num_accepted, accepted_mask);
+
+    // The pipeline has already advanced num_stored_tokens to (gen_start_pos + num_accepted); the
+    // KV tensor itself still holds the stale, uncompacted 3-wide block until this call compacts it.
+    LLMVariantSwitchTestAccess::set_num_stored_tokens(req, gen_start_pos + num_accepted);
+
+    // This round's new draft batch (kGenLen wide) no longer fits the smallest variant once combined
+    // with the (post-compaction) stored count, forcing a switch.
+    auto input_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, kGenLen});
+    auto position_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, kGenLen});
+    std::iota(position_ids->data<int64_t>(),
+             position_ids->data<int64_t>() + kGenLen,
+             int64_t{gen_start_pos + num_accepted});
+    auto attention_mask =
+        ov::make_tensor(ov::element::i64, ov::Shape{1, gen_start_pos + num_accepted + kGenLen});
+    std::fill_n(attention_mask->data<int64_t>(), attention_mask->get_size(), int64_t{1});
+
+    ASSERT_NO_THROW(LLMVariantSwitchTestAccess::generate(req, input_ids, attention_mask, position_ids));
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 1u);
+
+    // After compaction + migration: position gen_start_pos keeps candidate 0's bytes, and
+    // candidate 2's bytes move down to gen_start_pos+1 (candidate 1's slot is gone).
+    for (const auto& name : LLMVariantSwitchTestAccess::kvcache_past_names(req)) {
+        auto dst = LLMVariantSwitchTestAccess::kvcache_request(req)->get_tensor(
+            LLMVariantSwitchTestAccess::kvcache_in_ports(req).at(name));
+        const auto kv_dim = LLMVariantSwitchTestAccess::kv_dim_for_name(req, name);
+        auto dst0 = ov::npuw::util::make_tensor_slice(dst, kv_dim, gen_start_pos, gen_start_pos + 1u);
+        auto dst1 = ov::npuw::util::make_tensor_slice(dst, kv_dim, gen_start_pos + 1u, gen_start_pos + 2u);
+        EXPECT_EQ(materialize_bytes(dst0), segment_bytes.at(name)[0]) << name << " (candidate 0)";
+        EXPECT_EQ(materialize_bytes(dst1), segment_bytes.at(name)[2]) << name << " (candidate 2, compacted)";
+    }
 }
 
 }  // namespace
