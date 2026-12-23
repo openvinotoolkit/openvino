@@ -537,15 +537,18 @@ bool prepare_quantization::optimize_quantize(program &p, quantize_node& quantize
         auto mem_output_low_second = output_low_node_second.as<data>().get_attached_memory_ptr();
         auto mem_output_high_second = output_high_node_second.as<data>().get_attached_memory_ptr();
 
+        // Identical range values can broadcast along different axes.
+        if (mem_input_low_first->get_layout() != mem_input_low_second->get_layout() ||
+            mem_input_high_first->get_layout() != mem_input_high_second->get_layout() ||
+            mem_output_low_first->get_layout() != mem_output_low_second->get_layout() ||
+            mem_output_high_first->get_layout() != mem_output_high_second->get_layout()) {
+            continue;
+        }
+
         mem_lock<uint8_t, mem_lock_type::read> mem_input_low_lock_second{mem_input_low_second, stream};
         mem_lock<uint8_t, mem_lock_type::read> mem_input_high_lock_second{mem_input_high_second, stream};
         mem_lock<uint8_t, mem_lock_type::read> mem_output_low_lock_second{mem_output_low_second, stream};
         mem_lock<uint8_t, mem_lock_type::read> mem_output_high_lock_second{mem_output_high_second, stream};
-
-        if (mem_input_low_first->count() != mem_input_low_second->count() || mem_input_high_first->count() != mem_input_high_second->count() ||
-            mem_output_low_first->count() != mem_output_low_second->count() || mem_output_high_first->count() != mem_output_high_second->count()) {
-            continue;
-        }
 
         if (memcmp(mem_input_low_lock_first.data(), mem_input_low_lock_second.data(), mem_input_low_first->size()) != 0 ||
             memcmp(mem_input_high_lock_first.data(), mem_input_high_lock_second.data(), mem_input_high_first->size()) != 0 ||
