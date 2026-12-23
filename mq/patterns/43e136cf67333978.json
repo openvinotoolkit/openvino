@@ -4,10 +4,11 @@
   "signature_hash": "43e136cf67333978",
   "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
   "category": "Flaky Test",
-  "count": 23,
+  "count": 24,
   "first_seen": "2026-07-13T10:41:15Z",
-  "last_seen": "2026-12-21T08:29:11Z",
+  "last_seen": "2026-12-23T15:47:11Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/51352568151",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50745091460",
     "https://github.com/openvinotoolkit/openvino/actions/runs/50018877757",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49913222296",
@@ -16,14 +17,13 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/48813266179",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48567940712",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48132601020",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/47159844192",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/47089288305"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47159844192"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40495",
     "https://github.com/openvinotoolkit/openvino/pull/41007",
     "https://github.com/openvinotoolkit/openvino/pull/41101",
     "https://github.com/openvinotoolkit/openvino/pull/40816",
-    "https://github.com/openvinotoolkit/openvino/pull/40495",
     "https://github.com/openvinotoolkit/openvino/pull/40547",
     "https://github.com/openvinotoolkit/openvino/pull/40981",
     "https://github.com/openvinotoolkit/openvino/pull/38802",
@@ -32,7 +32,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/40493"
   ],
   "recent_timestamps": [
-    "2026-12-21T08:29:11Z"
+    "2026-12-23T15:47:11Z"
   ],
   "rerun_search_string": "Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model"
 }

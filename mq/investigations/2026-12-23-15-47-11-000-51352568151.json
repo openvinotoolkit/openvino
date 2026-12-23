@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-23-15-47-11-000-51352568151",
+  "timestamp": "2026-12-23T15:47:11Z",
+  "run_id": "51352568151",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/51352568151",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40495",
+  "author": "clemlesne",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests fails: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache mock import_model called twice, expected 3 times"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 3 times / Actual: called twice - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, where GetParam() = ((4-byte object <02-00 00-00>, \"ByModelName\", false), \"testCache\") (2058 ms)",
+    "[  PASSED  ] 431 tests. [  FAILED  ] 1 test",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Not caused by PR #40495, which changes the CPU plugin (ARM f16 Reduce), system_conf and CPU tests; the failing test is a mock-plugin MULTI caching race test in src/inference/tests/functional/caching_test.cpp that does not use the CPU plugin. LoadMultiWithConfig_race loops for TEST_DURATION_MS (2000 ms) with a varying device count (1..9) and asserts an exact import_model call count of devCount - 1 (line 2673). With concurrent multi-device loads that share one cache directory, the number of imports per iteration is timing-dependent; here one iteration saw 2 imports where 3 were expected (devCount 4). The TearDown check at line 318 then fails because the expectations were not satisfied. All other 431 tests passed. The same signature has 23 earlier identical failures on Windows across unrelated PRs (this PR was already hit by it once, in run 49683906943). The exact race interleaving was not localized in this run.",
+  "reproduction_steps": "Build the C++ functional tests on Windows (or Linux) and run the binary containing CachingTest repeatedly: ov_inference_functional_tests --gtest_filter=\"*CachingTest*LoadMultiWithConfig_race*\" (for example 20 times). The test is time-bounded and timing-sensitive, so a single pass does not prove stability.",
+  "recommended_actions": [
+    "No change is needed in PR #40495. Re-run the failed jobs or re-queue the PR; the failure is unrelated to the ARM f16 Reduce changes.",
+    "Make CachingTest LoadMultiWithConfig_race (src/inference/tests/functional/caching_test.cpp, around line 2673) deterministic: do not assert an exact import_model count under concurrent multi-device loads that share one cache directory, or make the expectation tolerant of the race.",
+    "Until fixed, consider quarantining LoadMultiWithConfig_race on Windows so that it stops blocking unrelated merge-queue PRs."
+  ],
+  "prevention_strategies": "Avoid timing-dependent exact mock call-count expectations in race tests. Assert ordering or invariants instead, or bound the number of attempts and check the results after the loop.",
+  "historical_context": "Pattern 43e136cf67333978 now has 24 recorded occurrences (first seen 2026-07-13T10:41:15Z), all Flaky Test on Windows with the same LoadMultiWithConfig_race mock import_model count mismatch, across many unrelated PRs. No fix is recorded. Rerun-pattern PR #40636 for this signature was closed without merging (rejected), so it is not re-proposed. The rerun search string candidate remains verified against log line 40652 of this run, inside the failed step OpenVINO Inference Functional Tests of the failed C++ unit tests job."
+}
