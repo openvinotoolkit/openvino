@@ -16,7 +16,9 @@
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "infer_request_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "llm_compiled_model_utils.hpp"
 #include "llm_test_helpers.hpp"
@@ -28,6 +30,8 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/core/version.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
@@ -38,6 +42,7 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
@@ -86,6 +91,69 @@ bool has_transposed_value_matmul(const std::shared_ptr<ov::Model>& model, std::s
         }
     }
     return false;
+}
+
+std::shared_ptr<ov::Model> build_shared_kv_llm_model(bool with_per_layer_inputs) {
+    auto cfg = ov::test::npuw::make_test_model_config_gqa();
+    cfg.use_inputs_embeds = true;
+    cfg.force_gqa_broadcast = true;
+    auto model = with_per_layer_inputs ? ov::test::npuw::build_per_layer_inputs_probe_model(cfg)
+                                       : ov::test::npuw::build_llm_test_model(cfg);
+    std::vector<std::shared_ptr<ov::op::v13::ScaledDotProductAttention>> attentions;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
+            attentions.push_back(sdpa);
+        }
+    }
+    OPENVINO_ASSERT(attentions.size() == 2);
+    for (const size_t port : {1u, 2u}) {
+        attentions[1]->input(port).replace_source_output(attentions[0]->input_value(port));
+    }
+    model->validate_nodes_and_infer_types();
+    return model;
+}
+
+std::vector<std::shared_ptr<ov::op::v1::Reshape>> past_kv_reshapes(const std::shared_ptr<ov::Model>& model) {
+    std::vector<std::shared_ptr<ov::op::v1::Reshape>> reshapes;
+    for (const auto& op : model->get_ops()) {
+        const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(op);
+        if (!reshape) {
+            continue;
+        }
+        auto source = reshape->get_input_node_shared_ptr(0);
+        if (ov::is_type<ov::op::v1::Broadcast>(source) || ov::is_type<ov::op::v3::Broadcast>(source)) {
+            source = source->get_input_node_shared_ptr(0);
+        }
+        if (ov::is_type<ov::op::v0::Unsqueeze>(source)) {
+            source = source->get_input_node_shared_ptr(0);
+        }
+        const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(source);
+        if (!concat || concat->get_input_size() < 2) {
+            continue;
+        }
+        bool has_past_kv = true;
+        for (size_t i = 0; i + 1 < concat->get_input_size(); ++i) {
+            auto input = concat->get_input_node_shared_ptr(i);
+            if (ov::is_type<ov::op::v0::Convert>(input)) {
+                input = input->get_input_node_shared_ptr(0);
+            }
+            const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(input);
+            has_past_kv &= param && (ov::npuw::util::isPastKeyParam(param->get_friendly_name()) ||
+                                     ov::npuw::util::isPastValueParam(param->get_friendly_name()));
+        }
+        if (has_past_kv) {
+            reshapes.push_back(reshape);
+        }
+    }
+    return reshapes;
+}
+
+std::map<std::string, size_t> op_histogram(const std::shared_ptr<ov::Model>& model) {
+    std::map<std::string, size_t> histogram;
+    for (const auto& op : model->get_ops()) {
+        ++histogram[op->get_type_name()];
+    }
+    return histogram;
 }
 
 template <class T>
@@ -655,6 +723,212 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, SharedHeadDisabledBuildsPrefillAndGen
     EXPECT_EQ(recorder.count_suffix("_prefill"), 1u);
     EXPECT_EQ(recorder.find_suffix("_lm_head"), nullptr);
 }
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsKeepPublicAndGeneratePortsF32) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    for (const bool with_ple : {false, true}) {
+        SCOPED_TRACE(with_ple);
+        auto model = with_ple ? ov::test::npuw::build_per_layer_inputs_probe_model(cfg)
+                              : ov::test::npuw::build_llm_test_model(cfg);
+        RecordingFactory recorder;
+        auto compiled = create_compiled_model(model, {}, recorder);
+        const auto& prefill = require_call(recorder, "_prefill");
+        for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+            if (!with_ple && std::string(name) == "per_layer_inputs") {
+                continue;
+            }
+            SCOPED_TRACE(name);
+            const auto input = prefill.model->input(name);
+            EXPECT_EQ(input.get_element_type(), ov::element::f16);
+            ASSERT_FALSE(input.get_target_inputs().empty());
+            for (const auto& target : input.get_target_inputs()) {
+                const auto* convert = ov::as_type<ov::op::v0::Convert>(target.get_node());
+                ASSERT_NE(convert, nullptr);
+                EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+            }
+            const auto public_input = ov::npuw::util::find_port_by_name(compiled->inputs(), name);
+            ASSERT_TRUE(public_input.has_value());
+            EXPECT_EQ(public_input->get_element_type(), ov::element::f32);
+            EXPECT_EQ(model->input(name).get_element_type(), ov::element::f32);
+            ASSERT_GT(recorder.count_contains("_kv"), 0u);
+            for (const auto& call : recorder.calls()) {
+                if (call.friendly_name.find("_kv") != std::string::npos) {
+                    EXPECT_EQ(call.model->input(name).get_element_type(), ov::element::f32);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsConvertNamesAreStableAcrossCompiles) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    const auto model = ov::test::npuw::build_per_layer_inputs_probe_model(cfg);
+    std::array<std::vector<std::string>, 2> names_by_compile;
+    for (auto& names : names_by_compile) {
+        RecordingFactory recorder;
+        auto compiled =
+            create_compiled_model(model, {{"NPUW_F16IC", "YES"}, {"NPUW_ONLINE_PIPELINE", "REP"}}, recorder);
+        const auto& prefill = require_call(recorder, "_prefill");
+        for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+            SCOPED_TRACE(name);
+            const auto input = prefill.model->input(name);
+            ASSERT_EQ(input.get_element_type(), ov::element::f16);
+            const auto targets = input.get_target_inputs();
+            ASSERT_EQ(targets.size(), 1u);
+            const auto* convert = ov::as_type<ov::op::v0::Convert>(targets.begin()->get_node());
+            ASSERT_NE(convert, nullptr);
+            EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+            const std::string expected_name = std::string(name) + "/f16_to_f32";
+            EXPECT_EQ(convert->get_friendly_name(), expected_name);
+            const auto ops = prefill.model->get_ops();
+            EXPECT_EQ(std::count_if(ops.begin(),
+                                    ops.end(),
+                                    [&](const auto& op) {
+                                        return op->get_friendly_name() == expected_name;
+                                    }),
+                      1);
+            names.push_back(convert->get_friendly_name());
+        }
+    }
+    EXPECT_EQ(names_by_compile[0], names_by_compile[1]);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsRespectDisabledF16ICAndPipelineNone) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    const std::vector<ov::AnyMap> configs{
+        {{"NPUW_F16IC", false}},
+        {{"NPUW_F16IC", "NO"}},
+        {{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", false}}}},
+        {{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", "NO"}}}},
+        {{"NPUW_ONLINE_PIPELINE", "REP"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"}}}}};
+    for (size_t i = 0; i < configs.size(); ++i) {
+        SCOPED_TRACE(i);
+        RecordingFactory recorder;
+        auto compiled =
+            create_compiled_model(ov::test::npuw::build_per_layer_inputs_probe_model(cfg), configs[i], recorder);
+        const auto& prefill = require_call(recorder, "_prefill");
+        EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f32);
+        EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f32);
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsUseFinalStageOverride) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    RecordingFactory recorder;
+    auto compiled =
+        create_compiled_model(ov::test::npuw::build_per_layer_inputs_probe_model(cfg),
+                              {{"NPUW_F16IC", "NO"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", true}}}},
+                              recorder);
+    const auto& prefill = require_call(recorder, "_prefill");
+    EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f16);
+    EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f16);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsLeaveInputIdsUnchanged) {
+    RecordingFactory recorder;
+    auto compiled = create_compiled_model(build_llm_model(), {}, recorder);
+    EXPECT_EQ(require_call(recorder, "_prefill").model->input("input_ids").get_element_type(), ov::element::i64);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsSkipDanglingPerLayerInputs) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    auto model = ov::test::npuw::build_llm_test_model(cfg);
+    auto ple = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 0, 0});
+    ple->output(0).set_names({"per_layer_inputs"});
+    model->add_parameters({ple});
+    RecordingFactory recorder;
+    auto compiled = create_compiled_model(model, {}, recorder);
+    const auto& prefill = require_call(recorder, "_prefill");
+    EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f16);
+    EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f32);
+}
+
+class LLMCompiledModelPrefillF16InputsTest : public LLMCompiledModelFactoryOptionsTest,
+                                             public ::testing::WithParamInterface<bool> {};
+
+TEST_P(LLMCompiledModelPrefillF16InputsTest, PreserveDuplicatedSharedKVChains) {
+    const bool with_per_layer_inputs = GetParam();
+    const auto model = build_shared_kv_llm_model(with_per_layer_inputs);
+    ov::AnyMap props{{"NPUW_LLM_SHARED_HEAD", "NO"},
+                     {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                     {"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"},
+                     {"NPUW_LLM_PREFILL_ATTENTION_HINT", "PYRAMID"},
+                     {"NPUW_F16IC", "NO"}};
+    RecordingFactory f32_recorder;
+    auto f32_compiled = create_compiled_model(model, props, f32_recorder);
+    const auto& f32_prefill = require_call(f32_recorder, "_prefill").model;
+    props["NPUW_F16IC"] = "YES";
+    RecordingFactory f16_recorder;
+    auto f16_compiled = create_compiled_model(model, props, f16_recorder);
+    const auto& f16_prefill = require_call(f16_recorder, "_prefill").model;
+
+    const auto f32_chains = past_kv_reshapes(f32_prefill);
+    const auto f16_chains = past_kv_reshapes(f16_prefill);
+    ASSERT_EQ(f32_chains.size(), 4u);
+    EXPECT_EQ(f16_chains.size(), f32_chains.size());
+    for (const auto& prefill : {f32_prefill, f16_prefill}) {
+        for (const auto& reshape : past_kv_reshapes(prefill)) {
+            const auto targets = reshape->output(0).get_target_inputs();
+            EXPECT_EQ(std::count_if(targets.begin(),
+                                    targets.end(),
+                                    [](const auto& target) {
+                                        return ov::is_type<ov::op::v0::MatMul>(target.get_node()) ||
+                                               ov::is_type<ov::op::v13::ScaledDotProductAttention>(target.get_node());
+                                    }),
+                      1)
+                << reshape->get_friendly_name();
+        }
+    }
+
+    auto expected_histogram = op_histogram(f32_prefill);
+    expected_histogram["Convert"] += with_per_layer_inputs ? 2u : 1u;
+    EXPECT_EQ(op_histogram(f16_prefill), expected_histogram);
+
+    auto normalized = f16_prefill->clone();
+    for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+        if (!with_per_layer_inputs && std::string(name) == "per_layer_inputs") {
+            continue;
+        }
+        const auto input = normalized->input(name);
+        EXPECT_EQ(input.get_names(), f32_prefill->input(name).get_names());
+        ASSERT_EQ(input.get_element_type(), ov::element::f16);
+        auto param = ov::as_type_ptr<ov::op::v0::Parameter>(input.get_node_shared_ptr());
+        ASSERT_NE(param, nullptr);
+        const auto targets = input.get_target_inputs();
+        ASSERT_EQ(targets.size(), 1u);
+        auto convert = ov::as_type_ptr<ov::op::v0::Convert>(targets.begin()->get_node()->shared_from_this());
+        ASSERT_NE(convert, nullptr);
+        EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+        EXPECT_EQ(convert->get_friendly_name(), std::string(name) + "/f16_to_f32");
+        param->set_element_type(ov::element::f32);
+        param->validate_and_infer_types();
+        for (auto target : convert->output(0).get_target_inputs()) {
+            target.replace_source_output(param->output(0));
+        }
+    }
+    normalized->validate_nodes_and_infer_types();
+    const auto comparison = FunctionsComparator::no_default()
+                                .enable(FunctionsComparator::NODES)
+                                .enable(FunctionsComparator::PRECISIONS)
+                                .enable(FunctionsComparator::ATTRIBUTES)
+                                .enable(FunctionsComparator::CONST_VALUES)
+                                .enable(FunctionsComparator::CONSUMERS_COUNT)
+                                .enable(FunctionsComparator::TENSOR_NAMES)
+                                .compare(normalized, f32_prefill);
+    EXPECT_TRUE(comparison.valid) << comparison.message;
+}
+
+INSTANTIATE_TEST_SUITE_P(SharedKV,
+                         LLMCompiledModelPrefillF16InputsTest,
+                         ::testing::Values(false, true),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "InputsEmbedsAndPerLayerInputs" : "InputsEmbeds";
+                         });
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, SharedHeadEnabledBuildsPrefillGenerateAndHeadStages) {
     RecordingFactory recorder;
@@ -1828,46 +2102,78 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperInt8DisablesWsStageOptions) {
     }
 }
 
+// u8 asymmetric weights with a per-channel zero point and scale, as in an INT4 IR.
+// The dequantization runs in the scale precision and is converted to f32 if the scale is not f32.
+struct U8AsymWeights {
+    std::shared_ptr<ov::op::v0::Constant> weight;
+    std::shared_ptr<ov::op::v0::Constant> zero_point;
+    std::shared_ptr<ov::op::v0::Constant> scale;
+
+    U8AsymWeights(const ov::Shape& shape, float scale_value, const ov::element::Type& scale_type = ov::element::f32) {
+        const ov::Shape channel_shape{shape[0], 1};
+        weight = ov::op::v0::Constant::create(ov::element::u8, shape, std::vector<uint8_t>(ov::shape_size(shape), 200));
+        zero_point = ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(shape[0], 128));
+        scale = ov::op::v0::Constant::create(scale_type, channel_shape, std::vector<float>(shape[0], scale_value));
+    }
+
+    // A new dequantization of these constants, as each reader has in a real IR.
+    ov::Output<ov::Node> dequantize() const {
+        const auto type = scale->get_element_type();
+        auto weight_converted = std::make_shared<ov::op::v0::Convert>(weight, type);
+        auto zero_point_converted = std::make_shared<ov::op::v0::Convert>(zero_point, type);
+        ov::mark_as_decompression(weight_converted);
+        ov::mark_as_decompression(zero_point_converted);
+        auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_converted, zero_point_converted);
+        ov::Output<ov::Node> scaled = std::make_shared<ov::op::v1::Multiply>(shifted, scale);
+        if (type != ov::element::f32) {
+            scaled = std::make_shared<ov::op::v0::Convert>(scaled, ov::element::f32);
+        }
+        return scaled;
+    }
+};
+
+std::shared_ptr<ov::Node> find_lm_head_matmul(const std::shared_ptr<ov::Model>& model, const std::string& head_name) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
 // Makes the embedding and the LM head of a synthetic model read one u8 asymmetric vocabulary, as in
-// an INT4 model with tied weights. As in a real IR, each reader
-// has its own dequantization over the same constants.
+// an INT4 model with tied weights.
 void share_u8_asym_vocabulary(const std::shared_ptr<ov::Model>& model,
                               const std::string& embedding_weight_name,
                               const std::string& head_name) {
     std::shared_ptr<ov::Node> embedding_weight;
-    std::shared_ptr<ov::Node> head;
     for (const auto& node : model->get_ordered_ops()) {
         if (node->get_friendly_name() == embedding_weight_name) {
             embedding_weight = node;
-        } else if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
-            head = node;
         }
     }
+    const auto head = find_lm_head_matmul(model, head_name);
     ASSERT_NE(embedding_weight, nullptr);
     ASSERT_NE(head, nullptr);
     const auto vocab_shape = embedding_weight->get_output_shape(0);
     ASSERT_EQ(head->get_input_shape(1), vocab_shape);
 
-    const ov::Shape channel_shape{vocab_shape[0], 1};
-    auto weight = ov::op::v0::Constant::create(ov::element::u8,
-                                               vocab_shape,
-                                               std::vector<uint8_t>(ov::shape_size(vocab_shape), 200));
-    auto zero_point =
-        ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(vocab_shape[0], 128));
-    auto scale =
-        ov::op::v0::Constant::create(ov::element::f32, channel_shape, std::vector<float>(vocab_shape[0], 0.01f));
-    auto dequantize = [&]() -> ov::Output<ov::Node> {
-        auto weight_f32 = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32);
-        auto zero_point_f32 = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f32);
-        ov::mark_as_decompression(weight_f32);
-        ov::mark_as_decompression(zero_point_f32);
-        auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_f32, zero_point_f32);
-        return std::make_shared<ov::op::v1::Multiply>(shifted, scale);
-    };
+    const U8AsymWeights vocabulary(vocab_shape, 0.01f);
     for (const auto& reader : embedding_weight->output(0).get_target_inputs()) {
-        reader.replace_source_output(dequantize());
+        reader.replace_source_output(vocabulary.dequantize());
     }
-    head->input(1).replace_source_output(dequantize());
+    head->input(1).replace_source_output(vocabulary.dequantize());
+}
+
+// Gives the LM head of a synthetic model its own u8 asymmetric weights, as in an INT4 model with untied
+// weights. The embedding is not changed.
+void make_untied_u8_asym_head(const std::shared_ptr<ov::Model>& model,
+                              const std::string& head_name,
+                              float scale,
+                              const ov::element::Type& scale_type) {
+    const auto head = find_lm_head_matmul(model, head_name);
+    ASSERT_NE(head, nullptr);
+    head->input(1).replace_source_output(U8AsymWeights(head->get_input_shape(1), scale, scale_type).dequantize());
 }
 
 std::size_t count_sub128_shifts(const std::shared_ptr<ov::Model>& model) {
@@ -1896,7 +2202,11 @@ protected:
         bool shared = false;
         ov::npuw::DetectVocabSharing(shared).run_on_model(model->clone());
         EXPECT_TRUE(shared) << "The test model must have a shared u8 asymmetric vocabulary";
+        return compile_and_count_shifts(model, props);
+    }
 
+    // Compiles the model and counts the Sub128 shifts in each stage.
+    Sub128Shifts compile_and_count_shifts(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& props) {
         RecordingFactory recorder;
         std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
         EXPECT_NO_THROW(compiled = create_compiled_model(model, props, recorder));
@@ -1993,9 +2303,10 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedWithoutSha
     }
 }
 
+// The LM head is still a weights-as-inputs closure, only the embedding is not shared.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedIfOneStageHasNoFunctions) {
     const auto shifts = compile_llm({{"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_FUNCALL_FOR_ALL", "NO"}}}});
-    EXPECT_EQ(shifts.lm_head, 0u);
+    EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
 }
@@ -2023,15 +2334,8 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsUsedWithNewCompil
     EXPECT_EQ(shifts.lm_head, 2u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedWithOldCompiler) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 2u);
-}
-
 // NPU37XX (MTL) lowers the asymmetric weights-as-inputs LM head to SHAVE-only DynamicDequantize even with a
-// new compiler, so the shared vocabulary is off there by default. An explicit YES is kept.
+// new compiler, so the LM head weights-as-inputs is off there.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxEvenWithNewCompiler) {
     m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
@@ -2041,11 +2345,17 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxE
     EXPECT_EQ(shifts.generate, 0u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedOnNpu37xx) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 2u);
+// An explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES does not skip the compiler and platform checks.
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsNotUsedWithOldCompilerOrOnNpu37xx) {
+    for (const auto& [platform, compiler] :
+         {std::pair{"5020", ONEAPI_MAKE_VERSION(8, 2)}, std::pair{"3720", ONEAPI_MAKE_VERSION(8, 6)}}) {
+        m_plugin = std::make_shared<ArchAwarePlugin>(platform, 1, compiler);
+        const auto core = attach_mock_core_with_npu_device(m_plugin);
+        const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
+        EXPECT_EQ(shifts.lm_head, 0u) << platform;
+        EXPECT_EQ(shifts.prefill, 0u) << platform;
+        EXPECT_EQ(shifts.generate, 0u) << platform;
+    }
 }
 
 // The compiler that matters is the one of the final LM head config, not the top-level one: the plugin
@@ -2130,9 +2440,9 @@ public:
 // The vocabulary is shared only with a separate LM head model (NPUW_LLM_SHARED_HEAD) and only if it is a
 // closure in every stage: NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in the prefill, generate and
 // LM head configs. Any of them turned off, for all stages or in one stage config, keeps the Sub128 shifts out
-// of every stage, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. Otherwise all three stages are
-// shifted: the LM head alone would keep the u8 embedding table next to the i8 one and save no memory.
-TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
+// of the prefill and generate models, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. The LM head is
+// not part of this all-or-none rule: it is shifted (weights-as-inputs) whenever its own config allows it.
+TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsEmbeddingInAllStagesOrNone) {
     const auto opts = options(GetParam());
     const auto yes_no = [](bool value) {
         return value ? "YES" : "NO";
@@ -2165,12 +2475,14 @@ TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
 
     ASSERT_EQ(shifts.lm_head_models, opts.shared_head ? 1u : 0u);
     ASSERT_GE(shifts.generate_models, 1u);
-    if (opts.shared_head && opts.fold && opts.funcall_for_all && opts.host_gather) {
-        EXPECT_EQ(shifts.lm_head, 2u);
+    const bool closure = opts.fold && opts.funcall_for_all && opts.host_gather;
+    const bool head_closure =
+        closure || opts.scope == VocabOptionScope::Prefill || opts.scope == VocabOptionScope::Generate;
+    EXPECT_EQ(shifts.lm_head, opts.shared_head && head_closure ? 2u : 0u);
+    if (opts.shared_head && closure) {
         EXPECT_EQ(shifts.prefill, 2u);
         EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
     } else {
-        EXPECT_EQ(shifts.lm_head, 0u);
         EXPECT_EQ(shifts.prefill, 0u);
         EXPECT_EQ(shifts.generate, 0u);
     }
@@ -2188,6 +2500,68 @@ INSTANTIATE_TEST_SUITE_P(StagesAndOptions,
                                             ::testing::Bool(),
                                             ::testing::Bool()),
                          LLMCompiledModelVocabGateOptionsTest::getTestCaseName);
+
+class LLMCompiledModelUntiedHeadWaiTest : public LLMCompiledModelSharedVocabularyTest {
+protected:
+    Sub128Shifts compile_untied(const ov::AnyMap& extra_props,
+                                float scale = 0.01f,
+                                const ov::element::Type& scale_type = ov::element::f16) {
+        auto model = build_llm_model();
+        make_untied_u8_asym_head(model, "lm_head", scale, scale_type);
+        ov::AnyMap props = {{"NPUW_LLM_SHARED_HEAD", "YES"}};
+        for (const auto& [key, value] : extra_props) {
+            props[key] = value;
+        }
+        return compile_and_count_shifts(model, props);
+    }
+};
+
+// EISW-246388: only the LM head model is shifted, the prefill and generate models keep their embedding.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, OnlyLmHeadIsShifted) {
+    const auto shifts = compile_untied({});
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 0u);
+    EXPECT_EQ(shifts.generate, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithSubnormalScale) {
+    EXPECT_EQ(compile_untied({}, 1e-6f).lm_head, 0u);
+}
+
+// Only an f16 scale is checked for subnormals: the same value in an f32 scale keeps the shift.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, F32ScaleIsNotCheckedForSubnormals) {
+    EXPECT_EQ(compile_untied({}, 1e-6f, ov::element::f32).lm_head, 2u);
+}
+
+// The smallest normal f16 scale (2^-14) keeps the shift, the next smaller value is a subnormal.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, SubnormalScaleBoundary) {
+    EXPECT_EQ(compile_untied({}, 6.103515625e-05f).lm_head, 2u);
+    EXPECT_EQ(compile_untied({}, static_cast<float>(ov::float16::from_bits(0x03ff))).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithoutHostGatherInHead) {
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_HOST_GATHER", "NO"}}}}).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedOnNpu37xx) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({}).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithOldCompiler) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({}).lm_head, 0u);
+}
+
+// A tied vocabulary that is not shared: only the LM head is shifted, the embedding stays u8.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, TiedVocabularyHeadIsShiftedAloneIfSharingIsOff) {
+    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 0u);
+    EXPECT_EQ(shifts.generate, 0u);
+}
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperPreparationAddsKvCacheInputsAndPresentOutputs) {
     auto model = build_whisper_decoder_model();
