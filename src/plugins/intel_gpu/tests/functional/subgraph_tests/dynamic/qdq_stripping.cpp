@@ -11,7 +11,7 @@
 #include "shared_test_classes/base/utils/ranges.hpp"
 
 namespace {
-enum class PatternType { SharedDQ, NeedScalingMulMatMul, NeedScalingResidualBlock, NeedScalingMatMulWithBias, NeedScalingForwardBias };
+enum class PatternType { SharedDQ, NeedScalingMulMatMul, NeedScalingResidualBlock, NeedScalingMatMulWithBias, NeedScalingForwardBias, NegativeClamp };
 
 inline std::ostream& operator<<(std::ostream& os, PatternType pattern_type) {
     switch (pattern_type) {
@@ -29,6 +29,9 @@ inline std::ostream& operator<<(std::ostream& os, PatternType pattern_type) {
         break;
     case PatternType::NeedScalingForwardBias:
         os << "NeedScalingForwardBias";
+        break;
+    case PatternType::NegativeClamp:
+        os << "NegativeClamp";
         break;
     default:
         OPENVINO_THROW("Unknown PatternType");
@@ -72,8 +75,7 @@ public:
                 inputs.insert({param, tensor});
                 itTargetShape++;
             }
-        } else if (pattern_type == PatternType::NeedScalingMatMulWithBias ||
-                   pattern_type == PatternType::NeedScalingForwardBias) {
+        } else if (pattern_type == PatternType::NeedScalingMatMulWithBias || pattern_type == PatternType::NeedScalingForwardBias) {
             inputs.clear();
             auto itTargetShape = targetInputStaticShapes.begin();
             for (const auto& param : function->get_parameters()) {
@@ -82,6 +84,11 @@ public:
                 inputs.insert({param, tensor});
                 itTargetShape++;
             }
+        } else if (pattern_type == PatternType::NegativeClamp) {
+            inputs.clear();
+            ov::test::utils::InputGenerateData gen_data(-2.0, 4, 100, 1);
+            auto tensor = ov::test::utils::create_and_fill_tensor(function->get_parameters()[0]->get_element_type(), targetInputStaticShapes[0], gen_data);
+            inputs.insert({function->get_parameters()[0], tensor});
         } else {
             SubgraphBaseTest::generate_inputs(targetInputStaticShapes);
         }
@@ -124,6 +131,9 @@ protected:
             break;
         case PatternType::NeedScalingForwardBias:
             function = QDQStrippingFunction::build_forward_bias_pattern(input_shape.first, quantization_precision);
+            break;
+        case PatternType::NegativeClamp:
+            function = QDQStrippingFunction::build_negative_clamp_pattern(input_shape.first, quantization_precision);
             break;
         default:
             OPENVINO_THROW("Unknown PatternType");
@@ -178,5 +188,16 @@ INSTANTIATE_TEST_SUITE_P(smoke_QDQStripping_BothPrecisions,
                                                               PatternType::NeedScalingResidualBlock,
                                                               PatternType::NeedScalingMatMulWithBias,
                                                               PatternType::NeedScalingForwardBias)),
+                         QDQStrippingTest::getTestCaseName);
+
+// u16 with zero point 0: the FQ saturation at 0 is the ReLU folded into QuantizeLinear.
+// Stripping must keep it and the stripped model must match the unmodified reference model.
+INSTANTIATE_TEST_SUITE_P(smoke_QDQStripping_NegativeClamp,
+                         QDQStrippingTest,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes),
+                                            ::testing::ValuesIn(input_precisions),
+                                            ::testing::Values(ov::element::u16),
+                                            ::testing::Values(ov::element::f16, ov::element::f32),
+                                            ::testing::Values(PatternType::NegativeClamp)),
                          QDQStrippingTest::getTestCaseName);
 }  // namespace
