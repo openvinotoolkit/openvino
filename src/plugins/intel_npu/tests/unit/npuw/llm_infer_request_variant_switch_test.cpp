@@ -169,6 +169,10 @@ struct LLMVariantSwitchTestAccess {
         return req.select_generate_request(prompt_length);
     }
 
+    static void bind_generate_variant(ov::npuw::LLMInferRequest& req, int64_t prompt_length) {
+        req.bind_generate_variant(prompt_length);
+    }
+
     static bool is_known_generate_request(const ov::npuw::LLMInferRequest& req,
                                           const std::shared_ptr<ov::IAsyncInferRequest>& request) {
         return std::find(req.m_generate_requests.begin(), req.m_generate_requests.end(), request) !=
@@ -916,6 +920,35 @@ TEST_F(LLMInferRequestSpeculativeCapacityTest, SmallerVariantSwitchesWhenBatchEx
 
     ASSERT_NO_THROW(run_generate(req, capacity - kGenLen + 1u, kGenLen));
     EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 1u);
+}
+
+TEST_F(LLMInferRequestSpeculativeCapacityTest, InitialVariantReservesFirstGenerationBatch) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "64"}}, factory);
+    ASSERT_EQ(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 2u);
+    ov::npuw::LLMInferRequest req(compiled);
+
+    LLMVariantSwitchTestAccess::bind_generate_variant(req, 960);
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 0u);
+
+    LLMVariantSwitchTestAccess::bind_generate_variant(req, 1024);
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 1u);
+}
+
+TEST_F(LLMInferRequestSpeculativeCapacityTest, BatchSwitchesAcrossMultipleVariants) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({{"NPUW_LLM_MAX_PROMPT_LEN", "8192"},
+                                           {"NPUW_LLM_MIN_RESPONSE_LEN", "2048"},
+                                           {"NPUW_LLM_SHARED_HEAD", "NO"},
+                                           {"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "1032"}},
+                                          factory);
+    ASSERT_GE(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 3u);
+    ov::npuw::LLMInferRequest req(compiled);
+    LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
+    ASSERT_EQ(LLMVariantSwitchTestAccess::current_variant_capacity(req), 2040u);
+
+    ASSERT_NO_THROW(run_generate(req, 2035u, 1032u));
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 2u);
 }
 
 // Writes an Eagle3 sampling result (num_total_generated, num_accepted_tokens, accepted_token_mask)

@@ -863,12 +863,12 @@ std::shared_ptr<ov::IAsyncInferRequest> ov::npuw::LLMInferRequest::select_genera
     const size_t num_variants = std::min(kvcache_sizes.size(), m_generate_requests.size());
     // Find the smallest variant that can accommodate the expected token count
     for (size_t i = 0; i < num_variants; ++i) {
-        // A variant also needs its physical past buffer (kv_size - max_generation_token_len) to hold
-        // the prompt alone, or the very first generate step has no room to run: it can't switch to a
-        // larger variant yet (m_generate_initialized is still false at that point).
-        const int64_t physical_capacity =
-            static_cast<int64_t>(kvcache_sizes[i]) - static_cast<int64_t>(kvcache_desc.max_generation_token_len);
-        if (expected_total_tokens <= kvcache_sizes[i] && prompt_length <= physical_capacity) {
+        // The first generate step cannot switch variants yet (m_generate_initialized is still
+        // false at that point), so the physical past buffer (kv_size - max_generation_token_len)
+        // must hold the prompt and a full generation batch, not just the prompt alone.
+        const int64_t max_gen_len = static_cast<int64_t>(kvcache_desc.max_generation_token_len);
+        const int64_t physical_capacity = static_cast<int64_t>(kvcache_sizes[i]) - max_gen_len;
+        if (expected_total_tokens <= kvcache_sizes[i] && prompt_length + max_gen_len <= physical_capacity) {
             LOG_DEBUG("Selected generate request " << (i + 1) << "/" << kvcache_sizes.size() << " with size "
                                                    << kvcache_sizes[i] << " for prompt_length=" << prompt_length
                                                    << " (expected_total=" << expected_total_tokens << " tokens)");
@@ -1940,9 +1940,9 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
     // write up to max_generation_token_len new tokens at once (speculative decoding validates a
     // whole draft batch in one shot), so checking only the already-stored count misses bursts
     // that would overflow the active variant's physical KV buffer before the next lazy check runs.
-    const bool want_switch = m_generate_initialized &&
-                             kvcache_desc.num_stored_tokens + input_tokens_len > get_current_variant_capacity();
-    if (want_switch) {
+    // A loop (not a single switch) because the batch may skip more than one pyramid tier.
+    while (m_generate_initialized &&
+          kvcache_desc.num_stored_tokens + input_tokens_len > get_current_variant_capacity()) {
         if (!try_switch_to_larger_variant()) {
             OPENVINO_THROW("KV-Cache is full: num_stored_tokens=",
                            kvcache_desc.num_stored_tokens,
