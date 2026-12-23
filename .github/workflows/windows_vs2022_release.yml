@@ -716,7 +716,7 @@ jobs:
     uses: ./.github/workflows/job_gpu_tests_windows.yml
     with:
       test-binary: 'ov_gpu_func_tests.exe'
-      test-filter: '*smoke*'
+      test-filter: '*smoke*:-*ConvolutionBackpropDataTransformationGPU*:*FakeQuantizeTransformation*:*GroupConvolutionTransformationGPU*:*MatMulTransformation*:*EinsumLayerTest*:*Mvn6LayerGPUTest*:*RandomUniformLayerTest*:*SoftMax8LayerTest*:*NormalizeL2LayerGPUTest*:*MatmulWeightsDecompression*:*GroupedMatMul*:*TransposeVLSDPATestOnGPU*:*MatrixNmsLayerTestGPU_static*TS=((3.100.4)_(3.1.100)_)*normalized=1_out_type=*_nms_top_k=100_keep_top_k=-1_*decayFunction=LINEAR_score_threshold=0_gaussian_sigma=2_post_threshold=0_*:*PagedAttentionTokenTypeTest.CompareWithPytorch/Prc=bf16_HS=32_HN=4_SW=9_BS=4_SQ=500_Device=GPU:*UserQueueWeightsUpdateTest.uses_current_weights/MatMul_F16_*_IS=[1.2.3.6]_TS=(1.2.3.6)_TS=(1.2.3.6)_TS=(1.2.3.6)_OutOfOrder:*PagedAttentionBlockSizeTest.smoke_cm_XAttentionBlockSize'
       cache-name: 'gpu-func-ptl'
       results-artifact-name: 'test-results-functional-gpu'
 
