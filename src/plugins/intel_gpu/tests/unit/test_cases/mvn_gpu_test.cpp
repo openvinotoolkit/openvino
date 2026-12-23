@@ -19,6 +19,8 @@
 #include <type_traits>
 
 #include "mvn_inst.h"
+#include "program_wrapper.h"
+#include "registry/registry.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -1798,3 +1800,26 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 8, 32, 32, 20}, true, false, 0.f},
         // first voxel is a large outlier: variance must not collapse
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 1, 128, 128, 64}, true, true, 0.f, 10000.f}));
+
+// bzyxf MVN is only accepted when mvn_gpu_bzyxf can run it; otherwise a reorder to planar must be inserted.
+TEST(mvn_gpu_test, bzyxf_validate_mirrors_kernel_limits) {
+    using namespace cldnn;
+    auto& engine = get_test_engine();
+    const auto& impl = ov::intel_gpu::Registry<mvn>::get_implementations().front();
+    ASSERT_EQ(impl->get_shape_type(), shape_types::static_shape);
+
+    auto validate = [&](int64_t features, const padding& pad) {
+        program prog(engine);
+        auto& in_node = prog.get_or_create(std::make_shared<input_layout>(
+            "input", layout{ov::PartialShape{1, features, 4, 4, 4}, data_types::f16, format::bzyxf, pad}));
+        auto& mvn_node = prog.get_or_create(
+            std::make_shared<mvn>("mvn", input_info("input"), true, 1e-5f, false, std::vector<int64_t>{2, 3, 4}));
+        program_wrapper::add_connection(prog, in_node, mvn_node);
+        mvn_node.recalc_output_layout();
+        return impl->validate(mvn_node);
+    };
+
+    EXPECT_TRUE(validate(32, padding()));
+    EXPECT_FALSE(validate(33, padding()));
+    EXPECT_FALSE(validate(8, padding({0, 0, 1, 1, 1}, {0, 0, 1, 1, 1})));
+}

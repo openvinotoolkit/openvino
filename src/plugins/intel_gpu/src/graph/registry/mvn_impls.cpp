@@ -42,6 +42,15 @@ struct MvnImplementationManager : public ImplementationManagerLegacy<mvn> {
         }
 
         const auto& input_pshape = input_layout.get_partial_shape();
+
+        // Only mvn_gpu_bzyxf handles bzyxf efficiently; mirror its limits so other cases reorder to planar.
+        if (fmt == format::bzyxf) {
+            constexpr int64_t bzyxf_max_features = 32;
+            return input_pshape.is_static() && !prim->requires_alignment(input_pshape) &&
+                   input_pshape[1].get_length() <= bzyxf_max_features && !input_layout.data_padding &&
+                   !node.get_output_layout().data_padding;
+        }
+
         // reorder_inputs always reorders an aligned dynamic MVN to planar, so offering a blocked layout
         // here only makes format propagation surround it with a reorder pair.
         if (input_pshape.is_dynamic()) {
