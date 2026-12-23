@@ -303,6 +303,38 @@ TEST(SharedWeightsAssignerTest, CollectAndPartitionProvidesStatsWithoutMutation)
     }
 }
 
+TEST(SharedWeightsAssignerTest, StatisticViewNamesValuesAfterVariables) {
+    ov::intel_npu::transformations::SharedWeightsAssigner::Statistic statistic;
+    statistic.partition_constant_counts = {2, 1};
+    statistic.collected_constants_count = 3;
+    statistic.constant_cannot_be_shared_count = 4;
+    statistic.total_shared_constant_bytes = 5u << 20;
+    statistic.total_non_shared_constant_bytes_released = 6u << 20;
+    statistic.already_shared_constants_count = 7;
+    statistic.total_already_shared_constant_bytes = 8u << 20;
+
+    const auto view = statistic.make_view();
+
+    const std::unordered_map<std::string, size_t> expected = {
+        {"partition_constant_counts.size", 2},
+        {"collected_constants_count", 3},
+        {"constant_cannot_be_shared_count", 4},
+        {"total_shared_constant_bytes", 5u << 20},
+        {"total_non_shared_constant_bytes_released", 6u << 20},
+        {"already_shared_constants_count", 7},
+        {"total_already_shared_constant_bytes", 8u << 20}};
+    EXPECT_EQ(view.values, expected);
+    // Sorted by name, the byte totals in MiB
+    EXPECT_EQ(view.to_string(),
+              "already_shared_constants_count: 7\n"
+              "collected_constants_count: 3\n"
+              "constant_cannot_be_shared_count: 4\n"
+              "partition_constant_counts.size: 2\n"
+              "total_already_shared_constant_bytes: 8 MiB\n"
+              "total_non_shared_constant_bytes_released: 6 MiB\n"
+              "total_shared_constant_bytes: 5 MiB\n");
+}
+
 TEST(SharedWeightsAssignerTest, MutateModelWithConstantSharingReturnsExpectedBuffers) {
     const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
 
@@ -385,11 +417,12 @@ TEST(SharedWeightsProducerTest, EmptyPropertyDoesNotMutateModel) {
     std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
     auto model = make_test_model(static_cast<size_t>(ov::util::get_system_page_size()), original_by_name);
 
-    auto [sources, context] =
+    auto [sources, context, statistics] =
         ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(model, ov::Any{});
 
     EXPECT_TRUE(sources.empty());
     EXPECT_EQ(context, nullptr);
+    EXPECT_TRUE(statistics.values.empty());
     auto current_by_name = collect_named_constants(model);
     for (const auto& [name, constant] : original_by_name) {
         EXPECT_EQ(current_by_name.at(name), constant);
@@ -401,11 +434,15 @@ TEST(SharedWeightsProducerTest, ReturnsSourcesAndContextForSharedConstants) {
     std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
     auto model = make_test_model(page_size, original_by_name);
 
-    auto [sources, context] =
+    auto [sources, context, statistics] =
         ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(model, std::string("NPU"));
 
     // The producer does not set a per-source limit, so every constant gets its own source.
     ASSERT_EQ(sources.size(), original_by_name.size());
+    // REQUIREMENT: the result reports the statistics of the assignment
+    EXPECT_EQ(statistics.values.at("collected_constants_count"), original_by_name.size());
+    EXPECT_EQ(statistics.values.at("partition_constant_counts.size"), sources.size());
+    EXPECT_EQ(statistics.values.at("already_shared_constants_count"), 0u);
     ASSERT_NE(context, nullptr);
     ASSERT_EQ(context->m_runtime_sources.size(), sources.size());
     for (const auto& source : sources) {
@@ -604,11 +641,13 @@ TEST(SharedWeightsProducerTest, RegistersPageAlignedMappedConstantsInContext) {
     MappedWeightsFile file(make_file_content(4 * page_size));
     auto mapped = make_mapped_model(file, page_size);
 
-    auto [sources, context] =
+    auto [sources, context, statistics] =
         ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(mapped.model, std::string("NPU,GPU"));
 
     // REQUIREMENT: only the unaligned and the heap constants are copied
     ASSERT_EQ(sources.size(), 2u);
+    EXPECT_EQ(statistics.values.at("partition_constant_counts.size"), sources.size());
+    EXPECT_GT(statistics.values.at("already_shared_constants_count"), 0u);
     ASSERT_NE(context, nullptr);
     EXPECT_EQ(context->m_runtime_sources.size(), sources.size());
 

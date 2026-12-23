@@ -9,6 +9,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shared_weights_assigner.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shared_weights_context_extractor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shared_weights_producer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shared_weights_types.cpp
 )
 
 set(HEADERS

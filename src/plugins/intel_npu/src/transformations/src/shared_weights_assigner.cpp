@@ -82,6 +82,18 @@ std::string SharedWeightsAssigner::Statistic::to_string() const {
     return oss.str();
 }
 
+StatisticsView SharedWeightsAssigner::Statistic::make_view() const {
+    StatisticsView view;
+    view.values = {{"partition_constant_counts.size", partition_constant_counts.size()},
+                   {"collected_constants_count", collected_constants_count},
+                   {"constant_cannot_be_shared_count", constant_cannot_be_shared_count},
+                   {"total_shared_constant_bytes", total_shared_constant_bytes},
+                   {"total_non_shared_constant_bytes_released", total_non_shared_constant_bytes_released},
+                   {"already_shared_constants_count", already_shared_constants_count},
+                   {"total_already_shared_constant_bytes", total_already_shared_constant_bytes}};
+    return view;
+}
+
 SharedWeightsAssigner::SharedWeightsAssigner(Options options) : m_options(std::move(options)) {
     if (!m_options.source_id_generator) {
         m_options.source_id_generator = []() {

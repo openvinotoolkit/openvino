@@ -61,7 +61,7 @@ SharedWeightsResult assign_shared_weight_to_model_if_possible(const std::shared_
                         mapped_buffer->size());
         }
     }
-    return {std::move(shared_weight_sources), std::move(shared_ctx_ptr)};
+    return {std::move(shared_weight_sources), std::move(shared_ctx_ptr), collect_result.statistic.make_view()};
 }
 
 }  // namespace transformations

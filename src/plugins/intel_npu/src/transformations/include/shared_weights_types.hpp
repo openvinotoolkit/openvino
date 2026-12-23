@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -35,6 +38,16 @@ struct AlreadySharedConstant {
 };
 using AlreadySharedConstants = std::vector<AlreadySharedConstant>;
 
+/// Named statistic values (e.g. counts and byte totals of the shared weights assignment), detached from the type
+/// which collected them.
+struct StatisticsView {
+    /// Formats the values, one "name: value" per line sorted by name; the values whose name contains "bytes" in MiB.
+    /// @return A human-readable representation of the values.
+    std::string to_string() const;
+    /// The values by name (the name of the statistic variable).
+    std::unordered_map<std::string, std::size_t> values;
+};
+
 struct SharedWeightsResult {
     /// Source buffers allocated for the copied constants.
     std::vector<std::shared_ptr<ov::AlignedBuffer>> sources;
@@ -42,6 +55,8 @@ struct SharedWeightsResult {
     /// in a mapped file (cache sources: the mappings). The context holds the sources weakly: the mappings stay alive
     /// only as long as their constants, take strong references to them while the model is alive if needed.
     std::shared_ptr<ov::weight_sharing::Context> context;
+    /// Statistics of the constants collection and partitioning (SharedWeightsAssigner::Statistic::make_view()).
+    StatisticsView statistics;
 };
 
 }  // namespace transformations

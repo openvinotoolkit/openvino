@@ -85,6 +85,12 @@ public:
         /// Formats the recorded statistics as a string.
         /// @return A human-readable representation of the statistics.
         std::string to_string() const;
+
+        /// Creates a view of the recorded statistics: each value is named after its variable.
+        /// partition_constant_counts is a list: its size (the number of shared sources) is named
+        /// "partition_constant_counts.size".
+        /// @return The named statistic values.
+        StatisticsView make_view() const;
     };
 
     /// Collection statistics and the constants grouped for sharing.
