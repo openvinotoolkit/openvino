@@ -3065,6 +3065,9 @@ INSTANTIATE_TEST_SUITE_P(permute_spatial_rotate, permute_spatial_rotate_test,
         permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 4, 2, 3}, {1, 1, 40, 32, 64}, spatial_rotate_fused::none},
         permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 3, 4, 2}, {1, 2, 64, 40, 35}, spatial_rotate_fused::sigmoid},
         permute_spatial_rotate_params{data_types::f32, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 5, 7, 3}, spatial_rotate_fused::sigmoid},
+        // small spatial, many channels: features are split across work-groups (uneven tail for F=97)
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 4, 2, 3}, {1, 512, 3, 5, 7}, spatial_rotate_fused::none},
+        permute_spatial_rotate_params{data_types::f32, format::bfzyx, {0, 1, 3, 4, 2}, {2, 97, 3, 5, 7}, spatial_rotate_fused::sigmoid},
         // full-sized fused Add (planar addend) stays on permute_spatial_rotate for both rotations
         permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 4, 2, 3}, {1, 3, 20, 33, 40}, spatial_rotate_fused::add_full},
         permute_spatial_rotate_params{data_types::f32, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 9, 35, 17}, spatial_rotate_fused::add_full},
