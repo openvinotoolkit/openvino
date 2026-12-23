@@ -198,7 +198,8 @@ TEST_P(moe_3gemm_gemv_scheme, accuracy_and_selected_path) {
     auto topo = make_topology(param);
     auto cfg = get_test_default_config(engine);
     cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    // Use the production automatic threshold, not a forced implementation.
+    // The default threshold is 5 for 4-bit weights on Xe2+ (the grouped GEMM above it): force the GEMV for all the token counts
+    cfg.set_property(ov::intel_gpu::moe_batched_gemv_threshold(32));
     auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), param.cached);
     const auto inst = net->get_primitive("moe");
     ASSERT_NE(inst->get_impl()->m_manager, nullptr);

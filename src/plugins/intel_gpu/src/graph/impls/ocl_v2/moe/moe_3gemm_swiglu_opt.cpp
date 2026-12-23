@@ -452,27 +452,6 @@ size_t get_gemv_iteration_size(const RuntimeParams& params) {
     return config.hidden_size % (4 * sg) == 0 && config.inter_size % (4 * sg) == 0 ? 4 * sg : 2 * sg;
 }
 
-// U4_GROUP_LOAD8 of moe_3gemm_swiglu_mlp.cl: unsigned u4 weights on f16 activations, read 8 group-64 iterations at a time
-// (one byte per lane), with the weight storage and the per-group arithmetic unchanged
-bool can_use_u4_group_load8(const RuntimeParams& params) {
-    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    const auto is_u4 = [&](MOE3GemmInputIndex weight) {
-        return params.get_input_layout(static_cast<size_t>(weight)).data_type == ov::element::u4;
-    };
-    const bool sg32 = get_gemv_subgroup_size(params) == 32;
-    // Its N_BLOCK 16 dispatch has 8 times fewer subgroups than the MOE_WIDE gate_up one: too few to fill a discrete GPU
-    const bool integrated = params.get_device_info().dev_type == cldnn::device_type::integrated_gpu;
-    const bool f16_activations = params.get_input_layout(0).data_type == ov::element::f16;
-    const bool u4_weights = is_u4(MOE3GemmInputIndex::WEIGHT_0) && is_u4(MOE3GemmInputIndex::WEIGHT_1) && is_u4(MOE3GemmInputIndex::WEIGHT_2);
-    // With 32-wide subgroups, groups of 64 make the 64-element iterations (get_gemv_iteration_size()) whole groups
-    const bool groups_of_64 = get_group_size(config, config.hidden_size) == 64 && get_group_size(config, config.inter_size) == 64;
-    // K a whole number of 8-group loads. N, the K of the other GEMV, is then a multiple of 16 * SUBGROUP_NUM, which keeps
-    // the N_BLOCK 16 dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} uniform.
-    const bool whole_loads = config.hidden_size % (8 * 64) == 0 && config.inter_size % (8 * 64) == 0;
-    static_assert((8 * 64) % (16 * SUBGROUP_NUM) == 0, "U4_GROUP_LOAD8 needs N a multiple of 16 * SUBGROUP_NUM");
-    return sg32 && integrated && f16_activations && u4_weights && groups_of_64 && whole_loads;
-}
-
 // The shape constraints of the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). They come from the kernels, and they also
 // keep the dispatch uniform (no non-uniform work-group).
 bool is_gemv_shape_supported(const RuntimeParams& params) {
@@ -524,6 +503,29 @@ bool routed_weights_are_4bit(const RuntimeParams& params) {
     return std::all_of(routed_weights.begin(), routed_weights.end(), [&](MOE3GemmInputIndex idx) {
         return is_4bit(params.get_input_layout(static_cast<size_t>(idx)).data_type);
     });
+}
+
+// U4_GROUP_LOAD8 of moe_3gemm_swiglu_mlp.cl: unsigned u4 weights on f16 activations, read 8 group-64 iterations at a time
+// (one byte per lane), with the weight storage and the per-group arithmetic unchanged
+bool can_use_u4_group_load8(const RuntimeParams& params) {
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    const auto is_unsigned = [&](MOE3GemmInputIndex weight) {
+        return !ov::element::Type(params.get_input_layout(static_cast<size_t>(weight)).data_type).is_signed();
+    };
+    const bool sg32 = get_gemv_subgroup_size(params) == 32;
+    // Its N_BLOCK 16 dispatch has 8 times fewer subgroups than the MOE_WIDE gate_up one: too few to fill a discrete GPU
+    const bool integrated = params.get_device_info().dev_type == cldnn::device_type::integrated_gpu;
+    const bool f16_activations = params.get_input_layout(0).data_type == ov::element::f16;
+    // The kernel decodes unsigned nibbles only
+    const bool u4_weights = routed_weights_are_4bit(params) && is_unsigned(MOE3GemmInputIndex::WEIGHT_0) && is_unsigned(MOE3GemmInputIndex::WEIGHT_1) &&
+                            is_unsigned(MOE3GemmInputIndex::WEIGHT_2);
+    // With 32-wide subgroups, groups of 64 make the 64-element iterations (get_gemv_iteration_size()) whole groups
+    const bool groups_of_64 = get_group_size(config, config.hidden_size) == 64 && get_group_size(config, config.inter_size) == 64;
+    // K a whole number of 8-group loads. N, the K of the other GEMV, is then a multiple of 16 * SUBGROUP_NUM, which keeps
+    // the N_BLOCK 16 dispatch {.., SG, N / 16} / {1, SG, SUBGROUP_NUM} uniform.
+    const bool whole_loads = config.hidden_size % (8 * 64) == 0 && config.inter_size % (8 * 64) == 0;
+    static_assert((8 * 64) % (16 * SUBGROUP_NUM) == 0, "U4_GROUP_LOAD8 needs N a multiple of 16 * SUBGROUP_NUM");
+    return sg32 && integrated && f16_activations && u4_weights && groups_of_64 && whole_loads;
 }
 
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
