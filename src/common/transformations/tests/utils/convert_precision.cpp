@@ -471,6 +471,35 @@ TEST(TransformationTests, ConvertPrecision_DisableI64ToI32OnSubgraph) {
     EXPECT_TRUE(found_i32_add);
 }
 
+TEST(TransformationTests, ConvertPrecision_DisabledFloatMarkAddsNoBoundaryConverts) {
+    std::shared_ptr<Model> model;
+    std::shared_ptr<v0::Relu> relu;
+    std::shared_ptr<v0::Exp> exp;
+    {
+        auto input = std::make_shared<v0::Parameter>(element::f32, Shape{2});
+        auto to_f16 = std::make_shared<v0::Convert>(input, element::f16);
+        relu = std::make_shared<v0::Relu>(to_f16);
+        exp = std::make_shared<v0::Exp>(relu);
+        disable_conversion(relu, element::f16, element::f32);
+
+        model = std::make_shared<Model>(OutputVector{exp}, ParameterVector{input});
+
+        pass::Manager manager;
+        const precisions_map precisions = {{element::f16, element::f32}};
+        manager.register_pass<pass::ConvertPrecision>(precisions, type_to_fuse_map{}, false, false);
+        manager.run_passes(model);
+    }
+
+    const auto ops = model->get_ops();
+    EXPECT_EQ(std::count_if(ops.begin(),
+                            ops.end(),
+                            [](const std::shared_ptr<Node>& op) {
+                                return ov::is_type<v0::Convert>(op);
+                            }),
+              1);
+    EXPECT_EQ(exp->get_input_node_ptr(0), relu.get());
+}
+
 TEST(TransformationTests, ConvertPrecision_ConstantRelu) {
     std::shared_ptr<Model> f(nullptr);
     {

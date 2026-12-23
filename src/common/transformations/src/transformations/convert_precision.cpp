@@ -299,14 +299,11 @@ bool convert_function_precision(ov::pass::PassBase& pass,
         }
     }
 
-    // Precision sensitive marks target f16/f32, so keep the boundary alignment for integer conversions
-    // (plugins may pass keep_sensitive_in_fp32 when they convert i64/u64 to i32).
+    // Float boundaries are aligned by AlignMixedFP32FP16Types, so only align integer conversions here.
     precisions_map boundary_precisions = precisions;
-    if (keep_sensitive_in_fp32) {
-        ov::util::erase_if(boundary_precisions, [](const precisions_map::value_type& entry) {
-            return ov::element::Type(entry.first).is_real() || entry.second.is_real();
-        });
-    }
+    ov::util::erase_if(boundary_precisions, [](const precisions_map::value_type& entry) {
+        return ov::element::Type(entry.first).is_real() || entry.second.is_real();
+    });
     if (!boundary_precisions.empty()) {
         is_changed =
             align_disabled_precision_boundaries(f, boundary_precisions, convert_input_output_precision) || is_changed;
