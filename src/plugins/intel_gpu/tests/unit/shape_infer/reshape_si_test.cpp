@@ -5,6 +5,7 @@
 #include "openvino/core/partial_shape.hpp"
 #include "test_utils.h"
 
+#include <intel_gpu/primitives/arg_max_min.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/data.hpp>
@@ -15,6 +16,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <optional>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -308,4 +310,103 @@ INSTANTIATE_TEST_SUITE_P(smoke, unsqueeze_test,
             layout{ov::PartialShape{1, 1, 10, 20, 1, 30}, data_types::f32, format::bfwzyx, get_pad(format::bfwzyx, {3, 5}, true)}
         }
     }));
+
+// Unsqueeze fed by port 1 of a two-output producer (arg_max_min as TopK). The ports have different shapes, types and padding,
+// so any use of port 0 instead of the consumed port gives a wrong result.
+static void check_unsqueeze_after_multi_output(const layout& port0_layout,
+                                               const layout& port1_layout,
+                                               const layout& expected_layout,
+                                               bool expected_in_place,
+                                               const std::optional<padding>& adjusted_padding = std::nullopt) {
+    auto& engine = get_test_engine();
+
+    auto producer_prim = std::make_shared<arg_max_min>("producer",
+                                                       std::vector<input_info>{input_info("input")},
+                                                       ov::op::TopKMode::MAX,
+                                                       1,
+                                                       0,
+                                                       ov::op::TopKSortType::SORT_VALUES,
+                                                       false,
+                                                       false,
+                                                       data_types::f32,
+                                                       2);
+    producer_prim->output_paddings = {padding(), padding()};
+    producer_prim->output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::i32}};
+    // A static pattern is required for runtime padding propagation in unsqueeze mode
+    auto unsqueeze_prim = std::make_shared<reshape>("output",
+                                                    input_info("producer", 1),
+                                                    false,
+                                                    std::vector<int64_t>{1},
+                                                    ov::PartialShape::dynamic(5),
+                                                    reshape::reshape_mode::unsqueeze);
+    cldnn::program prog(engine);
+
+    auto& producer_node = prog.get_or_create(producer_prim);
+    auto& unsqueeze_node = prog.get_or_create(unsqueeze_prim);
+
+    auto port0 = port0_layout;
+    auto port1 = port1_layout;
+    producer_node.set_output_layout(port0, false, 0);
+    producer_node.set_output_layout(port1, false, 1);
+
+    // The port of the dependency is taken from the reshape primitive inputs
+    program_wrapper::add_connection(prog, producer_node, unsqueeze_node);
+    ASSERT_EQ(unsqueeze_node.get_dependency_with_port(0).second, 1);
+
+    auto params = unsqueeze_node.get_kernel_impl_params();
+    ASSERT_EQ(params->get_input_layout(0), port1_layout);
+    auto res = reshape_inst::calc_output_layouts<ov::PartialShape>(unsqueeze_node, *params);
+
+    ASSERT_EQ(res.size(), 1);
+    ASSERT_EQ(res[0], expected_layout);
+
+    auto& typed_node = unsqueeze_node.as<reshape>();
+    ASSERT_EQ(typed_node.get_input_port_layout(), port1_layout);
+
+    unsqueeze_node.set_output_layout(res[0], false);
+
+    ASSERT_EQ(typed_node.has_padding(), static_cast<bool>(port1_layout.data_padding));
+    ASSERT_EQ(typed_node.is_in_place(), expected_in_place);
+
+    // Same sequence as prepare_buffer_fusing
+    ASSERT_EQ(typed_node.has_outer_padding_offset(), adjusted_padding.has_value());
+    if (typed_node.has_outer_padding_offset()) {
+        typed_node.adjust_output_padding();
+    }
+    ASSERT_EQ(unsqueeze_node.get_output_layout(false).data_padding, adjusted_padding.value_or(expected_layout.data_padding));
+}
+
+TEST(reshape_multi_output_input_test, unsqueeze_without_padding) {
+    // Port 0 is padded, port 1 is not: the padding of the other port must not leak into the result
+    check_unsqueeze_after_multi_output(layout{ov::PartialShape{1, 1, 8, 64}, data_types::f32, format::bfyx, get_pad(format::bfyx, {2}, true)},
+                                       layout{ov::PartialShape{1, 10, 20, 30}, data_types::i32, format::bfyx},
+                                       layout{ov::PartialShape{1, 1, 10, 20, 30}, data_types::i32, format::bfzyx},
+                                       true);
+}
+
+TEST(reshape_multi_output_input_test, unsqueeze_with_dynamic_padding) {
+    // Port 0 is not padded, port 1 has dynamic padding: it must be propagated to the unsqueeze output
+    check_unsqueeze_after_multi_output(layout{ov::PartialShape{1, 1, 8, 64}, data_types::f32, format::bfyx},
+                                       layout{ov::PartialShape{1, 10, 20, 30}, data_types::i32, format::bfyx, get_pad(format::bfyx, {2}, true)},
+                                       layout{ov::PartialShape{1, 1, 10, 20, 30}, data_types::i32, format::bfzyx, get_pad(format::bfzyx, {3}, true)},
+                                       true);
+}
+
+TEST(reshape_multi_output_input_test, unsqueeze_with_static_padding) {
+    // Port 0 is not padded, port 1 has static padding: it is not propagated, so the unsqueeze can't be in place
+    check_unsqueeze_after_multi_output(layout{ov::PartialShape{1, 1, 8, 64}, data_types::f32, format::bfyx},
+                                       layout{ov::PartialShape{1, 10, 20, 30}, data_types::i32, format::bfyx, get_pad(format::bfyx, {2}, false)},
+                                       layout{ov::PartialShape{1, 1, 10, 20, 30}, data_types::i32, format::bfzyx},
+                                       false);
+}
+
+TEST(reshape_multi_output_input_test, unsqueeze_with_outer_padding) {
+    // Port 1 is padded along batch only: the output batch padding is recalculated from the port 1 pitches
+    check_unsqueeze_after_multi_output(layout{ov::PartialShape{1, 1, 8, 64}, data_types::f32, format::bfyx},
+                                       layout{ov::PartialShape{1, 10, 20, 30}, data_types::i32, format::bfyx, get_pad(format::bfyx, {0}, false)},
+                                       layout{ov::PartialShape{1, 1, 10, 20, 30}, data_types::i32, format::bfzyx},
+                                       false,
+                                       padding({13, 0, 0, 0}, {0, 0, 0, 0}));
+}
+
 }  // shape_infer_tests

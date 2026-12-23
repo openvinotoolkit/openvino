@@ -288,6 +288,9 @@ VectorDims per_group_shape(const MemoryPtr& mem) {
 MemoryPtr prepare_decompression_memory(const MemoryPtr& mem,
                                        const dnnl::memory::desc& prim_md,
                                        const dnnl::engine& eng) {
+    if (!mem || mem->getDesc().empty()) {
+        return {};
+    }
     const auto group_count = mem->getShape().getStaticDims()[0];
     auto expected_desc =
         add_batch_dim(MemoryDescUtils::convertToBlockedMemoryDesc(
