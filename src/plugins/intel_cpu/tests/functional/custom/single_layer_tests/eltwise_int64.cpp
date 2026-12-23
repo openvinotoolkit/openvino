@@ -19,6 +19,7 @@
 #include "openvino/op/negative.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
@@ -305,6 +306,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_EltwiseInt64_Unary,
 
 TEST_P(EltwiseInt64ChainCPUTest, CompareWithRefs) {
     run();
+
+    size_t eltwiseCount = 0;
+    for (const auto& node : compiledModel.get_runtime_model()->get_ops()) {
+        const auto& info = node->get_rt_info();
+        if (info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>() != "Eltwise") {
+            continue;
+        }
+        ++eltwiseCount;
+        EXPECT_EQ(info.at(ov::exec_model_info::RUNTIME_PRECISION).as<ov::element::Type>(), GetParam());
+    }
+    EXPECT_GT(eltwiseCount, 0u);
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_EltwiseInt64_Chain,
