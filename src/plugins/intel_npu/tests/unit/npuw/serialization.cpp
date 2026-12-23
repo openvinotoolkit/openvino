@@ -725,7 +725,7 @@ void expect_lazy_tensor_transform_types_equal(const ov::npuw::weights::LazyTenso
     }
 }
 
-std::string build_import_blob(ov::npuw::CompiledModelDescTestAccessor::SubmodelDesc& desc,
+std::string build_import_blob(ov::npuw::CompiledModelDescTestAccessor::SubmodelVec& descs,
                               bool is_weightless = false,
                               bool encrypted = false) {
     using namespace ov::npuw::orc;
@@ -741,14 +741,16 @@ std::string build_import_blob(ov::npuw::CompiledModelDescTestAccessor::SubmodelD
     write_file_header(out, schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA);
 
     auto write_children = [&](std::ostream& body) {
-        ov::npuw::s11n::WeightsContext weights_ctx(is_weightless, {});
-        with_leaf_section(body,
-                          CompiledModelDescTestAccessor::SubmodelDesc::kOrcType,
-                          CompiledModelDescTestAccessor::SubmodelDesc::kOrcVersion,
-                          [&] {
-                              auto desc_stream = Stream::writer(body);
-                              desc.serialize(desc_stream, weights_ctx, std::size_t{0});
-                          });
+        ov::npuw::s11n::ExportWeightsContext weights_ctx{is_weightless, {}};
+        for (auto& desc : descs) {
+            with_leaf_section(body,
+                              CompiledModelDescTestAccessor::SubmodelDesc::kOrcType,
+                              CompiledModelDescTestAccessor::SubmodelDesc::kOrcVersion,
+                              [&] {
+                                  auto desc_stream = Stream::writer(body);
+                                  desc.serialize(desc_stream, weights_ctx, std::size_t{0});
+                              });
+        }
         with_leaf_section(body, ov::npuw::weights::Bank::kOrcType, ov::npuw::weights::Bank::kOrcVersion, [&] {
             auto bank_stream = Stream::writer(body);
             std::string bank_name;
@@ -804,16 +806,6 @@ std::string build_import_blob(ov::npuw::CompiledModelDescTestAccessor::SubmodelD
     return out.str();
 }
 
-std::string build_blob_with_out_of_range_replaced_by(std::size_t out_of_range_index) {
-    auto desc = ov::npuw::CompiledModelDescTestAccessor::make();
-    desc.replaced_by = out_of_range_index;
-    auto& closure = ov::npuw::CompiledModelDescTestAccessor::closure(desc).get();
-    closure.closure.resize(1);
-    closure.closure_uid = {5};
-    closure.is_remote = {false};
-    return build_import_blob(desc);
-}
-
 class FinalizationSubCompiledModel : public MockSubCompiledModel {
 public:
     using MockSubCompiledModel::MockSubCompiledModel;
@@ -841,6 +833,8 @@ void expect_weightless_import_finalization_failure(bool encrypted) {
     closure.is_remote = {false};
     auto constant = make_weightless_constant_from_bytes(ov::element::u8, ov::Shape{1}, {0x7F}, 0);
     desc.lazy_closure.emplace_back(constant);
+    ov::npuw::CompiledModelDescTestAccessor::SubmodelVec descs;
+    descs.push_back(std::move(desc));
 
     const auto weights_file = write_binary_file("finalization_failure", {0x7F});
     ov::AnyMap properties{{ov::weights_path.name(), weights_file.path.string()}};
@@ -861,10 +855,59 @@ void expect_weightless_import_finalization_failure(bool encrypted) {
         OPENVINO_THROW("Injected weights finalization allocation failure");
     });
 
-    std::stringstream input(build_import_blob(desc, true, encrypted));
+    std::stringstream input(build_import_blob(descs, true, encrypted));
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(input, plugin, properties),
                                   ov::Exception,
                                   "Injected weights finalization allocation failure");
+}
+
+// The funcall closure is larger than its body's inputs: only validate_submodels() rejects it, and the body's
+// bank-tracked closure makes the weights bank consumption fail with a different error if it ran first.
+void expect_funcall_closure_overflow_rejected_before_weights_bank(bool encrypted) {
+    using Access = ov::npuw::CompiledModelDescTestAccessor;
+
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    auto plugin = std::make_shared<NullPlugin>();
+    plugin->set_core(core);
+    auto body_model = std::make_shared<FinalizationSubCompiledModel>(make_validation_model(1), plugin, ov::AnyMap{});
+
+    Access::SubmodelVec descs;
+    auto body = Access::make();
+    Access::compiled_model(body) = {body_model, {}};
+    body.replaced_by = 0;
+    auto& body_closure = Access::closure(body).get();
+    body_closure.closure.resize(1);
+    body_closure.closure_uid = {5};
+    body_closure.is_remote = {false};
+    descs.push_back(std::move(body));
+
+    auto funcall = Access::make();
+    funcall.replaced_by = 0;
+    auto& funcall_closure = Access::closure(funcall).get();
+    funcall_closure.closure = {ov::Tensor(ov::element::u8, ov::Shape{1}), ov::Tensor(ov::element::u8, ov::Shape{1})};
+    funcall_closure.closure_uid = {-1, -1};
+    funcall_closure.is_remote = {false, false};
+    descs.push_back(std::move(funcall));
+
+    ov::AnyMap properties;
+    if (encrypted) {
+        auto codec = [](const std::string& input) {
+            auto output = input;
+            for (auto& byte : output) {
+                byte ^= 0x5A;
+            }
+            return output;
+        };
+        properties[ov::cache_encryption_callbacks.name()] = ov::EncryptionCallbacks{codec, codec};
+    }
+
+    EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
+        .WillOnce(testing::Return(ov::SoPtr<ov::ICompiledModel>{body_model, {}}));
+
+    std::stringstream input(build_import_blob(descs, false, encrypted));
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(input, plugin, properties),
+                                  ov::Exception,
+                                  "exceeds n_model_inputs");
 }
 
 std::shared_ptr<ov::MockICore> make_host_tensor_core() {
@@ -2583,19 +2626,13 @@ TEST(SerializationTest, FuncallSubmodelClosureOverflowFails) {
     EXPECT_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels), ov::Exception);
 }
 
-// Ordering test: a blob-supplied replaced_by must be rejected by validate_submodels() (a
-// "replaced_by" error) before weights-bank consumption. Later code is already bounds-checked, so
-// without that ordering the same blob fails less precisely, in submodel_device(), with
-// "Invalid NPUW replacement submodel index". Goes through the real import entry point, since a
-// direct call to validate_submodels() cannot prove the order.
-TEST(SerializationTest, ImportRejectsOutOfRangeReplacedByBeforeWeightsBankConsumption) {
-    auto plugin = std::make_shared<NullPlugin>();
-    const auto blob = build_blob_with_out_of_range_replaced_by(/*out_of_range_index=*/42u);
+// Goes through the real import entry point, since a direct validate_submodels() call cannot prove the order.
+TEST(SerializationTest, ImportRejectsFuncallClosureOverflowBeforeWeightsBankConsumptionPlainContainer) {
+    expect_funcall_closure_overflow_rejected_before_weights_bank(false);
+}
 
-    std::stringstream input(blob, std::ios::in | std::ios::out | std::ios::binary);
-    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(input, plugin, {}),
-                                  ov::Exception,
-                                  "replaced_by");
+TEST(SerializationTest, ImportRejectsFuncallClosureOverflowBeforeWeightsBankConsumptionEncryptedContainer) {
+    expect_funcall_closure_overflow_rejected_before_weights_bank(true);
 }
 
 TEST(SerializationTest, WeightlessImportPropagatesFinalizationFailurePlainContainer) {

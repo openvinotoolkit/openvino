@@ -1855,6 +1855,10 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     if (compiled->m_eval_future.valid()) {
         compiled->m_eval_future.get();
+        // Delayed::done is a plain bool, so mark every closure ready here, before concurrent requests can race on it.
+        for (auto& submodel : compiled->m_compiled_submodels) {
+            static_cast<void>(submodel.closure.get());
+        }
     }
 
     compiled->implement_properties();
