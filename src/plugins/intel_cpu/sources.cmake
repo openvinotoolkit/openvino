@@ -828,6 +828,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_grouped_matmul_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_inner_product_gemm.cpp
     ${CPU_SRC_DIR}/nodes/executors/dnnl/dnnl_inner_product_gemm.hpp
+    ${CPU_SRC_DIR}/nodes/executors/x64/dnnl_decompressed_matmul_executor.cpp
+    ${CPU_SRC_DIR}/nodes/executors/x64/dnnl_decompressed_matmul_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/x64/gdn_jit_executor.cpp
     ${CPU_SRC_DIR}/nodes/executors/x64/gdn_jit_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/x64/jit_transpose.cpp
@@ -869,6 +871,11 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_kernel_base.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_matmul_small.cpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_matmul_small.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/weight_decompression/jit_weight_decompression_base.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/weight_decompression/nf4_decompression_kernel.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/weight_decompression/nf4_decompression_kernel.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/weight_decompression/weight_decompression_kernel.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/x64/weight_decompression/weight_decompression_kernel.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_uni_eltwise_generic.cpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/jit_uni_eltwise_generic.hpp
     ${CPU_SRC_DIR}/nodes/kernels/x64/mlp_kernel.cpp

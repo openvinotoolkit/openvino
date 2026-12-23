@@ -43,6 +43,10 @@
 #    include "nodes/executors/dnnl/dnnl_convolution_primitive.hpp"
 #    include "onednn/iml_type_mapper.h"
 #endif
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "nodes/executors/x64/dnnl_decompressed_matmul_executor.hpp"
+#    include "nodes/kernels/x64/weight_decompression/weight_decompression_kernel.hpp"
+#endif
 
 #if defined(OV_CPU_WITH_KLEIDIAI)
 #    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
@@ -85,10 +89,10 @@ static const TypeMapping dnnlFCTypeMapping {
     {{_u8 | _i8, _i8, _f16, _u8 | _i8 | _i32 | _bf16 | _f32}, {bypass(), bypass(), just<f32>(), bypass()}},
     {{_u8 | _i8, _i8, _any, _any}, {bypass(), bypass(), just<f32>(), just<f32>()}},
     // compresses int weights (@todo more strict requrements for output precision?)
-    {{_bf16, _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u2 | _u3, _any, _any},       {bypass(), bypass(), use<0>(), use<0>()},
+    {{_bf16, _u8 | _i8 | _u4 | _i4 | _f4e2m1 | _u2 | _u3, _any, _any},       {bypass(), bypass(), use<0>(), use<0>()},
      []() { return ov::with_cpu_x86_bfloat16(); }}, // Ticket 122347
-    {{_bf16, _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u3, _any, _any},       {just<f32>(), bypass(), just<f32>(), just<f32>()}},
-    {{_f32,  _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u2 | _u3, _any, _any},       {bypass(), bypass(), use<0>(), use<0>()}},
+    {{_bf16, _u8 | _i8 | _u4 | _i4 | _f4e2m1 | _u3, _any, _any},       {just<f32>(), bypass(), just<f32>(), just<f32>()}},
+    {{_f32,  _u8 | _i8 | _u4 | _i4 | _f4e2m1 | _u2 | _u3, _any, _any},       {bypass(), bypass(), use<0>(), use<0>()}},
     // @todo should we fallback to FPXX instead of _f32?
     {{_any, _any, _any, _any},                                {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
     // @todo explicitly cover configuration limitations for oneDNN on ARM
@@ -164,6 +168,11 @@ static const TypeMapping dnnlMatMulTypeMapping {
      []() { return hasFp8WeightsDecompressionSupport(ov::element::bf16); }},
     {{_f16, _f8e4m3 | _f8e5m2, _any, _any},                   {bypass(), bypass(), use<0>(), use<0>()},
      []() { return hasFp8WeightsDecompressionSupport(ov::element::f16); }},
+    // plugin-side decompressed weights executed via oneDNN matmul
+    {{_bf16, _nf4, _any, _any},                               {bypass(), bypass(), use<0>(), use<0>()},
+     []() { return ov::with_cpu_x86_bfloat16(); }},
+    {{_bf16, _nf4, _any, _any},                               {just<f32>(), bypass(), just<f32>(), just<f32>()}},
+    {{_f32,  _nf4, _any, _any},                               {bypass(), bypass(), use<0>(), use<0>()}},
     // @todo should we fallback to FPXX instead of _f32?
     {{_any, _any, _any, _any},                                {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
     // @todo explicitly cover configuration limitations for oneDNN on ARM
@@ -174,7 +183,13 @@ static const TypeMapping dnnlMatMulTypeMapping {
     // fp8 weights are decompressed by dnnl::matmul rather than by the dnnl FC primitive
     const bool fp8Decompression = any_of(weiType(config), f8e4m3, f8e5m2) &&
                                   DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
-    return !fp8Decompression &&
+    // plugin-side low-precision weights are decompressed in the CPU plugin and dispatched to oneDNN matmul
+#if defined(OPENVINO_ARCH_X86_64)
+    const bool pluginDecompression = WeightDecompressionKernel::supports(weiType(config), srcType(config));
+#else
+    const bool pluginDecompression = false;
+#endif
+    return !fp8Decompression && !pluginDecompression &&
            !DnnlFCPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config), config.attrs.modelType);
 }
 
@@ -414,6 +429,24 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
             },
             AcceptsAnyShape<FCAttrs>,
             CreateDefault<MatMulKleidiAIExecutor, FCAttrs>{}
+            )
+        OV_CPU_INSTANCE_X64(
+            "matmul_decompressed_dnnl",
+            ExecutorType::Dnnl,
+            OperationType::MatMul,
+            // supports
+            [](const FCConfig& config) -> bool {
+                return DnnlDecompressedMatMulExecutor::supports(config);
+            },
+            // createOptimalConfig
+            [](const FCConfig& config) -> std::optional<executor::Config<FCAttrs>> {
+                return createOptimalConfigCommon(config,
+                                                 dnnlMatMulTypeMapping,
+                                                 dnnlFCLayoutConfig,
+                                                 fcMappingNotation);
+            },
+            AcceptsAnyShape<FCAttrs>,
+            CreateDefault<DnnlDecompressedMatMulExecutor, FCAttrs>{}
             )
         OV_CPU_INSTANCE_DNNL(
             "matmul_dnnl",
