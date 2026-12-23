@@ -168,17 +168,20 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     [[nodiscard]] virtual cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const {
         cldnn::kernel_arguments_data args;
 
+        args.inputs.reserve(instance.inputs_memory_count());
         for (size_t i = 0; i < instance.inputs_memory_count(); i++) {
             args.inputs.push_back(instance.input_memory_ptr(i));
         }
 
         if (instance.has_fused_primitives()) {
             size_t count = instance.get_fused_mem_count();
+            args.fused_op_inputs.reserve(count);
             for (size_t i = 0; i < count; i++) {
                 args.fused_op_inputs.push_back(instance.fused_memory(i));
             }
         }
 
+        args.outputs.reserve(instance.outputs_memory_count());
         for (size_t i = 0; i < instance.outputs_memory_count(); i++) {
             args.outputs.push_back(instance.output_memory_ptr(i));
         }
@@ -207,7 +210,9 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
     void update_stages_flags(const cldnn::primitive_inst& instance) {
         const auto current_flags = instance.get_impl_params()->flags.to_ulong();
         constexpr size_t mask_args = (1 << cldnn::ExecutionFlags::ARG_UPDATE_REQUIRED) | (1 << cldnn::ExecutionFlags::IMPL_CHANGED);
-        constexpr size_t mask_dispatch = (1 << cldnn::ExecutionFlags::SHAPE_CHANGED);
+        // A cached static impl taking over for an unchanged shape (IMPL_CHANGED without SHAPE_CHANGED) has never run its
+        // dispatch data function, so its dispatch data and scalars must be refreshed as well.
+        constexpr size_t mask_dispatch = (1 << cldnn::ExecutionFlags::SHAPE_CHANGED) | (1 << cldnn::ExecutionFlags::IMPL_CHANGED);
         for (auto& stage : _stages) {
             stage->kd.need_args_update = (current_flags & mask_args) != 0;
             stage->kd.need_dispatch_data_update = (current_flags & mask_dispatch) != 0;

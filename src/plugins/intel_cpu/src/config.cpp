@@ -203,6 +203,16 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
                                ov::intel_cpu::tbb_partitioner.name(),
                                ". Expected only ov::intel_cpu::TbbPartitioner::STATIC/AUTO");
             }
+        } else if (key == ov::intel_cpu::multi_app_thread_sync_execution.name()) {
+            try {
+                multiAppThreadSyncExecution = val.as<bool>();
+            } catch (ov::Exception&) {
+                OPENVINO_THROW("Wrong value ",
+                               val.as<std::string>(),
+                               " for property key ",
+                               ov::intel_cpu::multi_app_thread_sync_execution.name(),
+                               ". Expected only true/false.");
+            }
         } else if (key == ov::hint::dynamic_quantization_group_size.name()) {
             try {
                 fcDynamicQuantizationGroupSizeSetExplicitly = true;
@@ -211,6 +221,15 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
                 OPENVINO_THROW("Wrong value for property key ",
                                ov::hint::dynamic_quantization_group_size.name(),
                                ". Expected only unsigned integer numbers");
+            }
+        } else if (key == ov::hint::activations_scale_factor.name()) {
+            try {
+                activationsScaleFactor = val.as<float>();
+                activationsScaleFactorSetExplicitly = true;
+            } catch (const ov::Exception&) {
+                OPENVINO_THROW("Wrong value for property key ",
+                               ov::hint::activations_scale_factor.name(),
+                               ". Expected only float numbers");
             }
         } else if (key == ov::enable_profiling.name()) {
             try {
@@ -624,6 +643,11 @@ void Config::applyRtInfo(const std::shared_ptr<const ov::Model>& model) {
         model->has_rt_info({"runtime_options", ov::hint::dynamic_quantization_group_size.name()})) {
         this->fcDynamicQuantizationGroupSize =
             model->get_rt_info<uint64_t>({"runtime_options", ov::hint::dynamic_quantization_group_size.name()});
+    }
+    if (!activationsScaleFactorSetExplicitly &&
+        model->has_rt_info({"runtime_options", ov::hint::activations_scale_factor.name()})) {
+        this->activationsScaleFactor =
+            model->get_rt_info<float>({"runtime_options", ov::hint::activations_scale_factor.name()});
     }
     if (!keyCachePrecisionSetExplicitly && model->has_rt_info({"runtime_options", ov::key_cache_precision.name()})) {
         this->keyCachePrecision =

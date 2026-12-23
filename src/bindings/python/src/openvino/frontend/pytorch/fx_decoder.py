@@ -6,6 +6,7 @@
 
 import logging
 import inspect
+import math
 import operator
 from functools import lru_cache
 import torch
@@ -21,13 +22,28 @@ except ImportError:
 
 from openvino.frontend.pytorch.py_pytorch_frontend import _Type as DecoderType
 from openvino.frontend.pytorch.decoder_base import TorchDecoderBase
-from openvino import PartialShape, Type as OVType, OVAny, Shape
+from openvino import Dimension, PartialShape, Type as OVType, OVAny, Shape
 from openvino.frontend.pytorch.utils import (
     make_constant, fetch_attr, pt_to_ov_type_map, pt_to_scalar_type_map,
-    torch_tensor_to_ov_const)
+    to_ov_float_type, torch_tensor_to_ov_const)
 from openvino.frontend.pytorch.vmap_lowering import lower_vmap_regions
 
 logger = logging.getLogger(__name__)
+
+
+def spec_children(spec):
+    # children() replaces the deprecated children_specs in newer torch versions
+    return list(spec.children()) if hasattr(spec, "children") else list(spec.children_specs)
+
+
+def _real_dtype_from_meta(node):
+    value = node.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        value = node.meta.get("tensor_meta")
+    dtype = getattr(value, "dtype", None)
+    if isinstance(dtype, torch.dtype) and not dtype.is_complex:
+        return pt_to_ov_type_map.get(str(dtype))
+    return None
 
 
 class IndexedNodes:
@@ -222,8 +238,10 @@ class TorchFXPythonDecoder (BaseFXDecoder):
     def __init__(self, pt_module, fx_gm=None, nodes=None,
                  mark_node_callback=None, input_shapes=None,
                  input_types=None, dynamic_shapes=False,
-                 op_type_mapping=None, output_names=None):
+                 op_type_mapping=None, output_names=None, shared_memory=True,
+                 constant_inputs=None, default_float_type=None):
         super().__init__(mark_node_callback)
+        self._set_default_float_type(to_ov_float_type(default_float_type))
         if isinstance(pt_module, torch.fx.GraphModule):
             lowered = lower_vmap_regions(pt_module)
             fx_gm = lowered if fx_gm is pt_module else fx_gm
@@ -231,23 +249,37 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         self.pt_module = pt_module
         self.fx_gm = fx_gm if fx_gm is not None else pt_module
         self._module_extension_target_ops = op_type_mapping or {}
+        self._shared_memory = shared_memory
+        self._is_exported_program = constant_inputs is not None
+        self._flat_input_is_constant = []
         self.input_types = input_types or []
         self.input_types = [OVAny(pt_to_ov_type_map[str(t)])
                             for t in self.input_types]
         self.input_shapes = input_shapes or []
 
         self._input_signature = []
+        self._input_names = None
         self._example_input = None
 
         if isinstance(pt_module, torch.fx.graph_module.GraphModule):
             self._input_is_list = None
             self._nodes = IndexedNodes(pt_module.graph.nodes)
+            if constant_inputs is not None and len(constant_inputs) != sum(
+                    node.op == "placeholder" for node in self._nodes):
+                raise RuntimeError("Exported program input metadata does not match the FX graph placeholders")
             found_types = []
             found_shapes = []
             for i, value in enumerate(self._nodes):
                 if value.op == "placeholder":
-                    self._inputs.append(i)
                     self._input_signature.append(value.name)
+                    is_constant = (constant_inputs[len(self._flat_input_is_constant)]
+                                   if constant_inputs is not None else False)
+                    self._flat_input_is_constant.append(is_constant)
+                    if is_constant:
+                        if any(not self._is_export_guard(user) for user in value.users):
+                            raise RuntimeError(f"Exported constant input '{value.name}' is used by the graph")
+                        continue
+                    self._inputs.append(i)
 
                     found_shapes.append(self.get_found_shape(value))
                     found_types.append(self.get_found_dtype(value))
@@ -273,9 +305,16 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             if not input_types or len(input_types) == 0:
                 self.input_types = found_types
 
+            placeholder_names = list(self._input_signature)
             if hasattr(self.pt_module, "forward"):
                 input_params = inspect.signature(self.pt_module.forward).parameters
                 self._input_signature = list(input_params)
+                input_names = self._get_input_names_from_spec(placeholder_names)
+                if input_names is None and any(self._flat_input_is_constant):
+                    input_names = placeholder_names
+                if input_names is not None:
+                    self._input_names = [name for name, is_constant in zip(input_names, self._flat_input_is_constant)
+                                         if not is_constant]
 
         elif isinstance(pt_module, torch.fx.Node):
             self._nodes = nodes  # passed from outer context
@@ -330,8 +369,8 @@ class TorchFXPythonDecoder (BaseFXDecoder):
 
     @classmethod
     def from_exported_program(
-        cls, exported_program: torch.export.ExportedProgram, dynamic_shapes=True,
-        op_type_mapping=None,
+        cls, exported_program: torch.export.ExportedProgram, dynamic_shapes=False,
+        op_type_mapping=None, shared_memory=True,
     ) -> "TorchFXPythonDecoder":
         """Create a TorchFXPythonDecoder instance from an exported PyTorch program.
 
@@ -343,11 +382,36 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             to the ``target_op`` that the C++ frontend expects for
             ``ConversionExtension`` lookup.
         """
+        from torch.export.graph_signature import ConstantArgument, InputKind
+
         gm = exported_program.module()
         logger.debug(gm.code)
-        return cls(gm, dynamic_shapes=dynamic_shapes,
-                   op_type_mapping=op_type_mapping,
-                   output_names=cls._output_names_from_spec(exported_program.call_spec.out_spec))
+        constant_inputs = [isinstance(spec.arg, ConstantArgument)
+                           for spec in exported_program.graph_signature.input_specs
+                           if spec.kind == InputKind.USER_INPUT]
+        decoder = cls(gm, dynamic_shapes=dynamic_shapes,
+                      op_type_mapping=op_type_mapping,
+                      output_names=cls._output_names_from_spec(exported_program.call_spec.out_spec),
+                      shared_memory=shared_memory, constant_inputs=constant_inputs)
+        if not dynamic_shapes:
+            constraints = exported_program.range_constraints
+            for input_index, node_index in enumerate(decoder._inputs):
+                shape = cls.get_found_shape(decoder._nodes[node_index])
+                if shape is not None:
+                    decoder.input_shapes[input_index] = PartialShape(
+                        [cls._exported_dim(dim, constraints) for dim in shape])
+        return decoder
+
+    @staticmethod
+    def _exported_dim(dim, range_constraints):
+        if not isinstance(dim, torch.SymInt):
+            return int(dim)
+        bounds = range_constraints.get(dim.node.expr)
+        if bounds is None:
+            return -1
+        lower = int(bounds.lower) if bounds.lower > 2 else 0
+        upper = int(bounds.upper) if math.isfinite(bounds.upper) else -1
+        return Dimension(lower, upper)
 
     @staticmethod
     def _output_names_from_spec(out_spec):
@@ -383,6 +447,7 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         cls, model: torch.nn.Module, example_inputs,
         dynamic_shapes=None,
         module_extensions=None,
+        shared_memory=True,
     ) -> "TorchFXPythonDecoder":
         """Export a model and create a decoder, applying module extensions and auto-patching.
 
@@ -449,8 +514,7 @@ class TorchFXPythonDecoder (BaseFXDecoder):
 
         try:
             return cls.from_exported_program(
-                exported_program, dynamic_shapes=dynamic_shapes is not None,
-                op_type_mapping=op_type_mapping)
+                exported_program, op_type_mapping=op_type_mapping, shared_memory=shared_memory)
         finally:
             _clear_export_cache()
 
@@ -480,6 +544,56 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             export_args_dict["dynamic_shapes"] = dynamic_shapes
 
         return torch.export.export(model, **export_args_dict)
+
+    def _get_input_names_from_spec(self, placeholder_names: list) -> "list | None":
+        """Name each flattened input after its forward parameter, or after its placeholder inside a container.
+
+        Container arguments (list, tuple, dict) are flattened into several inputs, so the forward parameter names
+        do not line up with the input indices. Returns None if the input spec of the module is not available.
+        """
+        in_spec = getattr(self.pt_module, "_in_spec", None)
+        if in_spec is None or in_spec.num_leaves != len(placeholder_names) or len(spec_children(in_spec)) != 2:
+            return None
+        args_spec, kwargs_spec = spec_children(in_spec)
+        argument_specs = list(zip(self._input_signature, spec_children(args_spec)))
+        if kwargs_spec.num_leaves:
+            argument_specs += list(zip(kwargs_spec.context, spec_children(kwargs_spec)))
+        names = []
+        is_container_leaf = []
+        for name, spec in argument_specs:
+            start = len(names)
+            leaves = [name] if spec.is_leaf() else placeholder_names[start:start + spec.num_leaves]
+            names += leaves
+            is_container_leaf += [not spec.is_leaf()] * len(leaves)
+        if len(names) != len(placeholder_names):
+            return None
+        return TorchFXPythonDecoder._disambiguate_leaf_names(names, is_container_leaf)
+
+    @staticmethod
+    def _disambiguate_leaf_names(names, is_container_leaf):
+        # A plain argument keeps its own name. A container leaf whose placeholder name is already taken,
+        # e.g. pair[0] -> "pair_0" next to an argument called "pair_0", gets a suffix instead.
+        names = list(names)
+        taken = {name for name, leaf in zip(names, is_container_leaf) if not leaf}
+        reserved = taken | {name for name, leaf in zip(names, is_container_leaf) if leaf}
+        for i, name in enumerate(names):
+            if name is not None and is_container_leaf[i] and name in taken:
+                suffix = 1
+                while f"{name}_{suffix}" in reserved:
+                    suffix += 1
+                name = names[i] = f"{name}_{suffix}"
+                reserved.add(name)
+            taken.add(name)
+        return names
+
+    @staticmethod
+    def _is_export_guard(node):
+        return node.op == "call_module" and node.target == "_guards_fn" and not node.users
+
+    def get_input_signature_name(self, index: int) -> str:
+        if self._input_names is not None and index < len(self._input_names):
+            return self._input_names[index]
+        return super().get_input_signature_name(index)
 
     @staticmethod
     def get_found_shape(value) -> str:
@@ -584,9 +698,9 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         output = self._raw_output(index)
         if isinstance(self.pt_module, torch.fx.GraphModule) and isinstance(output, torch.fx.Node):
             # Graph outputs report the dtype recorded by export, e.g. for bodies of autocast regions.
-            value = output.meta.get("val")
-            if isinstance(value, torch.Tensor) and not value.is_complex() and str(value.dtype) in pt_to_ov_type_map:
-                return OVAny(pt_to_ov_type_map[str(value.dtype)])
+            ov_type = _real_dtype_from_meta(output)
+            if ov_type is not None:
+                return OVAny(ov_type)
         return self.get_type_for_value(output)
 
     def get_shape_for_value(self, value):
@@ -596,6 +710,10 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         return PartialShape.dynamic()
 
     def get_attribute(self, name):
+        if name == "__openvino_fx_output_dtype" and isinstance(self.pt_module, torch.fx.Node):
+            return OVAny(_real_dtype_from_meta(self.pt_module))
+        if name == "__openvino_legacy_op_type":
+            return OVAny(self.get_legacy_op_type())
         if name in self.pt_module.kwargs:
             attr = self.pt_module.kwargs[name]
             if isinstance(attr, torch.dtype):
@@ -631,6 +749,8 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         for node in self._nodes:
             if node.op in {"placeholder", "output"}:
                 continue  # skipping non-operational nodes
+            if self._is_exported_program and self._is_export_guard(node):
+                continue
             if node.op == "call_function" and str(node.target) in ["aten._assert_async.msg"]:
                 continue
             # Skip get_attr nodes that reference subgraph GraphModules
@@ -642,7 +762,8 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             decoder = TorchFXPythonDecoder(
                 node, self.fx_gm, self._nodes,
                 mark_node_callback=self.mark_node_callback,
-                op_type_mapping=self._module_extension_target_ops)
+                op_type_mapping=self._module_extension_target_ops,
+                shared_memory=self._shared_memory)
             node_idx = decoder._outputs[0][1]
             if node_idx in output_names:
                 # model output tensor gets its name, e.g. key of the returned dict
@@ -672,7 +793,8 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             subgraph,
             subgraph,  # Use subgraph as fx_gm for proper constant resolution
             mark_node_callback=self.mark_node_callback,
-            op_type_mapping=self._module_extension_target_ops
+            op_type_mapping=self._module_extension_target_ops,
+            shared_memory=self._shared_memory
         )
         self.m_decoders.append(decoder)
         return decoder
@@ -681,10 +803,13 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         if isinstance(self.pt_module, torch.fx.GraphModule):
             return "GraphModule"
         if self.pt_module.op == "call_function":
-            if type(self.pt_module.target).__name__ == "EdgeOpOverload":
-                name = self.pt_module.target.__name__
+            target = self.pt_module.target
+            if type(target).__name__ == "EdgeOpOverload":
+                name = target.__name__
+            elif inspect.isfunction(target):
+                name = f"{target.__module__}.{target.__qualname__}"
             else:
-                name = str(self._functional_out_target(self.pt_module.target))
+                name = str(self._functional_out_target(target))
             if self._module_extension_target_ops:
                 if name in self._module_extension_target_ops:
                     return self._module_extension_target_ops[name]
@@ -693,6 +818,12 @@ class TorchFXPythonDecoder (BaseFXDecoder):
             return "get_attr"  # FIXME should be aligned with get_attr from TS implementation
         else:
             return "UNKNOWN_TYPE_" + str(self.pt_module.op)
+
+    def get_legacy_op_type(self):
+        if (isinstance(self.pt_module, torch.fx.Node) and self.pt_module.op == "call_function"
+                and inspect.isfunction(self.pt_module.target)):
+            return str(self.pt_module.target)
+        return ""
 
     def get_schema(self):
         schema = getattr(getattr(self.pt_module, "target", None), "_schema", None)
@@ -755,13 +886,16 @@ class TorchFXPythonDecoder (BaseFXDecoder):
         return max_out_id + 1
 
     def _node_name_prefix(self):
+        for module_path, _ in reversed(self.pt_module.meta.get("nn_module_stack", {}).values()):
+            if module_path:
+                return f"{module_path}/{self.pt_module.name}"
         return self.pt_module.name
 
     def as_constant(self):
         assert self.pt_module.op == "get_attr", "Only get_attr is supported"
         # Extract Constant from FX module field
         ret = fetch_attr(self.fx_gm, self.pt_module.target)
-        ov_const = torch_tensor_to_ov_const(ret, shared_memory=True)
+        ov_const = torch_tensor_to_ov_const(ret, shared_memory=self._shared_memory)
         return ov_const.outputs()
 
     def input_is_none(self, index):

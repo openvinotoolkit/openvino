@@ -96,6 +96,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/conversion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/convert_color_i420.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/convert_color_nv12.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/convert_color_to_nv12.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/convolution.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/convolution_backprop_data.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/ctc_greedy_decoder.hpp
@@ -208,6 +209,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/topk.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/transpose.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/variadic_split.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/activations_scaling.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/broadcast_eltwise_eliminated.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/constant_result.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/conv1x1_weight_compressed_to_matmul.hpp
@@ -224,6 +226,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_multiply_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_squeeze_add.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_transpose_to_reshape.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/mean_pooling_f16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/memory_LSTMCell.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/msda_pattern.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/mul_conv_fusion.hpp
@@ -250,6 +253,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/simple_if.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/split_concat_memory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/split_conv_concat.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/stacked_weighted_sum.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/stateful_model.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/stridedslice_eltwise.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/transpose_matmul_fusion.hpp
@@ -404,6 +408,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/snippets/transpose_softmax.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/snippets/two_inputs_and_outputs.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/snippets/unary_activation.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/activations_scaling.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/broadcast_eltwise_eliminated.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/constant_result.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/conv1x1_weight_compressed_to_matmul.hpp
@@ -419,6 +424,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_multiply_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_squeeze_add.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_transpose_to_reshape.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/mean_pooling_f16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/memory_LSTMCell.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/msda_pattern.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/mul_conv_fusion.hpp
@@ -441,6 +447,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/scaleshift.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/split_concat_memory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/split_conv_concat.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/stacked_weighted_sum.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/stridedslice_eltwise.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/transpose_matmul_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/variadic_split_pad.hpp
@@ -537,6 +544,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/conversion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/convert_color_i420.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/convert_color_nv12.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/single_op/convert_color_to_nv12.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/convolution.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/convolution_backprop_data.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/ctc_greedy_decoder.cpp
@@ -646,6 +654,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/topk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/transpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/variadic_split.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/activations_scaling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/broadcast_eltwise_eliminated.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/constant_result.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/conv1x1_weight_compressed_to_matmul.cpp
@@ -662,6 +671,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_multiply_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_squeeze_add.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_transpose_to_reshape.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/mean_pooling_f16.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/memory_LSTMCell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/msda_pattern.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/mul_conv_fusion.cpp
@@ -689,6 +699,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/simple_if.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/split_concat_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/split_conv_concat.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/stacked_weighted_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/stridedslice_eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/transpose_matmul_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/variadic_split_pad.cpp

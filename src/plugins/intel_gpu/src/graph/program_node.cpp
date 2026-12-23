@@ -4,7 +4,10 @@
 
 #include "program_node.h"
 
+#include <algorithm>
+
 #include "activation_inst.h"
+#include "condition_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "loop_inst.h"
@@ -82,6 +85,11 @@ void program_node::replace_dependency(size_t idx, std::pair<program_node*, int32
     if (is_type<loop>()) {
         loop_node& loop = *this;
         loop.update_primitive_map(dependencies[idx].first->id(), new_dep.first->id(), true);
+    } else if (is_type<condition>()) {
+        // condition maps its inputs to the branch parameters by input id, so keep the map in sync when an input is replaced
+        // (e.g. by a reorder inserted in front of condition).
+        condition_node& cond = *this;
+        cond.update_primitive_map(dependencies[idx].first->id(), new_dep.first->id());
     }
 
     auto it = std::find(dependencies[idx].first->users.begin(), dependencies[idx].first->users.end(), this);
@@ -98,7 +106,7 @@ void program_node::replace_dependency(size_t idx, std::pair<program_node*, int32
     new_dep.first->users.push_back(this);
 }
 
-const std::vector<layout> program_node::get_input_layouts() const {
+std::vector<layout> program_node::get_input_layouts() const {
     std::vector<layout> layouts;
     for (size_t i = 0; i < dependencies.size(); i++) {
         auto input_layout = get_input_layout(i);
@@ -180,19 +188,20 @@ size_t program_node::get_total_shape_info_size() const {
 }
 
 void program_node::replace_dependency(size_t idx, program_node& new_dep, bool remove_if_dangling) {
-    return replace_dependency(idx, std::make_pair(&new_dep, 0), remove_if_dangling);
+    replace_dependency(idx, std::make_pair(&new_dep, 0), remove_if_dangling);
 }
 
 void program_node::replace_dependency(const program_node& old_dep, std::pair<program_node*, int32_t> new_dep, bool remove_if_dangling) {
     for (size_t i = 0; i < dependencies.size(); ++i) {
         if (dependencies[i].first == &old_dep) {
-            return replace_dependency(i, new_dep, remove_if_dangling);
+            replace_dependency(i, new_dep, remove_if_dangling);
+            return;
         }
     }
 }
 
 void program_node::replace_dependency(const program_node& old_dep, program_node& new_dep, bool remove_if_dangling) {
-    return replace_dependency(old_dep, std::make_pair(&new_dep, 0), remove_if_dangling);
+    replace_dependency(old_dep, std::make_pair(&new_dep, 0), remove_if_dangling);
 }
 
 std::vector<primitive_id> program_node::get_dependencies_ids() const {
@@ -556,12 +565,6 @@ bool program_node::is_dynamic_output_layout(size_t idx) {
     return output_layouts[idx].is_dynamic();
 }
 
-bool program_node::has_padded_dependency() {
-    return std::any_of(get_dependencies().begin(), get_dependencies().end(), [](const std::pair<program_node*, int32_t>& dep) {
-        return dep.first->is_padded();
-    });
-}
-
 bool program_node::has_padded_dependency() const {
     return std::any_of(get_dependencies().begin(), get_dependencies().end(), [](const std::pair<program_node*, int32_t>& dep) {
         return dep.first->is_padded();
@@ -569,13 +572,10 @@ bool program_node::has_padded_dependency() const {
 }
 
 bool program_node::is_fused_dep(size_t dep_idx) const {
-    for (auto fused : get_fused_primitives()) {
-        if (fused.has_outer_dep() && static_cast<int32_t>(dep_idx) >= fused.outer_dep_start_idx) {
-            return true;
-        }
-    }
-
-    return false;
+    const auto& fused_primitives = get_fused_primitives();
+    return std::any_of(fused_primitives.begin(), fused_primitives.end(), [dep_idx](auto fused) {
+        return fused.has_outer_dep() && static_cast<int32_t>(dep_idx) >= fused.outer_dep_start_idx;
+    });
 }
 
 std::set<size_t> program_node::get_lockable_input_ids() const {
@@ -651,20 +651,16 @@ bool program_node::is_padding_supported(int axis, int padding) const {
     }
 
     auto block_sizes_dims = format::per_axis_block_size(fmt);
-    for (const auto& block : block_sizes_dims) {
+    return std::all_of(block_sizes_dims.begin(), block_sizes_dims.end(), [axis, padding](const auto& block) {
         size_t block_axis = block.first;
         int block_size = block.second;
 
         if (axis != static_cast<int>(block_axis)) {
-            continue;
+            return true;
         }
 
-        if (padding % block_size != 0) {
-            return false;
-        }
-    }
-
-    return true;
+        return padding % block_size == 0;
+    });
 }
 
 bool program_node::is_padded_spatial(size_t idx) const {
@@ -1204,10 +1200,10 @@ void program_node::load(cldnn::BinaryInputBuffer& ib) {
         ib >> make_data(&fused_prims_onednn[idx].dt, sizeof(dnnl::memory::data_type));
     }
 
-    // added a dummpy onednn_attrs to prevent initializing it for non-onednn impls
-    if (impl_type != impl_types::onednn) {
-        onednn_attrs = std::make_shared<dnnl::primitive_attr>();
-    }
+    // a placeholder for every node, oneDNN ones included. The frozen list read above and the post-ops of the impl loaded later
+    // are the authoritative pair; the lazy init_onednn_primitive_attributes() would re-run the live predicates with the current
+    // build and overwrite the deserialized list (cache import must not recompute).
+    onednn_attrs = std::make_shared<dnnl::primitive_attr>();
 #endif  // ENABLE_ONEDNN_FOR_GPU
 }
 
@@ -1475,7 +1471,7 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 auto& stream = mem_ptr->get_engine()->get_service_stream();
                 if (mem_ptr->get_allocation_type() != allocation_type::usm_device) {
                     mem_lock<float, mem_lock_type::read_write> lock(mem_ptr, stream);
-                    fn(&lock[0], elem_count);
+                    fn(lock.data(), elem_count);
                 } else {
                     std::vector<float> host(elem_count);
                     mem_ptr->copy_to(stream, host.data(), true);
@@ -1532,8 +1528,8 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 auto bin_ops_can_be_optimized =
                     cur_node.is_type<data>() && cur_node.is_constant() && cur_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
 
-                auto bin_add_and_eltw = alpha == 1.0f && type_is_binary_add(cur_type) && bin_ops_can_be_optimized;
-                auto bin_mul_and_eltw = beta == 0.f && type_is_binary_mul(cur_type) && bin_ops_can_be_optimized;
+                auto bin_add_and_eltw = alpha == 1.0F && type_is_binary_add(cur_type) && bin_ops_can_be_optimized;
+                auto bin_mul_and_eltw = beta == 0.F && type_is_binary_mul(cur_type) && bin_ops_can_be_optimized;
 
                 if (bin_add_and_eltw || bin_mul_and_eltw) {
                     memory::ptr cur_bin_mem_ptr = cur_node.as<data>().get_attached_memory_ptr();
@@ -1577,8 +1573,8 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 auto bin_ops_can_be_optimized =
                     prev_node.is_type<data>() && prev_node.is_constant() && prev_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
 
-                auto eltw_and_bin_add = alpha == 1.0f && type_is_binary_add(prev_type) && bin_ops_can_be_optimized;
-                auto eltw_and_bin_mul = beta == 0.f && type_is_binary_mul(prev_type) && bin_ops_can_be_optimized;
+                auto eltw_and_bin_add = alpha == 1.0F && type_is_binary_add(prev_type) && bin_ops_can_be_optimized;
+                auto eltw_and_bin_mul = beta == 0.F && type_is_binary_mul(prev_type) && bin_ops_can_be_optimized;
 
                 if (eltw_and_bin_add || eltw_and_bin_mul) {
                     memory::ptr prev_bin_mem_ptr = prev_node.as<data>().get_attached_memory_ptr();
@@ -1617,7 +1613,7 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 p_ops.get_params_eltwise(cur_post_op_idx, alg, alpha, beta);
 
                 // Eltwise can be inserted into the output_scale if cur_beta is equal to 0.f
-                if (beta == 0.f && prev_node.get_output_layout().data_type == data_types::f32) {
+                if (beta == 0.F && prev_node.get_output_layout().data_type == data_types::f32) {
                     memory::ptr prev_scale_mem_ptr = prev_node.as<data>().get_attached_memory_ptr();
                     if (prev_scale_mem_ptr == nullptr) {
                         throw std::runtime_error("OneDNN post-ops optimization error: nonexistent "
@@ -1669,6 +1665,179 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
     GPU_DEBUG_TRACE << "------------------------------------------------" << std::endl;
 
     return optimized_p_ops;
+}
+
+// Binary post-op descriptors must have the same rank as the dst descriptor (see get_conv_memory_descs()).
+bool program_node::onednn_binary_keeps_dst_rank(const layout& out, const std::function<layout(int32_t)>& input_layout) const {
+    bool keep_rank = is_type<reduce>() || cldnn::format::is_blocked(out.format);
+    if (is_type<convolution>()) {
+        keep_rank |= cldnn::format::is_blocked(input_layout(0).format) || cldnn::format::is_grouped(input_layout(1).format) ||
+                     this->as<convolution>().get_primitive()->grouped_weights_shape;
+    } else if (is_type<deconvolution>()) {
+        keep_rank |= cldnn::format::is_blocked(input_layout(0).format) || cldnn::format::is_grouped(input_layout(1).format);
+    }
+    return keep_rank;
+}
+
+program_node::onednn_binary_post_op program_node::make_onednn_binary_post_op(layout in,
+                                                                             const layout& out,
+                                                                             const std::function<layout(int32_t)>& input_layout) const {
+    onednn_binary_post_op res;
+    if (is_type<gemm>()) {
+        size_t rank = cldnn::format::dimension(in.format);
+        auto in_pshape = in.get_partial_shape();
+        auto out_pshape = out.get_partial_shape();
+        size_t ones_to_add = std::max(out_pshape.size(), rank) - in_pshape.size();
+        if (ones_to_add > 0) {
+            layout new_layout = in;
+            ov::PartialShape new_input_pshape;
+            std::vector<ov::Dimension> dims(in_pshape.begin(), in_pshape.begin() + in_pshape.size());
+            new_input_pshape = ov::PartialShape(dims);
+            new_input_pshape.insert(new_input_pshape.begin(), ones_to_add, 1UL);
+            new_layout.set_partial_shape(new_input_pshape);
+            in = new_layout;
+        }
+        res.dims = onednn::convert_tensor(in.get_tensor(), rank, false);
+        res.dt = onednn::convert_data_type(in.data_type);
+        res.tag = onednn::convert_gemm_data_format(res.dims, in.format);
+        res.md = dnnl::memory::desc(res.dims, res.dt, res.tag);
+    } else if (is_type<fully_connected>()) {
+        auto input_size = this->as<fully_connected>().get_primitive()->input_size;
+        for (size_t i = 0; i < input_size; i++) {
+            res.dims.push_back(in.get_dim(i));
+        }
+        res.dt = onednn::convert_data_type(in.data_type);
+        res.tag = onednn::convert_gemm_data_format(res.dims, in.format);
+        res.md = dnnl::memory::desc(res.dims, res.dt, res.tag);
+    } else if (is_type<reduce>()) {
+        res.md = onednn::layout_to_memory_desc_blocked(in, dnnl::memory::format_tag::undef);
+        res.tag = onednn::convert_data_format(in.format);
+        res.dims = res.md.get_dims();
+        res.dt = res.md.get_data_type();
+    } else {
+        const bool keep_rank = onednn_binary_keeps_dst_rank(out, input_layout);
+        res.md = keep_rank ? onednn::layout_to_memory_desc_blocked(in, dnnl::memory::format_tag::undef)
+                           : onednn::layout_to_memory_desc(in, dnnl::memory::format_tag::undef);
+        res.tag = onednn::convert_data_format(in.format);
+        res.dims = res.md.get_dims();
+        res.dt = res.md.get_data_type();
+    }
+    return res;
+}
+
+// Only the list label changes, for impls that are not oneDNN: they never read onednn_attrs. Nodes with a oneDNN impl go through
+// downgrade_onednn_sum_to_binary_add, which patches the attributes together with the list.
+bool program_node::relabel_frozen_sum_as_binary_add(size_t mem_dep) {
+    for (auto& e : fused_prims_onednn) {
+        if ((e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) && e.mem_dep == mem_dep) {
+            e.op_type = onednn_post_op_type::binary_add;
+            e.flatten = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
+    const auto is_sum_entry = [](const fused_primitive_desc_onednn& e) {
+        return e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum;
+    };
+    size_t entry_idx = fused_prims_onednn.size();
+    for (size_t i = 0; i < fused_prims_onednn.size(); i++) {
+        if (is_sum_entry(fused_prims_onednn[i]) && fused_prims_onednn[i].mem_dep == mem_dep) {
+            entry_idx = i;
+            break;
+        }
+    }
+    if (entry_idx == fused_prims_onednn.size()) {
+        return false;
+    }
+    // the compiled slot of the sum entry (a sum entry always occupies one)
+    const auto slot_list_indices = compiled_slot_list_indices(fused_prims_onednn);
+    const auto slot_it = std::find(slot_list_indices.begin(), slot_list_indices.end(), entry_idx);
+    OPENVINO_ASSERT(slot_it != slot_list_indices.end(), "[GPU] the frozen sum entry of ", id(), " occupies no compiled post-op slot");
+    const size_t slot = static_cast<size_t>(slot_it - slot_list_indices.begin());
+    OPENVINO_ASSERT(onednn_attrs != nullptr, "[GPU] node ", id(), " has a frozen oneDNN sum but no oneDNN attributes");
+    const dnnl::post_ops old_ops = onednn_attrs->get_post_ops();
+    OPENVINO_ASSERT(slot < static_cast<size_t>(old_ops.len()) && old_ops.kind(static_cast<int>(slot)) == dnnl::primitive::kind::sum,
+                    "[GPU] the compiled post-op chain of ",
+                    id(),
+                    " does not hold a sum at slot ",
+                    slot,
+                    " (chain length ",
+                    old_ops.len(),
+                    ")");
+
+    const auto bin = make_onednn_binary_post_op(get_input_layout(mem_dep), get_output_layout(), [this](int32_t idx) {
+        return get_input_layout(static_cast<size_t>(idx));
+    });
+
+    dnnl::post_ops new_ops;
+    for (int i = 0; i < old_ops.len(); i++) {
+        if (static_cast<size_t>(i) == slot) {
+            new_ops.append_binary(dnnl::algorithm::binary_add, bin.md);
+            continue;
+        }
+        switch (old_ops.kind(i)) {
+        case dnnl::primitive::kind::sum: {
+            float scale;
+            dnnl::memory::data_type data_type;
+            old_ops.get_params_sum(i, scale, data_type);
+            // Same as try_optimize_post_ops: only convolution takes the data type in append_sum.
+            if (is_type<convolution>()) {
+                new_ops.append_sum(scale, 0 /*zero_point*/, data_type);
+            } else {
+                new_ops.append_sum(scale);
+            }
+            break;
+        }
+        case dnnl::primitive::kind::eltwise: {
+            dnnl::algorithm alg;
+            float alpha, beta;
+            old_ops.get_params_eltwise(i, alg, alpha, beta);
+            new_ops.append_eltwise(alg, alpha, beta);
+            break;
+        }
+        case dnnl::primitive::kind::binary: {
+            dnnl::algorithm alg;
+            dnnl::memory::desc desc;
+            old_ops.get_params_binary(i, alg, desc);
+            new_ops.append_binary(alg, desc);
+            break;
+        }
+        case dnnl::primitive::kind::prelu: {
+            int mask;
+            old_ops.get_params_prelu(i, mask);
+            new_ops.append_prelu(mask);
+            break;
+        }
+        case dnnl::primitive::kind::convolution: {
+            dnnl::memory::data_type weights_dt, bias_dt, dst_dt;
+            dnnl::memory::dim kernel, stride, padding_l;
+            old_ops.get_params_dw(i, weights_dt, bias_dt, dst_dt, kernel, stride, padding_l);
+            new_ops.append_dw(weights_dt, bias_dt, dst_dt, kernel, stride, padding_l);
+            break;
+        }
+        default:
+            OPENVINO_THROW("[GPU] cannot copy post-op kind ", static_cast<int>(old_ops.kind(i)), " at slot ", i, " of ", id());
+        }
+    }
+
+    // A new attribute object, not an in-place edit: the impl of this node (and, for fully_connected, the attrs the impl was created
+    // from) shares the old object. Everything else the impl needs (zero points, fpmath, accumulation mode) is re-applied by the impl
+    // creation that follows.
+    auto new_attrs = std::make_shared<dnnl::primitive_attr>();
+    new_attrs->set_scratchpad_mode(dnnl::scratchpad_mode::user);
+    new_attrs->set_post_ops(new_ops);
+
+    auto& entry = fused_prims_onednn[entry_idx];
+    entry.op_type = onednn_post_op_type::binary_add;
+    entry.tag = bin.tag;
+    entry.dims = bin.dims;
+    entry.dt = bin.dt;
+    entry.flatten = false;  // mem_offset / mem_dep stay: the sum already owned a fused-memory slot
+    onednn_attrs = new_attrs;
+    return true;
 }
 
 void program_node::create_onednn_primitive_attributes(const std::vector<fused_primitive_desc>& cldnn_post_ops,
@@ -1730,17 +1899,13 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
         }
     };
 
-    // Binary post-op descriptors must have the same rank as the dst descriptor (see get_conv_memory_descs()).
-    // Lazy: this function also runs from calc_output_layouts(), before the output layout of the node is valid.
-    auto keep_dst_rank = [&]() {
-        bool keep_rank = is_type<reduce>() || cldnn::format::is_blocked(get_output_layout().format);
-        if (is_type<convolution>()) {
-            keep_rank |= cldnn::format::is_blocked(get_input_layout(0).format) || cldnn::format::is_grouped(get_input_layout(1).format) ||
-                         this->as<convolution>().get_primitive()->grouped_weights_shape;
-        } else if (is_type<deconvolution>()) {
-            keep_rank |= cldnn::format::is_blocked(get_input_layout(0).format) || cldnn::format::is_grouped(get_input_layout(1).format);
-        }
-        return keep_rank;
+    // Runtime gate: a static node that re-creates its attributes at runtime (a shape_of subgraph node goes through update_impl)
+    // may only keep the in-place post-ops that the freeze recorded (and the re-freeze did not downgrade). Without it a first sum
+    // downgraded to binary_add would leave num_inplace_post_ops == 0 and a later sum/mul could be promoted to in-place, which the
+    // dst binding of the network (decided from the frozen list) never set up. Dynamic nodes rebuild from the live predicate by design.
+    const bool gate_inplace_to_frozen = impl_params != nullptr && !is_dynamic();
+    auto inplace_post_op_allowed = [&](int32_t dep_idx, eltwise_mode mode) {
+        return !gate_inplace_to_frozen || onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(*this, dep_idx, mode);
     };
 
     int32_t num_inplace_post_ops = 0;
@@ -1762,7 +1927,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
             } else if (fused_desc->activation_function == cldnn::activation_func::hsigmoid) {
                 // hard_sigmoid(x,a,b) = clamp(ax+b, 0, 1)
                 // hsigmoid(x) = clamp(val+3, 0, 6) / 6 = clamp(val/6+0.5, 0, 1) = hard_sigmoid(val, 1/6, 1/2)
-                post_ops.append_eltwise(dnnl::algorithm::eltwise_hardsigmoid, 1.f / 6, 1.f / 2);
+                post_ops.append_eltwise(dnnl::algorithm::eltwise_hardsigmoid, 1.F / 6, 1.F / 2);
                 update_onednn_post_op_list(onednn_post_op_type::eltwise_hardsigmoid, empty_mem);
             } else if (fused_desc->activation_function == cldnn::activation_func::negative) {
                 post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, -1, 0);
@@ -1776,12 +1941,12 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                 }
                 // Usage of alpha and beta between cldnn::pow and dnnl::eltwise::pow is different : d = pow(src, a) / d = a * pow(src, b)
                 if (alg == dnnl::algorithm::eltwise_pow) {
-                    post_ops.append_eltwise(alg, 1.0f, fused_desc->additional_params.a);
+                    post_ops.append_eltwise(alg, 1.0F, fused_desc->additional_params.a);
                 } else if (alg == dnnl::algorithm::eltwise_hardswish) {  // mapping val * min(max(0,
                                                                          // val + 3), 6) / 6 to val *
                                                                          // max(min(1, alpha * val +
                                                                          // beta), 0)
-                    post_ops.append_eltwise(alg, 1 / 6.f, 0.5f);
+                    post_ops.append_eltwise(alg, 1 / 6.F, 0.5F);
                 } else {
                     post_ops.append_eltwise(alg, fused_desc->additional_params.a, fused_desc->additional_params.b);
                 }
@@ -1793,52 +1958,21 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
             auto in = get_input_layout(dep_idx);
 
             auto set_binary_op = [&](dnnl::algorithm alg, onednn_post_op_type op_type) {
-                if (is_type<gemm>()) {
-                    size_t rank = cldnn::format::dimension(in.format);
-                    auto in_pshape = in.get_partial_shape();
-                    auto out_pshape = get_output_layout().get_partial_shape();
-                    size_t ones_to_add = std::max(out_pshape.size(), static_cast<size_t>(rank)) - in_pshape.size();
-                    if (ones_to_add > 0) {
-                        layout new_layout = in;
-                        ov::PartialShape new_input_pshape;
-                        std::vector<ov::Dimension> dims(in_pshape.begin(), in_pshape.begin() + in_pshape.size());
-                        new_input_pshape = ov::PartialShape(dims);
-                        new_input_pshape.insert(new_input_pshape.begin(), ones_to_add, 1ul);
-                        new_layout.set_partial_shape(new_input_pshape);
-                        in = new_layout;
-                    }
-                    dnnl::memory::dims dims = onednn::convert_tensor(in.get_tensor(), rank, false);
-                    dnnl::memory::data_type dt = onednn::convert_data_type(in.data_type);
-                    dnnl::memory::format_tag fmt = onednn::convert_gemm_data_format(dims, in.format);
-                    post_ops.append_binary(alg, dnnl::memory::desc(dims, dt, fmt));
-                    update_onednn_post_op_list(op_type, dep_idx, fmt, false, dims, dt);
-                } else if (is_type<fully_connected>()) {
-                    auto input_size = this->as<fully_connected>().get_primitive()->input_size;
-
-                    dnnl::memory::dims dims;
-                    for (size_t i = 0; i < input_size; i++) {
-                        dims.push_back(in.get_dim(i));
-                    }
-
-                    dnnl::memory::data_type dt = onednn::convert_data_type(in.data_type);
-                    dnnl::memory::format_tag fmt = onednn::convert_gemm_data_format(dims, in.format);
-                    post_ops.append_binary(alg, dnnl::memory::desc(dims, dt, fmt));
-                    update_onednn_post_op_list(op_type, dep_idx, fmt, false, dims, dt);
-                } else {
-                    auto mem_desc = keep_dst_rank() ? onednn::layout_to_memory_desc_blocked(in, dnnl::memory::format_tag::undef)
-                                                    : onednn::layout_to_memory_desc(in, dnnl::memory::format_tag::undef);
-                    post_ops.append_binary(alg, mem_desc);
-                    update_onednn_post_op_list(op_type, dep_idx, onednn::convert_data_format(in.format), false, mem_desc.get_dims(), mem_desc.get_data_type());
-                }
+                // lazy: the output layout may not be valid yet (this function also runs from calc_output_layouts()); only gemm and the generic
+                // branch of make_onednn_binary_post_op read it.
+                const layout& dst_for_bin = (is_type<fully_connected>() || is_type<reduce>()) ? in : get_output_layout();
+                auto bin = make_onednn_binary_post_op(in, dst_for_bin, get_input_layout);
+                post_ops.append_binary(alg, bin.md);
+                update_onednn_post_op_list(op_type, dep_idx, bin.tag, bin.flatten, bin.dims, bin.dt);
             };
 
             if (desc.typed_desc<eltwise>()->mode == eltwise_mode::sum) {
                 auto fusing_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(*this, cldnn_post_ops[idx]);
-                if (fusing_type == add_fusing_type::sum && num_inplace_post_ops == 0) {
+                if (fusing_type == add_fusing_type::sum && num_inplace_post_ops == 0 && inplace_post_op_allowed(dep_idx, eltwise_mode::sum)) {
                     if (is_type<convolution>()) {
-                        post_ops.append_sum(1.0f, 0 /*zero-point*/, onednn::convert_data_type(in.data_type));
+                        post_ops.append_sum(1.0F, 0 /*zero-point*/, onednn::convert_data_type(in.data_type));
                     } else {
-                        post_ops.append_sum(1.0f);
+                        post_ops.append_sum(1.0F);
                     }
                     update_onednn_post_op_list(onednn_post_op_type::sum, dep_idx);
                     num_inplace_post_ops++;
@@ -1848,7 +1982,8 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
             } else if (desc.typed_desc<eltwise>()->mode == eltwise_mode::sub) {
                 set_binary_op(dnnl::algorithm::binary_sub, onednn_post_op_type::binary_sub);
             } else if (desc.typed_desc<eltwise>()->mode == eltwise_mode::prod) {
-                if (onednn_eltwise_fusing_helpers::can_use_mul_inplace(*this, desc) && num_inplace_post_ops == 0) {
+                if (onednn_eltwise_fusing_helpers::can_use_mul_inplace(*this, desc) && num_inplace_post_ops == 0 &&
+                    inplace_post_op_allowed(dep_idx, eltwise_mode::prod)) {
                     set_binary_op(dnnl::algorithm::binary_mul_inplace, onednn_post_op_type::binary_mul_inplace);
                     num_inplace_post_ops++;
                 } else {
@@ -1869,7 +2004,9 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
             const auto& q_param = desc.get_typed_fuse_params<QuantizeFuseParams>();
             if (q_param->_per_tensor_output_range && q_param->_out_lo < q_param->_out_hi) {
                 bool is_fc_or_gemm = this->is_type<gemm>() || this->is_type<fully_connected>();
-                bool keep_rank = keep_dst_rank();
+                // Lazy: the output layout of the node may not be valid yet (callers: the attribute construction at post-optimization,
+                // the lazy initialization from get_kernel_impl_params() and update_impl() at runtime), so it is read only here.
+                bool keep_rank = onednn_binary_keeps_dst_rank(get_output_layout(), get_input_layout);
                 // 1. pre-scale & pre-shift
                 {
                     if (q_param->_per_tensor_input_scale && q_param->_per_tensor_input_shift) {
@@ -1877,7 +2014,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                         update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                     } else {
                         if (q_param->_per_tensor_input_scale) {
-                            post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, q_param->_in_scale, 0.0f);
+                            post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, q_param->_in_scale, 0.0F);
                             update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                         } else {
                             auto in_scale = get_input_layout(dep_idx++);
@@ -1895,7 +2032,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
 
                         if (q_param->_need_pre_shift) {
                             if (q_param->_per_tensor_input_shift) {
-                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0f, q_param->_in_shift);
+                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0F, q_param->_in_shift);
                                 update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                             } else {
                                 auto in_shift = get_input_layout(dep_idx++);
@@ -1919,7 +2056,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                 {
                     bool output_type_is_int8 = out_dt == data_types::u8 || out_dt == data_types::i8;
                     if (!output_type_is_int8) {
-                        post_ops.append_eltwise(dnnl::algorithm::eltwise_round, 0.0f, 0.0f);
+                        post_ops.append_eltwise(dnnl::algorithm::eltwise_round, 0.0F, 0.0F);
                         update_onednn_post_op_list(onednn_post_op_type::eltwise_round, empty_mem);
                     }
                 }
@@ -1932,7 +2069,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                     } else {
                         if (q_param->_need_post_scale) {
                             if (q_param->_per_tensor_output_scale) {
-                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, q_param->_out_scale, 0.0f);
+                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, q_param->_out_scale, 0.0F);
                                 update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                             } else {
                                 auto out_scale = get_input_layout(dep_idx++);
@@ -1952,7 +2089,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
 
                         if (q_param->_need_post_shift) {
                             if (q_param->_per_tensor_output_shift) {
-                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0f, q_param->_out_shift);
+                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0F, q_param->_out_shift);
                                 update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                             } else {
                                 auto out_shift = get_input_layout(dep_idx++);
@@ -2017,7 +2154,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                         update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                     } else {
                         if (q_param->_per_tensor_input_scale) {
-                            post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, q_param->_in_scale, 0.0f);
+                            post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, q_param->_in_scale, 0.0F);
                             update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                         } else {
                             auto in_scale = get_input_layout(dep_idx++);
@@ -2034,7 +2171,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
 
                         if (q_param->_need_pre_shift) {
                             if (q_param->_per_tensor_input_shift) {
-                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0f, q_param->_in_shift);
+                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0F, q_param->_in_shift);
                                 update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                             } else {
                                 auto in_shift = get_input_layout(dep_idx++);
@@ -2054,7 +2191,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
 
                 // 3. round
                 {
-                    post_ops.append_eltwise(dnnl::algorithm::eltwise_round, 0.0f, 0.0f);
+                    post_ops.append_eltwise(dnnl::algorithm::eltwise_round, 0.0F, 0.0F);
                     update_onednn_post_op_list(onednn_post_op_type::eltwise_round, empty_mem);
                 }
 
@@ -2066,7 +2203,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                     } else {
                         if (q_param->_need_post_scale) {
                             if (q_param->_per_tensor_output_scale) {
-                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, q_param->_out_scale, 0.0f);
+                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, q_param->_out_scale, 0.0F);
                                 update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                             } else {
                                 auto out_scale = get_input_layout(dep_idx++);
@@ -2084,7 +2221,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
 
                         if (q_param->_need_post_shift) {
                             if (q_param->_per_tensor_output_shift) {
-                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0f, q_param->_out_shift);
+                                post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0F, q_param->_out_shift);
                                 update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
                             } else {
                                 auto out_shift = get_input_layout(dep_idx++);

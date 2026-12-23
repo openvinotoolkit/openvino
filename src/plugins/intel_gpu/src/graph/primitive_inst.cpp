@@ -13,6 +13,7 @@
 
 #include "arg_max_min_inst.h"
 #include "assign_inst.h"
+#include "border_inst.h"
 #include "broadcast_inst.h"
 #include "condition_inst.h"
 #include "convolution_inst.h"
@@ -23,6 +24,7 @@
 #include "eltwise_inst.h"
 #include "experimental_detectron_roi_feature_extractor_inst.hpp"
 #include "fully_connected_inst.h"
+#include "gated_delta_net_inst.h"
 #include "gather_inst.h"
 #include "gemm_inst.h"
 #include "graph_optimizer/prepare_buffer_fusing.h"
@@ -87,12 +89,9 @@ bool is_optimized_output_user(const T user) {
         }
 
         auto users = user->get_users();
-        for (const auto& u : users) {
-            if (is_optimized_output_user(u)) {
-                return true;
-            }
-        }
-        return false;
+        return std::any_of(users.begin(), users.end(), [](const auto& u) {
+            return is_optimized_output_user(u);
+        });
     }
     return false;
 }
@@ -135,12 +134,9 @@ bool is_user_cpu(const program_node* user) {
 bool has_cpu_user_not_shape_of(const program_node* user) {
     if (user->can_be_optimized()) {
         auto users = user->get_users();
-        for (const auto& u : users) {
-            if (has_cpu_user_not_shape_of(u)) {
-                return true;
-            }
-        }
-        return false;
+        return std::any_of(users.begin(), users.end(), [](const auto& u) {
+            return has_cpu_user_not_shape_of(u);
+        });
     }
     if (auto* impl = user->get_selected_impl()) {
         // Use requires_lockable_input() rather than is_cpu() directly. Some impls
@@ -153,12 +149,9 @@ bool has_cpu_user_not_shape_of(const program_node* user) {
 }
 
 bool has_any_cpu_user_not_shape_of(const std::list<const program_node*>& users) {
-    for (const auto& user : users) {
-        if (has_cpu_user_not_shape_of(user)) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(users.begin(), users.end(), [](const auto& user) {
+        return has_cpu_user_not_shape_of(user);
+    });
 }
 
 primitive_id tag_port_number(const primitive_id& in, size_t port = 0) {
@@ -167,12 +160,9 @@ primitive_id tag_port_number(const primitive_id& in, size_t port = 0) {
 }  // namespace
 
 bool is_any_user_cpu(const std::list<const program_node*>& users) {
-    for (const auto& user : users) {
-        if (is_user_cpu(user)) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(users.begin(), users.end(), [](const auto& user) {
+        return is_user_cpu(user);
+    });
 }
 
 static memory::ptr get_memory_from_pool(engine& _engine,
@@ -295,8 +285,9 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
     event::ptr ev = nullptr;
     if (_outputs[idx] && eng.is_the_same_buffer(*mem_new, *_outputs[idx]) && (!is_dynamic() || same_capacity())) {
         // The remote permute alias is stored only for the primary output owned by this primitive.
-        if (idx == 0)
+        if (idx == 0) {
             _remote_permute_output_alias.reset();
+        }
         return nullptr;
     }
 
@@ -309,6 +300,11 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
     if (is_constant()) {
         ev = mem_new->copy_from(get_network().get_stream(), *_outputs[idx], false);
     } else {
+        // A pool buffer replaced by other memory is no longer used here. Return it, or the next realloc_outputs()
+        // releases the new memory instead and the pool keeps the buffer for good.
+        if (idx == 0 && is_dynamic()) {
+            release_and_clear_output_memory();
+        }
         _outputs[idx] = mem_new;
         _max_output_layout_count[idx] = mem_new->get_layout().get_linear_size();
         // Refresh dynamic arguments during preparation even if the input shape is unchanged.
@@ -316,10 +312,168 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
             set_flag(ExecutionFlags::MEMORY_CHANGED);
         }
         // Replacing the primary output means any borrowed remote permute view is no longer active.
-        if (idx == 0)
+        if (idx == 0) {
             _remote_permute_output_alias.reset();
+            // An externally bound output is not the reused-dependency alias unless the caller says so afterwards
+            _output_aliases_reused_eltw = false;
+        }
     }
     return ev;
+}
+
+bool primitive_inst::rebind_reused_eltw_output() {
+    // Called once from network::allocate_primitives(); later calls are no-ops.
+    if (!_reused_eltw_rebind_pending) {
+        return true;
+    }
+    _reused_eltw_rebind_pending = false;
+    const void* ctor_ptr = _reused_eltw_ctor_dst_ptr;
+    _reused_eltw_ctor_dst_ptr = nullptr;
+    if (_reused_eltw_dep_idx < 0 || is_dynamic() || is_constant() || _outputs.empty() || !_outputs[0]) {
+        return true;
+    }
+    // _deps may not be built yet at this point (build_insts_deps() runs after allocate_primitives()); use the node graph.
+    if (!_node || static_cast<size_t>(_reused_eltw_dep_idx) >= _node->get_dependencies().size()) {
+        return true;
+    }
+    const auto dep_port = _node->get_dependency_with_port(_reused_eltw_dep_idx);
+    const auto dep_inst = _network.get_primitive(dep_port.first->id());
+    if (dep_port.second != 0) {
+#ifndef NDEBUG
+        // The re-freeze downgrades a frozen sum whose addend is not output port 0, so a pending rebind never gets here.
+        OPENVINO_ASSERT(false, "[GPU] ", id(), " rebinds an in-place sum dst to output port ", dep_port.second, " of ", dep_port.first->id());
+#endif
+        GPU_DEBUG_TRACE_DETAIL << id() << ": reused eltw dep " << dep_port.first->id() << " has output port " << dep_port.second
+                               << "; keep the constructor binding (unreachable: the sum predicate rejects a dependency on output port != 0)" << std::endl;
+        return false;
+    }
+    if (!dep_inst || !dep_inst->outputs_allocated() || dep_inst->_outputs.empty() || !dep_inst->_outputs[0]) {
+        return false;  // the addend buffer does not exist yet: the rebind was supposed to run but could not
+    }
+    // Rebind only while dst is still the buffer bound at construction time (compared by raw pointer, no memory::ptr is held).
+    if (_outputs[0]->buffer_ptr() != ctor_ptr) {
+        return false;  // dst was rebound externally: not ours to re-point
+    }
+    auto& eng = get_network().get_engine();
+    auto dep_mem = dep_inst->_outputs[0];
+    if (eng.is_the_same_buffer(*dep_mem, *_outputs[0])) {
+        return true;
+    }
+    const auto& out_layout = _impl_params->get_output_layout(0);
+#ifndef NDEBUG
+    OPENVINO_ASSERT(dep_mem->size() >= out_layout.bytes_count(), "dependency buffer of ", dep_inst->id(), " is smaller than the output of ", id());
+#endif
+    auto new_mem = eng.reinterpret_buffer(*dep_mem, out_layout);
+    GPU_DEBUG_TRACE_DETAIL << id() << ": rebind sum dst to output of " << dep_inst->id() << std::endl;
+    set_output_memory(new_mem, false, 0);
+    _output_aliases_reused_eltw = true;
+    return true;
+}
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primitive_desc_onednn>& list,
+                                                  size_t mem_dep,
+                                                  std::initializer_list<onednn_post_op_type> wanted) {
+    compiled_post_op_slots res;
+    res.kinds.reserve(list.size());
+    for (const auto& e : list) {
+        post_op_kind kind = post_op_kind::unsupported;
+        switch (e.op_type) {
+        case onednn_post_op_type::optimized:
+            continue;  // occupies no compiled slot
+        case onednn_post_op_type::eltwise_act:
+        case onednn_post_op_type::eltwise_clip:
+        case onednn_post_op_type::eltwise_linear:
+        case onednn_post_op_type::eltwise_round:
+        case onednn_post_op_type::eltwise_hardsigmoid:
+        case onednn_post_op_type::optimized_eltwise_act:
+        case onednn_post_op_type::optimized_eltwise_clip:
+        case onednn_post_op_type::optimized_eltwise_linear:
+        case onednn_post_op_type::optimized_eltwise_round:
+            kind = post_op_kind::eltwise;
+            break;
+        case onednn_post_op_type::binary_mul:
+        case onednn_post_op_type::binary_mul_inplace:
+        case onednn_post_op_type::binary_add:
+        case onednn_post_op_type::binary_sub:
+        case onednn_post_op_type::binary_max:
+        case onednn_post_op_type::binary_min:
+        case onednn_post_op_type::binary_div:
+            kind = post_op_kind::binary;
+            break;
+        case onednn_post_op_type::binary_relu:
+            kind = post_op_kind::prelu;
+            break;
+        case onednn_post_op_type::sum:
+        case onednn_post_op_type::optimized_sum:
+            kind = post_op_kind::sum;
+            break;
+        default:
+            break;
+        }
+        if (!res.slot && e.mem_dep == mem_dep && std::find(wanted.begin(), wanted.end(), e.op_type) != wanted.end()) {
+            res.slot = res.kinds.size();
+        }
+        res.kinds.push_back(kind);
+    }
+    return res;
+}
+
+std::vector<size_t> compiled_slot_list_indices(const std::vector<fused_primitive_desc_onednn>& list) {
+    std::vector<size_t> res;
+    res.reserve(list.size());
+    for (size_t i = 0; i < list.size(); i++) {
+        if (occupies_compiled_post_op_slot(list[i])) {
+            res.push_back(i);
+        }
+    }
+    return res;
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
+bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
+    if (idx < 0 || !_node) {
+        return false;
+    }
+    const fused_primitive_desc* fused_op_desc = nullptr;
+    for (const auto& fused_op : _node->get_fused_primitives()) {
+        if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() && fused_op.outer_dep_start_idx == idx) {
+            fused_op_desc = &fused_op;
+            break;
+        }
+    }
+    if (!fused_op_desc) {
+        return false;
+    }
+    const auto mode = fused_op_desc->typed_desc<eltwise>()->mode;
+    if (mode != eltwise_mode::sum && mode != eltwise_mode::prod) {
+        return false;
+    }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    // The impl may be a clone from a cache whose key does not cover the oneDNN post-op structure (a structure check), and a sum is only a sum
+    // if the impl was actually compiled with one: oneDNN does not bind src1 for a sum, so aliasing dst onto the addend of an impl that
+    // was built with a binary_add reads garbage. The answer is therefore taken from the compiled attrs of the actual impl, verified
+    // against this node's own post-op list.
+    if (!_impl || !_impl->is_onednn()) {
+        return false;
+    }
+    const auto slots = (mode == eltwise_mode::sum)
+                           ? get_compiled_post_op_slots(_impl_params->fused_desc_onednn,
+                                                        static_cast<size_t>(idx),
+                                                        {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum})
+                           : get_compiled_post_op_slots(_impl_params->fused_desc_onednn, static_cast<size_t>(idx), {onednn_post_op_type::binary_mul_inplace});
+    if (!slots.slot) {
+        return false;
+    }
+    return (mode == eltwise_mode::sum) ? _impl->is_sum_post_op(slots.kinds, *slots.slot) : _impl->is_binary_mul_inplace_post_op(slots.kinds, *slots.slot);
+#else
+    return false;
+#endif
+}
+
+void primitive_inst::bind_output_as_reused_eltw_alias(memory::ptr mem) {
+    set_output_memory(std::move(mem), false, 0);
+    _output_aliases_reused_eltw = true;
 }
 
 void primitive_inst::update_shape() {
@@ -331,14 +485,34 @@ void primitive_inst::update_shape() {
         return;
     }
     bool input_shape_changed = false;
-    for (size_t i = 0; i < _deps.size(); i++) {
+    const auto update_input_layout = [&](size_t i) {
         auto idx = _deps[i].second;
-        auto new_shape = _deps[i].first->_impl_params->get_output_layout(idx);
+        const auto& new_shape = _deps[i].first->_impl_params->get_output_layout(idx);
         if (_impl_params->get_input_layout(i) != new_shape) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": update shape dep [" << i << "] : " << _deps[i].first->id()
                                    << " was: " << _impl_params->get_input_layout(i).to_short_string() << " now: " << new_shape.to_short_string() << std::endl;
             _impl_params->input_layouts[i] = new_shape;
             input_shape_changed = true;
+        }
+    };
+    if (!_const_deps_checked) {
+        for (size_t i = 0; i < _deps.size(); i++) {
+            update_input_layout(i);
+        }
+        _const_deps_checked = true;
+    } else {
+        // the layouts of constant dependencies never change
+        for (const size_t i : _runtime_dep_idx) {
+            update_input_layout(i);
+        }
+    }
+    // Shape inference and impl selection of convolution / deconvolution use weights_layout. It is taken from the node,
+    // so for runtime weights with a dynamic shape it must follow the actual weights input
+    if (_impl_params->weights_layout.has_value() && (get_node().is_type<convolution>() || get_node().is_type<deconvolution>())) {
+        const auto weights_idx = get_node().get_primitive()->input.size();
+        const auto& weights_pshape = _impl_params->get_input_layout(weights_idx).get_partial_shape();
+        if (_impl_params->weights_layout->get_partial_shape() != weights_pshape) {
+            _impl_params->weights_layout = _impl_params->weights_layout->clone_with_other_shape(weights_pshape);
         }
     }
     if (get_node().is_type<read_value>()) {
@@ -418,8 +592,13 @@ void primitive_inst::update_shape() {
         return;
     }
 
-    // Do not update shapes in shape_of subraph if shape_of's input shape is not changed
+    bool output_layouts_are_static = _impl_params->get_output_layout().is_static();
+    // Reuse resolved shape_of subgraph layouts only if the roots have not changed.
     if (get_node().is_in_shape_of_subgraph()) {
+        const auto& output_layouts = _impl_params->output_layouts;
+        output_layouts_are_static = std::all_of(output_layouts.begin(), output_layouts.end(), [](const layout& output_layout) {
+            return output_layout.is_static();
+        });
         bool subgraph_input_changed = false;
         for (size_t i = 0; i < _dependant_shape_of_insts.size(); i++) {
             if (_dependant_shape_of_insts[i]->get_flag(ExecutionFlags::SHAPE_CHANGED)) {
@@ -428,22 +607,20 @@ void primitive_inst::update_shape() {
             }
         }
 
-        if (!subgraph_input_changed) {
+        if (!subgraph_input_changed && output_layouts_are_static) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": skip shape_update, because it is in shape_of_subgraph and input shape is not changed\n";
-            unset_flag(ExecutionFlags::SHAPE_CHANGED);
+            set_flag(ExecutionFlags::SHAPE_CHANGED, input_shape_changed);
             return;
         }
 
         // If the input shape of root ShapeOf node has changed, update node's parameters as well.
-        set_flag(ExecutionFlags::SHAPE_CHANGED, subgraph_input_changed);
+        if (subgraph_input_changed) {
+            set_flag(ExecutionFlags::SHAPE_CHANGED);
+        }
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
-    auto memory_deps = get_node().get_const_memory_deps();
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
-        if (memory_deps.count(i) > 0) {
-            continue;
-        }
+    for (const size_t i : _runtime_shape_infer_deps) {
         if (i >= _deps.size()) {
             continue;
         }
@@ -465,15 +642,20 @@ void primitive_inst::update_shape() {
     }
 
     if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() &&
-        !input_shape_changed && _impl_params->get_output_layout().is_static()) {
+        !input_shape_changed && output_layouts_are_static) {
+        if (get_node().is_type<assign>()) {
+            // A reset restores the initial layout of the variable even when the assigned shape does not change.
+            get_network().get_variable(get_node().as<assign>().get_primitive()->variable_id).set_layout(_impl_params->get_output_layout());
+        }
         return;
     }
 
+    auto memory_deps = get_node().get_const_memory_deps();
     std::vector<event::ptr> dependencies_events;
     auto queue_type = get_network().get_stream().get_queue_type();
     bool has_runtime_deps = false;
     bool need_queue_finish = false;
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
+    for (auto& i : _shape_infer_deps) {
         // Some primitives may have flexible count of deps (e.g. reshape), thus allow skipping some deps
         if (memory_deps.count(i) > 0 || i >= get_node().get_dependencies().size()) {
             continue;
@@ -667,16 +849,23 @@ bool primitive_inst::all_dependencies_cpu_impl() const {
 
 bool primitive_inst::need_reset_output_memory() const {
     for (const auto& user_inst : get_user_insts()) {
+        const auto dependency_idx = user_inst->get_node().get_dependency_index(get_node());
+
         // Check users of optimized_out inst, as the optimized out inst will not be able to
         // reset it's memory
         if (user_inst->can_be_optimized()) {
+            // The optimized out user aliases its data input only. Shape infer dependencies (e.g. the target shape of a reshape)
+            // are read on host to calculate the output shape, so they must not be reset. The reset is an asynchronous fill which
+            // may overwrite the values that a CPU impl (e.g. shape_of) has already written on host.
+            const auto& shape_infer_deps = user_inst->shape_infer_dependencies();
+            if (std::find(shape_infer_deps.begin(), shape_infer_deps.end(), dependency_idx) != shape_infer_deps.end()) {
+                continue;
+            }
             if (user_inst->need_reset_output_memory()) {
                 return true;
             }
             continue;
         }
-
-        const auto dependency_idx = user_inst->get_node().get_dependency_index(get_node());
 
         if (user_inst->need_reset_input_memory(dependency_idx)) {
             return true;
@@ -720,13 +909,16 @@ bool primitive_inst::need_reset_output_memory() const {
 
 void primitive_inst::clear_output_memory() {
     _outputs[0] = nullptr;
+    _output_aliases_reused_eltw = false;
     _max_output_layout_count[0] = 0;
     _remote_permute_output_alias.reset();
 }
 
 void primitive_inst::release_and_clear_output_memory() {
-    if (_mem_allocated && _outputs[0])
+    // an alias of the reused dependency is not pool memory of this node
+    if (_mem_allocated && _outputs[0] && !_output_aliases_reused_eltw) {
         get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
+    }
     _mem_allocated = false;
     clear_output_memory();
 }
@@ -824,8 +1016,9 @@ bool primitive_inst::try_bind_remote_permute_output(const layout& actual_layout)
         _remote_permute_output_alias = _outputs[0];
         _max_output_layout_count[0] = remote_memory->size() / data_type_traits::size_of(actual_layout.data_type);
         _mem_allocated = false;
-        if (memory_changed)
+        if (memory_changed) {
             set_flag(ExecutionFlags::MEMORY_CHANGED);
+        }
         GPU_DEBUG_TRACE_DETAIL << id() << ": use runtime-skippable permute user's remote tensor memory "
                                << _outputs[0]->buffer_ptr() << std::endl;
         return true;
@@ -884,11 +1077,13 @@ void primitive_inst::realloc_outputs_for_stateless_kv() {
         const auto& deps = dependencies();
         for (size_t i = 0; i < deps.size() && i < inputs_memory_count(); ++i) {
             const auto dep_memory = input_memory_ptr(i);
-            if (!dep_memory || !engine.is_the_same_buffer(*present_tensor, *dep_memory))
+            if (!dep_memory || !engine.is_the_same_buffer(*present_tensor, *dep_memory)) {
                 continue;
+            }
             for (const auto* dep = deps[i].first; dep != nullptr;) {
-                if (_runtime_memory_dependencies.contains(static_cast<uint32_t>(dep->get_node().get_unique_id())))
+                if (_runtime_memory_dependencies.contains(static_cast<uint32_t>(dep->get_node().get_unique_id()))) {
                     return true;
+                }
                 dep = dep->can_be_optimized() && !dep->dependencies().empty() ? dep->dependencies().front().first : nullptr;
             }
         }
@@ -920,10 +1115,12 @@ void primitive_inst::realloc_outputs_for_stateless_kv() {
             const auto prealloc = sp.predict_preallocation_shape(id(), mid_layout, false);
             auto alloc_params = *_impl_params;
             auto& alloc_layout = alloc_params.output_layouts[0];
-            if (prealloc.first && sp.can_preallocate(ov::shape_size(prealloc.second) * data_type_traits::size_of(mid_layout.data_type)))
+            if (prealloc.first && sp.can_preallocate(ov::shape_size(prealloc.second) * data_type_traits::size_of(mid_layout.data_type))) {
                 alloc_layout = mid_layout.clone_with_other_shape(prealloc.second);
-            if (alloc_layout.get_linear_size() < mid_layout.get_linear_size())
+            }
+            if (alloc_layout.get_linear_size() < mid_layout.get_linear_size()) {
                 alloc_layout = mid_layout;
+            }
             _outputs[0] = allocate_output(engine,
                                           memory_pool,
                                           get_node(),
@@ -942,8 +1139,9 @@ void primitive_inst::realloc_outputs_for_stateless_kv() {
         }
         _outputs[0] = engine.reinterpret_buffer(*_outputs[0], mid_layout);
     } else {
-        if (mid_layout == present_layout)
+        if (mid_layout == present_layout) {
             result.set_can_be_optimized(true);
+        }
         _max_output_layout_count[0] = result._max_output_layout_count[0];
         _outputs[0] = present_tensor;
     }
@@ -1060,7 +1258,9 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     }
 
     // stateless_kv picks both outputs from its Result in realloc_outputs_for_stateless_kv().
-    if (!get_node().is_type<stateless_kv>() && users.size() == 1 && users.front()->get_node().is_type<reorder>() && users.front()->can_be_optimized()) {
+    // Other multi-output nodes allocate their outputs below: only _outputs[0] could take the user's memory.
+    if (!get_node().is_type<stateless_kv>() && actual_layouts.size() == 1 && users.size() == 1 && users.front()->get_node().is_type<reorder>() &&
+        users.front()->can_be_optimized()) {
         auto* reorder_inst = users.front();
         if (reorder_inst->is_output() && reorder_inst->output_memory_ptr() && get_network().has_output_remote_memory_ptr(reorder_inst->id()) &&
             get_network().get_engine().is_the_same_buffer(get_network().get_output_remote_memory(reorder_inst->id()), reorder_inst->output_memory())) {
@@ -1089,7 +1289,8 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     // ext_block memory directly so this node's kernel writes into it, achieving
     // zero-copy.  This handles arbitrary-depth chains like:
     //   ComputeNode -> Reshape(opt) -> Reorder(opt) -> Result(opt, ext_block)
-    {
+    // Only _outputs[0] is bound, so multi-output nodes allocate their outputs below.
+    if (actual_layouts.size() == 1) {
         auto* cursor = this;
         while (cursor->get_user_insts().size() == 1 && cursor->get_user_insts().front()->can_be_optimized()) {
             auto* next = cursor->get_user_insts().front();
@@ -1237,12 +1438,9 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
             auto uid = user->id();
             if (user->get_node().is_type<fully_connected>() && user->is_dynamic() && user->_deps[0].first == this &&
                 std::find_if(user_insts_origin.begin(), user_insts_origin.end(), [&](cldnn::primitive_inst* uu) {
-                    for (auto dep_inst : uu->_deps) {
-                        if (dep_inst.first->id() == uid) {
-                            return true;
-                        }
-                    }
-                    return false;
+                    return std::any_of(uu->_deps.begin(), uu->_deps.end(), [&uid](auto dep_inst) {
+                        return dep_inst.first->id() == uid;
+                    });
                 }) != user_insts_origin.end()) {
                 user_insts.insert(user_insts.begin(), user);
             } else {
@@ -1419,21 +1617,43 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
 
     // binary_mul_inplace lets this FC's dst share the fused eltwise dep buffer (the post-op src1).
     // A static node binds that alias when its output is allocated; a dynamic node has to bind it here.
-    if (actual_layouts.size() == 1 && get_node().get_preferred_impl_type() == impl_types::onednn) {
-        auto reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(get_node());
-        if (reused_eltwmem_idx != -1) {
-            const auto& eltw_inst = get_network().get_primitive(get_node().get_dependency(reused_eltwmem_idx).id());
-            auto eltw_mem = eltw_inst->output_memory_ptr();
-            if (eltw_mem && eltw_mem->get_mem_tracker() &&
-                eltw_mem->get_mem_tracker()->size() >= updated_layouts[0].get_linear_size() * dt_sizes_in_B[0]) {
-                if (_outputs[0]) {
-                    get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
-                }
-                _outputs[0] = eltw_mem->get_engine()->reinterpret_buffer(*eltw_mem, updated_layouts[0]);
-                _max_output_layout_count[0] = eltw_mem->get_mem_tracker()->size() / dt_sizes_in_B[0];
-                return;
-            }
+    // The alias is only legal while the ACTUAL impl is a oneDNN impl compiled with binary_mul_inplace for that post-op (an impl
+    // cloned from the static impls cache may have been compiled for a node that rejected the in-place mul).
+    int32_t reused_eltwmem_idx = -1;
+    if (actual_layouts.size() == 1 && _impl && _impl->is_onednn()) {
+        reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(get_node());
+        if (reused_eltwmem_idx != -1 && !reused_eltw_alias_allowed(reused_eltwmem_idx)) {
+            reused_eltwmem_idx = -1;
         }
+    }
+    bool bound_to_reused_eltw = false;
+    if (reused_eltwmem_idx != -1) {
+        const auto& eltw_inst = get_network().get_primitive(get_node().get_dependency(reused_eltwmem_idx).id());
+        auto eltw_mem = eltw_inst->output_memory_ptr();
+        if (eltw_mem && eltw_mem->get_mem_tracker() &&
+            eltw_mem->get_mem_tracker()->size() >= updated_layouts[0].get_linear_size() * dt_sizes_in_B[0]) {
+            // An earlier alias is not pool memory: nothing to release for it.
+            if (_outputs[0] && !_output_aliases_reused_eltw) {
+                get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
+            }
+            auto alias_mem = eltw_mem->get_engine()->reinterpret_buffer(*eltw_mem, updated_layouts[0]);
+            // pool block -> alias (or a re-pointed alias) is a buffer change the executor must see (args update)
+            if (!_outputs[0] || !get_network().get_engine().is_the_same_buffer(*alias_mem, *_outputs[0])) {
+                set_flag(ExecutionFlags::MEMORY_CHANGED);
+            }
+            _outputs[0] = std::move(alias_mem);
+            _max_output_layout_count[0] = eltw_mem->get_mem_tracker()->size() / dt_sizes_in_B[0];
+            _output_aliases_reused_eltw = true;
+            bound_to_reused_eltw = true;
+            return;
+        }
+    }
+    if (!bound_to_reused_eltw && _output_aliases_reused_eltw) {
+        // dst aliased the dependency buffer in an earlier round but must not now (impl changed, alias rejected, dependency too small):
+        // drop the stale alias so the allocation below hands out a private buffer. Tracked by an explicit flag because the dependency
+        // may have been re-allocated, which makes a buffer comparison unreliable.
+        GPU_DEBUG_TRACE_DETAIL << id() << ": drop stale alias of the reused eltwise dependency" << std::endl;
+        clear_output_memory();
     }
 
     // allocate_output() params of the nodes that don't use fake_aligned_params, built on the first allocation
@@ -1624,6 +1844,40 @@ void primitive_inst::realloc_if_needed(bool prev_execution_skipped) {
     realloc_intermediates();
 }
 
+bool primitive_inst::can_create_static_impl_ahead() const {
+    if (_node == nullptr || _impls_factory == nullptr || !_is_dynamic) {
+        return false;
+    }
+    const auto& node = get_node();
+    if (!node.is_type<convolution>() && !node.is_type<deconvolution>()) {
+        return false;
+    }
+    // Primitives with a shape-agnostic impl get their static impls from the async compilation instead
+    if (!_impls_factory->m_dynamic_impls_cache.empty() || !_impls_factory->has(impl_types::onednn)) {
+        return false;
+    }
+    const auto weights_idx = node.get_primitive()->input.size();
+    if (weights_idx >= node.get_dependencies().size() || !node.get_dependency(weights_idx).is_constant()) {
+        return false;
+    }
+    // create() of a convolution with zero points converts them in the shared data node
+    if (node.is_type<convolution>()) {
+        const auto& conv_node = node.as<convolution>();
+        if (conv_node.activations_zero_points_term() || conv_node.weights_zero_points_term()) {
+            return false;
+        }
+    }
+    // create_onednn_primitive_attributes() can fold a fused eltwise into the f32 buffer of a fused constant
+    // (program_node::try_optimize_post_ops()), so for such nodes it must run only in update_impl()
+    for (size_t i = 0; i < node.get_dependencies().size(); ++i) {
+        const auto& dep = node.get_dependency(i);
+        if (node.is_fused_dep(i) && dep.is_type<data>() && dep.get_output_layout().data_type == data_types::f32) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool primitive_inst::use_async_compilation() {
     GPU_DEBUG_IF(get_config().get_disable_async_compilation()) {
         return false;
@@ -1639,6 +1893,11 @@ bool primitive_inst::use_async_compilation() {
 
             // Disable async compilation for all int4 FC, except in the case of batch_size == 1
             if (one_of(weights_dt, {data_types::i4, data_types::u4}) && batch_size != 1) {
+                compile_fc_impls = false;
+            }
+            // The TernOCL shape-agnostic impl already runs the right kernel for every M. Other u2 impls keep async compilation.
+            if (weights_dt == data_types::u2 && get_node().get_selected_impl() != nullptr &&
+                get_node().get_selected_impl()->get_kernel_name() == "ternocl_int2") {
                 compile_fc_impls = false;
             }
         } else {
@@ -1693,7 +1952,20 @@ bool primitive_inst::use_async_compilation() {
         }
     }
 
-    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls ||
+    // Some shape-agnostic kernels are much slower than the static kernels of the same primitive (e.g. resample_ref and
+    // resample_opt for blocked layouts, or the reference and the blocked depthwise deconvolution), so repeated shapes
+    // get a static impl compiled in the background. Border, concatenation and permute have had shape-agnostic kernels
+    // for planar layouts before, so only their b_fs_yx_fsv16 ones do this.
+    const auto* selected_impl = node.get_selected_impl();
+    const auto is_fsv16 = [](const layout& l) {
+        return l.format == format::b_fs_yx_fsv16;
+    };
+    const bool compile_static_impls = selected_impl != nullptr && selected_impl->is_dynamic() &&
+                                      (node.is_type<resample>() || node.is_type<deconvolution>() ||
+                                       ((node.is_type<border>() || node.is_type<concatenation>() || node.is_type<permute>()) &&
+                                        (is_fsv16(node.get_input_layout(0)) || is_fsv16(node.get_output_layout()))));
+
+    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls || compile_static_impls ||
             (get_node().is_type<softmax>() && (get_node().get_selected_impl() != nullptr) &&
              get_node().get_selected_impl()->get_kernel_name().find("softmax_gpu_ref") != std::string::npos));
 }
@@ -1777,6 +2049,7 @@ void primitive_inst::update_impl(bool use_async_compilation) {
     if (!get_node().is_type<data>() && (!get_node().is_type<mutable_data>() || !get_node().get_dependencies().empty())) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
         if (_impls_factory->has(impl_types::onednn)) {
+            // create() modifies attrs_onednn: only one thread may create impls from it, see the async push in get_primitive_impl_for_params.
             auto attrs_onednn = std::make_shared<dnnl::primitive_attr>();
             std::vector<cldnn::fused_primitive_desc_onednn> fused_desc_onednn;
             get_node().create_onednn_primitive_attributes(_impl_params->fused_desc, attrs_onednn, fused_desc_onednn, _impl_params.get());
@@ -2171,14 +2444,11 @@ void primitive_inst::do_runtime_skip_broadcast() {
     set_can_be_optimized(true);
 }
 
-void primitive_inst::do_runtime_in_place_concat() {
+void primitive_inst::do_runtime_in_place_concat() const {
     auto has_subgraph_dependency = [](std::vector<std::pair<const cldnn::primitive_inst*, int>> dependencies) {
-        for (auto dependency : dependencies) {
-            if (dependency.first && dependency.first->get_node().is_in_shape_of_subgraph()) {
-                return true;
-            }
-        }
-        return false;
+        return std::any_of(dependencies.begin(), dependencies.end(), [](auto dependency) {
+            return dependency.first && dependency.first->get_node().is_in_shape_of_subgraph();
+        });
     };
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("do_runtime_in_place_concat: " + id()));
     GPU_DEBUG_IF(get_config().get_disable_runtime_buffer_fusing()) {
@@ -2187,10 +2457,14 @@ void primitive_inst::do_runtime_in_place_concat() {
     if (_update_shape_done_by_other) {
         return;
     }
-    if (get_users().size() != 1)
+    // The detached instances propagate_constants runs have no user instances (network::add_detached_instance does not
+    // build them), so they cannot be concatenated in place at runtime
+    const auto& user_insts = get_user_insts();
+    if (get_users().size() != 1 || user_insts.size() != 1) {
         return;
+    }
 
-    auto* concat_inst = get_user_insts().front();
+    auto* concat_inst = user_insts.front();
 
     if (!concat_inst->get_node().is_type<concatenation>() || !concat_inst->get_node().can_be_optimized() || !concat_inst->get_node().is_runtime_skippable()) {
         return;
@@ -2542,6 +2816,11 @@ void primitive_inst::reset_flags() {
     _impl_params->flags.reset();
 }
 
+static bool has_non_constant_weights(const program_node& node) {
+    const bool weightable = node.is_type<fully_connected>() || node.is_type<convolution>() || node.is_type<deconvolution>();
+    return weightable && !node.get_dependency(node.get_primitive()->input.size()).is_constant();
+}
+
 void primitive_inst::prepare_primitive() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::prepare"));
     const auto& primitive_id = id();
@@ -2560,11 +2839,14 @@ void primitive_inst::prepare_primitive() {
     // If it is optimized out or skipped for zero dimension at the previous iteration,
     // Set this flag true to reset output memory in realloc_if_needed.
     const bool prev_execution_skipped = can_be_optimized() || (_impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0);
-    const auto orig_outputs = _outputs;
+    // Held, not raw pointers: a released buffer could be replaced at the same address before the comparison below.
+    const memory::ptr orig_output = _outputs.empty() ? nullptr : _outputs[0];
+    const std::vector<memory::ptr> orig_other_outputs(_outputs.size() > 1 ? std::next(_outputs.begin()) : _outputs.end(), _outputs.end());
     const bool output_reallocation_requested = _output_reallocation_requested ||
         (_remote_permute_output_alias && !get_network().is_output_remote_memory(*_remote_permute_output_alias));
     _output_reallocation_requested = false;
     bool outputs_reallocated = false;
+    const bool refresh_weights = is_dynamic() && has_non_constant_weights(get_node());
     if ((is_dynamic() || get_node().is_in_shape_of_subgraph()) && !has_inner_networks()) {
         do_runtime_in_place_concat();
         update_shape();
@@ -2572,6 +2854,12 @@ void primitive_inst::prepare_primitive() {
         if (_impl_params->output_layouts[0].count() == 0) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;
             set_flag(ExecutionFlags::SKIP);
+            // An empty sequence still has to hand the recurrent state through: output 1 is the input state. The copy
+            // runs in execute(), after the producers of the state.
+            if (is_empty_state_passthrough()) {
+                realloc_outputs(prev_execution_skipped);
+                OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            }
         }
 
         // subgraph_input_changed can be available only shape_of is dynamic.
@@ -2623,14 +2911,29 @@ void primitive_inst::prepare_primitive() {
             get_network().is_output_remote_memory(*output_memory_ptr()) &&
             (!input_memory_ptr() || !get_network().get_engine().is_the_same_buffer(input_memory(), output_memory()))) {
             set_can_be_optimized(false);
-            if (prev_execution_skipped)
+            if (prev_execution_skipped) {
                 set_flag(ExecutionFlags::SHAPE_CHANGED);
+            }
         }
 
         if (!is_valid_fusion()) {
             OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("unfused_subgraph_build: " + id()));
             get_unfused_subgraph();
+            _use_unfused_subgraph = true;
+            const bool out_of_order_queue = get_network().get_stream().get_queue_type() == QueueTypes::out_of_order;
+            if (out_of_order_queue) {
+                for (auto& input : _exec_deps) {
+                    add_dep_event(input->get_impl_params()->out_event);
+                }
+            }
             return;
+        }
+
+        if (_use_unfused_subgraph) {
+            // The output still points to the unfused subgraph's buffer, so re-select impl and reallocate output.
+            _use_unfused_subgraph = false;
+            clear_output_memory();
+            set_flag(ExecutionFlags::SHAPE_CHANGED);
         }
 
         // Try update impl if current impl is dynamic because opt kernel may be added to impl cache through async compilation.
@@ -2644,6 +2947,11 @@ void primitive_inst::prepare_primitive() {
                 realloc_if_needed(prev_execution_skipped);
                 outputs_reallocated = true;
             }
+        }
+
+        if (refresh_weights && !get_flag(ExecutionFlags::IMPL_CHANGED)) {
+            // A cached layout does not guarantee that runtime weight contents are unchanged.
+            update_weights();
         }
 
         // StatelessKV uses following result's memory, which may change due to SetOutput or other reason.
@@ -2679,8 +2987,8 @@ void primitive_inst::prepare_primitive() {
 
     std::function<bool(const cldnn::primitive_inst*)> has_dynamic_dependencies_insts =
         [&has_dynamic_dependencies_insts](const cldnn::primitive_inst* prim_inst) {
-            for (const auto& dep : prim_inst->_deps) {
-                const cldnn::primitive_inst* dep_inst = dep.first;
+            return std::any_of(prim_inst->_runtime_dep_idx.begin(), prim_inst->_runtime_dep_idx.end(), [&](size_t i) {
+                const cldnn::primitive_inst* dep_inst = prim_inst->_deps[i].first;
                 if (dep_inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) {
                     return true;
                 }
@@ -2689,14 +2997,15 @@ void primitive_inst::prepare_primitive() {
                         return true;
                     }
                 }
-            }
-            return false;
+                return false;
+            });
         };
 
     bool need_args_update = get_flag(ExecutionFlags::IMPL_CHANGED) || get_flag(ExecutionFlags::MEMORY_CHANGED);
 
     // Output buffer may be changed under the following conditions, so we need to set args to kernel on each iteration
-    if ((is_dynamic() && need_args_update) || has_mutable_input() || is_output() || has_dynamic_dependencies_insts(this) || _use_shared_kernels) {
+    if ((is_dynamic() && (need_args_update || refresh_weights)) || has_mutable_input() || is_output() || has_dynamic_dependencies_insts(this) ||
+        _use_shared_kernels) {
         // For ocl_v2 impls we call set args based in flag in the execute() impl, so need to update the flag here
         set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
         set_arguments();
@@ -2705,15 +3014,21 @@ void primitive_inst::prepare_primitive() {
 
     if (!get_node().is_type<condition>() && !get_node().is_type<loop>()) {
         for (size_t i = 0; i < _outputs.size(); ++i) {
-            if (!orig_outputs[i] && !_outputs[i]) {
+            const memory* orig = nullptr;
+            if (i == 0) {
+                orig = orig_output.get();
+            } else if (i - 1 < orig_other_outputs.size()) {
+                orig = orig_other_outputs[i - 1].get();
+            }
+            if (!orig && !_outputs[i]) {
                 continue;
             }
 
-            if ((!orig_outputs[i] && _outputs[i]) || (orig_outputs[i] && !_outputs[i])) {
+            if ((!orig && _outputs[i]) || (orig && !_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
-            if (!get_network().get_engine().is_the_same_buffer(*orig_outputs[i], *_outputs[i])) {
+            if (orig != _outputs[i].get() && !get_network().get_engine().is_the_same_buffer(*orig, *_outputs[i])) {
                 set_flag(ExecutionFlags::MEMORY_CHANGED);
                 break;
             }
@@ -2763,15 +3078,35 @@ void primitive_inst::prepare_primitive() {
     }
 }
 
+bool primitive_inst::is_empty_state_passthrough() const {
+    return get_node().is_type<gated_delta_net>() && _impl_params->output_layouts.size() == 2 &&
+           _impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0 &&
+           _impl_params->output_layouts[1].is_static() && _impl_params->output_layouts[1].count() != 0;
+}
+
 void primitive_inst::execute() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::execute"));
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::inference);
     if (get_flag(ExecutionFlags::SKIP)) {
+        if (is_empty_state_passthrough()) {
+            // The skipped path collected no dependency events; wait for the producers of the state before copying it.
+            auto& stream = get_network().get_stream();
+            if (stream.get_queue_type() == QueueTypes::out_of_order) {
+                for (auto& input : _exec_deps) {
+                    add_dep_event(input->get_impl_params()->out_event);
+                }
+                stream.wait_for_events(_impl_params->dep_events);
+            }
+            OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            // The raw copy reads the source from byte 0, so a padded (in-place cropped) state cannot be copied.
+            OPENVINO_ASSERT(dep_memory_ptr(3)->size() == _outputs[1]->size(), "[GPU] ", id(), ": a padded past_state is not supported for an empty sequence");
+            _outputs[1]->copy_from(stream, *dep_memory_ptr(3), true);
+        }
         set_out_event(get_network().get_stream().aggregate_events(_impl_params->dep_events));
         return;
     }
 
-    if (_unfused_subgraph != nullptr) {
+    if (_use_unfused_subgraph) {
         GPU_DEBUG_TRACE << "Now execute unfused subgraph  " << _node->id() << std::endl;
         for (auto& d : _deps) {
             if (!d.first->get_node().is_type<data>()) {
@@ -2801,7 +3136,14 @@ void primitive_inst::execute() {
 
         OPENVINO_ASSERT(outputs.find(last_prim_id) != outputs.end(), "[GPU] Can't find output primitive ", last_prim_id, " for unfused subgraph");
 
-        _outputs[0] = outputs.at(last_prim_id).get_memory();
+        auto subgraph_output = outputs.at(last_prim_id).get_memory();
+        // Consumers rebind kernel arguments only when MEMORY_CHANGED is set.
+        if (!_outputs[0] || !get_network().get_engine().is_the_same_buffer(*_outputs[0], *subgraph_output)) {
+            set_flag(ExecutionFlags::MEMORY_CHANGED);
+        }
+        // The pooled fused output would otherwise stay registered to this primitive until network destruction.
+        release_and_clear_output_memory();
+        _outputs[0] = std::move(subgraph_output);
 
         _impl_params->output_layouts[0] = _unfused_subgraph->get_output_layout(last_prim_id);
         set_out_event(outputs.at(last_prim_id).get_event());
@@ -2836,6 +3178,22 @@ void primitive_inst::build_deps() {
     if (_deps.empty() && !get_node().get_dependencies().empty()) {
         _deps = get_network().get_primitives(get_node().get_dependencies());
         _exec_deps = build_exec_deps(_deps);
+        _runtime_dep_idx.clear();
+        for (size_t i = 0; i < _deps.size(); ++i) {
+            if (!_deps[i].first->get_node().is_type<data>()) {
+                _runtime_dep_idx.push_back(i);
+            }
+        }
+        const auto& node = get_node();
+        _shape_infer_deps = node.get_shape_infer_dependencies();
+        _runtime_shape_infer_deps.clear();
+        for (const size_t i : _shape_infer_deps) {
+            // As in program_node::get_const_memory_deps()
+            const bool const_memory_dep = i < node.get_dependencies().size() && !node.is_fused_dep(i) && node.get_dependency(i).is_type<data>();
+            if (!const_memory_dep) {
+                _runtime_shape_infer_deps.push_back(i);
+            }
+        }
     }
 }
 
@@ -2890,12 +3248,9 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
     _mem_allocated = allocate_memory;
     if (!_mem_allocated && (node.is_dynamic() && _outputs_memory_count > 1)) {
         auto available_allocate_memory = [&](std::vector<cldnn::layout>& layouts) -> bool {
-            for (auto& l : layouts) {
-                if (l.is_static()) {
-                    return true;
-                }
-            }
-            return false;
+            return std::any_of(layouts.begin(), layouts.end(), [](auto& l) {
+                return l.is_static();
+            });
         };
         allocate_memory = _mem_allocated = available_allocate_memory(_impl_params->output_layouts);
     }
@@ -2922,7 +3277,11 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             }
         }
 
-        if (auto reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(node); reused_eltwmem_idx != -1) {
+        // A prod needs the actual impl to be compiled with binary_mul_inplace (no impl yet means not allowed). Checked before the
+        // input_layout pre-allocation below, which must not happen for a rejected alias.
+        const int32_t reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(node);
+        const bool alias_ok = reused_eltwmem_idx != -1 && reused_eltw_alias_allowed(reused_eltwmem_idx);
+        if (alias_ok) {
             // sum post-op can use the input buffer as the output buffer
             auto& eltw_node = node.get_dependency(reused_eltwmem_idx);
             const auto& eltw_inst = _network.get_primitive(eltw_node.id());
@@ -2934,7 +3293,22 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             }
             auto& eltw_mem = eltw_inst->output_memory();
             auto new_mem = eltw_mem.get_engine()->reinterpret_buffer(eltw_mem, node.get_output_layout());
+            // Only a oneDNN sum writes into the dep buffer; remember it so allocate_primitives() can re-point dst once the dep
+            // (possibly an optimized view) has been re-pointed to its final owner. A binary_mul_inplace dst aliases its dependency
+            // as well, but the mul rules reject view dependencies, so that binding is already final and needs no rebind.
+            if (!node.is_dynamic()) {
+                for (const auto& fused_op : node.get_fused_primitives()) {
+                    if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() &&
+                        fused_op.typed_desc<eltwise>()->mode == eltwise_mode::sum && fused_op.outer_dep_start_idx == reused_eltwmem_idx) {
+                        _reused_eltw_dep_idx = reused_eltwmem_idx;
+                        _reused_eltw_ctor_dst_ptr = new_mem->buffer_ptr();
+                        _reused_eltw_rebind_pending = true;
+                        break;
+                    }
+                }
+            }
             _outputs.push_back(new_mem);
+            _output_aliases_reused_eltw = true;
         } else {
             // TODO: Remove WA for arg_max_min node.
             // For now it's required to handle the case when only second output of TopK primitive is used in plugin,
@@ -2965,6 +3339,31 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
     }
     OPENVINO_ASSERT(_outputs.size() == get_node().get_output_layouts().size());
     OPENVINO_ASSERT(_max_output_layout_count.size() == get_node().get_output_layouts().size());
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    // Checked in Release on purpose: a loud failure at network construction beats silently summing onto uninitialized memory. oneDNN does
+    // not bind src1 for a sum, so the compiled post-op chain must have exactly the structure the node's frozen list describes (a compiled
+    // sum under a binary_add entry, or the reverse, is a mismatch), and every compiled in-place sum must have the output bound to the
+    // addend. Covers nodes that skipped allocation (a slot of an in-place concat) as well: no compiled sum may survive there. A node with
+    // an empty list, or an impl without compiled attributes (a gemm with a zero-element input), has no chain to compare.
+    if (!node.is_dynamic() && _impl && _impl->is_onednn() && _impl->has_compiled_post_op_chain() && !_impl_params->fused_desc_onednn.empty()) {
+        const auto& list = _impl_params->fused_desc_onednn;
+        const auto kinds = get_compiled_post_op_slots(list, 0, {}).kinds;
+        OPENVINO_ASSERT(_impl->post_op_structure_matches(kinds),
+                        "[GPU] the compiled oneDNN post-op chain of ",
+                        id(),
+                        " does not match its frozen post-op list");
+        for (const auto slot : _impl->compiled_sum_post_op_slots()) {
+            OPENVINO_ASSERT(_output_aliases_reused_eltw,
+                            "[GPU] the oneDNN impl of ",
+                            id(),
+                            " was compiled with an in-place sum at post-op slot ",
+                            slot,
+                            " but the output buffer is not bound to the addend (allocate_memory=",
+                            allocate_memory,
+                            ")");
+        }
+    }
+#endif  // ENABLE_ONEDNN_FOR_GPU
 }
 
 memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_t idx, bool reset, bool lockable, bool shareable) {
@@ -2976,8 +3375,9 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
     }
 
     auto device_mem_acc = [&](size_t a, std::pair<primitive_inst*, int32_t> b) {
-        if (!b.first->mem_allocated())
+        if (!b.first->mem_allocated()) {
             return a;
+        }
         auto res = a;
         for (size_t i = 0; i < b.first->outputs_memory_count(); ++i) {
             if (b.first->output_memory(i).get_allocation_type() == allocation_type::usm_device ||
@@ -3016,8 +3416,8 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
     // allocate intermediate memory for the updated layout of buffer
     auto alloc_type = allocation_type::unknown;
     GPU_DEBUG_LOG << "[" << get_node().id() << ": internal buf " << idx << "] " << layout.to_short_string() << " lockable=" << lockable << std::endl;
-    if ((int64_t)available_device_mem_size - (int64_t)layout.bytes_count() >= 0 &&
-        (input_device_mem || get_node().get_preferred_impl_type() == impl_types::onednn) && !lockable) {
+    if (available_device_mem_size - (int64_t)layout.bytes_count() >= 0 && (input_device_mem || get_node().get_preferred_impl_type() == impl_types::onednn) &&
+        !lockable) {
         // scratchpad memory type enforces to device mem.
         GPU_DEBUG_LOG << " input is device mem and available device mem size (" << available_device_mem_size << ") > requested memory (" << layout.bytes_count()
                       << " )" << std::endl;
@@ -3086,6 +3486,7 @@ void primitive_inst::update_weights() {
     }
 
     auto weights_idx = get_node().get_primitive()->input.size();
+    const bool constant_weights = !has_non_constant_weights(get_node());
     auto original_weights_memory = dep_memory_ptr(weights_idx);
     const auto& original_layout = original_weights_memory->get_layout();
 
@@ -3102,11 +3503,10 @@ void primitive_inst::update_weights() {
         _impl_params->weights_layout = optional_layout(expected_layout);
 
         auto cached_weights_memory = _reordered_weights_cache.get(expected_layout);
-        if (cached_weights_memory &&
+        if (constant_weights && cached_weights_memory &&
             // WA: for custom format, we need to check traits to know what it really represents
             (expected_layout.format != cldnn::format::custom || expected_layout.format.traits() == cached_weights_memory->get_layout().format.traits()) &&
-            (!requires_imad_isv4_padding_initialization(expected_layout) ||
-             !engine.is_the_same_buffer(*cached_weights_memory, *original_weights_memory))) {
+            (!requires_imad_isv4_padding_initialization(expected_layout) || !engine.is_the_same_buffer(*cached_weights_memory, *original_weights_memory))) {
             GPU_DEBUG_PROFILED_STAGE_CACHE_HIT(true);
             GPU_DEBUG_TRACE_DETAIL << id() << ": reuse weights for " << expected_layout.to_short_string() << std::endl;
             return;
@@ -3149,12 +3549,12 @@ void primitive_inst::update_weights() {
 
         auto& stream = get_network().get_stream();
 
-        bool can_reuse = false;
-        memory::ptr weights_memory = nullptr;
-        if (_reordered_weights_cache.is_full()) {
+        memory::ptr weights_memory = cached_weights_memory;
+        if (!weights_memory && _reordered_weights_cache.is_full()) {
             weights_memory = _reordered_weights_cache.get_lru_element().second;
-            can_reuse = weights_memory->size() <= expected_layout.bytes_count() && (weights_memory->buffer_ptr() != original_weights_memory->buffer_ptr());
         }
+        const bool can_reuse =
+            weights_memory && weights_memory->size() >= expected_layout.bytes_count() && weights_memory->buffer_ptr() != original_weights_memory->buffer_ptr();
 
         if (can_reuse) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": reuse weights memory for new layout " << expected_layout.to_short_string() << std::endl;
@@ -3175,7 +3575,14 @@ void primitive_inst::update_weights() {
 
         auto* reorder_impl = reorder_inst->get_impl();
         reorder_impl->set_arguments(*reorder_inst, args);
-        add_dep_event(reorder_impl->execute({}, *reorder_inst));
+        std::vector<event::ptr> reorder_events;
+        if (!constant_weights) {
+            const auto weights_event = _deps[weights_idx].first->get_impl_params()->out_event;
+            if (weights_event) {
+                reorder_events.push_back(weights_event);
+            }
+        }
+        add_dep_event(reorder_impl->execute(reorder_events, *reorder_inst));
 
         GPU_DEBUG_IF(!get_config().get_dump_profiling_data_path().empty() || !get_config().get_average_counters().empty()) {
             stream.wait_for_events(_impl_params->dep_events);
@@ -3188,7 +3595,8 @@ void primitive_inst::update_weights() {
 }
 
 static bool user_requesting_mem_reuse_false(const program_node& node) {
-    for (const auto& user : node.get_users()) {
+    const auto& users = node.get_users();
+    return std::any_of(users.begin(), users.end(), [](const auto& user) {
         if ((user->get_selected_impl() != nullptr) && (!user->get_selected_impl()->can_reuse_memory)) {
             return true;
         }
@@ -3200,8 +3608,8 @@ static bool user_requesting_mem_reuse_false(const program_node& node) {
                 return true;
             }
         }
-    }
-    return false;
+        return false;
+    });
 }
 
 memory::ptr primitive_inst::allocate_output(engine& _engine,
@@ -3229,6 +3637,17 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     };
 
     const auto& device_info = _engine.get_device_info();
+    GPU_DEBUG_IF(node.is_dynamic_output_layout() && !out_layout.is_static()) {
+        const auto element_size = data_type_traits::size_of(out_layout.data_type);
+        size_t max_shape_bytes = element_size;
+        for (const auto dim : out_layout.get_partial_shape().get_max_shape()) {
+            OPENVINO_ASSERT(dim == 0 || max_shape_bytes <= device_info.max_global_mem_size / dim,
+                            node.id(),
+                            ": dynamic output upper bound exceeds device memory: ",
+                            out_layout.to_short_string());
+            max_shape_bytes *= dim;
+        }
+    }
     auto layout = out_layout.clone_with_other_shape(out_layout.get_partial_shape().get_max_shape());
     bool usm_device_allocatable = true;
     const auto& total_device_input_mem_size = std::accumulate(impl_params.input_layouts.begin(), impl_params.input_layouts.end(), (uint64_t)0, device_mem_acc);
@@ -3254,12 +3673,17 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     bool is_cpu = node.get_selected_impl() ? node.get_selected_impl()->is_cpu() : node.get_preferred_impl_type() == impl_types::cpu;
 
     auto total_output_bytes = layout.bytes_count();
+    // Shape infer deps are read on the host, which is a blocking copy for device memory. On a dGPU only small ones are
+    // lockable, as some primitives (e.g. slice) take their data inputs as shape infer deps too.
+    constexpr uint64_t max_dgpu_lockable_shape_infer_dep_bytes = 1024;
+    const bool lockable_shape_infer_dep =
+        node.is_shape_infer_dep() && (device_info.dev_type == device_type::integrated_gpu || total_output_bytes <= max_dgpu_lockable_shape_infer_dep_bytes);
     auto use_lockable_memory = (is_output_buffer && ov::intel_gpu::can_use_usm_host(_engine, total_output_bytes)) || is_cpu ||
                                has_any_cpu_user_not_shape_of(node.get_users()) || !_engine.supports_allocation(allocation_type::usm_device) ||
-                               (node.is_shape_infer_dep() && device_info.dev_type == device_type::integrated_gpu);
+                               lockable_shape_infer_dep;
     const auto& lockable_mem_type = _engine.get_lockable_preferred_memory_allocation_type(layout.format.is_image_2d());
 
-    auto alloc_type = use_lockable_memory ? lockable_mem_type : !usm_device_allocatable ? lockable_mem_type : allocation_type::usm_device;
+    auto alloc_type = use_lockable_memory || !usm_device_allocatable ? lockable_mem_type : allocation_type::usm_device;
 
     if (is_internal) {
         bool is_reorder_weights = node.is_type<reorder>() && node.as<reorder>().get_primitive()->weights_reorder_params;
@@ -3458,6 +3882,10 @@ cldnn::network::ptr primitive_inst::get_unfused_subgraph() {
                                         ov::intel_gpu::allow_new_shape_infer(true),
                                         ov::enable_profiling(get_network().get_config().get_enable_profiling()),
                                         ov::intel_gpu::use_onednn(get_network().get_config().get_use_onednn())};
+        // set_property() doesn't mark the option as set by user, so finalize() would re-enable oneDNN for iGPU/dGPU with immad support
+        // even if it was disabled for the parent network (e.g. due to an external out-of-order queue). The subgraph shares the stream
+        // of the parent network, hence it must not use oneDNN impls if the parent doesn't.
+        subgraph_config.set_user_property({ov::intel_gpu::use_onednn(get_network().get_config().get_use_onednn())});
         auto prog = program::build_program(get_network().get_engine(),
                                            t,
                                            subgraph_config,
@@ -3514,6 +3942,13 @@ bool primitive_inst::is_valid_fusion() const {
         return true;
     }
 
+    // GNK FCs have no other implementation to fall back to: if the impl rejects these runtime shapes (e.g. an epilogue
+    // operand that needs broadcasting), run the fused chain as separate primitives.
+    if (get_node().is_type<fully_connected>() && get_node().as<fully_connected>().get_primitive()->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK &&
+        (_impl == nullptr || _impl->m_manager == nullptr || !_impl->m_manager->support_shapes(*_impl_params))) {
+        LOG_AND_RETURN_FALSE(_node);
+    }
+
     if (get_node().is_type<fully_connected>() || get_node().is_type<gemm>() || get_node().is_type<convolution>()) {
         if (_impl_params->input_layouts[0].count() == 0 || _impl_params->input_layouts[1].count() == 0) {
             LOG_AND_RETURN_FALSE(_node);
@@ -3534,7 +3969,7 @@ bool primitive_inst::is_valid_fusion() const {
         }
     }
 
-    const auto& out_pshape = (_unfused_subgraph != nullptr && !get_flag(ExecutionFlags::SHAPE_CHANGED))
+    const auto& out_pshape = (_use_unfused_subgraph && !get_flag(ExecutionFlags::SHAPE_CHANGED))
                                  ? _unfused_subgraph->get_primitive(get_node().id())->get_output_layout().get_partial_shape()
                                  : _impl_params->get_output_layout().get_partial_shape();
     for (auto& fd : fused_eltwise_prims) {
@@ -3627,29 +4062,33 @@ ImplementationsFactory::ImplementationsFactory(const program_node* node)
     }
 }
 
+// Managers are selected (shape type, support_shapes) with `params`; the impl is created from `create_params` if given.
+std::unique_ptr<primitive_impl> ImplementationsFactory::find_impl(const program_node* node,
+                                                                  const kernel_impl_params& params,
+                                                                  shape_types shape_type,
+                                                                  const kernel_impl_params* create_params) const {
+    OPENVINO_ASSERT(node != nullptr);
+    for (const auto& impl_manager : m_available_impls) {
+        if ((impl_manager->get_shape_type() & shape_type) != shape_type) {
+            continue;
+        }
+
+        if (!impl_manager->support_shapes(params)) {
+            continue;
+        }
+
+        auto impl = impl_manager->create(*node, create_params ? *create_params : params);
+        if (impl) {
+            return impl;
+        }
+    }
+
+    return nullptr;
+}
+
 std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_params(primitive_inst& inst,
                                                                                       const kernel_impl_params& params,
                                                                                       bool use_async_compilation) {
-    auto find_impl = [this](const program_node* node, const kernel_impl_params& params, shape_types shape_type) -> std::unique_ptr<primitive_impl> {
-        OPENVINO_ASSERT(node != nullptr);
-        for (auto& impl_manager : m_available_impls) {
-            if ((impl_manager->get_shape_type() & shape_type) != shape_type) {
-                continue;
-            }
-
-            if (!impl_manager->support_shapes(params)) {
-                continue;
-            }
-
-            auto impl = impl_manager->create(*node, params);
-            if (impl) {
-                return impl;
-            }
-        }
-
-        return nullptr;
-    };
-
     const auto* const node = &inst.get_node();
     auto& prog = *inst.get_network().get_program();
     auto& kernels_cache = prog.get_kernels_cache();
@@ -3691,10 +4130,39 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
         }
     }
 
-    // 2. If async compilation is enabled and dynamic impl exists or shape changed - try to compile asynchronously
-    if (compile_async) {
+    std::shared_ptr<primitive_impl> dynamic_impl = nullptr;
+    // 2. Try to find existing dynamic impl which supports given shapes
+    for (auto& impl : m_dynamic_impls_cache) {
+        if (impl->m_manager->support_shapes(params)) {
+            dynamic_impl = impl;
+            break;
+        }
+    }
+
+    // 3. Try to create new shape agnostic impl & cache it
+    // If cached dynamic impls all reject these shapes (e.g. CM for a fused epilogue needing broadcast), the fallback is selected
+    // with the runtime params but created from the node's own params, so it stays shape agnostic for other shapes.
+    // Without any cached dynamic impl, the node may not support dynamic params at all (e.g. a forced conv kernel): keep using the runtime params.
+    if (!dynamic_impl) {
+        const auto node_params = m_dynamic_impls_cache.empty() ? nullptr : node->get_kernel_impl_params();
+        const kernel_impl_params& create_params = node_params ? *node_params : params;
+        dynamic_impl = find_impl(node, params, shape_types::dynamic_shape, node_params.get());
+        if (dynamic_impl && !inst.can_be_optimized()) {
+            dynamic_impl->set_node_params(*node);
+            auto kernels = kernels_cache.compile(create_params, dynamic_impl->get_kernels_source());
+            dynamic_impl->set_kernels(std::move(kernels));
+            if (!node_params || dynamic_impl->is_dynamic()) {
+                m_dynamic_impls_cache.push_back(dynamic_impl);
+            }
+        }
+    }
+
+    // 4. If async compilation is enabled and a dynamic impl serves this shape - compile the static impl asynchronously.
+    //    Otherwise step 6 compiles it synchronously, and an async duplicate would run create() concurrently on the same onednn attributes.
+    //    A shape-agnostic oneDNN impl would also create() on them in step 3, so revisit this if one is added for an async-eligible type.
+    if (compile_async && dynamic_impl) {
         auto& compilation_context = prog.get_compilation_context();
-        compilation_context.push_task(updated_params, [&inst, &compilation_context, updated_params, find_impl]() {
+        compilation_context.push_task(updated_params, [this, &inst, &compilation_context, updated_params]() {
             if (compilation_context.is_stopped()) {
                 return;
             }
@@ -3721,26 +4189,6 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
         });
     }
 
-    std::shared_ptr<primitive_impl> dynamic_impl = nullptr;
-    // 3. Try to find existing dynamic impl which supports given shapes
-    for (auto& impl : m_dynamic_impls_cache) {
-        if (impl->m_manager->support_shapes(params)) {
-            dynamic_impl = impl;
-            break;
-        }
-    }
-
-    // 4. Try to create new shape agnostic impl & cache it
-    if (!dynamic_impl) {
-        dynamic_impl = find_impl(node, params, shape_types::dynamic_shape);
-        if (dynamic_impl && !inst.can_be_optimized()) {
-            dynamic_impl->set_node_params(*node);
-            auto kernels = kernels_cache.compile(params, dynamic_impl->get_kernels_source());
-            dynamic_impl->set_kernels(std::move(kernels));
-            m_dynamic_impls_cache.push_back(dynamic_impl);
-        }
-    }
-
     // 5. If we have any dynamic impl, do adjustment for new shape before returning in back
     if (dynamic_impl) {
         dynamic_impl->update(inst, params);
@@ -3751,7 +4199,17 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
     if (!has_updated_params) {
         updated_params = get_updated_params();
     }
-    auto static_impl = find_impl(node, updated_params, shape_types::static_shape);
+    auto static_impl = inst.get_network().take_static_impl_created_ahead(updated_params);
+    if (!static_impl) {
+        // The shapes of the following nodes are often known now (e.g. right after a new input shape): create the static impls
+        // they will need in parallel instead of one by one when execution reaches them.
+        inst.get_network().create_static_impls_ahead(inst);
+        // A following primitive with equal params, e.g. an identical convolution, may have got this impl created ahead
+        static_impl = inst.get_network().take_static_impl_created_ahead(updated_params);
+        if (!static_impl) {
+            static_impl = find_impl(node, updated_params, shape_types::static_shape);
+        }
+    }
     if (!static_impl) {
         auto stringify_layouts = [](const std::vector<layout>& layouts) {
             if (layouts.empty()) {

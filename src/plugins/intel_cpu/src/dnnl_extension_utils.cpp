@@ -272,6 +272,13 @@ dnnl_primitive_desc_t DnnlExtensionUtils::clone_primitive_desc(const_dnnl_primit
     return cloned_md;
 }
 
+dnnl_primitive_attr_t DnnlExtensionUtils::clone_primitive_attr(const_dnnl_primitive_attr_t cattr) {
+    dnnl_primitive_attr_t cloned_attr = nullptr;
+    const auto status = dnnl_primitive_attr_clone(&cloned_attr, cattr);
+    OPENVINO_ASSERT(status == dnnl_success, "clone_primitive_attr failed.");
+    return cloned_attr;
+}
+
 const char* DnnlExtensionUtils::query_pd_info(const_dnnl_primitive_desc_t pd) {
     return pd->info();
 }
@@ -311,9 +318,13 @@ bool DnnlExtensionUtils::isUnarySupportedAsPostOp([[maybe_unused]] Algorithm alg
 }
 
 std::string DnnlExtensionUtils::computeWeightsStringHash(const std::shared_ptr<const IMemory>& memory,
+                                                         const std::shared_ptr<DnnlMemoryDesc>& srcDesc,
                                                          const std::shared_ptr<DnnlMemoryDesc>& dstDesc) {
-    const auto desc_hash = dnnl::impl::primitive_hashing::get_md_hash(*dstDesc->getDnnlDesc().get());
-    return std::to_string(desc_hash) + "_" + std::to_string(reinterpret_cast<uint64_t>(memory->getData()));
+    // The same buffer can have different source views, e.g. Conv and ConvTranspose weights.
+    const auto src_desc_hash = dnnl::impl::primitive_hashing::get_md_hash(*srcDesc->getDnnlDesc().get());
+    const auto dst_desc_hash = dnnl::impl::primitive_hashing::get_md_hash(*dstDesc->getDnnlDesc().get());
+    return std::to_string(src_desc_hash) + "_" + std::to_string(dst_desc_hash) + "_" +
+           std::to_string(reinterpret_cast<uint64_t>(memory->getData()));
 }
 
 }  // namespace ov::intel_cpu

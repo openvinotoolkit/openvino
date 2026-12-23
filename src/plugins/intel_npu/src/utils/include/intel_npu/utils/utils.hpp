@@ -4,9 +4,14 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <iostream>
+#include <string_view>
 
 #include "openvino/runtime/allocator.hpp"
+#include "openvino/runtime/tensor.hpp"
 
 namespace intel_npu {
 
@@ -16,6 +21,13 @@ constexpr std::size_t STANDARD_PAGE_SIZE = 4096;
 
 constexpr std::size_t DEFAULT_BATCH_SIZE = 1;
 constexpr std::size_t BATCH_AXIS = 0;
+
+/**
+ * @brief Batch size value stored by the plugin for a model whose batch is dynamic (e.g. an "ov::Dimension" with bounds)
+ * and handled by the plugin. The batch size is known only at inference time in this case. It is also stored in the
+ * blob metadata, where the absence of a batch size is encoded as 0.
+ */
+constexpr std::int64_t DYNAMIC_BATCH_SIZE = -1;
 
 struct AlignedAllocator {
 public:
@@ -37,15 +49,30 @@ private:
     const size_t _align_size;
 };
 
-static inline bool memory_and_size_aligned_to_standard_page_size(const void* addr, size_t size) {
+inline bool memory_and_size_aligned_to_standard_page_size(const void* addr, size_t size) {
     auto addr_int = reinterpret_cast<uintptr_t>(addr);
 
     // addr is aligned to standard page size
     return (addr_int % STANDARD_PAGE_SIZE == 0) && (size % STANDARD_PAGE_SIZE == 0);
 }
 
-static inline size_t align_size_to_standard_page_size(size_t size) {
+inline size_t align_size_to_standard_page_size(size_t size) {
     return (size + utils::STANDARD_PAGE_SIZE - 1) & ~(utils::STANDARD_PAGE_SIZE - 1);
+}
+
+inline ov::Tensor allocate_aligned_tensor(size_t blobSize) {
+    ov::Allocator customAllocator{utils::AlignedAllocator{utils::STANDARD_PAGE_SIZE}};
+    if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
+        OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
+    }
+
+    return ov::Tensor(ov::element::u8, ov::Shape{blobSize}, customAllocator);
+}
+
+inline bool has_only_digits(const std::string_view sv) {
+    return !sv.empty() && std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
+        return std::isdigit(c);
+    });
 }
 
 }  // namespace utils
