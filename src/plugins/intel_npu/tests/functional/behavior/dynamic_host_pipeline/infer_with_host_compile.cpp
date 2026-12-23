@@ -7,14 +7,12 @@
 #include <common_test_utils/ov_tensor_utils.hpp>
 #include <cstring>
 #include <functional>
-#include <level_zero/ze_api.h>
 #include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
-#include <ze_command_queue_npu_ext.h>
 
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
