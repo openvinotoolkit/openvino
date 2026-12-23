@@ -47,14 +47,14 @@ public:
     /**
      * @brief Creates the compiler adapter and writes the resolved type back to `compilerType`.
      *
-     * The compiler-in-plugin receives `deviceProperties`, or an empty device descriptor when there are none. The
-     * driver compiler always compiles for the backend device, which must be the one `deviceProperties` describes, if
-     * given.
+     * The compiler-in-plugin receives `deviceProperties`, or a null device descriptor when there are none. The driver
+     * compiler always compiles for the backend device, which must be the one `deviceProperties` describes, if given.
      *
-     * PREFER_PLUGIN is resolved like in decideCompilerType(): resolution only loads the function table. If loading
-     * fails while `deviceProperties` are given, the request falls back to DRIVER. A later compiler creation failure,
-     * or an explicit PLUGIN request failure, throws without fallback. A provider that caches its load failure, like
-     * the one of the plugin, rethrows it on every later call.
+     * With `deviceProperties`, PREFER_PLUGIN is resolved like in decideCompilerType(): resolution only loads the
+     * function table, and if loading fails, the request falls back to DRIVER. Without them, PREFER_PLUGIN resolves to
+     * PLUGIN, and a loading failure throws. A later compiler creation failure, or an explicit PLUGIN request failure,
+     * throws without fallback. A provider that caches its load failure, like the one of the plugin, rethrows it on
+     * every later call.
      *
      * @param[in,out] compilerType The requested compiler type on input; the type of the returned adapter on output
      *        (never PREFER_PLUGIN).

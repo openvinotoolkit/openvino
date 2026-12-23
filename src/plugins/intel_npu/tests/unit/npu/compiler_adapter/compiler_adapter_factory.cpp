@@ -23,7 +23,8 @@
 #include "vcl_provider_utils.hpp"
 
 // The tests named *ForPlatform model offline compilation: the compiler-in-plugin is then the only one that can serve
-// the request. The other ones compile for a device, described by its properties.
+// the request. The tests named *WithoutDeviceProperties call getCompiler() without device data. The other ones compile
+// for a device, described by its properties.
 namespace {
 
 using namespace ::intel_npu;
@@ -120,7 +121,9 @@ TEST(CompilerAdapterFactoryTests, DecideCompilerTypePluginDeviceResolvesToPlugin
 }
 
 TEST(CompilerAdapterFactoryTests, DecideCompilerTypeDriverOnlyDeviceDoesNotInvokeProvider) {
-    const CompilerAdapterFactory factory({}, VCLFunctionTableProvider{});
+    const CompilerAdapterFactory factory(
+        {},
+        vcl_provider::forbidden("A device served only by the driver compiler must not load the function table"));
 
     EXPECT_EQ(decide(factory, kDriverOnlyDevice), CompilerType::DRIVER);
     EXPECT_EQ(decide(factory, kUnknownDevice), CompilerType::DRIVER);

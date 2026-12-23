@@ -97,7 +97,7 @@ TEST(DeviceHelpersGetOnlineDevicePropertiesTests, PlatformOtherThanTheDeviceIsOf
     EXPECT_FALSE(getOnlineDeviceProperties(makeDevice(NPU4000), NPU5010).has_value());
 }
 
-// Devices with unpublished names are named AUTO_DETECT; they still compile online, for the driver compiler.
+// Devices with unpublished names are named AUTO_DETECT; they still compile online.
 TEST(DeviceHelpersGetOnlineDevicePropertiesTests, AutoDetectWithUnknownDeviceIsOnline) {
     const auto deviceProperties = getOnlineDeviceProperties(makeDevice(AUTO_DETECT), AUTO_DETECT);
 
