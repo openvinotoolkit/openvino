@@ -191,7 +191,15 @@ OutputVector generic_rnn(ov::pass::NodeRegistry& rg,
             sequence_lens = rg.make<v3::Broadcast>(seq_length_node, batch_size_node);
         }
 
-        const auto h_state = rg.make<v1::Transpose>(h_states[i], order_102);
+        const auto state_dims =
+            v0::Constant::create(element::i32,
+                                 Shape{2},
+                                 {static_cast<int32_t>(num_directions), static_cast<int32_t>(hidden_size)});
+        const auto state_shape = rg.make<v0::Concat>(OutputVector{batch_size_node, state_dims}, 0);
+
+        Output<Node> h_state = rg.make<v1::Transpose>(h_states[i], order_102);
+        h_state = rg.make<v3::Broadcast>(h_state, state_shape);
+
         std::shared_ptr<Node> rnn_node;
         if (variant == RnnVariant::GRU) {
             rnn_node = rg.make<v5::GRUSequence>(prev_output,
@@ -209,6 +217,7 @@ OutputVector generic_rnn(ov::pass::NodeRegistry& rg,
                                                 true);
         } else if (variant == RnnVariant::LSTM) {
             Output<Node> c_state = rg.make<v1::Transpose>(c_states[i], order_102);
+            c_state = rg.make<v3::Broadcast>(c_state, state_shape);
             rnn_node = rg.make<v5::LSTMSequence>(prev_output,
                                                  h_state,
                                                  c_state,
