@@ -771,42 +771,52 @@ TEST(fully_connected_cm_woq_u2_perf, DISABLED_benchmark_shapes) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke,
-                         fully_connected_cm_woq_u2,
-                         ::testing::Combine(::testing::Values(
-                                                // correctness shapes of test_woq_cm.py (u8 zero points)
-                                                WoqU2Case{8, 128, 256, ZpKind::tensor_u8},
-                                                WoqU2Case{5, 128, 256, ZpKind::tensor_u8},
-                                                WoqU2Case{13, 192, 512, ZpKind::tensor_u8},  // KG = 3 (odd group count)
-                                                WoqU2Case{16, 256, 256, ZpKind::tensor_u8},
-                                                WoqU2Case{3, 320, 512, ZpKind::tensor_u8},     // KG = 5
-                                                WoqU2Case{300, 448, 1024, ZpKind::tensor_u8},  // KG = 7
-                                                WoqU2Case{517, 5120, 512, ZpKind::tensor_u8},
-                                                // edge cases: tiny, partial column work-group (N % 256 != 0), 3D input
-                                                WoqU2Case{1, 64, 32, ZpKind::tensor_u8},
-                                                WoqU2Case{64, 256, 288, ZpKind::tensor_u8},
-                                                WoqU2Case{33, 1024, 800, ZpKind::tensor_u8},
-                                                WoqU2Case{256, 512, 256, ZpKind::tensor_u8},
-                                                WoqU2Case{24, 384, 512, ZpKind::tensor_u8, 6},
-                                                // dynamic M (shape-agnostic kernel, re-dispatched per shape)
-                                                WoqU2Case{96, 512, 512, ZpKind::tensor_u8, 0, true},
-                                                WoqU2Case{40, 256, 544, ZpKind::tensor_u8, 8, true},
-                                                // post-ops: tiled kernel (M > 8) and GEMV (M <= 8), operand shaped like the output
-                                                WoqU2Case{64, 256, 288, ZpKind::tensor_u8, 0, false, false, Epi::add},
-                                                WoqU2Case{40, 512, 512, ZpKind::tensor_u8, 0, false, false, Epi::swiglu},
-                                                WoqU2Case{24, 384, 512, ZpKind::tensor_u8, 6, false, false, Epi::add},
-                                                WoqU2Case{5, 128, 256, ZpKind::tensor_u8, 0, false, false, Epi::add},
-                                                WoqU2Case{8, 128, 256, ZpKind::tensor_u8, 0, false, false, Epi::swiglu},
-                                                // per-column operand / bias: M = 1 only
-                                                WoqU2Case{1, 256, 288, ZpKind::tensor_u8, 0, false, false, Epi::add, true},
-                                                WoqU2Case{1, 512, 256, ZpKind::tensor_u8, 0, false, false, Epi::swiglu, true},
-                                                WoqU2Case{1, 64, 32, ZpKind::tensor_u8, 0, false, false, Epi::bias},
-                                                // post-ops with dynamic M
-                                                WoqU2Case{96, 512, 512, ZpKind::tensor_u8, 0, true, false, Epi::add},
-                                                WoqU2Case{40, 256, 544, ZpKind::tensor_u8, 8, true, false, Epi::swiglu}),
-                                            ::testing::Values(WoqU2WeightLayout::n_major, WoqU2WeightLayout::group_major),
-                                            ::testing::Values(data_types::f16, data_types::f32)),
-                         case_name);
+// The weight layout only changes how the weights are loaded (WLAYOUT) and the output type only changes the
+// epilogue store (OUT_F16), so the two axes are independent. Every case runs with both layouts and with both
+// output types: even cases on (n_major, f16) + (group_major, f32), odd cases on (n_major, f32) + (group_major, f16).
+std::vector<WoqU2Param> smoke_u2_params() {
+    const std::vector<WoqU2Case> cases = {
+        // correctness shapes of test_woq_cm.py (u8 zero points)
+        WoqU2Case{8, 128, 256, ZpKind::tensor_u8},
+        WoqU2Case{5, 128, 256, ZpKind::tensor_u8},
+        WoqU2Case{13, 192, 512, ZpKind::tensor_u8},  // KG = 3 (odd group count)
+        WoqU2Case{16, 256, 256, ZpKind::tensor_u8},
+        WoqU2Case{3, 320, 512, ZpKind::tensor_u8},     // KG = 5
+        WoqU2Case{300, 448, 1024, ZpKind::tensor_u8},  // KG = 7
+        WoqU2Case{517, 5120, 512, ZpKind::tensor_u8},
+        // edge cases: tiny, partial column work-group (N % 256 != 0), 3D input
+        WoqU2Case{1, 64, 32, ZpKind::tensor_u8},
+        WoqU2Case{64, 256, 288, ZpKind::tensor_u8},
+        WoqU2Case{33, 1024, 800, ZpKind::tensor_u8},
+        WoqU2Case{256, 512, 256, ZpKind::tensor_u8},
+        WoqU2Case{24, 384, 512, ZpKind::tensor_u8, 6},
+        // dynamic M (shape-agnostic kernel, re-dispatched per shape)
+        WoqU2Case{96, 512, 512, ZpKind::tensor_u8, 0, true},
+        WoqU2Case{40, 256, 544, ZpKind::tensor_u8, 8, true},
+        // post-ops: tiled kernel (M > 8) and GEMV (M <= 8), operand shaped like the output
+        WoqU2Case{64, 256, 288, ZpKind::tensor_u8, 0, false, false, Epi::add},
+        WoqU2Case{40, 512, 512, ZpKind::tensor_u8, 0, false, false, Epi::swiglu},
+        WoqU2Case{24, 384, 512, ZpKind::tensor_u8, 6, false, false, Epi::add},
+        WoqU2Case{5, 128, 256, ZpKind::tensor_u8, 0, false, false, Epi::add},
+        WoqU2Case{8, 128, 256, ZpKind::tensor_u8, 0, false, false, Epi::swiglu},
+        // per-column operand / bias: M = 1 only
+        WoqU2Case{1, 256, 288, ZpKind::tensor_u8, 0, false, false, Epi::add, true},
+        WoqU2Case{1, 512, 256, ZpKind::tensor_u8, 0, false, false, Epi::swiglu, true},
+        WoqU2Case{1, 64, 32, ZpKind::tensor_u8, 0, false, false, Epi::bias},
+        // post-ops with dynamic M
+        WoqU2Case{96, 512, 512, ZpKind::tensor_u8, 0, true, false, Epi::add},
+        WoqU2Case{40, 256, 544, ZpKind::tensor_u8, 8, true, false, Epi::swiglu}
+    };
+    std::vector<WoqU2Param> params;
+    for (size_t i = 0; i < cases.size(); i++) {
+        const bool even = i % 2 == 0;
+        params.emplace_back(cases[i], WoqU2WeightLayout::n_major, even ? data_types::f16 : data_types::f32);
+        params.emplace_back(cases[i], WoqU2WeightLayout::group_major, even ? data_types::f32 : data_types::f16);
+    }
+    return params;
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, fully_connected_cm_woq_u2, ::testing::ValuesIn(smoke_u2_params()), case_name);
 
 // The u2 oneDNN benchdnn matmul cases: src BxMxK : wei 1xKxN, --wtag=cab (weights [N, K]), scales f16 /
 // zero points u8 per 64 along K, --attr-fpmath=f16. Input rank and shapes as given (BxM flattened by the
@@ -1413,6 +1423,8 @@ TEST(smoke_fully_connected_cm_woq_u2_gnk_pipeline, eligible_chain_becomes_gnk_fc
     EXPECT_EQ(fc->get_input_element_type(4), ov::element::u8);
     EXPECT_EQ(fc->get_input_shape(4), (ov::Shape{80, 5120}));
     EXPECT_EQ(fc->get_output_partial_shape(0), (ov::PartialShape{-1, 5120}));
+    // The CM kernels take f16 activations only, so the GNK FC gets no dynamic quantization
+    EXPECT_EQ(fc->get_input_element_type(0), ov::element::f16);
 }
 
 // Disables the GNK path (woq_u2_accepts_gnk always false) for the lifetime of the scope.

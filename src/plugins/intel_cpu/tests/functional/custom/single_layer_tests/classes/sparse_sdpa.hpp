@@ -47,6 +47,8 @@ protected:
     std::vector<ov::Tensor> calculate_refs() override;
     void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
 
+    bool m_template_reference = false;
+
 private:
     std::map<std::shared_ptr<ov::Node>, ov::Tensor> host_inputs;
     ov::element::Type m_data_precision = ov::element::f32;
@@ -64,6 +66,16 @@ private:
     bool m_shuffle = false;
     float m_scale = 0.25F;
     std::vector<size_t> m_key_length;
+};
+
+// Same cases, but the expected output comes from the TEMPLATE plugin (ov::reference::sparse_attention) instead of the
+// host-vector oracle above, so the reference implementation is checked against the CPU node.
+class SparseSDPATemplateRefCPUTest : public SparseSDPALayerCPUTest {
+protected:
+    void SetUp() override {
+        m_template_reference = true;
+        SparseSDPALayerCPUTest::SetUp();
+    }
 };
 
 }  // namespace test

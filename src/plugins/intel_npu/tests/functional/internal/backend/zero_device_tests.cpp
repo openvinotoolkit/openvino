@@ -13,6 +13,10 @@
 #include "common/npu_test_env_cfg.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
+#include "intel_npu/utils/zero/icontext.hpp"
+#include "intel_npu/utils/zero/iext_tables.hpp"
+#include "intel_npu/utils/zero/idevice.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "zero_engine_device.hpp"
 
@@ -71,6 +75,56 @@ TEST_P(ZeroDeviceTest, ValidateRejectsInvalidString) {
         OV_ASSERT_NO_THROW(isCompatible = device->validateCompatibilityDescriptor("not_a_valid_compat_string"));
         EXPECT_FALSE(isCompatible);
     }
+}
+
+TEST_P(ZeroDeviceTest, CompilerPropertiesAreCachedAndStable) {
+    IDevice::CompilerProperties first{};
+    IDevice::CompilerProperties second{};
+    OV_ASSERT_NO_THROW(first = device->getCompilerProperties());
+    OV_ASSERT_NO_THROW(second = device->getCompilerProperties());
+
+    EXPECT_EQ(first.versionMajor, second.versionMajor);
+    EXPECT_EQ(first.versionMinor, second.versionMinor);
+    EXPECT_EQ(first.maxOpsetVersionSupported, second.maxOpsetVersionSupported);
+    EXPECT_GT(first.versionMajor, 0u);
+}
+
+TEST_P(ZeroDeviceTest, InterfaceHandlesMatchTheNativeHandles) {
+    EXPECT_EQ(zeroInitStruct->getZeroDriver()->getHandle(), static_cast<void*>(zeroInitStruct->getDriver()));
+    EXPECT_EQ(zeroInitStruct->getZeroDevice()->getHandle(), static_cast<void*>(zeroInitStruct->getDevice()));
+    EXPECT_EQ(zeroInitStruct->getZeroContext()->getHandle(), static_cast<void*>(zeroInitStruct->getContext()));
+    EXPECT_EQ(device->getHandle(), zeroInitStruct->getZeroDevice()->getHandle());
+}
+
+TEST_P(ZeroDeviceTest, DriverApiVersionIsTheSameThroughBothAccessors) {
+    EXPECT_EQ(static_cast<uint32_t>(zeroInitStruct->getZeDrvApiVersion()),
+              zeroInitStruct->getZeroDriver()->getApiVersion());
+}
+
+TEST_P(ZeroDeviceTest, DeviceAndContextReportTheDriverTheyBelongTo) {
+    const auto driverHandle = zeroInitStruct->getZeroDriver()->getHandle();
+
+    ASSERT_NE(zeroInitStruct->getZeroDevice()->getDriver(), nullptr);
+    ASSERT_NE(zeroInitStruct->getZeroContext()->getDriver(), nullptr);
+    EXPECT_EQ(zeroInitStruct->getZeroDevice()->getDriver()->getHandle(), driverHandle);
+    EXPECT_EQ(zeroInitStruct->getZeroContext()->getDriver()->getHandle(), driverHandle);
+    EXPECT_EQ(device->getDriver()->getHandle(), driverHandle);
+}
+
+TEST_P(ZeroDeviceTest, DeviceAndContextUseTheTablesOfTheDriver) {
+    const auto tables = zeroInitStruct->getExtTables();
+    ASSERT_NE(tables, nullptr);
+
+    // one set of tables per driver, every component reaches it through the driver it belongs to
+    EXPECT_EQ(zeroInitStruct->getZeroDriver()->getExtTables().get(), tables.get());
+    EXPECT_EQ(zeroInitStruct->getZeroDevice()->getDriver()->getExtTables().get(), tables.get());
+    EXPECT_EQ(zeroInitStruct->getZeroContext()->getDriver()->getExtTables().get(), tables.get());
+    EXPECT_EQ(device->getDriver()->getExtTables().get(), tables.get());
+
+    // the tables agree with what the driver reports as negotiated
+    const auto driver = zeroInitStruct->getZeroDriver();
+    EXPECT_NE(tables->getGraphExt()->version(), 0u);
+    EXPECT_EQ(tables->getCommandQueueExt()->version() != 0, driver->isCommandQueueExtSupported());
 }
 
 }  // namespace ov::test::behavior
