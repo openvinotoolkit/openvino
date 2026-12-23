@@ -361,7 +361,7 @@ class PytorchLayerTest:
                     assert self._check_fx_op_exist(em, op), f"Operation {op} doesn't exist in FX graph. Graph:\n{em.graph}"
 
                 converted_model = convert_model(
-                    em, example_input=torch_inputs, verbose=True)
+                    em, example_input=torch_inputs, verbose=True, dynamo=True)
                 self._resolve_input_shape_dtype(
                     converted_model, ov_inputs, dynamic_shapes)
                 smodel = model
@@ -475,7 +475,7 @@ class PytorchLayerTest:
         if not dynamic_shapes:
             input_shapes = [inp.shape for inp in ov_inputs]
             kwargs["input"] = input_shapes
-        om = convert_model(decoder, verbose=True, **kwargs)
+        om = convert_model(decoder, verbose=True, dynamo=False, **kwargs)
         self._resolve_input_shape_dtype(om, ov_inputs, dynamic_shapes)
         return smodel, om
 

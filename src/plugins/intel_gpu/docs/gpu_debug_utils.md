@@ -71,7 +71,7 @@ These are the most commonly used GPU debug knobs.
 | `OV_GPU_HOST_TIME_PROFILING` | Measures and prints host-side time spent from the beginning of inference until all host work is done and the plugin is ready to block on the final `clFinish()` call. It reports enqueue and wait times separately. Set to `1` for enqueue time only; set to `2` for detailed breakdown (`input processing`, `enqueue`, `wait`, and `output processing`). |
 | `OV_GPU_NETWORK_MARKER` | Inserts named OpenCL marker kernels at the start and end of network execution for tools such as CLIntercept. Useful for low-level debugging of execution traces and device timeline data. |
 | `OV_GPU_PRINT_INPUT_DATA_SHAPES` | Prints network input tensor shapes. Useful for understanding runtime behavior and shape-related issues. |
-| `OV_GPU_VALIDATE_OUTPUT_BUFFER` | Validates output buffers for all layers with `fp16` data type to detect `inf` and `nan` values. |
+| `OV_GPU_VALIDATE_OUTPUT_BUFFER` | Validates output buffers of all layers with `f32`, `f16`, `bf16`, `i8` or `u8` data type: logs `min, max = A, B  : <layer>  is_packed X` per output (`OV_VERBOSE=1`) and `[VALIDATE_OUTPUT_BUFFER: ERROR] <inf\|nan> WAS FOUND: ... (inf I, nan N, first at index K)` when `inf` or `nan` values are found. `2` additionally throws on detection. |
 
 #### Family of debug configuration options for inspecting intermediate data (primitive output)
 These options enable inspection of intermediate tensor data and are primarily used for accuracy troubleshooting.
@@ -162,6 +162,43 @@ With `OV_VERBOSE=2` or higher, the pass logs changed graph output ports. Example
 ```
 
 `Region` is the number of operations selected by the filters, `Forced` counts nodes with logged promotions still present in the model, and `Outputs` counts their promoted ports. Unmatched or unchanged nodes have no `FORCED` entry. Logs describe the graph at the end of this pass, before automatic validation and GPU kernel selection; they do not confirm kernel execution precision.
+
+## Tagged verbose logs
+
+Some verbose logs belong to a feature family and carry a tag right after the regular log prefix, so all decisions of one feature can be collected with a single grep:
+
+```
+GPU_Debug: dynamic_quantize.cpp:43:should_skip_execution: [dynquan] dynamicquantize:DynamicQuantize_155332 skipped at runtime: ...
+```
+
+In code, use `GPU_DEBUG_TAGGED(level, "tag")` where `level` is one of `COUT`, `INFO`, `LOG`, `TRACE`, `TRACE_DETAIL` (the same levels as `OV_VERBOSE`):
+
+```cpp
+GPU_DEBUG_TAGGED(TRACE, "dynquan") << node.id() << " turned off: <reason>" << std::endl;
+```
+
+Tag naming convention: a short string literal of lowercase letters and digits only, without separators (no `_` or `-`). Reuse an existing tag for the same family and add new tags to the table below.
+
+| Tag | Feature | Useful `OV_VERBOSE` level |
+|---|---|---|
+| `dynquan` | Dynamic quantization of fully connected activations | `3` |
+
+## Why was dynamic quantization (not) applied?
+
+Dynamic quantization quantizes the activation of a fully connected (FC) layer with compressed (4/8-bit) weights to int8 at runtime, so that the matmul runs in int8. It is enabled by default, but the plugin decides per -FC and per-inference whether to use it. Every decision is logged with the `dynquan` tag:
+
+```
+$ OV_VERBOSE=3 OV_GPU_LOG_TO_FILE=dq.log ./benchmark_app ...    # or any application
+$ grep "\[dynquan\]" dq.log
+```
+
+Example of `grep "\[dynquan\]" dq.log` on an XMX GPU:
+
+```
+GPU_Debug: transformations_pipeline.cpp:1942:operator(): [dynquan] __module.lm_head/aten::linear/MatMul turned off: N == 1 (activation quantization is unprofitable; keep weight-only quantization with f16 activation)
+GPU_Debug: dynamic_quantize_fully_connected.cpp:159:operator(): [dynquan] __module.model.layers.0.mlp.down_proj/aten::linear/MatMul applied: group_size per-token, dt i8, sym
+GPU_Debug: dynamic_quantize.cpp:43:should_skip_execution: [dynquan] dynamicquantize:DynamicQuantize_155332 skipped at runtime: token count 1 <= dynamic_quantization_threshold 64
+```
 
 ## Dump execution graph
 

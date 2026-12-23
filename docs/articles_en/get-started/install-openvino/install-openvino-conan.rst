@@ -25,6 +25,8 @@ Install OpenVINO™ Runtime from Conan Package Manager
     
     For production deployments and product integration, we recommend using officially supported distribution channels (for example, official S3 archives or PyPI packages), which provide validated builds and defined guarantees.
 
+    Packages in this community channel may become available some time after the official OpenVINO release. If the latest OpenVINO version is not yet available, use an official distribution channel or the previous version.
+
 
 Installing OpenVINO Runtime with Conan Package Manager
 ############################################################
@@ -40,7 +42,7 @@ Installing OpenVINO Runtime with Conan Package Manager
    .. code-block:: sh
 
       [requires]
-      openvino/2026.3.0
+      openvino/2026.5.0
       [generators]
       CMakeDeps
       CMakeToolchain

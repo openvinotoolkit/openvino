@@ -27,6 +27,11 @@ public:
     std::vector<activation_func> activations() const {
         return get_primitive()->activations;
     }
+    // Shape inference reads no input values. With the default (all inputs), the weights, which oneDNN reads at every
+    // time step, would be kept in host memory.
+    std::vector<size_t> get_shape_infer_dependencies() const override {
+        return {};
+    }
     bool permute_inserted = false;
 };
 
@@ -43,8 +48,7 @@ public:
     static layout calc_output_layout(gru_seq_node const& node, kernel_impl_params const& impl_param);
     static std::string to_string(gru_seq_node const& node);
 
-public:
-    typed_primitive_inst(network& network, gru_seq_node const& node);
+    typed_primitive_inst(network& network, const gru_seq_node& node);
     lstm_weights_order offset_order() const { return get_typed_desc<gru_seq>()->offset_order; }
     float clip() const {
         float clip_val = get_typed_desc<gru_seq>()->clip;

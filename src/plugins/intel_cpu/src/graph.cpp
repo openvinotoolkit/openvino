@@ -24,6 +24,7 @@
 #include <new>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -35,6 +36,7 @@
 #include "allocation_context.hpp"
 #include "cpu_memory.h"
 #include "cpu_types.h"
+#include "dnnl_extension_utils.h"
 #include "edge.h"
 #include "graph_context.h"
 #include "graph_dumper.h"
@@ -42,6 +44,7 @@
 #include "infer_request.h"
 #include "itt.h"
 #include "memory_control.hpp"
+#include "memory_desc/cpu_blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "memory_state.h"
@@ -50,6 +53,7 @@
 #include "nodes/convert.h"
 #include "nodes/input.h"
 #include "nodes/memory.hpp"
+#include "nodes/paged_attn.h"
 #include "nodes/reorder.h"
 #include "nodes/subgraph.h"
 #include "nodes/tensoriterator.h"
@@ -65,6 +69,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/exception.hpp"
 #include "openvino/runtime/itensor.hpp"
+#include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/profiling_info.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 #include "perf_count.h"
@@ -591,6 +596,13 @@ void Graph::CreatePrimitivesAndExecConstants() const {
 static bool isReorderAvailable(const MemoryDescPtr& parentDesc,
                                const MemoryDescPtr& childDesc,
                                const dnnl::engine& eng) {
+    // oneDNN's f4_e2m1 reorder requires an even number of elements, which a dynamic shape cannot guarantee.
+    // Fall back to Convert (cpu_convert) so odd runtime sizes are handled safely.
+    if ((!parentDesc->isDefined() || !childDesc->isDefined()) &&
+        (parentDesc->getPrecision() == ov::element::f4e2m1 || childDesc->getPrecision() == ov::element::f4e2m1)) {
+        return false;
+    }
+
     auto definedParentDesc = parentDesc->isDefined() ? parentDesc : MemoryDescUtils::makeDummyDesc(*parentDesc);
     memory::desc srcMemDesc = MemoryDescUtils::convertToDnnlMemoryDesc(definedParentDesc)->getDnnlDesc();
 
@@ -1235,6 +1247,12 @@ void Graph::PushInputData(const std::size_t& index, const ov::SoPtr<ITensor>& in
                 StringMemory ext_mem(getEngine(), ext_tensor_desc, ext_data_ptr);
                 edgeMemory.load(ext_mem, false, false);
             } else if (!actualDesc->isCompatible(*ext_tensor_desc)) {
+                const auto precision = ext_tensor_desc->getPrecision();
+                if (!DnnlExtensionUtils::ElementTypeToDataType(precision, DnnlExtensionUtils::nothrow_tag{}) &&
+                    actualDesc->isCompatible(CpuBlockedMemoryDesc(precision, ext_tensor_desc->getShape()))) {
+                    input->copy_to(ov::make_tensor(precision, input->get_shape(), inter_data_ptr));
+                    return;
+                }
                 Memory ext_mem(getEngine(), ext_tensor_desc, ext_data_ptr, false);
                 edgeMemory.load(ext_mem, false, false);
             } else {
@@ -1558,10 +1576,9 @@ public:
         if (origin_nested_levels < 2) {
             parallel_set_max_nested_levels(2);
         }
-        // In OpenMP, an exception that is thrown in a parallel region must be caught and handled in the same region by
-        // the same thread. Therefore, need to pass the error message and throw a new exception outside the parallel
-        // region.
-        const char* what = nullptr;
+        // Capture exceptions separately in each OpenMP section and rethrow after both sections finish.
+        std::exception_ptr paramsError;
+        std::exception_ptr shapesError;
 
 #        pragma omp parallel
 #        pragma omp sections
@@ -1570,20 +1587,16 @@ public:
             {
                 try {
                     updateDynParams(startCounter, stopIndx);
-                } catch (std::exception& e) {
-                    what = e.what();
                 } catch (...) {
-                    what = "[ CPU ] Could not update dynamic parameters.";
+                    paramsError = std::current_exception();
                 }
             }
 #        pragma omp section
             {
                 try {
                     updateShapes(startCounter, stopIndx);
-                } catch (std::exception& e) {
-                    what = e.what();
                 } catch (...) {
-                    what = "[ CPU ] Could not update shapes.";
+                    shapesError = std::current_exception();
                 }
             }
         }
@@ -1592,7 +1605,13 @@ public:
             parallel_set_max_nested_levels(origin_nested_levels);
         }
 
-        OPENVINO_ASSERT(what == nullptr, what);
+        // If both sections fail, propagate only the shape error and discard the parameter error.
+        if (shapesError) {
+            std::rethrow_exception(shapesError);
+        }
+        if (paramsError) {
+            std::rethrow_exception(paramsError);
+        }
     }
 };
 #    endif
@@ -1633,12 +1652,22 @@ template <typename UpdateStrategy>
 void Graph::InferDynamic(SyncInferRequest* request, int numaId, UpdateStrategy&& update) {
     size_t inferCounter = 0;
     for (auto stopIndx : m_executableSyncNodesInds) {
-        std::forward<UpdateStrategy>(update)(stopIndx);
+        try {
+            std::forward<UpdateStrategy>(update)(stopIndx);
 
-        for (; inferCounter < stopIndx; ++inferCounter) {
-            auto& node = m_executableGraphNodes[inferCounter];
-
-            ExecuteNodeWithCatch(node, request, numaId);
+            for (; inferCounter < stopIndx; ++inferCounter) {
+                ExecuteNodeWithCatch(m_executableGraphNodes[inferCounter], request, numaId);
+            }
+        } catch (...) {
+            // Preparation may have changed node state, but cached input shapes are updated only after execution.
+            // Invalidate the remaining nodes so the next inference prepares them even for the same input shapes.
+            for (; inferCounter < stopIndx; ++inferCounter) {
+                const auto& node = m_executableGraphNodes[inferCounter];
+                if (node->isDynamicNode()) {
+                    node->invalidateDynamicPreparationCache();
+                }
+            }
+            throw;
         }
     }
 }
@@ -2025,7 +2054,9 @@ void Graph::EnforceInferencePrecision() const {
                       Type::PagedAttention,  // page attention
                       Type::ScaledDotProductAttention,
                       Type::QKVProjection,
+                      Type::GatedResidual,
                       Type::GatherMatmul,
+                      Type::GroupedMatMul,
                       Type::LLMMLP,
                       Type::RoPE);
     };
@@ -2159,6 +2190,20 @@ void Graph::EnforceInferencePrecision() const {
                 if (node->getType() == Type::PagedAttention && any_of(inPort, 3U, 4U)) {
                     return true;
                 }
+                // The caches of SparsePA are written directly. The op needs the scale in the query type, but a constant
+                // input is never converted: enforce it explicitly.
+                if (node->getType() == Type::SparsePA) {
+                    if (any_of(inPort, 3U, 4U)) {
+                        return true;
+                    }
+                    if (inPort == 11U) {
+                        return false;
+                    }
+                }
+                // PagedQSAIndexer writes its caches directly and the op needs one element type on all float inputs.
+                if (node->getType() == Type::PagedQSAIndexer) {
+                    return true;
+                }
                 // kv cache of PaKVReorder should be written directly
                 if (node->getType() == Type::PaKVReorder && any_of(inPort, 0U, 1U)) {
                     return true;
@@ -2232,6 +2277,27 @@ void Graph::EnforceInferencePrecision() const {
 
 std::shared_ptr<ov::Model> Graph::dump() const {
     return dump_graph_as_ie_ngraph_net(*this);
+}
+
+std::optional<size_t> Graph::getPagedAttentionBlockSize() const {
+    std::optional<size_t> block_size;
+    for (const auto& node : graphNodes) {
+        if (node->getType() == Type::PagedAttention) {
+            auto* pa_node = dynamic_cast<node::PagedAttention*>(node.get());
+            OPENVINO_ASSERT(pa_node != nullptr, "[CPU] Unexpected: PagedAttention node cast failed");
+            size_t current_bs = pa_node->getBlockSize();
+            if (!block_size) {
+                block_size = current_bs;
+            } else {
+                OPENVINO_ASSERT(block_size.value() == current_bs,
+                                "[CPU] All PagedAttention layers must agree on the same block size, got ",
+                                block_size.value(),
+                                " vs ",
+                                current_bs);
+            }
+        }
+    }
+    return block_size;
 }
 
 std::vector<MemStatePtr> Graph::memoryStates() const {

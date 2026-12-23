@@ -113,6 +113,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/device_routed_moe_transform.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/gather_to_2d_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/gather_to_2d_gather.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/llm_moe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/llm_moe.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation_utils.hpp
@@ -122,10 +124,14 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_unroll_patterns.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/add_position_ids_param.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/add_position_ids_param.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/broadcast_u2_zero_point.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/broadcast_u2_zero_point.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/collapse_unqdq.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/collapse_unqdq.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/convert_kvcache_to_precision.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/convert_kvcache_to_precision.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/convert_sparse_attention_to_dense.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/convert_sparse_attention_to_dense.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/cut_lm_head.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/cut_lm_head.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/insert_vocab_sub128.cpp
@@ -134,8 +140,14 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/conv_to_matmul.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/detect_causal_mask.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/detect_causal_mask.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/gpu_dynamic_pa_tokens.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/gpu_dynamic_pa_tokens.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/pa_variant_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/pa_variant_layout.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/drop_zp_subtract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/drop_zp_subtract.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/fold_scalar_dq.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/fold_scalar_dq.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/right_align_mask_slice_for_conv.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/right_align_mask_slice_for_conv.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/kv_axes_position.hpp
@@ -155,6 +167,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/patch_sliding_window_mask.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/remove_token_type_ids.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/remove_token_type_ids.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/restore_u2_gather_dequant.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/restore_u2_gather_dequant.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/replace_deepstack_scatter_with_add.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/replace_deepstack_scatter_with_add.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/reshape_sliced_head_to_static.cpp
@@ -175,6 +189,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/duplicate_shared_kv_concat.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/split_kvcache_into_blocks.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/split_kvcache_into_blocks.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/strip_noop_gather_ids_reshape.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/strip_noop_gather_ids_reshape.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/untangle_dq_scale.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/untangle_dq_scale.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/orc.cpp
@@ -231,10 +247,14 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_split.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/kokoro/kokoro_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/vision_merger/vision_merger_compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipelines/vision_merger/vision_merger_compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pyramid_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pyramid_attention.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/serialization.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/serialization.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_context.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_context.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/spatial.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/spatial.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/unfold_sync_infer_request.cpp
@@ -251,6 +271,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/v1/elements/failsafe.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/v1/subgraph_pipeline.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/variable_state.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weight_sharing_context_adapter.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weight_sharing_context_adapter.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/whisper/prepare_whisper_model.cpp

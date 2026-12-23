@@ -24,7 +24,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
-#include "ze_graph_ext_wrappers.hpp"
+#include "intel_npu/utils/zero/zero_graph_ext_wrappers.hpp"
 
 using ::fake_vcl::FakeVcl;
 using ::intel_npu::Config;
@@ -140,15 +140,11 @@ TEST_F(VCLCompilerImplTest, SubdeviceIdExactlyAtTheSentinelAlsoClamps) {
     EXPECT_EQ(fake.deviceDescs[0].revision, sentinel);
 }
 
-TEST_F(VCLCompilerImplTest, AbsentDevicePropertiesUseDefaultSentinels) {
+TEST_F(VCLCompilerImplTest, AbsentDevicePropertiesPassANullDeviceDescriptor) {
     auto compiler = makeCompiler(std::nullopt);
 
-    ASSERT_EQ(fake.deviceDescs.size(), 1u);
-    const auto& desc = fake.deviceDescs[0];
-    EXPECT_EQ(desc.size, sizeof(vcl_device_desc_t));
-    EXPECT_EQ(desc.deviceID, 0x00u);
-    EXPECT_EQ(desc.revision, std::numeric_limits<uint16_t>::max());
-    EXPECT_EQ(desc.tileCount, std::numeric_limits<uint32_t>::max());
+    ASSERT_EQ(fake.compilerDescs.size(), 1u);
+    EXPECT_TRUE(fake.deviceDescs.empty());
 }
 
 TEST_F(VCLCompilerImplTest, NullApiTableIsRejected) {
