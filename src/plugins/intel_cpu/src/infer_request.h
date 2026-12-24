@@ -131,6 +131,18 @@ private:
 
     std::unordered_map<std::size_t, ov::Output<const ov::Node>> m_input_ports_map;
     std::unordered_map<std::size_t, ov::Output<const ov::Node>> m_output_ports_map;
+
+    // Resolved once, so that each inference does not look up every port: the port properties check_tensors needs and,
+    // for inputs, the request's tensor slot (set_tensor() assigns into the same slot)
+    struct PortInfo {
+        std::size_t index;
+        ov::element::Type type;
+        bool dynamic;
+        ov::Shape shape;                 // if not dynamic
+        ov::SoPtr<ov::ITensor>* tensor;  // inputs only
+    };
+    std::vector<PortInfo> m_input_ports;
+    std::vector<PortInfo> m_output_ports;
     std::unordered_map<std::size_t, ov::SoPtr<ov::ITensor>> m_outputs;
 };
 

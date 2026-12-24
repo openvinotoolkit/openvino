@@ -92,8 +92,14 @@ public:
         return m_controlUnits;
     }
 
+    // Number of releaseMemory() calls: a graph that saw another value fetches its edges' memory again.
+    [[nodiscard]] size_t releaseCount() const {
+        return m_releaseCount;
+    }
+
 private:
     std::vector<MemoryControl::Ptr> m_controlUnits;
+    size_t m_releaseCount = 0;
 };
 
 }  // namespace ov::intel_cpu

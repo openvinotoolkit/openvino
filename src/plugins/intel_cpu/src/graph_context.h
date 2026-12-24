@@ -109,6 +109,11 @@ public:
         }
     }
 
+    // Shared by the graphs of this context (outer and inner ones), see NetworkMemoryControl::releaseCount().
+    [[nodiscard]] size_t memoryReleaseCount() const {
+        return m_auxiliaryNetworkMemoryControl->releaseCount();
+    }
+
 private:
     // model-level config
     Config m_config;

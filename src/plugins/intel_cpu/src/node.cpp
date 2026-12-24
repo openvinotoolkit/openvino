@@ -765,7 +765,7 @@ void Node::invalidateDynamicPreparationCache() noexcept {
     lastInputDims.clear();
 }
 
-void Node::updateShapes() {
+bool Node::updateShapes() {
     OPENVINO_ASSERT(isDynamicNode(),
                     "Node::updateShapes() is called to a static shape node of type: ",
                     getTypeStr(),
@@ -777,31 +777,32 @@ void Node::updateShapes() {
             if (ShapeInferStatus::success == result.status) {
                 redefineOutputMemory(result.dims);
             }
-        } else {
-            // guard check for internal dynamic nodes to avoid possible overestimation of the required memory size
-            if (shapeInference && FULL_PORT_MASK == shapeInference->get_port_mask()) {
-                return;
+            return true;
+        }
+        // guard check for internal dynamic nodes to avoid possible overestimation of the required memory size
+        if (shapeInference && FULL_PORT_MASK == shapeInference->get_port_mask()) {
+            return false;
+        }
+
+        for (auto&& edge : getChildEdges()) {
+            auto edge_ptr = edge.lock();
+            CPU_NODE_ASSERT(edge_ptr, " has null edge");
+            if (edge_ptr->inPlace(Edge::LOOK_UP)) {
+                continue;
             }
 
-            for (auto&& edge : getChildEdges()) {
-                auto edge_ptr = edge.lock();
-                CPU_NODE_ASSERT(edge_ptr, " has null edge");
-                if (edge_ptr->inPlace(Edge::LOOK_UP)) {
-                    continue;
-                }
+            auto mem = edge_ptr->getMemoryPtr();
+            CPU_NODE_ASSERT(mem, " has null output memory");
 
-                auto mem = edge_ptr->getMemoryPtr();
-                CPU_NODE_ASSERT(mem, " has null output memory");
-
-                if (mem->getShape().hasZeroDims()) {
-                    continue;
-                }
-                fetchRawMemory(mem);
+            if (mem->getShape().hasZeroDims()) {
+                continue;
             }
+            fetchRawMemory(mem);
         }
     } catch (const std::exception& exp) {
         CPU_NODE_THROW(exp.what());
     }
+    return false;
 }
 
 void Node::updateDynamicParams() {
@@ -833,11 +834,11 @@ void Node::updateDynamicParams() {
     }
 }
 
-void Node::execute(const dnnl::stream& strm, int numaId) {
+void Node::execute(const dnnl::stream& strm, int numaId, bool inputsUpdated) {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::ov_op_cpu_details, executeTaskId);
 
     if (isDynamicNode()) {
-        executeDynamic(strm, numaId);
+        executeDynamic(strm, numaId, inputsUpdated);
     } else {
         executeStatic(strm, numaId);
     }
@@ -848,13 +849,19 @@ void Node::executeStatic(const dnnl::stream& strm, int numaId) {
     execute(strm);
 }
 
-void Node::executeDynamic(const dnnl::stream& strm, int numaId) {
+void Node::executeDynamic(const dnnl::stream& strm, int numaId, bool inputsUpdated) {
     if (isExecutable()) {
         toNumaNode(numaId);
         executeDynamicImpl(strm);
     }
 
-    updateLastInputDims();
+    if (inputsUpdated) {
+        updateLastInputDims();
+    }
+}
+
+bool Node::hasInternalDynamism() const {
+    return shapeInference && FULL_PORT_MASK == shapeInference->get_port_mask();
 }
 
 bool Node::outputShapeDataDependency() const {
