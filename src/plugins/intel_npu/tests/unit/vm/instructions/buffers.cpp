@@ -656,17 +656,25 @@ INSTANTIATE_TEST_SUITE_P(VirtualMachine,
                          testing::ValuesIn(rankZeroBindings),
                          [](const testing::TestParamInfo<RankZeroBinding>& info) { return info.param.name; });
 
+class OutputShapePredictionTest : public VirtualMachineInstructionTest {
+protected:
+    void loadScalarPrediction(int64_t predictedSize) {
+        const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME,
+                                                                  1,
+                                                                  predictedSize);
+        ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
+    }
+};
+
 // The compiler imports a rank-0 network output as a [1] buffer, so output_shape writes a one-entry shape [1] for it.
 // Prediction accepts that and leaves the caller's rank-0 memref unchanged.
-TEST_F(VirtualMachineInstructionTest, PredictOutputShapeOfRankZeroOutputReadsOneEntryShape) {
-    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME,
-                                                              /*numElements=*/1,
-                                                              /*storedValue=*/1);
-    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
-
-    int64_t dimsCount = -1;
-    ASSERT_EQ(predictRankZeroOutput(engine, dimsCount), NPU_VM_SUCCESS);
-    EXPECT_EQ(dimsCount, 0);
+TEST_F(OutputShapePredictionTest, PredictOutputShapeOfRankZeroOutputReadsOneEntryShape) {
+    ASSERT_NO_FATAL_FAILURE(loadScalarPrediction(1));
+    for (int run = 0; run < 2; ++run) {
+        int64_t dimsCount = -1;
+        ASSERT_EQ(predictRankZeroOutput(engine, dimsCount), NPU_VM_SUCCESS);
+        EXPECT_EQ(dimsCount, 0) << run;
+    }
 }
 
 // A rank-0 output holds one element, so any other predicted shape of its [1] buffer is an error.
