@@ -306,11 +306,14 @@ tensor layout::get_tensor() const {
 
     // Read dimensions straight from `size`: no intermediate buffer, no limit on rank.
     // Missing dims are padded with 1, extra trailing dims are dropped (the tensor only consumes out_rank values).
+    // Iterate over the shape storage directly to avoid per-dimension index normalization in PartialShape::operator[].
+    const auto dims = size.cbegin();
     const auto get_dim = [&](size_t i) -> tensor::value_type {
         if (i >= shape_rank) {
             return 1;
         }
-        return static_cast<tensor::value_type>(use_upper_bound ? size[i].get_max_length() : size[i].get_length());
+        const auto& d = dims[static_cast<std::ptrdiff_t>(i)];
+        return static_cast<tensor::value_type>(use_upper_bound ? d.get_max_length() : d.get_length());
     };
     return tensor(default_fmt, out_rank, get_dim);
 }

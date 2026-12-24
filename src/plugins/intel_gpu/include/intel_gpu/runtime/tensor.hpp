@@ -504,29 +504,6 @@ private:
         return sizes;
     }
 
-    // Non-allocating variant of sizes(fmt): writes order().size() values to @p out, returns that count.
-    size_t fill_sizes(const cldnn::format& fmt, value_type* out, size_t out_capacity) const {
-        const auto& output_order = fmt.order();
-        const auto& internal_order = fmt.internal_order();
-        const size_t n = output_order.size();
-        if (n > out_capacity) {
-            throw std::length_error("tensor::fill_sizes: output buffer is too small");
-        }
-        if (details::is_order_prefix(output_order, internal_order)) {
-            std::copy(_sizes, _sizes + n, out);
-            return n;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            const char c = output_order[i];
-            const auto pos = details::find_channel(internal_order, c);
-            if (pos == std::string::npos) {
-                throw std::domain_error(std::string("Unknown coord type: ") + c);
-            }
-            out[i] = _sizes[pos];
-        }
-        return n;
-    }
-
 public:
     /// @brief Returns a vector of tensors values, ordered batch, feature, spatial_x, spatial_y.
     std::vector<value_type> sizes() const {
