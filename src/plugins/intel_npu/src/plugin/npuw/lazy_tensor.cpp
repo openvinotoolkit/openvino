@@ -70,10 +70,6 @@ struct RemoteTensorAllocation : public LazyTensor::MetaTensorAllocationStrategy 
             ov::AnyMap params = {{ov::intel_npu::mem_type.name(), ov::intel_npu::MemType::CPU_VA},
                                  {ov::intel_npu::mem_handle.name(), const_cast<void*>(m_shared_view.data())},
                                  {ov::intel_npu::import_size.name(), import_size},
-                                 // TODO/REVIEW: INPUT is NOT a read-only import: Level Zero imports an input with the
-                                 // write-combined bias (ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED). If the driver
-                                 // applies it to the imported pages, the host reads of the shared view (data()) are
-                                 // slow: pass INPUT only for the weights the host does not read.
                                  {ov::intel_npu::tensor_type.name(), ov::intel_npu::TensorType::INPUT}};
             LOG_INFO("LazyTensor: importing a shared weight: " << m_shared_view.data() << ", size: " << byte_size
                                                                << ", import size: " << import_size);

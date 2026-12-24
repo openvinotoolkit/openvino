@@ -76,9 +76,6 @@ public:
     std::vector<Transform> get_transformations() const;
     void detach();
 
-    // TODO/REVIEW: Returns a new context holding only the entries of the shared weight this LazyTensor is (its
-    // source and its (source_id, constant_id) meta) to be merged into the weights bank context.
-    // Only a shared op::Const answers; transformations and non-shared constants return nullptr.
     std::shared_ptr<ov::weight_sharing::Context> get_weight_sharing_ctx() const;
 
     struct Meta;

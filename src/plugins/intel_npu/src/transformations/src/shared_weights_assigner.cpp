@@ -249,11 +249,6 @@ bool SharedWeightsAssigner::constant_fits_source_limit(const ov::op::v0::Constan
 
 std::optional<AlreadySharedConstant> SharedWeightsAssigner::as_page_aligned_mapped_constant(
     const SharedConstant& constant) const {
-    // TODO/REVIEW: the detection relies on OpenVINO core internals. The IR frontend reading with mmap gives every
-    // constant a buffer whose descriptor is derived from the mapping descriptor: its source buffer is created by
-    // MMapDescriptor::get_source_buffer() as SharedBuffer<std::shared_ptr<void>> over the whole mapping, its source ID
-    // is the ID of the mapping and its constant ID is the offset in the mapping. A dedicated core query (e.g.
-    // "is this source a file mapping") would be more robust.
     const auto source = ov::weight_sharing::Extension::get_constant_source_buffer(*constant);
     if (!source) {
         return std::nullopt;
