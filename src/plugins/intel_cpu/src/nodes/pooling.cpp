@@ -73,6 +73,11 @@ using namespace dnnl;
 namespace ov::intel_cpu::node {
 namespace {
 
+ov::element::Type getInt8PoolingOutputPrecision(const ov::element::Type& precision) {
+    // oneDNN's i8/u8 pooling does not support bf16/f16 destinations; its descriptor uses f32 instead.
+    return any_of(precision, ov::element::bf16, ov::element::f16) ? ov::element::f32 : precision;
+}
+
 struct PoolingKey {
     DnnlMemoryDescCPtr inp;
     DnnlMemoryDescCPtr out;
@@ -429,10 +434,7 @@ void Pooling::getSupportedDescriptors() {
     initEffectiveAttributes(inShape, MemoryDescUtils::makeDummyShape(childShape));
 
     if (any_of(inputPrecision, ov::element::i8, ov::element::u8)) {
-        //  We have to extend i8i8_pooling_fwd_t from oneDNN to support BF16 output data type
-        if (any_of(outputDataType, memory::data_type::bf16, memory::data_type::f16)) {
-            outputDataType = memory::data_type::f32;
-        }
+        outputDataType = DnnlExtensionUtils::ElementTypeToDataType(getInt8PoolingOutputPrecision(outputPrecision));
         // i8 layers supports only ndhwc and nhwc layouts
         auto [in_candidate, out_candidate] = [&]() {
             std::shared_ptr<DnnlBlockedMemoryDesc> in_candidate;
@@ -643,6 +645,7 @@ bool Pooling::canFuse(const NodePtr& node) const {
     // 1. Below AVX2 (no AVX2/AVX-512 JIT pooling available).
     // 2. On AVX2-only (without AVX-512) for i8/u8 AvgPool whose min(in, out) element count is smaller than
     //    one AVX2 vector (32 / dst_type_size), where jit_uni_i8i8_pooling<avx2> rejects safe_load_n_store.
+    //    Dynamic shapes may hit the same fallback at runtime, so keep FakeQuantize separate for them too.
     // Remove this guard once oneDNN's ref_pooling no longer double-applies quantization post-ops.
     if (getAlgorithm() == Algorithm::PoolingAvg) {
         if (!hasAvx2Support()) {
@@ -652,21 +655,22 @@ bool Pooling::canFuse(const NodePtr& node) const {
             any_of(getOriginalInputPrecisionAtPort(0), ov::element::i8, ov::element::u8)) {
             const auto& inShapeForSel = getInputShapeAtPort(0);
             const auto& outShapeForSel = getOutputShapeAtPort(0);
-            if (inShapeForSel.isStatic() && outShapeForSel.isStatic()) {
-                const auto& inDims = inShapeForSel.getStaticDims();
-                const auto& outDims = outShapeForSel.getStaticDims();
-                if (inDims.size() == outDims.size() && inDims.size() >= 3) {
-                    size_t minElems = inDims[0] * inDims[1];
-                    for (size_t i = 2; i < inDims.size(); ++i) {
-                        minElems *= std::min(inDims[i], outDims[i]);
-                    }
-                    const auto dstPrc = node->getOriginalOutputPrecisionAtPort(0);
-                    const auto effectiveDstSize =
-                        any_of(dstPrc, ov::element::bf16, ov::element::f16) ? sizeof(float) : dstPrc.size();
-                    constexpr size_t avx2Vlen = 32;
-                    if (effectiveDstSize > 0 && minElems < avx2Vlen / effectiveDstSize) {
-                        return false;
-                    }
+            if (inShapeForSel.isDynamic() || outShapeForSel.isDynamic()) {
+                return false;
+            }
+            const auto& inDims = inShapeForSel.getStaticDims();
+            const auto& outDims = outShapeForSel.getStaticDims();
+            if (inDims.size() == outDims.size() && inDims.size() >= 3) {
+                size_t minElems = inDims[0] * inDims[1];
+                for (size_t i = 2; i < inDims.size(); ++i) {
+                    minElems *= std::min(inDims[i], outDims[i]);
+                }
+                const auto dstPrc = node->getOriginalOutputPrecisionAtPort(0);
+                // Match getSupportedDescriptors and oneDNN's init_conf: simd_w = vlen / sizeof(dst_dt).
+                const auto effectiveDstSize = getInt8PoolingOutputPrecision(dstPrc).size();
+                constexpr size_t avx2Vlen = 32;
+                if (effectiveDstSize > 0 && minElems < avx2Vlen / effectiveDstSize) {
+                    return false;
                 }
             }
         }

@@ -3,9 +3,22 @@
 //
 
 #include "custom/single_layer_tests/classes/pooling.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <tuple>
+
+#include "common_test_utils/node_builders/fake_quantize.hpp"
+#include "internal_properties.hpp"
+#include "openvino/op/avg_pool.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
 #include "utils/fusing_test_utils.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 
@@ -13,6 +26,102 @@ namespace ov {
 namespace test {
 namespace Pooling {
 namespace {
+
+using QuantizedAvgPoolFakeQuantizeParams = std::tuple<InputShape, ov::element::Type, bool>;
+
+class QuantizedAvgPoolFakeQuantizeCPUTest : public testing::WithParamInterface<QuantizedAvgPoolFakeQuantizeParams>,
+                                            virtual public SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<QuantizedAvgPoolFakeQuantizeParams>& obj) {
+        const auto& [shape, precision, fuseOnAvx2] = obj.param;
+        std::ostringstream result;
+        result << "IS=" << ov::test::utils::partialShape2str({shape.first});
+        for (const auto& target : shape.second) {
+            result << "_TS=" << ov::test::utils::vec2str(target);
+        }
+        result << "_Prc=" << precision << "_fuseOnAvx2=" << fuseOnAvx2;
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        const auto& [shape, precision, fuseOnAvx2] = GetParam();
+        init_input_shapes({shape});
+        const auto spatialDims = inputDynamicShapes.front().size() - 2;
+        auto param = std::make_shared<ov::op::v0::Parameter>(precision, inputDynamicShapes.front());
+        auto pool = std::make_shared<ov::op::v1::AvgPool>(param,
+                                                          ov::Strides(spatialDims, 2),
+                                                          ov::Shape(spatialDims, 0),
+                                                          ov::Shape(spatialDims, 0),
+                                                          ov::Shape(spatialDims, 2),
+                                                          true);
+        auto convert = std::make_shared<ov::op::v0::Convert>(pool, ov::element::f32);
+        const bool isSigned = precision == ov::element::i8;
+        // Different input/output ranges make double application of the fused FQ observable.
+        auto fq = ov::test::utils::make_fake_quantize(convert,
+                                                      ov::element::f32,
+                                                      256,
+                                                      {},
+                                                      {isSigned ? -64.0f : 0.0f},
+                                                      {isSigned ? 63.0f : 127.0f},
+                                                      {isSigned ? -128.0f : 0.0f},
+                                                      {isSigned ? 127.0f : 255.0f});
+        auto output = std::make_shared<ov::op::v0::Convert>(fq, precision);
+        function = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{param});
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override {
+        inputs.clear();
+        const auto precision = std::get<1>(GetParam());
+        ov::Tensor tensor(precision, shapes.front());
+        // Multiples of 8 avoid AvgPool rounding differences, and window sums fit the reference input type.
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            const auto value = 8 * static_cast<int>((i * 7) % 4);
+            if (precision == ov::element::i8) {
+                tensor.data<int8_t>()[i] = static_cast<int8_t>(value - 8);
+            } else {
+                tensor.data<uint8_t>()[i] = static_cast<uint8_t>(value);
+            }
+        }
+        inputs.insert({function->get_parameters().front(), tensor});
+    }
+};
+
+TEST_P(QuantizedAvgPoolFakeQuantizeCPUTest, CompareWithRefs) {
+    run();
+    const auto pools = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Pooling"});
+    ASSERT_EQ(pools.size(), 1U);
+    const auto impl = pools.front()->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+    // Use the selected implementation, not raw CPUID, so an AVX2 cap on an AVX-512 host is covered too.
+    const bool avx512 = impl.find("avx512") != std::string::npos;
+    const bool fused = ov::intel_cpu::hasAvx2Support() && (avx512 || std::get<2>(GetParam()));
+    CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", fused ? 0 : 1);
+    EXPECT_NE(impl.find("I8"), std::string::npos) << impl;
+    if (!fused) {
+        EXPECT_EQ(impl.find("ref"), 0U) << impl;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_QuantizedAvgPoolFakeQuantize,
+                         QuantizedAvgPoolFakeQuantizeCPUTest,
+                         ::testing::Combine(::testing::Values(InputShape{{1, 1, 2}, {{1, 1, 2}}},
+                                                              InputShape{{1, 1, 2, 2}, {{1, 1, 2, 2}}},
+                                                              InputShape{{1, 1, 2, 2, 2}, {{1, 1, 2, 2, 2}}},
+                                                              InputShape{{1, -1, -1, -1},
+                                                                         {{1, 1, 2, 2}, {1, 8, 4, 4}, {1, 1, 2, 2}}}),
+                                            ::testing::Values(ov::element::i8, ov::element::u8),
+                                            ::testing::Values(false)),
+                         QuantizedAvgPoolFakeQuantizeCPUTest::getTestCaseName);
+
+// Exactly one destination vector must still use JIT and keep FQ fused on AVX2.
+INSTANTIATE_TEST_SUITE_P(smoke_QuantizedAvgPoolFakeQuantize_VectorBoundary,
+                         QuantizedAvgPoolFakeQuantizeCPUTest,
+                         ::testing::Combine(::testing::Values(InputShape{{1, 8, 4, 4}, {{1, 8, 4, 4}}}),
+                                            ::testing::Values(ov::element::i8, ov::element::u8),
+                                            ::testing::Values(true)),
+                         QuantizedAvgPoolFakeQuantizeCPUTest::getTestCaseName);
 
 const auto ref = CPUSpecificParams{{}, {}, {"ref_any"}, "ref_any"};
 const auto avx512 = CPUSpecificParams{{}, {}, {"jit_avx512"}, "jit_avx512"};
